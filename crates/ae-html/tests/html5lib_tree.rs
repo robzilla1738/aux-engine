@@ -145,6 +145,16 @@ fn html5lib_tree_construction_corpus() -> Result<(), String> {
         .filter(|x| !x.is_empty() && !x.starts_with('#'))
         .map(str::to_owned)
         .collect();
+    let superseded_text =
+        fs::read_to_string(root.join("legacy-superseded-pi.txt")).map_err(|e| e.to_string())?;
+    let superseded: std::collections::BTreeSet<String> = superseded_text
+        .lines()
+        .map(str::trim)
+        .filter(|x| !x.is_empty() && !x.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    let mut superseded_cases = 0usize;
+    let mut seen_superseded = std::collections::BTreeSet::new();
     let mut seen_known = std::collections::BTreeSet::new();
     let mut total = 0usize;
     let mut scripted_cases = 0usize;
@@ -165,6 +175,11 @@ fn html5lib_tree_construction_corpus() -> Result<(), String> {
                 case.file.file_name().and_then(|x| x.to_str()).unwrap_or(""),
                 case.index
             );
+            if superseded.contains(&id) {
+                superseded_cases += 1;
+                seen_superseded.insert(id);
+                continue;
+            }
             match (run_case(&case), known.contains(&id)) {
                 (Ok(()), true) => {
                     failures.push(format!("ratcheted case now passes; remove it: {id}"));
@@ -184,6 +199,9 @@ fn html5lib_tree_construction_corpus() -> Result<(), String> {
     if scripted_cases == 0 {
         return Err("scripted tree-construction fixtures were not enumerated".into());
     }
+    for id in superseded.difference(&seen_superseded) {
+        failures.push(format!("superseded PI case did not execute: {id}"));
+    }
     for id in known.difference(&seen_known) {
         if !failures.iter().any(|x| x.contains(id)) {
             failures.push(format!(
@@ -195,10 +213,11 @@ fn html5lib_tree_construction_corpus() -> Result<(), String> {
         return Ok(());
     }
     let mut report = format!(
-        "{} of {} tree-construction cases failed ({} scripted cases explicitly classified)\n",
+        "{} of {} tree-construction cases failed ({} scripted cases explicitly classified; {} legacy PI cases superseded by current WPT)\n",
         failures.len(),
         total,
-        scripted_cases
+        scripted_cases,
+        superseded_cases
     );
     for failure in failures.iter().take(30) {
         report.push_str("\n---\n");

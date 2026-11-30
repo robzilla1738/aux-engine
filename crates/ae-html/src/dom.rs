@@ -191,6 +191,8 @@ pub enum NodeKind {
     Text(String),
     /// HTML comment node.
     Comment(String),
+    /// HTML processing-instruction node.
+    ProcessingInstruction { target: String, data: String },
 }
 
 /// Arena-allocated DOM node linked via [`NodeSlot`] handles.
@@ -457,6 +459,15 @@ impl HtmlDocument {
         self.alloc_node(NodeKind::Comment(data))
     }
 
+    /// Allocates a detached processing-instruction node.
+    pub fn create_processing_instruction(
+        &mut self,
+        target: String,
+        data: String,
+    ) -> Option<NodeSlot> {
+        self.alloc_node(NodeKind::ProcessingInstruction { target, data })
+    }
+
     /// Returns the element's `(Namespace, tag_name)` if `slot` is an element.
     #[must_use]
     pub fn element_name(&self, slot: NodeSlot) -> Option<(Namespace, &str)> {
@@ -694,6 +705,9 @@ impl HtmlDocument {
             }
             NodeKind::Comment(data) => {
                 let _ = writeln!(out, "| {indent}<!-- {data} -->");
+            }
+            NodeKind::ProcessingInstruction { target, data } => {
+                let _ = writeln!(out, "| {indent}<?{target} {data}?>");
             }
             NodeKind::Element(el) => {
                 let tag = self.atoms.resolve(el.tag).unwrap_or("");

@@ -91,6 +91,13 @@ fn serialize_node(document: &HtmlDocument, slot: NodeSlot, out: &mut String) {
             out.push_str(data);
             out.push_str("-->");
         }
+        NodeKind::ProcessingInstruction { target, data } => {
+            out.push_str("<?");
+            out.push_str(target);
+            out.push(' ');
+            out.push_str(data);
+            out.push_str("?>");
+        }
         NodeKind::Text(text) => {
             if node
                 .parent

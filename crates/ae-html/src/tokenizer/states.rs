@@ -78,6 +78,13 @@ impl Tokenizer<'_> {
             TokenizerState::CdataSection
             | TokenizerState::CdataSectionBracket
             | TokenizerState::CdataSectionEnd => self.step_cdata_states(),
+            TokenizerState::ProcessingInstructionOpen
+            | TokenizerState::ProcessingInstructionTarget
+            | TokenizerState::AfterProcessingInstructionTarget
+            | TokenizerState::ProcessingInstructionData
+            | TokenizerState::ProcessingInstructionQuestionable => {
+                self.step_processing_instruction_states();
+            }
             TokenizerState::CharacterReference => self.step_character_reference(),
         }
     }
@@ -239,9 +246,9 @@ impl Tokenizer<'_> {
                 self.state = TokenizerState::TagName;
             }
             Some(b'?') => {
-                self.record_error();
-                self.current_comment.clear();
-                self.state = TokenizerState::BogusComment;
+                self.pos += 1;
+                self.temp_buf.clear();
+                self.state = TokenizerState::ProcessingInstructionOpen;
             }
             None => {
                 self.record_error();
@@ -1009,6 +1016,97 @@ impl Tokenizer<'_> {
                 _ => {
                     self.emit_chars("]]");
                     self.state = TokenizerState::CdataSection;
+                }
+            },
+            _ => {}
+        }
+    }
+    /// Spec: WHATWG HTML §13.2.5.72–§13.2.5.76 (processing-instruction states).
+    fn step_processing_instruction_states(&mut self) {
+        match self.state {
+            TokenizerState::ProcessingInstructionOpen => match self.peek_byte() {
+                Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
+                    self.state = TokenizerState::ProcessingInstructionTarget;
+                }
+                None => {
+                    self.record_error();
+                    self.emit(Token::Eof);
+                }
+                _ => {
+                    self.record_error();
+                    self.current_comment = format!("?{}", self.temp_buf);
+                    self.state = TokenizerState::BogusComment;
+                }
+            },
+            TokenizerState::ProcessingInstructionTarget => match self.peek_byte() {
+                Some(b'\t' | b'\n' | 0x0c | b' ' | b'?' | b'>') => {
+                    let target = std::mem::take(&mut self.temp_buf);
+                    if target.eq_ignore_ascii_case("xml")
+                        || target.eq_ignore_ascii_case("xml-stylesheet")
+                    {
+                        self.record_error();
+                        self.current_comment = format!("?{target}");
+                        self.state = TokenizerState::BogusComment;
+                    } else {
+                        self.current_pi_target = target;
+                        self.current_pi_data.clear();
+                        self.state = TokenizerState::AfterProcessingInstructionTarget;
+                    }
+                }
+                Some(b) if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') => {
+                    self.pos += 1;
+                    self.temp_buf.push(b as char);
+                }
+                None => {
+                    self.record_error();
+                    self.emit(Token::Eof);
+                }
+                _ => {
+                    self.record_error();
+                    self.current_comment = format!("?{}", self.temp_buf);
+                    self.temp_buf.clear();
+                    self.state = TokenizerState::BogusComment;
+                }
+            },
+            TokenizerState::AfterProcessingInstructionTarget => match self.peek_byte() {
+                Some(b'\t' | b'\n' | 0x0c | b' ') => {
+                    self.pos += 1;
+                }
+                _ => self.state = TokenizerState::ProcessingInstructionData,
+            },
+            TokenizerState::ProcessingInstructionData => match self.peek_byte() {
+                Some(b'?') => {
+                    self.pos += 1;
+                    self.state = TokenizerState::ProcessingInstructionQuestionable;
+                }
+                Some(b'>') => {
+                    self.pos += 1;
+                    self.state = TokenizerState::Data;
+                    self.emit_current_pi();
+                }
+                None => {
+                    self.record_error();
+                    self.emit(Token::Eof);
+                }
+                Some(_) => {
+                    if let Some(ch) = self.consume_char() {
+                        self.current_pi_data.push(ch);
+                    }
+                }
+            },
+            TokenizerState::ProcessingInstructionQuestionable => match self.peek_byte() {
+                Some(b'>') => {
+                    self.pos += 1;
+                    self.state = TokenizerState::Data;
+                    self.emit_current_pi();
+                }
+                None => {
+                    self.record_error();
+                    self.emit(Token::Eof);
+                }
+                _ => {
+                    self.current_pi_data.push('?');
+                    self.state = TokenizerState::ProcessingInstructionData;
                 }
             },
             _ => {}

@@ -21,6 +21,8 @@ pub enum Token {
     Tag(TagToken),
     /// Comment token (`<!-- ... -->` or bogus comment).
     Comment(String),
+    /// Processing instruction token (`<?target data>`).
+    ProcessingInstruction { target: String, data: String },
     /// Contiguous run of non-NUL character data.
     Characters(String),
     /// Explicit `U+0000` NUL character token emitted in Data or CDATA states.
@@ -213,7 +215,17 @@ pub enum TokenizerState {
     CdataSectionBracket,
     /// §13.2.5.71 CDATA section end state.
     CdataSectionEnd,
-    /// §13.2.5.72 Character reference state.
+    /// §13.2.5.72 Processing instruction open state.
+    ProcessingInstructionOpen,
+    /// §13.2.5.73 Processing instruction target state.
+    ProcessingInstructionTarget,
+    /// §13.2.5.74 After processing instruction target state.
+    AfterProcessingInstructionTarget,
+    /// §13.2.5.75 Processing instruction data state.
+    ProcessingInstructionData,
+    /// §13.2.5.76 Processing instruction questionable state.
+    ProcessingInstructionQuestionable,
+    /// §13.2.5.77 Character reference state.
     CharacterReference,
 }
 
@@ -234,6 +246,8 @@ pub struct Tokenizer<'a> {
     current_attr_value: String,
     in_attr: bool,
     current_comment: String,
+    current_pi_target: String,
+    current_pi_data: String,
     current_doctype: DoctypeToken,
     temp_buf: String,
     pending_tokens: VecDeque<Token>,
@@ -264,6 +278,8 @@ impl<'a> Tokenizer<'a> {
             current_attr_value: String::new(),
             in_attr: false,
             current_comment: String::new(),
+            current_pi_target: String::new(),
+            current_pi_data: String::new(),
             current_doctype: DoctypeToken::default(),
             temp_buf: String::new(),
             pending_tokens: VecDeque::with_capacity(8),
@@ -444,6 +460,12 @@ impl<'a> Tokenizer<'a> {
             (&self.last_start_tag_name, &self.current_tag),
             (Some(last), Some(cur)) if last == &cur.name
         )
+    }
+
+    pub(super) fn emit_current_pi(&mut self) {
+        let target = std::mem::take(&mut self.current_pi_target);
+        let data = std::mem::take(&mut self.current_pi_data);
+        self.emit(Token::ProcessingInstruction { target, data });
     }
 
     pub(super) fn emit_current_comment(&mut self) {

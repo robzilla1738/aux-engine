@@ -49,7 +49,7 @@ fn is_simple_token(token: &Token, stack: &mut Vec<String>) -> bool {
             stack.pop();
             true
         }
-        Token::Doctype(_) | Token::NullChar => false,
+        Token::Doctype(_) | Token::NullChar | Token::ProcessingInstruction { .. } => false,
         Token::Eof => stack.is_empty(),
     }
 }
@@ -122,7 +122,9 @@ fn build_fast(tokens: &[Token]) -> Option<HtmlDocument> {
                 stack.pop();
             }
             Token::Eof => break,
-            Token::Doctype(_) | Token::NullChar => return None,
+            Token::Doctype(_) | Token::NullChar | Token::ProcessingInstruction { .. } => {
+                return None;
+            }
         }
     }
     (stack.len() == 1).then_some(document)

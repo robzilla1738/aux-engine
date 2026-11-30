@@ -416,6 +416,10 @@ impl<'a> TreeBuilder<'a> {
             }
             Token::Tag(tag) => TreeToken::Tag(tag),
             Token::Comment(data) => TreeToken::Comment(data),
+            Token::ProcessingInstruction { target, data } => {
+                self.insert_processing_instruction(target, data);
+                return;
+            }
             Token::NullChar => TreeToken::NullCharacter,
             Token::Eof => TreeToken::Eof,
             Token::Characters(mut text) => {
@@ -703,6 +707,31 @@ impl<'a> TreeBuilder<'a> {
         let point = self.appropriate_place_for_insertion(None);
         self.insert_node_at(point, comment);
         ProcessResult::Done
+    }
+
+    fn insert_processing_instruction(&mut self, target: String, data: String) {
+        let Some(node) = self.document.create_processing_instruction(target, data) else {
+            self.capacity_failure();
+            return;
+        };
+        match self.mode {
+            InsertionMode::Initial
+            | InsertionMode::BeforeHtml
+            | InsertionMode::AfterAfterBody
+            | InsertionMode::AfterAfterFrameset => {
+                let root = self.document.root();
+                self.document.append_child(root, node);
+            }
+            InsertionMode::AfterBody => {
+                if let Some(&html) = self.open_elements.first() {
+                    self.document.append_child(html, node);
+                }
+            }
+            _ => {
+                let point = self.appropriate_place_for_insertion(None);
+                self.insert_node_at(point, node);
+            }
+        }
     }
 
     pub(super) fn append_comment_to_doc(&mut self, text: String) -> ProcessResult {

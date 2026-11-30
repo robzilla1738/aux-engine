@@ -1,0 +1,476 @@
+//! `PaintNG`-style compositor property trees.
+//!
+//! Spec: Aux Engine SPEC §13 (Paint Property Trees); Chromium `PaintNG` design
+//! invariants for Transform/Clip/Effect/Scroll tree separation (clean-room implementation).
+
+use ae_raster::{AffineTransform, Point, Rect};
+
+macro_rules! tree_id {
+    ($name:ident) => {
+        /// Dense index into the owning property tree.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(pub u32);
+
+        impl $name {
+            /// Root node index.
+            pub const ROOT: Self = Self(0);
+
+            /// Dense index.
+            #[must_use]
+            pub const fn index(self) -> usize {
+                self.0 as usize
+            }
+        }
+    };
+}
+
+tree_id!(TransformNodeId);
+tree_id!(ClipNodeId);
+tree_id!(EffectNodeId);
+tree_id!(ScrollNodeId);
+
+/// Transform property node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformNode {
+    /// Parent transform node (`None` only for root).
+    pub parent: Option<TransformNodeId>,
+    /// Local transform relative to parent.
+    pub local: AffineTransform,
+}
+
+/// Paint transform tree. Transform/scroll/opacity updates can retarget compositor
+/// nodes without invalidating cached geometry.
+#[derive(Debug, Clone)]
+pub struct TransformTree {
+    nodes: Vec<TransformNode>,
+}
+
+impl Default for TransformTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransformTree {
+    /// Creates a tree with an identity root.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            nodes: vec![TransformNode {
+                parent: None,
+                local: AffineTransform::IDENTITY,
+            }],
+        }
+    }
+
+    /// Inserts a child transform node.
+    ///
+    /// # Errors
+    /// Returns [`PaintError`] if the parent id is invalid.
+    pub fn insert(
+        &mut self,
+        parent: TransformNodeId,
+        local: AffineTransform,
+    ) -> Result<TransformNodeId, PaintError> {
+        self.node(parent)?;
+        let id = TransformNodeId(u32::try_from(self.nodes.len()).map_err(|_| {
+            PaintError::Validation("transform tree exceeds u32 node capacity".into())
+        })?);
+        self.nodes.push(TransformNode {
+            parent: Some(parent),
+            local,
+        });
+        Ok(id)
+    }
+
+    /// Returns a node or structured error.
+    ///
+    /// # Errors
+    /// Returns [`PaintError::Validation`] when `id` is out of range.
+    pub fn node(&self, id: TransformNodeId) -> Result<TransformNode, PaintError> {
+        self.nodes
+            .get(id.index())
+            .copied()
+            .ok_or_else(|| PaintError::Validation(format!("invalid transform node {}", id.0)))
+    }
+
+    /// Composes transform from local user space to device/root space.
+    ///
+    /// # Errors
+    /// Returns an error if any id in the parent chain is invalid.
+    pub fn to_root(&self, mut id: TransformNodeId) -> Result<AffineTransform, PaintError> {
+        let mut chain = Vec::new();
+        loop {
+            let node = self.node(id)?;
+            chain.push(node.local);
+            let Some(parent) = node.parent else {
+                break;
+            };
+            if parent == id {
+                return Err(PaintError::Validation(
+                    "transform tree contains a self-cycle".into(),
+                ));
+            }
+            id = parent;
+        }
+        let mut world = AffineTransform::IDENTITY;
+        for local in chain.iter().rev() {
+            world = world.multiply(*local);
+        }
+        Ok(world)
+    }
+}
+
+/// Clip shape attached to a clip tree node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClipShape {
+    /// Axis-aligned rectangle in local paint space.
+    Rect(Rect),
+    /// Rounded rectangle. Present in the data model but not lowered until the
+    /// rasterizer supports analytic rounded clip paths.
+    RoundedRect {
+        /// Rectangle bounds.
+        rect: Rect,
+        /// Uniform corner radius in CSS pixels.
+        radius: f32,
+    },
+}
+
+/// Clip property node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipNode {
+    /// Parent clip node.
+    pub parent: Option<ClipNodeId>,
+    /// Transform node defining the coordinate space of `shape`.
+    pub transform: TransformNodeId,
+    /// Local clip shape.
+    pub shape: ClipShape,
+}
+
+/// Paint clip tree.
+#[derive(Debug, Clone)]
+pub struct ClipTree {
+    nodes: Vec<ClipNode>,
+}
+
+impl Default for ClipTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipTree {
+    /// Creates a tree with an effectively infinite root represented as no clip.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { nodes: vec![] }
+    }
+
+    /// Inserts a clip node. [`ClipNodeId::ROOT`] is invalid for this tree; use
+    /// `None` in [`DisplayItem`] for no clip.
+    ///
+    /// # Errors
+    /// Returns an error if the parent id is invalid or the tree overflows.
+    pub fn insert(
+        &mut self,
+        parent: Option<ClipNodeId>,
+        transform: TransformNodeId,
+        shape: ClipShape,
+    ) -> Result<ClipNodeId, PaintError> {
+        if let Some(parent) = parent {
+            self.node(parent)?;
+        }
+        let raw = u32::try_from(self.nodes.len())
+            .map_err(|_| PaintError::Validation("clip tree exceeds u32 node capacity".into()))?;
+        let id = ClipNodeId(raw);
+        self.nodes.push(ClipNode {
+            parent,
+            transform,
+            shape,
+        });
+        Ok(id)
+    }
+
+    /// Returns a clip node.
+    ///
+    /// # Errors
+    /// Returns an error when `id` is out of range.
+    pub fn node(&self, id: ClipNodeId) -> Result<ClipNode, PaintError> {
+        self.nodes
+            .get(id.index())
+            .copied()
+            .ok_or_else(|| PaintError::Validation(format!("invalid clip node {}", id.0)))
+    }
+
+    /// Ordered shapes from outermost ancestor to `id`.
+    ///
+    /// # Errors
+    /// Returns an error for invalid ids or cycles.
+    pub fn chain(&self, mut id: ClipNodeId) -> Result<Vec<ClipNode>, PaintError> {
+        let mut chain = Vec::new();
+        loop {
+            let node = self.node(id)?;
+            chain.push(node);
+            let Some(parent) = node.parent else {
+                break;
+            };
+            if parent == id {
+                return Err(PaintError::Validation(
+                    "clip tree contains a self-cycle".into(),
+                ));
+            }
+            id = parent;
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+}
+
+/// Filter effect currently represented by the effect tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FilterEffect {
+    /// No filter graph effect.
+    None,
+    /// Gaussian blur radius in CSS pixels. Modelled but rejected by lowering
+    /// until Tier C render-graph effects land.
+    Blur {
+        /// Gaussian standard deviation.
+        radius: f32,
+    },
+}
+
+/// Effect property node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectNode {
+    /// Parent effect node.
+    pub parent: Option<EffectNodeId>,
+    /// Local opacity multiplier in `[0, 1]`.
+    pub opacity: f32,
+    /// Filter effect applied by this node.
+    pub filter: FilterEffect,
+}
+
+/// Paint effect tree.
+#[derive(Debug, Clone)]
+pub struct EffectTree {
+    nodes: Vec<EffectNode>,
+}
+
+impl Default for EffectTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EffectTree {
+    /// Creates an identity opacity root.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            nodes: vec![EffectNode {
+                parent: None,
+                opacity: 1.0,
+                filter: FilterEffect::None,
+            }],
+        }
+    }
+
+    /// Inserts an effect child node.
+    ///
+    /// # Errors
+    /// Returns errors for invalid parent, invalid opacity, or capacity overflow.
+    pub fn insert(
+        &mut self,
+        parent: EffectNodeId,
+        opacity: f32,
+        filter: FilterEffect,
+    ) -> Result<EffectNodeId, PaintError> {
+        self.node(parent)?;
+        validate_opacity(opacity)?;
+        let id =
+            EffectNodeId(u32::try_from(self.nodes.len()).map_err(|_| {
+                PaintError::Validation("effect tree exceeds u32 node capacity".into())
+            })?);
+        self.nodes.push(EffectNode {
+            parent: Some(parent),
+            opacity,
+            filter,
+        });
+        Ok(id)
+    }
+
+    /// Returns an effect node.
+    ///
+    /// # Errors
+    /// Returns an error when `id` is out of range.
+    pub fn node(&self, id: EffectNodeId) -> Result<EffectNode, PaintError> {
+        self.nodes
+            .get(id.index())
+            .copied()
+            .ok_or_else(|| PaintError::Validation(format!("invalid effect node {}", id.0)))
+    }
+
+    /// Composes opacity through all ancestors.
+    ///
+    /// # Errors
+    /// Returns errors for invalid ids or invalid stored opacity.
+    pub fn opacity_to_root(&self, mut id: EffectNodeId) -> Result<f32, PaintError> {
+        let mut opacity = 1.0_f32;
+        loop {
+            let node = self.node(id)?;
+            validate_opacity(node.opacity)?;
+            opacity *= node.opacity;
+            let Some(parent) = node.parent else {
+                break;
+            };
+            if parent == id {
+                return Err(PaintError::Validation(
+                    "effect tree contains a self-cycle".into(),
+                ));
+            }
+            id = parent;
+        }
+        Ok(opacity)
+    }
+
+    /// Returns all filters from outermost ancestor to `id`.
+    ///
+    /// # Errors
+    /// Returns errors for invalid ids or cycles.
+    pub fn filters_to_root(&self, mut id: EffectNodeId) -> Result<Vec<FilterEffect>, PaintError> {
+        let mut chain = Vec::new();
+        loop {
+            let node = self.node(id)?;
+            chain.push(node.filter);
+            let Some(parent) = node.parent else {
+                break;
+            };
+            if parent == id {
+                return Err(PaintError::Validation(
+                    "effect tree contains a self-cycle".into(),
+                ));
+            }
+            id = parent;
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+}
+
+fn validate_opacity(opacity: f32) -> Result<(), PaintError> {
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err(PaintError::Validation(
+            "effect opacity must be finite and in [0, 1]".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Scroll property node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollNode {
+    /// Parent scroll node.
+    pub parent: Option<ScrollNodeId>,
+    /// Current scroll offset in CSS pixels.
+    pub offset: Point,
+}
+
+/// Paint scroll tree.
+#[derive(Debug, Clone)]
+pub struct ScrollTree {
+    nodes: Vec<ScrollNode>,
+}
+
+impl Default for ScrollTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScrollTree {
+    /// Creates a zero-offset root.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            nodes: vec![ScrollNode {
+                parent: None,
+                offset: Point { x: 0.0, y: 0.0 },
+            }],
+        }
+    }
+
+    /// Inserts a scroll child node.
+    ///
+    /// # Errors
+    /// Returns errors for invalid parent, non-finite offset, or capacity overflow.
+    pub fn insert(
+        &mut self,
+        parent: ScrollNodeId,
+        offset: Point,
+    ) -> Result<ScrollNodeId, PaintError> {
+        self.node(parent)?;
+        if !offset.x.is_finite() || !offset.y.is_finite() {
+            return Err(PaintError::Validation(
+                "scroll offset must be finite".into(),
+            ));
+        }
+        let id =
+            ScrollNodeId(u32::try_from(self.nodes.len()).map_err(|_| {
+                PaintError::Validation("scroll tree exceeds u32 node capacity".into())
+            })?);
+        self.nodes.push(ScrollNode {
+            parent: Some(parent),
+            offset,
+        });
+        Ok(id)
+    }
+
+    /// Returns a scroll node.
+    ///
+    /// # Errors
+    /// Returns an error when `id` is invalid.
+    pub fn node(&self, id: ScrollNodeId) -> Result<ScrollNode, PaintError> {
+        self.nodes
+            .get(id.index())
+            .copied()
+            .ok_or_else(|| PaintError::Validation(format!("invalid scroll node {}", id.0)))
+    }
+
+    /// Cumulative ancestor scroll offset.
+    ///
+    /// # Errors
+    /// Returns errors for invalid ids or cycles.
+    pub fn offset_to_root(&self, mut id: ScrollNodeId) -> Result<Point, PaintError> {
+        let mut x = 0.0_f32;
+        let mut y = 0.0_f32;
+        loop {
+            let node = self.node(id)?;
+            x += node.offset.x;
+            y += node.offset.y;
+            let Some(parent) = node.parent else {
+                break;
+            };
+            if parent == id {
+                return Err(PaintError::Validation(
+                    "scroll tree contains a self-cycle".into(),
+                ));
+            }
+            id = parent;
+        }
+        Ok(Point { x, y })
+    }
+
+    /// Scroll translation to apply to content (negative cumulative offset).
+    ///
+    /// Spec: CSS Overflow 3 §3 (scrolling box content origin movement).
+    ///
+    /// # Errors
+    /// Returns errors for invalid ids.
+    pub fn content_transform(&self, id: ScrollNodeId) -> Result<AffineTransform, PaintError> {
+        let offset = self.offset_to_root(id)?;
+        Ok(AffineTransform::translation(-offset.x, -offset.y))
+    }
+}
+
+/// Error type shared by property tree modules.
+use crate::PaintError;

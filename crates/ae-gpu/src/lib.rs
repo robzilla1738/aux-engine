@@ -1,0 +1,1095 @@
+//! Bare-metal, clean-room GPU hardware abstraction layer for Aux Engine.
+//!
+//! `ae-gpu` owns direct Metal 3/4 and Vulkan 1.3 backends. It does not use
+//! `wgpu`, `metal-rs`, `ash`, or any other external GPU wrapper crate. The safe
+//! API validates dimensions, ranges, binding slots, pipeline compatibility, and
+//! byte sizes before any untrusted or embedder-supplied workload reaches a GPU
+//! driver. Backend FFI is contained in this Tier 1 crate and audited by
+//! `security/unsafe-ledger.toml`.
+//!
+//! Spec: Aux Engine SPEC §13 (Direct Bare-Metal GPU HAL)
+
+use std::fmt;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal;
+#[cfg(target_os = "linux")]
+mod vulkan;
+
+/// Native GPU backend implementation requested by the embedder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackendKind {
+    /// Bare-metal Metal 3/4 backend (macOS Apple Silicon).
+    Metal,
+    /// Bare-metal Vulkan 1.3 backend (Linux).
+    Vulkan,
+}
+
+/// Pixel formats currently exposed by the portable HAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PixelFormat {
+    /// Four 8-bit normalized channels in red, green, blue, alpha byte order.
+    Rgba8Unorm,
+    /// Four 8-bit normalized channels with sRGB transfer encoding on RGB channels.
+    Rgba8UnormSrgb,
+    /// Four 8-bit normalized channels in blue, green, red, alpha byte order.
+    Bgra8Unorm,
+    /// Four IEEE-754 binary16 channels in red, green, blue, alpha order.
+    Rgba16Float,
+}
+
+impl PixelFormat {
+    /// Bytes occupied by one pixel.
+    #[must_use]
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgba8Unorm | Self::Rgba8UnormSrgb | Self::Bgra8Unorm => 4,
+            Self::Rgba16Float => 8,
+        }
+    }
+}
+
+/// Three-dimensional extent used for textures and compute dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Extent3d {
+    /// Width in pixels or threads.
+    pub width: u32,
+    /// Height in pixels or threads.
+    pub height: u32,
+    /// Depth in pixels or threads.
+    pub depth: u32,
+}
+
+impl Extent3d {
+    /// Creates a non-zero-extent value without validating it.
+    #[must_use]
+    pub const fn new(width: u32, height: u32, depth: u32) -> Self {
+        Self {
+            width,
+            height,
+            depth,
+        }
+    }
+}
+
+/// Buffer usage bitset consumed by backend validation and resource creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BufferUsage(u32);
+
+impl BufferUsage {
+    /// Storage buffer readable by shaders.
+    pub const STORAGE_READ: Self = Self(1 << 0);
+    /// Storage buffer writable by shaders.
+    pub const STORAGE_WRITE: Self = Self(1 << 1);
+    /// Uniform/constant buffer.
+    pub const UNIFORM: Self = Self(1 << 2);
+    /// Vertex shader input buffer.
+    pub const VERTEX: Self = Self(1 << 3);
+    /// CPU-to-GPU copy destination.
+    pub const COPY_DST: Self = Self(1 << 4);
+    /// GPU-to-CPU copy source.
+    pub const COPY_SRC: Self = Self(1 << 5);
+
+    /// Union of two usage bitsets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns true when all bits in `other` are present.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Raw portable bitset value.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+/// Texture usage bitset consumed by backend validation and resource creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextureUsage(u32);
+
+impl TextureUsage {
+    /// Texture can be sampled/read by shaders.
+    pub const SHADER_READ: Self = Self(1 << 0);
+    /// Texture can be written by compute shaders.
+    pub const SHADER_WRITE: Self = Self(1 << 1);
+    /// Texture can be a render-pass color attachment.
+    pub const RENDER_TARGET: Self = Self(1 << 2);
+    /// Texture can be read back by the CPU.
+    pub const COPY_SRC: Self = Self(1 << 3);
+    /// Texture can be written by the CPU.
+    pub const COPY_DST: Self = Self(1 << 4);
+
+    /// Union of two usage bitsets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns true when all bits in `other` are present.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Raw portable bitset value.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+/// Errors returned by validation, shader compilation, backend creation, or command execution.
+#[derive(Debug)]
+pub enum GpuError {
+    /// Requested backend is not compiled or not available on this host.
+    BackendUnavailable(&'static str),
+    /// GPU device or queue initialization failed.
+    DeviceCreation(String),
+    /// Clean-room shader compilation failed.
+    ShaderCompile(String),
+    /// Driver rejected shader library, function, or pipeline creation.
+    PipelineCreation(String),
+    /// Driver resource allocation failed.
+    ResourceCreation(String),
+    /// Safe-HAL prevalidation rejected an out-of-range or inconsistent request.
+    Validation(String),
+    /// GPU command execution or completion failed.
+    Command(String),
+    /// CPU-visible data access failed.
+    Readback(String),
+}
+
+impl fmt::Display for GpuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BackendUnavailable(msg) => write!(f, "GPU backend unavailable: {msg}"),
+            Self::DeviceCreation(msg) => write!(f, "GPU device creation failed: {msg}"),
+            Self::ShaderCompile(msg) => write!(f, "shader compilation failed: {msg}"),
+            Self::PipelineCreation(msg) => write!(f, "GPU pipeline creation failed: {msg}"),
+            Self::ResourceCreation(msg) => write!(f, "GPU resource creation failed: {msg}"),
+            Self::Validation(msg) => write!(f, "GPU validation failed: {msg}"),
+            Self::Command(msg) => write!(f, "GPU command execution failed: {msg}"),
+            Self::Readback(msg) => write!(f, "GPU readback failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuError {}
+
+fn validation(message: impl Into<String>) -> GpuError {
+    GpuError::Validation(message.into())
+}
+
+fn checked_buffer_range(len: usize, offset: usize, byte_len: usize) -> Result<(), GpuError> {
+    let end = offset
+        .checked_add(byte_len)
+        .ok_or_else(|| validation("buffer byte range overflows usize"))?;
+    if end > len {
+        return Err(validation(format!(
+            "buffer range {offset}..{end} exceeds allocation length {len}"
+        )));
+    }
+    Ok(())
+}
+
+fn checked_texture_size(size: Extent3d, format: PixelFormat) -> Result<usize, GpuError> {
+    if size.width == 0 || size.height == 0 || size.depth == 0 {
+        return Err(validation("texture dimensions must be non-zero"));
+    }
+    let pixels = usize::try_from(size.width)
+        .ok()
+        .and_then(|w| {
+            usize::try_from(size.height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
+        .and_then(|wh| {
+            usize::try_from(size.depth)
+                .ok()
+                .and_then(|d| wh.checked_mul(d))
+        })
+        .ok_or_else(|| validation("texture pixel count overflows usize"))?;
+    pixels
+        .checked_mul(format.bytes_per_pixel())
+        .ok_or_else(|| validation("texture byte size overflows usize"))
+}
+
+fn validate_extent(size: Extent3d, label: &str) -> Result<(), GpuError> {
+    if size.width == 0 || size.height == 0 || size.depth == 0 {
+        return Err(validation(format!("{label} dimensions must be non-zero")));
+    }
+    Ok(())
+}
+
+/// Shader stage pair used to configure a render pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderEntryPoints<'a> {
+    /// Vertex entry-point function name.
+    pub vertex: &'a str,
+    /// Fragment entry-point function name.
+    pub fragment: &'a str,
+}
+
+/// Primitive topology for render draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimitiveTopology {
+    /// Independent triangles.
+    TriangleList,
+    /// Triangle strip topology.
+    TriangleStrip,
+}
+
+/// Draw parameters encoded into a render pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawCommand {
+    /// Primitive topology.
+    pub topology: PrimitiveTopology,
+    /// First vertex index supplied to the vertex shader.
+    pub first_vertex: u32,
+    /// Number of vertices per instance.
+    pub vertex_count: u32,
+    /// Number of instances.
+    pub instance_count: u32,
+}
+
+/// CPU-visible byte range binding of a GPU buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct BufferBinding<'a> {
+    /// Bound buffer.
+    pub buffer: &'a Buffer,
+    /// Byte offset inside the buffer.
+    pub offset: usize,
+    /// Backend shader binding slot.
+    pub index: u32,
+}
+
+/// Synchronous compute dispatch request.
+#[derive(Debug, Clone, Copy)]
+pub struct ComputeDispatch<'a> {
+    /// Pipeline to execute.
+    pub pipeline: &'a ComputePipeline,
+    /// Ordered buffer bindings.
+    pub bindings: &'a [BufferBinding<'a>],
+    /// Total thread grid.
+    pub threads: Extent3d,
+    /// Threads in one workgroup.
+    pub threads_per_workgroup: Extent3d,
+}
+
+/// Synchronous single-draw render-pass request.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderPassDesc<'a> {
+    /// Pipeline to execute.
+    pub pipeline: &'a RenderPipeline,
+    /// Color attachment target.
+    pub target: &'a Texture,
+    /// `Some` clears to linear color channels in `[0, 1]`; `None` loads existing contents.
+    pub clear_color: Option<[f64; 4]>,
+    /// Ordered vertex-stage buffer bindings.
+    pub vertex_buffers: &'a [BufferBinding<'a>],
+    /// Draw parameters.
+    pub draw: DrawCommand,
+}
+
+#[derive(Debug)]
+enum DeviceInner {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::MetalDevice),
+    #[cfg(target_os = "linux")]
+    Vulkan(vulkan::VulkanDevice),
+}
+
+#[derive(Debug)]
+enum ShaderLibraryInner {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::MetalLibrary),
+    #[cfg(target_os = "linux")]
+    Vulkan(vulkan::VulkanShaderModule),
+}
+
+#[derive(Debug)]
+enum ComputePipelineInner {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::MetalComputePipeline),
+    #[cfg(target_os = "linux")]
+    Vulkan(vulkan::VulkanComputePipeline),
+}
+
+#[derive(Debug)]
+enum RenderPipelineInner {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::MetalRenderPipeline),
+    #[cfg(target_os = "linux")]
+    Vulkan(vulkan::VulkanRenderPipeline),
+}
+
+#[derive(Debug)]
+enum BufferInner {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::MetalBuffer),
+    #[cfg(target_os = "linux")]
+    Vulkan(vulkan::VulkanBuffer),
+}
+
+#[derive(Debug)]
+enum TextureInner {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::MetalTexture),
+    #[cfg(target_os = "linux")]
+    Vulkan(vulkan::VulkanTexture),
+}
+
+/// Logical GPU device and submission queue.
+#[derive(Debug)]
+pub struct Device {
+    backend: BackendKind,
+    inner: DeviceInner,
+}
+
+/// Compiled backend shader library/module produced by `ae-shader`.
+#[derive(Debug)]
+pub struct ShaderLibrary {
+    inner: ShaderLibraryInner,
+}
+
+/// Linked compute pipeline.
+#[derive(Debug)]
+pub struct ComputePipeline {
+    inner: ComputePipelineInner,
+}
+
+/// Linked render pipeline.
+#[derive(Debug)]
+pub struct RenderPipeline {
+    inner: RenderPipelineInner,
+    color_format: PixelFormat,
+}
+
+/// GPU buffer allocation.
+#[derive(Debug)]
+pub struct Buffer {
+    inner: BufferInner,
+    len: usize,
+    usage: BufferUsage,
+}
+
+/// GPU texture allocation.
+#[derive(Debug)]
+pub struct Texture {
+    inner: TextureInner,
+    size: Extent3d,
+    format: PixelFormat,
+    usage: TextureUsage,
+}
+
+impl Device {
+    /// Creates a device and command queue for the requested native backend.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::BackendUnavailable`] when the host/target lacks the backend and
+    /// [`GpuError::DeviceCreation`] when driver initialization fails.
+    pub fn new(backend: BackendKind) -> Result<Self, GpuError> {
+        match backend {
+            BackendKind::Metal => {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    metal::MetalDevice::new().map(|inner| Self {
+                        backend,
+                        inner: DeviceInner::Metal(inner),
+                    })
+                }
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                {
+                    return Err(GpuError::BackendUnavailable(
+                        "Metal requires macOS on arm64 Apple Silicon",
+                    ));
+                }
+            }
+            BackendKind::Vulkan => {
+                #[cfg(target_os = "linux")]
+                {
+                    return vulkan::VulkanDevice::new().map(|inner| Self {
+                        backend,
+                        inner: DeviceInner::Vulkan(inner),
+                    });
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(GpuError::BackendUnavailable(
+                        "Vulkan 1.3 backend is implemented for Linux targets",
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Creates the preferred platform backend (Metal on macOS, Vulkan on Linux).
+    ///
+    /// # Errors
+    /// Returns backend initialization errors from [`Device::new`].
+    pub fn new_preferred() -> Result<Self, GpuError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            Self::new(BackendKind::Metal)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::new(BackendKind::Vulkan)
+        }
+        #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
+        {
+            Err(GpuError::BackendUnavailable(
+                "no owned bare-metal backend exists for this target yet",
+            ))
+        }
+    }
+
+    /// Backend in use by this device.
+    #[must_use]
+    pub const fn backend(&self) -> BackendKind {
+        self.backend
+    }
+
+    /// Compiles WGSL through clean-room `ae-shader` and creates the backend shader module.
+    ///
+    /// # Errors
+    /// Returns shader diagnostics or backend driver compilation errors.
+    pub fn compile_wgsl(&self, source: &str) -> Result<ShaderLibrary, GpuError> {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            DeviceInner::Metal(device) => {
+                let msl = ae_shader::compile_wgsl_to_msl(source)
+                    .map_err(|err| GpuError::ShaderCompile(err.to_string()))?;
+                device.create_library(&msl).map(|inner| ShaderLibrary {
+                    inner: ShaderLibraryInner::Metal(inner),
+                })
+            }
+            #[cfg(target_os = "linux")]
+            DeviceInner::Vulkan(device) => {
+                let spirv = ae_shader::compile_wgsl_to_spirv(source)
+                    .map_err(|err| GpuError::ShaderCompile(err.to_string()))?;
+                device
+                    .create_shader_module(&spirv)
+                    .map(|inner| ShaderLibrary {
+                        inner: ShaderLibraryInner::Vulkan(inner),
+                    })
+            }
+        }
+    }
+
+    /// Compiles GLSL ES 3.00 through clean-room `ae-shader` and creates the backend module.
+    ///
+    /// # Errors
+    /// Returns shader diagnostics or backend driver compilation errors.
+    pub fn compile_glsl(
+        &self,
+        source: &str,
+        stage: ae_shader::ShaderStage,
+    ) -> Result<ShaderLibrary, GpuError> {
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            DeviceInner::Metal(device) => {
+                let msl = ae_shader::compile_glsl_to_msl(source, stage)
+                    .map_err(|err| GpuError::ShaderCompile(err.to_string()))?;
+                device.create_library(&msl).map(|inner| ShaderLibrary {
+                    inner: ShaderLibraryInner::Metal(inner),
+                })
+            }
+            #[cfg(target_os = "linux")]
+            DeviceInner::Vulkan(device) => {
+                let spirv = ae_shader::compile_glsl_to_spirv(source, stage)
+                    .map_err(|err| GpuError::ShaderCompile(err.to_string()))?;
+                device
+                    .create_shader_module(&spirv)
+                    .map(|inner| ShaderLibrary {
+                        inner: ShaderLibraryInner::Vulkan(inner),
+                    })
+            }
+        }
+    }
+
+    /// Creates a compute pipeline for `entry_point` in `library`.
+    ///
+    /// # Errors
+    /// Returns validation or driver pipeline errors.
+    pub fn create_compute_pipeline(
+        &self,
+        library: &ShaderLibrary,
+        entry_point: &str,
+    ) -> Result<ComputePipeline, GpuError> {
+        validate_identifier(entry_point, "compute entry point")?;
+        match (&self.inner, &library.inner) {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (DeviceInner::Metal(device), ShaderLibraryInner::Metal(library)) => device
+                .create_compute_pipeline(library, entry_point)
+                .map(|inner| ComputePipeline {
+                    inner: ComputePipelineInner::Metal(inner),
+                }),
+            #[cfg(target_os = "linux")]
+            (DeviceInner::Vulkan(device), ShaderLibraryInner::Vulkan(library)) => device
+                .create_compute_pipeline(library, entry_point)
+                .map(|inner| ComputePipeline {
+                    inner: ComputePipelineInner::Vulkan(inner),
+                }),
+            #[allow(unreachable_patterns)]
+            _ => Err(validation(
+                "shader library backend does not match device backend",
+            )),
+        }
+    }
+
+    /// Creates a render pipeline for `entry_points` and one color attachment format.
+    ///
+    /// # Errors
+    /// Returns validation or driver pipeline errors.
+    pub fn create_render_pipeline(
+        &self,
+        library: &ShaderLibrary,
+        entry_points: RenderEntryPoints<'_>,
+        color_format: PixelFormat,
+    ) -> Result<RenderPipeline, GpuError> {
+        validate_identifier(entry_points.vertex, "vertex entry point")?;
+        validate_identifier(entry_points.fragment, "fragment entry point")?;
+        match (&self.inner, &library.inner) {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (DeviceInner::Metal(device), ShaderLibraryInner::Metal(library)) => device
+                .create_render_pipeline(library, entry_points, color_format)
+                .map(|inner| RenderPipeline {
+                    inner: RenderPipelineInner::Metal(inner),
+                    color_format,
+                }),
+            #[cfg(target_os = "linux")]
+            (DeviceInner::Vulkan(device), ShaderLibraryInner::Vulkan(library)) => device
+                .create_render_pipeline(library, entry_points, color_format)
+                .map(|inner| RenderPipeline {
+                    inner: RenderPipelineInner::Vulkan(inner),
+                    color_format,
+                }),
+            #[allow(unreachable_patterns)]
+            _ => Err(validation(
+                "shader library backend does not match device backend",
+            )),
+        }
+    }
+
+    /// Allocates a zero-initialized GPU buffer.
+    ///
+    /// # Errors
+    /// Returns validation or backend allocation errors.
+    pub fn create_buffer(&self, len: usize, usage: BufferUsage) -> Result<Buffer, GpuError> {
+        validate_buffer_len(len, usage)?;
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            DeviceInner::Metal(device) => device.create_buffer(len).map(|inner| Buffer {
+                inner: BufferInner::Metal(inner),
+                len,
+                usage,
+            }),
+            #[cfg(target_os = "linux")]
+            DeviceInner::Vulkan(device) => device.create_buffer(len, usage).map(|inner| Buffer {
+                inner: BufferInner::Vulkan(inner),
+                len,
+                usage,
+            }),
+        }
+    }
+
+    /// Allocates a GPU buffer initialized with `data`.
+    ///
+    /// # Errors
+    /// Returns validation or backend allocation errors.
+    pub fn create_buffer_with_data(
+        &self,
+        data: &[u8],
+        usage: BufferUsage,
+    ) -> Result<Buffer, GpuError> {
+        validate_buffer_len(data.len(), usage)?;
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            DeviceInner::Metal(device) => {
+                device.create_buffer_with_data(data).map(|inner| Buffer {
+                    inner: BufferInner::Metal(inner),
+                    len: data.len(),
+                    usage,
+                })
+            }
+            #[cfg(target_os = "linux")]
+            DeviceInner::Vulkan(device) => {
+                device
+                    .create_buffer_with_data(data, usage)
+                    .map(|inner| Buffer {
+                        inner: BufferInner::Vulkan(inner),
+                        len: data.len(),
+                        usage,
+                    })
+            }
+        }
+    }
+
+    /// Allocates a texture.
+    ///
+    /// # Errors
+    /// Returns validation or backend allocation errors.
+    pub fn create_texture(
+        &self,
+        size: Extent3d,
+        format: PixelFormat,
+        usage: TextureUsage,
+    ) -> Result<Texture, GpuError> {
+        let _byte_len = checked_texture_size(size, format)?;
+        if usage.bits() == 0 {
+            return Err(validation("texture usage must not be empty"));
+        }
+        if size.depth != 1 {
+            return Err(validation(
+                "the initial portable HAL exposes 2D textures only",
+            ));
+        }
+        match &self.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            DeviceInner::Metal(device) => {
+                device
+                    .create_texture(size, format, usage)
+                    .map(|inner| Texture {
+                        inner: TextureInner::Metal(inner),
+                        size,
+                        format,
+                        usage,
+                    })
+            }
+            #[cfg(target_os = "linux")]
+            DeviceInner::Vulkan(device) => {
+                device
+                    .create_texture(size, format, usage)
+                    .map(|inner| Texture {
+                        inner: TextureInner::Vulkan(inner),
+                        size,
+                        format,
+                        usage,
+                    })
+            }
+        }
+    }
+
+    /// Copies bytes into a CPU-visible GPU buffer after validating the range.
+    ///
+    /// # Errors
+    /// Returns validation or backend memory errors.
+    pub fn write_buffer(
+        &self,
+        buffer: &mut Buffer,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), GpuError> {
+        checked_buffer_range(buffer.len, offset, data.len())?;
+        if !buffer.usage.contains(BufferUsage::COPY_DST)
+            && !buffer.usage.contains(BufferUsage::UNIFORM)
+            && !buffer.usage.contains(BufferUsage::STORAGE_READ)
+        {
+            return Err(validation(
+                "buffer usage does not permit host initialization/writes",
+            ));
+        }
+        match &mut buffer.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BufferInner::Metal(inner) => inner.write(offset, data),
+            #[cfg(target_os = "linux")]
+            BufferInner::Vulkan(inner) => inner.write(offset, data),
+        }
+    }
+
+    /// Reads bytes from a GPU buffer after validating the range.
+    ///
+    /// # Errors
+    /// Returns validation or backend memory errors.
+    pub fn read_buffer(
+        &self,
+        buffer: &Buffer,
+        offset: usize,
+        len: usize,
+    ) -> Result<Vec<u8>, GpuError> {
+        checked_buffer_range(buffer.len, offset, len)?;
+        match &buffer.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BufferInner::Metal(inner) => inner.read(offset, len),
+            #[cfg(target_os = "linux")]
+            BufferInner::Vulkan(inner) => inner.read(offset, len),
+        }
+    }
+
+    /// Executes one synchronous compute pass and waits for completion.
+    ///
+    /// # Errors
+    /// Returns validation or backend command errors.
+    pub fn execute_compute(&self, dispatch: ComputeDispatch<'_>) -> Result<(), GpuError> {
+        validate_extent(dispatch.threads, "compute grid")?;
+        validate_extent(dispatch.threads_per_workgroup, "compute workgroup")?;
+        validate_bindings(dispatch.bindings, 30)?;
+        match (&self.inner, &dispatch.pipeline.inner) {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (DeviceInner::Metal(device), ComputePipelineInner::Metal(pipeline)) => {
+                device.execute_compute(pipeline, dispatch)
+            }
+            #[cfg(target_os = "linux")]
+            (DeviceInner::Vulkan(device), ComputePipelineInner::Vulkan(pipeline)) => {
+                device.execute_compute(pipeline, dispatch)
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(validation(
+                "compute pipeline backend does not match device backend",
+            )),
+        }
+    }
+
+    /// Executes one synchronous single-draw render pass and waits for completion.
+    ///
+    /// # Errors
+    /// Returns validation or backend command errors.
+    pub fn execute_render_pass(&self, pass: RenderPassDesc<'_>) -> Result<(), GpuError> {
+        if pass.draw.vertex_count == 0 || pass.draw.instance_count == 0 {
+            return Err(validation(
+                "draw vertex_count and instance_count must be non-zero",
+            ));
+        }
+        if !pass.target.usage.contains(TextureUsage::RENDER_TARGET) {
+            return Err(validation(
+                "render target texture lacks RENDER_TARGET usage",
+            ));
+        }
+        if pass.target.format != pass.pipeline.color_format {
+            return Err(validation(
+                "render target pixel format does not match pipeline color format",
+            ));
+        }
+        if let Some(clear_color) = pass.clear_color {
+            for channel in clear_color {
+                if !channel.is_finite() || !(0.0..=1.0).contains(&channel) {
+                    return Err(validation(
+                        "clear color channels must be finite values in [0, 1]",
+                    ));
+                }
+            }
+        }
+        validate_bindings(pass.vertex_buffers, 30)?;
+        match (&self.inner, &pass.pipeline.inner, &pass.target.inner) {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            (
+                DeviceInner::Metal(device),
+                RenderPipelineInner::Metal(pipeline),
+                TextureInner::Metal(target),
+            ) => device.execute_render_pass(pipeline, target, pass),
+            #[cfg(target_os = "linux")]
+            (
+                DeviceInner::Vulkan(device),
+                RenderPipelineInner::Vulkan(pipeline),
+                TextureInner::Vulkan(target),
+            ) => device.execute_render_pass(pipeline, target, pass),
+            #[allow(unreachable_patterns)]
+            _ => Err(validation(
+                "render pipeline, target, and device backends do not match",
+            )),
+        }
+    }
+
+    /// Writes tightly packed row-major CPU bytes into an existing texture.
+    ///
+    /// # Errors
+    /// Returns validation or backend upload errors.
+    pub fn write_texture(&self, texture: &mut Texture, data: &[u8]) -> Result<(), GpuError> {
+        if !texture.usage.contains(TextureUsage::COPY_DST) {
+            return Err(validation("texture lacks COPY_DST usage"));
+        }
+        let expected = checked_texture_size(texture.size, texture.format)?;
+        if data.len() != expected {
+            return Err(validation(format!(
+                "texture upload byte length {} does not match expected {expected}",
+                data.len()
+            )));
+        }
+        match &mut texture.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            TextureInner::Metal(inner) => inner.write(texture.size, texture.format, data),
+            #[cfg(target_os = "linux")]
+            TextureInner::Vulkan(inner) => inner.write(texture.size, texture.format, data),
+        }
+    }
+
+    /// Reads a texture into tightly packed CPU bytes in row-major order.
+    ///
+    /// # Errors
+    /// Returns validation or backend readback errors.
+    pub fn read_texture(&self, texture: &Texture) -> Result<Vec<u8>, GpuError> {
+        if !texture.usage.contains(TextureUsage::COPY_SRC) {
+            return Err(validation("texture lacks COPY_SRC usage"));
+        }
+        match &texture.inner {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            TextureInner::Metal(inner) => inner.read(texture.size, texture.format),
+            #[cfg(target_os = "linux")]
+            TextureInner::Vulkan(inner) => inner.read(texture.size, texture.format),
+        }
+    }
+}
+
+impl Buffer {
+    /// Allocation length in bytes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns true if the allocation length is zero.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Usage flags requested at allocation time.
+    #[must_use]
+    pub const fn usage(&self) -> BufferUsage {
+        self.usage
+    }
+}
+
+impl Texture {
+    /// Texture dimensions.
+    #[must_use]
+    pub const fn size(&self) -> Extent3d {
+        self.size
+    }
+
+    /// Texture pixel format.
+    #[must_use]
+    pub const fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// Usage flags requested at allocation time.
+    #[must_use]
+    pub const fn usage(&self) -> TextureUsage {
+        self.usage
+    }
+}
+
+fn validate_buffer_len(len: usize, usage: BufferUsage) -> Result<(), GpuError> {
+    if len == 0 {
+        return Err(validation("buffer length must be non-zero"));
+    }
+    if usage.bits() == 0 {
+        return Err(validation("buffer usage must not be empty"));
+    }
+    Ok(())
+}
+
+fn validate_identifier(text: &str, label: &str) -> Result<(), GpuError> {
+    if text.is_empty() || text.len() > 256 {
+        return Err(validation(format!("{label} must be 1..=256 bytes long")));
+    }
+    if text.bytes().any(|b| b == 0) {
+        return Err(validation(format!("{label} contains NUL")));
+    }
+    Ok(())
+}
+
+fn validate_bindings(bindings: &[BufferBinding<'_>], max_index: u32) -> Result<(), GpuError> {
+    for binding in bindings {
+        if binding.index > max_index {
+            return Err(validation(format!(
+                "buffer binding index {} exceeds backend limit {max_index}",
+                binding.index
+            )));
+        }
+        if binding.offset >= binding.buffer.len && binding.buffer.len != 0 {
+            return Err(validation(format!(
+                "buffer binding offset {} is outside allocation length {}",
+                binding.offset, binding.buffer.len
+            )));
+        }
+    }
+    let mut indices = std::collections::BTreeSet::new();
+    for binding in bindings {
+        if !indices.insert(binding.index) {
+            return Err(validation(format!(
+                "duplicate buffer binding index {}",
+                binding.index
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COPY_WGSL: &str = r"
+        @group(0) @binding(0) var<storage, read> input_data: array<u32>;
+        @group(0) @binding(1) var<storage, read_write> output_data: array<u32>;
+
+        @compute @workgroup_size(1, 1, 1)
+        fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+            output_data[gid.x] = input_data[gid.x] * 2u + 1u;
+        }
+    ";
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    const TRIANGLE_WGSL: &str = r"
+        struct VertexOut {
+            @builtin(position) position: vec4<f32>,
+            @location(0) color: vec4<f32>,
+        };
+
+        @vertex
+        fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
+            var x: f32 = -1.0;
+            var y: f32 = -1.0;
+            if (vertex_index == 1u) {
+                x = 3.0;
+            }
+            if (vertex_index == 2u) {
+                y = 3.0;
+            }
+            return VertexOut(vec4<f32>(x, y, 0.0, 1.0), vec4<f32>(1.0, 0.0, 0.25, 1.0));
+        }
+
+        @fragment
+        fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
+            return input.color;
+        }
+    ";
+
+    #[test]
+    fn portable_validation_rejects_invalid_ranges() {
+        assert!(checked_buffer_range(8, 7, 2).is_err());
+        assert!(checked_buffer_range(8, usize::MAX, 1).is_err());
+        assert!(checked_texture_size(Extent3d::new(0, 1, 1), PixelFormat::Rgba8Unorm).is_err());
+        assert!(validate_identifier("bad\0name", "entry").is_err());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_compute_executes_clean_room_shader() -> Result<(), GpuError> {
+        let device = Device::new(BackendKind::Metal)?;
+        let library = device.compile_wgsl(COPY_WGSL)?;
+        let pipeline = device.create_compute_pipeline(&library, "cs_main")?;
+        let input_words = [3_u32, 5, 8, 13];
+        let mut input = Vec::with_capacity(input_words.len() * 4);
+        for word in input_words {
+            input.extend_from_slice(&word.to_le_bytes());
+        }
+        let input_buffer = device.create_buffer_with_data(
+            &input,
+            BufferUsage::STORAGE_READ.union(BufferUsage::COPY_DST),
+        )?;
+        let output_buffer = device.create_buffer(
+            input.len(),
+            BufferUsage::STORAGE_WRITE.union(BufferUsage::COPY_SRC),
+        )?;
+        let bindings = [
+            BufferBinding {
+                buffer: &input_buffer,
+                offset: 0,
+                index: 0,
+            },
+            BufferBinding {
+                buffer: &output_buffer,
+                offset: 0,
+                index: 1,
+            },
+        ];
+        device.execute_compute(ComputeDispatch {
+            pipeline: &pipeline,
+            bindings: &bindings,
+            threads: Extent3d::new(4, 1, 1),
+            threads_per_workgroup: Extent3d::new(1, 1, 1),
+        })?;
+        let bytes = device.read_buffer(&output_buffer, 0, input.len())?;
+        let mut actual = Vec::new();
+        for chunk in bytes.as_chunks::<4>().0 {
+            actual.push(u32::from_le_bytes(*chunk));
+        }
+        assert_eq!(actual, vec![7, 11, 17, 27]);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_render_pass_draws_and_reads_pixels() -> Result<(), GpuError> {
+        let device = Device::new(BackendKind::Metal)?;
+        let library = device.compile_wgsl(TRIANGLE_WGSL)?;
+        let pipeline = device.create_render_pipeline(
+            &library,
+            RenderEntryPoints {
+                vertex: "vs_main",
+                fragment: "fs_main",
+            },
+            PixelFormat::Rgba8Unorm,
+        )?;
+        let usage = TextureUsage::RENDER_TARGET.union(TextureUsage::COPY_SRC);
+        let target =
+            device.create_texture(Extent3d::new(8, 8, 1), PixelFormat::Rgba8Unorm, usage)?;
+        device.execute_render_pass(RenderPassDesc {
+            pipeline: &pipeline,
+            target: &target,
+            clear_color: Some([0.0, 1.0, 0.0, 1.0]),
+            vertex_buffers: &[],
+            draw: DrawCommand {
+                topology: PrimitiveTopology::TriangleList,
+                first_vertex: 0,
+                vertex_count: 3,
+                instance_count: 1,
+            },
+        })?;
+        let pixels = device.read_texture(&target)?;
+        assert_eq!(pixels.len(), 8 * 8 * 4);
+        let center = 4 * 8 * 4 + 4 * 4;
+        assert_eq!(
+            &pixels[center..center + 4],
+            &[255, 0, 64, 255],
+            "fullscreen triangle center pixel must be shaded red/blue"
+        );
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_compiles_stage_in_wrapped_vertex_inputs() -> Result<(), GpuError> {
+        let source = r"
+            struct VertexOut {
+                @builtin(position) position: vec4<f32>,
+                @location(0) color: vec4<f32>,
+            };
+            @vertex
+            fn vs_main(@location(0) position: vec2<f32>, @location(1) color: vec4<f32>) -> VertexOut {
+                return VertexOut(vec4<f32>(position, 0.0, 1.0), color);
+            }
+            @fragment
+            fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
+                return input.color;
+            }
+        ";
+        let device = Device::new(BackendKind::Metal)?;
+        let _library = device.compile_wgsl(source)?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_compiles_stage_in_wrapped_fragment_inputs() -> Result<(), GpuError> {
+        let source = r"
+            @fragment
+            fn fs_main(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {
+                return color;
+            }
+        ";
+        let device = Device::new(BackendKind::Metal)?;
+        let _library = device.compile_wgsl(source)?;
+        Ok(())
+    }
+}

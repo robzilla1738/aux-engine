@@ -7,6 +7,13 @@ name = "ae-base"
 version = "0.1.0"
 
 [[package]]
+name = "ae-gpu"
+version = "0.1.0"
+dependencies = [
+ "ae-shader",
+]
+
+[[package]]
 name = "ae-ipc"
 version = "0.1.0"
 dependencies = [
@@ -29,6 +36,22 @@ dependencies = [
  "ae-ipc",
  "ae-ipc-schema",
  "ae-sandbox",
+]
+
+[[package]]
+name = "ae-paint"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-raster",
+]
+
+[[package]]
+name = "ae-raster"
+version = "0.1.0"
+dependencies = [
+ "ae-gpu",
+ "ae-shader",
 ]
 
 [[package]]

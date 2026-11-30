@@ -27,6 +27,7 @@ struct MslEmitter<'a> {
     struct_names: HashSet<&'a str>,
     globals_by_name: HashMap<&'a str, &'a GlobalVar>,
     fn_globals: HashMap<&'a str, Vec<&'a str>>,
+    stage_in_substitutions: HashMap<String, String>,
     out: String,
 }
 
@@ -44,6 +45,7 @@ impl<'a> MslEmitter<'a> {
             struct_names,
             globals_by_name,
             fn_globals,
+            stage_in_substitutions: HashMap::new(),
             out: String::with_capacity(2048),
         }
     }
@@ -85,6 +87,38 @@ impl<'a> MslEmitter<'a> {
     }
 
     fn emit_function(&mut self, func: &Function) {
+        self.stage_in_substitutions.clear();
+        let stage_inputs = stage_in_inputs(func);
+        if !stage_inputs.is_empty() {
+            let wrapper_name = stage_in_wrapper_name(func);
+            let _ = writeln!(self.out, "struct {wrapper_name} {{");
+            for param in &stage_inputs {
+                let ty_str = msl_type(&param.ty);
+                if let Some(IoBinding::Location {
+                    index,
+                    interpolation,
+                }) = param.binding
+                {
+                    let attr = if func.stage == Some(ShaderStage::Vertex) {
+                        format!("[[attribute({index})]]")
+                    } else {
+                        let interp = match interpolation {
+                            Some(Interpolation::Flat) => " [[flat]]",
+                            Some(Interpolation::Linear) => " [[center_no_perspective]]",
+                            Some(Interpolation::Perspective) | None => "",
+                        };
+                        format!("[[user(loc{index})]]{interp}")
+                    };
+                    let _ = writeln!(self.out, "    {ty_str} {} {attr};", param.name);
+                }
+            }
+            self.out.push_str("};\n\n");
+            for param in &stage_inputs {
+                self.stage_in_substitutions
+                    .insert(param.name.clone(), format!("__ae_stage_in.{}", param.name));
+            }
+        }
+
         let stage_kw = match func.stage {
             Some(ShaderStage::Vertex) => "vertex ",
             Some(ShaderStage::Fragment) => "fragment ",
@@ -95,7 +129,16 @@ impl<'a> MslEmitter<'a> {
         let _ = write!(self.out, "{stage_kw}{ret_ty} {}(", func.name);
 
         let mut param_parts = Vec::new();
+        if !stage_inputs.is_empty() {
+            param_parts.push(format!(
+                "{} __ae_stage_in [[stage_in]]",
+                stage_in_wrapper_name(func)
+            ));
+        }
         for p in &func.params {
+            if stage_inputs.iter().any(|input| input.name == p.name) {
+                continue;
+            }
             let ty_str = msl_type(&p.ty);
             let attr = match (func.stage, p.binding) {
                 (Some(ShaderStage::Fragment), None) if matches!(p.ty, Type::Struct(_)) => {
@@ -277,7 +320,13 @@ impl<'a> MslEmitter<'a> {
             Expr::FloatLit(v) => {
                 let _ = write!(self.out, "{}f", format_f32(*v));
             }
-            Expr::Ident(name) => self.out.push_str(name),
+            Expr::Ident(name) => {
+                if let Some(substitution) = self.stage_in_substitutions.get(name) {
+                    self.out.push_str(substitution);
+                } else {
+                    self.out.push_str(name);
+                }
+            }
             Expr::Unary { op, expr: inner } => {
                 let sym = match op {
                     UnaryOp::Neg => "-",
@@ -412,6 +461,23 @@ impl<'a> MslEmitter<'a> {
         }
         self.out.push(')');
     }
+}
+
+fn stage_in_inputs(func: &Function) -> Vec<&crate::ir::Param> {
+    if !matches!(
+        func.stage,
+        Some(ShaderStage::Vertex | ShaderStage::Fragment)
+    ) {
+        return Vec::new();
+    }
+    func.params
+        .iter()
+        .filter(|param| matches!(param.binding, Some(IoBinding::Location { .. })))
+        .collect()
+}
+
+fn stage_in_wrapper_name(func: &Function) -> String {
+    format!("__AeStageIn_{}", func.name)
 }
 
 fn msl_scalar(s: ScalarType) -> &'static str {

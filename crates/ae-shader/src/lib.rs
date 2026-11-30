@@ -216,7 +216,8 @@ mod tests {
 
         let frag_msl = compile_glsl_to_msl(SAMPLE_GLSL_FRAG, ShaderStage::Fragment)?;
         assert!(frag_msl.contains("fragment float4 fs_main("));
-        assert!(frag_msl.contains("u_tex_tex.sample(u_tex_sampler, v_uv)"));
+        assert!(frag_msl.contains("u_tex_tex.sample(u_tex_sampler, __ae_stage_in.v_uv)"));
+        assert!(frag_msl.contains("__AeStageIn_fs_main __ae_stage_in [[stage_in]]"));
 
         let frag_spv = compile_glsl_to_spirv(SAMPLE_GLSL_FRAG, ShaderStage::Fragment)?;
         let frag_summary = validate_spirv(&frag_spv).map_err(|e| {
@@ -226,6 +227,35 @@ mod tests {
             ))
         })?;
         assert_eq!(frag_summary.entry_points, vec!["fs_main"]);
+        Ok(())
+    }
+
+    #[test]
+    fn vertex_location_inputs_are_wrapped_in_metal_stage_in_struct() -> Result<(), ShaderError> {
+        let source = r"
+            struct VertexOut {
+                @builtin(position) position: vec4<f32>,
+                @location(0) color: vec4<f32>,
+            };
+
+            @vertex
+            fn vs_main(@location(0) position: vec2<f32>, @location(1) color: vec4<f32>) -> VertexOut {
+                return VertexOut(vec4<f32>(position, 0.0, 1.0), color);
+            }
+
+            @fragment
+            fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
+                return input.color;
+            }
+        ";
+        let msl = compile_wgsl_to_msl(source)?;
+        assert!(msl.contains("struct __AeStageIn_vs_main"));
+        assert!(msl.contains("float2 position [[attribute(0)]];"));
+        assert!(msl.contains("float4 color [[attribute(1)]];"));
+        assert!(msl.contains("__AeStageIn_vs_main __ae_stage_in [[stage_in]]"));
+        assert!(msl.contains("__ae_stage_in.position"));
+        assert!(msl.contains("__ae_stage_in.color"));
+        assert!(!msl.contains("float2 position [[attribute(0)]],"));
         Ok(())
     }
 
@@ -278,5 +308,22 @@ mod tests {
         // Malformed SPIR-V binary rejected by validator
         assert!(validate_spirv(&[0xDEAD_BEEF, SPIRV_VERSION_1_5, 0, 10, 0]).is_err());
         assert!(validate_spirv(&[SPIRV_MAGIC, SPIRV_VERSION_1_5, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn fragment_location_inputs_are_wrapped_in_metal_stage_in_struct() -> Result<(), ShaderError> {
+        let source = r"
+            @fragment
+            fn fs_main(@location(0) color: vec4<f32>, @location(1) @interpolate(flat) index: u32) -> @location(0) vec4<f32> {
+                return color + vec4<f32>(f32(index), 0.0, 0.0, 0.0);
+            }
+        ";
+        let msl = compile_wgsl_to_msl(source)?;
+        assert!(msl.contains("__AeStageIn_fs_main __ae_stage_in [[stage_in]]"));
+        assert!(msl.contains("[[user(loc0)]]"));
+        assert!(msl.contains("[[user(loc1)]] [[flat]]"));
+        assert!(msl.contains("__ae_stage_in.color"));
+        assert!(msl.contains("__ae_stage_in.index"));
+        Ok(())
     }
 }

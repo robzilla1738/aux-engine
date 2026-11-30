@@ -8,6 +8,9 @@ members = [
     "crates/ae-kernel",
     "crates/ae-renderer",
     "crates/ae-shader",
+    "crates/ae-gpu",
+    "crates/ae-raster",
+    "crates/ae-paint",
     "crates/ae-testing",
     "xtask",
 ]
@@ -27,6 +30,9 @@ ae-ipc = { path = "crates/ae-ipc" }
 ae-sandbox = { path = "crates/ae-sandbox" }
 ae-kernel = { path = "crates/ae-kernel" }
 ae-shader = { path = "crates/ae-shader" }
+ae-gpu = { path = "crates/ae-gpu" }
+ae-raster = { path = "crates/ae-raster" }
+ae-paint = { path = "crates/ae-paint" }
 ae-testing = { path = "crates/ae-testing" }
 
 [workspace.lints.rust]

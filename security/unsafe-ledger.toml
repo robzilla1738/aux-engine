@@ -25,3 +25,10 @@ tier = 1
 max_unsafe_blocks = 10
 justification = "Applies OS kernel sandbox syscalls (macOS Seatbelt sandbox_init, Linux prctl PR_SET_NO_NEW_PRIVS) and POSIX pre_exec fd dup2/fcntl."
 evidence = ["Seatbelt deny-by-default integration test", "verifier audit"]
+
+[[crate]]
+name = "ae-gpu"
+tier = 1
+max_unsafe_blocks = 85
+justification = "Direct bare-metal OS GPU FFI: exact non-variadic arm64 Objective-C/Metal message sends, shared-memory copies, Linux dlopen/dlsym, and Vulkan 1.3 command/resource calls. Every occurrence is encapsulated behind validated safe HAL operations with structured SAFETY proofs."
+evidence = ["live Metal compute test", "live Metal render-pass pixel test", "live hybrid raster CPU golden comparison", "Linux x86_64 cargo check", "verifier audit"]

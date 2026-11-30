@@ -211,7 +211,7 @@ fn xpath_deep_nesting_returns_error_instead_of_stack_overflow() {
     let unary = format!("{}1", "-".repeat(20_000));
     assert!(evaluate_xpath("<r/>", &unary).is_err());
 
-    let preds = format!("r{}1{}", "[".repeat(500), "]".repeat(500));
+    let preds = format!("r{}1{}", "[".repeat(20_000), "]".repeat(20_000));
     assert!(evaluate_xpath("<r/>", &preds).is_err());
 }
 

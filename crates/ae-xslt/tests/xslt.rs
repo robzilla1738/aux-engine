@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use ae_xslt::XsltStylesheet;
+use ae_xslt::{StylesheetLoader, XsltError, XsltStylesheet};
 use std::collections::BTreeMap;
 
 fn transform(stylesheet: &str, source: &str, params: &[(&str, &str)]) -> Result<String, String> {
@@ -96,7 +96,7 @@ fn named_template_recursion_uses_same_bounded_recursion_budget() {
     let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><xsl:call-template name="loop"/></xsl:template><xsl:template name="loop"><xsl:call-template name="loop"/></xsl:template></xsl:stylesheet>"#;
     let result = transform(ss, "<doc/>", &[]);
     assert!(result.is_err());
-    assert!(result.err().is_some_and(|e| e.contains("recursion limit")));
+    assert!(result.err().is_some_and(|e| e.contains("recursion cycle")));
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn indirect_named_template_cycle_is_bounded_without_process_abort() {
         result
             .as_ref()
             .err()
-            .is_some_and(|e| e.contains("recursion limit")),
+            .is_some_and(|e| e.contains("recursion cycle")),
         "{result:?}"
     );
 }
@@ -419,4 +419,320 @@ fn avt_handles_braces_escapes_and_quoted_braces() -> Result<(), String> {
         r#"<out a="x}y1" b="}z" c="{lit}"/>"#
     );
     Ok(())
+}
+
+#[test]
+fn terminating_two_hundred_element_chain_is_not_a_cycle() -> Result<(), String> {
+    let mut source = String::new();
+    for _ in 0..200 {
+        source.push_str("<a>");
+    }
+    source.push_str("ok");
+    for _ in 0..200 {
+        source.push_str("</a>");
+    }
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="a"><xsl:apply-templates/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(ss, &source, &[])?, "ok");
+    Ok(())
+}
+
+#[test]
+fn reapplying_one_template_to_the_same_node_is_a_cycle() {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:template match="a"><xsl:apply-templates select="."/></xsl:template>
+    </xsl:stylesheet>"#;
+    let result = transform(ss, "<a/>", &[]);
+    assert!(
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.contains("recursion cycle")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn xslt_functions_format_number_and_numbering() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:other="urn:other" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:decimal-format name="eu" decimal-separator="," grouping-separator="."/>
+        <xsl:decimal-format name="digits" zero-digit="٠"/>
+        <xsl:template match="/"><xsl:value-of select="format-number(1234.5, '#,##0.00')"/>|<xsl:value-of select="format-number(0.5, '#.##')"/>|<xsl:value-of select="format-number(0.25, '0%')"/>|<xsl:value-of select="format-number(-12.5, '#,##0.00;(#,##0.00)')"/>|<xsl:value-of select="format-number(1 div 0, '0')"/>|<xsl:value-of select="format-number(number('nope'), '0')"/>|<xsl:value-of select="format-number(1234.5, '#.##0,00', 'eu')"/>|<xsl:value-of select="format-number(12, '٠٠', 'digits')"/>|<xsl:value-of select="format-number(12, &quot;'#'0&quot;)"/>|<xsl:value-of select="concat(system-property('xsl:version'), '/', system-property('xsl:vendor'), '/', system-property('xsl:vendor-url'), '/', system-property('xsl:nope'), '/', system-property('other:version'))"/>|<xsl:value-of select="concat(element-available('xsl:for-each'), '/', element-available('xsl:apply-imports'), '/', element-available('if'))"/>|<xsl:value-of select="concat(function-available('format-number'), '/', function-available('document'), '/', function-available('unparsed-entity-uri'), '/', function-available('string'), '/', function-available('xsl:format-number'))"/>|<xsl:value-of select="concat('[', generate-id(/r/a), '][', generate-id(/r/a), '][', generate-id(/r/b), '][', generate-id(/r/missing), ']')"/></xsl:template>
+    </xsl:stylesheet>"#;
+    let out = transform(ss, "<r><a/><b/></r>", &[])?;
+    let expected = [
+        "1,234.50",
+        ".5",
+        "25%",
+        "(12.50)",
+        "Infinity",
+        "NaN",
+        "1.234,50",
+        "١٢",
+        "#12",
+        "1/Aux Engine/urn:aux-engine:xslt//",
+        "true/false/false",
+        "true/false/false/true/false",
+    ];
+    let mut rest = out.as_str();
+    for part in expected {
+        let Some(matched) = rest.strip_prefix(part) else {
+            return Err(format!("expected {part:?} in {out:?}"));
+        };
+        rest = matched.strip_prefix('|').unwrap_or(matched);
+    }
+    let Some(ids) = rest.strip_prefix('[') else {
+        return Err(format!("generate-id missing: {rest}"));
+    };
+    let mut ids = ids.split("][");
+    let (Some(first), Some(second), Some(third), Some(fourth)) =
+        (ids.next(), ids.next(), ids.next(), ids.next())
+    else {
+        return Err(format!("generate-id missing: {rest}"));
+    };
+    let Some(fourth) = fourth.strip_suffix(']') else {
+        return Err(format!("generate-id missing: {rest}"));
+    };
+    if ids.next().is_some()
+        || first.is_empty()
+        || first != second
+        || first == third
+        || !fourth.is_empty()
+        || !first
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+    {
+        return Err(format!("generate-id failed: {rest}"));
+    }
+    let missing_format = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="/"><xsl:value-of select="format-number(1, '0', 'missing')"/></xsl:template></xsl:stylesheet>"#;
+    if transform(missing_format, "<r/>", &[]).is_ok() {
+        return Err("unknown decimal format was accepted".into());
+    }
+    let currency = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="/"><xsl:value-of select="format-number(1, '&#164;0')"/></xsl:template></xsl:stylesheet>"#;
+    if transform(currency, "<r/>", &[]).is_ok() {
+        return Err("currency pattern was accepted".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn xsl_number_levels_formats_and_value() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:apply-templates select="//item"/></xsl:template>
+        <xsl:template match="item"><xsl:number format="(1)"/>|<xsl:number format="01"/>|<xsl:number format="a"/>|<xsl:number format="i"/>|<xsl:number level="multiple" count="chapter|section|item" format="1.1"/>|<xsl:number level="any" count="item"/>|<xsl:number level="any" count="item" from="section"/>|<xsl:number level="single" from="missing"/>|<xsl:number value="2.5" format="1"/>|<xsl:number value="1" format="i" letter-value="alphabetic" lang="fr"/>;</xsl:template>
+    </xsl:stylesheet>"#;
+    let source =
+        "<doc><chapter><section><item/><item/></section><section><item/></section></chapter></doc>";
+    assert_eq!(
+        transform(ss, source, &[])?,
+        "(1)|01|a|i|1.1.1|1|1||3|1;(2)|02|b|ii|1.1.2|2|2||3|1;(1)|01|a|i|1.2.1|3|1||3|1;"
+    );
+    let grouped = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:number value="1234567" grouping-separator="," grouping-size="3"/>|<xsl:number value="1234567" grouping-separator=","/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(grouped, "<r/>", &[])?, "1,234,567|1234567");
+    let bad_value = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="/"><xsl:number value="0"/></xsl:template></xsl:stylesheet>"#;
+    if transform(bad_value, "<r/>", &[]).is_ok() {
+        return Err("xsl:number accepted a non-positive value".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn sort_case_order_and_lang_use_unicode_case_mapping() -> Result<(), String> {
+    let sheet = |case_order: &str| {
+        format!(
+            r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+            <xsl:output method="text"/>
+            <xsl:template match="/"><xsl:for-each select="/r/i"><xsl:sort lang="en" case-order="{case_order}"/><xsl:value-of select="."/></xsl:for-each></xsl:template>
+            </xsl:stylesheet>"#
+        )
+    };
+    let source = "<r><i>b</i><i>a</i><i>B</i></r>";
+    assert_eq!(transform(&sheet("upper-first"), source, &[])?, "aBb");
+    assert_eq!(transform(&sheet("lower-first"), source, &[])?, "abB");
+    let default_order = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:for-each select="/r/i"><xsl:sort lang="de"/><xsl:value-of select="."/></xsl:for-each></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(default_order, source, &[])?, "aBb");
+    let bad = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="/"><xsl:for-each select="/r/i"><xsl:sort case-order="sideways"/></xsl:for-each></xsl:template></xsl:stylesheet>"#;
+    assert!(transform(bad, source, &[]).is_err());
+    Ok(())
+}
+
+struct MapLoader {
+    docs: BTreeMap<String, String>,
+    calls: Vec<(String, String)>,
+}
+
+impl StylesheetLoader for MapLoader {
+    fn load(&mut self, href: &str, base: &str) -> Result<String, XsltError> {
+        self.calls.push((href.to_owned(), base.to_owned()));
+        self.docs.get(href).cloned().ok_or_else(|| XsltError {
+            message: format!("missing stylesheet {href}"),
+        })
+    }
+}
+
+fn transform_loaded(
+    main: &str,
+    docs: &[(&str, &str)],
+    source: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let mut loader = MapLoader {
+        docs: docs
+            .iter()
+            .map(|(href, xml)| ((*href).to_owned(), (*xml).to_owned()))
+            .collect(),
+        calls: Vec::new(),
+    };
+    let mut stylesheet = XsltStylesheet::compile_with_loader(main, &mut loader)
+        .map_err(|error| error.to_string())?;
+    let text = stylesheet
+        .transform(source, &BTreeMap::new())
+        .map_err(|error| error.to_string())?;
+    Ok((text, loader.calls))
+}
+
+#[test]
+fn import_and_include_follow_xslt_precedence() -> Result<(), String> {
+    let lib = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:template match="a/b" priority="9">IMPORTED</xsl:template>
+        <xsl:template match="c">FROM_LIB</xsl:template>
+    </xsl:stylesheet>"#;
+    let main = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:import href="lib.xsl"/>
+        <xsl:output method="text"/>
+        <xsl:template match="b">MAIN</xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform_loaded(main, &[("lib.xsl", lib)], "<a><b/></a>")?.0,
+        "MAIN"
+    );
+    assert_eq!(
+        transform_loaded(main, &[("lib.xsl", lib)], "<c/>")?.0,
+        "FROM_LIB"
+    );
+
+    let one = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="b">ONE</xsl:template></xsl:stylesheet>"#;
+    let two = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="b">TWO</xsl:template></xsl:stylesheet>"#;
+    let later = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:import href="one.xsl"/>
+        <xsl:import href="two.xsl"/>
+        <xsl:output method="text"/>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform_loaded(later, &[("one.xsl", one), ("two.xsl", two)], "<b/>")?.0,
+        "TWO"
+    );
+
+    let included = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="b">INCLUDED</xsl:template></xsl:stylesheet>"#;
+    let include_first = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:include href="inc.xsl"/>
+        <xsl:template match="b">LOCAL</xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform_loaded(include_first, &[("inc.xsl", included)], "<b/>")?.0,
+        "LOCAL"
+    );
+    let include_last = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="b">LOCAL</xsl:template>
+        <xsl:include href="inc.xsl"/>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform_loaded(include_last, &[("inc.xsl", included)], "<b/>")?.0,
+        "INCLUDED"
+    );
+
+    let imported_child = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="b">C</xsl:template><xsl:template match="only">ONLY</xsl:template></xsl:stylesheet>"#;
+    let bridge = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:import href="c.xsl"/><xsl:template match="b">B</xsl:template></xsl:stylesheet>"#;
+    let host = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="text"/><xsl:include href="b.xsl"/></xsl:stylesheet>"#;
+    assert_eq!(
+        transform_loaded(
+            host,
+            &[("b.xsl", bridge), ("c.xsl", imported_child)],
+            "<b/>"
+        )?
+        .0,
+        "B"
+    );
+    let (only, calls) = transform_loaded(
+        host,
+        &[("b.xsl", bridge), ("c.xsl", imported_child)],
+        "<only/>",
+    )?;
+    assert_eq!(only, "ONLY");
+    assert_eq!(calls[0], ("b.xsl".to_owned(), String::new()));
+    assert!(
+        calls
+            .iter()
+            .any(|(href, base)| href == "c.xsl" && base == "b.xsl"),
+        "{calls:?}"
+    );
+
+    let d = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="t">D</xsl:template></xsl:stylesheet>"#;
+    let b = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:include href="d.xsl"/></xsl:stylesheet>"#;
+    let c = b;
+    let diamond = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="text"/><xsl:include href="b.xsl"/><xsl:include href="c.xsl"/></xsl:stylesheet>"#;
+    let (diamond_text, diamond_calls) =
+        transform_loaded(diamond, &[("b.xsl", b), ("c.xsl", c), ("d.xsl", d)], "<t/>")?;
+    assert_eq!(diamond_text, "D");
+    assert_eq!(
+        diamond_calls
+            .iter()
+            .filter(|(href, _)| href == "d.xsl")
+            .count(),
+        2
+    );
+
+    let simplified =
+        r#"<out xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xsl:version="1.0">LRE</out>"#;
+    let with_lre = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="xml" omit-xml-declaration="yes"/><xsl:include href="lre.xsl"/></xsl:stylesheet>"#;
+    let lre = transform_loaded(with_lre, &[("lre.xsl", simplified)], "<r/>")?.0;
+    if !lre.contains(">LRE<") || lre.contains("xsl:version") {
+        return Err(format!("included literal result element failed: {lre}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn import_and_include_cycles_and_a_missing_loader_are_errors() {
+    let include_self = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:include href="loop.xsl"/></xsl:stylesheet>"#;
+    let loop_doc = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:include href="loop.xsl"/></xsl:stylesheet>"#;
+    let cycle = transform_loaded(include_self, &[("loop.xsl", loop_doc)], "<r/>");
+    assert!(
+        cycle
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.contains("cycle")),
+        "{cycle:?}"
+    );
+
+    let import_after = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="/">x</xsl:template><xsl:import href="a.xsl"/></xsl:stylesheet>"#;
+    let late = transform_loaded(import_after, &[("a.xsl", include_self)], "<r/>");
+    assert!(
+        late.as_ref()
+            .err()
+            .is_some_and(|error| error.contains("xsl:import must precede")),
+        "{late:?}"
+    );
+
+    let needs_loader = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:include href="other.xsl"/></xsl:stylesheet>"#;
+    let missing = XsltStylesheet::compile(needs_loader);
+    assert!(
+        missing
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains("no stylesheet loader")),
+        "{missing:?}"
+    );
 }

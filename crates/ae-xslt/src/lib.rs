@@ -9,17 +9,73 @@
 //! It implements the `XPath` node-set/scalar coercion model, location paths, predicates, core
 //! functions, template matching, modes, variables/parameters, AVTs, copying, sorting, and keys.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use ae_xml::{XmlDocument, XmlNodeKind, XmlParser};
 
+mod assemble;
+mod number;
 mod xpath;
+use number::{apply_decimal_format_attribute, empty_decimal_formats, format_xsl_numbers};
 use xpath::{
     XNode, XPathValue, evaluate_xpath_expression, evaluate_xpath_expression_at, string_value,
-    xpath_parse_number, xslt_pattern_matches,
+    xpath_parse_number, xpath_round, xslt_pattern_matches,
 };
+
+/// `XPath` and XSLT recursion backstop.
+///
+/// XSLT 1.0 and `XPath` 1.0 do not define a feature limit on template or expression
+/// depth. Non-terminating templates are rejected by cycle detection. This ceiling
+/// exists only so a terminating walk that is deeper than the process stack can return
+/// an error instead of aborting. It is stack protection, not a stylesheet limit.
+pub(crate) const STACK_PROTECTION_LIMIT: usize = 16_384;
+
+/// Stack reserved for one public transform or `XPath` evaluation.
+///
+/// Unoptimized frames are large. [`STACK_PROTECTION_LIMIT`] has to fit here so a walk that
+/// reaches the ceiling returns an error instead of aborting. Nested evaluation stays on this
+/// stack and does not start another thread.
+const STACK_PROTECTION_BYTES: usize = 256 * 1024 * 1024;
+
+fn with_stack_protection<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, XsltError> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .stack_size(STACK_PROTECTION_BYTES)
+            .spawn_scoped(scope, work)
+            .map_err(|error| {
+                XsltError::new(format!("XSLT stack protection could not start: {error}"))
+            })?;
+        match handle.join() {
+            Ok(value) => Ok(value),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
+}
+
+pub(crate) const XSLT_NAMESPACE: &str = "http://www.w3.org/1999/XSL/Transform";
+
+/// Loads a stylesheet named by `xsl:import` or `xsl:include`.
+///
+/// The crate does not resolve or fetch URIs. `href` is the literal attribute value.
+/// `base` is the href of the stylesheet that contains the reference, or `""` for the
+/// main stylesheet. A missing document and a cycle are errors.
+pub trait StylesheetLoader {
+    /// # Errors
+    /// Returns an error when `href` cannot be loaded.
+    fn load(&mut self, href: &str, base: &str) -> Result<String, XsltError>;
+}
+
+struct RejectingLoader;
+
+impl StylesheetLoader for RejectingLoader {
+    fn load(&mut self, href: &str, _base: &str) -> Result<String, XsltError> {
+        Err(XsltError::new(format!(
+            "no stylesheet loader supplied for href {href:?}"
+        )))
+    }
+}
 
 /// 1-based `XPath` context position and size (`position()` and `last()`).
 #[derive(Debug, Clone, Copy)]
@@ -81,8 +137,16 @@ fn eval_expression(
     context: usize,
     vars: &BTreeMap<String, Value>,
     namespaces: &BTreeMap<String, String>,
+    decimal_formats: &BTreeMap<String, number::DecimalFormat>,
 ) -> Result<Value, XsltError> {
-    evaluate_xpath_expression(doc, input, XNode::Tree(context), vars, namespaces)
+    evaluate_xpath_expression(
+        doc,
+        input,
+        XNode::Tree(context),
+        vars,
+        namespaces,
+        decimal_formats,
+    )
 }
 
 fn eval_xnode_expression(
@@ -92,6 +156,7 @@ fn eval_xnode_expression(
     pos: EvalPosition,
     vars: &BTreeMap<String, Value>,
     namespaces: &BTreeMap<String, String>,
+    decimal_formats: &BTreeMap<String, number::DecimalFormat>,
 ) -> Result<Value, XsltError> {
     evaluate_xpath_expression_at(
         doc,
@@ -101,13 +166,102 @@ fn eval_xnode_expression(
         pos.size,
         vars,
         namespaces,
+        decimal_formats,
     )
 }
 
-fn context_tree_node(context: XNode) -> usize {
-    match context {
-        XNode::Tree(index) => index,
-        XNode::Attribute { owner, .. } | XNode::Namespace { owner, .. } => owner,
+fn xnode_parent(doc: &XmlDocument, node: XNode) -> Option<XNode> {
+    match node {
+        XNode::Tree(index) => doc.parent(index).map(XNode::Tree),
+        XNode::Attribute { owner, .. } | XNode::Namespace { owner, .. } => Some(XNode::Tree(owner)),
+    }
+}
+
+/// `XPath` `round` result used by `xsl:number`. Spec: XSLT 1.0 §7.7. Only a positive integer can be formatted.
+fn positive_xsl_integer(rounded: f64) -> Result<usize, XsltError> {
+    if !rounded.is_finite() || rounded < 1.0 {
+        return Err(XsltError::new("xsl:number value is not a positive integer"));
+    }
+    let rendered = format!("{rounded:.0}");
+    rendered
+        .parse::<usize>()
+        .map_err(|_| XsltError::new("xsl:number value is out of range"))
+}
+
+/// Default `count` for `xsl:number`: same node type and, when the node has one, the same expanded name.
+/// Spec: XSLT 1.0 §7.7.
+fn same_number_node(doc: &XmlDocument, candidate: XNode, current: XNode) -> bool {
+    match (candidate, current) {
+        (XNode::Tree(left), XNode::Tree(right)) => {
+            match (doc.node_kind(left), doc.node_kind(right)) {
+                (Some(XmlNodeKind::Element), Some(XmlNodeKind::Element)) => {
+                    let Some(left) = doc.element(left) else {
+                        return false;
+                    };
+                    let Some(right) = doc.element(right) else {
+                        return false;
+                    };
+                    left.name.namespace == right.name.namespace
+                        && left.name.local == right.name.local
+                }
+                (
+                    Some(XmlNodeKind::ProcessingInstruction),
+                    Some(XmlNodeKind::ProcessingInstruction),
+                ) => {
+                    doc.processing_instruction(left).map(|parts| parts.0)
+                        == doc.processing_instruction(right).map(|parts| parts.0)
+                }
+                (Some(kind), Some(other)) => {
+                    kind == other
+                        && matches!(
+                            kind,
+                            XmlNodeKind::Text
+                                | XmlNodeKind::Comment
+                                | XmlNodeKind::Document
+                                | XmlNodeKind::Doctype
+                        )
+                }
+                _ => false,
+            }
+        }
+        (
+            XNode::Attribute {
+                owner: left_owner,
+                index: left_index,
+            },
+            XNode::Attribute {
+                owner: right_owner,
+                index: right_index,
+            },
+        ) => {
+            let Some(left) = doc
+                .element(left_owner)
+                .and_then(|element| element.attributes.get(left_index))
+            else {
+                return false;
+            };
+            let Some(right) = doc
+                .element(right_owner)
+                .and_then(|element| element.attributes.get(right_index))
+            else {
+                return false;
+            };
+            left.name.namespace == right.name.namespace && left.name.local == right.name.local
+        }
+        (
+            XNode::Namespace {
+                owner: left_owner,
+                index: left_index,
+            },
+            XNode::Namespace {
+                owner: right_owner,
+                index: right_index,
+            },
+        ) => {
+            xpath::namespace_node_parts(doc, left_owner, left_index).0
+                == xpath::namespace_node_parts(doc, right_owner, right_index).0
+        }
+        _ => false,
     }
 }
 
@@ -673,11 +827,22 @@ fn collect_document_namespaces(
 /// # Errors
 /// Returns an error for XML or `XPath` syntax/evaluation failures.
 pub fn evaluate_xpath(source_xml: &str, expression: &str) -> Result<XPathResult, XsltError> {
+    with_stack_protection(|| evaluate_xpath_on_stack(source_xml, expression))?
+}
+
+fn evaluate_xpath_on_stack(source_xml: &str, expression: &str) -> Result<XPathResult, XsltError> {
     let doc = XmlParser::parse_document(source_xml).map_err(|e| XsltError::new(e.to_string()))?;
     let variables = BTreeMap::new();
     let mut namespaces = BTreeMap::new();
     collect_document_namespaces(&doc, 0, &mut namespaces);
-    match evaluate_xpath_expression(&doc, expression, XNode::Tree(0), &variables, &namespaces)? {
+    match evaluate_xpath_expression(
+        &doc,
+        expression,
+        XNode::Tree(0),
+        &variables,
+        &namespaces,
+        empty_decimal_formats(),
+    )? {
         XPathValue::Nodes(nodes) => {
             if nodes.is_empty() {
                 Ok(XPathResult::Empty)
@@ -710,7 +875,28 @@ struct Template {
     priority: f64,
     node: usize,
     order: usize,
+    /// XSLT 1.0 §2.6.7. Higher import precedence wins before priority and order.
+    precedence: u32,
 }
+
+#[derive(Debug, Clone)]
+struct CallFrame {
+    /// `None` is a built-in template rule (XSLT 1.0 §5.8).
+    template: Option<usize>,
+    node: XNode,
+    params: BTreeMap<String, Value>,
+}
+
+struct CallGuard<'a> {
+    calls: &'a RefCell<Vec<CallFrame>>,
+}
+
+impl Drop for CallGuard<'_> {
+    fn drop(&mut self) {
+        self.calls.borrow_mut().pop();
+    }
+}
+
 /// Compiled XSLT stylesheet.
 #[derive(Debug)]
 pub struct XsltStylesheet {
@@ -720,18 +906,11 @@ pub struct XsltStylesheet {
     top_level_bindings: Vec<usize>,
     source: XmlDocument,
     namespaces: BTreeMap<String, String>,
+    decimal_formats: BTreeMap<String, number::DecimalFormat>,
     output_method: String,
     omit_xml_declaration: bool,
-    depth: Cell<usize>,
-}
-
-struct RecursionGuard<'a> {
-    depth: &'a Cell<usize>,
-}
-impl Drop for RecursionGuard<'_> {
-    fn drop(&mut self) {
-        self.depth.set(self.depth.get().saturating_sub(1));
-    }
+    /// Active template applications. Cycle detection, not a feature limit.
+    calls: RefCell<Vec<CallFrame>>,
 }
 
 /// Sort-key order for `data-type="number"`.
@@ -757,14 +936,147 @@ fn xpath_number_ordering(left: f64, right: f64) -> std::cmp::Ordering {
     }
 }
 
+/// Text sort for `xsl:sort`. Spec: XSLT 1.0 §10.
+///
+/// The primary key is Unicode simple case mapping. `case-order` breaks ties.
+/// `lang` does not select another collation; this crate has no collation data.
+fn sort_text_ordering(left: &str, right: &str, upper_first: bool) -> std::cmp::Ordering {
+    match case_fold(left).cmp(&case_fold(right)) {
+        std::cmp::Ordering::Equal => case_order_tie(left, right, upper_first),
+        ordering => ordering,
+    }
+}
+
+fn case_fold(input: &str) -> String {
+    input.chars().flat_map(char::to_lowercase).collect()
+}
+
+fn case_order_tie(left: &str, right: &str, upper_first: bool) -> std::cmp::Ordering {
+    let rank = |ch: char| -> u8 {
+        if ch.is_uppercase() {
+            u8::from(!upper_first)
+        } else if ch.is_lowercase() {
+            u8::from(upper_first)
+        } else {
+            2
+        }
+    };
+    let mut left_chars = left.chars();
+    let mut right_chars = right.chars();
+    loop {
+        match (left_chars.next(), right_chars.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(left_ch), Some(right_ch)) => {
+                if left_ch == right_ch {
+                    continue;
+                }
+                let left_rank = rank(left_ch);
+                let right_rank = rank(right_ch);
+                if left_rank != right_rank {
+                    return left_rank.cmp(&right_rank);
+                }
+                return left_ch.cmp(&right_ch);
+            }
+        }
+    }
+}
+
+struct SortKey {
+    value: String,
+    numeric: bool,
+    descending: bool,
+    upper_first: bool,
+}
+
+fn template_outranks(candidate: &Template, incumbent: &Template) -> bool {
+    // Spec: XSLT 1.0 §5.5. Import precedence eliminates lower-precedence rules
+    // before priority, and equal priority keeps the later rule in document order.
+    candidate.precedence > incumbent.precedence
+        || (candidate.precedence == incumbent.precedence
+            && (candidate.priority > incumbent.priority
+                || (candidate.priority.total_cmp(&incumbent.priority)
+                    == std::cmp::Ordering::Equal
+                    && candidate.order >= incumbent.order)))
+}
+
+#[allow(clippy::float_cmp)]
+fn params_match(left: &BTreeMap<String, Value>, right: &BTreeMap<String, Value>) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(name, value)| {
+            right
+                .get(name)
+                .is_some_and(|other| value_match(value, other))
+        })
+}
+
+#[allow(clippy::float_cmp)]
+fn value_match(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => {
+            left == right || (left.is_nan() && right.is_nan())
+        }
+        (Value::Nodes(left), Value::Nodes(right)) => left == right,
+        (Value::String(left), Value::String(right)) => left == right,
+        (Value::Boolean(left), Value::Boolean(right)) => left == right,
+        (Value::ResultTreeFragment(left), Value::ResultTreeFragment(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn namespace_binding_at(doc: &XmlDocument, mut node: usize, prefix: &str) -> Option<String> {
+    loop {
+        if let Some(element) = doc.element(node) {
+            for (declared, uri) in &element.namespace_declarations {
+                if declared.as_deref() == Some(prefix) {
+                    return uri.clone();
+                }
+            }
+        }
+        let parent = doc.parent(node)?;
+        node = parent;
+    }
+}
+
+fn decimal_format_name_key(
+    doc: &XmlDocument,
+    node: usize,
+    qname: &str,
+) -> Result<String, XsltError> {
+    let (prefix, local) = split_valid_qname(qname)?;
+    let uri = if let Some(prefix) = prefix {
+        namespace_binding_at(doc, node, prefix)
+            .ok_or_else(|| XsltError::new(format!("unbound namespace prefix {prefix}")))?
+    } else {
+        String::new()
+    };
+    Ok(format!("{uri}\u{0}{local}"))
+}
+
 impl XsltStylesheet {
     /// Compiles a strict XML XSLT stylesheet.
     ///
+    /// Sheets that use `xsl:import` or `xsl:include` need [`Self::compile_with_loader`].
+    ///
     /// # Errors
-    /// Returns an error for malformed XML or stylesheet structure.
+    /// Returns an error for malformed XML, a stylesheet cycle, or a missing loader.
     pub fn compile(stylesheet_xml: &str) -> Result<Self, XsltError> {
-        let doc =
-            XmlParser::parse_document(stylesheet_xml).map_err(|e| XsltError::new(e.to_string()))?;
+        let mut loader = RejectingLoader;
+        Self::compile_with_loader(stylesheet_xml, &mut loader)
+    }
+
+    /// Compiles a stylesheet, loading imported and included siblings through `loader`.
+    ///
+    /// # Errors
+    /// Returns an error for malformed XML, a cycle, a conflicting definition, or a loader error.
+    pub fn compile_with_loader(
+        stylesheet_xml: &str,
+        loader: &mut dyn StylesheetLoader,
+    ) -> Result<Self, XsltError> {
+        let prepared = assemble::prepare(stylesheet_xml, loader)?;
+        let doc = prepared.document;
+        let precedence = prepared.precedence;
         let root = doc
             .root_element()
             .ok_or_else(|| XsltError::new("stylesheet lacks document element"))?;
@@ -772,28 +1084,43 @@ impl XsltStylesheet {
         let mut named_templates = BTreeMap::new();
         let mut key_definitions = Vec::new();
         let mut top_level_bindings = Vec::new();
+        let mut decimal_formats = BTreeMap::new();
         let mut output_method = "xml".to_owned();
+        let mut method_rank: Option<(u32, usize)> = None;
         let mut omit_xml_declaration = false;
+        let mut omit_rank: Option<(u32, usize)> = None;
         for (order, &n) in doc.children(root).iter().enumerate() {
             let Some(el) = doc.element(n) else { continue };
-            if el.name.namespace.as_deref() != Some("http://www.w3.org/1999/XSL/Transform") {
+            if el.name.namespace.as_deref() != Some(XSLT_NAMESPACE) {
                 continue;
             }
+            let prec = precedence.get(&n).copied().unwrap_or(0);
             match el.name.local.as_str() {
                 "template" => {
                     if let Some(name) = doc.attribute(n, None, "name") {
-                        named_templates.insert(name.to_owned(), n);
+                        if let Some(previous) = named_templates.get(name).copied() {
+                            let previous_prec = precedence.get(&previous).copied().unwrap_or(0);
+                            if previous_prec == prec {
+                                return Err(XsltError::new(format!(
+                                    "duplicate named template {name} at the same import precedence"
+                                )));
+                            }
+                            if previous_prec < prec {
+                                named_templates.insert(name.to_owned(), n);
+                            }
+                        } else {
+                            named_templates.insert(name.to_owned(), n);
+                        }
                     }
-                    if let Some(m) = doc.attribute(n, None, "match") {
+                    if let Some(pattern) = doc.attribute(n, None, "match") {
                         let explicit_priority = doc
                             .attribute(n, None, "priority")
-                            .and_then(|x| x.parse::<f64>().ok());
+                            .and_then(|value| value.parse::<f64>().ok());
                         let mode = doc.attribute(n, None, "mode").map(str::to_owned);
                         // Spec: XSLT 1.0 §5.5 — a pattern containing `|` alternatives is
                         // treated as a set of separate template rules, each with its own
                         // default priority.
-                        let alternatives = split_pattern_union(m);
-                        for alt in alternatives {
+                        for alt in split_pattern_union(pattern) {
                             let alt = alt.trim();
                             if alt.is_empty() {
                                 continue;
@@ -806,6 +1133,7 @@ impl XsltStylesheet {
                                 priority,
                                 node: n,
                                 order,
+                                precedence: prec,
                             });
                         }
                     }
@@ -823,25 +1151,85 @@ impl XsltStylesheet {
                         });
                     }
                 }
-                "variable" | "param" => top_level_bindings.push(n),
-                "output" => {
-                    doc.attribute(n, None, "method")
-                        .unwrap_or("xml")
-                        .clone_into(&mut output_method);
-                    if !matches!(output_method.as_str(), "xml" | "html" | "text")
-                        && !output_method.contains(':')
+                "variable" | "param" => {
+                    let name = doc.attribute(n, None, "name").ok_or_else(|| {
+                        XsltError::new("top-level variable or parameter lacks name")
+                    })?;
+                    if let Some(previous) = top_level_bindings
+                        .iter()
+                        .copied()
+                        .find(|binding| doc.attribute(*binding, None, "name") == Some(name))
                     {
-                        return Err(XsltError::new(format!(
-                            "unsupported xsl:output method {output_method}"
-                        )));
+                        let previous_prec = precedence.get(&previous).copied().unwrap_or(0);
+                        if previous_prec == prec {
+                            return Err(XsltError::new(format!(
+                                "duplicate top-level variable {name} at the same import precedence"
+                            )));
+                        }
+                        if previous_prec < prec {
+                            top_level_bindings.retain(|binding| *binding != previous);
+                            top_level_bindings.push(n);
+                        }
+                    } else {
+                        top_level_bindings.push(n);
                     }
-                    omit_xml_declaration = doc
-                        .attribute(n, None, "omit-xml-declaration")
-                        .is_some_and(|v| v == "yes");
+                }
+                "output" => {
+                    let rank = (prec, order);
+                    if let Some(method) = doc.attribute(n, None, "method")
+                        && method_rank.is_none_or(|previous| rank >= previous)
+                    {
+                        if !matches!(method, "xml" | "html" | "text") && !method.contains(':') {
+                            return Err(XsltError::new(format!(
+                                "unsupported xsl:output method {method}"
+                            )));
+                        }
+                        method.clone_into(&mut output_method);
+                        method_rank = Some(rank);
+                    }
+                    if let Some(omit) = doc.attribute(n, None, "omit-xml-declaration")
+                        && omit_rank.is_none_or(|previous| rank >= previous)
+                    {
+                        omit_xml_declaration = omit == "yes";
+                        omit_rank = Some(rank);
+                    }
+                }
+                "decimal-format" => {
+                    let attributes = doc
+                        .element(n)
+                        .map(|element| element.attributes.clone())
+                        .unwrap_or_default();
+                    let mut format = number::DecimalFormat::default();
+                    let mut name_key = String::new();
+                    for attribute in &attributes {
+                        if attribute.name.namespace.is_some() {
+                            continue;
+                        }
+                        if attribute.name.local == "name" {
+                            name_key = decimal_format_name_key(&doc, n, &attribute.value)?;
+                            continue;
+                        }
+                        apply_decimal_format_attribute(
+                            &mut format,
+                            &attribute.name.local,
+                            &attribute.value,
+                        )?;
+                    }
+                    format.validate()?;
+                    if let Some(existing) = decimal_formats.get(&name_key) {
+                        if existing != &format {
+                            return Err(XsltError::new(
+                                "xsl:decimal-format is declared more than once with different attributes",
+                            ));
+                        }
+                    } else {
+                        decimal_formats.insert(name_key, format);
+                    }
                 }
                 _ => {}
             }
         }
+        decimal_formats.entry(String::new()).or_default();
         let mut namespaces = BTreeMap::new();
         collect_stylesheet_namespaces(&doc, root, &mut namespaces);
         Ok(Self {
@@ -851,9 +1239,10 @@ impl XsltStylesheet {
             top_level_bindings,
             source: doc,
             namespaces,
+            decimal_formats,
             output_method,
             omit_xml_declaration,
-            depth: Cell::new(0),
+            calls: RefCell::new(Vec::new()),
         })
     }
     /// Transforms XML using templates, parameters, modes, variables, and literal result elements.
@@ -861,6 +1250,15 @@ impl XsltStylesheet {
     /// # Errors
     /// Returns an error for malformed input or evaluation failures.
     pub fn transform(
+        &mut self,
+        source_xml: &str,
+        parameters: &BTreeMap<String, String>,
+    ) -> Result<String, XsltError> {
+        self.calls.borrow_mut().clear();
+        with_stack_protection(|| self.transform_on_stack(source_xml, parameters))?
+    }
+
+    fn transform_on_stack(
         &mut self,
         source_xml: &str,
         parameters: &BTreeMap<String, String>,
@@ -892,12 +1290,19 @@ impl XsltStylesheet {
                         &key.pattern,
                         &vars,
                         &self.namespaces,
+                        &self.decimal_formats,
                     )?
                 {
                     continue;
                 }
-                let value =
-                    eval_expression(&key.use_expression, &doc, node, &vars, &self.namespaces)?;
+                let value = eval_expression(
+                    &key.use_expression,
+                    &doc,
+                    node,
+                    &vars,
+                    &self.namespaces,
+                    &self.decimal_formats,
+                )?;
                 let values = match value {
                     Value::Nodes(nodes) => nodes
                         .iter()
@@ -1006,7 +1411,14 @@ impl XsltStylesheet {
         vars: &BTreeMap<String, Value>,
     ) -> Result<Value, XsltError> {
         if let Some(select) = self.source.attribute(binding, None, "select") {
-            eval_expression(select, doc, 0, vars, &self.namespaces)
+            eval_expression(
+                select,
+                doc,
+                0,
+                vars,
+                &self.namespaces,
+                &self.decimal_formats,
+            )
         } else {
             let ctx = ExecContext {
                 doc,
@@ -1068,6 +1480,30 @@ impl XsltStylesheet {
         Ok(value)
     }
 
+    /// Pushes one template application. The guard pops it on every return path.
+    ///
+    /// A repeated `(template, node, parameters)` frame is non-termination. The length
+    /// check is only [`STACK_PROTECTION_LIMIT`], which protects the process stack.
+    fn enter_call(&self, frame: CallFrame) -> Result<CallGuard<'_>, XsltError> {
+        {
+            let calls = self.calls.borrow();
+            if calls.len() >= STACK_PROTECTION_LIMIT {
+                return Err(XsltError::new("XSLT stack protection limit exceeded"));
+            }
+            if calls.iter().any(|active| {
+                active.template == frame.template
+                    && active.node == frame.node
+                    && params_match(&active.params, &frame.params)
+            }) {
+                return Err(XsltError::new(
+                    "XSLT recursion cycle: the same template is applied to the same node",
+                ));
+            }
+        }
+        self.calls.borrow_mut().push(frame);
+        Ok(CallGuard { calls: &self.calls })
+    }
+
     fn apply_xnode(
         &self,
         ctx: ExecContext<'_>,
@@ -1078,12 +1514,14 @@ impl XsltStylesheet {
             if t.mode.as_deref() != ctx.mode {
                 continue;
             }
-            if xslt_pattern_matches(ctx.doc, ctx.node, &t.pattern, ctx.globals, &self.namespaces)?
-                && best.is_none_or(|b| {
-                    t.priority > b.priority
-                        || (t.priority.total_cmp(&b.priority) == std::cmp::Ordering::Equal
-                            && t.order >= b.order)
-                })
+            if xslt_pattern_matches(
+                ctx.doc,
+                ctx.node,
+                &t.pattern,
+                ctx.globals,
+                &self.namespaces,
+                &self.decimal_formats,
+            )? && best.is_none_or(|incumbent| template_outranks(t, incumbent))
             {
                 best = Some(t);
             }
@@ -1091,11 +1529,11 @@ impl XsltStylesheet {
         if let Some(t) = best {
             return self.sequence(ctx, t.node, passed_params);
         }
-        if self.depth.get() >= 64 {
-            return Err(XsltError::new("XSLT template recursion limit exceeded"));
-        }
-        self.depth.set(self.depth.get() + 1);
-        let _guard = RecursionGuard { depth: &self.depth };
+        let _guard = self.enter_call(CallFrame {
+            template: None,
+            node: ctx.node,
+            params: BTreeMap::new(),
+        })?;
         let empty_params = BTreeMap::new();
         match ctx.node {
             XNode::Tree(index) => match ctx.doc.node_kind(index) {
@@ -1149,11 +1587,14 @@ impl XsltStylesheet {
         template_node: usize,
         passed_params: &BTreeMap<String, Value>,
     ) -> Result<ResultFragment, XsltError> {
-        if self.depth.get() >= 64 {
-            return Err(XsltError::new("XSLT template recursion limit exceeded"));
-        }
-        self.depth.set(self.depth.get() + 1);
-        let _guard = RecursionGuard { depth: &self.depth };
+        // Spec: XSLT 1.0 has no template-depth limit. The same template applied to the
+        // same node with the same parameters is already on this call stack, which does
+        // not terminate. A different parameter value is progress and is allowed.
+        let _guard = self.enter_call(CallFrame {
+            template: Some(template_node),
+            node: ctx.node,
+            params: passed_params.clone(),
+        })?;
         let mut vars = ctx.globals.clone();
         let mut out = ResultFragment::default();
         for &n in self.source.children(template_node) {
@@ -1176,6 +1617,7 @@ impl XsltStylesheet {
                         ctx.pos,
                         &vars,
                         &self.namespaces,
+                        &self.decimal_formats,
                     )?
                 } else {
                     Value::ResultTreeFragment(self.child_sequence(ctx, n, &mut vars)?)
@@ -1240,6 +1682,7 @@ impl XsltStylesheet {
                         ctx.pos,
                         vars,
                         &self.namespaces,
+                        &self.decimal_formats,
                     )?
                     .string(ctx.doc),
                 );
@@ -1288,6 +1731,21 @@ impl XsltStylesheet {
         }
     }
 
+    fn sort_avt(
+        &self,
+        sort: usize,
+        attribute: &str,
+        default: &str,
+        ctx: ExecContext<'_>,
+        vars: &BTreeMap<String, Value>,
+    ) -> Result<String, XsltError> {
+        let raw = self
+            .source
+            .attribute(sort, None, attribute)
+            .unwrap_or(default);
+        self.eval_avt(raw, ctx, vars)
+    }
+
     fn sort_nodes(
         &self,
         ctx: ExecContext<'_>,
@@ -1317,35 +1775,64 @@ impl XsltStylesheet {
                 position: idx + 1,
                 size: total,
             };
+            let item_ctx = ctx.with_node(node, item_pos);
             let mut keys = Vec::new();
             for sort in &sorts {
                 let select = self.source.attribute(*sort, None, "select").unwrap_or(".");
-                let value =
-                    eval_xnode_expression(select, ctx.doc, node, item_pos, vars, &self.namespaces)?
-                        .string(ctx.doc);
-                let numeric = self
-                    .source
-                    .attribute(*sort, None, "data-type")
-                    .is_some_and(|v| v == "number");
-                let descending = self
-                    .source
-                    .attribute(*sort, None, "order")
-                    .is_some_and(|v| v == "descending");
-                keys.push((value, numeric, descending));
+                let value = eval_xnode_expression(
+                    select,
+                    ctx.doc,
+                    node,
+                    item_pos,
+                    vars,
+                    &self.namespaces,
+                    &self.decimal_formats,
+                )?
+                .string(ctx.doc);
+                let data_type = self.sort_avt(*sort, "data-type", "text", item_ctx, vars)?;
+                let order = self.sort_avt(*sort, "order", "ascending", item_ctx, vars)?;
+                // Spec: XSLT 1.0 §10. `lang` selects a collation. This crate has no
+                // collation library, so `lang` is accepted and the text key is a Unicode
+                // simple case mapping. The default case-order is upper-first because
+                // there is no language-dependent default to consult.
+                let _lang = self.sort_avt(*sort, "lang", "", item_ctx, vars)?;
+                let case_order =
+                    self.sort_avt(*sort, "case-order", "upper-first", item_ctx, vars)?;
+                let upper_first = match case_order.as_str() {
+                    "upper-first" => true,
+                    "lower-first" => false,
+                    _ => {
+                        return Err(XsltError::new(format!(
+                            "unsupported xsl:sort case-order {case_order}"
+                        )));
+                    }
+                };
+                if !matches!(order.as_str(), "ascending" | "descending") {
+                    return Err(XsltError::new(format!(
+                        "unsupported xsl:sort order {order}"
+                    )));
+                }
+                keys.push(SortKey {
+                    value,
+                    numeric: data_type == "number",
+                    descending: order == "descending",
+                    upper_first,
+                });
             }
             keyed.push((keys, node));
         }
-        keyed.sort_by(|a, b| {
-            for ((av, numeric, descending), (bv, _, _)) in a.0.iter().zip(b.0.iter()) {
-                let ordering = if *numeric {
-                    let an = xpath_parse_number(av);
-                    let bn = xpath_parse_number(bv);
-                    xpath_number_ordering(an, bn)
+        keyed.sort_by(|left, right| {
+            for (left_key, right_key) in left.0.iter().zip(right.0.iter()) {
+                let ordering = if left_key.numeric {
+                    xpath_number_ordering(
+                        xpath_parse_number(&left_key.value),
+                        xpath_parse_number(&right_key.value),
+                    )
                 } else {
-                    av.cmp(bv)
+                    sort_text_ordering(&left_key.value, &right_key.value, left_key.upper_first)
                 };
                 if ordering != std::cmp::Ordering::Equal {
-                    return if *descending {
+                    return if left_key.descending {
                         ordering.reverse()
                     } else {
                         ordering
@@ -1384,6 +1871,7 @@ impl XsltStylesheet {
                     ctx.pos,
                     caller_vars,
                     &self.namespaces,
+                    &self.decimal_formats,
                 )?
             } else {
                 let mut local_vars = caller_vars.clone();
@@ -1465,8 +1953,15 @@ impl XsltStylesheet {
                 .map(XNode::Tree)
                 .collect()
         } else {
-            match eval_xnode_expression(select, ctx.doc, ctx.node, ctx.pos, vars, &self.namespaces)?
-            {
+            match eval_xnode_expression(
+                select,
+                ctx.doc,
+                ctx.node,
+                ctx.pos,
+                vars,
+                &self.namespaces,
+                &self.decimal_formats,
+            )? {
                 Value::Nodes(nodes) => nodes,
                 _ => Vec::new(),
             }
@@ -1562,6 +2057,305 @@ impl XsltStylesheet {
         }
     }
 
+    fn number_avt(
+        &self,
+        instruction: usize,
+        attribute: &str,
+        default: &str,
+        ctx: ExecContext<'_>,
+        vars: &BTreeMap<String, Value>,
+    ) -> Result<String, XsltError> {
+        let raw = self
+            .source
+            .attribute(instruction, None, attribute)
+            .unwrap_or(default);
+        self.eval_avt(raw, ctx, vars)
+    }
+
+    fn optional_number_avt(
+        &self,
+        instruction: usize,
+        attribute: &str,
+        ctx: ExecContext<'_>,
+        vars: &BTreeMap<String, Value>,
+    ) -> Result<Option<String>, XsltError> {
+        let Some(raw) = self.source.attribute(instruction, None, attribute) else {
+            return Ok(None);
+        };
+        Ok(Some(self.eval_avt(raw, ctx, vars)?))
+    }
+
+    /// Inserts a formatted number. Spec: XSLT 1.0 §7.7 and §7.7.1.
+    fn number_instruction(
+        &self,
+        ctx: ExecContext<'_>,
+        instruction: usize,
+        vars: &BTreeMap<String, Value>,
+    ) -> Result<ResultFragment, XsltError> {
+        let level = self
+            .source
+            .attribute(instruction, None, "level")
+            .unwrap_or("single");
+        if !matches!(level, "single" | "multiple" | "any") {
+            return Err(XsltError::new(format!(
+                "unsupported xsl:number level {level}"
+            )));
+        }
+        let count_pattern = self.source.attribute(instruction, None, "count");
+        let from_pattern = self.source.attribute(instruction, None, "from");
+        let format = self.number_avt(instruction, "format", "1", ctx, vars)?;
+        let lang = self.optional_number_avt(instruction, "lang", ctx, vars)?;
+        let letter_value = self.optional_number_avt(instruction, "letter-value", ctx, vars)?;
+        if let Some(value) = letter_value.as_deref()
+            && !matches!(value, "alphabetic" | "traditional")
+        {
+            return Err(XsltError::new(format!(
+                "unsupported xsl:number letter-value {value}"
+            )));
+        }
+        let grouping = self.number_grouping(instruction, ctx, vars)?;
+        let numbers = if let Some(value_select) = self.source.attribute(instruction, None, "value")
+        {
+            let value = eval_xnode_expression(
+                value_select,
+                ctx.doc,
+                ctx.node,
+                ctx.pos,
+                vars,
+                &self.namespaces,
+                &self.decimal_formats,
+            )?
+            .number(ctx.doc);
+            vec![positive_xsl_integer(xpath_round(value))?]
+        } else {
+            self.number_sequence(ctx, vars, level, count_pattern, from_pattern)?
+        };
+        let text = format_xsl_numbers(
+            &numbers,
+            &format,
+            letter_value.as_deref(),
+            lang.as_deref(),
+            grouping,
+        )?;
+        Ok(ResultFragment::text(text, false))
+    }
+
+    fn number_grouping(
+        &self,
+        instruction: usize,
+        ctx: ExecContext<'_>,
+        vars: &BTreeMap<String, Value>,
+    ) -> Result<Option<(char, usize)>, XsltError> {
+        let separator = self
+            .source
+            .attribute(instruction, None, "grouping-separator");
+        let size = self.source.attribute(instruction, None, "grouping-size");
+        // Spec: XSLT 1.0 §7.7.1. If only one of the two attributes is present, ignore it.
+        let (Some(separator), Some(size)) = (separator, size) else {
+            return Ok(None);
+        };
+        let separator = self.eval_avt(separator, ctx, vars)?;
+        let size = self.eval_avt(size, ctx, vars)?;
+        let mut chars = separator.chars();
+        let Some(separator) = chars.next() else {
+            return Err(XsltError::new(
+                "xsl:number grouping-separator must be one character",
+            ));
+        };
+        if chars.next().is_some() {
+            return Err(XsltError::new(
+                "xsl:number grouping-separator must be one character",
+            ));
+        }
+        let size = size
+            .parse::<usize>()
+            .map_err(|_| XsltError::new("xsl:number grouping-size must be a positive integer"))?;
+        if size == 0 {
+            return Err(XsltError::new(
+                "xsl:number grouping-size must be a positive integer",
+            ));
+        }
+        Ok(Some((separator, size)))
+    }
+
+    fn number_sequence(
+        &self,
+        ctx: ExecContext<'_>,
+        vars: &BTreeMap<String, Value>,
+        level: &str,
+        count_pattern: Option<&str>,
+        from_pattern: Option<&str>,
+    ) -> Result<Vec<usize>, XsltError> {
+        let current = ctx.node;
+        if level == "any" {
+            return self.number_any(ctx, vars, count_pattern, from_pattern);
+        }
+        let from_node = if let Some(pattern) = from_pattern {
+            let mut parent = xnode_parent(ctx.doc, current);
+            let mut found = None;
+            while let Some(node) = parent {
+                if self.node_matches_count(ctx, vars, node, Some(pattern), current)? {
+                    found = Some(node);
+                    break;
+                }
+                parent = xnode_parent(ctx.doc, node);
+            }
+            let Some(found) = found else {
+                return Ok(Vec::new());
+            };
+            Some(found)
+        } else {
+            None
+        };
+        if level == "single" {
+            let mut node = Some(current);
+            while let Some(candidate) = node {
+                if from_node == Some(candidate) {
+                    break;
+                }
+                if self.node_matches_count(ctx, vars, candidate, count_pattern, current)? {
+                    let number =
+                        1 + self.preceding_count(ctx, vars, candidate, count_pattern, current)?;
+                    return Ok(vec![number]);
+                }
+                node = xnode_parent(ctx.doc, candidate);
+            }
+            return Ok(Vec::new());
+        }
+        let mut chain = Vec::new();
+        let mut node = Some(current);
+        while let Some(candidate) = node {
+            if from_node == Some(candidate) {
+                break;
+            }
+            chain.push(candidate);
+            node = xnode_parent(ctx.doc, candidate);
+        }
+        chain.reverse();
+        let mut numbers = Vec::new();
+        for candidate in chain {
+            if self.node_matches_count(ctx, vars, candidate, count_pattern, current)? {
+                numbers
+                    .push(1 + self.preceding_count(ctx, vars, candidate, count_pattern, current)?);
+            }
+        }
+        Ok(numbers)
+    }
+
+    fn number_any(
+        &self,
+        ctx: ExecContext<'_>,
+        vars: &BTreeMap<String, Value>,
+        count_pattern: Option<&str>,
+        from_pattern: Option<&str>,
+    ) -> Result<Vec<usize>, XsltError> {
+        let current = ctx.node;
+        let end = match current {
+            XNode::Tree(index) => index,
+            XNode::Attribute { owner, .. } | XNode::Namespace { owner, .. } => owner,
+        };
+        // Spec: XSLT 1.0 §7.7. `from` is the nearest preceding match. Nodes after it are
+        // counted. No such node means the count starts at the beginning of the tree.
+        // Zero formats as an empty string.
+        let mut start = 0_usize;
+        if let Some(pattern) = from_pattern
+            && end > 0
+        {
+            for index in (0..end).rev() {
+                if self.node_matches_count(ctx, vars, XNode::Tree(index), Some(pattern), current)? {
+                    start = index.saturating_add(1);
+                    break;
+                }
+            }
+        }
+        let mut count = 0_usize;
+        for index in start..=end {
+            if ctx.doc.node_kind(index).is_none() {
+                continue;
+            }
+            if self.node_matches_count(ctx, vars, XNode::Tree(index), count_pattern, current)? {
+                count += 1;
+            }
+        }
+        if count == 0 {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![count])
+        }
+    }
+
+    fn node_matches_count(
+        &self,
+        ctx: ExecContext<'_>,
+        vars: &BTreeMap<String, Value>,
+        node: XNode,
+        pattern: Option<&str>,
+        current: XNode,
+    ) -> Result<bool, XsltError> {
+        if let Some(pattern) = pattern {
+            xslt_pattern_matches(
+                ctx.doc,
+                node,
+                pattern,
+                vars,
+                &self.namespaces,
+                &self.decimal_formats,
+            )
+        } else {
+            Ok(same_number_node(ctx.doc, node, current))
+        }
+    }
+
+    fn preceding_count(
+        &self,
+        ctx: ExecContext<'_>,
+        vars: &BTreeMap<String, Value>,
+        node: XNode,
+        pattern: Option<&str>,
+        current: XNode,
+    ) -> Result<usize, XsltError> {
+        let mut count = 0_usize;
+        match node {
+            XNode::Tree(index) => {
+                let Some(parent) = ctx.doc.parent(index) else {
+                    return Ok(0);
+                };
+                for sibling in ctx.doc.children(parent) {
+                    if *sibling == index {
+                        break;
+                    }
+                    if self.node_matches_count(
+                        ctx,
+                        vars,
+                        XNode::Tree(*sibling),
+                        pattern,
+                        current,
+                    )? {
+                        count += 1;
+                    }
+                }
+            }
+            XNode::Attribute { owner, index } => {
+                for candidate in 0..index {
+                    if self.node_matches_count(
+                        ctx,
+                        vars,
+                        XNode::Attribute {
+                            owner,
+                            index: candidate,
+                        },
+                        pattern,
+                        current,
+                    )? {
+                        count += 1;
+                    }
+                }
+            }
+            XNode::Namespace { .. } => {}
+        }
+        Ok(count)
+    }
+
     fn instruction(
         &self,
         ctx: ExecContext<'_>,
@@ -1597,6 +2391,7 @@ impl XsltStylesheet {
                     ctx.pos,
                     vars,
                     &self.namespaces,
+                    &self.decimal_formats,
                 )?
                 .string(ctx.doc);
                 let disable = self
@@ -1617,6 +2412,7 @@ impl XsltStylesheet {
                     ctx.pos,
                     vars,
                     &self.namespaces,
+                    &self.decimal_formats,
                 )? {
                     Value::Nodes(nodes) => {
                         let mut out = ResultFragment::default();
@@ -1648,6 +2444,7 @@ impl XsltStylesheet {
                     ctx.pos,
                     vars,
                     &self.namespaces,
+                    &self.decimal_formats,
                 )?
                 else {
                     return Err(XsltError::new("xsl:for-each select is not a node-set"));
@@ -1669,8 +2466,16 @@ impl XsltStylesheet {
                     .source
                     .attribute(n, None, "test")
                     .ok_or_else(|| XsltError::new("if lacks test"))?;
-                if eval_xnode_expression(test, ctx.doc, ctx.node, ctx.pos, vars, &self.namespaces)?
-                    .boolean()
+                if eval_xnode_expression(
+                    test,
+                    ctx.doc,
+                    ctx.node,
+                    ctx.pos,
+                    vars,
+                    &self.namespaces,
+                    &self.decimal_formats,
+                )?
+                .boolean()
                 {
                     self.child_sequence(ctx, n, vars)
                 } else {
@@ -1709,6 +2514,7 @@ impl XsltStylesheet {
                                 ctx.pos,
                                 vars,
                                 &self.namespaces,
+                                &self.decimal_formats,
                             )?
                             .boolean()
                             {
@@ -1784,41 +2590,7 @@ impl XsltStylesheet {
                 }))
             }
             "copy" => self.copy_instruction(ctx, n, vars),
-            "number" => {
-                if let Some(value_select) = self.source.attribute(n, None, "value") {
-                    let value = eval_xnode_expression(
-                        value_select,
-                        ctx.doc,
-                        ctx.node,
-                        ctx.pos,
-                        vars,
-                        &self.namespaces,
-                    )?
-                    .number(ctx.doc);
-                    return Ok(ResultFragment::text(
-                        xpath::xpath_number_string(value),
-                        false,
-                    ));
-                }
-                let mut position = 1usize;
-                let tree_context = context_tree_node(ctx.node);
-                if let Some(parent) = ctx.doc.parent(tree_context)
-                    && let Some(current) = ctx.doc.element(tree_context)
-                {
-                    position = ctx
-                        .doc
-                        .children(parent)
-                        .iter()
-                        .filter(|sibling| {
-                            ctx.doc
-                                .element(**sibling)
-                                .is_some_and(|e| e.name == current.name)
-                        })
-                        .position(|x| *x == tree_context)
-                        .map_or(1, |x| x + 1);
-                }
-                Ok(ResultFragment::text(position.to_string(), false))
-            }
+            "number" => self.number_instruction(ctx, n, vars),
             "fallback" => self.child_sequence(ctx, n, vars),
             "variable" | "param" => {
                 let name = self
@@ -1835,6 +2607,7 @@ impl XsltStylesheet {
                             ctx.pos,
                             vars,
                             &self.namespaces,
+                            &self.decimal_formats,
                         )?
                     } else {
                         Value::ResultTreeFragment(self.child_sequence(ctx, n, vars)?)

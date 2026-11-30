@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 
 use ae_xml::{XmlDocument, XmlNodeKind};
 
-use crate::{ResultFragment, XsltError};
+use crate::number::{DecimalFormat, default_decimal_format, format_number};
+use crate::{ResultFragment, XSLT_NAMESPACE, XsltError};
 
 /// `XPath` node identity, including attribute and namespace nodes which are not tree children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -163,7 +164,7 @@ fn normalize_xml_space(input: &str) -> String {
 }
 
 /// Spec: `XPath` 1.0 §4.4 `round`. Ties go toward +∞, and values in `[-0.5, 0)` become `-0.0`.
-fn xpath_round(n: f64) -> f64 {
+pub(crate) fn xpath_round(n: f64) -> f64 {
     if n.is_nan() || !n.is_finite() {
         return n;
     }
@@ -178,7 +179,11 @@ fn xpath_round(n: f64) -> f64 {
 
 const IMPLICIT_XML_NAMESPACE_INDEX: usize = usize::MAX;
 
-fn namespace_node_parts(doc: &XmlDocument, owner: usize, index: usize) -> (Option<&str>, &str) {
+pub(crate) fn namespace_node_parts(
+    doc: &XmlDocument,
+    owner: usize,
+    index: usize,
+) -> (Option<&str>, &str) {
     if index == IMPLICIT_XML_NAMESPACE_INDEX {
         return (Some("xml"), "http://www.w3.org/XML/1998/namespace");
     }
@@ -203,10 +208,14 @@ pub(crate) struct XPathContext<'a> {
     pub size: usize,
     pub variables: &'a BTreeMap<String, XPathValue>,
     pub namespaces: &'a BTreeMap<String, String>,
+    pub decimal_formats: &'a BTreeMap<String, DecimalFormat>,
 }
 
-/// Maximum recursion depth permitted for `XPath` expression parsing and evaluation.
-const MAX_XPATH_DEPTH: usize = 128;
+/// `XPath` parse and evaluation depth is bounded only by stack protection.
+///
+/// `XPath` 1.0 has no expression-depth feature limit. [`crate::STACK_PROTECTION_LIMIT`]
+/// exists so a nest deeper than the process can recurse returns an error instead of
+/// aborting. It is not a limit on realistic stylesheets.
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Expr {
@@ -500,8 +509,8 @@ impl Parser {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, XsltError>,
     ) -> Result<T, XsltError> {
-        if self.depth >= MAX_XPATH_DEPTH {
-            return Err(XsltError::new("XPath expression recursion limit exceeded"));
+        if self.depth >= crate::STACK_PROTECTION_LIMIT {
+            return Err(XsltError::new("XPath stack protection limit exceeded"));
         }
         self.depth += 1;
         let result = f(self);
@@ -1204,8 +1213,8 @@ fn filter_nodes(
     depth: usize,
 ) -> Result<Vec<XNode>, XsltError> {
     for predicate in predicates {
-        if depth + 1 >= MAX_XPATH_DEPTH {
-            return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+        if depth + 1 >= crate::STACK_PROTECTION_LIMIT {
+            return Err(XsltError::new("XPath stack protection limit exceeded"));
         }
         let size = nodes.len();
         let mut filtered = Vec::new();
@@ -1231,8 +1240,8 @@ fn eval_step(
     input: Vec<XNode>,
     depth: usize,
 ) -> Result<Vec<XNode>, XsltError> {
-    if depth >= MAX_XPATH_DEPTH {
-        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    if depth >= crate::STACK_PROTECTION_LIMIT {
+        return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     // Spec: XPath 1.0 §2.1 and §2.4. Predicates apply to each context node's axis node-set
     // before the results are unioned. `//x[1]` is therefore the first `x` child of every node,
@@ -1264,8 +1273,8 @@ fn eval_path(
     ctx: &XPathContext<'_>,
     depth: usize,
 ) -> Result<XPathValue, XsltError> {
-    if depth >= MAX_XPATH_DEPTH {
-        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    if depth >= crate::STACK_PROTECTION_LIMIT {
+        return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     let mut nodes = if absolute {
         vec![XNode::Tree(0)]
@@ -1342,8 +1351,8 @@ fn compare_primitive(
 }
 
 fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>, depth: usize) -> Result<XPathValue, XsltError> {
-    if depth >= MAX_XPATH_DEPTH {
-        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    if depth >= crate::STACK_PROTECTION_LIMIT {
+        return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     match expr {
         Expr::Literal(s) => Ok(XPathValue::String(s.clone())),
@@ -1422,8 +1431,8 @@ fn eval_function(
     ctx: &XPathContext<'_>,
     depth: usize,
 ) -> Result<XPathValue, XsltError> {
-    if depth >= MAX_XPATH_DEPTH {
-        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    if depth >= crate::STACK_PROTECTION_LIMIT {
+        return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     let values = args
         .iter()
@@ -1752,10 +1761,200 @@ fn eval_function(
             arity(0)?;
             Ok(XPathValue::Nodes(vec![ctx.current]))
         }
+        "generate-id" => generate_id(ctx, &values),
+        "system-property" => system_property(ctx, &values),
+        "element-available" => element_available(ctx, &values),
+        "function-available" => function_available(ctx, &values),
+        "format-number" => format_number_call(ctx, &values),
         _ => Err(XsltError::new(format!(
             "unsupported XPath function {name}()"
         ))),
     }
+}
+
+fn generate_id(ctx: &XPathContext<'_>, values: &[XPathValue]) -> Result<XPathValue, XsltError> {
+    if values.len() > 1 {
+        return Err(XsltError::new("wrong arity for generate-id()"));
+    }
+    // Spec: XSLT 1.0 §12.4. The id is an XML Name, stable for a node in this transform.
+    let node = if values.is_empty() {
+        Some(ctx.node)
+    } else if let XPathValue::Nodes(nodes) = &values[0] {
+        nodes
+            .iter()
+            .copied()
+            .min_by_key(|node| node_sort_key(*node))
+    } else {
+        return Err(XsltError::new("generate-id() requires a node-set"));
+    };
+    let Some(node) = node else {
+        return Ok(XPathValue::String(String::new()));
+    };
+    let id = match node {
+        XNode::Tree(index) => format!("n{index}"),
+        XNode::Attribute { owner, index } => format!("a{owner}x{index}"),
+        XNode::Namespace { owner, index } => format!("s{owner}x{index}"),
+    };
+    Ok(XPathValue::String(id))
+}
+
+fn system_property(ctx: &XPathContext<'_>, values: &[XPathValue]) -> Result<XPathValue, XsltError> {
+    if values.len() != 1 {
+        return Err(XsltError::new("wrong arity for system-property()"));
+    }
+    // Spec: XSLT 1.0 §12.4. `xsl:version` is the number 1.0. Unknown properties are empty.
+    let (uri, local) = expand_function_qname(&values[0].string(ctx.document), ctx.namespaces)?;
+    if uri.as_deref() == Some(XSLT_NAMESPACE) {
+        return Ok(match local.as_str() {
+            "version" => XPathValue::Number(1.0),
+            "vendor" => XPathValue::String("Aux Engine".to_owned()),
+            "vendor-url" => XPathValue::String("urn:aux-engine:xslt".to_owned()),
+            _ => XPathValue::String(String::new()),
+        });
+    }
+    Ok(XPathValue::String(String::new()))
+}
+
+fn element_available(
+    ctx: &XPathContext<'_>,
+    values: &[XPathValue],
+) -> Result<XPathValue, XsltError> {
+    if values.len() != 1 {
+        return Err(XsltError::new("wrong arity for element-available()"));
+    }
+    // Spec: XSLT 1.0 §15. A null namespace is never an instruction. Extension elements
+    // are unavailable. `xsl:apply-imports` is an instruction this processor does not implement.
+    let (uri, local) = expand_function_qname(&values[0].string(ctx.document), ctx.namespaces)?;
+    let available = uri.as_deref() == Some(XSLT_NAMESPACE) && xslt_instruction_implemented(&local);
+    Ok(XPathValue::Boolean(available))
+}
+
+fn function_available(
+    ctx: &XPathContext<'_>,
+    values: &[XPathValue],
+) -> Result<XPathValue, XsltError> {
+    if values.len() != 1 {
+        return Err(XsltError::new("wrong arity for function-available()"));
+    }
+    // Spec: XSLT 1.0 §14.2. Unprefixed names are the core library. `document()` and
+    // `unparsed-entity-uri()` are not implemented, so they are not available.
+    let (uri, local) = expand_function_qname(&values[0].string(ctx.document), ctx.namespaces)?;
+    let available = uri.is_none() && xpath_function_implemented(&local);
+    Ok(XPathValue::Boolean(available))
+}
+
+fn format_number_call(
+    ctx: &XPathContext<'_>,
+    values: &[XPathValue],
+) -> Result<XPathValue, XsltError> {
+    if values.len() != 2 && values.len() != 3 {
+        return Err(XsltError::new("wrong arity for format-number()"));
+    }
+    let number = values[0].number(ctx.document);
+    let pattern = values[1].string(ctx.document);
+    let format = if values.len() == 2 {
+        ctx.decimal_formats
+            .get("")
+            .unwrap_or_else(|| default_decimal_format())
+    } else {
+        let key = decimal_format_key(&values[2].string(ctx.document), ctx.namespaces)?;
+        ctx.decimal_formats.get(&key).ok_or_else(|| {
+            XsltError::new(format!(
+                "unknown decimal format {}",
+                values[2].string(ctx.document)
+            ))
+        })?
+    };
+    Ok(XPathValue::String(format_number(number, &pattern, format)?))
+}
+
+fn xslt_instruction_implemented(local: &str) -> bool {
+    matches!(
+        local,
+        "apply-templates"
+            | "call-template"
+            | "attribute"
+            | "choose"
+            | "comment"
+            | "copy"
+            | "copy-of"
+            | "element"
+            | "fallback"
+            | "for-each"
+            | "if"
+            | "message"
+            | "number"
+            | "processing-instruction"
+            | "text"
+            | "value-of"
+            | "variable"
+    )
+}
+
+fn xpath_function_implemented(local: &str) -> bool {
+    matches!(
+        local,
+        "last"
+            | "position"
+            | "count"
+            | "id"
+            | "local-name"
+            | "namespace-uri"
+            | "name"
+            | "string"
+            | "concat"
+            | "starts-with"
+            | "contains"
+            | "substring-before"
+            | "substring-after"
+            | "substring"
+            | "string-length"
+            | "normalize-space"
+            | "translate"
+            | "boolean"
+            | "not"
+            | "true"
+            | "false"
+            | "lang"
+            | "number"
+            | "sum"
+            | "floor"
+            | "ceiling"
+            | "round"
+            | "key"
+            | "current"
+            | "generate-id"
+            | "system-property"
+            | "element-available"
+            | "function-available"
+            | "format-number"
+    )
+}
+
+/// Expands a function or property `QName`. Unprefixed names have no namespace.
+fn expand_function_qname(
+    qname: &str,
+    namespaces: &BTreeMap<String, String>,
+) -> Result<(Option<String>, String), XsltError> {
+    let (prefix, local) = crate::split_valid_qname(qname)
+        .map_err(|_| XsltError::new(format!("invalid QName {qname:?}")))?;
+    let uri = prefix
+        .map(|prefix| {
+            namespaces
+                .get(prefix)
+                .cloned()
+                .ok_or_else(|| XsltError::new(format!("unbound namespace prefix {prefix}")))
+        })
+        .transpose()?;
+    Ok((uri, local.to_owned()))
+}
+
+pub(crate) fn decimal_format_key(
+    qname: &str,
+    namespaces: &BTreeMap<String, String>,
+) -> Result<String, XsltError> {
+    let (uri, local) = expand_function_qname(qname, namespaces)?;
+    Ok(format!("{}\u{0}{local}", uri.unwrap_or_default()))
 }
 
 fn is_descendant_or_self_node_step(step: &Step) -> bool {
@@ -1789,8 +1988,8 @@ fn step_pattern_matches(
     ctx: &XPathContext<'_>,
     depth: usize,
 ) -> Result<bool, XsltError> {
-    if depth >= MAX_XPATH_DEPTH {
-        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    if depth >= crate::STACK_PROTECTION_LIMIT {
+        return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     if !matches!(step.axis, Axis::Child | Axis::Attribute) {
         return Ok(false);
@@ -1810,8 +2009,8 @@ fn pattern_chain_matches(
     ctx: &XPathContext<'_>,
     depth: usize,
 ) -> Result<bool, XsltError> {
-    if depth >= MAX_XPATH_DEPTH {
-        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    if depth >= crate::STACK_PROTECTION_LIMIT {
+        return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     if !step_pattern_matches(&steps[index], ctx, depth + 1)? {
         return Ok(false);
@@ -1877,8 +2076,8 @@ fn pattern_expression_matches(
     ctx: &XPathContext<'_>,
     depth: usize,
 ) -> Result<bool, XsltError> {
-    if depth >= MAX_XPATH_DEPTH {
-        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    if depth >= crate::STACK_PROTECTION_LIMIT {
+        return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     match expr {
         Expr::Binary(left, BinaryOp::Union, right) => {
@@ -1945,6 +2144,7 @@ pub(crate) fn xslt_pattern_matches(
     pattern: &str,
     variables: &BTreeMap<String, XPathValue>,
     namespaces: &BTreeMap<String, String>,
+    decimal_formats: &BTreeMap<String, DecimalFormat>,
 ) -> Result<bool, XsltError> {
     let expression = parse_xpath(pattern)?;
     let ctx = XPathContext {
@@ -1955,6 +2155,7 @@ pub(crate) fn xslt_pattern_matches(
         size: 1,
         variables,
         namespaces,
+        decimal_formats,
     };
     pattern_expression_matches(&expression, &ctx, 0)
 }
@@ -1974,6 +2175,7 @@ pub(crate) fn evaluate_parsed(
 ///
 /// # Errors
 /// Returns an error for syntax, type mismatches, undefined variables, or unsupported expressions.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_xpath_expression_at(
     doc: &XmlDocument,
     expression: &str,
@@ -1982,6 +2184,7 @@ pub(crate) fn evaluate_xpath_expression_at(
     size: usize,
     variables: &BTreeMap<String, XPathValue>,
     namespaces: &BTreeMap<String, String>,
+    decimal_formats: &BTreeMap<String, DecimalFormat>,
 ) -> Result<XPathValue, XsltError> {
     let expr = parse_xpath(expression)?;
     let ctx = XPathContext {
@@ -1992,6 +2195,7 @@ pub(crate) fn evaluate_xpath_expression_at(
         size,
         variables,
         namespaces,
+        decimal_formats,
     };
     evaluate_parsed(&expr, &ctx)
 }
@@ -2006,6 +2210,16 @@ pub(crate) fn evaluate_xpath_expression(
     context_node: XNode,
     variables: &BTreeMap<String, XPathValue>,
     namespaces: &BTreeMap<String, String>,
+    decimal_formats: &BTreeMap<String, DecimalFormat>,
 ) -> Result<XPathValue, XsltError> {
-    evaluate_xpath_expression_at(doc, expression, context_node, 1, 1, variables, namespaces)
+    evaluate_xpath_expression_at(
+        doc,
+        expression,
+        context_node,
+        1,
+        1,
+        variables,
+        namespaces,
+        decimal_formats,
+    )
 }

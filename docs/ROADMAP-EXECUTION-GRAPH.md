@@ -197,7 +197,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Medium, high confidence.
 
 ### N02 — M1 Formally Verified URL, Encoding & Clean-Room Core Networking
-- **State**: `active` (Wave 1 Worker 3 on `lane/n02-url-encoding-net`)
+- **State**: `verified` (checkpoint merged from `lane/n02-url-encoding-net` @ `1d69f25`. Full WPT `/fetch`, a 24-hour fuzz run, and executed Verus proofs are still open.)
 - **Requirements covered**: §5 (Verus URL proof), §6 (HTTP/1.1, clean-room `ae-h2`/`ae-h3`, QUIC, TLS/PQ, DNS, Fetch, ORB, cache, cookies, proxies, UA/Client Hints, optional OHTTP reputation hook)
 - **Implementation prerequisites**: `N00` (`ae-base`, `ae-ipc-schema`, `ae-ipc`)
 - **Acceptance prerequisites**: `N01` (WHATWG URL, Encoding, WPT `/fetch`, `/cors`, `/url` suites)

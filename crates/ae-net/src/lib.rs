@@ -42,6 +42,8 @@
 //! Spec: Aux Engine SPEC §6 (Networking, Security Policies, and Speculative Loading).
 
 pub mod cache;
+pub mod client;
+pub mod cookie_date;
 pub mod cookies;
 pub mod dns;
 pub mod h2;
@@ -53,10 +55,18 @@ mod hpack_huffman_table;
 pub mod http1;
 pub mod partition;
 pub mod proxy;
+pub mod qpack_dyn;
+pub mod quic;
 pub mod realtime;
+pub mod reputation;
 pub mod security;
+#[cfg(test)]
+mod test_tls_fixture;
 pub mod tls;
+#[cfg(test)]
+mod tls_loopback_tests;
 pub mod ua;
+pub mod webtransport;
 
 pub use h2::{ExtensiblePriority, H2Connection, H2Error, H2Event, H2Frame, H2Role};
 pub use headers::{HeaderError, HeaderName, HeaderValue, Headers, is_tchar};

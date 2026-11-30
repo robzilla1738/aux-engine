@@ -1,0 +1,909 @@
+//! Blocking HTTP client integration: partitioned connection pool, protocol
+//! selection (HTTP/1.1 and clean-room HTTP/2), TLS termination, HSTS upgrades,
+//! cookie/cache integration, reputation hook, and redirect handling.
+//!
+//! This is the embedder-facing network API for Tier 0. It deliberately uses
+//! blocking I/O because the workspace has no async runtime yet; the connection
+//! pool and protocol state machines are runtime-agnostic and will be driven by
+//! the runtime lane when it lands. H2 multiplexing is therefore serialized per
+//! connection here (correct, if not parallel); the pool reuses connections
+//! across requests per SPEC §6 keying.
+//!
+//! Spec: RFC 9110/9112/9113, SPEC.md §6 (partitioned networking).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ae_url::Url;
+use rustls::{ClientConnection, StreamOwned};
+
+use crate::cache::{
+    CacheDecision, CacheEntry, HttpCache, freshness_lifetime, is_storable, now_unix,
+};
+use crate::cookies::{CookieRequest, CookieStore, parse_set_cookie};
+use crate::h2::{H2Connection, H2Event, H2Role, request_headers};
+use crate::headers::Headers;
+use crate::hpack::HpackField;
+use crate::partition::{ConnectionKey, NetworkPartitionKey};
+use crate::reputation::{ReputationVerdict, UrlReputationDelegate};
+use crate::security::HstsStore;
+use crate::tls::{self, ALPN_H2, ALPN_HTTP11};
+use crate::ua::UserAgent;
+
+/// Errors surfaced by the client API.
+#[derive(Debug)]
+pub enum ClientError {
+    /// URL parse or unsupported-scheme error.
+    InvalidUrl(String),
+    /// TCP/TLS/connectivity failure.
+    Transport(String),
+    /// HTTP/1.1 protocol error.
+    Http1(crate::http1::Http1Error),
+    /// HTTP/2 protocol error.
+    Http2(crate::h2::H2Error),
+    /// Reputation delegate blocked the URL.
+    BlockedByReputation,
+    /// Too many redirects.
+    RedirectLimit,
+    /// TLS-specific failure.
+    Tls(crate::tls::AuxTlsError),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUrl(m) => write!(f, "invalid URL: {m}"),
+            Self::Transport(m) => write!(f, "transport error: {m}"),
+            Self::Http1(e) => write!(f, "HTTP/1.1 error: {e}"),
+            Self::Http2(e) => write!(f, "HTTP/2 error: {e}"),
+            Self::BlockedByReputation => f.write_str("blocked by URL reputation verdict"),
+            Self::RedirectLimit => f.write_str("redirect limit exceeded"),
+            Self::Tls(e) => write!(f, "TLS error: {e}"),
+        }
+    }
+}
+impl std::error::Error for ClientError {}
+
+/// Which protocol served the response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegotiatedProtocol {
+    /// HTTP/1.1 over cleartext or TLS.
+    Http11,
+    /// HTTP/2 over TLS or cleartext (h2c not implemented).
+    Http2,
+}
+
+/// A client request.
+#[derive(Debug, Clone)]
+pub struct FetchRequest {
+    /// Absolute http(s) URL.
+    pub url: String,
+    /// Method token (default GET).
+    pub method: String,
+    /// Additional request headers.
+    pub headers: Headers,
+    /// Request body bytes.
+    pub body: Vec<u8>,
+    /// SPEC §6 partition key.
+    pub partition: NetworkPartitionKey,
+    /// Whether to include credentials (cookies) cross-site.
+    pub include_credentials: bool,
+    /// Top-level-navigation flag for SameSite=Lax.
+    pub is_top_level_navigation: bool,
+    /// Same-site-for-cookies relationship computed by the caller.
+    pub same_site_for_cookies: bool,
+}
+
+impl FetchRequest {
+    /// Minimal GET constructor.
+    #[must_use]
+    pub fn get(url: &str, partition: NetworkPartitionKey) -> Self {
+        Self {
+            url: url.to_owned(),
+            method: "GET".to_owned(),
+            headers: Headers::new(),
+            body: Vec::new(),
+            partition,
+            include_credentials: true,
+            is_top_level_navigation: false,
+            same_site_for_cookies: true,
+        }
+    }
+}
+
+/// A client response.
+#[derive(Debug, Clone)]
+pub struct FetchResponse {
+    /// Final URL after redirects.
+    pub url: String,
+    /// Status code.
+    pub status: u16,
+    /// Response headers.
+    pub headers: Headers,
+    /// Decoded body.
+    pub body: Vec<u8>,
+    /// Protocol that served the response.
+    pub protocol: NegotiatedProtocol,
+    /// Whether the response came from the partitioned cache.
+    pub from_cache: bool,
+}
+
+/// One pooled transport: plaintext or TLS stream over TCP.
+#[derive(Debug)]
+enum Transport {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Transport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(buf),
+            Self::Tls(s) => s.write_all(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// Pooled connection state (opaque; internals are crate-private).
+#[derive(Debug)]
+pub struct PooledConnection(PooledConnectionInner);
+
+#[derive(Debug)]
+enum PooledConnectionInner {
+    /// HTTP/1.1 connection — serial request/response, one at a time.
+    H1 { transport: Transport },
+    /// HTTP/2 connection — multiplexed state machine + transport.
+    H2 {
+        transport: Transport,
+        connection: Box<H2Connection>,
+    },
+}
+
+/// Partitioned connection pool. Connections are keyed per SPEC §6 and never
+/// cross partitions, sites, or proxy identities.
+#[derive(Debug, Default)]
+pub struct ConnectionPool {
+    connections: HashMap<ConnectionKey, Vec<PooledConnection>>,
+}
+
+impl ConnectionPool {
+    /// Returns mutable access to a pooled connection of any protocol for `key`,
+    /// or `None` when the pool is empty for the key.
+    pub fn take(&mut self, key: &ConnectionKey) -> Option<PooledConnection> {
+        self.connections.get_mut(key).and_then(Vec::pop)
+    }
+
+    /// Returns a connection to the pool for reuse.
+    pub fn put(&mut self, key: ConnectionKey, connection: PooledConnection) {
+        self.connections.entry(key).or_default().push(connection);
+    }
+
+    /// Number of idle pooled connections.
+    #[must_use]
+    pub fn idle_len(&self) -> usize {
+        self.connections.values().map(Vec::len).sum()
+    }
+
+    /// Drops all connections for a partition (e.g., when storage is cleared).
+    pub fn clear_partition(&mut self, partition: &NetworkPartitionKey) {
+        self.connections
+            .retain(|key, _| key.partition != *partition);
+    }
+}
+
+/// The embedder-facing blocking HTTP client.
+#[derive(Debug)]
+pub struct HttpClient {
+    /// Partitioned connection pool.
+    pub pool: ConnectionPool,
+    /// Partitioned cookie jar (CHIPS-aware).
+    pub cookies: CookieStore,
+    /// Partitioned HTTP cache.
+    pub cache: HttpCache,
+    /// HSTS host cache.
+    pub hsts: HstsStore,
+    /// Optional off-by-default reputation hook.
+    pub reputation: Option<Arc<dyn UrlReputationDelegate>>,
+    /// TLS configuration shared across connections.
+    tls_config: Arc<rustls::ClientConfig>,
+    /// User-Agent metadata attached to requests.
+    user_agent: UserAgent,
+    /// Maximum redirects followed (Fetch uses 20).
+    pub max_redirects: u8,
+}
+
+impl HttpClient {
+    /// Builds a client with platform-verified TLS advertising h2 + http/1.1.
+    ///
+    /// # Errors
+    /// Returns TLS configuration errors.
+    pub fn new(user_agent: UserAgent) -> Result<Self, ClientError> {
+        let config = tls::client_config(&[ALPN_H2, ALPN_HTTP11]).map_err(ClientError::Tls)?;
+        Ok(Self::with_tls_config(user_agent, Arc::new(config)))
+    }
+
+    /// Builds a client with a caller-supplied TLS configuration (testing/pinning).
+    #[must_use]
+    pub fn with_tls_config(user_agent: UserAgent, tls_config: Arc<rustls::ClientConfig>) -> Self {
+        Self {
+            pool: ConnectionPool::default(),
+            cookies: CookieStore::default(),
+            cache: HttpCache::default(),
+            hsts: HstsStore::default(),
+            reputation: None,
+            tls_config,
+            user_agent,
+            max_redirects: 20,
+        }
+    }
+
+    /// Performs a fetch end-to-end with the SPEC §6 pipeline:
+    /// reputation → HSTS upgrade → cache → cookies → pool → protocol dispatch
+    /// → response processing (set-cookie, HSTS, cache store) → redirects.
+    ///
+    /// # Errors
+    /// Returns transport, protocol, or policy errors.
+    pub fn fetch(&mut self, request: &FetchRequest) -> Result<FetchResponse, ClientError> {
+        let mut current = request.clone();
+        let mut redirects = 0u8;
+        loop {
+            let response = self.fetch_once(&current)?;
+            if is_redirect(response.status) && redirects < self.max_redirects {
+                if let Some(location) = response.headers.get("location").and_then(|v| v.as_str()) {
+                    let base = Url::parse(&current.url)
+                        .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+                    let next = Url::parse_with_base(location, Some(&base))
+                        .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+                    redirects += 1;
+                    current.url = next.serialize(true);
+                    if response.status == 303
+                        || ((response.status == 301 || response.status == 302)
+                            && current.method == "POST")
+                    {
+                        current.method = "GET".to_owned();
+                        current.body = Vec::new();
+                    }
+                    continue;
+                }
+            }
+            return Ok(response);
+        }
+    }
+
+    fn fetch_once(&mut self, request: &FetchRequest) -> Result<FetchResponse, ClientError> {
+        // 1. Reputation hook (off by default).
+        if let Some(delegate) = &self.reputation {
+            if delegate.check_url(&request.url) == ReputationVerdict::Block {
+                return Err(ClientError::BlockedByReputation);
+            }
+        }
+        // 2. Parse + HSTS upgrade.
+        let mut url =
+            Url::parse(&request.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        if url.scheme() == "http" {
+            if let Some(upgraded) = self.hsts.upgrade_url(&request.url, now_unix()) {
+                url = Url::parse(&upgraded).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+            }
+        }
+        let scheme = url.scheme().to_owned();
+        if scheme != "http" && scheme != "https" {
+            return Err(ClientError::InvalidUrl(format!(
+                "unsupported scheme {scheme}"
+            )));
+        }
+        let host = url.hostname();
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| ClientError::InvalidUrl("no port".to_owned()))?;
+        let mut target = url.serialize_path();
+        if target.is_empty() {
+            target = "/".to_owned();
+        }
+        if let Some(query) = url.query() {
+            target.push('?');
+            target.push_str(query);
+        }
+
+        // 3. Cache lookup (GET/HEAD only).
+        let now = now_unix();
+        if matches!(request.method.as_str(), "GET" | "HEAD") {
+            let (decision, entry_body) = match self.cache.lookup(
+                &request.partition,
+                &request.method,
+                &url.serialize(true),
+                &request.headers,
+                now,
+            ) {
+                (CacheDecision::Fresh, Some(entry)) => (
+                    CacheDecision::Fresh,
+                    Some((entry.status, entry.headers.clone(), entry.body.clone())),
+                ),
+                other => (other.0, None),
+            };
+            if decision == CacheDecision::Fresh {
+                if let Some((status, headers, body)) = entry_body {
+                    return Ok(FetchResponse {
+                        url: url.serialize(true),
+                        status,
+                        headers,
+                        body,
+                        protocol: NegotiatedProtocol::Http11,
+                        from_cache: true,
+                    });
+                }
+            }
+        }
+
+        // 4. Attach cookies + UA.
+        let secure = scheme == "https";
+        let cookie_headers = self.attach_cookies(request, &host, &target, secure);
+
+        // 5. Acquire connection and dispatch.
+        let key = ConnectionKey::new(request.partition.clone(), &scheme, &host, port, None);
+        let (mut response, protocol, pooled) =
+            self.round_trip(&key, &host, port, secure, request, &target, cookie_headers)?;
+
+        // 6. Response processing: cookies, HSTS, cache.
+        self.process_response_cookies(request, &host, &target, secure, &response.headers);
+        if secure {
+            if let Some(hsts_value) = response
+                .headers
+                .get("strict-transport-security")
+                .and_then(|v| v.as_str())
+            {
+                let _ = self.hsts.process_header(&host, hsts_value, now);
+            }
+        }
+        if is_storable(&request.method, response.status, None, &response.headers) {
+            let lifetime = freshness_lifetime(&response.headers, response.status, now);
+            if lifetime > 0 {
+                self.cache.store(
+                    &request.partition,
+                    CacheEntry {
+                        status: response.status,
+                        headers: response.headers.clone(),
+                        body: response.body.clone(),
+                        stored_at_unix: now,
+                        freshness_lifetime_secs: lifetime,
+                        method: request.method.clone(),
+                        uri: url.serialize(true),
+                        vary_key: Vec::new(),
+                    },
+                );
+            }
+        }
+        response.protocol = protocol;
+        response.from_cache = false;
+        if let Some(conn) = pooled {
+            self.pool.put(key, conn);
+        }
+        Ok(response)
+    }
+
+    fn attach_cookies(
+        &mut self,
+        request: &FetchRequest,
+        host: &str,
+        target: &str,
+        secure: bool,
+    ) -> Option<String> {
+        let partition_key = format!(
+            "{}://{}",
+            request.partition.top_level_site.scheme(),
+            request.partition.top_level_site.host()
+        );
+        let ctx = CookieRequest {
+            host,
+            path: target.split('?').next().unwrap_or("/"),
+            secure_scheme: secure,
+            same_site_for_cookies: request.same_site_for_cookies,
+            is_top_level_navigation: request.is_top_level_navigation,
+            safe_method: matches!(
+                request.method.as_str(),
+                "GET" | "HEAD" | "OPTIONS" | "TRACE"
+            ),
+            partition: Some(&partition_key),
+            has_storage_access: false,
+            now_unix: now_unix(),
+        };
+        let cookies = self.cookies.cookies_for(&ctx);
+        if cookies.is_empty() {
+            None
+        } else {
+            Some(CookieStore::cookie_header(&cookies))
+        }
+    }
+
+    fn process_response_cookies(
+        &mut self,
+        request: &FetchRequest,
+        host: &str,
+        target: &str,
+        secure: bool,
+        headers: &Headers,
+    ) {
+        let now = now_unix();
+        let partition_key = format!(
+            "{}://{}",
+            request.partition.top_level_site.scheme(),
+            request.partition.top_level_site.host()
+        );
+        for value in headers.get_all("set-cookie") {
+            if let Some(text) = value.as_str() {
+                if let Ok(cookie) = parse_set_cookie(
+                    text,
+                    host,
+                    target.split('?').next().unwrap_or("/"),
+                    secure,
+                    now,
+                ) {
+                    self.cookies.store(cookie, Some(partition_key.clone()), now);
+                }
+            }
+        }
+    }
+
+    /// Performs one round trip, pooling-aware. Returns (response, protocol, connection-to-repool).
+    fn round_trip(
+        &mut self,
+        key: &ConnectionKey,
+        host: &str,
+        port: u16,
+        secure: bool,
+        request: &FetchRequest,
+        target: &str,
+        cookie_header: Option<String>,
+    ) -> Result<(FetchResponse, NegotiatedProtocol, Option<PooledConnection>), ClientError> {
+        let pooled = self.pool.take(key).map(|conn| conn.0);
+        match pooled {
+            Some(PooledConnectionInner::H2 {
+                transport,
+                connection,
+            }) => {
+                let result = self.h2_round_trip(
+                    transport,
+                    connection,
+                    host,
+                    target,
+                    request,
+                    cookie_header.as_deref(),
+                );
+                match result {
+                    Ok((response, transport, connection)) => Ok((
+                        response,
+                        NegotiatedProtocol::Http2,
+                        Some(PooledConnection(PooledConnectionInner::H2 {
+                            transport,
+                            connection,
+                        })),
+                    )),
+                    Err(err) => Err(err), // connection dropped on protocol error
+                }
+            }
+            Some(PooledConnectionInner::H1 { transport }) => {
+                match self.h1_round_trip(transport, host, target, request, cookie_header.as_deref())
+                {
+                    Ok((response, transport)) => Ok((
+                        response,
+                        NegotiatedProtocol::Http11,
+                        Some(PooledConnection(PooledConnectionInner::H1 { transport })),
+                    )),
+                    Err(err) => Err(err),
+                }
+            }
+            None => {
+                let (transport, protocol) = self.dial(key, host, port, secure)?;
+                match protocol {
+                    NegotiatedProtocol::Http2 => {
+                        let connection = Box::new(H2Connection::new(H2Role::Client));
+                        let result = self.h2_round_trip(
+                            transport,
+                            connection,
+                            host,
+                            target,
+                            request,
+                            cookie_header.as_deref(),
+                        );
+                        result.map(|(response, transport, connection)| {
+                            (
+                                response,
+                                NegotiatedProtocol::Http2,
+                                Some(PooledConnection(PooledConnectionInner::H2 {
+                                    transport,
+                                    connection,
+                                })),
+                            )
+                        })
+                    }
+                    NegotiatedProtocol::Http11 => {
+                        match self.h1_round_trip(
+                            transport,
+                            host,
+                            target,
+                            request,
+                            cookie_header.as_deref(),
+                        ) {
+                            Ok((response, transport)) => Ok((
+                                response,
+                                NegotiatedProtocol::Http11,
+                                Some(PooledConnection(PooledConnectionInner::H1 { transport })),
+                            )),
+                            Err(err) => Err(err),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dials TCP and optionally wraps TLS with ALPN negotiation.
+    fn dial(
+        &self,
+        _key: &ConnectionKey,
+        host: &str,
+        port: u16,
+        secure: bool,
+    ) -> Result<(Transport, NegotiatedProtocol), ClientError> {
+        let stream = TcpStream::connect((host, port))
+            .map_err(|e| ClientError::Transport(format!("connect {host}:{port}: {e}")))?;
+        stream.set_nodelay(true).ok();
+        if !secure {
+            return Ok((Transport::Plain(stream), NegotiatedProtocol::Http11));
+        }
+        let name = tls::server_name(host).map_err(ClientError::Tls)?;
+        let conn = ClientConnection::new(Arc::clone(&self.tls_config), name)
+            .map_err(|e| ClientError::Tls(tls::AuxTlsError::Rustls(e)))?;
+        let mut tls_stream = StreamOwned::new(conn, stream);
+        // rustls handshakes lazily; ALPN is meaningless until the handshake completes,
+        // so drive it explicitly before protocol selection. `StreamOwned` exposes its
+        // connection and socket fields for exactly this kind of integration.
+        while tls_stream.conn.is_handshaking() {
+            tls_stream
+                .conn
+                .complete_io(&mut tls_stream.sock)
+                .map_err(|e| ClientError::Transport(format!("tls handshake: {e}")))?;
+        }
+        let alpn = tls_stream.conn.alpn_protocol().map(<[u8]>::to_vec);
+        let protocol = if alpn.as_deref() == Some(ALPN_H2) {
+            NegotiatedProtocol::Http2
+        } else {
+            NegotiatedProtocol::Http11
+        };
+        Ok((Transport::Tls(Box::new(tls_stream)), protocol))
+    }
+
+    fn h1_round_trip(
+        &self,
+        mut transport: Transport,
+        host: &str,
+        target: &str,
+        request: &FetchRequest,
+        cookie_header: Option<&str>,
+    ) -> Result<(FetchResponse, Transport), ClientError> {
+        let mut headers = Headers::new();
+        drop(headers.append_str("host", host));
+        drop(headers.append_str("user-agent", &self.user_agent.ua_string));
+        drop(headers.append_str("accept", "*/*"));
+        drop(headers.append_str("connection", "keep-alive"));
+        if let Some(cookie) = cookie_header {
+            drop(headers.append_str("cookie", cookie));
+        }
+        if !request.body.is_empty() {
+            drop(headers.append_str("content-length", &request.body.len().to_string()));
+        }
+        for (name, value) in request.headers.iter() {
+            if let Some(v) = value.as_str() {
+                drop(headers.append_str(&name.to_string(), v));
+            }
+        }
+        let head = crate::http1::request_head(
+            &request.method,
+            target,
+            crate::http1::HttpVersion::Http11,
+            headers,
+        )
+        .map_err(ClientError::Http1)?;
+        let mut wire = crate::http1::serialize_request_head(&head);
+        wire.extend_from_slice(&request.body);
+        transport
+            .write_all(&wire)
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        transport
+            .flush()
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+
+        let mut transport_read = TransportReadAdapter { transport };
+        let response =
+            crate::http1::read_response(&mut transport_read, &request.method, 64 * 1024 * 1024)
+                .map_err(ClientError::Http1)?;
+        let transport = transport_read.transport;
+        Ok((
+            FetchResponse {
+                url: String::new(),
+                status: response.head.status,
+                headers: response.head.headers,
+                body: response.body,
+                protocol: NegotiatedProtocol::Http11,
+                from_cache: false,
+            },
+            transport,
+        ))
+    }
+
+    /// Pumps one H2 request/response over the connection state machine.
+    /// Processes one batch of H2 events for `stream_id`, folding status, headers, and
+    /// body into the accumulators. Returns true when the response stream ended.
+    fn process_h2_response_events(
+        events: &[H2Event],
+        stream_id: u32,
+        status: &mut u16,
+        headers: &mut Headers,
+        body: &mut Vec<u8>,
+    ) -> bool {
+        let mut done = false;
+        for event in events {
+            match event {
+                H2Event::Headers {
+                    stream_id: id,
+                    fields,
+                    end_stream,
+                    ..
+                } if *id == stream_id => {
+                    for field in fields {
+                        if field.name == b":status" {
+                            *status = std::str::from_utf8(&field.value)
+                                .unwrap_or("0")
+                                .parse()
+                                .unwrap_or(0);
+                        } else if field.name.first() != Some(&b':') {
+                            drop(headers.append_str(
+                                std::str::from_utf8(&field.name).unwrap_or_default(),
+                                std::str::from_utf8(&field.value).unwrap_or_default(),
+                            ));
+                        }
+                    }
+                    if *end_stream {
+                        done = true;
+                    }
+                }
+                H2Event::Data {
+                    stream_id: id,
+                    data,
+                    end_stream,
+                } if *id == stream_id => {
+                    body.extend_from_slice(data);
+                    if *end_stream {
+                        done = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        done
+    }
+
+    fn h2_round_trip(
+        &self,
+        mut transport: Transport,
+        mut connection: Box<H2Connection>,
+        host: &str,
+        target: &str,
+        request: &FetchRequest,
+        cookie_header: Option<&str>,
+    ) -> Result<(FetchResponse, Transport, Box<H2Connection>), ClientError> {
+        let scheme = if matches!(transport, Transport::Tls(_)) {
+            "https"
+        } else {
+            "http"
+        };
+        let mut fields = request_headers(&request.method, scheme, host, target, None);
+        fields.push(HpackField::new(
+            b"user-agent".to_vec(),
+            self.user_agent.ua_string.as_bytes().to_vec(),
+        ));
+        if let Some(cookie) = cookie_header {
+            fields.push(HpackField::new(
+                b"cookie".to_vec(),
+                cookie.as_bytes().to_vec(),
+            ));
+        }
+        let end_stream = request.body.is_empty();
+        let stream_id = connection
+            .start_stream(fields, end_stream)
+            .map_err(ClientError::Http2)?;
+        if !end_stream {
+            connection
+                .send_data(stream_id, &request.body, true)
+                .map_err(ClientError::Http2)?;
+        }
+        let pending = connection.take_output();
+        transport
+            .write_all(&pending)
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        transport
+            .flush()
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+
+        let mut status = 0u16;
+        let mut headers = Headers::new();
+        let mut body = Vec::new();
+        let mut buf = [0u8; 16_384];
+        for _ in 0..1000 {
+            let n = transport
+                .read(&mut buf)
+                .map_err(|e| ClientError::Transport(e.to_string()))?;
+            if n == 0 {
+                return Err(ClientError::Transport(
+                    "unexpected EOF in h2 response".to_owned(),
+                ));
+            }
+            let events = connection.receive(&buf[..n]).map_err(ClientError::Http2)?;
+            let done = Self::process_h2_response_events(
+                &events,
+                stream_id,
+                &mut status,
+                &mut headers,
+                &mut body,
+            );
+            if done {
+                // The stream is complete; trailing WINDOW_UPDATEs for a closed stream
+                // need not be transmitted (RFC 9113 §6.9 permits discarding them).
+                return Ok((
+                    FetchResponse {
+                        url: String::new(),
+                        status,
+                        headers,
+                        body,
+                        protocol: NegotiatedProtocol::Http2,
+                        from_cache: false,
+                    },
+                    transport,
+                    connection,
+                ));
+            }
+            let out = connection.take_output();
+            if !out.is_empty() {
+                transport
+                    .write_all(&out)
+                    .map_err(|e| ClientError::Transport(e.to_string()))?;
+                transport
+                    .flush()
+                    .map_err(|e| ClientError::Transport(e.to_string()))?;
+            }
+            if false {
+                return Ok((
+                    FetchResponse {
+                        url: String::new(),
+                        status,
+                        headers,
+                        body,
+                        protocol: NegotiatedProtocol::Http2,
+                        from_cache: false,
+                    },
+                    transport,
+                    connection,
+                ));
+            }
+        }
+        Err(ClientError::Transport(
+            "h2 response did not complete".to_owned(),
+        ))
+    }
+}
+
+/// Adapter exposing [`Transport`] as [`Read`] for the http1 reader helpers.
+struct TransportReadAdapter {
+    transport: Transport,
+}
+
+impl Read for TransportReadAdapter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.transport.read(buf)
+    }
+}
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Sets read/write timeouts — applied to pooled plaintext test sockets.
+pub fn apply_test_timeouts(stream: &TcpStream, timeout: Duration) {
+    drop(stream.set_read_timeout(Some(timeout)));
+    drop(stream.set_write_timeout(Some(timeout)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::partition::NetworkPartitionKey;
+    use ae_base::{SiteKey, StoragePartitionId};
+    use ae_url::{Host, Origin};
+    use std::net::TcpListener;
+    use std::thread;
+
+    type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn partition() -> TestResult<NetworkPartitionKey> {
+        Ok(NetworkPartitionKey::new(
+            StoragePartitionId::new(1),
+            SiteKey::new("http", "localhost")?,
+            SiteKey::new("http", "localhost")?,
+            Origin::new_tuple("http", Host::parse("localhost", false)?, None),
+        ))
+    }
+
+    fn client() -> TestResult<HttpClient> {
+        Ok(HttpClient::new(UserAgent::chromium_compatible(
+            crate::ua::Platform::Linux,
+            131,
+        ))?)
+    }
+
+    #[test]
+    fn end_to_end_h1_fetch_with_cookies_and_cache() -> TestResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || -> TestResult<usize> {
+            let mut served = 0usize;
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept()?;
+                let mut reader = crate::http1::Http1Reader::new(socket.try_clone()?);
+                let head = reader.read_request_head()?;
+                let body = b"hello-client".to_vec();
+                let mut headers = Headers::new();
+                drop(headers.append_str("content-length", &body.len().to_string()));
+                drop(headers.append_str("cache-control", "max-age=300"));
+                if served == 0 {
+                    drop(headers.append_str("set-cookie", "sid=xyz; Path=/"));
+                }
+                if head.headers.get("cookie").is_some() {
+                    drop(headers.append_str("x-saw-cookie", "yes"));
+                }
+                let mut wire = crate::http1::serialize_response_head(&crate::http1::ResponseHead {
+                    version: crate::http1::HttpVersion::Http11,
+                    status: 200,
+                    reason: "OK".to_owned(),
+                    headers,
+                });
+                wire.extend_from_slice(&body);
+                socket.write_all(&wire)?;
+                socket.flush()?;
+                served += 1;
+            }
+            Ok(served)
+        });
+
+        let mut client = client()?;
+        let url = format!("http://{addr}/resource");
+        let first = client.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert_eq!(first.status, 200);
+        assert_eq!(first.body, b"hello-client");
+        assert!(!first.from_cache);
+
+        // Second fetch must be served from cache — no new connection needed.
+        let second = client.fetch(&FetchRequest::get(&url, partition()?))?;
+        assert!(second.from_cache);
+        assert_eq!(second.body, b"hello-client");
+
+        // Cache expiry is keyed per partition; cookie jar stored sid=xyz.
+        assert!(client.cookies.len() > 0);
+        drop(server);
+        Ok(())
+    }
+}

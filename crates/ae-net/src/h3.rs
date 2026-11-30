@@ -216,7 +216,11 @@ pub struct QpackField {
     pub value: Vec<u8>,
 }
 
-fn qpack_write_integer(out: &mut Vec<u8>, prefix_bits: u8, high_bits: u8, value: u64) {
+pub(crate) fn qpack_write_int_pub(out: &mut Vec<u8>, prefix_bits: u8, high_bits: u8, value: u64) {
+    qpack_write_integer_impl(out, prefix_bits, high_bits, value);
+}
+
+fn qpack_write_integer_impl(out: &mut Vec<u8>, prefix_bits: u8, high_bits: u8, value: u64) {
     let max = (1u64 << prefix_bits) - 1;
     if value < max {
         out.push(high_bits | u8::try_from(value).unwrap_or(0));
@@ -231,7 +235,15 @@ fn qpack_write_integer(out: &mut Vec<u8>, prefix_bits: u8, high_bits: u8, value:
     out.push(u8::try_from(remaining).unwrap_or(0));
 }
 
-fn qpack_read_integer(input: &[u8], pos: &mut usize, prefix_bits: u8) -> Result<u64, H3Error> {
+pub(crate) fn qpack_read_int_pub(
+    input: &[u8],
+    pos: &mut usize,
+    prefix_bits: u8,
+) -> Result<u64, H3Error> {
+    qpack_read_integer_impl(input, pos, prefix_bits)
+}
+
+fn qpack_read_integer_impl(input: &[u8], pos: &mut usize, prefix_bits: u8) -> Result<u64, H3Error> {
     let first = input.get(*pos).copied().ok_or(H3Error::Truncated)?;
     *pos += 1;
     let max = (1u64 << prefix_bits) - 1;
@@ -256,8 +268,17 @@ fn qpack_read_integer(input: &[u8], pos: &mut usize, prefix_bits: u8) -> Result<
     }
 }
 
-fn qpack_write_string(out: &mut Vec<u8>, prefix_bits: u8, high_bits: u8, value: &[u8]) {
-    qpack_write_integer(
+pub(crate) fn qpack_write_string_pub(
+    out: &mut Vec<u8>,
+    prefix_bits: u8,
+    high_bits: u8,
+    value: &[u8],
+) {
+    qpack_write_string_impl(out, prefix_bits, high_bits, value);
+}
+
+fn qpack_write_string_impl(out: &mut Vec<u8>, prefix_bits: u8, high_bits: u8, value: &[u8]) {
+    qpack_write_integer_impl(
         out,
         prefix_bits,
         high_bits,
@@ -266,9 +287,21 @@ fn qpack_write_string(out: &mut Vec<u8>, prefix_bits: u8, high_bits: u8, value: 
     out.extend_from_slice(value);
 }
 
-fn qpack_read_string(input: &[u8], pos: &mut usize, prefix_bits: u8) -> Result<Vec<u8>, H3Error> {
+pub(crate) fn qpack_read_string_pub(
+    input: &[u8],
+    pos: &mut usize,
+    prefix_bits: u8,
+) -> Result<Vec<u8>, H3Error> {
+    qpack_read_string_impl(input, pos, prefix_bits)
+}
+
+fn qpack_read_string_impl(
+    input: &[u8],
+    pos: &mut usize,
+    prefix_bits: u8,
+) -> Result<Vec<u8>, H3Error> {
     let huffman = input.get(*pos).copied().ok_or(H3Error::Truncated)? & (1 << prefix_bits) != 0;
-    let len = qpack_read_integer(input, pos, prefix_bits)?;
+    let len = qpack_read_integer_impl(input, pos, prefix_bits)?;
     let len = usize::try_from(len).map_err(|_| H3Error::Malformed)?;
     let end = pos.checked_add(len).ok_or(H3Error::Malformed)?;
     let bytes = input.get(*pos..end).ok_or(H3Error::Truncated)?;
@@ -278,6 +311,11 @@ fn qpack_read_string(input: &[u8], pos: &mut usize, prefix_bits: u8) -> Result<V
     } else {
         Ok(bytes.to_vec())
     }
+}
+
+/// Static table lookup by index for QPACK codec modules.
+pub(crate) fn qpack_static_entry(index: u64) -> Option<(&'static [u8], &'static [u8])> {
+    QPACK_STATIC.get(usize::try_from(index).ok()?).copied()
 }
 
 /// Encodes a field section in static-only mode.
@@ -291,18 +329,18 @@ pub fn qpack_encode(fields: &[QpackField]) -> Vec<u8> {
             .position(|(n, v)| *n == field.name.as_slice() && *v == field.value.as_slice())
         {
             // §4.5.4 Indexed Field Line: '1' 'T=1 static' 6-bit index
-            qpack_write_integer(&mut out, 6, 0xC0, u64::try_from(index).unwrap_or(0));
+            qpack_write_integer_impl(&mut out, 6, 0xC0, u64::try_from(index).unwrap_or(0));
         } else if let Some(index) = QPACK_STATIC
             .iter()
             .position(|(n, _)| *n == field.name.as_slice())
         {
             // §4.5.6 Literal with static name reference: '0101' + 4-bit index
-            qpack_write_integer(&mut out, 4, 0x50, u64::try_from(index).unwrap_or(0));
-            qpack_write_string(&mut out, 7, 0, &field.value);
+            qpack_write_integer_impl(&mut out, 4, 0x50, u64::try_from(index).unwrap_or(0));
+            qpack_write_string_impl(&mut out, 7, 0, &field.value);
         } else {
             // §4.5.7 Literal Field Line with Literal Name: '001' N=0 H+3-bit name len
-            qpack_write_string(&mut out, 3, 0x20, &field.name);
-            qpack_write_string(&mut out, 7, 0, &field.value);
+            qpack_write_string_impl(&mut out, 3, 0x20, &field.name);
+            qpack_write_string_impl(&mut out, 7, 0, &field.value);
         }
     }
     out
@@ -316,17 +354,17 @@ pub fn qpack_encode(fields: &[QpackField]) -> Vec<u8> {
 /// Returns dynamic-table-forbidden or malformed errors.
 pub fn qpack_decode(input: &[u8]) -> Result<Vec<QpackField>, H3Error> {
     let mut pos = 0usize;
-    let ric = qpack_read_integer(input, &mut pos, 8)?;
+    let ric = qpack_read_integer_impl(input, &mut pos, 8)?;
     if ric != 0 {
         return Err(H3Error::DynamicTableForbidden);
     }
-    let _base = qpack_read_integer(input, &mut pos, 7)?; // Base
+    let _base = qpack_read_integer_impl(input, &mut pos, 7)?; // Base
     let mut fields = Vec::new();
     while pos < input.len() {
         let first = input.get(pos).copied().ok_or(H3Error::Truncated)?;
         if first & 0x80 != 0 {
             // Indexed field line; T bit 0x40: 1=static, 0=dynamic
-            let index = qpack_read_integer(input, &mut pos, 6)?;
+            let index = qpack_read_integer_impl(input, &mut pos, 6)?;
             if first & 0x40 == 0 {
                 return Err(H3Error::DynamicTableForbidden);
             }
@@ -342,19 +380,19 @@ pub fn qpack_decode(input: &[u8]) -> Result<Vec<QpackField>, H3Error> {
             if first & 0x10 == 0 {
                 return Err(H3Error::DynamicTableForbidden);
             }
-            let index = qpack_read_integer(input, &mut pos, 4)?;
+            let index = qpack_read_integer_impl(input, &mut pos, 4)?;
             let (name, _) = QPACK_STATIC
                 .get(usize::try_from(index).map_err(|_| H3Error::Malformed)?)
                 .ok_or(H3Error::Malformed)?;
-            let value = qpack_read_string(input, &mut pos, 7)?;
+            let value = qpack_read_string_impl(input, &mut pos, 7)?;
             fields.push(QpackField {
                 name: (*name).to_vec(),
                 value,
             });
         } else if first & 0xE0 == 0x20 {
             // Literal with literal name '001Nxxx'
-            let name = qpack_read_string(input, &mut pos, 3)?;
-            let value = qpack_read_string(input, &mut pos, 7)?;
+            let name = qpack_read_string_impl(input, &mut pos, 3)?;
+            let value = qpack_read_string_impl(input, &mut pos, 7)?;
             fields.push(QpackField { name, value });
         } else if first & 0xF0 == 0x20 {
             return Err(H3Error::Malformed);

@@ -176,9 +176,7 @@ pub fn parse_set_cookie(
                 }
             }
             "expires" => {
-                // RFC 6265bis §5.1.1 date parsing is performed by ae-url's time machinery in
-                // production; here numeric epoch values are accepted for deterministic use.
-                if let Ok(epoch) = attr_value.parse::<u64>() {
+                if let Some(epoch) = crate::cookie_date::parse_cookie_date(attr_value) {
                     session = false;
                     expires_unix = epoch;
                 }

@@ -617,7 +617,10 @@ impl HeapCage {
     }
 
     /// Runs `Drop::drop` in place for a swept cell before its cage memory is recycled.
-    pub(crate) fn drop_cell<T: 'static>(&mut self, cell: &VerifiedCell<T>) -> Result<(), CageError> {
+    pub(crate) fn drop_cell<T: 'static>(
+        &mut self,
+        cell: &VerifiedCell<T>,
+    ) -> Result<(), CageError> {
         let offset = cell.ptr().offset().ok_or(CageError::NullOffset)?;
         let align = align_of::<T>();
         if !offset.is_multiple_of(align) {

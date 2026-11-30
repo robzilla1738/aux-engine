@@ -108,7 +108,7 @@ pub trait Trace: 'static {
     /// Updates every outgoing GC reference held by `self` after moving collection.
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>);
 
-    /// Optional inline DOM [`NodeSlot`] owned by this GC cell for Dual-Region SoA reclamation.
+    /// Optional inline DOM [`NodeSlot`] owned by this GC cell for Dual-Region `SoA` reclamation.
     ///
     /// When `Some(slot)` is returned, sweeping this object automatically returns `slot`
     /// to the registered DOM `SlotAllocator` reclamation hook.
@@ -270,7 +270,7 @@ pub struct WriteBarrier<'a, 'gc> {
 }
 
 impl<'a, 'gc> WriteBarrier<'a, 'gc> {
-    pub(crate) fn new(
+    pub fn new(
         record_write: &'a mut dyn FnMut(CompressedPtr, CompressedPtr, CompressedPtr),
     ) -> Self {
         Self {
@@ -301,7 +301,7 @@ impl fmt::Debug for WriteBarrier<'_, '_> {
 
 #[derive(Debug)]
 struct RootSlot {
-    generation: u32,
+    generation: u64,
     ptr: CompressedPtr,
     type_id: TypeId,
     active: bool,
@@ -324,11 +324,24 @@ impl RootRegistry {
         }
     }
 
-    pub(crate) fn register<T: 'static>(&mut self, ptr: CompressedPtr) -> Result<(u32, u32), GcError> {
+    pub(crate) fn register<T: 'static>(
+        &mut self,
+        ptr: CompressedPtr,
+    ) -> Result<(u32, u64), GcError> {
+        self.register_type_erased(ptr, TypeId::of::<T>())
+    }
+
+    /// Registers a root whose concrete type identity was recovered from a verified snapshot
+    /// type-descriptor table rather than a monomorphized `Root<T>` handle.
+    pub(crate) fn register_type_erased(
+        &mut self,
+        ptr: CompressedPtr,
+        type_id: TypeId,
+    ) -> Result<(u32, u64), GcError> {
         if let Some(id) = self.free_list.pop() {
             let slot = &mut self.slots[id as usize];
             slot.ptr = ptr;
-            slot.type_id = TypeId::of::<T>();
+            slot.type_id = type_id;
             slot.active = true;
             self.live_count += 1;
             return Ok((id, slot.generation));
@@ -340,14 +353,18 @@ impl RootRegistry {
         self.slots.push(RootSlot {
             generation: 1,
             ptr,
-            type_id: TypeId::of::<T>(),
+            type_id,
             active: true,
         });
         self.live_count += 1;
         Ok((id, 1))
     }
 
-    pub(crate) fn lookup<T: 'static>(&self, id: u32, generation: u32) -> Result<CompressedPtr, GcError> {
+    pub(crate) fn lookup<T: 'static>(
+        &self,
+        id: u32,
+        generation: u64,
+    ) -> Result<CompressedPtr, GcError> {
         let slot = self.slots.get(id as usize).ok_or(GcError::InvalidRoot)?;
         if !slot.active || slot.generation != generation {
             return Err(GcError::InvalidRoot);
@@ -358,7 +375,7 @@ impl RootRegistry {
         Ok(slot.ptr)
     }
 
-    pub(crate) fn lookup_raw(&self, id: u32, generation: u32) -> Option<CompressedPtr> {
+    pub(crate) fn lookup_raw(&self, id: u32, generation: u64) -> Option<CompressedPtr> {
         let slot = self.slots.get(id as usize)?;
         if slot.active && slot.generation == generation {
             Some(slot.ptr)
@@ -367,15 +384,19 @@ impl RootRegistry {
         }
     }
 
-    pub(crate) fn unregister(&mut self, id: u32, generation: u32) {
+    pub(crate) fn unregister(&mut self, id: u32, generation: u64) {
         if let Some(slot) = self.slots.get_mut(id as usize)
             && slot.active
             && slot.generation == generation
         {
             slot.active = false;
             slot.ptr = CompressedPtr::NULL;
-            slot.generation = slot.generation.wrapping_add(1).max(1);
-            self.free_list.push(id);
+            if slot.generation == u64::MAX {
+                // Retire rather than wrap: stale roots must never become valid again.
+            } else {
+                slot.generation += 1;
+                self.free_list.push(id);
+            }
             self.live_count -= 1;
         }
     }
@@ -408,31 +429,19 @@ impl RootRegistry {
 /// Automatically unregisters itself from the owning [`crate::GcHeap`]'s root table on `Drop`.
 pub struct Root<T: 'static> {
     id: u32,
-    generation: u32,
+    generation: u64,
     registry: Arc<Mutex<RootRegistry>>,
     _marker: PhantomData<fn() -> T>,
 }
 
 impl<T: 'static> Root<T> {
-    pub(crate) fn new(
-        id: u32,
-        generation: u32,
-        registry: Arc<Mutex<RootRegistry>>,
-    ) -> Self {
+    pub(crate) fn new(id: u32, generation: u64, registry: Arc<Mutex<RootRegistry>>) -> Self {
         Self {
             id,
             generation,
             registry,
             _marker: PhantomData,
         }
-    }
-
-    pub(crate) const fn id(&self) -> u32 {
-        self.id
-    }
-
-    pub(crate) const fn generation(&self) -> u32 {
-        self.generation
     }
 
     pub(crate) fn belongs_to(&self, registry: &Arc<Mutex<RootRegistry>>) -> bool {
@@ -473,7 +482,7 @@ impl<T: 'static> fmt::Debug for Root<T> {
             .field("slot", &self.id)
             .field("generation", &self.generation)
             .field("ptr", &self.compressed())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

@@ -4,7 +4,7 @@
 //!
 //! Lives completely outside the 32 GiB virtual heap cage in normal host memory (Trusted Space).
 //! Any in-cage object referencing an external native resource (DOM native resource, IPC channel,
-//! ArrayBuffer backing store, compiled JIT code handle) stores only a 32-bit [`ExternalHandle`].
+//! `ArrayBuffer` backing store, compiled JIT code handle) stores only a 32-bit [`ExternalHandle`].
 //! Every dereference validates slot bounds, slot liveness, generation counter, [`ExternalTypeTag`],
 //! and concrete Rust `TypeId`, making pointer forgery or type confusion from arbitrary in-cage
 //! memory corruption impossible by construction.
@@ -108,7 +108,7 @@ impl ExternalHandle {
     /// Extracts the 10-bit generation counter (`0` only for null/malformed handles).
     #[must_use]
     pub const fn generation(self) -> u16 {
-        ((self.0 >> INDEX_BITS) & u32::from(GEN_MAX)) as u16
+        ((self.0 >> INDEX_BITS) & (GEN_MAX as u32)) as u16
     }
 }
 
@@ -264,10 +264,7 @@ impl ExternalPointerTable {
     ) -> Result<T, ExternalPointerError> {
         let slot_index = handle.slot_index();
         let slot = self.lookup_slot_mut(handle, expected_tag)?;
-        let matches_type = slot
-            .payload
-            .as_ref()
-            .is_some_and(|p| p.as_ref().is::<T>());
+        let matches_type = slot.payload.as_ref().is_some_and(|p| p.as_ref().is::<T>());
         if !matches_type {
             return Err(ExternalPointerError::RustTypeMismatch);
         }
@@ -275,8 +272,14 @@ impl ExternalPointerTable {
             .payload
             .take()
             .ok_or(ExternalPointerError::InvalidHandle)?;
-        slot.generation = next_generation(slot.generation);
-        self.free_list.push(slot_index);
+        if slot.generation >= GEN_MAX {
+            // Never wrap a generation counter: retiring the slot permanently is the only way to
+            // guarantee an adversary cannot resurrect stale handles after 1,023 reallocations.
+            slot.generation = 0;
+        } else {
+            slot.generation += 1;
+            self.free_list.push(slot_index);
+        }
         self.live_count -= 1;
 
         boxed
@@ -297,8 +300,14 @@ impl ExternalPointerTable {
         let slot_index = handle.slot_index();
         let slot = self.lookup_slot_mut(handle, expected_tag)?;
         slot.payload = None;
-        slot.generation = next_generation(slot.generation);
-        self.free_list.push(slot_index);
+        if slot.generation >= GEN_MAX {
+            // Never wrap a generation counter: retiring the slot permanently is the only way to
+            // guarantee an adversary cannot resurrect stale handles after 1,023 reallocations.
+            slot.generation = 0;
+        } else {
+            slot.generation += 1;
+            self.free_list.push(slot_index);
+        }
         self.live_count -= 1;
         Ok(())
     }
@@ -362,8 +371,4 @@ impl ExternalPointerTable {
         }
         Ok(slot)
     }
-}
-
-const fn next_generation(current: u16) -> u16 {
-    if current >= GEN_MAX { 1 } else { current + 1 }
 }

@@ -37,13 +37,11 @@ pub enum MarkColor {
     Black = 2,
 }
 
-impl MarkColor {
-    const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Gray,
-            2 => Self::Black,
-            _ => Self::White,
-        }
+const fn mark_color_from_packed(packed: u64) -> MarkColor {
+    match packed & 0xFF {
+        1 => MarkColor::Gray,
+        2 => MarkColor::Black,
+        _ => MarkColor::White,
     }
 }
 
@@ -198,11 +196,13 @@ impl MarkSlab {
             return MarkColor::White;
         };
         let packed = atom.load(Ordering::Acquire);
-        let epoch = (packed >> 8) as u32;
-        if epoch != current_epoch {
-            MarkColor::White
+        let Ok(epoch) = u32::try_from(packed >> 8) else {
+            return MarkColor::White;
+        };
+        if epoch == current_epoch {
+            mark_color_from_packed(packed)
         } else {
-            MarkColor::from_u8((packed & 0xFF) as u8)
+            MarkColor::White
         }
     }
 
@@ -215,21 +215,18 @@ impl MarkSlab {
         let target = pack_mark(current_epoch, MarkColor::Gray);
         let mut current = atom.load(Ordering::Acquire);
         loop {
-            let epoch = (current >> 8) as u32;
+            let Ok(epoch) = u32::try_from(current >> 8) else {
+                return false;
+            };
             let color = if epoch == current_epoch {
-                MarkColor::from_u8((current & 0xFF) as u8)
+                mark_color_from_packed(current)
             } else {
                 MarkColor::White
             };
             if color != MarkColor::White {
                 return false;
             }
-            match atom.compare_exchange_weak(
-                current,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match atom.compare_exchange_weak(current, target, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return true,
                 Err(observed) => current = observed,
             }
@@ -238,7 +235,10 @@ impl MarkSlab {
 
     pub(crate) fn mark_black(&self, mark_slot: u32, current_epoch: u32) {
         if let Some(atom) = self.slot_atomic(mark_slot) {
-            atom.store(pack_mark(current_epoch, MarkColor::Black), Ordering::Release);
+            atom.store(
+                pack_mark(current_epoch, MarkColor::Black),
+                Ordering::Release,
+            );
         }
     }
 
@@ -348,19 +348,27 @@ impl TrustedSpace {
     }
 
     /// Registers or retrieves the [`TypeDescriptorId`] for a `Trace + Sync` type.
-    pub fn register_sync_type<T: Trace + Sync + 'static>(&mut self) -> TypeDescriptorId {
+    ///
+    /// # Errors
+    /// Returns [`GcError::InvalidConfiguration`] if the descriptor identifier space is exhausted.
+    pub fn register_sync_type<T: Trace + Sync + 'static>(
+        &mut self,
+    ) -> Result<TypeDescriptorId, GcError> {
         self.register_type_internal::<T>(Some(trace_sync_trampoline::<T>))
     }
 
     /// Registers or retrieves the [`TypeDescriptorId`] for a thread-local (`!Sync`) `Trace` type.
-    pub fn register_local_type<T: Trace + 'static>(&mut self) -> TypeDescriptorId {
+    ///
+    /// # Errors
+    /// Returns [`GcError::InvalidConfiguration`] if the descriptor identifier space is exhausted.
+    pub fn register_local_type<T: Trace + 'static>(&mut self) -> Result<TypeDescriptorId, GcError> {
         self.register_type_internal::<T>(None)
     }
 
     fn register_type_internal<T: Trace + 'static>(
         &mut self,
         trace_sync_fn: Option<SyncTraceFn>,
-    ) -> TypeDescriptorId {
+    ) -> Result<TypeDescriptorId, GcError> {
         let tid = TypeId::of::<T>();
         if let Some(&existing) = self.type_id_to_desc.get(&tid) {
             // Upgrade descriptor to concurrent-safe if later registered via `alloc` (`Sync`).
@@ -371,11 +379,12 @@ impl TrustedSpace {
                 desc.trace_sync_fn = trace_sync_fn;
                 desc.concurrent_trace_safe = true;
             }
-            return existing;
+            return Ok(existing);
         }
-        let id = TypeDescriptorId(
-            u32::try_from(self.descriptors.len()).unwrap_or(u32::MAX),
-        );
+        let descriptor_index = u32::try_from(self.descriptors.len()).map_err(|_| {
+            GcError::InvalidConfiguration("trusted-space type descriptor table exhausted")
+        })?;
+        let id = TypeDescriptorId(descriptor_index);
         self.descriptors.push(TypeDescriptor {
             id,
             type_id: tid,
@@ -389,7 +398,7 @@ impl TrustedSpace {
             drop_fn: drop_trampoline::<T>,
         });
         self.type_id_to_desc.insert(tid, id);
-        id
+        Ok(id)
     }
 
     /// Looks up a registered [`TypeDescriptor`] by ID.
@@ -456,12 +465,12 @@ impl TrustedSpace {
             reused
         } else {
             let slot = self.next_mark_slot;
-            self.next_mark_slot = self
-                .next_mark_slot
-                .checked_add(1)
-                .ok_or(GcError::OutOfMemory {
-                    requested_bytes: size_of::<AtomicU64>(),
-                })?;
+            self.next_mark_slot =
+                self.next_mark_slot
+                    .checked_add(1)
+                    .ok_or(GcError::OutOfMemory {
+                        requested_bytes: size_of::<AtomicU64>(),
+                    })?;
             slot
         };
         self.mark_slab.ensure_slot(slot)?;
@@ -564,7 +573,8 @@ impl TrustedSpace {
         let Some(record) = self.cells.get(&ptr) else {
             return false;
         };
-        self.mark_slab.try_mark_gray(record.mark_slot, current_epoch)
+        self.mark_slab
+            .try_mark_gray(record.mark_slot, current_epoch)
     }
 
     pub(crate) fn mark_black(&self, ptr: CompressedPtr, current_epoch: u32) {
@@ -578,10 +588,7 @@ impl TrustedSpace {
         &self,
         ptr: CompressedPtr,
     ) -> Result<VerifiedCell<T>, GcError> {
-        let record = self
-            .cells
-            .get(&ptr)
-            .ok_or(GcError::InvalidPointer(ptr))?;
+        let record = self.cells.get(&ptr).ok_or(GcError::InvalidPointer(ptr))?;
         let desc = self
             .descriptors
             .get(record.descriptor_id.0 as usize)

@@ -14,10 +14,8 @@ use crate::cage::{CAGE_ALIGNMENT, CAGE_CHUNK_SIZE, CompressedPtr, HeapCage, alig
 use crate::error::GcError;
 
 /// Granularity of the generational card table (512 bytes per card).
-pub const CARD_SHIFT: u32 = 9;
+pub(crate) const CARD_SHIFT: u32 = 9;
 /// Byte size covered by one generational card table entry.
-pub const CARD_SIZE: usize = 1 << CARD_SHIFT;
-
 /// One semi-space inside the nursery region of the 32 GiB cage.
 #[derive(Debug, Clone)]
 pub(crate) struct SemiSpace {
@@ -87,7 +85,11 @@ impl SemiSpace {
         Ok(Some(ptr))
     }
 
-    pub(crate) fn reset(&mut self, cage: &mut HeapCage, release_excess_pages: bool) -> Result<(), GcError> {
+    pub(crate) fn reset(
+        &mut self,
+        cage: &mut HeapCage,
+        release_excess_pages: bool,
+    ) -> Result<(), GcError> {
         self.cursor = self.base_offset;
         if release_excess_pages && self.committed_end > self.base_offset + CAGE_CHUNK_SIZE {
             // Keep one hot chunk warm for immediate bump allocation; release the rest via madvise.
@@ -138,12 +140,6 @@ impl RememberedSet {
         self.old_owners.len()
     }
 
-    /// Clears the card table and remembered owners (rebuilt after minor scavenge if needed).
-    pub(crate) fn clear(&mut self) {
-        self.dirty_cards.clear();
-        self.old_owners.clear();
-    }
-
     /// Removes a swept or relocated old-space owner.
     pub(crate) fn remove(&mut self, owner: CompressedPtr) {
         self.old_owners.remove(&owner);
@@ -175,11 +171,7 @@ pub(crate) struct NurserySpace {
 
 impl NurserySpace {
     /// Initializes a From/To nursery pair inside `[base_offset, base_offset + 2 * semi_space_bytes)`.
-    pub(crate) const fn new(
-        base_offset: usize,
-        semi_space_bytes: usize,
-        tenure_age: u8,
-    ) -> Self {
+    pub(crate) const fn new(base_offset: usize, semi_space_bytes: usize, tenure_age: u8) -> Self {
         let from_space = SemiSpace::new(base_offset, semi_space_bytes);
         let to_space = SemiSpace::new(base_offset + semi_space_bytes, semi_space_bytes);
         let max_obj = if semi_space_bytes / 8 > 4096 {
@@ -210,7 +202,7 @@ impl NurserySpace {
         self.max_nursery_object_size
     }
 
-    pub(crate) const fn from_used_bytes(&self) -> usize {
+    pub(crate) const fn used_in_from_space(&self) -> usize {
         self.from_space.used_bytes()
     }
 
@@ -268,6 +260,63 @@ impl NurserySpace {
     /// Returns `true` when From-Space usage has exceeded the minor-GC trigger threshold (75%).
     pub(crate) const fn should_scavenge(&self) -> bool {
         self.from_space.used_bytes() * 4 >= self.from_space.capacity() * 3
+    }
+
+    /// Returns `true` if `ptr` lies in the first (initially active) semi-space.
+    pub(crate) fn in_initial_from_space(&self, ptr: CompressedPtr) -> bool {
+        let first_end = self.region_start + self.from_space.capacity();
+        ptr.offset()
+            .is_some_and(|off| off >= self.region_start && off < first_end)
+    }
+
+    /// Swaps the two empty semi-spaces before snapshot restoration when the snapshot's
+    /// nursery objects were captured in the second semi-space.
+    pub(crate) fn swap_empty_spaces_for_restore(&mut self) {
+        if self.from_space.used_bytes() == 0 && self.to_space.used_bytes() == 0 {
+            std::mem::swap(&mut self.from_space, &mut self.to_space);
+        }
+    }
+
+    /// Commits and reserves the exact address of a nursery cell being restored from a snapshot.
+    ///
+    /// Restoration preserves compressed offsets, so holes between objects are intentionally
+    /// retained until the first post-restore copying scavenge compacts survivors.
+    pub(crate) fn restore_slot(
+        &mut self,
+        cage: &mut HeapCage,
+        ptr: CompressedPtr,
+        size: usize,
+    ) -> Result<(), GcError> {
+        if !self.in_from_space(ptr) {
+            return Err(GcError::InvalidPointer(ptr));
+        }
+        let offset = ptr.offset().ok_or(GcError::InvalidPointer(ptr))?;
+        let eff_size = size.max(CAGE_ALIGNMENT);
+        let end = offset
+            .checked_add(eff_size)
+            .ok_or(GcError::ObjectTooLarge { size })?;
+        if end > self.from_space.end_offset() {
+            return Err(GcError::ObjectTooLarge { size });
+        }
+        let contiguous_len = end - self.from_space.base_offset();
+        cage.commit_range(self.from_space.base_offset(), contiguous_len)?;
+        if end > self.from_space.cursor {
+            self.from_space.cursor = end;
+        }
+        if end > self.from_space.committed_end {
+            self.from_space.committed_end = align_up(end, CAGE_CHUNK_SIZE)
+                .unwrap_or(self.from_space.end_offset())
+                .min(self.from_space.end_offset());
+        }
+        Ok(())
+    }
+
+    /// Discards unregistered destination allocations made while preflighting a scavenge.
+    ///
+    /// To-Space is empty by collector invariant before a scavenge, so resetting its cursor is
+    /// sufficient; committed pages remain hot for the next allocation or scavenge.
+    pub(crate) fn reset_to_space_after_aborted_scavenge(&mut self) {
+        self.to_space.cursor = self.to_space.base_offset;
     }
 
     pub(crate) const fn remembered(&self) -> &RememberedSet {

@@ -1,0 +1,709 @@
+use std::cell::RefCell;
+use std::error::Error;
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ae_base::SlotAllocator;
+use ae_gc::cage::{CAGE_CHUNK_SIZE, CAGE_SIZE};
+use ae_gc::{
+    DomNodeCell, ExternalTypeTag, Gc, GcConfig, GcError, GcField, GcHeap, InvariantViolation,
+    PointerUpdater, SnapshotTypeRegistry, Trace, Tracer,
+};
+
+const EIGHT_GIB: usize = 8 * 1024 * 1024 * 1024;
+const SIXTEEN_GIB: usize = 16 * 1024 * 1024 * 1024;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+#[derive(Debug)]
+struct Node {
+    child: GcField<Node>,
+    value: AtomicU64,
+}
+
+impl Node {
+    fn new(value: u64) -> Self {
+        Self {
+            child: GcField::null(),
+            value: AtomicU64::new(value),
+        }
+    }
+
+    fn with_child(value: u64, child: Option<Gc<'_, Node>>) -> Self {
+        Self {
+            child: GcField::from_option(child),
+            value: AtomicU64::new(value),
+        }
+    }
+}
+
+impl Trace for Node {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        tracer.mark_field(&self.child);
+    }
+
+    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+        updater.update_field(&mut self.child);
+    }
+}
+
+#[derive(Debug)]
+struct LocalNode {
+    child: GcField<LocalNode>,
+    value: RefCell<u64>,
+}
+
+impl LocalNode {
+    fn with_child(value: u64, child: Option<Gc<'_, LocalNode>>) -> Self {
+        Self {
+            child: GcField::from_option(child),
+            value: RefCell::new(value),
+        }
+    }
+}
+
+impl Trace for LocalNode {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        tracer.mark_field(&self.child);
+    }
+
+    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+        updater.update_field(&mut self.child);
+    }
+}
+
+#[derive(Debug)]
+struct MediumNode {
+    padding: [u64; 639],
+    child: GcField<Node>,
+}
+
+impl MediumNode {
+    fn new(fill: u64) -> Self {
+        Self {
+            padding: [fill; 639],
+            child: GcField::null(),
+        }
+    }
+}
+
+impl Trace for MediumNode {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        tracer.mark_field(&self.child);
+    }
+
+    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+        updater.update_field(&mut self.child);
+    }
+}
+
+#[derive(Debug)]
+struct LargeObject {
+    data: [u64; 2048],
+}
+
+impl LargeObject {
+    fn new(fill: u64) -> Self {
+        Self { data: [fill; 2048] }
+    }
+}
+
+impl Trace for LargeObject {
+    fn trace(&self, _tracer: &mut Tracer<'_>) {}
+
+    fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+}
+
+#[repr(C)]
+#[derive(Debug)]
+struct SnapshotPod {
+    alpha: u64,
+    beta: u32,
+    gamma: u32,
+}
+
+impl Trace for SnapshotPod {
+    fn trace(&self, _tracer: &mut Tracer<'_>) {}
+
+    fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+}
+
+fn test_heap() -> Result<GcHeap, GcError> {
+    GcHeap::with_config(GcConfig {
+        reserved_bytes: 64 * 1024 * 1024,
+        nursery_semi_space_bytes: 1024 * 1024,
+        tenure_age: 2,
+    })
+}
+
+fn audit(heap: &GcHeap) -> Result<(), InvariantViolation> {
+    heap.audit_invariants()
+        .map_err(|violations| InvariantViolation::new(format!("audit violations: {violations:?}")))
+}
+
+#[test]
+fn cage_reserves_32gib_and_allocates_sparse_8_and_16gib_blocks() -> TestResult {
+    let mut heap = GcHeap::new()?;
+    assert_eq!(heap.stats().reserved_bytes, CAGE_SIZE);
+
+    let offsets = heap.mutate(|mut scope| -> Result<Vec<usize>, GcError> {
+        let at_eight = scope.alloc_at_sparse_offset(EIGHT_GIB, Node::new(8))?;
+        let at_sixteen = scope.alloc_at_sparse_offset(SIXTEEN_GIB, Node::new(16))?;
+        let eight_offset = at_eight
+            .compressed()
+            .offset()
+            .ok_or(GcError::InvalidConfiguration("null sparse object"))?;
+        let sixteen_offset = at_sixteen
+            .compressed()
+            .offset()
+            .ok_or(GcError::InvalidConfiguration("null sparse object"))?;
+        Ok(vec![eight_offset, sixteen_offset])
+    })?;
+
+    assert_eq!(offsets.len(), 2);
+    assert!(offsets[0] >= EIGHT_GIB && offsets[0] < EIGHT_GIB + CAGE_CHUNK_SIZE);
+    assert!(offsets[1] >= SIXTEEN_GIB && offsets[1] < SIXTEEN_GIB + CAGE_CHUNK_SIZE);
+    assert_eq!(heap.stats().committed_bytes, 2 * CAGE_CHUNK_SIZE);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn generational_scavenge_copies_then_promotes_live_graph() -> TestResult {
+    let mut heap = test_heap()?;
+    let (root, parent_before) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let child = scope.alloc(Node::new(2))?;
+        let parent = scope.alloc(Node::new(1))?;
+        scope.write_field(parent, |node| &node.child, Some(child))?;
+        let parent_ptr = parent.compressed();
+        let root = scope.root(parent)?;
+        Ok((root, parent_ptr))
+    })?;
+
+    let first = heap.collect_minor()?;
+    assert_eq!(first.survivors_copied, 2);
+    assert_eq!(first.objects_promoted, 0);
+    let after_first = root.compressed().ok_or(GcError::InvalidRoot)?;
+    assert_ne!(after_first, parent_before);
+
+    let second = heap.collect_minor()?;
+    assert_eq!(second.survivors_copied, 0);
+    assert_eq!(second.objects_promoted, 2);
+
+    heap.mutate(|scope| -> Result<(), GcError> {
+        let parent = scope.handle_from_root(&root)?;
+        let child_ptr = scope.get(parent)?.child.raw();
+        let child = scope.handle_from_compressed::<Node>(child_ptr)?;
+        assert_eq!(scope.get(parent)?.value.load(Ordering::Acquire), 1);
+        assert_eq!(scope.get(child)?.value.load(Ordering::Acquire), 2);
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn unrooted_young_objects_are_swept_by_minor_collection() -> TestResult {
+    let mut heap = test_heap()?;
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        let _garbage = scope.alloc(Node::new(99))?;
+        Ok(())
+    })?;
+    let stats = heap.collect_minor()?;
+    assert_eq!(stats.survivors_copied, 0);
+    assert_eq!(stats.dead_objects_swept, 1);
+    assert_eq!(heap.stats().live_cells, 0);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn old_to_young_write_barrier_keeps_remembered_child_alive() -> TestResult {
+    let mut heap = test_heap()?;
+    let (owner_root, child_weak) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let child = scope.alloc(Node::new(77))?;
+        let owner = scope.alloc(MediumNode::new(5))?;
+        scope.write_field(owner, |node| &node.child, Some(child))?;
+        let weak = scope.weak(child)?;
+        let root = scope.root(owner)?;
+        Ok((root, weak))
+    })?;
+
+    let stats = heap.collect_minor()?;
+    assert_eq!(stats.survivors_copied, 1);
+    assert!(stats.remembered_owners > 0);
+    let child_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(child_weak)?.is_some())
+    })?;
+    assert!(child_alive);
+    drop(owner_root);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn immix_sweep_reuses_lines_and_evacuates_fragmented_block() -> TestResult {
+    let mut heap = test_heap()?;
+    let roots = heap.mutate(|mut scope| -> Result<Vec<_>, GcError> {
+        let mut roots = Vec::new();
+        for index in 0..6 {
+            let object = scope.alloc(MediumNode::new(index))?;
+            roots.push(scope.root(object)?);
+        }
+        Ok(roots)
+    })?;
+
+    let mut iter = roots.into_iter();
+    let kept = iter
+        .next()
+        .ok_or(GcError::InvalidConfiguration("missing evacuation root"))?;
+    drop(iter);
+
+    let before = kept.compressed().ok_or(GcError::InvalidRoot)?;
+    let (_remark, sweep) = heap.collect_major()?;
+    assert!(sweep.evacuated_objects > 0);
+    assert!(sweep.evacuated_blocks > 0);
+    assert!(heap.stats().immix_evacuated_blocks_total > 0);
+    let after = kept.compressed().ok_or(GcError::InvalidRoot)?;
+    assert_ne!(before, after);
+    heap.mutate(|scope| -> Result<(), GcError> {
+        let object = scope.handle_from_root(&kept)?;
+        assert_eq!(scope.get(object)?.padding[0], 0);
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn concurrent_satb_p99_stw_pause_is_below_half_millisecond() -> TestResult {
+    let mut heap = GcHeap::with_config(GcConfig {
+        reserved_bytes: 256 * 1024 * 1024,
+        nursery_semi_space_bytes: 2 * 1024 * 1024,
+        tenure_age: 2,
+    })?;
+
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let mut previous = None;
+        for index in 0..400 {
+            let node = scope.alloc(Node::with_child(index, previous))?;
+            previous = Some(node);
+        }
+        let chain_head = previous.ok_or(GcError::InvalidConfiguration("empty mark chain"))?;
+        scope.root(chain_head)
+    })?;
+
+    for cycle in 0..60_u64 {
+        heap.begin_major_collection()?;
+        heap.mutate(|mut scope| -> Result<(), GcError> {
+            let chain_head = scope.handle_from_root(&root)?;
+            let child_ptr = scope.get(chain_head)?.child.raw();
+            if !child_ptr.is_null() {
+                let child = scope.handle_from_compressed::<Node>(child_ptr)?;
+                scope.write_field(chain_head, |node| &node.child, None)?;
+                scope.write_field(chain_head, |node| &node.child, Some(child))?;
+            }
+            for index in 0..40 {
+                let _garbage = scope.alloc(Node::new(cycle * 1000 + index))?;
+            }
+            Ok(())
+        })?;
+        heap.wait_for_concurrent_marking();
+        let traced_main = heap.process_main_thread_marking()?;
+        assert_eq!(traced_main, 0);
+        let _remark = heap.finish_major_remark()?;
+
+        // The remark/sweep phase split is real: mutation may resume before lazy sweep.
+        heap.mutate(|mut scope| -> Result<(), GcError> {
+            let _post_remark = scope.alloc(Node::new(9_000_000 + cycle))?;
+            Ok(())
+        })?;
+        let _sweep = heap.sweep_major()?;
+    }
+
+    let stats = heap.stats();
+    let p50 = heap.pause_stats().p50();
+    let p99 = heap.pause_stats().p99();
+    let max = heap.pause_stats().max();
+    let samples = heap.pause_stats().count();
+    assert!(samples >= 120);
+    assert!(stats.concurrent_marked > 0);
+    assert!(stats.satb_barrier_hits > 0);
+    assert!(
+        p99 < Duration::from_micros(500),
+        "measured SATB p99 {p99:?} exceeds 0.5 ms (p50 {p50:?}, max {max:?})"
+    );
+    let evidence_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    fs::create_dir_all(&evidence_dir)?;
+    fs::write(
+        evidence_dir.join("n07-pause-evidence.txt"),
+        format!(
+            "cycles=60\npause_samples={samples}\np50_ns={}\np99_ns={}\nmax_ns={}\nconcurrent_marked={}\nsatb_barrier_hits={}\n",
+            p50.as_nanos(),
+            p99.as_nanos(),
+            max.as_nanos(),
+            stats.concurrent_marked,
+            stats.satb_barrier_hits,
+        ),
+    )?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn ephemeron_chains_survive_only_through_live_keys() -> TestResult {
+    let mut heap = test_heap()?;
+    let (key_root, weak_middle, weak_leaf, weak_value) =
+        heap.mutate(|mut scope| -> Result<_, GcError> {
+            let key1 = scope.alloc(Node::new(1))?;
+            let key2 = scope.alloc(Node::new(2))?;
+            let key3 = scope.alloc(Node::new(3))?;
+            let value = scope.alloc(Node::new(4))?;
+            let map = scope.create_ephemeron_map();
+            scope.ephemeron_set(map, key1.erase(), key2.erase());
+            scope.ephemeron_set(map, key2.erase(), key3.erase());
+            scope.ephemeron_set(map, key3.erase(), value.erase());
+            let root = scope.root(key1)?;
+            Ok((
+                root,
+                scope.weak(key2)?,
+                scope.weak(key3)?,
+                scope.weak(value)?,
+            ))
+        })?;
+
+    let _ = heap.collect_major()?;
+    let middle_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(weak_middle)?.is_some())
+    })?;
+    let leaf_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(weak_leaf)?.is_some())
+    })?;
+    let value_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(weak_value)?.is_some())
+    })?;
+    assert!(middle_alive && leaf_alive && value_alive);
+
+    drop(key_root);
+    let _ = heap.collect_major()?;
+    let middle_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(weak_middle)?.is_some())
+    })?;
+    let value_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(weak_value)?.is_some())
+    })?;
+    assert!(!middle_alive && !value_alive);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn external_table_rejects_type_confusion_and_stale_handles() -> TestResult {
+    let mut heap = test_heap()?;
+    let handle = heap.insert_external(ExternalTypeTag::DOM_NATIVE, 123_u32)?;
+    assert_eq!(
+        *heap.external::<u32>(handle, ExternalTypeTag::DOM_NATIVE)?,
+        123
+    );
+    assert!(
+        heap.external::<u32>(handle, ExternalTypeTag::BACKING_STORE)
+            .is_err()
+    );
+    assert!(
+        heap.external::<u64>(handle, ExternalTypeTag::DOM_NATIVE)
+            .is_err()
+    );
+
+    let forged = ae_gc::ExternalHandle::from_raw(handle.raw() ^ (1 << 31));
+    assert!(
+        heap.external::<u32>(forged, ExternalTypeTag::DOM_NATIVE)
+            .is_err()
+    );
+    let removed = heap.remove_external::<u32>(handle, ExternalTypeTag::DOM_NATIVE)?;
+    assert_eq!(removed, 123);
+    assert!(
+        heap.external::<u32>(handle, ExternalTypeTag::DOM_NATIVE)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_round_trip_restores_exact_compressed_offsets_and_payload() -> TestResult {
+    let mut heap = test_heap()?;
+    let mut registry = SnapshotTypeRegistry::new();
+    registry.register_sync::<SnapshotPod>("aux.test.SnapshotPod");
+
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let object = scope.alloc(SnapshotPod {
+            alpha: 0x1122_3344_5566_7788,
+            beta: 0x99aa,
+            gamma: 0xbbcc,
+        })?;
+        scope.root(object)
+    })?;
+    let original_ptr = root.compressed().ok_or(GcError::InvalidRoot)?;
+    heap.register_named_root("snapshotPod", &root)?;
+
+    let snapshot = heap.create_snapshot(&registry)?;
+    let encoded = snapshot.to_bytes();
+    let decoded = ae_gc::HeapSnapshot::from_bytes(&encoded)?;
+    assert_eq!(decoded.cells.len(), 1);
+    assert_eq!(decoded.roots.len(), 1);
+
+    let mut tampered = encoded.clone();
+    if let Some(last) = tampered.last_mut() {
+        *last ^= 1;
+    }
+    assert!(ae_gc::HeapSnapshot::from_bytes(&tampered).is_err());
+
+    let (mut restored_heap, restored) = GcHeap::restore_snapshot(&decoded, &registry)?;
+    let restored_ptr = restored
+        .get_compressed::<SnapshotPod>("snapshotPod")
+        .ok_or(GcError::InvalidConfiguration("missing restored root"))?;
+    assert_eq!(restored_ptr, original_ptr);
+    restored_heap.mutate(|scope| -> Result<(), GcError> {
+        let object = scope.handle_from_compressed::<SnapshotPod>(restored_ptr)?;
+        assert_eq!(scope.get(object)?.alpha, 0x1122_3344_5566_7788);
+        assert_eq!(scope.get(object)?.beta, 0x99aa);
+        assert_eq!(scope.get(object)?.gamma, 0xbbcc);
+        Ok(())
+    })?;
+    audit(&restored_heap)?;
+    Ok(())
+}
+
+#[test]
+fn dead_dom_node_slots_return_to_slot_allocator() -> TestResult {
+    let mut heap = test_heap()?;
+    let allocator = Arc::new(Mutex::new(SlotAllocator::new()));
+    heap.attach_dom_slot_allocator(Arc::clone(&allocator));
+    let (live_slot, dead_slot) = {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        (slots.allocate()?, slots.allocate()?)
+    };
+
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let live = scope.alloc(DomNodeCell::new(live_slot, ()))?;
+        let _dead = scope.alloc(DomNodeCell::new(dead_slot, ()))?;
+        scope.root(live)
+    })?;
+    let _ = heap.collect_major()?;
+
+    let reused = {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        assert!(slots.is_live(live_slot));
+        assert!(!slots.is_live(dead_slot));
+        slots.allocate()?
+    };
+    assert_eq!(reused.raw_index(), dead_slot.raw_index());
+    assert_ne!(reused.generation(), dead_slot.generation());
+    drop(root);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn dead_large_objects_return_committed_pages_to_os() -> TestResult {
+    let mut heap = test_heap()?;
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let object = scope.alloc(LargeObject::new(7))?;
+        scope.root(object)
+    })?;
+    heap.mutate(|scope| -> Result<(), GcError> {
+        let object = scope.handle_from_root(&root)?;
+        assert_eq!(scope.get(object)?.data[0], 7);
+        Ok(())
+    })?;
+    let committed_with_large = heap.stats().committed_bytes;
+    assert!(committed_with_large >= CAGE_CHUNK_SIZE);
+    drop(root);
+    let (_remark, sweep) = heap.collect_major()?;
+    assert!(sweep.large_object_bytes_released >= CAGE_CHUNK_SIZE);
+    assert!(heap.stats().pages_released_bytes >= CAGE_CHUNK_SIZE as u64);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn external_generations_never_wrap_to_resurrect_stale_handles() -> TestResult {
+    let mut table = ae_gc::ExternalPointerTable::new();
+    let original = table.insert(ExternalTypeTag::BACKING_STORE, 1_u32)?;
+    let mut current = original;
+    for value in 0..1100_u32 {
+        let _removed = table.remove::<u32>(current, ExternalTypeTag::BACKING_STORE)?;
+        current = table.insert(ExternalTypeTag::BACKING_STORE, value + 2)?;
+    }
+    assert!(
+        table
+            .get::<u32>(original, ExternalTypeTag::BACKING_STORE)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn immix_recycles_dead_line_holes_without_evacuation() -> TestResult {
+    let mut heap = test_heap()?;
+    let roots = heap.mutate(|mut scope| -> Result<Vec<_>, GcError> {
+        let mut roots = Vec::new();
+        for index in 0..6 {
+            let object = scope.alloc(MediumNode::new(index))?;
+            roots.push(scope.root(object)?);
+        }
+        Ok(roots)
+    })?;
+
+    // Keep four non-contiguous survivors (164/256 lines live, two holes). This is dense enough
+    // to recycle rather than evacuate, while still leaving reusable dead line spans.
+    let mut iter = roots.into_iter();
+    let keep0 = iter.next();
+    let drop1 = iter.next();
+    let keep2 = iter.next();
+    let keep3 = iter.next();
+    let drop4 = iter.next();
+    let keep5 = iter.next();
+    drop(drop1);
+    drop(drop4);
+    let kept = [keep0, keep2, keep3, keep5];
+
+    let (_remark, sweep) = heap.collect_major()?;
+    assert!(sweep.immix.blocks_recycled > 0);
+    assert_eq!(sweep.evacuated_objects, 0);
+
+    let replacement = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let object = scope.alloc(MediumNode::new(42))?;
+        scope.root(object)
+    })?;
+    assert!(heap.stats().immix_recycled_line_allocations > 0);
+    drop(replacement);
+    drop(kept);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn large_object_free_ranges_are_reused_after_os_release() -> TestResult {
+    let mut heap = test_heap()?;
+    let (first_root, first_ptr) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let object = scope.alloc(LargeObject::new(11))?;
+        let ptr = object.compressed();
+        let root = scope.root(object)?;
+        Ok((root, ptr))
+    })?;
+    drop(first_root);
+    let (_remark, first_sweep) = heap.collect_major()?;
+    assert!(first_sweep.large_object_bytes_released >= CAGE_CHUNK_SIZE);
+
+    let second_ptr = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let object = scope.alloc(LargeObject::new(22))?;
+        let ptr = object.compressed();
+        let _root = scope.root(object)?;
+        Ok(ptr)
+    })?;
+    assert_eq!(second_ptr, first_ptr);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn snapshot_restore_rejects_overlapping_cell_ranges() -> TestResult {
+    let mut heap = test_heap()?;
+    let mut registry = SnapshotTypeRegistry::new();
+    registry.register_sync::<SnapshotPod>("aux.test.SnapshotPod");
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let object = scope.alloc(SnapshotPod {
+            alpha: 1,
+            beta: 2,
+            gamma: 3,
+        })?;
+        scope.root(object)
+    })?;
+    heap.register_named_root("snapshotPod", &root)?;
+    let snapshot = heap.create_snapshot(&registry)?;
+    let mut malformed = snapshot.clone();
+    let Some(first_cell) = malformed.cells.first() else {
+        return Err(GcError::InvalidConfiguration("missing snapshot cell").into());
+    };
+    let Some(first_offset) = first_cell.ptr.offset() else {
+        return Err(GcError::InvalidConfiguration("null snapshot cell").into());
+    };
+    let overlapping_ptr = ae_gc::cage::CompressedPtr::from_offset(first_offset + 8)
+        .map_err(|_| GcError::InvalidConfiguration("cannot construct overlapping test pointer"))?;
+    let mut overlapping = first_cell.clone();
+    overlapping.ptr = overlapping_ptr;
+    malformed.cells.push(overlapping);
+    assert!(GcHeap::restore_snapshot(&malformed, &registry).is_err());
+    Ok(())
+}
+
+#[test]
+fn non_sync_objects_are_traced_on_owner_thread_during_satb() -> TestResult {
+    let mut heap = test_heap()?;
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let mut previous = None;
+        for index in 0..80 {
+            let node = scope.alloc_local(LocalNode::with_child(index, previous))?;
+            previous = Some(node);
+        }
+        let local_head = previous.ok_or(GcError::InvalidConfiguration("empty local chain"))?;
+        scope.root(local_head)
+    })?;
+
+    heap.begin_major_collection()?;
+    heap.wait_for_concurrent_marking();
+    let owner_traced = heap.process_main_thread_marking()?;
+    assert!(owner_traced > 0);
+    let _remark = heap.finish_major_remark()?;
+    let _sweep = heap.sweep_major()?;
+
+    heap.mutate(|scope| -> Result<(), GcError> {
+        let local_head = scope.handle_from_root(&root)?;
+        assert_eq!(*scope.get(local_head)?.value.borrow(), 79);
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn minor_scavenge_during_active_satb_preserves_moving_mark_closure() -> TestResult {
+    let mut heap = test_heap()?;
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let mut previous = None;
+        for index in 0..60 {
+            let node = scope.alloc(Node::with_child(index, previous))?;
+            previous = Some(node);
+        }
+        let interleaved_head =
+            previous.ok_or(GcError::InvalidConfiguration("empty interleaving chain"))?;
+        scope.root(interleaved_head)
+    })?;
+
+    heap.begin_major_collection()?;
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        for index in 0..30 {
+            let _garbage = scope.alloc(Node::new(5000 + index))?;
+        }
+        Ok(())
+    })?;
+    let minor = heap.collect_minor()?;
+    assert!(minor.survivors_copied > 0 || minor.objects_promoted > 0);
+    heap.wait_for_concurrent_marking();
+    let _main = heap.process_main_thread_marking()?;
+    let _remark = heap.finish_major_remark()?;
+    let _sweep = heap.sweep_major()?;
+
+    heap.mutate(|scope| -> Result<(), GcError> {
+        let interleaved_head = scope.handle_from_root(&root)?;
+        assert_eq!(
+            scope.get(interleaved_head)?.value.load(Ordering::Acquire),
+            59
+        );
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}

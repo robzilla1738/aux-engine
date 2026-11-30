@@ -66,140 +66,44 @@ impl fmt::Debug for SatbShared {
     }
 }
 
+#[derive(Debug, Default)]
+struct BatchScan {
+    newly_gray: Vec<CompressedPtr>,
+    mutator_gray: Vec<CompressedPtr>,
+    scanned_count: u64,
+}
+
 impl SatbShared {
     fn run_worker_loop(shared: &Arc<Self>) {
         let mut local_gray: Vec<CompressedPtr> = Vec::with_capacity(WORKER_BATCH_SIZE);
         let mut scratch_children: Vec<CompressedPtr> = Vec::with_capacity(64);
 
         loop {
-            let epoch = {
-                let Ok(mut ctrl) = shared.control.lock() else {
-                    return;
-                };
-                loop {
-                    match ctrl.state {
-                        WorkerState::Shutdown => {
-                            ctrl.in_flight = false;
-                            shared.worker_quiescent.notify_all();
-                            return;
-                        }
-                        WorkerState::Running { epoch }
-                            if !shared.pause_requested.load(Ordering::Acquire) =>
-                        {
-                            ctrl.in_flight = true;
-                            break epoch;
-                        }
-                        WorkerState::Idle | WorkerState::Running { .. } => {
-                            ctrl.in_flight = false;
-                            shared.worker_quiescent.notify_all();
-                            let Ok(next_ctrl) = shared.wake_worker.wait(ctrl) else {
-                                return;
-                            };
-                            ctrl = next_ctrl;
-                        }
-                    }
-                }
+            let Some(epoch) = Self::wait_for_epoch(shared) else {
+                return;
             };
 
-            // Drain gray & SATB work in batches until paused, shut down, or empty.
             loop {
                 if shared.pause_requested.load(Ordering::Acquire) {
                     break;
                 }
-
                 local_gray.clear();
-                {
-                    let Ok(mut gray) = shared.gray_queue.lock() else {
-                        break;
-                    };
-                    for _ in 0..WORKER_BATCH_SIZE {
-                        let Some(ptr) = gray.pop_front() else {
-                            break;
-                        };
-                        local_gray.push(ptr);
-                    }
-                }
-
+                Self::pop_gray_batch(shared, &mut local_gray);
                 if local_gray.is_empty() {
-                    // Drain any pre-write SATB pointers captured by mutator barriers.
-                    let mut satb_drained = Vec::new();
-                    if let Ok(mut satb) = shared.satb_buffer.lock()
-                        && !satb.is_empty()
-                    {
-                        std::mem::swap(&mut satb_drained, &mut *satb);
-                    }
-                    for ptr in satb_drained {
-                        if let Some(info) = shared.directory.get(ptr)
-                            && shared.mark_slab.try_mark_gray(info.mark_slot, epoch)
-                        {
-                            local_gray.push(ptr);
-                        }
-                    }
+                    Self::promote_satb_buffer_to_gray(shared, epoch, &mut local_gray);
                 }
-
                 if local_gray.is_empty() {
-                    // Mark cycle drained for now; transition worker back to Idle.
-                    if let Ok(mut ctrl) = shared.control.lock() {
-                        if ctrl.state == (WorkerState::Running { epoch }) {
-                            ctrl.state = WorkerState::Idle;
-                        }
-                        ctrl.in_flight = false;
-                        shared.worker_quiescent.notify_all();
-                    }
+                    Self::mark_worker_idle(shared, epoch);
                     break;
                 }
 
-                let mut newly_gray: Vec<CompressedPtr> = Vec::new();
-                let mut local_mutator_gray: Vec<CompressedPtr> = Vec::new();
-                let mut scanned_count: u64 = 0;
-
-                for &ptr in &local_gray {
-                    if shared.pause_requested.load(Ordering::Acquire) {
-                        newly_gray.push(ptr);
-                        continue;
-                    }
-                    let Some(info) = shared.directory.get(ptr) else {
-                        continue;
-                    };
-                    let Some(trace_sync) = info.trace_sync else {
-                        // `!Sync` object: hand back to mutator thread for safe main-thread tracing.
-                        local_mutator_gray.push(ptr);
-                        continue;
-                    };
-
-                    scratch_children.clear();
-                    let mut tracer = Tracer::new(&mut scratch_children);
-                    trace_sync(&shared.mapping, ptr, &mut tracer);
-
-                    for &child in &scratch_children {
-                        if let Some(child_info) = shared.directory.get(child)
-                            && shared.mark_slab.try_mark_gray(child_info.mark_slot, epoch)
-                        {
-                            newly_gray.push(child);
-                        }
-                    }
-
-                    shared.mark_slab.mark_black(info.mark_slot, epoch);
-                    scanned_count += 1;
-                }
-
-                if scanned_count > 0 {
+                let scan = Self::scan_gray_batch(shared, epoch, &local_gray, &mut scratch_children);
+                if scan.scanned_count > 0 {
                     shared
                         .marked_concurrently
-                        .fetch_add(scanned_count, Ordering::Relaxed);
+                        .fetch_add(scan.scanned_count, Ordering::Relaxed);
                 }
-
-                if !newly_gray.is_empty()
-                    && let Ok(mut gray) = shared.gray_queue.lock()
-                {
-                    gray.extend(newly_gray);
-                }
-
-                if !local_mutator_gray.is_empty()
-                    && let Ok(mut mgray) = shared.mutator_gray_queue.lock()
-                {
-                    mgray.extend(local_mutator_gray);
-                }
+                Self::enqueue_scan_results(shared, scan);
             }
 
             // Guarantee quiescence signal when breaking out due to pause request.
@@ -207,6 +111,126 @@ impl SatbShared {
                 ctrl.in_flight = false;
                 shared.worker_quiescent.notify_all();
             }
+        }
+    }
+
+    fn wait_for_epoch(shared: &Arc<Self>) -> Option<u32> {
+        let Ok(mut ctrl) = shared.control.lock() else {
+            return None;
+        };
+        loop {
+            match ctrl.state {
+                WorkerState::Shutdown => {
+                    ctrl.in_flight = false;
+                    shared.worker_quiescent.notify_all();
+                    return None;
+                }
+                WorkerState::Running { epoch }
+                    if !shared.pause_requested.load(Ordering::Acquire) =>
+                {
+                    ctrl.in_flight = true;
+                    return Some(epoch);
+                }
+                WorkerState::Idle | WorkerState::Running { .. } => {
+                    ctrl.in_flight = false;
+                    shared.worker_quiescent.notify_all();
+                    let Ok(next_ctrl) = shared.wake_worker.wait(ctrl) else {
+                        return None;
+                    };
+                    ctrl = next_ctrl;
+                }
+            }
+        }
+    }
+
+    fn pop_gray_batch(shared: &Arc<Self>, local_gray: &mut Vec<CompressedPtr>) {
+        let Ok(mut gray) = shared.gray_queue.lock() else {
+            return;
+        };
+        for _ in 0..WORKER_BATCH_SIZE {
+            let Some(ptr) = gray.pop_front() else {
+                break;
+            };
+            local_gray.push(ptr);
+        }
+    }
+
+    fn promote_satb_buffer_to_gray(
+        shared: &Arc<Self>,
+        epoch: u32,
+        local_gray: &mut Vec<CompressedPtr>,
+    ) {
+        let mut satb_drained = Vec::new();
+        if let Ok(mut satb) = shared.satb_buffer.lock()
+            && !satb.is_empty()
+        {
+            std::mem::swap(&mut satb_drained, &mut *satb);
+        }
+        for ptr in satb_drained {
+            if let Some(info) = shared.directory.get(ptr)
+                && shared.mark_slab.try_mark_gray(info.mark_slot, epoch)
+            {
+                local_gray.push(ptr);
+            }
+        }
+    }
+
+    fn mark_worker_idle(shared: &Arc<Self>, epoch: u32) {
+        if let Ok(mut ctrl) = shared.control.lock() {
+            if ctrl.state == (WorkerState::Running { epoch }) {
+                ctrl.state = WorkerState::Idle;
+            }
+            ctrl.in_flight = false;
+            shared.worker_quiescent.notify_all();
+        }
+    }
+
+    fn scan_gray_batch(
+        shared: &Arc<Self>,
+        epoch: u32,
+        local_gray: &[CompressedPtr],
+        scratch_children: &mut Vec<CompressedPtr>,
+    ) -> BatchScan {
+        let mut scan = BatchScan::default();
+        for &ptr in local_gray {
+            if shared.pause_requested.load(Ordering::Acquire) {
+                scan.newly_gray.push(ptr);
+                continue;
+            }
+            let Some(info) = shared.directory.get(ptr) else {
+                continue;
+            };
+            let Some(trace_sync) = info.trace_sync else {
+                scan.mutator_gray.push(ptr);
+                continue;
+            };
+
+            scratch_children.clear();
+            let mut tracer = Tracer::new(scratch_children);
+            trace_sync(&shared.mapping, ptr, &mut tracer);
+            for &child in scratch_children.iter() {
+                if let Some(child_info) = shared.directory.get(child)
+                    && shared.mark_slab.try_mark_gray(child_info.mark_slot, epoch)
+                {
+                    scan.newly_gray.push(child);
+                }
+            }
+            shared.mark_slab.mark_black(info.mark_slot, epoch);
+            scan.scanned_count += 1;
+        }
+        scan
+    }
+
+    fn enqueue_scan_results(shared: &Arc<Self>, scan: BatchScan) {
+        if !scan.newly_gray.is_empty()
+            && let Ok(mut gray) = shared.gray_queue.lock()
+        {
+            gray.extend(scan.newly_gray);
+        }
+        if !scan.mutator_gray.is_empty()
+            && let Ok(mut mutator_gray) = shared.mutator_gray_queue.lock()
+        {
+            mutator_gray.extend(scan.mutator_gray);
         }
     }
 }
@@ -256,14 +280,8 @@ impl PauseStats {
         }
         let mut sorted = self.samples_ns.clone();
         sorted.sort_unstable();
-        let clamped = quantile.clamp(0.0, 1.0);
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let idx = ((sorted.len().saturating_sub(1)) as f64 * clamped).ceil() as usize;
-        Duration::from_nanos(sorted[idx.min(sorted.len() - 1)])
+        let idx = exact_percentile_index(sorted.len(), quantile);
+        Duration::from_nanos(sorted[idx])
     }
 
     /// Convenience helper returning p99 STW pause duration.
@@ -277,6 +295,46 @@ impl PauseStats {
     pub fn p50(&self) -> Duration {
         self.percentile(0.50)
     }
+}
+
+/// Computes `ceil((len - 1) * quantile)` using the exact IEEE-754 rational value of `quantile`.
+///
+/// This avoids precision-loss and truncating float-to-int casts in pause-percentile telemetry.
+/// NaN follows Rust's established float-to-int saturation behavior for the legacy API and maps to 0.
+fn exact_percentile_index(len: usize, quantile: f64) -> usize {
+    if len <= 1 || quantile.is_nan() || quantile <= 0.0 {
+        return 0;
+    }
+    let last = len - 1;
+    if quantile >= 1.0 {
+        return last;
+    }
+
+    let bits = quantile.to_bits();
+    let exponent_bits = (bits >> 52) & 0x7ff;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    // The early returns above constrain quantile to the open interval (0, 1). Normal inputs
+    // therefore have exponent_bits <= 1022, so this subtraction cannot underflow.
+    let (mantissa, denominator_shift) = if exponent_bits == 0 {
+        (fraction, 1074_u32)
+    } else {
+        (
+            (1_u64 << 52) | fraction,
+            u32::try_from(1075_u64 - exponent_bits).unwrap_or(1074),
+        )
+    };
+
+    let numerator = u128::from(mantissa) * (last as u128);
+    if numerator == 0 {
+        return 0;
+    }
+    if denominator_shift >= 128 {
+        // Positive but below one integer index after scaling by any representable sample count.
+        return 1;
+    }
+    let denominator = 1_u128 << denominator_shift;
+    let ceil = numerator.div_ceil(denominator);
+    usize::try_from(ceil).unwrap_or(last).min(last)
 }
 
 /// Manages the persistent concurrent SATB marking worker thread and pre-write SATB logs.
@@ -356,9 +414,24 @@ impl SatbCoordinator {
         if old_ptr.is_null() || !self.shared.active.load(Ordering::Acquire) {
             return;
         }
-        self.shared.satb_barrier_hits.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .satb_barrier_hits
+            .fetch_add(1, Ordering::Relaxed);
         if let Ok(mut buf) = self.shared.satb_buffer.lock() {
             buf.push(old_ptr);
+        }
+
+        // The worker may have become idle after transiently observing an empty queue. Transition
+        // it back to Running after releasing the SATB buffer lock so lock ordering remains
+        // control -> queue everywhere else and newly captured snapshot edges are drained
+        // concurrently instead of waiting for Final Remark.
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        if let Ok(mut ctrl) = self.shared.control.lock()
+            && matches!(ctrl.state, WorkerState::Idle)
+            && !self.shared.pause_requested.load(Ordering::Acquire)
+        {
+            ctrl.state = WorkerState::Running { epoch };
+            self.shared.wake_worker.notify_one();
         }
     }
 
@@ -430,6 +503,15 @@ impl SatbCoordinator {
         }
     }
 
+    /// Takes currently queued `!Sync` objects that must be traced on the owning mutator thread.
+    pub(crate) fn take_mutator_gray(&self) -> Vec<CompressedPtr> {
+        let mut out = Vec::new();
+        if let Ok(mut mgray) = self.shared.mutator_gray_queue.lock() {
+            out.extend(mgray.drain(..));
+        }
+        out
+    }
+
     /// Drains all remaining gray, mutator-gray, and SATB pre-write pointers for Final Remark.
     pub(crate) fn drain_remaining_for_remark(&self) -> (Vec<CompressedPtr>, Vec<CompressedPtr>) {
         self.pause_worker();
@@ -448,6 +530,39 @@ impl SatbCoordinator {
         }
 
         (remaining_gray, satb_entries)
+    }
+
+    /// Applies moving-collector forwarding to all queued SATB and gray worklist entries.
+    ///
+    /// The caller must already have paused/quiesced the worker or be executing at a STW
+    /// safepoint. Mark identity lives in the per-cell mark slot and therefore moves with the
+    /// object; only these queued compressed addresses need rewriting.
+    pub(crate) fn apply_forwarding(
+        &self,
+        forwarding: &std::collections::HashMap<CompressedPtr, CompressedPtr>,
+    ) {
+        self.pause_worker();
+        if let Ok(mut gray) = self.shared.gray_queue.lock() {
+            for ptr in gray.iter_mut() {
+                if let Some(&moved) = forwarding.get(ptr) {
+                    *ptr = moved;
+                }
+            }
+        }
+        if let Ok(mut mgray) = self.shared.mutator_gray_queue.lock() {
+            for ptr in mgray.iter_mut() {
+                if let Some(&moved) = forwarding.get(ptr) {
+                    *ptr = moved;
+                }
+            }
+        }
+        if let Ok(mut satb) = self.shared.satb_buffer.lock() {
+            for ptr in &mut *satb {
+                if let Some(&moved) = forwarding.get(ptr) {
+                    *ptr = moved;
+                }
+            }
+        }
     }
 
     /// Ends the active SATB marking cycle after Final Remark completes.

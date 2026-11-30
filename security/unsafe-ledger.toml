@@ -25,3 +25,10 @@ tier = 1
 max_unsafe_blocks = 10
 justification = "Applies OS kernel sandbox syscalls (macOS Seatbelt sandbox_init, Linux prctl PR_SET_NO_NEW_PRIVS) and POSIX pre_exec fd dup2/fcntl."
 evidence = ["Seatbelt deny-by-default integration test", "verifier audit"]
+
+[[crate]]
+name = "ae-gc"
+tier = 2
+max_unsafe_blocks = 15
+justification = "Core runtime 32 GiB heap cage OS virtual-memory syscalls and strict-provenance object relocation, isolated to cage.rs."
+evidence = ["Kani compressed-pointer harnesses", "Verus SATB/cage invariant model", "Miri strict-provenance stress suite", "concurrent SATB pause tests"]

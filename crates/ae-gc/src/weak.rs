@@ -99,14 +99,19 @@ impl WeakTable {
         Self { slots: Vec::new() }
     }
 
-    pub(crate) fn create<T: 'static>(&mut self, target: CompressedPtr) -> WeakRef<T> {
-        let id = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+    pub(crate) fn create<T: 'static>(
+        &mut self,
+        target: CompressedPtr,
+    ) -> Result<WeakRef<T>, crate::error::GcError> {
+        let id = u32::try_from(self.slots.len()).map_err(|_| {
+            crate::error::GcError::InvalidConfiguration("weak-reference table exhausted")
+        })?;
         self.slots.push(WeakSlot {
             generation: 1,
             type_id: TypeId::of::<T>(),
             target: Some(target),
         });
-        WeakRef::new(id, 1)
+        Ok(WeakRef::new(id, 1))
     }
 
     pub(crate) fn deref<T: 'static>(&self, weak: WeakRef<T>) -> Option<CompressedPtr> {
@@ -118,7 +123,10 @@ impl WeakTable {
     }
 
     /// Clears all weak refs whose target is not live/marked according to `is_alive`.
-    pub(crate) fn clear_unmarked(&mut self, mut is_alive: impl FnMut(CompressedPtr) -> bool) -> usize {
+    pub(crate) fn clear_unmarked(
+        &mut self,
+        mut is_alive: impl FnMut(CompressedPtr) -> bool,
+    ) -> usize {
         let mut cleared = 0;
         for slot in &mut self.slots {
             if let Some(target) = slot.target
@@ -172,7 +180,7 @@ struct FinalizationEntry {
     unregister_token: Option<u64>,
 }
 
-/// Out-of-cage FinalizationRegistry engine queuing held values when targets die.
+/// Out-of-cage `FinalizationRegistry` engine queuing held values when targets die.
 #[derive(Debug, Default)]
 pub(crate) struct FinalizationTable {
     next_registry_id: u32,
@@ -352,11 +360,6 @@ impl EphemeronTable {
         self.entries
             .retain(|e| !(e.map_id == map_id && e.key == key));
         self.entries.len() != before
-    }
-
-    /// Number of entries currently stored in `map_id`.
-    pub(crate) fn len_for_map(&self, map_id: EphemeronMapId) -> usize {
-        self.entries.iter().filter(|e| e.map_id == map_id).count()
     }
 
     /// Returns all values whose key satisfies `is_marked(key)` while `value` is not yet marked.

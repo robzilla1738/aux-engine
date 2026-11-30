@@ -65,10 +65,7 @@ impl fmt::Display for CageError {
             ),
             Self::NullOffset => f.write_str("offset 0 is reserved for CompressedPtr::NULL"),
             Self::MisalignedOffset { offset, align } => {
-                write!(
-                    f,
-                    "cage offset {offset:#x} is not aligned to {align} bytes"
-                )
+                write!(f, "cage offset {offset:#x} is not aligned to {align} bytes")
             }
             Self::OutOfBounds { offset, len, limit } => write!(
                 f,
@@ -167,7 +164,9 @@ impl fmt::Display for SnapshotError {
             Self::InvalidMagic => f.write_str("invalid heap snapshot magic header"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported heap snapshot version {v}"),
             Self::Truncated => f.write_str("truncated or malformed heap snapshot"),
-            Self::ChecksumMismatch { .. } => f.write_str("heap snapshot integrity checksum mismatch"),
+            Self::ChecksumMismatch { .. } => {
+                f.write_str("heap snapshot integrity checksum mismatch")
+            }
             Self::UnknownType(name) => write!(f, "unregistered snapshot type '{name}'"),
             Self::LayoutMismatch {
                 type_name,
@@ -251,6 +250,8 @@ pub enum GcError {
         /// Requested byte size.
         size: usize,
     },
+    /// Heap region sizing or collector phase configuration is internally inconsistent.
+    InvalidConfiguration(&'static str),
 }
 
 impl fmt::Display for GcError {
@@ -259,13 +260,13 @@ impl fmt::Display for GcError {
             Self::Cage(err) => write!(f, "cage error: {err}"),
             Self::External(err) => write!(f, "external pointer error: {err}"),
             Self::UnsupportedAlignment { align, max_align } => {
-                write!(
-                    f,
-                    "unsupported object alignment {align} (max {max_align})"
-                )
+                write!(f, "unsupported object alignment {align} (max {max_align})")
             }
             Self::OutOfMemory { requested_bytes } => {
-                write!(f, "GC heap out of memory requesting {requested_bytes} bytes")
+                write!(
+                    f,
+                    "GC heap out of memory requesting {requested_bytes} bytes"
+                )
             }
             Self::InvalidPointer(ptr) => write!(f, "invalid or freed GC pointer {ptr:?}"),
             Self::TypeMismatch {
@@ -282,6 +283,7 @@ impl fmt::Display for GcError {
             Self::ObjectTooLarge { size } => {
                 write!(f, "GC allocation size {size} exceeds supported bounds")
             }
+            Self::InvalidConfiguration(msg) => write!(f, "invalid GC heap configuration: {msg}"),
         }
     }
 }

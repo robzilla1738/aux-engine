@@ -11,6 +11,7 @@ ae-base.workspace = true
 
 [lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 unused_must_use = "deny"

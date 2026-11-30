@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -51,6 +51,7 @@ pub(crate) fn audit_workspace(root: &Path) -> Result<AuditReport, String> {
         if tier == 0 {
             check_tier0_crate_root(&dir, &name, &mut report.violations)?;
         }
+        check_module_reachability(&dir, &name, &mut report.violations)?;
 
         let rs_files = collect_rust_files(&dir.join("src"))?;
         let mut actual_unsafe = 0;
@@ -158,6 +159,164 @@ fn check_tier0_crate_root(
         ));
     }
     Ok(())
+}
+
+fn check_module_reachability(
+    crate_dir: &Path,
+    name: &str,
+    violations: &mut Vec<String>,
+) -> Result<(), String> {
+    let src_dir = crate_dir.join("src");
+    let all_files = collect_rust_files(&src_dir)?;
+    if all_files.is_empty() {
+        return Ok(());
+    }
+
+    let mut roots = Vec::new();
+    for root in [src_dir.join("lib.rs"), src_dir.join("main.rs")] {
+        if root.is_file() {
+            roots.push(root);
+        }
+    }
+    roots.extend(collect_bin_roots(&src_dir)?);
+
+    if roots.is_empty() {
+        violations.push(format!(
+            "crate '{name}' has Rust sources but no src/lib.rs, src/main.rs, or src/bin target root"
+        ));
+        return Ok(());
+    }
+
+    let mut reachable = BTreeSet::new();
+    let mut pending = roots;
+    while let Some(file) = pending.pop() {
+        if !reachable.insert(file.clone()) {
+            continue;
+        }
+        let source = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read {}: {err}", file.display()))?;
+        let stripped = strip_comments_and_strings(&source);
+        for module in module_declarations(&stripped) {
+            let candidates = module_file_candidates(&file, &module);
+            let existing: Vec<PathBuf> = candidates
+                .into_iter()
+                .filter(|candidate| candidate.is_file())
+                .collect();
+            if existing.is_empty() {
+                violations.push(format!(
+                    "{}: declares module '{module}' but no corresponding source file exists",
+                    file.display()
+                ));
+                continue;
+            }
+            if existing.len() > 1 {
+                violations.push(format!(
+                    "{}: module '{module}' is ambiguous because both file and directory forms exist",
+                    file.display()
+                ));
+            }
+            for candidate in existing {
+                if !reachable.contains(&candidate) {
+                    pending.push(candidate);
+                }
+            }
+        }
+    }
+
+    for file in all_files {
+        if !reachable.contains(&file) {
+            violations.push(format!(
+                "{}: source file in crate '{name}' is unreachable from any crate target root",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_bin_roots(src_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let bin_dir = src_dir.join("bin");
+    let mut roots = Vec::new();
+    if !bin_dir.is_dir() {
+        return Ok(roots);
+    }
+
+    let entries = fs::read_dir(&bin_dir)
+        .map_err(|err| format!("failed to list {}: {err}", bin_dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|err| format!("dir entry error: {err}"))?
+            .path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            roots.push(path);
+            continue;
+        }
+        if path.is_dir() {
+            let main = path.join("main.rs");
+            if main.is_file() {
+                roots.push(main);
+            }
+        }
+    }
+    Ok(roots)
+}
+
+fn module_declarations(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut modules = Vec::new();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] != b"mod"
+            || (i > 0 && is_ident_byte(bytes[i - 1]))
+            || (i + 3 < bytes.len() && is_ident_byte(bytes[i + 3]))
+        {
+            i += 1;
+            continue;
+        }
+
+        let mut cursor = i + 3;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'r') && bytes.get(cursor + 1) == Some(&b'#') {
+            cursor += 2;
+        }
+        let ident_start = cursor;
+        while cursor < bytes.len() && is_ident_byte(bytes[cursor]) {
+            cursor += 1;
+        }
+        if cursor == ident_start {
+            i += 1;
+            continue;
+        }
+        let ident_end = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b';') {
+            modules.push(source[ident_start..ident_end].to_owned());
+        }
+        i = cursor;
+    }
+    modules
+}
+
+fn module_file_candidates(parent_file: &Path, module: &str) -> Vec<PathBuf> {
+    let Some(parent_dir) = parent_file.parent() else {
+        return Vec::new();
+    };
+    let file_name = parent_file.file_name().and_then(|name| name.to_str());
+    let base_dir = match file_name {
+        Some("lib.rs" | "main.rs" | "mod.rs") => parent_dir.to_path_buf(),
+        _ => parent_file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map_or_else(|| parent_dir.to_path_buf(), |stem| parent_dir.join(stem)),
+    };
+    vec![
+        base_dir.join(format!("{module}.rs")),
+        base_dir.join(module).join("mod.rs"),
+    ]
 }
 
 fn parse_ledger(src: &str) -> Result<BTreeMap<String, LedgerBudget>, String> {
@@ -534,5 +693,87 @@ mod tests {
             })
         );
         Ok(())
+    }
+
+    #[test]
+    fn module_declarations_find_file_modules_not_inline_modules() {
+        let source = r"
+            pub mod foo;
+            pub(crate) mod bar;
+            mod tests {
+                fn nested() {}
+            }
+            mod r#raw;
+        ";
+        assert_eq!(module_declarations(source), ["foo", "bar", "raw"]);
+    }
+
+    #[test]
+    fn module_reachability_flags_orphaned_source_files() -> Result<(), String> {
+        let root = temp_fixture_root("orphaned-sources")?;
+        let crate_dir = root.join("crate");
+        write_fixture(&crate_dir.join("src/lib.rs"), "pub mod used;\n")?;
+        write_fixture(&crate_dir.join("src/used.rs"), "pub mod nested;\n")?;
+        write_fixture(
+            &crate_dir.join("src/used/nested.rs"),
+            "pub fn present() {}\n",
+        )?;
+        write_fixture(&crate_dir.join("src/orphan.rs"), "pub fn orphan() {}\n")?;
+
+        let mut violations = Vec::new();
+        let result = check_module_reachability(&crate_dir, "fixture", &mut violations);
+        let _ = fs::remove_dir_all(&root);
+        result?;
+
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("src/orphan.rs"))
+        );
+        assert!(
+            violations
+                .iter()
+                .all(|violation| !violation.contains("src/used/nested.rs"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn module_reachability_flags_sources_below_empty_crate_root() -> Result<(), String> {
+        let root = temp_fixture_root("empty-root")?;
+        let crate_dir = root.join("crate");
+        write_fixture(&crate_dir.join("src/lib.rs"), "#![forbid(unsafe_code)]\n")?;
+        write_fixture(
+            &crate_dir.join("src/implementation.rs"),
+            "pub fn hidden() {}\n",
+        )?;
+
+        let mut violations = Vec::new();
+        let result = check_module_reachability(&crate_dir, "fixture", &mut violations);
+        let _ = fs::remove_dir_all(&root);
+        result?;
+
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("src/implementation.rs"))
+        );
+        Ok(())
+    }
+
+    fn temp_fixture_root(name: &str) -> Result<PathBuf, String> {
+        let root = std::env::temp_dir().join(format!("aux-xtask-{name}-{}", std::process::id()));
+        if root.exists() {
+            fs::remove_dir_all(&root).map_err(|err| format!("failed to clean fixture: {err}"))?;
+        }
+        fs::create_dir_all(&root).map_err(|err| format!("failed to create fixture: {err}"))?;
+        Ok(root)
+    }
+
+    fn write_fixture(path: &Path, contents: &str) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("failed to create fixture: {err}"))?;
+        }
+        fs::write(path, contents).map_err(|err| format!("failed to write fixture: {err}"))
     }
 }

@@ -17,6 +17,7 @@ use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -826,9 +827,19 @@ impl GcHeap {
             }
         }
 
+        let immix_checkpoint = self.immix.checkpoint();
         for plan in &mut plans {
             if let Err(err) = self.preflight_minor_destination(plan) {
                 self.nursery.reset_to_space_after_aborted_scavenge();
+                if self
+                    .immix
+                    .rollback_to_checkpoint(&mut self.cage, immix_checkpoint)
+                    .is_err()
+                {
+                    return Err(GcError::InvalidConfiguration(
+                        "minor evacuation allocation rollback failed; heap metadata is inconsistent",
+                    ));
+                }
                 return Err(err);
             }
         }
@@ -2038,6 +2049,20 @@ struct YoungEvacuationPlan {
     destination: Option<EvacuationDestination>,
 }
 
+impl Drop for GcHeap {
+    fn drop(&mut self) {
+        // Quiesce the marker before running type destructors so no shared object reference can
+        // alias destructor-owned mutable/host state during heap teardown.
+        self.satb.pause_worker();
+        let records: Vec<CellRecord> = self.trusted.cells_iter().copied().collect();
+        for record in records {
+            if let Some(descriptor) = self.trusted.descriptor(record.descriptor_id) {
+                (descriptor.drop_fn)(&mut self.cage, record.ptr);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct MinorDiscovery {
     visited_young: HashSet<CompressedPtr>,
@@ -2178,16 +2203,31 @@ impl<'gc> GcScope<'gc> {
         for old in old_edges {
             self.heap.record_satb_pre_write(old);
         }
-        let verified = self.heap.trusted.verify_live::<T>(owner_ptr)?;
-        let result = {
-            let cell = self.heap.cage.cell_mut(&verified).map_err(GcError::Cage)?;
-            f(cell)
+        let verified = match self.heap.trusted.verify_live::<T>(owner_ptr) {
+            Ok(verified) => verified,
+            Err(err) => {
+                self.heap.satb.resume_worker_if_active();
+                return Err(err);
+            }
         };
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let cell = match self.heap.cage.cell_mut(&verified).map_err(GcError::Cage) {
+                Ok(cell) => cell,
+                Err(err) => return Err(err),
+            };
+            Ok::<R, GcError>(f(cell))
+        }));
+        // Even when the mutation closure panics, scan the possibly-partially-mutated edge set
+        // before unwinding leaves the GC barrier transaction.
         for new_edge in self.heap.trace_children(owner_ptr) {
             self.heap
                 .record_generational_post_write(owner_ptr, new_edge);
         }
-        Ok(result)
+        self.heap.satb.resume_worker_if_active();
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => resume_unwind(payload),
+        }
     }
 
     /// Reads a GC reference field as a capability bounded to the current mutation epoch.

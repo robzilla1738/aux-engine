@@ -129,6 +129,23 @@ unsafe impl Trace for LargeObject {
     fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
 }
 
+struct DropCounter {
+    drops: Arc<AtomicU64>,
+}
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+// SAFETY: host-owned Arc counter is not a GC object edge.
+unsafe impl Trace for DropCounter {
+    fn trace(&self, _tracer: &mut Tracer<'_>) {}
+
+    fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+}
+
 #[derive(Debug)]
 struct HugeObject {
     data: [u64; 6144],
@@ -865,5 +882,68 @@ fn whole_object_replacement_is_inside_ordered_write_barrier_transaction() -> Tes
         Ok(())
     })?;
     audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic)]
+fn panicking_whole_object_replacement_still_completes_post_write_barrier() -> TestResult {
+    let mut heap = test_heap()?;
+    let (owner_root, child_weak) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let child = scope.alloc(Node::new(4321))?;
+        let owner = scope.alloc(MediumNode::new(11))?;
+        let weak = scope.weak(child)?;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = scope.mutate_cell(owner, |cell| {
+                *cell = MediumNode::with_child(12, child);
+                panic!("intentional mutation panic for barrier regression test");
+            });
+        }));
+        assert!(panic.is_err());
+        let root = scope.root(owner)?;
+        Ok((root, weak))
+    })?;
+
+    let stats = heap.collect_minor()?;
+    assert_eq!(stats.survivors_copied, 1);
+    let child_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(child_weak)?.is_some())
+    })?;
+    assert!(child_alive);
+    heap.mutate(|scope| -> Result<(), GcError> {
+        let owner = scope.handle_from_root(&owner_root)?;
+        let child =
+            scope
+                .read_field(owner, |node| &node.child)?
+                .ok_or(GcError::InvalidConfiguration(
+                    "panic replacement edge missing",
+                ))?;
+        assert_eq!(scope.get(child)?.value.load(Ordering::Acquire), 4321);
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn sweep_and_heap_teardown_run_exactly_one_type_destructor_per_object() -> TestResult {
+    let drops = Arc::new(AtomicU64::new(0));
+    let mut heap = test_heap()?;
+    let live_root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let _dead = scope.alloc(DropCounter {
+            drops: Arc::clone(&drops),
+        })?;
+        let live = scope.alloc(DropCounter {
+            drops: Arc::clone(&drops),
+        })?;
+        scope.root(live)
+    })?;
+
+    let (_remark, sweep) = heap.collect_major()?;
+    assert!(sweep.cells_swept >= 1);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    drop(live_root);
+    drop(heap);
+    assert_eq!(drops.load(Ordering::Acquire), 2);
     Ok(())
 }

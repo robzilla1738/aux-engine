@@ -205,6 +205,25 @@ pub(crate) struct ImmixSpace {
     evacuated_blocks_total: u64,
 }
 
+/// Complete allocator metadata checkpoint used to roll back an aborted batch preflight.
+///
+/// This does not roll back object payloads because transactional preflight aborts before any
+/// source object is copied or any Trusted Space cell is relocated.
+#[derive(Debug, Clone)]
+pub(crate) struct ImmixCheckpoint {
+    next_fresh_offset: usize,
+    blocks: BTreeMap<u32, BlockMeta>,
+    offset_to_block: BTreeMap<usize, u32>,
+    next_block_id: u32,
+    recyclable_blocks: VecDeque<u32>,
+    free_blocks: VecDeque<u32>,
+    active_hole: Option<ActiveHole>,
+    los_cursor_from_top: usize,
+    large_free_blocks: BTreeMap<usize, usize>,
+    recycled_line_allocations: u64,
+    evacuated_blocks_total: u64,
+}
+
 impl ImmixSpace {
     pub(crate) fn new(base_offset: usize, limit_offset: usize) -> Self {
         Self {
@@ -224,6 +243,58 @@ impl ImmixSpace {
             recycled_line_allocations: 0,
             evacuated_blocks_total: 0,
         }
+    }
+
+    pub(crate) fn checkpoint(&self) -> ImmixCheckpoint {
+        ImmixCheckpoint {
+            next_fresh_offset: self.next_fresh_offset,
+            blocks: self.blocks.clone(),
+            offset_to_block: self.offset_to_block.clone(),
+            next_block_id: self.next_block_id,
+            recyclable_blocks: self.recyclable_blocks.clone(),
+            free_blocks: self.free_blocks.clone(),
+            active_hole: self.active_hole,
+            los_cursor_from_top: self.los_cursor_from_top,
+            large_free_blocks: self.large_free_blocks.clone(),
+            recycled_line_allocations: self.recycled_line_allocations,
+            evacuated_blocks_total: self.evacuated_blocks_total,
+        }
+    }
+
+    /// Restores allocator metadata after an aborted no-copy preflight.
+    ///
+    /// Blocks first created after the checkpoint are decommitted and their cage ownership
+    /// reservation is released exactly; pre-existing blocks keep their reservation and simply
+    /// restore line occupancy/cursors. No live-cell metadata is altered here.
+    pub(crate) fn rollback_to_checkpoint(
+        &mut self,
+        cage: &mut HeapCage,
+        checkpoint: ImmixCheckpoint,
+    ) -> Result<(), GcError> {
+        let created: Vec<(u32, usize)> = self
+            .blocks
+            .iter()
+            .filter(|(id, _)| !checkpoint.blocks.contains_key(*id))
+            .map(|(id, block)| (*id, block.cage_offset))
+            .collect();
+        for (_id, offset) in created {
+            cage.decommit_range(offset, IMMIX_BLOCK_SIZE)
+                .map_err(GcError::Cage)?;
+            cage.release_region_exact(offset, IMMIX_BLOCK_SIZE, CageRegionKind::ImmixBlock)
+                .map_err(GcError::Cage)?;
+        }
+        self.next_fresh_offset = checkpoint.next_fresh_offset;
+        self.blocks = checkpoint.blocks;
+        self.offset_to_block = checkpoint.offset_to_block;
+        self.next_block_id = checkpoint.next_block_id;
+        self.recyclable_blocks = checkpoint.recyclable_blocks;
+        self.free_blocks = checkpoint.free_blocks;
+        self.active_hole = checkpoint.active_hole;
+        self.los_cursor_from_top = checkpoint.los_cursor_from_top;
+        self.large_free_blocks = checkpoint.large_free_blocks;
+        self.recycled_line_allocations = checkpoint.recycled_line_allocations;
+        self.evacuated_blocks_total = checkpoint.evacuated_blocks_total;
+        Ok(())
     }
 
     pub(crate) fn block(&self, block_id: u32) -> Option<&BlockMeta> {

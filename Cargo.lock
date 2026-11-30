@@ -45,6 +45,7 @@ dependencies = [
  "ae-base",
  "ae-encoding",
  "ae-url",
+ "aws-lc-rs",
  "hickory-proto",
  "quinn-proto",
  "rustls",

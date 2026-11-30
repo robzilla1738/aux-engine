@@ -1008,6 +1008,10 @@ fn parse_scope_prelude(
     values: &[ComponentValue],
     parent: Option<&SelectorList>,
 ) -> Option<ScopeSpec> {
+    // CSS Cascade Level 6 §3.5.2: `@scope [ (<scope-start>) ]? [ to (<scope-end>) ]?`.
+    // An explicit root or limit that fails to parse invalidates the whole rule. It must
+    // not become an implicit root or an unlimited scope. The limit-only form
+    // `@scope to (<scope-end>)` is valid.
     let trimmed = trim_whitespace_slice(values);
     if trimmed.is_empty() {
         return Some(ScopeSpec {
@@ -1015,82 +1019,84 @@ fn parse_scope_prelude(
             limit: None,
         });
     }
-    let mut pos = 0;
-    let ComponentValue::SimpleBlock {
+    let mut pos = 0_usize;
+    let root = if let ComponentValue::SimpleBlock {
         kind: crate::parser::BlockKind::Paren,
         value: root_values,
-    } = trimmed.first()?
-    else {
-        return None;
+    } = &trimmed[0]
+    {
+        pos = 1;
+        Some(parse_scope_selector(root_values, parent, false)?)
+    } else {
+        None
     };
-    pos += 1;
-    let mut root = parse_selector_list(root_values, SelectorParseOptions::default()).ok();
-    if let (Some(parent), Some(root_list)) = (parent, root.as_ref()) {
-        root = Some(SelectorList {
-            selectors: root_list
-                .selectors
-                .iter()
-                .map(|selector| substitute_nesting_selector(selector, parent))
-                .collect(),
-        });
-    }
-    while matches!(
-        trimmed.get(pos),
-        Some(ComponentValue::PreservedToken(Token::Whitespace))
-    ) {
-        pos += 1;
-    }
-    let mut limit = None;
-    if pos < trimmed.len() {
-        let Some(ComponentValue::PreservedToken(Token::Ident(to))) = trimmed.get(pos) else {
+    pos = skip_scope_whitespace(trimmed, pos);
+    let limit = if pos < trimmed.len() {
+        let ComponentValue::PreservedToken(Token::Ident(to)) = &trimmed[pos] else {
             return None;
         };
         if !to.eq_ignore_ascii_case("to") {
             return None;
         }
         pos += 1;
-        while matches!(
-            trimmed.get(pos),
-            Some(ComponentValue::PreservedToken(Token::Whitespace))
-        ) {
-            pos += 1;
-        }
-        let Some(ComponentValue::SimpleBlock {
+        pos = skip_scope_whitespace(trimmed, pos);
+        let ComponentValue::SimpleBlock {
             kind: crate::parser::BlockKind::Paren,
             value: limit_values,
-        }) = trimmed.get(pos)
+        } = trimmed.get(pos)?
         else {
             return None;
         };
         pos += 1;
-        // Spec: CSS Cascade Level 6 §3.5.1 — `<scope-end>` is parsed as a relative
-        // selector list where leading combinators are implicitly anchored to `:scope`
-        // (evaluated against the candidate scoping root, never implicitly nested under
-        // `<scope-start>`).
-        let absolutized_limit = absolutize_scope_selector_list(limit_values);
-        let mut parsed_limit =
-            parse_selector_list(&absolutized_limit, SelectorParseOptions::default()).ok();
-        if let (Some(parent), Some(limit_list)) = (parent, parsed_limit.as_ref()) {
-            parsed_limit = Some(SelectorList {
-                selectors: limit_list
-                    .selectors
-                    .iter()
-                    .map(|selector| substitute_nesting_selector(selector, parent))
-                    .collect(),
-            });
-        }
-        limit = parsed_limit;
-    }
-    while matches!(
-        trimmed.get(pos),
-        Some(ComponentValue::PreservedToken(Token::Whitespace))
-    ) {
-        pos += 1;
-    }
+        Some(parse_scope_selector(limit_values, parent, true)?)
+    } else if root.is_none() {
+        return None;
+    } else {
+        None
+    };
+    pos = skip_scope_whitespace(trimmed, pos);
     if pos != trimmed.len() {
         return None;
     }
     Some(ScopeSpec { root, limit })
+}
+
+fn skip_scope_whitespace(values: &[ComponentValue], mut pos: usize) -> usize {
+    while matches!(
+        values.get(pos),
+        Some(ComponentValue::PreservedToken(Token::Whitespace))
+    ) {
+        pos += 1;
+    }
+    pos
+}
+
+fn parse_scope_selector(
+    values: &[ComponentValue],
+    parent: Option<&SelectorList>,
+    is_limit: bool,
+) -> Option<SelectorList> {
+    // `<scope-end>` is a relative selector list. Leading combinators anchor to `:scope`
+    // (CSS Cascade 6 §3.5.2), never to `<scope-start>`.
+    let source = if is_limit {
+        absolutize_scope_selector_list(values)
+    } else {
+        values.to_vec()
+    };
+    let parsed = parse_selector_list(&source, SelectorParseOptions::default()).ok()?;
+    if parsed.selectors.is_empty() {
+        return None;
+    }
+    let Some(parent) = parent else {
+        return Some(parsed);
+    };
+    Some(SelectorList {
+        selectors: parsed
+            .selectors
+            .iter()
+            .map(|selector| substitute_nesting_selector(selector, parent))
+            .collect(),
+    })
 }
 
 fn parse_import(at: &RawAtRule) -> ImportRule {
@@ -1243,96 +1249,155 @@ fn absolutize_scope_selector_list(prelude: &[ComponentValue]) -> Vec<ComponentVa
 
 /// Drops compiled rules whose selectors reference undeclared namespace prefixes.
 ///
-/// Spec: CSS Namespaces Level 1 §2.1 and Selectors Level 4 §3.2 — undeclared prefixes make
-/// the selector invalid. Because `@namespace` mappings are only complete once the whole
-/// stylesheet is parsed, validation is a post-pass rather than inline during building.
+/// Spec: CSS Namespaces Level 1 §2.1 and Selectors Level 4 §4.2 — `:is()` and `:where()`
+/// are forgiving, so an undeclared prefix drops that arm and keeps the rest. `:not()`,
+/// `:has()`, and `of` lists are strict. A style rule's own selector list is not forgiving:
+/// one invalid complex selector drops the whole rule.
 fn validate_namespace_prefixes(builder: &mut StylesheetBuilder) {
     let namespaces = builder.namespaces.clone();
     let mut valid_rules = Vec::new();
-    let mut dropped = 0_u32;
-    for rule in std::mem::take(&mut builder.style_rules) {
-        if rule
-            .selectors
-            .selectors
-            .iter()
-            .all(|selector| selector_namespaces_declared(selector, &namespaces))
-        {
-            valid_rules.push(rule);
-        } else {
-            dropped = dropped.saturating_add(1);
+    for mut rule in std::mem::take(&mut builder.style_rules) {
+        let mut selectors = Vec::with_capacity(rule.selectors.selectors.len());
+        for selector in &rule.selectors.selectors {
+            let Some(sanitized) = sanitize_complex(selector, &namespaces) else {
+                selectors.clear();
+                break;
+            };
+            selectors.push(sanitized);
+        }
+        if selectors.is_empty() {
             builder.diagnostic(
                 "style rule dropped: selector uses an undeclared namespace prefix",
                 rule.selector_text.clone(),
             );
+            continue;
         }
+        rule.selectors = SelectorList { selectors };
+        valid_rules.push(rule);
     }
-    let _ = dropped;
     builder.style_rules = valid_rules;
 }
 
-fn selector_namespaces_declared(
-    selector: &crate::selector::ComplexSelector,
+fn constraint_declared(
+    constraint: Option<&crate::selector::NamespaceConstraint>,
     namespaces: &HashMap<String, String>,
 ) -> bool {
-    use crate::selector::{PseudoClass, SimpleSelector};
-    fn constraint_declared(
-        constraint: Option<&crate::selector::NamespaceConstraint>,
-        namespaces: &HashMap<String, String>,
-    ) -> bool {
-        !matches!(
-            constraint,
-            Some(crate::selector::NamespaceConstraint::Prefix(prefix))
-                if !namespaces.contains_key(prefix)
-        )
-    }
+    !matches!(
+        constraint,
+        Some(crate::selector::NamespaceConstraint::Prefix(prefix))
+            if !namespaces.contains_key(prefix)
+    )
+}
+
+fn sanitize_complex(
+    selector: &crate::selector::ComplexSelector,
+    namespaces: &HashMap<String, String>,
+) -> Option<crate::selector::ComplexSelector> {
+    use crate::selector::{ComplexSelector, CompoundSelector};
+    let mut compounds = Vec::with_capacity(selector.compounds.len());
     for compound in &selector.compounds {
+        let mut simples = Vec::with_capacity(compound.simples.len());
         for simple in &compound.simples {
-            match simple {
-                SimpleSelector::Universal(namespace) | SimpleSelector::Type { namespace, .. } => {
-                    if !constraint_declared(namespace.as_ref(), namespaces) {
-                        return false;
-                    }
-                }
-                SimpleSelector::Attribute(attr) => {
-                    if !constraint_declared(attr.namespace.as_ref(), namespaces) {
-                        return false;
-                    }
-                }
-                SimpleSelector::PseudoClass(pseudo) => match pseudo {
-                    PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) => {
-                        if !list
-                            .selectors
-                            .iter()
-                            .all(|sel| selector_namespaces_declared(sel, namespaces))
-                        {
-                            return false;
-                        }
-                    }
-                    PseudoClass::Has(relatives) => {
-                        if !relatives
-                            .iter()
-                            .all(|rel| selector_namespaces_declared(&rel.selector, namespaces))
-                        {
-                            return false;
-                        }
-                    }
-                    PseudoClass::NthChild(nth) | PseudoClass::NthLastChild(nth) => {
-                        if let Some(of) = &nth.of
-                            && !of
-                                .selectors
-                                .iter()
-                                .all(|sel| selector_namespaces_declared(sel, namespaces))
-                        {
-                            return false;
-                        }
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
+            simples.push(sanitize_simple(simple, namespaces)?);
         }
+        compounds.push(CompoundSelector { simples });
     }
-    true
+    ComplexSelector::new(compounds, selector.combinators.clone())
+}
+
+fn sanitize_simple(
+    simple: &crate::selector::SimpleSelector,
+    namespaces: &HashMap<String, String>,
+) -> Option<crate::selector::SimpleSelector> {
+    use crate::selector::SimpleSelector;
+    match simple {
+        SimpleSelector::Universal(namespace) => {
+            constraint_declared(namespace.as_ref(), namespaces).then(|| simple.clone())
+        }
+        SimpleSelector::Type { namespace, .. } => {
+            constraint_declared(namespace.as_ref(), namespaces).then(|| simple.clone())
+        }
+        SimpleSelector::Attribute(attr) => {
+            constraint_declared(attr.namespace.as_ref(), namespaces).then(|| simple.clone())
+        }
+        SimpleSelector::PseudoClass(pseudo) => Some(SimpleSelector::PseudoClass(sanitize_pseudo(
+            pseudo, namespaces,
+        )?)),
+        SimpleSelector::Class(_)
+        | SimpleSelector::Id(_)
+        | SimpleSelector::PseudoElement(_)
+        | SimpleSelector::Nesting => Some(simple.clone()),
+    }
+}
+
+fn sanitize_pseudo(
+    pseudo: &crate::selector::PseudoClass,
+    namespaces: &HashMap<String, String>,
+) -> Option<crate::selector::PseudoClass> {
+    use crate::selector::{PseudoClass, RelativeSelector};
+    match pseudo {
+        PseudoClass::Is(list) => Some(PseudoClass::Is(forgiving_selector_list(list, namespaces))),
+        PseudoClass::Where(list) => Some(PseudoClass::Where(forgiving_selector_list(
+            list, namespaces,
+        ))),
+        PseudoClass::Not(list) => Some(PseudoClass::Not(strict_selector_list(list, namespaces)?)),
+        PseudoClass::Has(relatives) => {
+            let mut kept = Vec::with_capacity(relatives.len());
+            for relative in relatives {
+                kept.push(RelativeSelector {
+                    combinator: relative.combinator,
+                    selector: sanitize_complex(&relative.selector, namespaces)?,
+                });
+            }
+            Some(PseudoClass::Has(kept))
+        }
+        PseudoClass::NthChild(nth) => Some(PseudoClass::NthChild(Box::new(sanitize_nth(
+            nth, namespaces,
+        )?))),
+        PseudoClass::NthLastChild(nth) => Some(PseudoClass::NthLastChild(Box::new(sanitize_nth(
+            nth, namespaces,
+        )?))),
+        _ => Some(pseudo.clone()),
+    }
+}
+
+fn sanitize_nth(
+    nth: &crate::selector::NthSelector,
+    namespaces: &HashMap<String, String>,
+) -> Option<crate::selector::NthSelector> {
+    use crate::selector::NthSelector;
+    let of = match &nth.of {
+        Some(list) => Some(strict_selector_list(list, namespaces)?),
+        None => None,
+    };
+    Some(NthSelector {
+        an_plus_b: nth.an_plus_b,
+        of,
+    })
+}
+
+fn forgiving_selector_list(
+    list: &SelectorList,
+    namespaces: &HashMap<String, String>,
+) -> SelectorList {
+    SelectorList {
+        selectors: list
+            .selectors
+            .iter()
+            .filter_map(|selector| sanitize_complex(selector, namespaces))
+            .collect(),
+    }
+}
+
+fn strict_selector_list(
+    list: &SelectorList,
+    namespaces: &HashMap<String, String>,
+) -> Option<SelectorList> {
+    let mut selectors = Vec::with_capacity(list.selectors.len());
+    for selector in &list.selectors {
+        selectors.push(sanitize_complex(selector, namespaces)?);
+    }
+    Some(SelectorList { selectors })
 }
 
 #[cfg(test)]
@@ -1450,6 +1515,91 @@ mod tests {
             &[] as &[RuleCondition]
         );
         assert_eq!(sheet.property_rules[1].conditions.len(), 1);
+    }
+
+    #[test]
+    fn invalid_explicit_scope_boundaries_reject_the_rule() {
+        let invalid =
+            Stylesheet::parse("@scope (.card) to (:unknown-pseudo) { p { color: red; } }");
+        assert_eq!(invalid.style_rules.as_slice(), &[] as &[CompiledStyleRule]);
+        let bad_root = Stylesheet::parse("@scope (:unknown-pseudo) { p { color: red; } }");
+        assert_eq!(bad_root.style_rules.as_slice(), &[] as &[CompiledStyleRule]);
+        let junk = Stylesheet::parse("@scope (.card) trailing { p { color: red; } }");
+        assert_eq!(junk.style_rules.as_slice(), &[] as &[CompiledStyleRule]);
+
+        let limit_only = Stylesheet::parse("@scope to (.stop) { p { color: red; } }");
+        assert_eq!(limit_only.style_rules.len(), 1);
+        assert!(limit_only.style_rules[0].scopes[0].root.is_none());
+        assert!(limit_only.style_rules[0].scopes[0].limit.is_some());
+
+        let implicit = Stylesheet::parse("@scope { p { color: red; } }");
+        assert_eq!(implicit.style_rules.len(), 1);
+        assert!(implicit.style_rules[0].scopes[0].root.is_none());
+        assert!(implicit.style_rules[0].scopes[0].limit.is_none());
+    }
+
+    #[test]
+    fn forgiving_namespace_lists_drop_invalid_arms_only() {
+        let kept = Stylesheet::parse(":is(.card, undeclared|p) { color: red; }");
+        assert_eq!(forgiving_arm_count(&kept), Some(1));
+        assert_eq!(forgiving_class(&kept).as_deref(), Some("card"));
+
+        let where_kept = Stylesheet::parse(":where(.card, undeclared|p) { color: red; }");
+        assert_eq!(forgiving_arm_count(&where_kept), Some(1));
+
+        let empty_is = Stylesheet::parse(":is(undeclared|p) { color: red; }");
+        assert_eq!(empty_is.style_rules.len(), 1);
+        assert_eq!(forgiving_arm_count(&empty_is), Some(0));
+
+        for css in [
+            ":not(.card, undeclared|p) { color: red; }",
+            ":has(undeclared|p) { color: red; }",
+            ":nth-child(1 of undeclared|p) { color: red; }",
+            "div, undeclared|p { color: red; }",
+        ] {
+            let sheet = Stylesheet::parse(css);
+            assert_eq!(
+                sheet.style_rules.as_slice(),
+                &[] as &[CompiledStyleRule],
+                "{css}"
+            );
+        }
+    }
+
+    fn forgiving_arm_count(sheet: &Stylesheet) -> Option<usize> {
+        forgiving_list(sheet).map(|list| list.selectors.len())
+    }
+
+    fn forgiving_class(sheet: &Stylesheet) -> Option<String> {
+        use crate::selector::SimpleSelector;
+        let list = forgiving_list(sheet)?;
+        let inner = list.selectors.first()?;
+        for compound in &inner.compounds {
+            for simple in &compound.simples {
+                if let SimpleSelector::Class(class) = simple {
+                    return Some(class.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn forgiving_list(sheet: &Stylesheet) -> Option<&crate::selector::SelectorList> {
+        use crate::selector::{PseudoClass, SimpleSelector};
+        let rule = sheet.style_rules.first()?;
+        for selector in &rule.selectors.selectors {
+            for compound in &selector.compounds {
+                for simple in &compound.simples {
+                    if let SimpleSelector::PseudoClass(
+                        PseudoClass::Is(list) | PseudoClass::Where(list),
+                    ) = simple
+                    {
+                        return Some(list);
+                    }
+                }
+            }
+        }
+        None
     }
 }
 

@@ -278,88 +278,302 @@ impl std::fmt::Display for VarError {
 
 impl std::error::Error for VarError {}
 
+/// Maximum `var()` nesting. Each [`substitute_inner`] frame counts once, so a plain chain
+/// of a few hundred custom properties still resolves. CSS Custom Properties Level 1 §3.3.
+const MAX_SUBSTITUTION_DEPTH: u32 = 512;
+
+/// Maximum substituted component values for one `var()` walk. Stops exponential expansion
+/// without rejecting ordinary declarations. CSS Custom Properties Level 1 §3.3.
+const MAX_SUBSTITUTION_TOKENS: u32 = 65_536;
+
+struct SubstState<'a> {
+    custom: &'a HashMap<String, Vec<ComponentValue>>,
+    visiting: HashSet<String>,
+    memo: HashMap<String, Vec<ComponentValue>>,
+    depth: u32,
+    tokens: u32,
+}
+
+/// Custom properties that participate in a dependency cycle, including cycles that exist
+/// only through a fallback.
+///
+/// Spec: CSS Custom Properties Level 1 §2.3 — every well-formed `var()` reference is an
+/// edge. A back edge marks only the properties on the cycle, not properties that merely
+/// depend on a cyclic one. Those cyclic properties stay invalid for the whole substitution.
+#[must_use]
+pub fn cyclic_custom_properties(own: &HashMap<String, Vec<ComponentValue>>) -> HashSet<String> {
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, tokens) in own {
+        let mut refs = Vec::new();
+        collect_var_edges(tokens, own, &mut refs);
+        edges.insert(name.as_str(), refs);
+    }
+    let mut color: HashMap<&str, u8> = HashMap::new();
+    let mut stack = Vec::new();
+    let mut cyclic = HashSet::new();
+    for name in own.keys() {
+        if color.get(name.as_str()).copied().unwrap_or(0) == 0 {
+            walk_custom_cycles(name.as_str(), &edges, &mut color, &mut stack, &mut cyclic);
+        }
+    }
+    cyclic
+}
+
+fn collect_var_edges<'a>(
+    values: &'a [ComponentValue],
+    own: &'a HashMap<String, Vec<ComponentValue>>,
+    edges: &mut Vec<&'a str>,
+) {
+    for value in values {
+        match value {
+            ComponentValue::Function { name, value: args } if name.eq_ignore_ascii_case("var") => {
+                if let Ok((prop, _)) = split_var_invocation(args)
+                    && own.contains_key(prop)
+                {
+                    edges.push(prop);
+                }
+                collect_var_edges(args, own, edges);
+            }
+            ComponentValue::Function { value: args, .. }
+            | ComponentValue::SimpleBlock { value: args, .. } => {
+                collect_var_edges(args, own, edges);
+            }
+            ComponentValue::PreservedToken(_) => {}
+        }
+    }
+}
+
+fn walk_custom_cycles<'a>(
+    name: &'a str,
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+    color: &mut HashMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+    cyclic: &mut HashSet<String>,
+) {
+    color.insert(name, 1);
+    stack.push(name);
+    if let Some(nexts) = edges.get(name) {
+        for next in nexts {
+            match color.get(next).copied().unwrap_or(0) {
+                1 => mark_cycle_from(next, stack, cyclic),
+                0 => walk_custom_cycles(next, edges, color, stack, cyclic),
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    color.insert(name, 2);
+}
+
+fn mark_cycle_from(target: &str, stack: &[&str], cyclic: &mut HashSet<String>) {
+    let Some(start) = stack.iter().position(|item| *item == target) else {
+        return;
+    };
+    for item in &stack[start..] {
+        cyclic.insert((*item).to_owned());
+    }
+}
+
+/// Whether every `var()` in `values` has a single custom-property name and an optional
+/// fallback. An ill-formed `var()` does not resolve its name.
+///
+/// Spec: CSS Custom Properties Level 1 §3.
+#[must_use]
+pub fn var_functions_are_well_formed(values: &[ComponentValue]) -> bool {
+    values.iter().all(value_vars_well_formed)
+}
+
+fn value_vars_well_formed(value: &ComponentValue) -> bool {
+    match value {
+        ComponentValue::Function { name, value: args } if name.eq_ignore_ascii_case("var") => {
+            split_var_invocation(args).is_ok() && args.iter().all(value_vars_well_formed)
+        }
+        ComponentValue::Function { value: args, .. }
+        | ComponentValue::SimpleBlock { value: args, .. } => {
+            args.iter().all(value_vars_well_formed)
+        }
+        ComponentValue::PreservedToken(_) => true,
+    }
+}
+
+/// Splits `var()` arguments into the custom name and the fallback after the first comma.
+///
+/// The first argument must be exactly one `<custom-property-name>`. Whitespace is allowed.
+/// The fallback may be an empty token stream (`var(--missing,)`).
+fn split_var_invocation(
+    args: &[ComponentValue],
+) -> Result<(&str, Option<&[ComponentValue]>), VarError> {
+    let mut name: Option<&str> = None;
+    for (index, value) in args.iter().enumerate() {
+        match value {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::Comma) => {
+                let name = name.ok_or(VarError::Invalid)?;
+                if !name.starts_with("--") {
+                    return Err(VarError::Invalid);
+                }
+                return Ok((name, Some(&args[index + 1..])));
+            }
+            ComponentValue::PreservedToken(Token::Ident(ident)) if name.is_none() => {
+                name = Some(ident.as_str());
+            }
+            _ => return Err(VarError::Invalid),
+        }
+    }
+    let name = name.ok_or(VarError::Invalid)?;
+    if name.starts_with("--") {
+        Ok((name, None))
+    } else {
+        Err(VarError::Invalid)
+    }
+}
+
 /// Substitutes `var()` references in a token stream against the element's computed custom
 /// properties, detecting cycles.
 ///
 /// Spec: CSS Custom Properties Level 1 §3.1 — substitution is recursive; fallback is used
 /// when the referenced property is invalid or missing; any cycle invalidates every
-/// participating property.
+/// participating property. Each existing custom property is substituted once. Output longer
+/// than [`MAX_SUBSTITUTION_TOKENS`] or deeper than [`MAX_SUBSTITUTION_DEPTH`] is invalid at
+/// computed-value time (§3.3) so fallbacks apply.
 ///
 /// # Errors
 /// Returns [`VarError::Cyclic`] for dependency cycles and [`VarError::Invalid`] when a
-/// referenced property is absent with no fallback.
+/// referenced property is absent with no fallback, or when the walk exceeds its bounds.
 pub fn substitute_var(
     values: &[ComponentValue],
     custom_properties: &HashMap<String, Vec<ComponentValue>>,
 ) -> Result<Vec<ComponentValue>, VarError> {
-    let mut visiting = HashSet::new();
-    substitute_inner(values, custom_properties, &mut visiting)
+    let mut state = SubstState {
+        custom: custom_properties,
+        visiting: HashSet::new(),
+        memo: HashMap::new(),
+        depth: 0,
+        tokens: 0,
+    };
+    let (out, _) = substitute_inner(values, &mut state)?;
+    Ok(out)
 }
 
 fn substitute_inner(
     values: &[ComponentValue],
-    custom_properties: &HashMap<String, Vec<ComponentValue>>,
-    visiting: &mut HashSet<String>,
-) -> Result<Vec<ComponentValue>, VarError> {
+    state: &mut SubstState<'_>,
+) -> Result<(Vec<ComponentValue>, bool), VarError> {
+    if state.depth >= MAX_SUBSTITUTION_DEPTH {
+        return Err(VarError::Invalid);
+    }
+    state.depth += 1;
+    let result = substitute_walk(values, state);
+    state.depth -= 1;
+    result
+}
+
+fn substitute_walk(
+    values: &[ComponentValue],
+    state: &mut SubstState<'_>,
+) -> Result<(Vec<ComponentValue>, bool), VarError> {
     let mut out = Vec::with_capacity(values.len());
     for value in values {
         match value {
             ComponentValue::Function { name, value: args } if name.eq_ignore_ascii_case("var") => {
-                let substituted = resolve_var(args, custom_properties, visiting)?;
+                let (substituted, already_counted) = resolve_var(args, state)?;
+                if !already_counted {
+                    charge(state, component_count(&substituted))?;
+                }
                 out.extend(substituted);
             }
             ComponentValue::Function { name, value: inner } => {
-                let inner = substitute_inner(inner, custom_properties, visiting)?;
+                let (inner, already_counted) = substitute_inner(inner, state)?;
+                if !already_counted {
+                    charge(state, component_count(&inner))?;
+                }
+                charge(state, 1)?;
                 out.push(ComponentValue::Function {
                     name: name.clone(),
                     value: inner,
                 });
             }
             ComponentValue::SimpleBlock { kind, value: inner } => {
-                let inner = substitute_inner(inner, custom_properties, visiting)?;
+                let (inner, already_counted) = substitute_inner(inner, state)?;
+                if !already_counted {
+                    charge(state, component_count(&inner))?;
+                }
+                charge(state, 1)?;
                 out.push(ComponentValue::SimpleBlock {
                     kind: *kind,
                     value: inner,
                 });
             }
-            ComponentValue::PreservedToken(_) => out.push(value.clone()),
+            ComponentValue::PreservedToken(_) => {
+                charge(state, 1)?;
+                out.push(value.clone());
+            }
         }
     }
-    Ok(out)
+    Ok((out, true))
+}
+
+fn charge(state: &mut SubstState<'_>, count: u32) -> Result<(), VarError> {
+    state.tokens = state.tokens.saturating_add(count);
+    if state.tokens > MAX_SUBSTITUTION_TOKENS {
+        Err(VarError::Invalid)
+    } else {
+        Ok(())
+    }
+}
+
+fn component_count(values: &[ComponentValue]) -> u32 {
+    let mut count = 0_u32;
+    for value in values {
+        count = count.saturating_add(1);
+        if let ComponentValue::Function { value: inner, .. }
+        | ComponentValue::SimpleBlock { value: inner, .. } = value
+        {
+            count = count.saturating_add(component_count(inner));
+        }
+    }
+    count
 }
 
 fn resolve_var(
     args: &[ComponentValue],
-    custom_properties: &HashMap<String, Vec<ComponentValue>>,
-    visiting: &mut HashSet<String>,
-) -> Result<Vec<ComponentValue>, VarError> {
-    let trimmed = trim_whitespace_slice(args);
-    let Some(ComponentValue::PreservedToken(Token::Ident(prop_name))) = trimmed.first() else {
-        return Err(VarError::Invalid);
-    };
-    if !prop_name.starts_with("--") {
-        return Err(VarError::Invalid);
+    state: &mut SubstState<'_>,
+) -> Result<(Vec<ComponentValue>, bool), VarError> {
+    let (name, fallback) = split_var_invocation(args)?;
+    if let Some(cached) = state.memo.get(name) {
+        return Ok((cached.clone(), false));
     }
-    // Fallback: everything after the first top-level comma.
-    let fallback_start = trimmed
-        .iter()
-        .position(|value| matches!(value, ComponentValue::PreservedToken(Token::Comma)));
-    let fallback: Option<&[ComponentValue]> = fallback_start.and_then(|pos| trimmed.get(pos + 1..));
-
-    if !visiting.insert(prop_name.clone()) {
+    let Some(tokens) = state.custom.get(name).cloned() else {
+        return substitute_fallback(fallback, state);
+    };
+    if !state.visiting.insert(name.to_owned()) {
         return Err(VarError::Cyclic);
     }
-    let result = match custom_properties.get(prop_name) {
-        Some(tokens) => substitute_inner(tokens, custom_properties, visiting),
-        None => match fallback {
-            Some(fb) if !trim_whitespace_slice(fb).is_empty() => {
-                substitute_inner(fb, custom_properties, visiting)
-            }
-            _ => Err(VarError::Invalid),
-        },
+    let saved_tokens = state.tokens;
+    let expanded = substitute_inner(&tokens, state);
+    state.visiting.remove(name);
+    match expanded {
+        Ok((value, _)) => {
+            state.memo.insert(name.to_owned(), value.clone());
+            Ok((value, true))
+        }
+        Err(VarError::Invalid) => {
+            state.tokens = saved_tokens;
+            substitute_fallback(fallback, state)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn substitute_fallback(
+    fallback: Option<&[ComponentValue]>,
+    state: &mut SubstState<'_>,
+) -> Result<(Vec<ComponentValue>, bool), VarError> {
+    let Some(fallback) = fallback else {
+        return Err(VarError::Invalid);
     };
-    visiting.remove(prop_name);
-    result
+    let (value, _) = substitute_inner(fallback, state)?;
+    Ok((value, true))
 }
 
 /// Resolves a single post-substitution token stream into a typed computed value.
@@ -500,6 +714,63 @@ mod tests {
             substitute_var(&parse_component_values_str("var(--x)"), &props),
             Err(VarError::Cyclic)
         );
+    }
+
+    #[test]
+    fn substitution_bounds_stop_exponential_expansion() {
+        // CSS Custom Properties §3.3: each dependency is expanded once, and the output
+        // budget rejects a doubling chain without rejecting an ordinary reference.
+        let mut props = HashMap::new();
+        props.insert("--0".to_owned(), parse_component_values_str("x"));
+        for index in 1..=20 {
+            let previous = index - 1;
+            props.insert(
+                format!("--{index}"),
+                parse_component_values_str(&format!("var(--{previous}) var(--{previous})")),
+            );
+        }
+        assert_eq!(
+            substitute_var(&parse_component_values_str("var(--20)"), &props),
+            Err(VarError::Invalid)
+        );
+        assert!(substitute_var(&parse_component_values_str("var(--0)"), &props).is_ok());
+
+        let mut chain = HashMap::new();
+        chain.insert("--0".to_owned(), parse_component_values_str("ok"));
+        for index in 1..=20 {
+            let previous = index - 1;
+            chain.insert(
+                format!("--{index}"),
+                parse_component_values_str(&format!("var(--{previous})")),
+            );
+        }
+        assert!(substitute_var(&parse_component_values_str("var(--20)"), &chain).is_ok());
+    }
+
+    #[test]
+    fn empty_var_fallback_is_valid_and_junk_does_not_resolve() {
+        let mut props = HashMap::new();
+        props.insert("--x".to_owned(), parse_component_values_str("red"));
+        assert_eq!(
+            substitute_var(&parse_component_values_str("var(--missing,)"), &props),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            substitute_var(&parse_component_values_str("var(--x junk)"), &props),
+            Err(VarError::Invalid)
+        );
+        let mut own = HashMap::new();
+        own.insert(
+            "--a".to_owned(),
+            parse_component_values_str("var(--a, red)"),
+        );
+        own.insert(
+            "--c".to_owned(),
+            parse_component_values_str("var(--a, green)"),
+        );
+        let cyclic = cyclic_custom_properties(&own);
+        assert!(cyclic.contains("--a"));
+        assert!(!cyclic.contains("--c"));
     }
 
     #[test]

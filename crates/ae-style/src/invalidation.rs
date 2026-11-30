@@ -111,6 +111,16 @@ pub fn analyze_stylesheet(sheet: &Stylesheet) -> InvalidationAnalysis {
     let mut analysis = InvalidationAnalysis::default();
     for rule in &sheet.style_rules {
         analyze_selector_list(&rule.selectors, &mut analysis);
+        // Scope roots and limits are selectors too. `.gate + .card` must invalidate
+        // following siblings when the gate is removed (Cascade 6 §3.5).
+        for scope in &rule.scopes {
+            if let Some(root) = &scope.root {
+                analyze_selector_list(root, &mut analysis);
+            }
+            if let Some(limit) = &scope.limit {
+                analyze_selector_list(limit, &mut analysis);
+            }
+        }
     }
     if analysis.uses_sibling_combinators || analysis.uses_structural_pseudos {
         analysis.attribute_change.following_siblings = true;
@@ -283,5 +293,15 @@ mod tests {
                 "{css} must set structural_change.ancestors"
             );
         }
+    }
+
+    #[test]
+    fn scope_boundary_sibling_invalidates_following_siblings() {
+        let sheet = Stylesheet::parse("@scope (.gate + .card) { p { color: red; } }");
+        let analysis = analyze_stylesheet(&sheet);
+        assert!(analysis.uses_sibling_combinators);
+        assert!(analysis.attribute_change.following_siblings);
+        assert!(analysis.structural_change.following_siblings);
+        assert!(analysis.attribute_change.self_and_descendants);
     }
 }

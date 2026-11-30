@@ -3,7 +3,8 @@
 //! Spec: CSS Cascading and Inheritance Level 5 §6 (cascade sorting), §6.4.3 (layers),
 //! §6.4.1 (origins), CSS Cascade Level 6 §3.5.5 (scope proximity), and §4 (shorthands).
 
-use ae_css::parser::{ComponentValue, RawDeclaration};
+use ae_css::color::parse_color_from_values;
+use ae_css::parser::{ComponentValue, RawDeclaration, parse_component_values_str};
 use ae_css::selector::Specificity;
 use ae_css::tokenizer::Token;
 
@@ -71,6 +72,124 @@ pub struct CascadeInput {
     ///
     /// Spec: CSS Cascade Level 5 §3.3.
     pub css_wide_only: bool,
+    /// Shorthand whose shape depends on substituted `var()` tokens. The cascade keeps the
+    /// original declaration and expands it only after custom properties are known.
+    ///
+    /// Spec: CSS Custom Properties Level 1 §3.2.
+    pub deferred_shorthand: Option<DeferredShorthand>,
+}
+
+/// Shorthand held until `var()` substitution can see the real value.
+///
+/// Spec: CSS Custom Properties Level 1 §3.2 — a shorthand is substituted and validated as
+/// one value, then split into longhands. Splitting first copies an unresolved `var()` onto
+/// every longhand and rejects values whose shape needs more than one component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredShorthand {
+    /// Four-edge box (`margin`, `padding`, `inset`, border longhand groups).
+    Edges([&'static str; 4]),
+    /// Two-value shorthand (`gap`, `overflow`, `place-*`, logical insets).
+    Pair([&'static str; 2]),
+    /// `background`, expanded into every background longhand after substitution.
+    Background,
+}
+
+/// Longhands written by a supported `background` expansion, in reset order.
+pub const BACKGROUND_LONGHANDS: [&str; 8] = [
+    "background-image",
+    "background-position",
+    "background-size",
+    "background-repeat",
+    "background-attachment",
+    "background-origin",
+    "background-clip",
+    "background-color",
+];
+
+const BACKGROUND_INITIAL: [&str; 8] = [
+    "none",
+    "0% 0%",
+    "auto",
+    "repeat",
+    "scroll",
+    "padding-box",
+    "border-box",
+    "transparent",
+];
+
+/// Shorthand form for `name`, when this engine expands it.
+///
+/// Names that are not pending-substitution shorthands return `None` (`all` is expanded
+/// immediately because its grammar does not depend on the substituted shape).
+#[must_use]
+pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
+    match name {
+        "margin" => Some(DeferredShorthand::Edges([
+            "margin-top",
+            "margin-right",
+            "margin-bottom",
+            "margin-left",
+        ])),
+        "padding" => Some(DeferredShorthand::Edges([
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ])),
+        "inset" => Some(DeferredShorthand::Edges(["top", "right", "bottom", "left"])),
+        "border-width" => Some(DeferredShorthand::Edges([
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+        ])),
+        "border-style" => Some(DeferredShorthand::Edges([
+            "border-top-style",
+            "border-right-style",
+            "border-bottom-style",
+            "border-left-style",
+        ])),
+        "border-color" => Some(DeferredShorthand::Edges([
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ])),
+        "overflow" => Some(DeferredShorthand::Pair(["overflow-x", "overflow-y"])),
+        "overscroll-behavior" => Some(DeferredShorthand::Pair([
+            "overscroll-behavior-x",
+            "overscroll-behavior-y",
+        ])),
+        "gap" => Some(DeferredShorthand::Pair(["row-gap", "column-gap"])),
+        "inset-inline" => Some(DeferredShorthand::Pair([
+            "inset-inline-start",
+            "inset-inline-end",
+        ])),
+        "inset-block" => Some(DeferredShorthand::Pair([
+            "inset-block-start",
+            "inset-block-end",
+        ])),
+        "place-content" => Some(DeferredShorthand::Pair([
+            "align-content",
+            "justify-content",
+        ])),
+        "place-items" => Some(DeferredShorthand::Pair(["align-items", "justify-items"])),
+        "place-self" => Some(DeferredShorthand::Pair(["align-self", "justify-self"])),
+        "background" => Some(DeferredShorthand::Background),
+        _ => None,
+    }
+}
+
+impl DeferredShorthand {
+    /// Longhands this shorthand writes, including resets for omitted components.
+    #[must_use]
+    pub fn longhands(self) -> Vec<&'static str> {
+        match self {
+            Self::Edges(names) => names.to_vec(),
+            Self::Pair(names) => names.to_vec(),
+            Self::Background => BACKGROUND_LONGHANDS.to_vec(),
+        }
+    }
 }
 
 /// Layer-position sentinel sorting after every explicit nested layer at its level.
@@ -154,6 +273,29 @@ impl CascadeInput {
         // 7. Order of appearance: later wins.
         self.order.cmp(&other.order)
     }
+
+    /// Origin, importance, element-attached, and layer position. Stops before specificity.
+    ///
+    /// Spec: CSS Cascade Level 5 §7.3.5 — important `revert-layer` filters the open interval
+    /// between a layer's important slot and the same layer's normal slot.
+    #[must_use]
+    pub fn compare_layer_slot(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let ordering = self.origin_rank().cmp(&other.origin_rank());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        let ordering = self.element_attached.cmp(&other.element_attached);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        let ordering = compare_layer_positions(&self.layer_position, &other.layer_position);
+        if self.importance() == Importance::Important {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    }
 }
 
 /// Lexicographic comparison of layer positions, treating missing trailing segments as
@@ -225,93 +367,124 @@ pub fn cascade_property_key(name: &str) -> String {
 /// cascade. If any component is unparseable, or a CSS-wide keyword is mixed with other
 /// components, the whole declaration is dropped and never half-applied.
 ///
-/// Covered shorthands: `margin`, `padding`, `inset`, `border-width`, `border-style`,
-/// `border-color`, `overflow`, `overscroll-behavior`, `gap` (`row-gap`/`column-gap`),
-/// `place-content`, `place-items`, `place-self`, `inset-inline`/`inset-block`, and `all`
-/// (CSS-wide keywords only, Cascade 5 §3.3). Complex grammar shorthands (`border`,
-/// `background`, `font`, `flex`, `grid-*`) remain single declarations for the layout
-/// milestone; they are never silently misapplied.
+/// A shorthand whose value contains `var()` is left intact ([`deferred_shorthand`]). Its
+/// shape is known only after substitution (CSS Custom Properties Level 1 §3.2). `all` is
+/// still expanded immediately: its grammar is a CSS-wide keyword regardless of `var()`.
+/// `background` expands when the value is a CSS-wide keyword, `none`, or a single color,
+/// and resets every background longhand the value omits.
 #[must_use]
 pub fn expand_shorthands(declarations: &[RawDeclaration]) -> Vec<RawDeclaration> {
     let mut out = Vec::new();
     for declaration in declarations {
         let name = declaration.name.to_ascii_lowercase();
-        match name.as_str() {
-            "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" => {
-                let longhands: [&str; 4] = match name.as_str() {
-                    "margin" => ["margin-top", "margin-right", "margin-bottom", "margin-left"],
-                    "padding" => [
-                        "padding-top",
-                        "padding-right",
-                        "padding-bottom",
-                        "padding-left",
-                    ],
-                    "inset" => ["top", "right", "bottom", "left"],
-                    "border-width" => [
-                        "border-top-width",
-                        "border-right-width",
-                        "border-bottom-width",
-                        "border-left-width",
-                    ],
-                    "border-style" => [
-                        "border-top-style",
-                        "border-right-style",
-                        "border-bottom-style",
-                        "border-left-style",
-                    ],
-                    _ => [
-                        "border-top-color",
-                        "border-right-color",
-                        "border-bottom-color",
-                        "border-left-color",
-                    ],
-                };
-                expand_box4(declaration, &longhands, &mut out);
-            }
-            "overflow" => expand_two(declaration, &["overflow-x", "overflow-y"], &mut out),
-            "overscroll-behavior" => expand_two(
-                declaration,
-                &["overscroll-behavior-x", "overscroll-behavior-y"],
-                &mut out,
-            ),
-            "gap" => expand_two(declaration, &["row-gap", "column-gap"], &mut out),
-            "inset-inline" => expand_two(
-                declaration,
-                &["inset-inline-start", "inset-inline-end"],
-                &mut out,
-            ),
-            "inset-block" => expand_two(
-                declaration,
-                &["inset-block-start", "inset-block-end"],
-                &mut out,
-            ),
-            "place-content" => {
-                expand_two(declaration, &["align-content", "justify-content"], &mut out);
-            }
-            "place-items" => expand_two(declaration, &["align-items", "justify-items"], &mut out),
-            "place-self" => expand_two(declaration, &["align-self", "justify-self"], &mut out),
-            "all" => {
-                // CSS Cascade 5 §3.3: `all` is the universal shorthand resetting every
-                // longhand except `direction`/`unicode-bidi` and custom properties. Its
-                // grammar accepts only CSS-wide keywords; anything else is invalid and
-                // the declaration drops atomically.
-                let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
-                let keyword_ok = crate::properties::is_cascade_wide_keyword(trimmed)
-                    || crate::properties::contains_var_reference_pub(trimmed);
-                if keyword_ok {
-                    for longhand in crate::properties::all_longhand_names() {
-                        out.push(RawDeclaration {
-                            name: (*longhand).to_owned(),
-                            value: trimmed.to_vec(),
-                            important: declaration.important,
-                        });
-                    }
-                }
-            }
-            _ => out.push(declaration.clone()),
+        if name == "all" {
+            expand_all(declaration, &mut out);
+            continue;
         }
+        if let Some(kind) = deferred_shorthand(&name) {
+            if crate::properties::contains_var_reference_pub(&declaration.value) {
+                out.push(declaration.clone());
+            } else {
+                expand_resolved_shorthand(kind, declaration, &mut out);
+            }
+            continue;
+        }
+        out.push(declaration.clone());
     }
     out
+}
+
+fn expand_all(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    // CSS Cascade 5 §3.3: `all` resets every longhand except `direction`/`unicode-bidi`
+    // and custom properties. Anything other than a CSS-wide keyword (or `var()`) drops.
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    let keyword_ok = crate::properties::is_cascade_wide_keyword(trimmed)
+        || crate::properties::contains_var_reference_pub(trimmed);
+    if !keyword_ok {
+        return;
+    }
+    for longhand in crate::properties::all_longhand_names() {
+        out.push(RawDeclaration {
+            name: (*longhand).to_owned(),
+            value: trimmed.to_vec(),
+            important: declaration.important,
+        });
+    }
+}
+
+fn expand_resolved_shorthand(
+    kind: DeferredShorthand,
+    declaration: &RawDeclaration,
+    out: &mut Vec<RawDeclaration>,
+) {
+    match kind {
+        DeferredShorthand::Edges(longhands) => expand_box4(declaration, &longhands, out),
+        DeferredShorthand::Pair(longhands) => expand_two(declaration, &longhands, out),
+        DeferredShorthand::Background => expand_background(declaration, out),
+    }
+}
+
+fn expand_background(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        emit_background(declaration, &BackgroundPaint::Wide(trimmed), out);
+        return;
+    }
+    if is_ident(trimmed, "none") {
+        emit_background(declaration, &BackgroundPaint::Reset, out);
+        return;
+    }
+    if parse_color_from_values(trimmed).is_ok() {
+        emit_background(declaration, &BackgroundPaint::Color(trimmed), out);
+        return;
+    }
+    // Unparsed backgrounds stay a single shorthand. Dropping them would erase a value
+    // this engine does not fully parse yet.
+    out.push(declaration.clone());
+}
+
+enum BackgroundPaint<'a> {
+    Wide(&'a [ComponentValue]),
+    Reset,
+    Color(&'a [ComponentValue]),
+}
+
+fn emit_background(
+    declaration: &RawDeclaration,
+    paint: &BackgroundPaint<'_>,
+    out: &mut Vec<RawDeclaration>,
+) {
+    let mut expanded = Vec::with_capacity(BACKGROUND_LONGHANDS.len());
+    for (index, name) in BACKGROUND_LONGHANDS.iter().enumerate() {
+        let value = background_value(paint, name, BACKGROUND_INITIAL[index]);
+        expanded.push(RawDeclaration {
+            name: (*name).to_owned(),
+            value,
+            important: declaration.important,
+        });
+    }
+    if expanded
+        .iter()
+        .all(|decl| crate::properties::validate_declaration_value(&decl.name, &decl.value))
+    {
+        out.extend(expanded);
+    }
+}
+
+fn background_value(paint: &BackgroundPaint<'_>, name: &str, initial: &str) -> Vec<ComponentValue> {
+    match paint {
+        BackgroundPaint::Wide(tokens) => tokens.to_vec(),
+        BackgroundPaint::Color(tokens) if name == "background-color" => tokens.to_vec(),
+        BackgroundPaint::Reset | BackgroundPaint::Color(_) => parse_component_values_str(initial),
+    }
+}
+
+fn is_ident(values: &[ComponentValue], expected: &str) -> bool {
+    matches!(
+        values,
+        [ComponentValue::PreservedToken(Token::Ident(ident))]
+            if ident.eq_ignore_ascii_case(expected)
+    )
 }
 
 /// Splits a declaration value into 1–4 top-level whitespace-separated component groups and
@@ -453,6 +626,7 @@ mod tests {
             proximity: None,
             order,
             css_wide_only: false,
+            deferred_shorthand: None,
         }
     }
 

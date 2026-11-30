@@ -30,17 +30,18 @@ Non-negotiables from the original orchestration brief:
 
 **Nothing has been merged into `main` from any Wave 1 lane. Nothing has been pushed. No node is verified or accepted beyond N00.**
 
-`main` is clean at:
+`main` is clean. Relevant newest-first history is:
 
 ```text
+<handoff documentation commit(s) adding/updating this file>
 c2a0c50 Harden anti-slop audit against unreachable Rust sources
 c577f1a Mark N00 accepted and Wave 1 lanes (N01, N02, N03, N04, N06, N07) active
 3eed331 Scaffold Aux Engine M0 workspace, sandboxed renderer gate, CI, and roadmap
 ```
 
-`c2a0c50` is important: it hardens `xtask/src/ledger.rs` so unreachable `.rs` files fail audit. Worker branches were verified mostly before that hardening, so every merge candidate must be re-verified against the hardened audit after integration.
+The handoff commit(s) are documentation-only and do not change implementation or verification logic. `c2a0c50` is important: it hardens `xtask/src/ledger.rs` so unreachable `.rs` files fail audit. Worker branches were verified mostly before that hardening, so every merge candidate must be re-verified against the hardened audit after integration.
 
-`main` passed full `cargo xtask verify` after `c2a0c50`.
+`main` passed full `cargo xtask verify` after `c2a0c50`, before the documentation-only handoff commit.
 
 ## 3. Worktree/branch/head map
 

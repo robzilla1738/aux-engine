@@ -1047,6 +1047,12 @@ fn feature_kind(name: &str) -> FeatureKind {
 }
 
 fn is_range_feature(name: &str) -> bool {
+    // Media Queries 4 §2.4: only continuous range-type features accept range syntax.
+    // `grid` is an `<mq-boolean>` — numerically typed for plain comparison but discrete in
+    // kind — so `(grid >= 0)` is invalid rather than trivially true.
+    if name == "grid" {
+        return false;
+    }
     matches!(
         feature_kind(name),
         FeatureKind::Length | FeatureKind::Number | FeatureKind::Ratio | FeatureKind::Resolution
@@ -1288,5 +1294,26 @@ mod gamut_grid_tests {
         let srgb_env = MediaEnvironment::default();
         assert!(parse("(color-gamut: srgb)").matches(&srgb_env));
         assert!(!parse("(color-gamut: p3)").matches(&srgb_env));
+    }
+}
+
+#[cfg(test)]
+mod grid_range_tests {
+    use super::*;
+
+    fn parse(input: &str) -> MediaQueryList {
+        parse_media_query_list(&crate::parser::parse_component_values_str(input))
+    }
+
+    #[test]
+    fn grid_rejects_range_syntax_as_discrete_mq_boolean() {
+        // Regression: `<mq-boolean>` features are numerically typed for plain comparison
+        // but discrete in kind — range syntax is invalid per Media Queries 4 §2.4/§5.3.
+        let env = MediaEnvironment::default();
+        assert!(!parse("(grid >= 0)").matches(&env));
+        assert!(!parse("(grid > 0)").matches(&env));
+        assert!(!parse("(min-grid: 0)").matches(&env));
+        // Plain and boolean contexts remain valid.
+        assert!(parse("(grid: 0)").matches(&env));
     }
 }

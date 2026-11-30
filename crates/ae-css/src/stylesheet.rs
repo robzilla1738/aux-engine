@@ -22,8 +22,7 @@ use crate::media::{MediaQueryList, parse_media_query_list};
 use crate::parser::{
     ComponentValue, RawAtRule, RawDeclaration, RawQualifiedRule, RawRule, StyleBlockItem,
     parse_declaration_list_from_values, parse_rules_from_values, parse_style_block_contents,
-    parse_stylesheet_rules, serialize_component_values, split_top_level_commas,
-    trim_whitespace_slice,
+    serialize_component_values, split_top_level_commas, trim_whitespace_slice,
 };
 use crate::selector::{
     Combinator, SelectorList, SelectorParseOptions, nest_selector_implicitly,
@@ -65,12 +64,17 @@ pub type LayerPath = Vec<LayerSegment>;
 /// Layer ordering entry recording the first declaration of one layer path within this
 /// stylesheet. The resolver merges entries across document stylesheets in order to build the
 /// global layer tree ordering required by CSS Cascade Level 5 §6.4.3.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LayerOrderEntry {
     /// Full nested path of the declared layer.
     pub path: LayerPath,
     /// Monotonic order of first appearance within this stylesheet.
     pub order: u32,
+    /// Conditions (`@media`/`@supports`/etc.) wrapping the first declaration of this layer.
+    /// CSS Cascade 5 §11.3: a layer order position is only established when its first
+    /// declaring rule is in a conditionally-active context; a globally-false `@media` does
+    /// not claim the early position for the layer.
+    pub conditions: Vec<RuleCondition>,
 }
 
 /// Conditional wrapper attached to a flattened style rule.
@@ -305,8 +309,14 @@ impl Stylesheet {
         let digest = Sha256::digest(input.as_bytes());
         let mut hash = [0_u8; 32];
         hash.copy_from_slice(&digest);
-        let raw_rules = parse_stylesheet_rules(input);
+        let (raw_rules, depth_capped) = crate::parser::parse_stylesheet_rules_with_meta(input);
         let mut builder = StylesheetBuilder::default();
+        if depth_capped {
+            builder.diagnostic(
+                "component-value nesting exceeded the deterministic depth budget; deep subtrees recovered as flat tokens",
+                format!("budget {}", crate::parser::MAX_NESTING_DEPTH),
+            );
+        }
         let rules = builder.build_rule_list(&raw_rules, None, &BuildContext::default());
         // CSS Namespaces Level 1 §2.1: a selector using a namespace prefix never declared
         // through `@namespace` is invalid, and the entire style rule must be dropped — the
@@ -402,7 +412,7 @@ impl StylesheetBuilder {
     /// Registers a layer path and every implicit parent prefix, in outermost-first order,
     /// so first-appearance ordering is correct even when a nested layer is declared before
     /// its parent (CSS Cascade 5 §6.4.2: implicit parents are created by dotted/nested use).
-    fn intern_layer_path(&mut self, path: &LayerPath) {
+    fn intern_layer_path(&mut self, path: &LayerPath, conditions: &[RuleCondition]) {
         for depth in 1..=path.len() {
             let prefix: LayerPath = path[..depth].to_vec();
             if self.layer_entries.iter().any(|entry| entry.path == prefix) {
@@ -412,6 +422,7 @@ impl StylesheetBuilder {
             self.layer_entries.push(LayerOrderEntry {
                 path: prefix,
                 order,
+                conditions: conditions.to_vec(),
             });
         }
     }
@@ -504,10 +515,28 @@ impl StylesheetBuilder {
             context
         };
         let selector_text = serialize_component_values(&raw.prelude);
-        let selectors = if let Some(parent) = parent {
-            parse_nested_selector_list(&raw.prelude, parent).ok()
+        // CSS Cascade 6 §3.5.2: style rules directly inside `@scope` may use relative
+        // selectors with a leading combinator, implicitly anchored at the scoping root —
+        // absolutize them with `:scope` exactly like `:has()` relative-selector arguments.
+        let scope_absolutized;
+        let prelude: &[ComponentValue] = if parent.is_none()
+            && !context.scopes.is_empty()
+            && starts_with_combinator(&raw.prelude)
+        {
+            let mut absolute = vec![
+                ComponentValue::PreservedToken(Token::Colon),
+                ComponentValue::PreservedToken(Token::Ident("scope".to_owned())),
+            ];
+            absolute.extend(raw.prelude.iter().cloned());
+            scope_absolutized = absolute;
+            &scope_absolutized
         } else {
-            parse_selector_list(&raw.prelude, SelectorParseOptions::default()).ok()
+            &raw.prelude
+        };
+        let selectors = if let Some(parent) = parent {
+            parse_nested_selector_list(prelude, parent).ok()
+        } else {
+            parse_selector_list(prelude, SelectorParseOptions::default()).ok()
         };
         let Some(selectors) = selectors else {
             self.diagnostic(
@@ -678,12 +707,13 @@ impl StylesheetBuilder {
                         .iter()
                         .map(|seg| LayerSegment::Named(seg.clone()))
                         .collect();
-                    self.intern_layer_path(&path);
+                    self.intern_layer_path(&path, &context.conditions);
                 } else if rule.anonymous_layer {
                     self.next_anonymous_layer = self.next_anonymous_layer.saturating_add(1);
-                    self.intern_layer_path(&vec![LayerSegment::Anonymous(
-                        self.next_anonymous_layer,
-                    )]);
+                    self.intern_layer_path(
+                        &vec![LayerSegment::Anonymous(self.next_anonymous_layer)],
+                        &context.conditions,
+                    );
                 }
                 self.imports.push(rule.clone());
                 Some(CssRule::Import(rule))
@@ -729,7 +759,7 @@ impl StylesheetBuilder {
             let names = parse_layer_names(&at.prelude);
             for name in &names {
                 let path = qualify_layer_path(&context.layer_path, name);
-                self.intern_layer_path(&path);
+                self.intern_layer_path(&path, &context.conditions);
             }
             return CssRule::LayerStatement(names);
         }
@@ -743,7 +773,7 @@ impl StylesheetBuilder {
             path.push(LayerSegment::Anonymous(self.next_anonymous_layer));
             path
         };
-        self.intern_layer_path(&path);
+        self.intern_layer_path(&path, &context.conditions);
         let mut nested_context = context.clone();
         nested_context.layer_path = path;
         let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
@@ -1127,6 +1157,17 @@ fn unquote_simple_string(value: &str) -> String {
     }
 }
 
+/// Whether a rule prelude begins with a combinator (`>`, `+`, `~`), making it a relative
+/// selector in the `@scope` grammar (CSS Cascade 6 §3.5.2).
+fn starts_with_combinator(prelude: &[ComponentValue]) -> bool {
+    trim_whitespace_slice(prelude).first().is_some_and(|first| {
+        matches!(
+            first,
+            ComponentValue::PreservedToken(Token::Delim('>' | '+' | '~'))
+        )
+    })
+}
+
 /// Drops compiled rules whose selectors reference undeclared namespace prefixes.
 ///
 /// Spec: CSS Namespaces Level 1 §2.1 and Selectors Level 4 §3.2 — undeclared prefixes make
@@ -1309,8 +1350,12 @@ mod depth_tests {
             input.push_str(" }");
         }
         let sheet = Stylesheet::parse(&input);
-        // The parse completes; deep subtrees are dropped with diagnostics rather than crash.
-        let _ = sheet.style_rules.len();
+        // The parse completes without crash AND reports meaningful diagnostics — silent
+        // degradation of hostile input is not acceptable error recovery.
+        assert!(
+            !sheet.diagnostics.is_empty(),
+            "depth-capped parse must surface diagnostics"
+        );
     }
 
     #[test]

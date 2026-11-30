@@ -56,12 +56,15 @@ pub struct CascadeInput {
     /// Selector specificity of the winning selector; zero for element-attached declarations
     /// because they win or lose on the element-attached criterion, never on specificity.
     pub specificity: Specificity,
-    /// `@scope` proximity: number of scope-root hops between the scoping root and the element.
-    /// `None` for unscoped declarations. Weak criterion: applied only after specificity ties
-    /// and only between two scoped declarations (CSS Cascade 6 §3.5.5).
+    /// `@scope` proximity: number of element hops from the *innermost* scoping root to the
+    /// element (CSS Cascade 6 §3.5.5). `None` for unscoped declarations, which compare as
+    /// infinite proximity — a scoped declaration therefore wins specificity ties against
+    /// unscoped ones regardless of source order.
     pub proximity: Option<u32>,
-    /// Document order of appearance.
-    pub order: u32,
+    /// Document order of appearance. Composite: sheet ordinal in the high 32 bits, order
+    /// within the sheet in the low 32 bits, so independent sheets concatenate rather than
+    /// compare per-sheet ordinals in isolation.
+    pub order: u64,
 }
 
 /// Layer-position sentinel sorting after every explicit nested layer at its level.
@@ -132,14 +135,15 @@ impl CascadeInput {
         if ordering != Ordering::Equal {
             return ordering;
         }
-        // 6. Weak scope proximity: only when both declarations are scoped; smaller proximity
-        // (fewer hops from the scoping root) wins. Unscoped participants never gain an
-        // advantage here — the tie falls through to order of appearance (Cascade 6 §3.5.5).
-        if let (Some(a), Some(b)) = (self.proximity, other.proximity) {
-            let ordering = b.cmp(&a);
-            if ordering != Ordering::Equal {
-                return ordering;
-            }
+        // 6. Weak scope proximity (CSS Cascade 6 §3.5.5): fewer hops from the innermost
+        // scoping root wins. Unscoped declarations have infinite proximity, so any scoped
+        // declaration wins a specificity tie against an unscoped one even when the unscoped
+        // rule is later in source order.
+        let mine = self.proximity.unwrap_or(u32::MAX);
+        let theirs = other.proximity.unwrap_or(u32::MAX);
+        let ordering = theirs.cmp(&mine);
+        if ordering != Ordering::Equal {
+            return ordering;
         }
         // 7. Order of appearance: later wins.
         self.order.cmp(&other.order)
@@ -279,6 +283,25 @@ pub fn expand_shorthands(declarations: &[RawDeclaration]) -> Vec<RawDeclaration>
             }
             "place-items" => expand_two(declaration, &["align-items", "justify-items"], &mut out),
             "place-self" => expand_two(declaration, &["align-self", "justify-self"], &mut out),
+            "all" => {
+                // CSS Cascade 5 §3.3: `all` is the universal shorthand resetting every
+                // longhand except `direction`/`unicode-bidi` and custom properties. Its
+                // grammar accepts only CSS-wide keywords; anything else is invalid and
+                // the declaration drops atomically.
+                let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+                let keyword_ok =
+                    matches!(trimmed, [ComponentValue::PreservedToken(Token::Ident(_))])
+                        || crate::properties::contains_var_reference_pub(trimmed);
+                if keyword_ok {
+                    for longhand in crate::properties::all_longhand_names() {
+                        out.push(RawDeclaration {
+                            name: (*longhand).to_owned(),
+                            value: trimmed.to_vec(),
+                            important: declaration.important,
+                        });
+                    }
+                }
+            }
             _ => out.push(declaration.clone()),
         }
     }
@@ -292,16 +315,29 @@ pub fn expand_shorthands(declarations: &[RawDeclaration]) -> Vec<RawDeclaration>
 /// three: top/horizontal/bottom; four: top/right/bottom/left.
 fn expand_box4(declaration: &RawDeclaration, longhands: &[&str; 4], out: &mut Vec<RawDeclaration>) {
     let groups = whitespace_groups(&declaration.value);
+    // CSS Values 4 §1.4.2/CSS Cascade 4 §4.1: shorthand grammars accept at most four
+    // components; anything longer — or any component invalid for its target longhand —
+    // invalidates the *entire* shorthand declaration atomically. The shorthand never
+    // cascades as itself.
     if groups.is_empty() || groups.len() > 4 {
-        out.push(declaration.clone());
         return;
     }
+    // var()-deferred values cannot be validated yet; everything else must satisfy the
+    // longhand grammar of every position it replicates into.
     let replicated: Vec<&[ComponentValue]> = match groups.len() {
         1 => vec![groups[0], groups[0], groups[0], groups[0]],
         2 => vec![groups[0], groups[1], groups[0], groups[1]],
         3 => vec![groups[0], groups[1], groups[2], groups[1]],
         _ => vec![groups[0], groups[1], groups[2], groups[3]],
     };
+    for (idx, longhand) in longhands.iter().enumerate() {
+        let group = replicated[idx];
+        if !crate::properties::contains_var_reference_pub(group)
+            && !crate::properties::validate_declaration_value(longhand, group)
+        {
+            return;
+        }
+    }
     for (idx, longhand) in longhands.iter().enumerate() {
         out.push(RawDeclaration {
             name: (*longhand).to_owned(),
@@ -377,7 +413,7 @@ mod tests {
         value: &str,
         important: bool,
         origin: CascadeOrigin,
-        order: u32,
+        order: u64,
     ) -> CascadeInput {
         CascadeInput {
             declaration: decl(name, value, important),
@@ -454,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn proximity_only_breaks_specificity_ties_between_scoped_rules() {
+    fn proximity_breaks_specificity_ties_with_finite_beating_infinite() {
         let mut near = input("color", "red", false, CascadeOrigin::Author, 0);
         near.proximity = Some(0);
         let mut far = input("color", "blue", false, CascadeOrigin::Author, 1);
@@ -463,10 +499,11 @@ mod tests {
         let out = cascade_declarations(&[near.clone(), far]);
         assert!(has_ident(winner_value(&out, "color"), "red"));
 
-        // Unscoped vs scoped falls through to source order (weak criterion).
+        // CSS Cascade 6 §3.5.5: unscoped declarations have infinite proximity, so the
+        // scoped declaration wins the tie even though the unscoped one is later.
         let unscoped = input("color", "green", false, CascadeOrigin::Author, 2);
         let out = cascade_declarations(&[near.clone(), unscoped]);
-        assert!(has_ident(winner_value(&out, "color"), "green"));
+        assert!(has_ident(winner_value(&out, "color"), "red"));
     }
 
     #[test]

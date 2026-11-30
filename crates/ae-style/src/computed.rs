@@ -183,6 +183,19 @@ pub fn initial_value(name: &str) -> Option<PropertyValue> {
         | "justify-self" => "normal",
         "background-color" => return Some(PropertyValue::Color(Rgba::from_u8(0, 0, 0, 0))),
         "color" => return Some(PropertyValue::Color(Rgba::from_u8(0, 0, 0, 255))),
+        // Border/outline/text-emphasis colors have `currentcolor` as their initial value
+        // (CSS Backgrounds 3 §3.2, CSS UI 4 §4.1). The keyword is resolved against the
+        // element's computed color after the cascade pass.
+        "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "outline-color"
+        | "text-emphasis-color"
+        | "caret-color"
+        | "column-rule-color" => {
+            return Some(PropertyValue::Keyword("currentcolor".to_owned()));
+        }
         "direction" => "ltr",
         "unicode-bidi" => "normal",
         "table-layout" => "auto",

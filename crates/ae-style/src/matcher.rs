@@ -37,6 +37,19 @@ pub struct MatchingContext<'a, E: Element> {
     pub default_namespace: Option<&'a str>,
 }
 
+impl<E: Element> Clone for MatchingContext<'_, E> {
+    fn clone(&self) -> Self {
+        Self {
+            scope: self.scope,
+            pseudo: self.pseudo,
+            namespaces: self.namespaces,
+            bloom: self.bloom,
+            host: self.host,
+            default_namespace: self.default_namespace,
+        }
+    }
+}
+
 impl<'a, E: Element> MatchingContext<'a, E> {
     /// Creates an unscoped context with no namespaces.
     #[must_use]
@@ -147,7 +160,9 @@ fn prefix_key(selector: &ComplexSelector, idx: usize) -> Option<String> {
         match simple {
             SimpleSelector::Id(id) => return Some(format!("#{}", id.as_str())),
             SimpleSelector::Class(class) => class_key = Some(format!(".{}", class.as_str())),
-            SimpleSelector::Type { name, .. } => type_key = Some(name.clone()),
+            // Type keys are ASCII-lowercased because HTML type matching is case-insensitive;
+            // the element side of the bloom/index keys is lowercase by construction.
+            SimpleSelector::Type { name, .. } => type_key = Some(name.to_ascii_lowercase()),
             _ => {}
         }
     }
@@ -213,7 +228,7 @@ fn matches_simple<E: Element>(
         }
         SimpleSelector::Class(class) => element.has_class(class),
         SimpleSelector::Id(id) => element.id().is_some_and(|el_id| el_id == *id),
-        SimpleSelector::Attribute(attr) => matches_attribute(attr, element),
+        SimpleSelector::Attribute(attr) => matches_attribute(attr, element, ctx),
         SimpleSelector::PseudoClass(pseudo) => matches_pseudo_class(pseudo, element, ctx),
         SimpleSelector::PseudoElement(pe) => {
             // A pseudo-element selector only "matches" when we are computing style for that
@@ -221,13 +236,37 @@ fn matches_simple<E: Element>(
             // PseudoElement variants in the parser.
             ctx.pseudo == Some(pe)
         }
-        // `&` is substituted away at parse/flattening time. If one survives here it denotes
-        // the scope element itself (nested top-level behavior), so match against `:scope`.
-        SimpleSelector::Nesting => ctx.scope.is_some_and(|scope| *scope == *element),
+        // CSS Nesting 1 §2.3: at the top level `&` is equivalent to `:scope` — the scoping
+        // element when one is bound, otherwise the document root element.
+        SimpleSelector::Nesting => match ctx.scope {
+            Some(scope) => *scope == *element,
+            None => element.is_root(),
+        },
     }
 }
 
-fn matches_attribute<E: Element>(attr: &AttributeSelector, element: &E) -> bool {
+fn matches_attribute<E: Element>(
+    attr: &AttributeSelector,
+    element: &E,
+    ctx: &MatchingContext<'_, E>,
+) -> bool {
+    // CSS Namespaces 3 §2.2: an attribute selector without a namespace component matches
+    // attributes in no namespace only (unlike type selectors, no default namespace applies);
+    // `|attr` is explicitly no-namespace, `*|attr` any namespace, and `prefix|attr` only the
+    // namespace bound to the prefix. This engine's element attributes are namespace-less
+    // unless the embedder reports otherwise.
+    let attr_ns = element.attribute_namespace(&attr.name);
+    let namespace_ok = match attr.namespace.as_ref() {
+        None | Some(NamespaceConstraint::None) => attr_ns.is_empty(),
+        Some(NamespaceConstraint::Any) => true,
+        Some(NamespaceConstraint::Prefix(prefix)) => ctx
+            .namespaces
+            .get(prefix)
+            .is_some_and(|url| *url == attr_ns),
+    };
+    if !namespace_ok {
+        return false;
+    }
     let Some(actual) = element.attribute(&attr.name) else {
         return false;
     };
@@ -355,6 +394,12 @@ fn matches_nth<E: Element>(
     nth.an_plus_b.matches(index)
 }
 
+/// Whether the element is of a type that can be open (`details`, `dialog`, `select` picker
+/// popups) per HTML §4.11 and the Selectors 4 open-state pseudo-class definition.
+fn element_can_open<E: Element>(element: &E) -> bool {
+    matches!(element.tag_name().as_str(), "details" | "dialog" | "select")
+}
+
 fn matches_pseudo_class<E: Element>(
     pseudo: &PseudoClass,
     element: &E,
@@ -384,7 +429,10 @@ fn matches_pseudo_class<E: Element>(
         PseudoClass::Has(relatives) => relatives
             .iter()
             .any(|relative| matches_relative(relative, element, ctx)),
-        PseudoClass::Defined => true,
+        // Selectors 4 §10.4: `:defined` matches standard elements always, and custom
+        // elements only once registered/upgraded. No custom-element registry exists in this
+        // engine milestone, so hyphenated (custom-element-form) tags are honestly undefined.
+        PseudoClass::Defined => !element.tag_name().contains('-') || element.is_defined_custom(),
         PseudoClass::Dir(dir) => {
             let actual = element.directionality();
             match dir {
@@ -458,8 +506,13 @@ fn matches_pseudo_class<E: Element>(
         | PseudoClass::Stalled
         | PseudoClass::Muted
         | PseudoClass::VolumeLocked => false,
-        PseudoClass::Open => state.open,
-        PseudoClass::Closed => !state.open,
+        // Selectors 4 §4.5/HTML §4.11: `:open` matches details/dialog/select elements (and
+        // picker-popup inputs) that are actually open — never unopenable elements.
+        PseudoClass::Open => state.open && element_can_open(element),
+        // CSSWG resolved (2024-11, csswg-drafts#11039) to remove `:closed` from Selectors 4;
+        // it remains parseable for input recovery but is an unsupported feature that matches
+        // nothing, exactly like other unimplemented pseudo-classes.
+        PseudoClass::Closed => false,
         PseudoClass::PopoverOpen => state.popover_open,
         PseudoClass::Modal => state.modal,
         PseudoClass::Fullscreen => state.fullscreen,
@@ -642,7 +695,8 @@ fn pseudo_class_is_supported(pseudo: &PseudoClass) -> bool {
         // Unimplemented subsystems: media element states, table columns, time-dimensional
         // pseudo-classes, custom element states, shadow host context, and local-link URL
         // comparison all honestly report unsupported.
-        PseudoClass::Seeking
+        PseudoClass::Closed
+        | PseudoClass::Seeking
         | PseudoClass::Buffering
         | PseudoClass::Stalled
         | PseudoClass::Muted
@@ -707,7 +761,11 @@ impl RuleIndex {
             match key {
                 SelectorKey::Id(v) => self.by_id.entry(v).or_default().push(index),
                 SelectorKey::Class(v) => self.by_class.entry(v).or_default().push(index),
-                SelectorKey::Type(v) => self.by_type.entry(v).or_default().push(index),
+                SelectorKey::Type(v) => self
+                    .by_type
+                    .entry(v.to_ascii_lowercase())
+                    .or_default()
+                    .push(index),
                 SelectorKey::Attribute(v) => self.by_attribute.entry(v).or_default().push(index),
                 SelectorKey::PseudoClass(v) => self.by_pseudo.entry(v).or_default().push(index),
                 SelectorKey::Universal => self.universal.push(index),
@@ -760,7 +818,10 @@ impl RuleIndex {
                 }
             }
         }
-        if let Some(indices) = self.by_type.get(element.tag_name().as_str()) {
+        if let Some(indices) = self
+            .by_type
+            .get(element.tag_name().to_ascii_lowercase().as_str())
+        {
             push_all(indices);
         }
         // Attribute and pseudo buckets cannot be probed without knowing which attributes the
@@ -930,16 +991,22 @@ mod tests {
     }
 
     #[test]
-    fn closed_is_open_inverted() {
+    fn open_matches_openable_elements_closed_is_removed_nonstandard() {
         let (tree, ns) = setup();
         let idx = tree.add("details", None);
         let el = tree.element(idx);
-        // Default closed.
-        assert!(matches("details:closed", &el, &ns));
+        // details starts closed: :open false. `:closed` was removed from Selectors 4 by
+        // CSSWG resolution (2024-11, csswg-drafts#11039) and never matches anything.
         assert!(!matches("details:open", &el, &ns));
+        assert!(!matches("details:closed", &el, &ns));
         el.set_state(|state| state.open = true);
         assert!(matches("details:open", &el, &ns));
         assert!(!matches("details:closed", &el, &ns));
+        // Non-openable elements never match :open even if their state bit is set.
+        let div_idx = tree.add("div", None);
+        let div = tree.element(div_idx);
+        div.set_state(|state| state.open = true);
+        assert!(!matches("div:open", &div, &ns));
     }
 
     #[test]

@@ -156,6 +156,7 @@ struct TokenParser<'a> {
     tokens: &'a [Token],
     pos: usize,
     depth: u32,
+    depth_capped: bool,
 }
 
 impl<'a> TokenParser<'a> {
@@ -164,6 +165,7 @@ impl<'a> TokenParser<'a> {
             tokens,
             pos: 0,
             depth: 0,
+            depth_capped: false,
         }
     }
 
@@ -270,6 +272,7 @@ impl<'a> TokenParser<'a> {
     /// hostile stylesheet degrades to shallow content instead of aborting the process.
     fn consume_component_value(&mut self) -> ComponentValue {
         if self.depth >= MAX_NESTING_DEPTH {
+            self.depth_capped = true;
             return ComponentValue::PreservedToken(self.consume().clone());
         }
         match self.peek() {
@@ -342,14 +345,25 @@ impl<'a> TokenParser<'a> {
     }
 }
 
+/// Parses a stylesheet into raw rules, additionally reporting whether the deterministic
+/// nesting-depth budget was hit anywhere in the input. The boolean lets downstream object
+/// models surface meaningful diagnostics instead of silently degrading hostile input.
+///
+/// Spec: W3C CSS Syntax Module Level 3 §5.3.3.
+#[must_use]
+pub fn parse_stylesheet_rules_with_meta(input: &str) -> (Vec<RawRule>, bool) {
+    let tokens = tokenize(input);
+    let mut parser = TokenParser::new(&tokens);
+    let rules = parser.consume_rule_list(true);
+    (rules, parser.depth_capped)
+}
+
 /// Parses a top-level CSS stylesheet into a list of raw rules.
 ///
 /// Spec: W3C CSS Syntax Module Level 3 §5.3.3.
 #[must_use]
 pub fn parse_stylesheet_rules(input: &str) -> Vec<RawRule> {
-    let tokens = tokenize(input);
-    let mut parser = TokenParser::new(&tokens);
-    parser.consume_rule_list(true)
+    parse_stylesheet_rules_with_meta(input).0
 }
 
 /// Parses a list of CSS rules from a token slice (non-top-level).

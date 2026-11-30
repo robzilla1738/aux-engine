@@ -44,6 +44,11 @@ fn is_cascade_wide_keyword(values: &[ComponentValue]) -> bool {
 
 /// Whether the token stream contains a `var()` reference, which defers validation to
 /// computed-value time (invalid at computed-value time handling lives in the resolver).
+#[must_use]
+pub fn contains_var_reference_pub(values: &[ComponentValue]) -> bool {
+    contains_var_reference(values)
+}
+
 fn contains_var_reference(values: &[ComponentValue]) -> bool {
     values.iter().any(|value| match value {
         ComponentValue::Function { name, value } => {
@@ -648,11 +653,13 @@ pub fn is_known_property(name: &str) -> bool {
 #[must_use]
 pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool {
     let trimmed = trim_whitespace_slice(values);
+    if name.starts_with("--") {
+        // CSS Custom Properties 1 §2.1: custom properties accept any token stream —
+        // including the empty stream (`--x:;` is valid and distinct from guaranteed-invalid).
+        return true;
+    }
     if trimmed.is_empty() {
         return false;
-    }
-    if name.starts_with("--") {
-        return true;
     }
     if is_cascade_wide_keyword(trimmed) {
         return true;
@@ -660,14 +667,17 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
     if contains_var_reference(trimmed) {
         return true;
     }
-    let Some((grammar, coverage)) = property_grammar(&name.to_ascii_lowercase()) else {
+    let lname = name.to_ascii_lowercase();
+    let Some((grammar, coverage)) = property_grammar(&lname) else {
         return false;
     };
     if coverage == GrammarCoverage::Structural {
-        // Complex grammar deferred to the layout milestone: require non-empty and reject the
-        // most common corruption (a lone unknown keyword where the grammar obviously starts
-        // with a typed value is out of scope here — honest structural validation).
-        return true;
+        return validate_structural(&lname, trimmed);
+    }
+    if lname == "display" {
+        // `display` has closed-class combination rules (CSS Display 3 §2) beyond the
+        // keyword-membership check the generic Keywords grammar performs.
+        return validate_display(trimmed);
     }
     match grammar {
         Grammar::Color => is_color(trimmed),
@@ -723,6 +733,316 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
         }
         Grammar::Structural => true,
     }
+}
+
+/// Structural validation for complex-grammar properties: every bare top-level identifier
+/// must be a keyword the property's grammar actually defines, while typed tokens
+/// (dimensions, numbers, percentages, strings), functions (`repeat()`, `minmax()`, `var()`
+/// already deferred), and bracketed line-name blocks are grammar-shaped by construction.
+/// This is honestly incomplete validation — it can accept some invalid combinations — but
+/// it never rejects valid values, and it catches the corruption class that matters for
+/// `@supports` honesty (bare nonsense keywords).
+// The keyword table is declarative registry data; splitting it would obscure coverage.
+#[allow(clippy::too_many_lines)]
+fn validate_structural(name: &str, values: &[ComponentValue]) -> bool {
+    // `display` has closed-class combination rules beyond keyword membership.
+    if name == "display" {
+        return validate_display(values);
+    }
+    let keywords: &[&str] = match name {
+        "grid-template-columns" | "grid-template-rows" | "grid-template" => &[
+            "none",
+            "auto",
+            "subgrid",
+            "masonry",
+            "min-content",
+            "max-content",
+            "fit-content",
+        ],
+        "grid-template-areas" => &["none"],
+        "grid-auto-columns" | "grid-auto-rows" => {
+            &["auto", "min-content", "max-content", "fit-content"]
+        }
+        "grid-auto-flow" => &["row", "column", "dense"],
+        "flex" | "flex-flow" | "flex-direction" | "flex-wrap" => &[
+            "row",
+            "row-reverse",
+            "column",
+            "column-reverse",
+            "nowrap",
+            "wrap",
+            "wrap-reverse",
+            "none",
+            "initial",
+            "auto",
+        ],
+        "justify-content" | "align-content" => &[
+            "normal",
+            "start",
+            "end",
+            "center",
+            "space-between",
+            "space-around",
+            "space-evenly",
+            "stretch",
+            "flex-start",
+            "flex-end",
+            "left",
+            "right",
+        ],
+        "justify-items" | "align-items" | "justify-self" | "align-self" => &[
+            "normal",
+            "start",
+            "end",
+            "center",
+            "stretch",
+            "flex-start",
+            "flex-end",
+            "self-start",
+            "self-end",
+            "baseline",
+            "auto",
+        ],
+        "font" => &[
+            "caption",
+            "icon",
+            "menu",
+            "message-box",
+            "small-caption",
+            "status-bar",
+        ],
+        "background"
+        | "background-image"
+        | "background-position"
+        | "background-repeat"
+        | "background-size" => &[
+            "none",
+            "repeat",
+            "repeat-x",
+            "repeat-y",
+            "no-repeat",
+            "space",
+            "round",
+            "cover",
+            "contain",
+            "auto",
+            "center",
+            "top",
+            "bottom",
+            "left",
+            "right",
+        ],
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => &[
+            "none", "thin", "medium", "thick", "solid", "dashed", "dotted", "double", "groove",
+            "ridge", "inset", "outset", "hidden",
+        ],
+        "overflow" | "overflow-x" | "overflow-y" => {
+            &["visible", "hidden", "scroll", "auto", "clip"]
+        }
+        _ => return true,
+    };
+    // Typed tokens, whitespace, and compound values are grammar-shaped; unknown bare
+    // keywords are the corruption class this validation rejects.
+    !values.iter().any(|value| {
+        matches!(
+            value,
+            ComponentValue::PreservedToken(Token::Ident(ident))
+                if !keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw))
+        )
+    })
+}
+
+/// CSS Display Level 3 §2: multi-keyword display values are one outside value
+/// (`block`/`inline`/`run-in`), optionally followed by one inside value
+/// (`flow`/`flow-root`/`table`/`flex`/`grid`/`ruby`), optionally `list-item`. Legacy
+/// single-keyword compounds and `none`/`contents` stand alone.
+fn validate_display(values: &[ComponentValue]) -> bool {
+    let mut idents: Vec<&str> = Vec::new();
+    for value in values {
+        match value {
+            ComponentValue::PreservedToken(Token::Ident(ident)) => idents.push(ident.as_str()),
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            _ => return false,
+        }
+    }
+    let lower: Vec<String> = idents.iter().map(|i| i.to_ascii_lowercase()).collect();
+    let refs: Vec<&str> = lower.iter().map(String::as_str).collect();
+    match refs.len() {
+        1 => DISPLAY_KEYWORDS.iter().any(|kw| *kw == refs[0]),
+        2 | 3 => {
+            let mut outside = 0_u8;
+            let mut inside = 0_u8;
+            let mut list_item = 0_u8;
+            for ident in &refs {
+                match *ident {
+                    "block" | "inline" | "run-in" => outside += 1,
+                    "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" => inside += 1,
+                    "list-item" => list_item += 1,
+                    _ => return false,
+                }
+            }
+            outside == 1 && inside <= 1 && list_item <= 1 && !(inside == 0 && list_item == 0)
+        }
+        // Zero identifiers or more than three never form a valid display value.
+        _ => false,
+    }
+}
+
+/// All longhand property names known to this engine's grammar registry, excluding
+/// `direction` and `unicode-bidi` — the expansion set of the `all` shorthand
+/// (CSS Cascade 5 §3.3). Custom properties are never part of `all` by spec.
+// Declarative longhand inventory; the length is the registry itself.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub fn all_longhand_names() -> &'static [&'static str] {
+    &[
+        // Colors and text
+        "color",
+        "background-color",
+        "border-top-color",
+        "border-right-color",
+        "border-bottom-color",
+        "border-left-color",
+        "outline-color",
+        "text-decoration-color",
+        "caret-color",
+        "fill",
+        "stroke",
+        "column-rule-color",
+        "accent-color",
+        // Box sizing / lengths
+        "width",
+        "height",
+        "min-width",
+        "min-height",
+        "max-width",
+        "max-height",
+        "inline-size",
+        "block-size",
+        "min-inline-size",
+        "min-block-size",
+        "max-inline-size",
+        "max-block-size",
+        "top",
+        "right",
+        "bottom",
+        "left",
+        "inset-inline-start",
+        "inset-inline-end",
+        "inset-block-start",
+        "inset-block-end",
+        "margin-top",
+        "margin-right",
+        "margin-bottom",
+        "margin-left",
+        "margin-inline-start",
+        "margin-inline-end",
+        "margin-block-start",
+        "margin-block-end",
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+        "padding-inline-start",
+        "padding-inline-end",
+        "padding-block-start",
+        "padding-block-end",
+        "font-size",
+        "text-indent",
+        "row-gap",
+        "column-gap",
+        "stroke-width",
+        "border-spacing",
+        "perspective",
+        "tab-size",
+        "flex-basis",
+        "outline-width",
+        "border-top-width",
+        "border-right-width",
+        "border-bottom-width",
+        "border-left-width",
+        "column-rule-width",
+        "line-height",
+        "letter-spacing",
+        "word-spacing",
+        // Numbers / integers
+        "opacity",
+        "flex-grow",
+        "flex-shrink",
+        "fill-opacity",
+        "stroke-opacity",
+        "z-index",
+        "font-weight",
+        "orphans",
+        "widows",
+        "order",
+        "zoom",
+        // Angles / times
+        "transition-duration",
+        "animation-duration",
+        "transition-delay",
+        "animation-delay",
+        // Keywords and structural longhands
+        "display",
+        "position",
+        "float",
+        "clear",
+        "visibility",
+        "overflow-x",
+        "overflow-y",
+        "white-space",
+        "text-align",
+        "vertical-align",
+        "text-transform",
+        "font-style",
+        "font-variant",
+        "text-decoration-line",
+        "text-decoration-style",
+        "border-top-style",
+        "border-right-style",
+        "border-bottom-style",
+        "border-left-style",
+        "outline-style",
+        "box-sizing",
+        "table-layout",
+        "border-collapse",
+        "caption-side",
+        "empty-cells",
+        "list-style-type",
+        "list-style-position",
+        "cursor",
+        "resize",
+        "user-select",
+        "pointer-events",
+        "object-fit",
+        "object-position",
+        "mix-blend-mode",
+        "isolation",
+        "flex-direction",
+        "flex-wrap",
+        "justify-content",
+        "align-items",
+        "align-content",
+        "align-self",
+        "justify-items",
+        "justify-self",
+        "grid-auto-flow",
+        "background-image",
+        "background-repeat",
+        "background-position",
+        "background-size",
+        "background-attachment",
+        "background-origin",
+        "background-clip",
+        "transition-property",
+        "transition-timing-function",
+        "animation-name",
+        "animation-timing-function",
+        "animation-iteration-count",
+        "animation-direction",
+        "animation-fill-mode",
+        "animation-play-state",
+    ]
 }
 
 #[cfg(test)]

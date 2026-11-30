@@ -1774,12 +1774,27 @@ fn parse_view_transition_name(
 }
 
 fn validate_pseudo_element_placement(selector: &ComplexSelector) -> Result<(), SelectorParseError> {
+    // Selectors 4 §3.8/§7: at most one pseudo-element per complex selector; it may only
+    // appear in the subject (final) compound, and no other pseudo-element may follow it.
     for compound in selector
         .compounds
         .iter()
         .take(selector.compounds.len().saturating_sub(1))
     {
         if compound.contains_pseudo_element() {
+            return Err(SelectorParseError::new(
+                SelectorParseErrorKind::InvalidPseudoElementPlacement,
+                0,
+            ));
+        }
+    }
+    if let Some(subject) = selector.compounds.last() {
+        let count = subject
+            .simples
+            .iter()
+            .filter(|simple| matches!(simple, SimpleSelector::PseudoElement(_)))
+            .count();
+        if count > 1 {
             return Err(SelectorParseError::new(
                 SelectorParseErrorKind::InvalidPseudoElementPlacement,
                 0,
@@ -2116,5 +2131,18 @@ mod tests {
         assert!(parse("div >").is_err());
         assert!(parse("[attr=value q]").is_err());
         assert!(parse("#").is_err());
+    }
+}
+
+#[cfg(test)]
+mod pseudo_element_grammar_tests {
+    use super::*;
+
+    #[test]
+    fn multiple_pseudo_elements_rejected_per_selectors_grammar() {
+        // Selectors 4 §7: at most one pseudo-element per complex selector.
+        assert!(parse_selector_list_str("div::before::after").is_err());
+        assert!(parse_selector_list_str("div::before").is_ok());
+        assert!(parse_selector_list_str("div::before:hover").is_ok());
     }
 }

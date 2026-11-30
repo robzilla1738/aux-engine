@@ -135,6 +135,20 @@ pub trait Element: Clone + PartialEq {
     fn style_attribute(&self) -> Option<String> {
         None
     }
+
+    /// Namespace URI of the named attribute, empty string for no-namespace attributes
+    /// (the overwhelmingly common case; HTML parser-produced attributes are always
+    /// no-namespace except for a fixed set like `xml:lang`).
+    fn attribute_namespace(&self, _name: &str) -> String {
+        String::new()
+    }
+
+    /// Whether this element is a registered (defined) custom element. Without a custom
+    /// element registry — which belongs to the DOM milestone — every custom-form element
+    /// is undefined, so the default is false.
+    fn is_defined_custom(&self) -> bool {
+        false
+    }
 }
 
 /// In-memory tree used by tests, the resolver harness, and embedders prototyping DOM backends.

@@ -194,18 +194,44 @@ struct ShareKey {
     proximity_hash: u64,
 }
 
+/// Per-sheet matching state. Namespace bindings are lexical to each stylesheet
+/// (CSS Namespaces 3 §2.1), never merged document-wide.
+#[derive(Debug)]
+struct SheetIndex {
+    sheet: Arc<Stylesheet>,
+    origin: CascadeOrigin,
+    index: RuleIndex,
+    namespaces: HashMap<String, String>,
+    default_namespace: Option<String>,
+    /// Ordinal in document order (UA sheet = 0); high bits of the composite cascade order.
+    sheet_ord: u64,
+}
+
 /// Combined resolver state for a document.
 #[derive(Debug)]
 pub struct StyleResolver {
     /// Device/media environment.
     pub media: MediaEnvironment,
-    indices: Vec<(Arc<Stylesheet>, CascadeOrigin, RuleIndex)>,
-    namespaces: HashMap<String, String>,
-    default_namespace: Option<String>,
+    indices: Vec<SheetIndex>,
     layer_ordering: LayerOrdering,
     rule_tree: RuleTree,
     sharing_cache: HashMap<ShareKey, (Arc<ComputedStyle>, Option<Arc<ComputedStyle>>)>,
     invalidation: crate::invalidation::InvalidationAnalysis,
+    /// Registered custom properties from `@property` rules across all sheets.
+    property_registry: HashMap<String, RegisteredProperty>,
+}
+
+/// Effective registration of a custom property per CSS Properties and Values API Level 1.
+/// `@property` registration governs inheritance behavior, syntax validation, and the
+/// initial value used when no cascaded value exists.
+#[derive(Debug, Clone)]
+pub struct RegisteredProperty {
+    /// Syntax descriptor (e.g. `"<color>"`); `"*"` accepts everything.
+    pub syntax: String,
+    /// Whether the property inherits.
+    pub inherits: bool,
+    /// Parsed initial-value token stream, if valid for the syntax.
+    pub initial_value: Option<Vec<ComponentValue>>,
 }
 
 impl StyleResolver {
@@ -219,34 +245,51 @@ impl StyleResolver {
         for sheet in author_sheets {
             index_inputs.push((Arc::clone(sheet), CascadeOrigin::Author));
         }
-        let mut namespaces = HashMap::new();
-        let mut default_namespace = None;
         let mut layer_ordering = LayerOrdering::default();
+        let mut property_registry = HashMap::new();
         for (sheet_idx, (sheet, origin)) in index_inputs.iter().enumerate() {
+            let sheet_ord = u64::try_from(sheet_idx).unwrap_or(u64::MAX);
+            let mut entries = sheet.layer_order.clone();
+            entries.sort_by_key(|entry| entry.order);
+            for entry in &entries {
+                // CSS Cascade 5 §11.3: a layer order position is only established by a
+                // declaration in a conditionally-active context. Layers first declared
+                // inside a globally-false @media/@supports claim no early position.
+                if conditions_active(&entry.conditions, &media) {
+                    layer_ordering
+                        .register(&entry.path, u32::try_from(sheet_ord).unwrap_or(u32::MAX));
+                }
+            }
+            let mut namespaces = HashMap::new();
+            let mut default_namespace = None;
             for (key, value) in &sheet.namespaces {
                 if key.is_empty() {
-                    if matches!(origin, CascadeOrigin::Author) {
-                        default_namespace = Some(value.clone());
-                    }
+                    default_namespace = Some(value.clone());
                 } else {
                     namespaces.insert(key.clone(), value.clone());
                 }
             }
-            let sheet_ord = u32::try_from(sheet_idx).unwrap_or(u32::MAX);
-            let mut entries = sheet.layer_order.clone();
-            entries.sort_by_key(|entry| entry.order);
-            for entry in &entries {
-                layer_ordering.register(&entry.path, sheet_ord);
+            for (name, rule) in &sheet.properties {
+                property_registry
+                    .entry(name.clone())
+                    .or_insert_with(|| registered_property(rule));
             }
             let mut index = RuleIndex::new();
             for (idx, rule) in sheet.style_rules.iter().enumerate() {
                 index.insert(&rule.selectors, idx);
             }
-            indices.push((Arc::clone(sheet), *origin, index));
+            indices.push(SheetIndex {
+                sheet: Arc::clone(sheet),
+                origin: *origin,
+                index,
+                namespaces,
+                default_namespace,
+                sheet_ord,
+            });
         }
         let invalidation = indices
             .iter()
-            .map(|(sheet, _, _)| crate::invalidation::analyze_stylesheet(sheet))
+            .map(|entry| crate::invalidation::analyze_stylesheet(&entry.sheet))
             .fold(
                 crate::invalidation::InvalidationAnalysis::default(),
                 crate::invalidation::InvalidationAnalysis::union,
@@ -254,12 +297,11 @@ impl StyleResolver {
         Self {
             media,
             indices,
-            namespaces,
-            default_namespace,
             layer_ordering,
             rule_tree: RuleTree::new(),
             sharing_cache: HashMap::new(),
             invalidation,
+            property_registry,
         }
     }
 
@@ -277,7 +319,29 @@ impl StyleResolver {
             index.insert(&rule.selectors, idx);
         }
         let analysis = crate::invalidation::analyze_stylesheet(&sheet);
-        self.indices.push((sheet, CascadeOrigin::User, index));
+        let mut namespaces = HashMap::new();
+        let mut default_namespace = None;
+        for (key, value) in &sheet.namespaces {
+            if key.is_empty() {
+                default_namespace = Some(value.clone());
+            } else {
+                namespaces.insert(key.clone(), value.clone());
+            }
+        }
+        for (name, rule) in &sheet.properties {
+            self.property_registry
+                .entry(name.clone())
+                .or_insert_with(|| registered_property(rule));
+        }
+        let sheet_ord = u64::try_from(self.indices.len()).unwrap_or(u64::MAX);
+        self.indices.push(SheetIndex {
+            sheet,
+            origin: CascadeOrigin::User,
+            index,
+            namespaces,
+            default_namespace,
+            sheet_ord,
+        });
         self.invalidation = self.invalidation.union(analysis);
         self.sharing_cache.clear();
     }
@@ -308,20 +372,6 @@ impl StyleResolver {
         };
         let _ = element;
         kind
-    }
-
-    fn matching_context<'a, E: Element>(
-        &'a self,
-        bloom: Option<&'a StyleBloom>,
-    ) -> MatchingContext<'a, E> {
-        MatchingContext {
-            scope: None,
-            pseudo: None,
-            namespaces: &self.namespaces,
-            bloom,
-            host: None,
-            default_namespace: self.default_namespace.as_deref(),
-        }
     }
 
     /// Builds the ancestor Bloom filter for this element's tree position, keyed the same way
@@ -381,28 +431,45 @@ impl StyleResolver {
             .map_or_else(Vec::new, |text| parse_declaration_list(&text));
 
         let bloom = Self::build_bloom(element);
-        let ctx = self.matching_context(Some(&bloom));
 
         let mut inputs: Vec<CascadeInput> = Vec::new();
         let mut steps: Vec<RuleStep> = Vec::new();
-        let mut proximities: Vec<u32> = Vec::new();
-        for (sheet_idx, (sheet, origin, index)) in self.indices.iter().enumerate() {
-            let sheet_ord = u32::try_from(sheet_idx).unwrap_or(u32::MAX);
-            for rule_idx in index.candidates(element) {
-                let Some(rule) = sheet.style_rules.get(rule_idx) else {
+        let mut profile_parts: Vec<u8> = Vec::new();
+        for sheet_entry in &self.indices {
+            //for sheet_entry in &self.indices {
+            let sheet_ord = sheet_entry.sheet_ord;
+            let base_ctx: MatchingContext<'_, E> = MatchingContext {
+                scope: None,
+                pseudo: None,
+                namespaces: &sheet_entry.namespaces,
+                bloom: Some(&bloom),
+                host: None,
+                default_namespace: sheet_entry.default_namespace.as_deref(),
+            };
+            for rule_idx in sheet_entry.index.candidates(element) {
+                let Some(rule) = sheet_entry.sheet.style_rules.get(rule_idx) else {
                     continue;
                 };
                 if !self.conditions_match(rule) {
                     continue;
                 }
-                let proximity = match self.scope_proximity(rule, element) {
-                    ScopeCheck::Unscoped => None,
-                    ScopeCheck::Inside(distance) => Some(distance),
-                    ScopeCheck::Excluded => continue,
+                // Scope evaluation binds the innermost scoping root so `:scope` inside the
+                // rule's selectors denotes exactly that element (CSS Cascade 6 §3.5.2).
+                let scope_outcome = evaluate_scopes(&rule.scopes, element, &base_ctx);
+                let (proximity, scoped_ctx) = match &scope_outcome {
+                    ScopeOutcome::Unscoped => (None, base_ctx.clone()),
+                    ScopeOutcome::Excluded => continue,
+                    ScopeOutcome::Scoped { proximity, root } => (
+                        Some(*proximity),
+                        MatchingContext {
+                            scope: Some(root),
+                            ..base_ctx.clone()
+                        },
+                    ),
                 };
                 let mut best: Option<ae_css::selector::Specificity> = None;
                 for selector in &rule.selectors.selectors {
-                    if matches_complex(selector, element, &ctx) {
+                    if matches_complex(selector, element, &scoped_ctx) {
                         let spec = selector.specificity();
                         best = Some(best.map_or(spec, |b| if spec >= b { spec } else { b }));
                     }
@@ -411,11 +478,21 @@ impl StyleResolver {
                     continue;
                 };
                 steps.push(RuleStep {
-                    sheet: sheet_ord,
+                    sheet: u32::try_from(sheet_ord).unwrap_or(u32::MAX),
                     rule: u32::try_from(rule_idx).unwrap_or(u32::MAX),
                 });
-                proximities.push(proximity.unwrap_or(0));
-                let layer_position = self.layer_ordering.position(&rule.layer_path, sheet_ord);
+                // Share-profile: cascade-relevant per-rule inputs (specificity + proximity)
+                // must participate in the sharing key — identical matched-rule paths with
+                // different specificities or proximities cascade differently.
+                profile_parts.extend_from_slice(&specificity.ids.to_le_bytes());
+                profile_parts.extend_from_slice(&specificity.classes.to_le_bytes());
+                profile_parts.extend_from_slice(&specificity.types.to_le_bytes());
+                profile_parts.extend_from_slice(&proximity.unwrap_or(u32::MAX).to_le_bytes());
+                let layer_position = self.layer_ordering.position(
+                    &rule.layer_path,
+                    u32::try_from(sheet_ord).unwrap_or(u32::MAX),
+                );
+                let order = (sheet_ord << 32) | u64::from(rule.source_order);
                 let expanded = expand_shorthands(&rule.declarations);
                 for declaration in expanded {
                     // Invalid declarations are dropped at the cascade boundary exactly as a
@@ -425,12 +502,12 @@ impl StyleResolver {
                     }
                     inputs.push(CascadeInput {
                         declaration,
-                        origin: *origin,
+                        origin: sheet_entry.origin,
                         element_attached: false,
                         layer_position: layer_position.clone(),
                         specificity,
                         proximity,
-                        order: rule.source_order,
+                        order,
                     });
                 }
             }
@@ -448,7 +525,7 @@ impl StyleResolver {
                 layer_position: vec![LAYER_IMPLICIT],
                 specificity: ae_css::selector::Specificity::ZERO,
                 proximity: None,
-                order: u32::MAX,
+                order: u64::MAX,
             });
         }
 
@@ -474,12 +551,7 @@ impl StyleResolver {
         let parent_id = parent_style
             .as_ref()
             .map_or(0, |arc| Arc::as_ptr(arc) as usize);
-        let proximity_hash = Self::fnv(
-            &proximities
-                .iter()
-                .flat_map(|proximity| proximity.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
+        let proximity_hash = Self::fnv(&profile_parts);
         let share_key = ShareKey {
             path_id: std::rc::Rc::as_ptr(&path) as usize,
             inline_hash,
@@ -491,7 +563,13 @@ impl StyleResolver {
         }
 
         let winners = cascade_declarations(&inputs);
-        let style = Self::compute_style(element, &inputs, &winners, parent_style.as_ref());
+        let style = Self::compute_style(
+            element,
+            &inputs,
+            &winners,
+            parent_style.as_ref(),
+            &self.property_registry,
+        );
 
         self.sharing_cache.insert(
             share_key,
@@ -508,20 +586,96 @@ impl StyleResolver {
         inputs: &[CascadeInput],
         winners: &[crate::cascade::CascadedProperty],
         parent_style: Option<&Arc<ComputedStyle>>,
+        registry: &HashMap<String, RegisteredProperty>,
     ) -> Arc<ComputedStyle> {
         let _ = element;
-        // Pass 1: custom properties. Own cascaded values override inherited ones; all are
-        // substituted per CSS Custom Properties 1 §3.1 with cyclic dependency handling.
+        // Pass 1: custom properties. CSS-wide keywords are interpreted at cascaded-value
+        // time (CSS Cascade 5 §7.3): they never survive as literal tokens in the computed
+        // custom property map.
         let mut own_custom: HashMap<String, Vec<ComponentValue>> = HashMap::new();
-        for winner in winners {
-            let name = &winner.input.declaration.name;
-            if name.starts_with("--") {
-                own_custom.insert(name.clone(), winner.input.declaration.value.clone());
-            }
-        }
+        let mut invalidated_custom: Vec<String> = Vec::new();
         let inherited_custom: HashMap<String, Vec<ComponentValue>> =
             parent_style.map_or_else(HashMap::new, |parent| parent.custom_properties.clone());
-        let custom = compute_custom_properties(&inherited_custom, &own_custom);
+        for winner in winners {
+            let name = &winner.input.declaration.name;
+            if !name.starts_with("--") {
+                continue;
+            }
+            let value = winner.input.declaration.value.clone();
+            match trim_keyword(&value).as_deref() {
+                Some("inherit") => {
+                    // Explicit inheritance: the computed value of the parent's property,
+                    // or initial behavior when the parent has none.
+                    if let Some(inherited) = inherited_custom.get(name) {
+                        own_custom.insert(name.clone(), inherited.clone());
+                    } else if let Some(initial) = registered_initial_of(registry, name) {
+                        own_custom.insert(name.clone(), initial);
+                    } else {
+                        invalidated_custom.push(name.clone());
+                    }
+                }
+                Some("initial") => {
+                    // CSS Custom Properties 1 §2.1: the initial value of an unregistered
+                    // custom property is the guaranteed-invalid value; registered ones use
+                    // their initial-value descriptor.
+                    if let Some(initial) = registered_initial_of(registry, name) {
+                        own_custom.insert(name.clone(), initial);
+                    } else {
+                        invalidated_custom.push(name.clone());
+                    }
+                }
+                Some("unset") => {
+                    if registered_inherits_of(registry, name) {
+                        if let Some(inherited) = inherited_custom.get(name) {
+                            own_custom.insert(name.clone(), inherited.clone());
+                        } else if let Some(initial) = registered_initial_of(registry, name) {
+                            own_custom.insert(name.clone(), initial);
+                        } else {
+                            invalidated_custom.push(name.clone());
+                        }
+                    } else if let Some(initial) = registered_initial_of(registry, name) {
+                        own_custom.insert(name.clone(), initial);
+                    } else {
+                        invalidated_custom.push(name.clone());
+                    }
+                }
+                Some("revert") => {
+                    let excluded = winner.input.origin;
+                    if let Some(rolled) =
+                        rollback_custom_value(inputs, name, parent_style, &|input| {
+                            input.origin != excluded
+                        })
+                    {
+                        own_custom.insert(name.clone(), rolled);
+                    } else {
+                        invalidated_custom.push(name.clone());
+                    }
+                }
+                Some("revert-layer") => {
+                    let excluded_position = winner.input.layer_position.clone();
+                    let excluded_origin = winner.input.origin;
+                    if let Some(rolled) =
+                        rollback_custom_value(inputs, name, parent_style, &|input| {
+                            !(input.origin == excluded_origin
+                                && input.layer_position == excluded_position)
+                        })
+                    {
+                        own_custom.insert(name.clone(), rolled);
+                    } else {
+                        invalidated_custom.push(name.clone());
+                    }
+                }
+                _ => {
+                    own_custom.insert(name.clone(), value);
+                }
+            }
+        }
+        let custom = compute_custom_properties_registered(
+            &inherited_custom,
+            &own_custom,
+            &invalidated_custom,
+            registry,
+        );
         let mut had_invalid_var = false;
 
         // Pass 2: regular longhands.
@@ -608,14 +762,45 @@ impl StyleResolver {
                     _ => {}
                 }
             }
-            if let Ok(substituted) = substitute_var(&winner.input.declaration.value, &custom) {
-                let value = compute_value(&name, &substituted);
-                style.properties.insert(name, value);
-            } else {
-                had_invalid_var = true;
-                // Guaranteed-invalid at computed-value time: inherited properties inherit,
-                // others become their initial value (CSS Custom Properties 1 §3.1).
-                Self::inherit_or_initial(&mut style, &name, parent_style, false);
+            match substitute_var(&winner.input.declaration.value, &custom) {
+                Err(_) => {
+                    had_invalid_var = true;
+                    // Guaranteed-invalid at computed-value time: inherited properties inherit,
+                    // others become their initial value (CSS Custom Properties 1 §3.1).
+                    Self::inherit_or_initial(&mut style, &name, parent_style, false);
+                }
+                Ok(substituted) => {
+                    // CSS-wide keywords produced through var() substitution are honored
+                    // exactly like literal ones (CSS Cascade 5 §7.3 applies to the
+                    // post-substitution token stream).
+                    if let Some(keyword) = trim_keyword(&substituted) {
+                        match keyword.as_str() {
+                            "inherit" => {
+                                Self::inherit_or_initial(&mut style, &name, parent_style, true);
+                            }
+                            "initial" => {
+                                if let Some(value) = initial_value(&name) {
+                                    style.properties.insert(name.clone(), value);
+                                }
+                            }
+                            _ => {
+                                Self::inherit_or_initial(&mut style, &name, parent_style, false);
+                            }
+                        }
+                        continue;
+                    }
+                    // The substituted stream is re-validated against the property grammar:
+                    // a grammatically invalid result is invalid at computed-value time and
+                    // falls back to inherit-or-initial behavior rather than cascading junk
+                    // into computed style (CSS Custom Properties 1 §3.1, CSS Syntax 3 §3).
+                    if !validate_declaration_value(&name, &substituted) {
+                        had_invalid_var = true;
+                        Self::inherit_or_initial(&mut style, &name, parent_style, false);
+                        continue;
+                    }
+                    let value = compute_value(&name, &substituted);
+                    style.properties.insert(name, value);
+                }
             }
         }
 
@@ -625,6 +810,24 @@ impl StyleResolver {
                 if is_inherited_property(name) && !style.properties.contains_key(name) {
                     style.properties.insert(name.clone(), value.clone());
                 }
+            }
+        }
+        // Pass 4: `currentcolor` resolution for non-color properties. CSS Color 4 §4.4:
+        // outside the `color` property itself, currentcolor computes to the value of the
+        // element's `color` property (black initial when unspecified).
+        let current = style
+            .properties
+            .get("color")
+            .and_then(|value| match value {
+                crate::computed::PropertyValue::Color(color) => Some(*color),
+                _ => None,
+            })
+            .unwrap_or_else(|| ae_css::color::Rgba::from_u8(0, 0, 0, 255));
+        for (name, value) in &mut style.properties {
+            if name != "color"
+                && matches!(value, crate::computed::PropertyValue::Keyword(k) if k == "currentcolor")
+            {
+                *value = crate::computed::PropertyValue::Color(current);
             }
         }
         style.had_invalid_var = had_invalid_var;
@@ -648,20 +851,40 @@ impl StyleResolver {
         else {
             return false;
         };
-        // The rolled-back value must not itself be a rollback keyword pointing in circles;
-        // a second rollback keyword resolves as unset per spec substitution rules.
-        if trim_keyword(&new_winner.input.declaration.value).is_some() {
-            return false;
+        // CSS-wide keywords in the rolled-back lower layer keep their meaning
+        // (CSS Cascade 5 §7.3.1): `initial` in a lower layer is still initial, not a
+        // fall-through to unset inheritance behavior.
+        if let Some(keyword) = trim_keyword(&new_winner.input.declaration.value) {
+            match keyword.as_str() {
+                "inherit" => {
+                    Self::inherit_or_initial(style, name, parent_style, true);
+                    return true;
+                }
+                "initial" => {
+                    if let Some(value) = initial_value(name) {
+                        style.properties.insert(name.to_owned(), value);
+                    }
+                    return true;
+                }
+                // `unset` resolves as its inherited-ness dictates; further rollback
+                // keywords at this depth bottom out as unset to terminate recursion.
+                _ => {
+                    Self::inherit_or_initial(style, name, parent_style, false);
+                    return true;
+                }
+            }
         }
         if let Ok(substituted) = substitute_var(&new_winner.input.declaration.value, custom) {
+            if !validate_declaration_value(name, &substituted) {
+                *had_invalid_var = true;
+                Self::inherit_or_initial(style, name, parent_style, false);
+                return true;
+            }
             let value = compute_value(name, &substituted);
             style.properties.insert(name.to_owned(), value);
         } else {
             *had_invalid_var = true;
-            let _ = parent_style;
-            if let Some(value) = initial_value(name) {
-                style.properties.insert(name.to_owned(), value);
-            }
+            Self::inherit_or_initial(style, name, parent_style, false);
         }
         true
     }
@@ -688,63 +911,8 @@ impl StyleResolver {
     }
 
     fn conditions_match(&self, rule: &CompiledStyleRule) -> bool {
-        for condition in &rule.conditions {
-            match condition {
-                RuleCondition::Media(list) => {
-                    if !list.matches(&self.media) {
-                        return false;
-                    }
-                }
-                RuleCondition::Supports(condition) => {
-                    if !Self::eval_supports(condition) {
-                        return false;
-                    }
-                }
-                // Container size queries require layout results; per CSS Contain 3 §4.2 a
-                // query with no eligible container is false. Pre-layout resolution therefore
-                // treats them as non-matching until N05 supplies a container oracle.
-                RuleCondition::Container(query) => {
-                    if !container_trivially_true(&query.condition) {
-                        return false;
-                    }
-                }
-                // `@starting-style` rules never participate in the base style pass; they are
-                // consumed by the transition engine in the animation milestone.
-                RuleCondition::StartingStyle => return false,
-            }
-        }
-        true
+        conditions_active(&rule.conditions, &self.media)
     }
-
-    fn eval_supports(condition: &SupportsCondition) -> bool {
-        let evaluator = DefaultSupportsEvaluator;
-        eval_supports_with(condition, &evaluator)
-    }
-
-    /// Evaluates the rule's scope chain against the element.
-    fn scope_proximity<E: Element>(&self, rule: &CompiledStyleRule, element: &E) -> ScopeCheck {
-        if rule.scopes.is_empty() {
-            return ScopeCheck::Unscoped;
-        }
-        let ctx = self.matching_context(None);
-        let mut total = 0_u32;
-        for scope in &rule.scopes {
-            let Some(distance) = scope_distance(scope, element, &ctx) else {
-                return ScopeCheck::Excluded;
-            };
-            total = total.saturating_add(distance);
-        }
-        ScopeCheck::Inside(total)
-    }
-}
-
-/// Tri-state result of scope evaluation: unscoped rules carry no proximity, scoped rules
-/// inside the scope chain carry their distance, and excluded rules do not participate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScopeCheck {
-    Unscoped,
-    Inside(u32),
-    Excluded,
 }
 
 /// Container condition subset evaluable without layout: pure style queries are still
@@ -785,43 +953,170 @@ fn eval_supports_with(condition: &SupportsCondition, evaluator: &impl SupportsEv
     }
 }
 
-/// Distance in element-hops from the scoping root to `element` if inside scope (and not
-/// excluded by a scoping limit); `None` when outside.
-fn scope_distance<E: Element>(
-    scope: &ScopeSpec,
+/// Whether a list of rule conditions is active in the given media environment. Used both
+/// for rule gating and for conditional layer-order establishment (CSS Cascade 5 §11.3).
+fn conditions_active(conditions: &[RuleCondition], media: &MediaEnvironment) -> bool {
+    for condition in conditions {
+        match condition {
+            RuleCondition::Media(list) => {
+                if !list.matches(media) {
+                    return false;
+                }
+            }
+            RuleCondition::Supports(condition) => {
+                let evaluator = DefaultSupportsEvaluator;
+                if !eval_supports_with(condition, &evaluator) {
+                    return false;
+                }
+            }
+            RuleCondition::Container(query) => {
+                if !container_trivially_true(&query.condition) {
+                    return false;
+                }
+            }
+            RuleCondition::StartingStyle => return false,
+        }
+    }
+    true
+}
+
+/// Derives the effective custom-property registration from a parsed `@property` rule
+/// (CSS Properties & Values API 1 §2.3). The stylesheet builder already extracted the
+/// descriptors; here the initial value is validated against the syntax — an invalid
+/// initial invalidates the registration's initial (universal initial behavior applies).
+fn registered_property(rule: &ae_css::stylesheet::PropertyRule) -> RegisteredProperty {
+    let initial_value = rule
+        .initial_value
+        .clone()
+        .filter(|tokens| tokens.is_empty() || validate_registered_syntax(&rule.syntax, tokens));
+    RegisteredProperty {
+        syntax: rule.syntax.clone(),
+        inherits: rule.inherits,
+        initial_value,
+    }
+}
+
+/// Validates a token stream against a registered `@property` syntax descriptor. Supports
+/// the core component-value types; `"*"` accepts everything. Multiplier/alternative
+/// grammar notation beyond a single primitive type is conservatively treated as its first
+/// primitive — full syntax combinators arrive with the Houdini milestone.
+fn validate_registered_syntax(syntax: &str, tokens: &[ComponentValue]) -> bool {
+    let syntax = syntax.trim();
+    if syntax == "*" {
+        return true;
+    }
+    let inner = syntax.trim_start_matches('<').trim_end_matches('>');
+    let base = inner.split('|').next().unwrap_or(inner).trim();
+    match base {
+        "color" => {
+            ae_css::color::parse_color_from_values(ae_css::parser::trim_whitespace_slice(tokens))
+                .is_ok()
+        }
+        "length" | "length-percentage" => {
+            ae_css::values::parse_length(ae_css::parser::trim_whitespace_slice(tokens)).is_ok()
+        }
+        "number" | "integer" => matches!(
+            ae_css::parser::trim_whitespace_slice(tokens),
+            [ComponentValue::PreservedToken(Token::Number { .. })]
+        ),
+        "percentage" => matches!(
+            ae_css::parser::trim_whitespace_slice(tokens),
+            [ComponentValue::PreservedToken(Token::Percentage { .. })]
+        ),
+        "angle" => {
+            ae_css::values::parse_angle(ae_css::parser::trim_whitespace_slice(tokens)).is_ok()
+        }
+        "time" => ae_css::values::parse_time(ae_css::parser::trim_whitespace_slice(tokens)).is_ok(),
+        "custom-ident" => matches!(
+            ae_css::parser::trim_whitespace_slice(tokens),
+            [ComponentValue::PreservedToken(Token::Ident(_))]
+        ),
+        "string" => matches!(
+            ae_css::parser::trim_whitespace_slice(tokens),
+            [ComponentValue::PreservedToken(Token::String(_))]
+        ),
+        _ => true,
+    }
+}
+
+/// Outcome of evaluating a rule's `@scope` chain against one element.
+///
+/// Spec: CSS Cascade Level 6 §3.5 — the weak scoping proximity of a scoped declaration is
+/// the number of element hops from the *innermost* scoping root to the element, and the
+/// scoping root binding is what `:scope` (and leading-combinator relative selectors already
+/// absolutized onto `:scope` at compile time) denote during selector matching.
+enum ScopeOutcome<E: Element> {
+    /// Rule is not inside any `@scope`.
+    Unscoped,
+    /// Element is outside the scope or excluded by a scoping limit.
+    Excluded,
+    /// Element is in scope; carries innermost proximity and the innermost root element.
+    Scoped {
+        /// Hops from the innermost scoping root to the element.
+        proximity: u32,
+        /// The innermost scoping root element `:scope` denotes for this rule+element pair.
+        root: E,
+    },
+}
+
+/// Evaluates the full `@scope` chain (outermost-first) against `element`.
+fn evaluate_scopes<E: Element>(
+    scopes: &[ScopeSpec],
     element: &E,
     ctx: &MatchingContext<'_, E>,
-) -> Option<u32> {
+) -> ScopeOutcome<E> {
+    if scopes.is_empty() {
+        return ScopeOutcome::Unscoped;
+    }
+    match evaluate_scope_chain(scopes, element, ctx) {
+        Some((proximity, root)) => ScopeOutcome::Scoped { proximity, root },
+        None => ScopeOutcome::Excluded,
+    }
+}
+
+/// Walks ancestors of `element` to find the innermost scoping root, enforcing scoping
+/// limits inclusively (the limit element itself is out of scope, CSS Cascade 6 §3.5.1),
+/// then recursively validates that the root itself is inside every enclosing outer scope.
+/// Returns innermost proximity and the innermost root element.
+fn evaluate_scope_chain<E: Element>(
+    scopes: &[ScopeSpec],
+    element: &E,
+    ctx: &MatchingContext<'_, E>,
+) -> Option<(u32, E)> {
+    let innermost = scopes.last()?;
     let mut distance = 0_u32;
-    let mut current = Some(element.clone());
-    let mut limited = false;
-    while let Some(node) = current {
-        // Scoping limit: elements inside a limit subtree are excluded.
-        if distance > 0
-            && let Some(limit) = &scope.limit
-            && matches_selector_list(limit, &node, ctx)
-        {
-            limited = true;
-        }
-        let root_matches = match &scope.root {
-            Some(root) => matches_selector_list(root, &node, ctx),
-            None => false,
+    let mut current = element.clone();
+    loop {
+        // Root test first: the scoping root itself is always in scope even if a limit
+        // selector would also match it.
+        let root_matches = match &innermost.root {
+            Some(root) => matches_selector_list(root, &current, ctx),
+            // No explicit root: the scoping root is the document root element.
+            None => current.parent_element().is_none(),
         };
         if root_matches {
-            if limited {
-                return None;
+            // Validate enclosing outer scopes: this root must itself be in scope of the
+            // remaining outer chain (CSS Cascade 6 §3.5.3 nested scope semantics).
+            if scopes.len() > 1
+                && evaluate_scope_chain(&scopes[..scopes.len() - 1], &current, ctx).is_none()
+            {
+                // This candidate root fails the outer chain — keep walking upward for
+                // another candidate rather than abandoning the scope entirely.
+                distance = distance.saturating_add(1);
+                current = current.parent_element()?;
+                continue;
             }
-            return Some(distance);
+            return Some((distance, current));
+        }
+        // Scoping limits are inclusive-exclusive lower bounds: the limit element itself is
+        // out of scope, as is its entire subtree.
+        if let Some(limit) = &innermost.limit
+            && matches_selector_list(limit, &current, ctx)
+        {
+            return None;
         }
         distance = distance.saturating_add(1);
-        current = node.parent_element();
-    }
-    // No explicit root matched. `None` root scopes to the document: only if there was no
-    // root selector at all and the document tree contains the element (always true here).
-    if scope.root.is_none() && !limited {
-        Some(0)
-    } else {
-        None
+        current = current.parent_element()?;
     }
 }
 
@@ -839,6 +1134,49 @@ fn trim_keyword(values: &[ComponentValue]) -> Option<String> {
     None
 }
 
+/// Initial-value descriptor of a registered custom property, if valid.
+fn registered_initial_of(
+    registry: &HashMap<String, RegisteredProperty>,
+    name: &str,
+) -> Option<Vec<ComponentValue>> {
+    registry.get(name).and_then(|reg| reg.initial_value.clone())
+}
+
+/// Whether a custom property inherits: unregistered properties always do
+/// (CSS Custom Properties 1 §2.3); registered ones follow their `inherits` descriptor.
+fn registered_inherits_of(registry: &HashMap<String, RegisteredProperty>, name: &str) -> bool {
+    registry.get(name).is_none_or(|reg| reg.inherits)
+}
+
+/// Re-cascades one custom property over rollback-filtered inputs and interprets plain
+/// CSS-wide keywords one level deep. Returns `None` when nothing survives — the property
+/// then behaves as guaranteed-invalid (CSS Custom Properties 1 §3.1).
+fn rollback_custom_value(
+    inputs: &[CascadeInput],
+    name: &str,
+    parent_style: Option<&Arc<ComputedStyle>>,
+    keep: &dyn Fn(&CascadeInput) -> bool,
+) -> Option<Vec<ComponentValue>> {
+    let rolled: Vec<CascadeInput> = inputs
+        .iter()
+        .filter(|input| input.declaration.name == name && keep(input))
+        .cloned()
+        .collect();
+    let winners = cascade_declarations(&rolled);
+    let winner = winners
+        .iter()
+        .find(|winner| winner.input.declaration.name == name)?;
+    let value = winner.input.declaration.value.clone();
+    match trim_keyword(&value).as_deref() {
+        // One level of keyword interpretation; further rollback bottoms out as absent.
+        Some("inherit") => {
+            parent_style.and_then(|parent| parent.custom_properties.get(name).cloned())
+        }
+        Some("initial" | "unset" | "revert" | "revert-layer") => None,
+        _ => Some(value),
+    }
+}
+
 /// Computes the substituted custom-property map for one element.
 ///
 /// Spec: CSS Custom Properties Level 1 §3.1 — the computed value of a custom property is its
@@ -850,20 +1188,69 @@ fn trim_keyword(values: &[ComponentValue]) -> Option<String> {
 /// Own declarations are raw cascaded token streams. Two passes: first detect cyclic
 /// properties through recursive expansion, then recompute with cyclic properties treated as
 /// absent so dependent properties correctly fall back or become guaranteed-invalid.
+/// Registry-aware custom property computation: inheritance respects `@property` inherits
+/// descriptors, registered initial values seed properties with no cascaded/inherited value,
+/// and explicitly-invalidated properties (CSS-wide keyword outcomes) shadow inheritance
+/// exactly like guaranteed-invalid values.
+fn compute_custom_properties_registered(
+    inherited: &HashMap<String, Vec<ComponentValue>>,
+    own: &HashMap<String, Vec<ComponentValue>>,
+    invalidated: &[String],
+    registry: &HashMap<String, RegisteredProperty>,
+) -> HashMap<String, Vec<ComponentValue>> {
+    // Inheritance filtered by registration: inherits:false registrations never inherit.
+    let filtered_inherited: HashMap<String, Vec<ComponentValue>> = inherited
+        .iter()
+        .filter(|(name, _)| registry.get(*name).is_none_or(|reg| reg.inherits))
+        .map(|(name, tokens)| (name.clone(), tokens.clone()))
+        .collect();
+    // Registered initial values seed first; inherited values override them; own cascaded
+    // values override both (applied inside the substitution pass below).
+    let mut seeded = filtered_inherited;
+    for (name, reg) in registry {
+        if let Some(initial) = &reg.initial_value {
+            seeded
+                .entry(name.clone())
+                .or_insert_with(|| initial.clone());
+        }
+    }
+    compute_custom_properties_impl(&seeded, own, invalidated)
+}
+
 #[must_use]
 pub fn compute_custom_properties<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
     inherited: &HashMap<String, Vec<ComponentValue>, S1>,
     own: &HashMap<String, Vec<ComponentValue>, S2>,
 ) -> HashMap<String, Vec<ComponentValue>> {
-    let mut result: HashMap<String, Vec<ComponentValue>> = inherited
+    let inherited_owned: HashMap<String, Vec<ComponentValue>> = inherited
         .iter()
         .map(|(name, tokens)| (name.clone(), tokens.clone()))
         .collect();
+    let own_owned: HashMap<String, Vec<ComponentValue>> = own
+        .iter()
+        .map(|(name, tokens)| (name.clone(), tokens.clone()))
+        .collect();
+    compute_custom_properties_impl(&inherited_owned, &own_owned, &[])
+}
+
+fn compute_custom_properties_impl(
+    inherited: &HashMap<String, Vec<ComponentValue>>,
+    own: &HashMap<String, Vec<ComponentValue>>,
+    invalidated: &[String],
+) -> HashMap<String, Vec<ComponentValue>> {
+    let mut result: HashMap<String, Vec<ComponentValue>> = inherited.clone();
+    // Properties whose cascaded value was a CSS-wide keyword resolving to guaranteed-invalid
+    // shadow the inherited value while contributing nothing themselves — exactly the
+    // invalid-at-computed-value-time shadowing behavior of CSS Custom Properties 1 §3.1.
+    for name in invalidated {
+        result.remove(name);
+    }
     if own.is_empty() {
         return result;
     }
     // Raw lookup map: inherited (substituted) plus own (raw). Recursion through raw entries
-    // is what exposes cycles.
+    // is what exposes cycles. Invalidated properties are absent from lookup so references
+    // to them fall back or invalidate dependents per spec.
     let mut raw: HashMap<String, Vec<ComponentValue>> = result.clone();
     for (name, tokens) in own {
         raw.insert(name.clone(), tokens.clone());
@@ -1169,5 +1556,312 @@ mod tests {
     #[test]
     fn parse_component_values_str_smoke() {
         assert_eq!(parse_component_values_str("1px").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod probe_regressions {
+    //! Regression tests mirroring the adversarial probe suite: each test names the exact
+    //! spec-derived behavior that must not regress.
+    use super::*;
+    use crate::element::TestTree;
+    use std::rc::Rc;
+
+    fn media_env() -> MediaEnvironment {
+        MediaEnvironment {
+            width: 1024.0,
+            height: 768.0,
+            ..MediaEnvironment::default()
+        }
+    }
+
+    fn color_rgb(r: u8, g: u8, b: u8) -> crate::computed::PropertyValue {
+        crate::computed::PropertyValue::Color(ae_css::color::Rgba::from_u8(r, g, b, 255))
+    }
+
+    fn resolve_single(css: &str) -> Arc<ComputedStyle> {
+        let tree = Rc::new(TestTree::new());
+        let idx = tree.add("div", None);
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        resolver.resolve(&tree.element(idx))
+    }
+
+    #[test]
+    fn cross_sheet_order_concatenates_document_order() {
+        let sheet1 = Stylesheet::parse(
+            ".dummy-before { color: rgb(9, 9, 9); } div { color: rgb(1, 1, 1); }",
+        );
+        let sheet2 = Stylesheet::parse("div { color: rgb(2, 2, 2); }");
+        let mut resolver = StyleResolver::new(&[sheet1, sheet2], media_env());
+        let tree = Rc::new(TestTree::new());
+        let idx = tree.add("div", None);
+        let style = resolver.resolve(&tree.element(idx));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(2, 2, 2)));
+    }
+
+    #[test]
+    fn scoped_finite_proximity_beats_unscoped_infinite_on_tie() {
+        let css = "@scope (.card) { div { color: rgb(1, 1, 1); } } div { color: rgb(2, 2, 2); }";
+        let tree = Rc::new(TestTree::new());
+        let main = tree.add("main", None);
+        let card = tree.add("section", Some(main));
+        let target = tree.add("div", Some(card));
+        tree.element(card).add_class("card");
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(target));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn nested_scope_proximity_uses_innermost_root_only() {
+        let css = "
+          @scope (.outer) { @scope (.mid) { div { color: rgb(1, 1, 1); } } }
+          @scope (.outer) { div { color: rgb(2, 2, 2); } }
+        ";
+        let tree = Rc::new(TestTree::new());
+        let outer = tree.add("section", None);
+        let a = tree.add("article", Some(outer));
+        let b = tree.add("article", Some(a));
+        let mid = tree.add("section", Some(b));
+        let target = tree.add("div", Some(mid));
+        tree.element(outer).add_class("outer");
+        tree.element(mid).add_class("mid");
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(target));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn scope_limit_element_itself_is_excluded() {
+        let css = "@scope (.outer) to (.limit) { .limit { color: rgb(1, 1, 1); } }";
+        let tree = Rc::new(TestTree::new());
+        let outer = tree.add("section", None);
+        let limit = tree.add("div", Some(outer));
+        tree.element(outer).add_class("outer");
+        tree.element(limit).add_class("limit");
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(limit));
+        assert!(!style.properties.contains_key("color"));
+    }
+
+    #[test]
+    fn scope_pseudo_denotes_scoping_root_and_relative_selectors_work() {
+        let tree = Rc::new(TestTree::new());
+        let main = tree.add("main", None);
+        let card = tree.add("section", Some(main));
+        let target = tree.add("div", Some(card));
+        tree.element(card).add_class("card");
+
+        let css = "@scope (.card) { :scope { color: rgb(1, 1, 1); } }";
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(card));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+
+        let css = "@scope (.card) { > div { color: rgb(1, 1, 1); } }";
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(target));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+
+        let css = "@scope (.card) { :scope > div { color: rgb(1, 1, 1); } }";
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(target));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn false_conditional_does_not_establish_layer_order() {
+        let css = "
+          @media (width: 1px) { @layer a { } }
+          @layer b { div { color: rgb(1, 1, 1); } }
+          @layer a { div { color: rgb(2, 2, 2); } }
+        ";
+        let style = resolve_single(css);
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(2, 2, 2)));
+    }
+
+    #[test]
+    fn namespaces_are_lexical_per_stylesheet() {
+        let sheet1 = Stylesheet::parse(
+            "@namespace x \"http://www.w3.org/1999/xhtml\"; x|div { color: rgb(1, 1, 1); }",
+        );
+        let sheet2 = Stylesheet::parse("@namespace x \"http://www.w3.org/2000/svg\";");
+        let tree = Rc::new(TestTree::new());
+        let idx = tree.add("div", None);
+        let mut resolver = StyleResolver::new(&[sheet1, sheet2], media_env());
+        let style = resolver.resolve(&tree.element(idx));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn namespaced_attribute_never_matches_no_namespace_attribute() {
+        let css = "@namespace x \"urn:example\"; [x|data-v] { color: rgb(1, 1, 1); }";
+        let tree = Rc::new(TestTree::new());
+        let idx = tree.add("div", None);
+        tree.element(idx).set_attr("data-v", "yes");
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(idx));
+        assert!(!style.properties.contains_key("color"));
+    }
+
+    #[test]
+    fn invalid_shorthand_component_invalidates_whole_shorthand() {
+        let style = resolve_single("div { margin: 1px nonsense; }");
+        assert!(!style.properties.contains_key("margin-top"));
+        let style = resolve_single("div { margin: 1px 2px 3px 4px 5px; }");
+        assert!(!style.properties.contains_key("margin"));
+        assert!(!style.properties.contains_key("margin-top"));
+    }
+
+    #[test]
+    fn all_shorthand_resets_longhands_with_currentcolor_resolution() {
+        let style = resolve_single(
+            "div { color: rgb(1, 1, 1); border-top-color: rgb(2, 2, 2); all: initial; }",
+        );
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(0, 0, 0)));
+        assert_eq!(
+            style.properties.get("border-top-color"),
+            Some(&color_rgb(0, 0, 0))
+        );
+    }
+
+    #[test]
+    fn post_var_substitution_is_revalidated_and_keywords_honored() {
+        // nonsense substituted into color is invalid at computed-value time, not a keyword.
+        let style = resolve_single("div { --x: nonsense; color: var(--x); }");
+        assert!(!matches!(
+            style.properties.get("color"),
+            Some(crate::computed::PropertyValue::Keyword(k)) if k == "nonsense"
+        ));
+        // CSS-wide keyword arriving through var() fallback is honored.
+        let style = resolve_single("div { color: var(--missing, initial); }");
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(0, 0, 0)));
+    }
+
+    #[test]
+    fn custom_property_wide_keywords_at_cascaded_value_time() {
+        // revert rolls the custom property back; nothing remains → fallback applies.
+        let style = resolve_single(
+            "div { --x: rgb(1, 1, 1); --x: revert; color: var(--x, rgb(2, 2, 2)); }",
+        );
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(2, 2, 2)));
+        // initial on a custom property is the guaranteed-invalid value → fallback applies.
+        let style = resolve_single(
+            "div { --x: rgb(1, 1, 1); --x: initial; color: var(--x, rgb(2, 2, 2)); }",
+        );
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(2, 2, 2)));
+    }
+
+    #[test]
+    fn empty_custom_property_is_valid_empty_stream() {
+        let style = resolve_single("div { --x:; color: var(--x, rgb(2, 2, 2)); }");
+        assert!(style.custom_properties.contains_key("--x"));
+    }
+
+    #[test]
+    fn custom_property_inherit_keyword_inherits_computed_value() {
+        let tree = Rc::new(TestTree::new());
+        let div = tree.add("div", None);
+        let span = tree.add("span", Some(div));
+        let css = "div { --x: rgb(5, 5, 5); } span { --x: inherit; color: var(--x); }";
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(span));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(5, 5, 5)));
+    }
+
+    #[test]
+    fn property_registration_initial_participates() {
+        let css = "@property --brand { syntax: '<color>'; inherits: false; initial-value: rgb(1, 1, 1); } div { color: var(--brand, rgb(2, 2, 2)); }";
+        let style = resolve_single(css);
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn uppercase_html_type_selectors_index_and_bloom_correctly() {
+        let style = resolve_single("DIV { color: rgb(1, 1, 1); }");
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+
+        let css = "DIV SECTION span { color: rgb(1, 1, 1); }";
+        let tree = Rc::new(TestTree::new());
+        let div = tree.add("div", None);
+        let section = tree.add("section", Some(div));
+        let span = tree.add("span", Some(section));
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(span));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn sharing_does_not_merge_different_specificity_matches() {
+        let css = "#x, .low { color: rgb(1, 1, 1); } .mid { color: rgb(2, 2, 2); }";
+        let tree = Rc::new(TestTree::new());
+        let parent = tree.add("main", None);
+        let high = tree.add("span", Some(parent));
+        let low = tree.add("span", Some(parent));
+        tree.element(high).set_id("x");
+        tree.element(high).add_class("mid");
+        tree.element(low).add_class("low");
+        tree.element(low).add_class("mid");
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let high_style = resolver.resolve(&tree.element(high));
+        let low_style = resolver.resolve(&tree.element(low));
+        assert_eq!(
+            high_style.properties.get("color"),
+            Some(&color_rgb(1, 1, 1))
+        );
+        assert_eq!(low_style.properties.get("color"), Some(&color_rgb(2, 2, 2)));
+        assert!(!Arc::ptr_eq(&high_style, &low_style));
+    }
+
+    #[test]
+    fn rolled_back_lower_layer_keywords_keep_meaning() {
+        let css = "
+          main { color: rgb(9, 9, 9); }
+          @layer low { span { color: initial; } }
+          @layer high { span { color: revert-layer; } }
+        ";
+        let tree = Rc::new(TestTree::new());
+        let main = tree.add("main", None);
+        let span = tree.add("span", Some(main));
+        let mut resolver = StyleResolver::new(&[Stylesheet::parse(css)], media_env());
+        let style = resolver.resolve(&tree.element(span));
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(0, 0, 0)));
+    }
+
+    #[test]
+    fn supports_structural_and_display_validation() {
+        let style = resolve_single(
+            "@supports (grid-template-columns: nonsense) { div { color: rgb(1, 1, 1); } }",
+        );
+        assert!(!style.properties.contains_key("color"));
+        let style =
+            resolve_single("@supports (display: block inline) { div { color: rgb(1, 1, 1); } }");
+        assert!(!style.properties.contains_key("color"));
+        // Valid display combinations still support.
+        let style =
+            resolve_single("@supports (display: block flow) { div { color: rgb(1, 1, 1); } }");
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn top_level_nesting_selector_behaves_as_scope() {
+        let style = resolve_single("& { color: rgb(1, 1, 1); }");
+        assert_eq!(style.properties.get("color"), Some(&color_rgb(1, 1, 1)));
+    }
+
+    #[test]
+    fn unregistered_custom_element_is_not_defined() {
+        let tree = Rc::new(TestTree::new());
+        let idx = tree.add("x-never-registered", None);
+        let el = tree.element(idx);
+        let namespaces = HashMap::new();
+        let parsed = ae_css::selector::parse_selector_list_str("x-never-registered:defined");
+        assert!(parsed.is_ok());
+        if let Ok(list) = parsed {
+            assert!(!crate::matcher::matches_selector_list(
+                &list,
+                &el,
+                &crate::matcher::MatchingContext::unscoped(&namespaces)
+            ));
+        }
     }
 }

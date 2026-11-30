@@ -1848,3 +1848,220 @@ fn panicking_snapshot_codec_resumes_satb_worker_without_deadlock() -> TestResult
     audit(&heap)?;
     Ok(())
 }
+
+#[test]
+fn replaced_dom_slot_stays_live_while_another_cell_owns_it() -> TestResult {
+    let mut heap = test_heap()?;
+    let allocator = Arc::new(Mutex::new(SlotAllocator::new()));
+    heap.attach_dom_slot_allocator(Arc::clone(&allocator));
+    let (slot_a, slot_b) = {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        (slots.allocate()?, slots.allocate()?)
+    };
+
+    let (root_a, root_b) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let cell_a = scope.alloc(DomNodeCell::new(slot_a, ()))?;
+        let cell_b = scope.alloc(DomNodeCell::new(slot_b, ()))?;
+        scope.mutate_cell(cell_b, |cell, _edges| {
+            *cell = DomNodeCell::new(slot_a, ());
+        })?;
+        Ok((scope.root(cell_a)?, scope.root(cell_b)?))
+    })?;
+
+    {
+        let slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        assert!(slots.is_live(slot_a), "shared slot must stay live");
+        assert!(
+            !slots.is_live(slot_b),
+            "replaced slot must return when the mutation epoch ends"
+        );
+    }
+
+    drop(root_a);
+    let _ = heap.collect_major()?;
+    {
+        let slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        assert!(
+            slots.is_live(slot_a),
+            "sweep must not free a slot still owned by a live cell"
+        );
+    }
+
+    drop(root_b);
+    let _ = heap.collect_major()?;
+    {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        assert!(!slots.is_live(slot_a));
+        let reused = slots.allocate()?;
+        assert_eq!(reused.raw_index(), slot_a.raw_index());
+        assert_ne!(reused.generation(), slot_a.generation());
+    }
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic)]
+fn panicking_dom_slot_replacement_still_returns_previous_slot() -> TestResult {
+    let mut heap = test_heap()?;
+    let allocator = Arc::new(Mutex::new(SlotAllocator::new()));
+    heap.attach_dom_slot_allocator(Arc::clone(&allocator));
+    let (slot_a, slot_b) = {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        (slots.allocate()?, slots.allocate()?)
+    };
+
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let cell = scope.alloc(DomNodeCell::new(slot_a, ()))?;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = scope.mutate_cell(cell, |live, _edges| {
+                *live = DomNodeCell::new(slot_b, ());
+                panic!("intentional slot-replacement panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        scope.root(cell)
+    })?;
+
+    {
+        let slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        assert!(!slots.is_live(slot_a));
+        assert!(slots.is_live(slot_b));
+    }
+    drop(root);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn heap_teardown_returns_dom_slots_without_a_collection() -> TestResult {
+    let allocator = Arc::new(Mutex::new(SlotAllocator::new()));
+    let slot = {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        slots.allocate()?
+    };
+    let mut heap = test_heap()?;
+    heap.attach_dom_slot_allocator(Arc::clone(&allocator));
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let cell = scope.alloc(DomNodeCell::new(slot, ()))?;
+        scope.root(cell)
+    })?;
+
+    drop(heap);
+    {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        assert!(!slots.is_live(slot));
+        let reused = slots.allocate()?;
+        assert_eq!(reused.raw_index(), slot.raw_index());
+        assert_ne!(reused.generation(), slot.generation());
+    }
+    drop(root);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic)]
+fn heap_teardown_releases_dom_slot_when_destructor_panics() -> TestResult {
+    let allocator = Arc::new(Mutex::new(SlotAllocator::new()));
+    let slot = {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        slots.allocate()?
+    };
+    let drops = Arc::new(AtomicU64::new(0));
+    let mut heap = test_heap()?;
+    heap.attach_dom_slot_allocator(Arc::clone(&allocator));
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let cell = scope.alloc(DomNodeCell::new(
+            slot,
+            PanicDropCounter {
+                drops: Arc::clone(&drops),
+            },
+        ))?;
+        scope.root(cell)
+    })?;
+
+    let teardown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(heap)));
+    assert!(teardown.is_err());
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    {
+        let slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        assert!(!slots.is_live(slot));
+    }
+    drop(root);
+    Ok(())
+}
+
+#[test]
+fn mutation_epoch_defers_slot_release_while_embedder_holds_allocator_lock() -> TestResult {
+    let mut heap = test_heap()?;
+    let allocator = Arc::new(Mutex::new(SlotAllocator::new()));
+    heap.attach_dom_slot_allocator(Arc::clone(&allocator));
+    let (slot_a, slot_b) = {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        (slots.allocate()?, slots.allocate()?)
+    };
+
+    let guard = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let cell = scope.alloc(DomNodeCell::new(slot_a, ()))?;
+        scope.mutate_cell(cell, |cell, _edges| {
+            *cell = DomNodeCell::new(slot_b, ());
+        })?;
+        scope.root(cell)
+    })?;
+    assert!(
+        guard.is_live(slot_a),
+        "epoch must not block on the held lock"
+    );
+    assert!(guard.is_live(slot_b));
+    drop(guard);
+
+    let _ = heap.collect_minor()?;
+    {
+        let slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        assert!(!slots.is_live(slot_a));
+        assert!(slots.is_live(slot_b));
+    }
+    drop(root);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic)]
+fn poisoned_dom_allocator_does_not_skip_slot_reclamation() -> TestResult {
+    let allocator = Arc::new(Mutex::new(SlotAllocator::new()));
+    let slot = {
+        let mut slots = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
+        slots.allocate()?
+    };
+    {
+        let poisonable = Arc::clone(&allocator);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisonable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("intentional allocator poison");
+        }));
+        assert!(poisoned.is_err());
+    }
+
+    let mut heap = test_heap()?;
+    heap.attach_dom_slot_allocator(Arc::clone(&allocator));
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        let _dead = scope.alloc(DomNodeCell::new(slot, ()))?;
+        Ok(())
+    })?;
+    let _ = heap.collect_major()?;
+
+    let slots = match allocator.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    assert!(
+        !slots.is_live(slot),
+        "poisoned allocator must not leave a swept DOM slot live"
+    );
+    audit(&heap)?;
+    Ok(())
+}

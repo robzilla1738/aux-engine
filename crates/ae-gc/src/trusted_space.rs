@@ -100,6 +100,7 @@ pub(crate) type TraceFn = fn(&HeapCage, CompressedPtr, &mut Tracer<'_>);
 pub(crate) type SyncTraceFn = fn(&CageMapping, CompressedPtr, &mut Tracer<'_>);
 pub(crate) type UpdateFn = fn(&mut HeapCage, CompressedPtr, &mut PointerUpdater<'_>);
 pub(crate) type DropFn = fn(&mut HeapCage, CompressedPtr);
+pub(crate) type DomSlotFn = fn(&HeapCage, CompressedPtr) -> Result<Option<NodeSlot>, GcError>;
 
 /// Out-of-cage type descriptor storing size, alignment, and GC dispatch hooks.
 #[derive(Clone)]
@@ -120,6 +121,8 @@ pub struct TypeDescriptor {
     pub(crate) trace_sync_fn: Option<SyncTraceFn>,
     pub(crate) update_fn: UpdateFn,
     pub(crate) drop_fn: DropFn,
+    /// Reads the `NodeSlot` currently embedded in the cell, if the type exposes one.
+    pub(crate) dom_slot_fn: DomSlotFn,
 }
 
 impl fmt::Debug for TypeDescriptor {
@@ -415,6 +418,7 @@ impl TrustedSpace {
             trace_sync_fn,
             update_fn: update_trampoline::<T>,
             drop_fn: drop_trampoline::<T>,
+            dom_slot_fn: dom_slot_trampoline::<T>,
         });
         self.type_id_to_desc.insert(tid, id);
         Ok(id)
@@ -640,6 +644,13 @@ impl TrustedSpace {
         self.cells.get(&ptr)
     }
 
+    /// Updates the collector-owned DOM slot after a barrier transaction replaces the cell.
+    pub(crate) fn set_dom_slot(&mut self, ptr: CompressedPtr, slot: Option<NodeSlot>) {
+        if let Some(record) = self.cells.get_mut(&ptr) {
+            record.dom_slot = slot;
+        }
+    }
+
     pub(crate) fn cells_iter(&self) -> impl Iterator<Item = &CellRecord> {
         self.cells.values()
     }
@@ -766,4 +777,14 @@ fn update_trampoline<T: Trace + 'static>(
 fn drop_trampoline<T: Trace + 'static>(cage: &mut HeapCage, ptr: CompressedPtr) {
     let verified = VerifiedCell::<T>::new_verified(ptr);
     let _ = cage.drop_cell(&verified);
+}
+
+fn dom_slot_trampoline<T: Trace + 'static>(
+    cage: &HeapCage,
+    ptr: CompressedPtr,
+) -> Result<Option<NodeSlot>, GcError> {
+    let verified = VerifiedCell::<T>::new_verified(ptr);
+    cage.cell_ref(&verified)
+        .map(Trace::dom_node_slot)
+        .map_err(GcError::Cage)
 }

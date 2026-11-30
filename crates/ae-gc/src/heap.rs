@@ -18,10 +18,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Instant;
 
-use ae_base::SlotAllocator;
+use ae_base::{NodeSlot, SlotAllocator};
 
 use crate::cage::{
     CAGE_ALIGNMENT, CAGE_CHUNK_SIZE, CAGE_SIZE, CageRegionKind, CompressedPtr, GUARD_PREFIX_SIZE,
@@ -196,6 +196,9 @@ pub struct GcHeap {
     ephemerons: EphemeronTable,
     external: ExternalPointerTable,
     dom_slot_allocator: Option<Arc<Mutex<SlotAllocator>>>,
+    /// Slots abandoned by a live cell. Reclaimed when the allocator lock is free, at the next
+    /// collection, or at heap teardown — never while another live cell still records the slot.
+    pending_dom_slots: Vec<NodeSlot>,
     satb: SatbCoordinator,
     satb_mutated_owners: BTreeSet<CompressedPtr>,
     pause_stats: PauseStats,
@@ -291,6 +294,7 @@ impl GcHeap {
             ephemerons: EphemeronTable::new(),
             external: ExternalPointerTable::new(),
             dom_slot_allocator: None,
+            pending_dom_slots: Vec::new(),
             satb,
             satb_mutated_owners: BTreeSet::new(),
             pause_stats: PauseStats::new(),
@@ -308,18 +312,21 @@ impl GcHeap {
     /// `Gc<'gc, T>` invariantly bound to this epoch, so it cannot be returned or stored across
     /// a safepoint. Use [`GcScope::root`] for persistent cross-safepoint ownership.
     pub fn mutate<R>(&mut self, f: impl for<'gc> FnOnce(GcScope<'gc>) -> R) -> R {
+        let epoch = MutationEpoch(self);
         let scope = GcScope {
-            heap: self,
+            heap: &mut *epoch.0,
             _brand: PhantomData,
         };
-        let result = f(scope);
-        self.satb.resume_worker_if_active();
-        result
+        f(scope)
     }
 
-    /// Attaches the pinned `SoA` DOM slot allocator whose dead node slots are reclaimed by sweep.
+    /// Attaches the pinned `SoA` DOM slot allocator whose dead node slots are reclaimed by sweep
+    /// and by heap teardown.
     ///
     /// Spec: SPEC.md §9 (`NodeSlot` is returned to a typed free-list when a dead DOM node is swept).
+    /// A slot replaced inside a barrier transaction is returned at the end of that mutation epoch
+    /// when no other live cell still owns it. The allocator lock must not be held across
+    /// collection or heap drop; mutation epochs only reclaim when the lock is free.
     pub fn attach_dom_slot_allocator(&mut self, allocator: Arc<Mutex<SlotAllocator>>) {
         self.dom_slot_allocator = Some(allocator);
     }
@@ -709,6 +716,7 @@ impl GcHeap {
     /// # Errors
     /// Propagates cage decommit/commit errors and internal lock poisoning.
     pub fn sweep_major(&mut self) -> Result<MajorSweepStats, GcError> {
+        self.flush_orphaned_dom_slots();
         let Some(pending) = self.pending_major_sweep.take() else {
             return Ok(MajorSweepStats::default());
         };
@@ -793,6 +801,7 @@ impl GcHeap {
     /// Propagates allocation, commit, and internal synchronization errors. If destination
     /// preflight fails, no object has been relocated and existing handles/roots remain valid.
     pub fn collect_minor(&mut self) -> Result<MinorGcStats, GcError> {
+        self.flush_orphaned_dom_slots();
         if self.pending_major_sweep.is_some() {
             self.sweep_major()?;
         }
@@ -1605,15 +1614,13 @@ impl GcHeap {
         violations: &mut Vec<InvariantViolation>,
     ) {
         if let Some(slot) = record.dom_slot
-            && let Some(allocator) = &self.dom_slot_allocator
+            && self.dom_slot_allocator.is_some()
+            && !self.dom_slot_is_live(slot)
         {
-            let live = allocator.lock().is_ok_and(|slots| slots.is_live(slot));
-            if !live {
-                violations.push(InvariantViolation::new(format!(
-                    "live DOM cell {:?} owns dead or poisoned NodeSlot {slot:?}",
-                    record.ptr
-                )));
-            }
+            violations.push(InvariantViolation::new(format!(
+                "live DOM cell {:?} owns dead NodeSlot {slot:?}",
+                record.ptr
+            )));
         }
 
         for child in self.trace_children(record.ptr) {
@@ -2125,6 +2132,11 @@ impl GcHeap {
             return Err(GcError::InvalidPointer(ptr));
         };
 
+        // Re-read the embedded slot before the destructor so a barrier transaction that replaced
+        // the cell does not free a slot another object now owns, or leak the slot it holds now.
+        self.sync_dom_slot_ownership(ptr);
+        let slot = self.trusted.get_cell(ptr).and_then(|cell| cell.dom_slot);
+
         // Invalidate object identity before destructor invocation. From this point onward the
         // object is dead even if the destructor panics; teardown will never run it again.
         self.nursery.remembered_mut().remove(ptr);
@@ -2138,13 +2150,12 @@ impl GcHeap {
         .err();
 
         // DOM node slots belong to the object's logical destructor lifetime: release only after
-        // destructor invocation, but regardless of whether that invocation panicked.
-        if let Some(slot) = record.dom_slot
-            && let Some(allocator) = &self.dom_slot_allocator
-        {
-            let mut allocator = allocator.lock().map_err(|_| GcError::LockPoisoned)?;
-            let _released = allocator.release(slot);
+        // destructor invocation, but regardless of whether that invocation panicked. A poisoned
+        // allocator mutex still holds the free-list and must not abort reclamation.
+        if let Some(slot) = slot {
+            self.release_dom_slot_if_unowned(slot);
         }
+        self.flush_orphaned_dom_slots();
 
         if let CellRegion::LargeObject {
             start_offset,
@@ -2155,6 +2166,119 @@ impl GcHeap {
                 .release_large(&mut self.cage, start_offset, committed_len)?;
         }
         Ok((true, destructor_panic))
+    }
+
+    /// Spec: SPEC.md §9. The embedded [`NodeSlot`] is the ownership source of truth. When a
+    /// barrier transaction replaces it, the previous slot is queued unless another live cell
+    /// still records that exact index and generation.
+    fn sync_dom_slot_ownership(&mut self, ptr: CompressedPtr) {
+        let Some(recorded) = self.trusted.get_cell(ptr).map(|record| record.dom_slot) else {
+            return;
+        };
+        let Ok(current) = self.read_embedded_dom_slot(ptr) else {
+            return;
+        };
+        if current == recorded {
+            return;
+        }
+        self.trusted.set_dom_slot(ptr, current);
+        let Some(previous) = recorded else {
+            return;
+        };
+        let still_owned = self
+            .trusted
+            .cells_iter()
+            .any(|cell| cell.dom_slot == Some(previous));
+        if !still_owned {
+            self.pending_dom_slots.push(previous);
+        }
+    }
+
+    fn read_embedded_dom_slot(&self, ptr: CompressedPtr) -> Result<Option<NodeSlot>, GcError> {
+        let Some(record) = self.trusted.get_cell(ptr) else {
+            return Err(GcError::InvalidPointer(ptr));
+        };
+        let Some(descriptor) = self.trusted.descriptor(record.descriptor_id) else {
+            return Err(GcError::InvalidPointer(ptr));
+        };
+        (descriptor.dom_slot_fn)(&self.cage, ptr)
+    }
+
+    fn dom_slot_is_live(&self, slot: NodeSlot) -> bool {
+        let Some(allocator) = &self.dom_slot_allocator else {
+            return false;
+        };
+        let guard = match allocator.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.is_live(slot)
+    }
+
+    fn release_dom_slot_if_unowned(&mut self, slot: NodeSlot) {
+        if self
+            .trusted
+            .cells_iter()
+            .any(|cell| cell.dom_slot == Some(slot))
+        {
+            return;
+        }
+        self.release_dom_slots_unconditionally(std::slice::from_ref(&slot));
+    }
+
+    fn release_dom_slots_unconditionally(&self, slots: &[NodeSlot]) {
+        let Some(allocator) = &self.dom_slot_allocator else {
+            return;
+        };
+        let mut guard = match allocator.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        release_unique_slots(&mut guard, slots);
+    }
+
+    fn drain_unowned_pending_slots(&mut self) -> Vec<NodeSlot> {
+        let pending = std::mem::take(&mut self.pending_dom_slots);
+        pending
+            .into_iter()
+            .filter(|slot| {
+                !self
+                    .trusted
+                    .cells_iter()
+                    .any(|cell| cell.dom_slot == Some(*slot))
+            })
+            .collect()
+    }
+
+    /// Returns queued slots to the `SoA` free-list. Blocks until the allocator lock is available.
+    fn flush_orphaned_dom_slots(&mut self) {
+        if self.pending_dom_slots.is_empty() || self.dom_slot_allocator.is_none() {
+            return;
+        }
+        let releasable = self.drain_unowned_pending_slots();
+        self.release_dom_slots_unconditionally(&releasable);
+    }
+
+    /// Like [`Self::flush_orphaned_dom_slots`], but leaves the queue intact when the embedder
+    /// currently holds the allocator lock so a mutation epoch cannot deadlock against it.
+    fn try_flush_orphaned_dom_slots(&mut self) {
+        if self.pending_dom_slots.is_empty() {
+            return;
+        }
+        let Some(allocator) = self.dom_slot_allocator.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let releasable = self.drain_unowned_pending_slots();
+        if releasable.is_empty() {
+            return;
+        }
+        match allocator.try_lock() {
+            Ok(mut guard) => release_unique_slots(&mut guard, &releasable),
+            Err(TryLockError::WouldBlock) => self.pending_dom_slots.extend(releasable),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                release_unique_slots(&mut poisoned.into_inner(), &releasable);
+            }
+        }
     }
 
     fn discover_minor_live(&self) -> MinorDiscovery {
@@ -2344,12 +2468,41 @@ struct YoungEvacuationPlan {
     destination: Option<EvacuationDestination>,
 }
 
+/// Mutation-epoch guard. Reclaims abandoned DOM slots and resumes the SATB worker on both
+/// normal return and unwind, after the `GcScope` borrow has ended.
+struct MutationEpoch<'a>(&'a mut GcHeap);
+
+impl Drop for MutationEpoch<'_> {
+    fn drop(&mut self) {
+        self.0.try_flush_orphaned_dom_slots();
+        self.0.satb.resume_worker_if_active();
+    }
+}
+
+fn release_unique_slots(allocator: &mut SlotAllocator, slots: &[NodeSlot]) {
+    let mut seen = HashSet::new();
+    for &slot in slots {
+        if seen.insert(slot) {
+            let _released = allocator.release(slot);
+        }
+    }
+}
+
 impl Drop for GcHeap {
     fn drop(&mut self) {
         // Quiesce the marker before running type destructors so no shared object reference can
         // alias destructor-owned mutable/host state during heap teardown.
         self.satb.pause_worker();
+        let ptrs: Vec<CompressedPtr> = self.trusted.cells_iter().map(|record| record.ptr).collect();
+        for ptr in ptrs {
+            self.sync_dom_slot_ownership(ptr);
+        }
+        self.flush_orphaned_dom_slots();
         let records: Vec<CellRecord> = self.trusted.cells_iter().copied().collect();
+        let owned_slots: Vec<NodeSlot> = records
+            .iter()
+            .filter_map(|record| record.dom_slot)
+            .collect();
         let mut first_destructor_panic: Option<Box<dyn Any + Send>> = None;
         for record in records {
             // Invalidate each cell before invoking its destructor so a panic can never cause a
@@ -2366,6 +2519,9 @@ impl Drop for GcHeap {
                 }
             }
         }
+        // Every cell is gone, so each remaining embedded slot is unowned. Release after
+        // destructors, including when a destructor panicked, and dedup slots shared by cells.
+        self.release_dom_slots_unconditionally(&owned_slots);
         if let Some(payload) = first_destructor_panic {
             resume_unwind(payload);
         }
@@ -2548,7 +2704,9 @@ impl<'gc> GcScope<'gc> {
             Ok::<R, GcError>(f(cell, &token))
         }));
         // Even when the mutation closure panics, scan the possibly-partially-mutated edge set
-        // before unwinding leaves the GC barrier transaction.
+        // before unwinding leaves the GC barrier transaction. Slot ownership is updated first so
+        // a panicking trace cannot skip returning a replaced `NodeSlot`.
+        self.heap.sync_dom_slot_ownership(owner_ptr);
         for new_edge in self.heap.trace_children(owner_ptr) {
             self.heap
                 .record_generational_post_write(owner_ptr, new_edge);

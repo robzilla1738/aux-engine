@@ -280,3 +280,143 @@ fn legitimate_template_recursion_depth_forty_is_allowed_and_cycles_bounded() -> 
     }
     Ok(())
 }
+
+#[test]
+fn position_and_last_work_in_for_each_and_apply_templates() -> Result<(), String> {
+    let for_each_ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:for-each select="/r/i"><xsl:value-of select="position()"/>/<xsl:value-of select="last()"/>:<xsl:value-of select="."/>;</xsl:for-each></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform(for_each_ss, "<r><i>a</i><i>b</i><i>c</i></r>", &[])?,
+        "1/3:a;2/3:b;3/3:c;"
+    );
+
+    let apply_ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:apply-templates select="/r/i"/></xsl:template>
+        <xsl:template match="i"><xsl:value-of select="position()"/>/<xsl:value-of select="last()"/>;</xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform(apply_ss, "<r><i>a</i><i>b</i><i>c</i></r>", &[])?,
+        "1/3;2/3;3/3;"
+    );
+    Ok(())
+}
+
+#[test]
+fn default_template_priorities_follow_xslt_section_5_5() -> Result<(), String> {
+    // Multi-step a/b (0.5) beats later single-step b (0.0)
+    let multi_ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="a/b">MULTI</xsl:template>
+        <xsl:template match="b">SINGLE</xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(multi_ss, "<a><b/></a>", &[])?, "MULTI");
+
+    // Namespace wildcard p:* (-0.25) beats later * (-0.5)
+    let ns_ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:p="urn:p" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="p:*">NS_WILD</xsl:template>
+        <xsl:template match="*">ANY</xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform(ns_ss, r#"<p:x xmlns:p="urn:p"/>"#, &[])?,
+        "NS_WILD"
+    );
+
+    // Union pattern `a | *` gives `*` priority -0.5, so earlier `b` (0.0) wins on `<b/>`
+    let union_ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="b">B_RULE</xsl:template>
+        <xsl:template match="a | *">UNION_RULE</xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(union_ss, "<b/>", &[])?, "B_RULE");
+    assert_eq!(transform(union_ss, "<a/>", &[])?, "UNION_RULE");
+    let union_explicit_root_ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="/"><xsl:apply-templates select="/r/b"/></xsl:template>
+        <xsl:template match="b">B_RULE</xsl:template>
+        <xsl:template match="a | *">UNION_RULE</xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform(union_explicit_root_ss, "<r><b/></r>", &[])?,
+        "B_RULE"
+    );
+    Ok(())
+}
+
+#[test]
+fn caller_local_variables_do_not_leak_into_called_templates() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:variable name="g" select="'GLOBAL'"/>
+        <xsl:template match="/">
+            <xsl:variable name="x" select="'LEAKED'"/>
+            <xsl:call-template name="t"/>
+        </xsl:template>
+        <xsl:template name="t">
+            <xsl:param name="x" select="'DEFAULT'"/>
+            <xsl:value-of select="$x"/>:<xsl:value-of select="$g"/>
+        </xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(ss, "<r/>", &[])?.trim(), "DEFAULT:GLOBAL");
+    Ok(())
+}
+
+#[test]
+fn id_and_key_step_patterns_enforce_base_nodeset() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="id('nope')/c">WRONG</xsl:template>
+        <xsl:template match="id('yes')/c">MATCHED</xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(ss, "<r><c>ok</c></r>", &[])?, "ok");
+    assert_eq!(
+        transform(ss, r#"<r><p id="yes"><c>ok</c></p></r>"#, &[])?,
+        "MATCHED"
+    );
+    Ok(())
+}
+
+#[test]
+fn current_is_outer_node_inside_predicates() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="r"><xsl:value-of select="a[@id=current()/@ref]"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform(
+            ss,
+            r#"<r ref="2"><a id="1">no</a><a id="2">yes</a></r>"#,
+            &[]
+        )?,
+        "yes"
+    );
+    Ok(())
+}
+
+#[test]
+fn successive_pattern_predicates_recompute_proximity() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="text"/>
+        <xsl:template match="text()"/>
+        <xsl:template match="b">MISS</xsl:template>
+        <xsl:template match="b[2][1]">HIT</xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(transform(ss, "<r><b/><b/></r>", &[])?, "MISSHIT");
+    Ok(())
+}
+
+#[test]
+fn avt_handles_braces_escapes_and_quoted_braces() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0">
+        <xsl:output method="xml" omit-xml-declaration="yes"/>
+        <xsl:template match="/"><out a="x}}y{1}" b="{concat('}', 'z')}" c="{{lit}}"/></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        transform(ss, "<r/>", &[])?,
+        r#"<out a="x}y1" b="}z" c="{lit}"/>"#
+    );
+    Ok(())
+}

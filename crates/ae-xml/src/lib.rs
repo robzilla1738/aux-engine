@@ -258,6 +258,62 @@ enum EntityExpansionAccounting {
     Preaccounted,
 }
 
+/// Spec: Namespaces in XML 1.0 §3 (Reserved Prefixes and Namespace Names).
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
+
+/// Classifies an attribute as a namespace declaration, or `Ok(None)` when it is a normal attribute.
+///
+/// Spec: Namespaces in XML 1.0 §3 and §6.2 (default-namespace undeclaration is allowed; prefix
+/// undeclaration and the `xml` / `xmlns` bindings are not).
+fn namespace_binding(
+    aname: &str,
+    value: &str,
+) -> Result<Option<(String, Option<String>)>, &'static str> {
+    if aname == "xmlns" {
+        if value == XML_NAMESPACE || value == XMLNS_NAMESPACE {
+            return Err("reserved namespace URI cannot be bound as default");
+        }
+        let ns = if value.is_empty() {
+            None
+        } else {
+            Some(value.to_owned())
+        };
+        return Ok(Some((String::new(), ns)));
+    }
+    let Some(prefix) = aname.strip_prefix("xmlns:") else {
+        return Ok(None);
+    };
+    if prefix.is_empty() || prefix.contains(':') {
+        return Err("invalid namespace prefix declaration");
+    }
+    if prefix == "xmlns" {
+        return Err("cannot declare xmlns prefix");
+    }
+    if value.is_empty() {
+        return Err("XML Namespaces 1.0 forbids unbinding a non-default prefix");
+    }
+    if value == XMLNS_NAMESPACE {
+        return Err("cannot bind prefix to xmlns namespace");
+    }
+    if prefix == "xml" && value != XML_NAMESPACE {
+        return Err("xml prefix must be bound to XML namespace");
+    }
+    if prefix != "xml" && value == XML_NAMESPACE {
+        return Err("only xml prefix may be bound to XML namespace");
+    }
+    Ok(Some((prefix.to_owned(), Some(value.to_owned()))))
+}
+
+/// End offset of a markup span that opens at `pos`, or the end of `text` if the closer is absent.
+fn markup_span_end(text: &str, pos: usize, open: &str, close: &str) -> Option<usize> {
+    let body = text[pos..].strip_prefix(open)?;
+    Some(
+        body.find(close)
+            .map_or(text.len(), |i| pos + open.len() + i + close.len()),
+    )
+}
+
 /// Pull XML parser over a UTF-8 string input.
 #[derive(Debug)]
 pub struct XmlParser<'a> {
@@ -267,6 +323,7 @@ pub struct XmlParser<'a> {
     open: Vec<OpenElement>,
     entities: HashMap<String, String>,
     parameter_entities: HashMap<String, String>,
+    active_entities: Vec<String>,
     expansion_bytes: usize,
     entity_depth: usize,
     max_expansion_bytes: usize,
@@ -279,7 +336,18 @@ pub struct XmlParser<'a> {
 }
 
 impl<'a> XmlParser<'a> {
-    /// Creates a parser. The default entity expansion bound is 4 MiB.
+    /// Creates a parser.
+    ///
+    /// The default expansion ceiling is 4 MiB of entity replacement text. A billion-laughs
+    /// payload is a few hundred bytes of nested internal entities whose expanded form is
+    /// exponential (the canonical attack exceeds 10^9 bytes). Cost is memoized on the entity
+    /// graph, so that attack is rejected in polynomial time before a replacement tree is built
+    /// (XML 1.0 §4.4–§4.5 inclusion, bounded so the process cannot be forced to materialize the
+    /// expansion). 4 MiB is above ordinary internal-entity use — character entities and repeated
+    /// boilerplate, typically kilobytes — and far below the attack, so a well-formed document
+    /// that uses a reasonable number of entities still parses. The ceiling counts expanded
+    /// replacement bytes, not source size. [`Self::set_entity_expansion_limit`] raises it when
+    /// a caller intentionally expands more.
     #[must_use]
     pub fn new(input: &'a str) -> Self {
         let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -295,6 +363,7 @@ impl<'a> XmlParser<'a> {
             open: Vec::new(),
             entities: HashMap::new(),
             parameter_entities: HashMap::new(),
+            active_entities: Vec::new(),
             expansion_bytes: 0,
             entity_depth: 0,
             max_expansion_bytes: 4 * 1024 * 1024,
@@ -361,6 +430,10 @@ impl<'a> XmlParser<'a> {
             if let Some(open) = self.open.last() {
                 return Err(self.err(format!("unclosed element <{}>", open.qname)));
             }
+            // Spec: XML 1.0 §2.1 [1] document ::= prolog element Misc*
+            if !self.root_seen {
+                return Err(self.err("document lacks root element"));
+            }
             self.ended = true;
             return Ok(Some(XmlEvent::EndDocument));
         }
@@ -410,6 +483,10 @@ impl<'a> XmlParser<'a> {
         }
     }
     fn skip_ws(&mut self) {
+        let _ = self.skip_ws_counted();
+    }
+    fn skip_ws_counted(&mut self) -> bool {
+        let start = self.pos;
         while self.input[self.pos..]
             .chars()
             .next()
@@ -420,6 +497,17 @@ impl<'a> XmlParser<'a> {
                 .next()
                 .map_or(0, char::len_utf8);
         }
+        self.pos > start
+    }
+    fn charge_expansion_bytes(&mut self, bytes: usize) -> Result<(), XmlError> {
+        self.expansion_bytes = self
+            .expansion_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| self.err("entity expansion limit exceeded"))?;
+        if self.expansion_bytes > self.max_expansion_bytes {
+            return Err(self.err("entity expansion limit exceeded"));
+        }
+        Ok(())
     }
     /// XML 1.0 Fifth Edition `[4] NameStartChar`.
     fn name_start(c: char) -> bool {
@@ -670,14 +758,22 @@ impl<'a> XmlParser<'a> {
         Ok(())
     }
 
+    /// Spec: XML 1.0 §2.6 [16] PI ::= '<?' PITarget (S (Char* - (Char* '?>' Char*)))? '?>'
     fn dtd_pi(&mut self) -> Result<(), XmlError> {
         self.pos += 2;
         let target = self.take_name()?;
         if target.eq_ignore_ascii_case("xml") {
             return Err(self.err("reserved processing instruction target"));
         }
-        self.skip_ws();
-        let data = self.scan_until("?>", "processing instruction")?;
+        let had_ws = self.skip_ws_counted();
+        let data = if self.consume("?>") {
+            String::new()
+        } else {
+            if !had_ws {
+                return Err(self.err("missing whitespace after processing instruction target"));
+            }
+            self.scan_until("?>", "processing instruction")?
+        };
         if Self::invalid_text(&data) {
             return Err(self.err("invalid XML character in processing instruction"));
         }
@@ -764,24 +860,38 @@ impl<'a> XmlParser<'a> {
                     .get(name)
                     .ok_or_else(|| self.err(format!("undefined parameter entity %{name};")))?
                     .clone();
+                if !replacement.contains('%')
+                    && self.expansion_bytes.saturating_add(replacement.len())
+                        > self.max_expansion_bytes
+                {
+                    return Err(self.err("entity expansion limit exceeded"));
+                }
                 // References inside entity values are included in literal: unlike parameter
                 // references between DTD declarations, no padding spaces are attached here.
                 visiting.push(name.to_owned());
-                out.push_str(&self.construct_entity_replacement(
-                    &replacement,
-                    depth + 1,
-                    visiting,
-                )?);
+                let expanded =
+                    self.construct_entity_replacement(&replacement, depth + 1, visiting)?;
                 visiting.pop();
+                out.push_str(&expanded);
+                if out.len() > self.max_expansion_bytes {
+                    return Err(self.err("entity expansion limit exceeded"));
+                }
                 pos += end + 2;
             } else if rest.starts_with('&') {
                 let (body, next) =
                     Self::reference_body(literal_value, pos).map_err(|m| self.err(m))?;
                 if body.starts_with('#') {
                     let mut clone = Self::new("");
-                    out.push_str(&clone.expand_char_reference(&body)?);
+                    let expanded = clone.expand_char_reference(&body)?;
+                    if depth > 0 {
+                        self.charge_expansion_bytes(expanded.len())?;
+                    }
+                    out.push_str(&expanded);
                 } else {
                     // XML 1.0 §4.5: general-entity references in EntityValue are bypassed.
+                    if depth > 0 {
+                        self.charge_expansion_bytes(body.len() + 2)?;
+                    }
                     out.push('&');
                     out.push_str(&body);
                     out.push(';');
@@ -795,8 +905,12 @@ impl<'a> XmlParser<'a> {
                 if !Self::valid_xml_char(ch) {
                     return Err(self.err("invalid XML character in entity value"));
                 }
+                let ch_len = ch.len_utf8();
+                if depth > 0 {
+                    self.charge_expansion_bytes(ch_len)?;
+                }
                 out.push(ch);
-                pos += ch.len_utf8();
+                pos += ch_len;
             }
         }
         Ok(out)
@@ -840,7 +954,7 @@ impl<'a> XmlParser<'a> {
         let mut raw_attrs = Vec::<(String, String)>::new();
         let local_ns = HashMap::new();
         loop {
-            self.skip_ws();
+            let had_ws = self.skip_ws_counted();
             if self.consume("/>") {
                 return self.finish_start(qname, raw_attrs, true, local_ns);
             }
@@ -849,6 +963,10 @@ impl<'a> XmlParser<'a> {
             }
             if self.pos >= self.input.len() {
                 return Err(self.err("unterminated start tag"));
+            }
+            // Spec: XML 1.0 §3.1 [40] STag ::= '<' Name (S Attribute)* S? '>'
+            if !had_ws {
+                return Err(self.err("missing whitespace before attribute"));
             }
             let aname = self.take_name()?;
             self.skip_ws();
@@ -887,26 +1005,20 @@ impl<'a> XmlParser<'a> {
         let mut attrs = Vec::new();
         let mut namespace_declarations = Vec::new();
         for (aname, value) in &raw_attrs {
-            if aname == "xmlns" {
-                let ns = if value.is_empty() {
-                    None
-                } else {
-                    Some(value.clone())
-                };
-                local_ns.insert(String::new(), ns.clone());
-                namespace_declarations.push((None, ns));
-            } else if let Some(prefix) = aname.strip_prefix("xmlns:") {
-                let ns = if value.is_empty() {
-                    None
-                } else {
-                    Some(value.clone())
-                };
-                local_ns.insert(prefix.to_owned(), ns.clone());
-                namespace_declarations.push((Some(prefix.to_owned()), ns));
-            }
+            let Some((key, ns)) = namespace_binding(aname, value).map_err(|m| self.err(m))? else {
+                continue;
+            };
+            let decl_prefix = if key.is_empty() {
+                None
+            } else {
+                Some(key.clone())
+            };
+            local_ns.insert(key, ns.clone());
+            namespace_declarations.push((decl_prefix, ns));
         }
         let (eprefix, elocal) = Self::split_qname(&qname).map_err(|m| self.err(m))?;
         let ens = match &eprefix {
+            Some(p) if p == "xml" => Some(XML_NAMESPACE.to_owned()),
             Some(p) => local_ns.get(p).cloned().flatten(),
             None => local_ns.get("").cloned().flatten(),
         };
@@ -924,7 +1036,7 @@ impl<'a> XmlParser<'a> {
             }
             let (prefix, local) = Self::split_qname(&aname).map_err(|m| self.err(m))?;
             let ns = match &prefix {
-                Some(p) if p == "xml" => Some("http://www.w3.org/XML/1998/namespace".to_owned()),
+                Some(p) if p == "xml" => Some(XML_NAMESPACE.to_owned()),
                 Some(p) => local_ns.get(p).cloned().flatten(),
                 None => None,
             };
@@ -1020,9 +1132,49 @@ impl<'a> XmlParser<'a> {
         clone.expand_char_reference(body)
     }
 
+    fn account_reference_cost(
+        &self,
+        text: &str,
+        amp: usize,
+        depth: usize,
+        visiting: &mut Vec<String>,
+        cache: &mut HashMap<String, usize>,
+    ) -> Result<(usize, usize), XmlError> {
+        let (body, next) = Self::reference_body(text, amp).map_err(|m| self.err(m))?;
+        let reference_cost = match body.as_str() {
+            "amp" | "lt" | "gt" | "apos" | "quot" => 1,
+            _ if body.starts_with('#') => Self::char_reference_text(&body)?.len(),
+            name => {
+                if visiting.iter().any(|x| x == name) {
+                    return Err(self.err(format!("recursive entity &{name};")));
+                }
+                if let Some(cached) = cache.get(name) {
+                    *cached
+                } else {
+                    let replacement = self
+                        .entities
+                        .get(name)
+                        .ok_or_else(|| self.err(format!("undefined entity &{name};")))?
+                        .clone();
+                    visiting.push(name.to_owned());
+                    let nested =
+                        self.expansion_cost_text_impl(&replacement, depth + 1, visiting, cache)?;
+                    visiting.pop();
+                    cache.insert(name.to_owned(), nested);
+                    nested
+                }
+            }
+        };
+        Ok((reference_cost, next))
+    }
+
     /// Computes the fully expanded byte cost of references in entity replacement text without
     /// allocating that expansion. Entity costs are memoized, so exponential entity graphs are
     /// rejected in polynomial time rather than after exponential recursive work or allocation.
+    ///
+    /// Uses an XML-aware lexical scan that respects comments, CDATA sections, processing
+    /// instructions, and quoted attribute values inside start tags so markers inside PIs or
+    /// quotes can never mask entity references from accounting or cycle detection.
     fn expansion_cost_text_impl(
         &self,
         text: &str,
@@ -1035,68 +1187,80 @@ impl<'a> XmlParser<'a> {
         }
         let mut cost = 0usize;
         let mut pos = 0usize;
-        // References are not expanded inside comments or CDATA sections. Mask those lexical ranges
-        // so security accounting does not reject valid replacement text while still charging its bytes.
-        let mut masked = vec![false; text.len()];
-        for (start_marker, end_marker) in &[("<!--", "-->"), ("<![CDATA[", "]]>")] {
-            let mut scan = 0usize;
-            while let Some(off) = text[scan..].find(start_marker) {
-                let start = scan + off;
-                let end = text[start + start_marker.len()..]
-                    .find(end_marker)
-                    .map_or(text.len(), |i| {
-                        start + start_marker.len() + i + end_marker.len()
-                    });
-                masked[start..end].fill(true);
-                scan = end;
-            }
-        }
-        while let Some(off) = text[pos..].find('&') {
-            let amp = pos + off;
-            cost = cost.saturating_add(amp - pos);
-            if masked.get(amp).copied().unwrap_or(false) {
-                cost = cost.saturating_add(1);
-                pos = amp + 1;
-                continue;
-            }
-            let (body, next) = Self::reference_body(text, amp).map_err(|m| self.err(m))?;
-            let reference_cost = match body.as_str() {
-                "amp" | "lt" | "gt" | "apos" | "quot" => 1,
-                _ if body.starts_with('#') => Self::char_reference_text(&body)?.len(),
-                name => {
-                    if visiting.iter().any(|x| x == name) {
-                        return Err(self.err(format!("recursive entity &{name};")));
-                    }
-                    if let Some(cached) = cache.get(name) {
-                        *cached
-                    } else {
-                        let replacement = self
-                            .entities
-                            .get(name)
-                            .ok_or_else(|| self.err(format!("undefined entity &{name};")))?
-                            .clone();
-                        visiting.push(name.to_owned());
-                        let nested = self.expansion_cost_text_impl(
-                            &replacement,
-                            depth + 1,
-                            visiting,
-                            cache,
-                        )?;
-                        visiting.pop();
-                        cache.insert(name.to_owned(), nested);
-                        nested
+        while pos < text.len() {
+            let rest = &text[pos..];
+            if let Some(end) = markup_span_end(text, pos, "<!--", "-->")
+                .or_else(|| markup_span_end(text, pos, "<![CDATA[", "]]>"))
+                .or_else(|| markup_span_end(text, pos, "<?", "?>"))
+                .or_else(|| markup_span_end(text, pos, "</", ">"))
+            {
+                cost = cost.saturating_add(end - pos);
+                pos = end;
+            } else if rest.starts_with("<!") {
+                let start = pos;
+                pos += 2;
+                let mut quote: Option<u8> = None;
+                while pos < text.len() {
+                    let b = text.as_bytes()[pos];
+                    pos += 1;
+                    match (quote, b) {
+                        (None, b'\'' | b'"') => quote = Some(b),
+                        (Some(q), c) if c == q => quote = None,
+                        (None, b'>') => break,
+                        _ => {}
                     }
                 }
-            };
-            cost = cost.saturating_add(reference_cost);
-            pos = next;
+                cost = cost.saturating_add(pos - start);
+            } else if rest.starts_with('<') {
+                pos += 1;
+                cost = cost.saturating_add(1);
+                let mut quote: Option<u8> = None;
+                while pos < text.len() {
+                    let b = text.as_bytes()[pos];
+                    match (quote, b) {
+                        (None, b'\'' | b'"') => {
+                            quote = Some(b);
+                            pos += 1;
+                            cost = cost.saturating_add(1);
+                        }
+                        (None, b'>') => {
+                            pos += 1;
+                            cost = cost.saturating_add(1);
+                            break;
+                        }
+                        (Some(q), c) if c == q => {
+                            quote = None;
+                            pos += 1;
+                            cost = cost.saturating_add(1);
+                        }
+                        (Some(_), b'&') => {
+                            let (reference_cost, next) =
+                                self.account_reference_cost(text, pos, depth, visiting, cache)?;
+                            cost = cost.saturating_add(reference_cost);
+                            pos = next;
+                        }
+                        _ => {
+                            let ch_len = text[pos..].chars().next().map_or(1, char::len_utf8);
+                            pos += ch_len;
+                            cost = cost.saturating_add(ch_len);
+                        }
+                    }
+                }
+            } else if rest.starts_with('&') {
+                let (reference_cost, next) =
+                    self.account_reference_cost(text, pos, depth, visiting, cache)?;
+                cost = cost.saturating_add(reference_cost);
+                pos = next;
+            } else {
+                let next = rest.find(['<', '&']).map_or(text.len(), |off| pos + off);
+                cost = cost.saturating_add(next - pos);
+                pos = next;
+            }
+            if self.expansion_bytes.saturating_add(cost) > self.max_expansion_bytes {
+                return Err(self.err("entity expansion limit exceeded"));
+            }
         }
-        cost = cost.saturating_add(text.len() - pos);
         Ok(cost)
-    }
-
-    fn expansion_cost_text(&self, text: &str, depth: usize) -> Result<usize, XmlError> {
-        self.expansion_cost_text_impl(text, depth, &mut Vec::new(), &mut HashMap::new())
     }
 
     fn account_entity_expansion(&mut self, name: &str) -> Result<(), XmlError> {
@@ -1106,16 +1270,17 @@ impl<'a> XmlParser<'a> {
         let replacement = self
             .entities
             .get(name)
-            .ok_or_else(|| self.err(format!("undefined entity &{name};")))?;
-        let cost = self.expansion_cost_text(replacement, 0)?;
-        self.expansion_bytes = self
-            .expansion_bytes
-            .checked_add(cost)
-            .ok_or_else(|| self.err("entity expansion limit exceeded"))?;
-        if self.expansion_bytes > self.max_expansion_bytes {
-            return Err(self.err("entity expansion limit exceeded"));
-        }
-        Ok(())
+            .ok_or_else(|| self.err(format!("undefined entity &{name};")))?
+            .clone();
+        let mut visiting = self.active_entities.clone();
+        visiting.push(name.to_owned());
+        let cost = self.expansion_cost_text_impl(
+            &replacement,
+            self.entity_depth,
+            &mut visiting,
+            &mut HashMap::new(),
+        )?;
+        self.charge_expansion_bytes(cost)
     }
 
     fn namespace_wrapper_attributes(&self) -> String {
@@ -1221,10 +1386,13 @@ impl<'a> XmlParser<'a> {
     /// flatten `<` into character data: replacement markup becomes real elements in both the
     /// event stream and the owned tree.
     fn entity_content_events(&mut self, name: &str) -> Result<Vec<XmlEvent>, XmlError> {
-        self.account_entity_expansion(name)?;
+        if self.active_entities.iter().any(|x| x == name) {
+            return Err(self.err(format!("recursive entity &{name};")));
+        }
         if self.entity_depth >= 32 {
             return Err(self.err("entity recursion limit exceeded"));
         }
+        self.account_entity_expansion(name)?;
         let replacement = self
             .entities
             .get(name)
@@ -1236,11 +1404,15 @@ impl<'a> XmlParser<'a> {
             replacement
         );
         self.entity_depth += 1;
+        self.active_entities.push(name.to_owned());
         let mut nested = XmlParser::new(&wrapper);
         nested.entities.clone_from(&self.entities);
         nested
             .parameter_entities
             .clone_from(&self.parameter_entities);
+        nested.active_entities.clone_from(&self.active_entities);
+        nested.entity_depth = self.entity_depth;
+        nested.expansion_bytes = self.expansion_bytes;
         nested.max_expansion_bytes = self.max_expansion_bytes;
         nested.entity_expansion_accounting = EntityExpansionAccounting::Preaccounted;
         let mut parse_result = Ok(());
@@ -1254,6 +1426,7 @@ impl<'a> XmlParser<'a> {
                 }
             }
         }
+        self.active_entities.pop();
         self.entity_depth = self.entity_depth.saturating_sub(1);
         let fragment = parse_result
             .map(|()| nested.document)
@@ -1330,18 +1503,27 @@ impl<'a> XmlParser<'a> {
         Ok(events)
     }
 
+    /// Spec: XML 1.0 §3.1 (WFC: No `<` in Attribute Values) and §4.6 (Predefined Entities).
     fn expand_attribute_entity(&mut self, name: &str, depth: usize) -> Result<String, XmlError> {
+        if self.active_entities.iter().any(|x| x == name) {
+            return Err(self.err(format!("recursive entity &{name};")));
+        }
+        if self.entity_depth + depth >= 32 {
+            return Err(self.err("entity recursion limit exceeded"));
+        }
         self.account_entity_expansion(name)?;
         let replacement = self
             .entities
             .get(name)
             .ok_or_else(|| self.err(format!("undefined entity &{name};")))?
             .clone();
-        let expanded = self.expand_attribute_text(&replacement, depth + 1)?;
-        if expanded.contains('<') {
+        if replacement.contains('<') {
             return Err(self.err("entity introduces < into an attribute value"));
         }
-        Ok(expanded)
+        self.active_entities.push(name.to_owned());
+        let expanded = self.expand_attribute_text(&replacement, depth + 1);
+        self.active_entities.pop();
+        expanded
     }
 
     fn expand_attribute_text(&mut self, raw: &str, depth: usize) -> Result<String, XmlError> {
@@ -1467,14 +1649,22 @@ impl<'a> XmlParser<'a> {
             .add_node(self.current_node, OutputNode::Text(data.clone()));
         Ok(XmlEvent::Cdata(data))
     }
+    /// Spec: XML 1.0 §2.6 [16] PI ::= '<?' PITarget (S (Char* - (Char* '?>' Char*)))? '?>'
     fn pi(&mut self) -> Result<XmlEvent, XmlError> {
         self.pos += 2;
         let target = self.take_name()?;
         if target.eq_ignore_ascii_case("xml") {
             return Err(self.err("reserved processing instruction target"));
         }
-        self.skip_ws();
-        let data = self.scan_until("?>", "processing instruction")?;
+        let had_ws = self.skip_ws_counted();
+        let data = if self.consume("?>") {
+            String::new()
+        } else {
+            if !had_ws {
+                return Err(self.err("missing whitespace after processing instruction target"));
+            }
+            self.scan_until("?>", "processing instruction")?
+        };
         if Self::invalid_text(&data) {
             return Err(self.err("invalid XML character in processing instruction"));
         }

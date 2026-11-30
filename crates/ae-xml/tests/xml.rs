@@ -419,3 +419,144 @@ fn general_entity_references_are_bypassed_at_entity_declaration_time() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn parameter_entity_exponential_expansion_is_bounded() {
+    let pe_bomb = r#"<!DOCTYPE r [
+        <!ENTITY % p0 "0123456789">
+        <!ENTITY % p1 "%p0;%p0;%p0;%p0;%p0;%p0;%p0;%p0;%p0;%p0;">
+        <!ENTITY % p2 "%p1;%p1;%p1;%p1;%p1;%p1;%p1;%p1;%p1;%p1;">
+        <!ENTITY % p3 "%p2;%p2;%p2;%p2;%p2;%p2;%p2;%p2;%p2;%p2;">
+        <!ENTITY % p4 "%p3;%p3;%p3;%p3;%p3;%p3;%p3;%p3;%p3;%p3;">
+        <!ENTITY % p5 "%p4;%p4;%p4;%p4;%p4;%p4;%p4;%p4;%p4;%p4;">
+    ]><r/>"#;
+    let mut parser = XmlParser::new(pe_bomb);
+    parser.set_entity_expansion_limit(100);
+    let mut error = None;
+    loop {
+        match parser.next_event() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(
+        error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("entity expansion limit")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn pi_containing_comment_markers_cannot_bypass_budget_or_recursion() {
+    let pi_mask_bomb = r#"<!DOCTYPE r [
+        <!ENTITY e0 "0123456789">
+        <!ENTITY e1 "<?p <!-- ?>&e0;&e0;&e0;&e0;&e0;&e0;&e0;&e0;&e0;&e0;<?p --> ?>">
+        <!ENTITY e2 "<?p <!-- ?>&e1;&e1;&e1;&e1;&e1;&e1;&e1;&e1;&e1;&e1;<?p --> ?>">
+        <!ENTITY e3 "<?p <!-- ?>&e2;&e2;&e2;&e2;&e2;&e2;&e2;&e2;&e2;&e2;<?p --> ?>">
+    ]><r>&e3;</r>"#;
+    let mut parser = XmlParser::new(pi_mask_bomb);
+    parser.set_entity_expansion_limit(500);
+    let mut error = None;
+    loop {
+        match parser.next_event() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(
+        error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("entity expansion limit")),
+        "{error:?}"
+    );
+
+    let pi_recursion = r#"<!DOCTYPE r [<!ENTITY a "<?p <!-- ?>&a;<?p --> ?>">]><r>&a;</r>"#;
+    let err = XmlParser::parse_document(pi_recursion).err();
+    assert!(
+        err.as_ref()
+            .is_some_and(|e| e.message.contains("recursive entity")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn missing_root_missing_whitespace_and_namespace_wellformedness_are_enforced() {
+    for bad in [
+        "",
+        "   \n\t  ",
+        "<?xml version=\"1.0\"?><!-- hi -->",
+        "<!DOCTYPE r>",
+        r#"<r a="1"b="2"/>"#,
+        r#"<r><?p"data"?></r>"#,
+        r#"<!DOCTYPE r [<?p"data"?>]><r/>"#,
+        r#"<r xmlns:a="urn:x"><c xmlns:a=""/></r>"#,
+        r#"<r xmlns:a="http://www.w3.org/2000/xmlns/"/>"#,
+        r#"<r xmlns="http://www.w3.org/2000/xmlns/"/>"#,
+        r#"<r xmlns:xmlns="urn:x"/>"#,
+        r#"<r xmlns:a="http://www.w3.org/XML/1998/namespace"/>"#,
+    ] {
+        assert!(XmlParser::parse_document(bad).is_err(), "{bad:?} accepted");
+    }
+    assert!(XmlParser::parse_document("<r><?p?></r>").is_ok());
+    assert!(XmlParser::parse_document("<r><?p data?></r>").is_ok());
+    assert!(XmlParser::parse_document(r#"<r xmlns="urn:x"><c xmlns=""/></r>"#).is_ok());
+    assert!(XmlParser::parse_document(r#"<r xml:lang="en"/>"#).is_ok());
+}
+
+#[test]
+fn predefined_lt_indirection_in_attribute_value_is_allowed() -> Result<(), String> {
+    let xml = r#"<!DOCTYPE r [<!ENTITY lt_ent "&lt;">]><r a="&lt_ent;"/>"#;
+    let doc = XmlParser::parse_document(xml).map_err(|e| e.to_string())?;
+    let root = doc.root_element().ok_or("missing root")?;
+    if doc.attribute(root, None, "a") != Some("<") {
+        return Err(format!(
+            "unexpected attribute value: {:?}",
+            doc.attribute(root, None, "a")
+        ));
+    }
+    // Literal '<' inside entity replacement text (directly or via char ref &#60;) remains illegal.
+    assert!(XmlParser::parse_document(r#"<!DOCTYPE r [<!ENTITY x "<">]><r a="&x;"/>"#).is_err());
+    assert!(
+        XmlParser::parse_document(r#"<!DOCTYPE r [<!ENTITY x "&#60;">]><r a="&x;"/>"#).is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn default_expansion_ceiling_stops_billion_laughs_and_allows_ordinary_entities()
+-> Result<(), String> {
+    let ordinary = format!(
+        "<!DOCTYPE r [<!ENTITY e '0123456789'>]><r>{}</r>",
+        "&e;".repeat(200)
+    );
+    assert!(
+        XmlParser::parse_document(&ordinary).is_ok(),
+        "ordinary entity use was rejected"
+    );
+
+    // Ten-wide, nine-deep nesting of a 10-byte seed is 10^10 bytes if materialized.
+    let mut declarations = String::from("<!ENTITY e0 '0123456789'>");
+    for index in 1..=9 {
+        let previous = index - 1;
+        let body = format!("&e{previous};").repeat(10);
+        write!(declarations, "<!ENTITY e{index} '{body}'>").map_err(|e| e.to_string())?;
+    }
+    let bomb = format!("<!DOCTYPE r [{declarations}]><r>&e9;</r>");
+    let error = XmlParser::parse_document(&bomb).err();
+    assert!(
+        error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("entity expansion limit")),
+        "{error:?}"
+    );
+    Ok(())
+}

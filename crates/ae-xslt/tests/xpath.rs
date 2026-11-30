@@ -182,3 +182,98 @@ fn unprefixed_qname_does_not_use_default_namespace() {
         "unprefixed XPath QName matched default namespace: {result:?}"
     );
 }
+
+#[test]
+fn xpath_ieee754_numbers_negative_values_and_comparisons() {
+    assert_eq!(number("(-5) + 10"), 5.0);
+    assert_eq!(number("0 - 1 - 1"), -2.0);
+    assert!(boolean("(-1) < 0"));
+    assert_eq!(number("number('-3.5')"), -3.5);
+    assert_eq!(number("number(' -.5 ')"), -0.5);
+    assert_eq!(number("number(true())"), 1.0);
+    assert_eq!(number("number(false())"), 0.0);
+    assert!(!boolean("number('a') = number('b')"));
+    assert!(boolean("number('a') != number('b')"));
+    assert!(boolean("(1 div 0) > 5"));
+    assert!(boolean("(-1 div 0) < 0"));
+    assert!(boolean("(-0) = 0"));
+    assert_eq!(string("string(-0)"), "0");
+    assert!(boolean("(/root/missing) = false()"));
+    // XPath 1.0 §4.4: round(-0.5) is negative zero, so its reciprocal is -Infinity.
+    assert_eq!(string("string(1 div round(-0.5))"), "-Infinity");
+}
+
+#[test]
+fn xpath_deep_nesting_returns_error_instead_of_stack_overflow() {
+    let parens = format!("{}1{}", "(".repeat(20_000), ")".repeat(20_000));
+    assert!(evaluate_xpath("<r/>", &parens).is_err());
+
+    let unary = format!("{}1", "-".repeat(20_000));
+    assert!(evaluate_xpath("<r/>", &unary).is_err());
+
+    let preds = format!("r{}1{}", "[".repeat(500), "]".repeat(500));
+    assert!(evaluate_xpath("<r/>", &preds).is_err());
+}
+
+#[test]
+fn step_predicates_are_per_context_node_and_filters_use_document_order() -> Result<(), String> {
+    let doc = "<a><b><x>1</x><x>2</x></b><b><x>3</x></b></a>";
+    let count = |expr: &str| -> Result<f64, String> {
+        match evaluate_xpath(doc, expr).map_err(|e| e.to_string())? {
+            XPathResult::Number(n) => Ok(n),
+            other => Err(format!("{expr}: {other:?}")),
+        }
+    };
+    let text = |expr: &str| -> Result<String, String> {
+        match evaluate_xpath(doc, expr).map_err(|e| e.to_string())? {
+            XPathResult::String(s) => Ok(s),
+            other => Err(format!("{expr}: {other:?}")),
+        }
+    };
+    // `//x[1]` is the first x child of each parent. `(//x)[1]` is the first x in the document.
+    assert_eq!(count("count(//x[1])")?, 2.0);
+    assert_eq!(count("count((//x)[1])")?, 1.0);
+    assert_eq!(text("string((//x)[2])")?, "2");
+    assert_eq!(text("string((//x[1])[2])")?, "3");
+    assert_eq!(text("string(/a/b[position()=2][1]/x)")?, "3");
+    assert_eq!(count("count(/a/b[position()=2][2])")?, 0.0);
+    Ok(())
+}
+
+#[test]
+fn namespace_nodes_and_principal_node_type_follow_xpath() -> Result<(), String> {
+    assert_eq!(
+        string("local-name(/root/namespace::*[local-name()='n'])"),
+        "n"
+    );
+    assert_eq!(string("name(/root/namespace::*[local-name()='n'])"), "n");
+    assert_eq!(
+        string("namespace-uri(/root/namespace::*[local-name()='n'])"),
+        ""
+    );
+    assert_eq!(
+        string("string(/root/namespace::*[local-name()='n'])"),
+        "urn:n"
+    );
+    assert_eq!(node_count("/root/a/attribute::*/self::*"), 0);
+    assert_eq!(node_count("/root/a/attribute::*/self::node()"), 2);
+
+    let doc = r#"<a xmlns="urn:a"><b xmlns=""/></a>"#;
+    let count = |expr: &str| -> Result<f64, String> {
+        match evaluate_xpath(doc, expr).map_err(|e| e.to_string())? {
+            XPathResult::Number(n) => Ok(n),
+            other => Err(format!("{expr}: {other:?}")),
+        }
+    };
+    // Unprefixed names do not match the default namespace, so select with `*`.
+    assert_eq!(count("count(/*/namespace::*)")?, 2.0);
+    assert_eq!(count("count(/*/*/namespace::*)")?, 1.0);
+    let default_ns = match evaluate_xpath(doc, "string(/*/namespace::*[local-name()=''])")
+        .map_err(|e| e.to_string())?
+    {
+        XPathResult::String(s) => s,
+        other => return Err(format!("{other:?}")),
+    };
+    assert_eq!(default_ns, "urn:a");
+    Ok(())
+}

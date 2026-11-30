@@ -16,9 +16,45 @@ use std::fmt::Write;
 use ae_xml::{XmlDocument, XmlNodeKind, XmlParser};
 
 mod xpath;
-use xpath::{XNode, XPathValue, evaluate_xpath_expression, string_value, xslt_pattern_matches};
+use xpath::{
+    XNode, XPathValue, evaluate_xpath_expression, evaluate_xpath_expression_at, string_value,
+    xpath_parse_number, xslt_pattern_matches,
+};
 
-/// XPath/XSLT processing error.
+/// 1-based `XPath` context position and size (`position()` and `last()`).
+#[derive(Debug, Clone, Copy)]
+struct EvalPosition {
+    position: usize,
+    size: usize,
+}
+
+impl EvalPosition {
+    const SINGLE: Self = Self {
+        position: 1,
+        size: 1,
+    };
+}
+
+/// Read-only execution context threaded through XSLT template and instruction evaluation.
+#[derive(Clone, Copy)]
+struct ExecContext<'a> {
+    doc: &'a XmlDocument,
+    node: XNode,
+    pos: EvalPosition,
+    mode: Option<&'a str>,
+    globals: &'a BTreeMap<String, Value>,
+}
+
+impl<'a> ExecContext<'a> {
+    fn with_node(self, node: XNode, pos: EvalPosition) -> Self {
+        Self { node, pos, ..self }
+    }
+    fn with_mode(self, mode: Option<&'a str>) -> Self {
+        Self { mode, ..self }
+    }
+}
+
+/// `XPath`/`XSLT` processing error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XsltError {
     pub message: String,
@@ -53,10 +89,19 @@ fn eval_xnode_expression(
     input: &str,
     doc: &XmlDocument,
     context: XNode,
+    pos: EvalPosition,
     vars: &BTreeMap<String, Value>,
     namespaces: &BTreeMap<String, String>,
 ) -> Result<Value, XsltError> {
-    evaluate_xpath_expression(doc, input, context, vars, namespaces)
+    evaluate_xpath_expression_at(
+        doc,
+        input,
+        context,
+        pos.position,
+        pos.size,
+        vars,
+        namespaces,
+    )
 }
 
 fn context_tree_node(context: XNode) -> usize {
@@ -689,6 +734,29 @@ impl Drop for RecursionGuard<'_> {
     }
 }
 
+/// Sort-key order for `data-type="number"`.
+///
+/// Spec: XSLT 1.0 §10 and `XPath` 1.0 §3.4. NaN sorts before every number. IEEE-754
+/// equality treats −0 and +0 as the same key; `total_cmp` does not.
+#[allow(clippy::float_cmp)]
+fn xpath_number_ordering(left: f64, right: f64) -> std::cmp::Ordering {
+    if left.is_nan() {
+        return if right.is_nan() {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Less
+        };
+    }
+    if right.is_nan() || left > right {
+        return std::cmp::Ordering::Greater;
+    }
+    if left == right {
+        std::cmp::Ordering::Equal
+    } else {
+        std::cmp::Ordering::Less
+    }
+}
+
 impl XsltStylesheet {
     /// Compiles a strict XML XSLT stylesheet.
     ///
@@ -717,17 +785,29 @@ impl XsltStylesheet {
                         named_templates.insert(name.to_owned(), n);
                     }
                     if let Some(m) = doc.attribute(n, None, "match") {
-                        let priority = doc
+                        let explicit_priority = doc
                             .attribute(n, None, "priority")
-                            .and_then(|x| x.parse().ok())
-                            .unwrap_or_else(|| default_pattern_priority(m));
-                        templates.push(Template {
-                            pattern: m.into(),
-                            mode: doc.attribute(n, None, "mode").map(str::to_owned),
-                            priority,
-                            node: n,
-                            order,
-                        });
+                            .and_then(|x| x.parse::<f64>().ok());
+                        let mode = doc.attribute(n, None, "mode").map(str::to_owned);
+                        // Spec: XSLT 1.0 §5.5 — a pattern containing `|` alternatives is
+                        // treated as a set of separate template rules, each with its own
+                        // default priority.
+                        let alternatives = split_pattern_union(m);
+                        for alt in alternatives {
+                            let alt = alt.trim();
+                            if alt.is_empty() {
+                                continue;
+                            }
+                            let priority = explicit_priority
+                                .unwrap_or_else(|| default_single_pattern_priority(alt));
+                            templates.push(Template {
+                                pattern: alt.to_owned(),
+                                mode: mode.clone(),
+                                priority,
+                                node: n,
+                                order,
+                            });
+                        }
                     }
                 }
                 "key" => {
@@ -836,7 +916,15 @@ impl XsltStylesheet {
                 }
             }
         }
-        let fragment = self.apply_xnode(&doc, XNode::Tree(0), None, &mut vars)?;
+        let ctx = ExecContext {
+            doc: &doc,
+            node: XNode::Tree(0),
+            pos: EvalPosition::SINGLE,
+            mode: None,
+            globals: &vars,
+        };
+        let empty_params = BTreeMap::new();
+        let fragment = self.apply_xnode(ctx, &empty_params)?;
         let result_nodes = fragment.finish_root()?;
         let body = serialize_result_tree(&result_nodes, &self.output_method);
         if self.output_method == "xml" && !self.omit_xml_declaration {
@@ -915,12 +1003,20 @@ impl XsltStylesheet {
         &self,
         doc: &XmlDocument,
         binding: usize,
-        vars: &mut BTreeMap<String, Value>,
+        vars: &BTreeMap<String, Value>,
     ) -> Result<Value, XsltError> {
         if let Some(select) = self.source.attribute(binding, None, "select") {
             eval_expression(select, doc, 0, vars, &self.namespaces)
         } else {
-            let fragment = self.child_sequence(doc, XNode::Tree(0), binding, None, vars)?;
+            let ctx = ExecContext {
+                doc,
+                node: XNode::Tree(0),
+                pos: EvalPosition::SINGLE,
+                mode: None,
+                globals: vars,
+            };
+            let mut local_vars = vars.clone();
+            let fragment = self.child_sequence(ctx, binding, &mut local_vars)?;
             Ok(Value::ResultTreeFragment(fragment))
         }
     }
@@ -974,17 +1070,15 @@ impl XsltStylesheet {
 
     fn apply_xnode(
         &self,
-        doc: &XmlDocument,
-        node: XNode,
-        mode: Option<&str>,
-        vars: &mut BTreeMap<String, Value>,
+        ctx: ExecContext<'_>,
+        passed_params: &BTreeMap<String, Value>,
     ) -> Result<ResultFragment, XsltError> {
         let mut best: Option<&Template> = None;
         for t in &self.templates {
-            if t.mode.as_deref() != mode {
+            if t.mode.as_deref() != ctx.mode {
                 continue;
             }
-            if xslt_pattern_matches(doc, node, &t.pattern, vars, &self.namespaces)?
+            if xslt_pattern_matches(ctx.doc, ctx.node, &t.pattern, ctx.globals, &self.namespaces)?
                 && best.is_none_or(|b| {
                     t.priority > b.priority
                         || (t.priority.total_cmp(&b.priority) == std::cmp::Ordering::Equal
@@ -995,25 +1089,42 @@ impl XsltStylesheet {
             }
         }
         if let Some(t) = best {
-            return self.sequence(doc, node, t.node, mode, vars);
+            return self.sequence(ctx, t.node, passed_params);
         }
         if self.depth.get() >= 64 {
             return Err(XsltError::new("XSLT template recursion limit exceeded"));
         }
         self.depth.set(self.depth.get() + 1);
         let _guard = RecursionGuard { depth: &self.depth };
-        match node {
-            XNode::Tree(index) => match doc.node_kind(index) {
+        let empty_params = BTreeMap::new();
+        match ctx.node {
+            XNode::Tree(index) => match ctx.doc.node_kind(index) {
                 Some(XmlNodeKind::Document | XmlNodeKind::Element) => {
+                    let children: Vec<usize> = ctx
+                        .doc
+                        .children(index)
+                        .iter()
+                        .copied()
+                        .filter(|c| ctx.doc.node_kind(*c) != Some(XmlNodeKind::Doctype))
+                        .collect();
+                    let total = children.len().max(1);
                     let mut out = ResultFragment::default();
-                    for child in doc.children(index) {
-                        out.append(self.apply_xnode(doc, XNode::Tree(*child), mode, vars)?);
+                    for (idx, child) in children.into_iter().enumerate() {
+                        let child_pos = EvalPosition {
+                            position: idx + 1,
+                            size: total,
+                        };
+                        out.append(self.apply_xnode(
+                            ctx.with_node(XNode::Tree(child), child_pos),
+                            &empty_params,
+                        )?);
                     }
                     Ok(out)
                 }
-                Some(XmlNodeKind::Text) => {
-                    Ok(ResultFragment::text(doc.text(index).unwrap_or(""), false))
-                }
+                Some(XmlNodeKind::Text) => Ok(ResultFragment::text(
+                    ctx.doc.text(index).unwrap_or(""),
+                    false,
+                )),
                 Some(
                     XmlNodeKind::Comment
                     | XmlNodeKind::ProcessingInstruction
@@ -1022,84 +1133,133 @@ impl XsltStylesheet {
                 | None => Ok(ResultFragment::default()),
             },
             XNode::Attribute { .. } | XNode::Namespace { .. } => {
-                Ok(ResultFragment::text(string_value(doc, node), false))
+                Ok(ResultFragment::text(string_value(ctx.doc, ctx.node), false))
             }
         }
     }
 
+    /// Evaluates a template body.
+    ///
+    /// Spec: XSLT 1.0 §11.5–§11.6 — callee variable scope starts strictly from stylesheet
+    /// globals plus explicitly passed `<xsl:with-param>` bindings (never inheriting caller
+    /// local `<xsl:variable>` bindings).
     fn sequence(
         &self,
-        doc: &XmlDocument,
-        context: XNode,
+        ctx: ExecContext<'_>,
         template_node: usize,
-        mode: Option<&str>,
-        vars: &mut BTreeMap<String, Value>,
+        passed_params: &BTreeMap<String, Value>,
     ) -> Result<ResultFragment, XsltError> {
         if self.depth.get() >= 64 {
             return Err(XsltError::new("XSLT template recursion limit exceeded"));
         }
         self.depth.set(self.depth.get() + 1);
         let _guard = RecursionGuard { depth: &self.depth };
-        let saved_vars = vars.clone();
+        let mut vars = ctx.globals.clone();
         let mut out = ResultFragment::default();
-        let mut error = None;
         for &n in self.source.children(template_node) {
-            match self.instruction(doc, context, n, mode, vars) {
-                Ok(fragment) => out.append(fragment),
-                Err(err) => {
-                    error = Some(err);
-                    break;
-                }
+            if self.source.element(n).is_some_and(|e| {
+                e.name.namespace.as_deref() == Some("http://www.w3.org/1999/XSL/Transform")
+                    && e.name.local == "param"
+            }) {
+                let name = self
+                    .source
+                    .attribute(n, None, "name")
+                    .ok_or_else(|| XsltError::new("xsl:param lacks name"))?
+                    .to_owned();
+                let value = if let Some(passed) = passed_params.get(&name) {
+                    passed.clone()
+                } else if let Some(select) = self.source.attribute(n, None, "select") {
+                    eval_xnode_expression(
+                        select,
+                        ctx.doc,
+                        ctx.node,
+                        ctx.pos,
+                        &vars,
+                        &self.namespaces,
+                    )?
+                } else {
+                    Value::ResultTreeFragment(self.child_sequence(ctx, n, &mut vars)?)
+                };
+                vars.insert(name, value);
+                continue;
             }
+            out.append(self.instruction(ctx, n, &mut vars)?);
         }
-        *vars = saved_vars;
-        if let Some(err) = error {
-            Err(err)
-        } else {
-            Ok(out)
-        }
+        Ok(out)
     }
+
+    /// Evaluates an XSLT 1.0 §7.6.2 Attribute Value Template (AVT).
+    ///
+    /// Handles `{{` and `}}` escapes anywhere in literal text and tracks quoted string
+    /// literals inside `{...}` so `}` inside `'...'` or `"..."` does not terminate the expression.
     fn eval_avt(
         &self,
         input: &str,
-        doc: &XmlDocument,
-        context: XNode,
+        ctx: ExecContext<'_>,
         vars: &BTreeMap<String, Value>,
     ) -> Result<String, XsltError> {
         let mut out = String::new();
-        let mut rest = input;
-        while let Some(p) = rest.find('{') {
-            out.push_str(&rest[..p]);
-            if rest[p..].starts_with("{{") {
+        let bytes = input.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let rest = &input[i..];
+            if rest.starts_with("{{") {
                 out.push('{');
-                rest = &rest[p + 2..];
-                continue;
+                i += 2;
+            } else if rest.starts_with("}}") {
+                out.push('}');
+                i += 2;
+            } else if rest.starts_with('}') {
+                return Err(XsltError::new("unescaped } in attribute value template"));
+            } else if rest.starts_with('{') {
+                i += 1;
+                let expr_start = i;
+                let mut quote: Option<u8> = None;
+                let mut expr_end = None;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    match (quote, b) {
+                        (None, b'\'' | b'"') => quote = Some(b),
+                        (Some(q), c) if c == q => quote = None,
+                        (None, b'}') => {
+                            expr_end = Some(i);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                let Some(end) = expr_end else {
+                    return Err(XsltError::new("unterminated attribute value template"));
+                };
+                out.push_str(
+                    &eval_xnode_expression(
+                        &input[expr_start..end],
+                        ctx.doc,
+                        ctx.node,
+                        ctx.pos,
+                        vars,
+                        &self.namespaces,
+                    )?
+                    .string(ctx.doc),
+                );
+                i = end + 1;
+            } else {
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| XsltError::new("truncated attribute value template"))?;
+                out.push(ch);
+                i += ch.len_utf8();
             }
-            let Some(e) = rest[p..].find('}') else {
-                return Err(XsltError::new("unterminated attribute value template"));
-            };
-            out.push_str(
-                &eval_xnode_expression(
-                    &rest[p + 1..p + e],
-                    doc,
-                    context,
-                    &vars.clone(),
-                    &self.namespaces,
-                )?
-                .string(doc),
-            );
-            rest = &rest[p + e + 1..];
         }
-        out.push_str(rest.replace("}}", "}").as_str());
         Ok(out)
     }
 
     fn child_sequence(
         &self,
-        doc: &XmlDocument,
-        context: XNode,
+        ctx: ExecContext<'_>,
         parent: usize,
-        mode: Option<&str>,
         vars: &mut BTreeMap<String, Value>,
     ) -> Result<ResultFragment, XsltError> {
         let saved_vars = vars.clone();
@@ -1112,7 +1272,7 @@ impl XsltStylesheet {
             }) {
                 continue;
             }
-            match self.instruction(doc, context, *c, mode, vars) {
+            match self.instruction(ctx, *c, vars) {
                 Ok(fragment) => out.append(fragment),
                 Err(err) => {
                     error = Some(err);
@@ -1130,7 +1290,7 @@ impl XsltStylesheet {
 
     fn sort_nodes(
         &self,
-        doc: &XmlDocument,
+        ctx: ExecContext<'_>,
         instruction_node: usize,
         mut nodes: Vec<XNode>,
         vars: &BTreeMap<String, Value>,
@@ -1150,13 +1310,19 @@ impl XsltStylesheet {
         if sorts.is_empty() {
             return Ok(nodes);
         }
+        let total = nodes.len().max(1);
         let mut keyed = Vec::new();
-        for node in nodes.drain(..) {
+        for (idx, node) in nodes.drain(..).enumerate() {
+            let item_pos = EvalPosition {
+                position: idx + 1,
+                size: total,
+            };
             let mut keys = Vec::new();
             for sort in &sorts {
                 let select = self.source.attribute(*sort, None, "select").unwrap_or(".");
                 let value =
-                    eval_xnode_expression(select, doc, node, vars, &self.namespaces)?.string(doc);
+                    eval_xnode_expression(select, ctx.doc, node, item_pos, vars, &self.namespaces)?
+                        .string(ctx.doc);
                 let numeric = self
                     .source
                     .attribute(*sort, None, "data-type")
@@ -1172,9 +1338,9 @@ impl XsltStylesheet {
         keyed.sort_by(|a, b| {
             for ((av, numeric, descending), (bv, _, _)) in a.0.iter().zip(b.0.iter()) {
                 let ordering = if *numeric {
-                    let an = av.trim().parse::<f64>().unwrap_or(f64::NAN);
-                    let bn = bv.trim().parse::<f64>().unwrap_or(f64::NAN);
-                    an.partial_cmp(&bn).unwrap_or(std::cmp::Ordering::Equal)
+                    let an = xpath_parse_number(av);
+                    let bn = xpath_parse_number(bv);
+                    xpath_number_ordering(an, bn)
                 } else {
                     av.cmp(bv)
                 };
@@ -1191,15 +1357,15 @@ impl XsltStylesheet {
         Ok(keyed.into_iter().map(|(_, node)| node).collect())
     }
 
+    /// Evaluates `<xsl:with-param>` children in the caller's variable scope and returns only the
+    /// explicitly passed parameter bindings.
     fn with_params(
         &self,
-        doc: &XmlDocument,
-        context: XNode,
+        ctx: ExecContext<'_>,
         instruction_node: usize,
-        mode: Option<&str>,
-        vars: &BTreeMap<String, Value>,
+        caller_vars: &BTreeMap<String, Value>,
     ) -> Result<BTreeMap<String, Value>, XsltError> {
-        let mut scoped = vars.clone();
+        let mut passed = BTreeMap::new();
         for child in self.source.children(instruction_node) {
             if !self.source.element(*child).is_some_and(|e| {
                 e.name.namespace.as_deref() == Some("http://www.w3.org/1999/XSL/Transform")
@@ -1211,19 +1377,21 @@ impl XsltStylesheet {
                 return Err(XsltError::new("xsl:with-param lacks name"));
             };
             let value = if let Some(select) = self.source.attribute(*child, None, "select") {
-                eval_xnode_expression(select, doc, context, &scoped, &self.namespaces)?
+                eval_xnode_expression(
+                    select,
+                    ctx.doc,
+                    ctx.node,
+                    ctx.pos,
+                    caller_vars,
+                    &self.namespaces,
+                )?
             } else {
-                Value::ResultTreeFragment(self.child_sequence(
-                    doc,
-                    context,
-                    *child,
-                    mode,
-                    &mut scoped,
-                )?)
+                let mut local_vars = caller_vars.clone();
+                Value::ResultTreeFragment(self.child_sequence(ctx, *child, &mut local_vars)?)
             };
-            scoped.insert(name.to_owned(), value);
+            passed.insert(name.to_owned(), value);
         }
-        Ok(scoped)
+        Ok(passed)
     }
 
     /// Resolves a namespace prefix using namespace declarations lexically in scope at a
@@ -1250,72 +1418,187 @@ impl XsltStylesheet {
         prefix.and_then(|p| self.namespaces.get(p).cloned())
     }
 
+    fn literal_element(
+        &self,
+        ctx: ExecContext<'_>,
+        n: usize,
+        vars: &mut BTreeMap<String, Value>,
+    ) -> Result<ResultFragment, XsltError> {
+        let Some(el) = self.source.element(n).cloned() else {
+            return Ok(ResultFragment::default());
+        };
+        let name = qname(el.name.prefix.as_deref(), &el.name.local);
+        let mut attributes = Vec::new();
+        for attr in &el.attributes {
+            let attr_name = qname(attr.name.prefix.as_deref(), &attr.name.local);
+            let value = self.eval_avt(&attr.value, ctx, vars)?;
+            attributes.push((attr_name, value));
+        }
+        let mut element = ResultNode::Element {
+            name,
+            namespace_declarations: el.namespace_declarations,
+            attributes,
+            children: Vec::new(),
+        };
+        self.child_sequence(ctx, n, vars)?
+            .consume_into_element(&mut element)?;
+        Ok(ResultFragment::node(element))
+    }
+
+    fn apply_templates_instruction(
+        &self,
+        ctx: ExecContext<'_>,
+        n: usize,
+        vars: &BTreeMap<String, Value>,
+    ) -> Result<ResultFragment, XsltError> {
+        let select = self.source.attribute(n, None, "select").unwrap_or("node()");
+        let nodes = if select == "node()"
+            && let XNode::Tree(index) = ctx.node
+        {
+            // `node()` from an element or the document is its non-doctype children. Attribute
+            // and namespace contexts have no children; those go through XPath.
+            ctx.doc
+                .children(index)
+                .iter()
+                .copied()
+                .filter(|child| ctx.doc.node_kind(*child) != Some(XmlNodeKind::Doctype))
+                .map(XNode::Tree)
+                .collect()
+        } else {
+            match eval_xnode_expression(select, ctx.doc, ctx.node, ctx.pos, vars, &self.namespaces)?
+            {
+                Value::Nodes(nodes) => nodes,
+                _ => Vec::new(),
+            }
+        };
+        let selected_mode = self.source.attribute(n, None, "mode");
+        let nodes = self.sort_nodes(ctx, n, nodes, vars)?;
+        let passed_params = self.with_params(ctx, n, vars)?;
+        let total = nodes.len().max(1);
+        let mut out = ResultFragment::default();
+        for (idx, node) in nodes.into_iter().enumerate() {
+            let item_pos = EvalPosition {
+                position: idx + 1,
+                size: total,
+            };
+            let child_ctx = ctx.with_node(node, item_pos).with_mode(selected_mode);
+            out.append(self.apply_xnode(child_ctx, &passed_params)?);
+        }
+        Ok(out)
+    }
+
+    fn element_instruction(
+        &self,
+        ctx: ExecContext<'_>,
+        n: usize,
+        vars: &mut BTreeMap<String, Value>,
+    ) -> Result<ResultFragment, XsltError> {
+        let name_avt = self
+            .source
+            .attribute(n, None, "name")
+            .ok_or_else(|| XsltError::new("xsl:element lacks name"))?;
+        let name = self.eval_avt(name_avt, ctx, vars)?;
+        let (prefix, _) = split_valid_qname(&name)?;
+        let namespace = if let Some(namespace_avt) = self.source.attribute(n, None, "namespace") {
+            let uri = self.eval_avt(namespace_avt, ctx, vars)?;
+            if uri.is_empty() { None } else { Some(uri) }
+        } else {
+            self.stylesheet_namespace(n, prefix)
+        };
+        if prefix.is_some() && namespace.is_none() {
+            return Err(XsltError::new(format!(
+                "xsl:element QName {name} uses an unbound namespace prefix"
+            )));
+        }
+        let mut namespace_declarations = Vec::new();
+        if let Some(uri) = namespace {
+            namespace_declarations.push((prefix.map(str::to_owned), Some(uri)));
+        }
+        let mut element = ResultNode::Element {
+            name,
+            namespace_declarations,
+            attributes: Vec::new(),
+            children: Vec::new(),
+        };
+        self.child_sequence(ctx, n, vars)?
+            .consume_into_element(&mut element)?;
+        Ok(ResultFragment::node(element))
+    }
+
+    fn copy_instruction(
+        &self,
+        ctx: ExecContext<'_>,
+        n: usize,
+        vars: &mut BTreeMap<String, Value>,
+    ) -> Result<ResultFragment, XsltError> {
+        match ctx.node {
+            XNode::Tree(index) => match ctx.doc.node_kind(index) {
+                Some(XmlNodeKind::Element) => {
+                    let current = ctx
+                        .doc
+                        .element(index)
+                        .ok_or_else(|| XsltError::new("xsl:copy element kind mismatch"))?;
+                    let mut element = ResultNode::Element {
+                        name: qname(current.name.prefix.as_deref(), &current.name.local),
+                        namespace_declarations: current.namespace_declarations.clone(),
+                        attributes: Vec::new(),
+                        children: Vec::new(),
+                    };
+                    self.child_sequence(ctx, n, vars)?
+                        .consume_into_element(&mut element)?;
+                    Ok(ResultFragment::node(element))
+                }
+                Some(XmlNodeKind::Document) => self.child_sequence(ctx, n, vars),
+                Some(
+                    XmlNodeKind::Text | XmlNodeKind::Comment | XmlNodeKind::ProcessingInstruction,
+                ) => Ok(copy_source_xnode(ctx.doc, ctx.node, false)),
+                _ => Ok(ResultFragment::default()),
+            },
+            XNode::Attribute { .. } => Ok(ResultFragment::attribute(
+                source_name(ctx.doc, ctx.node),
+                string_value(ctx.doc, ctx.node),
+            )),
+            XNode::Namespace { .. } => Ok(copy_source_xnode(ctx.doc, ctx.node, false)),
+        }
+    }
+
     fn instruction(
         &self,
-        doc: &XmlDocument,
-        context: XNode,
+        ctx: ExecContext<'_>,
         n: usize,
-        mode: Option<&str>,
         vars: &mut BTreeMap<String, Value>,
     ) -> Result<ResultFragment, XsltError> {
         if let Some(text) = self.source.text(n) {
             return Ok(ResultFragment::text(text, false));
         }
-        let Some(el) = self.source.element(n).cloned() else {
-            return Ok(ResultFragment::default());
-        };
-        let xsl = el.name.namespace.as_deref() == Some("http://www.w3.org/1999/XSL/Transform");
-        if !xsl {
-            let name = qname(el.name.prefix.as_deref(), &el.name.local);
-            let mut attributes = Vec::new();
-            for attr in &el.attributes {
-                let attr_name = qname(attr.name.prefix.as_deref(), &attr.name.local);
-                let value = self.eval_avt(&attr.value, doc, context, vars)?;
-                attributes.push((attr_name, value));
-            }
-            let mut element = ResultNode::Element {
-                name,
-                namespace_declarations: el.namespace_declarations.clone(),
-                attributes,
-                children: Vec::new(),
+        let (xsl, local) = {
+            let Some(el) = self.source.element(n) else {
+                return Ok(ResultFragment::default());
             };
-            self.child_sequence(doc, context, n, mode, vars)?
-                .consume_into_element(&mut element)?;
-            return Ok(ResultFragment::node(element));
+            (
+                el.name.namespace.as_deref() == Some("http://www.w3.org/1999/XSL/Transform"),
+                el.name.local.as_str(),
+            )
+        };
+        if !xsl {
+            return self.literal_element(ctx, n, vars);
         }
-        match el.name.local.as_str() {
-            "apply-templates" => {
-                let select = self.source.attribute(n, None, "select").unwrap_or("node()");
-                let nodes = if select == "node()" {
-                    {
-                        let tree = context_tree_node(context);
-                        doc.children(tree)
-                            .iter()
-                            .map(|child| XNode::Tree(*child))
-                            .collect()
-                    }
-                } else {
-                    match eval_xnode_expression(select, doc, context, vars, &self.namespaces)? {
-                        Value::Nodes(nodes) => nodes,
-                        _ => Vec::new(),
-                    }
-                };
-                let selected_mode = self.source.attribute(n, None, "mode");
-                let nodes = self.sort_nodes(doc, n, nodes, vars)?;
-                let mut scoped = self.with_params(doc, context, n, mode, vars)?;
-                let mut out = ResultFragment::default();
-                for node in nodes {
-                    out.append(self.apply_xnode(doc, node, selected_mode, &mut scoped)?);
-                }
-                Ok(out)
-            }
+        match local {
+            "apply-templates" => self.apply_templates_instruction(ctx, n, vars),
             "value-of" => {
                 let select = self
                     .source
                     .attribute(n, None, "select")
                     .ok_or_else(|| XsltError::new("value-of lacks select"))?;
-                let value = eval_xnode_expression(select, doc, context, vars, &self.namespaces)?
-                    .string(doc);
+                let value = eval_xnode_expression(
+                    select,
+                    ctx.doc,
+                    ctx.node,
+                    ctx.pos,
+                    vars,
+                    &self.namespaces,
+                )?
+                .string(ctx.doc);
                 let disable = self
                     .source
                     .attribute(n, None, "disable-output-escaping")
@@ -1327,23 +1610,30 @@ impl XsltStylesheet {
                     .source
                     .attribute(n, None, "select")
                     .ok_or_else(|| XsltError::new("copy-of lacks select"))?;
-                match eval_xnode_expression(select, doc, context, vars, &self.namespaces)? {
+                match eval_xnode_expression(
+                    select,
+                    ctx.doc,
+                    ctx.node,
+                    ctx.pos,
+                    vars,
+                    &self.namespaces,
+                )? {
                     Value::Nodes(nodes) => {
                         let mut out = ResultFragment::default();
                         for node in nodes {
                             if matches!(node, XNode::Attribute { .. }) {
                                 out.append(ResultFragment::attribute(
-                                    source_name(doc, node),
-                                    string_value(doc, node),
+                                    source_name(ctx.doc, node),
+                                    string_value(ctx.doc, node),
                                 ));
                             } else {
-                                out.append(copy_source_xnode(doc, node, true));
+                                out.append(copy_source_xnode(ctx.doc, node, true));
                             }
                         }
                         Ok(out)
                     }
                     Value::ResultTreeFragment(fragment) => fragment.copy_nodes(),
-                    value => Ok(ResultFragment::text(value.string(doc), false)),
+                    value => Ok(ResultFragment::text(value.string(ctx.doc), false)),
                 }
             }
             "for-each" => {
@@ -1351,15 +1641,26 @@ impl XsltStylesheet {
                     .source
                     .attribute(n, None, "select")
                     .ok_or_else(|| XsltError::new("for-each lacks select"))?;
-                let Value::Nodes(nodes) =
-                    eval_xnode_expression(select, doc, context, vars, &self.namespaces)?
+                let Value::Nodes(nodes) = eval_xnode_expression(
+                    select,
+                    ctx.doc,
+                    ctx.node,
+                    ctx.pos,
+                    vars,
+                    &self.namespaces,
+                )?
                 else {
                     return Err(XsltError::new("xsl:for-each select is not a node-set"));
                 };
-                let nodes = self.sort_nodes(doc, n, nodes, vars)?;
+                let nodes = self.sort_nodes(ctx, n, nodes, vars)?;
+                let total = nodes.len().max(1);
                 let mut out = ResultFragment::default();
-                for node in nodes {
-                    out.append(self.child_sequence(doc, node, n, mode, vars)?);
+                for (idx, node) in nodes.into_iter().enumerate() {
+                    let item_pos = EvalPosition {
+                        position: idx + 1,
+                        size: total,
+                    };
+                    out.append(self.child_sequence(ctx.with_node(node, item_pos), n, vars)?);
                 }
                 Ok(out)
             }
@@ -1368,8 +1669,10 @@ impl XsltStylesheet {
                     .source
                     .attribute(n, None, "test")
                     .ok_or_else(|| XsltError::new("if lacks test"))?;
-                if eval_xnode_expression(test, doc, context, vars, &self.namespaces)?.boolean() {
-                    self.child_sequence(doc, context, n, mode, vars)
+                if eval_xnode_expression(test, ctx.doc, ctx.node, ctx.pos, vars, &self.namespaces)?
+                    .boolean()
+                {
+                    self.child_sequence(ctx, n, vars)
                 } else {
                     Ok(ResultFragment::default())
                 }
@@ -1399,10 +1702,17 @@ impl XsltStylesheet {
                                 .source
                                 .attribute(*child, None, "test")
                                 .ok_or_else(|| XsltError::new("xsl:when lacks test"))?;
-                            if eval_xnode_expression(test, doc, context, vars, &self.namespaces)?
-                                .boolean()
+                            if eval_xnode_expression(
+                                test,
+                                ctx.doc,
+                                ctx.node,
+                                ctx.pos,
+                                vars,
+                                &self.namespaces,
+                            )?
+                            .boolean()
                             {
-                                return self.child_sequence(doc, context, *child, mode, vars);
+                                return self.child_sequence(ctx, *child, vars);
                             }
                         }
                         "otherwise" => otherwise = Some(*child),
@@ -1411,7 +1721,7 @@ impl XsltStylesheet {
                 }
                 otherwise.map_or_else(
                     || Ok(ResultFragment::default()),
-                    |child| self.child_sequence(doc, context, child, mode, vars),
+                    |child| self.child_sequence(ctx, child, vars),
                 )
             }
             "call-template" => {
@@ -1424,48 +1734,16 @@ impl XsltStylesheet {
                     .get(name)
                     .copied()
                     .ok_or_else(|| XsltError::new(format!("unknown named template {name}")))?;
-                let mut scoped = self.with_params(doc, context, n, mode, vars)?;
-                self.sequence(doc, context, template, mode, &mut scoped)
+                let passed_params = self.with_params(ctx, n, vars)?;
+                self.sequence(ctx, template, &passed_params)
             }
-            "element" => {
-                let name_avt = self
-                    .source
-                    .attribute(n, None, "name")
-                    .ok_or_else(|| XsltError::new("xsl:element lacks name"))?;
-                let name = self.eval_avt(name_avt, doc, context, vars)?;
-                let (prefix, _) = split_valid_qname(&name)?;
-                let namespace =
-                    if let Some(namespace_avt) = self.source.attribute(n, None, "namespace") {
-                        let uri = self.eval_avt(namespace_avt, doc, context, vars)?;
-                        if uri.is_empty() { None } else { Some(uri) }
-                    } else {
-                        self.stylesheet_namespace(n, prefix)
-                    };
-                if prefix.is_some() && namespace.is_none() {
-                    return Err(XsltError::new(format!(
-                        "xsl:element QName {name} uses an unbound namespace prefix"
-                    )));
-                }
-                let mut namespace_declarations = Vec::new();
-                if let Some(uri) = namespace {
-                    namespace_declarations.push((prefix.map(str::to_owned), Some(uri)));
-                }
-                let mut element = ResultNode::Element {
-                    name,
-                    namespace_declarations,
-                    attributes: Vec::new(),
-                    children: Vec::new(),
-                };
-                self.child_sequence(doc, context, n, mode, vars)?
-                    .consume_into_element(&mut element)?;
-                Ok(ResultFragment::node(element))
-            }
+            "element" => self.element_instruction(ctx, n, vars),
             "attribute" => {
                 let name_avt = self
                     .source
                     .attribute(n, None, "name")
                     .ok_or_else(|| XsltError::new("xsl:attribute lacks name"))?;
-                let name = self.eval_avt(name_avt, doc, context, vars)?;
+                let name = self.eval_avt(name_avt, ctx, vars)?;
                 let (prefix, _) = split_valid_qname(&name)?;
                 if name == "xmlns" || prefix == Some("xmlns") {
                     return Err(XsltError::new(
@@ -1477,16 +1755,12 @@ impl XsltStylesheet {
                         "xsl:attribute QName {name} uses an unbound namespace prefix"
                     )));
                 }
-                let value = self
-                    .child_sequence(doc, context, n, mode, vars)?
-                    .text_value()?;
+                let value = self.child_sequence(ctx, n, vars)?.text_value()?;
                 Ok(ResultFragment::attribute(name, value))
             }
             "message" | "sort" | "with-param" => Ok(ResultFragment::default()),
             "comment" => {
-                let text = self
-                    .child_sequence(doc, context, n, mode, vars)?
-                    .text_value()?;
+                let text = self.child_sequence(ctx, n, vars)?.text_value()?;
                 if text.contains("--") || text.ends_with('-') {
                     return Err(XsltError::new("xsl:comment generated invalid comment data"));
                 }
@@ -1497,10 +1771,8 @@ impl XsltStylesheet {
                     .source
                     .attribute(n, None, "name")
                     .ok_or_else(|| XsltError::new("xsl:processing-instruction lacks name"))?;
-                let target = self.eval_avt(name_avt, doc, context, vars)?;
-                let data = self
-                    .child_sequence(doc, context, n, mode, vars)?
-                    .text_value()?;
+                let target = self.eval_avt(name_avt, ctx, vars)?;
+                let data = self.child_sequence(ctx, n, vars)?.text_value()?;
                 if target.eq_ignore_ascii_case("xml") || data.contains("?>") {
                     return Err(XsltError::new(
                         "invalid processing-instruction target or data",
@@ -1511,56 +1783,35 @@ impl XsltStylesheet {
                     data,
                 }))
             }
-            "copy" => match context {
-                XNode::Tree(index) => match doc.node_kind(index) {
-                    Some(XmlNodeKind::Element) => {
-                        let current = doc
-                            .element(index)
-                            .ok_or_else(|| XsltError::new("xsl:copy element kind mismatch"))?;
-                        let mut element = ResultNode::Element {
-                            name: qname(current.name.prefix.as_deref(), &current.name.local),
-                            namespace_declarations: current.namespace_declarations.clone(),
-                            attributes: Vec::new(),
-                            children: Vec::new(),
-                        };
-                        self.child_sequence(doc, context, n, mode, vars)?
-                            .consume_into_element(&mut element)?;
-                        Ok(ResultFragment::node(element))
-                    }
-                    Some(XmlNodeKind::Document) => self.child_sequence(doc, context, n, mode, vars),
-                    Some(
-                        XmlNodeKind::Text
-                        | XmlNodeKind::Comment
-                        | XmlNodeKind::ProcessingInstruction,
-                    ) => Ok(copy_source_xnode(doc, context, false)),
-                    _ => Ok(ResultFragment::default()),
-                },
-                XNode::Attribute { .. } => Ok(ResultFragment::attribute(
-                    source_name(doc, context),
-                    string_value(doc, context),
-                )),
-                XNode::Namespace { .. } => Ok(copy_source_xnode(doc, context, false)),
-            },
+            "copy" => self.copy_instruction(ctx, n, vars),
             "number" => {
                 if let Some(value_select) = self.source.attribute(n, None, "value") {
-                    let value =
-                        eval_xnode_expression(value_select, doc, context, vars, &self.namespaces)?
-                            .number(doc);
+                    let value = eval_xnode_expression(
+                        value_select,
+                        ctx.doc,
+                        ctx.node,
+                        ctx.pos,
+                        vars,
+                        &self.namespaces,
+                    )?
+                    .number(ctx.doc);
                     return Ok(ResultFragment::text(
                         xpath::xpath_number_string(value),
                         false,
                     ));
                 }
                 let mut position = 1usize;
-                let tree_context = context_tree_node(context);
-                if let Some(parent) = doc.parent(tree_context)
-                    && let Some(current) = doc.element(tree_context)
+                let tree_context = context_tree_node(ctx.node);
+                if let Some(parent) = ctx.doc.parent(tree_context)
+                    && let Some(current) = ctx.doc.element(tree_context)
                 {
-                    position = doc
+                    position = ctx
+                        .doc
                         .children(parent)
                         .iter()
                         .filter(|sibling| {
-                            doc.element(**sibling)
+                            ctx.doc
+                                .element(**sibling)
                                 .is_some_and(|e| e.name == current.name)
                         })
                         .position(|x| *x == tree_context)
@@ -1568,18 +1819,25 @@ impl XsltStylesheet {
                 }
                 Ok(ResultFragment::text(position.to_string(), false))
             }
-            "fallback" => self.child_sequence(doc, context, n, mode, vars),
+            "fallback" => self.child_sequence(ctx, n, vars),
             "variable" | "param" => {
                 let name = self
                     .source
                     .attribute(n, None, "name")
                     .ok_or_else(|| XsltError::new("variable lacks name"))?
                     .to_owned();
-                if el.name.local == "variable" || !vars.contains_key(&name) {
+                if local == "variable" || !vars.contains_key(&name) {
                     let value = if let Some(select) = self.source.attribute(n, None, "select") {
-                        eval_xnode_expression(select, doc, context, vars, &self.namespaces)?
+                        eval_xnode_expression(
+                            select,
+                            ctx.doc,
+                            ctx.node,
+                            ctx.pos,
+                            vars,
+                            &self.namespaces,
+                        )?
                     } else {
-                        Value::ResultTreeFragment(self.child_sequence(doc, context, n, mode, vars)?)
+                        Value::ResultTreeFragment(self.child_sequence(ctx, n, vars)?)
                     };
                     vars.insert(name, value);
                 }
@@ -1617,60 +1875,69 @@ fn split_pattern_union(pattern: &str) -> Vec<&str> {
     parts
 }
 
-fn final_pattern_step(pattern: &str) -> &str {
-    let mut last = 0usize;
+fn has_top_level_char(pattern: &str, needle: char) -> bool {
     let mut square = 0usize;
     let mut paren = 0usize;
     let mut quote = None;
-    for (index, ch) in pattern.char_indices() {
+    for ch in pattern.chars() {
         match (quote, ch) {
             (Some(q), c) if c == q => quote = None,
             (None, '\'' | '"') => quote = Some(ch),
-            (None, '[') => square += 1,
+            (None, '[') => {
+                if needle == '[' && square == 0 && paren == 0 {
+                    return true;
+                }
+                square += 1;
+            }
             (None, ']') => square = square.saturating_sub(1),
             (None, '(') => paren += 1,
             (None, ')') => paren = paren.saturating_sub(1),
-            (None, '/') if square == 0 && paren == 0 => last = index + 1,
+            (None, c) if c == needle && square == 0 && paren == 0 => return true,
             _ => {}
         }
     }
-    &pattern[last..]
+    false
 }
 
-/// XSLT 1.0 §5.5 default template priority.
-fn default_pattern_priority(pattern: &str) -> f64 {
-    split_pattern_union(pattern.trim())
-        .iter()
-        .map(|alternative| {
-            let alternative = alternative.trim();
-            if alternative == "/" {
-                return -0.5;
-            }
-            if alternative.contains('[') {
-                return 0.5;
-            }
-            let step = final_pattern_step(alternative).trim();
-            let step = step
-                .strip_prefix("child::")
-                .or_else(|| step.strip_prefix("attribute::"))
-                .or_else(|| step.strip_prefix('@'))
-                .unwrap_or(step);
-            if step == "*"
-                || step.ends_with(":*")
-                || matches!(
-                    step,
-                    "node()" | "text()" | "comment()" | "processing-instruction()"
-                )
-            {
-                -0.5
-            } else if step.starts_with("processing-instruction(") || split_valid_qname(step).is_ok()
-            {
-                0.0
-            } else {
-                0.5
-            }
-        })
-        .fold(f64::NEG_INFINITY, f64::max)
+/// XSLT 1.0 §5.5 default template priority for a single non-union pattern alternative.
+///
+/// - `/` -> `-0.5`
+/// - Multi-step path (`a/b`, `/a`, `//a`), predicates (`a[1]`), or `id(...)`/`key(...)` -> `0.5`
+/// - Qualified name (`a`, `p:a`, `@a`, `child::a`, `attribute::a`) or
+///   `processing-instruction('target')` -> `0.0`
+/// - Namespace wildcard (`p:*`, `@p:*`, `child::p:*`, `attribute::p:*`) -> `-0.25`
+/// - Wildcard or node-type test (`*`, `@*`, `node()`, `text()`, `comment()`,
+///   `processing-instruction()`) -> `-0.5`
+fn default_single_pattern_priority(alternative: &str) -> f64 {
+    let alternative = alternative.trim();
+    if alternative == "/" {
+        return -0.5;
+    }
+    if has_top_level_char(alternative, '/') || has_top_level_char(alternative, '[') {
+        return 0.5;
+    }
+    let step = alternative
+        .strip_prefix("child::")
+        .or_else(|| alternative.strip_prefix("attribute::"))
+        .or_else(|| alternative.strip_prefix('@'))
+        .unwrap_or(alternative)
+        .trim();
+    if step == "*"
+        || matches!(
+            step,
+            "node()" | "text()" | "comment()" | "processing-instruction()"
+        )
+    {
+        -0.5
+    } else if step.strip_suffix(":*").is_some_and(valid_ncname) {
+        -0.25
+    } else if (step.starts_with("processing-instruction(") && step.ends_with(')'))
+        || split_valid_qname(step).is_ok()
+    {
+        0.0
+    } else {
+        0.5
+    }
 }
 
 #[cfg(test)]

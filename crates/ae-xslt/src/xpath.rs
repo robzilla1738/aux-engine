@@ -63,17 +63,33 @@ impl XPathValue {
         }
     }
     /// `XPath` number conversion.
+    ///
+    /// Spec: `XPath` 1.0 §4.4 (`number()`).
     #[must_use]
     pub(crate) fn number(&self, doc: &XmlDocument) -> f64 {
-        xpath_parse_number(&self.string(doc))
+        match self {
+            Self::Number(n) => *n,
+            Self::Boolean(b) => {
+                if *b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::String(s) => xpath_parse_number(s),
+            Self::Nodes(_) | Self::ResultTreeFragment(_) => xpath_parse_number(&self.string(doc)),
+        }
     }
 }
 
-/// Format an `XPath` IEEE-754 number using `XPath` 1.0 display rules for ordinary finite values.
+/// Format an `XPath` IEEE-754 number using `XPath` 1.0 §4.2 display rules for ordinary finite values.
 #[must_use]
 pub(crate) fn xpath_number_string(n: f64) -> String {
     if n.is_nan() {
         return "NaN".into();
+    }
+    if n == 0.0 {
+        return "0".into();
     }
     if n == f64::INFINITY {
         return "Infinity".into();
@@ -95,24 +111,30 @@ fn trim_xml_whitespace(input: &str) -> &str {
     input.trim_matches(is_xml_whitespace)
 }
 
-/// Parses the `XPath` 1.0 `Number` grammar. Unlike Rust float syntax this excludes exponent
-/// notation, signs, `NaN`, and infinity literals.
-fn xpath_parse_number(input: &str) -> f64 {
+/// Parses an `XPath` 1.0 string-to-number conversion per `XPath` 1.0 §4.4: optional XML whitespace,
+/// optional leading `-`, digits with optional `.` fraction (at least one digit), and optional
+/// trailing XML whitespace. Unlike Rust float syntax this excludes `+`, exponent notation, `NaN`,
+/// and infinity literals.
+pub(crate) fn xpath_parse_number(input: &str) -> f64 {
     let input = trim_xml_whitespace(input);
     let bytes = input.as_bytes();
     let mut pos = 0usize;
+    if pos < bytes.len() && bytes[pos] == b'-' {
+        pos += 1;
+    }
+    let int_start = pos;
     while pos < bytes.len() && bytes[pos].is_ascii_digit() {
         pos += 1;
     }
-    let integer_digits = pos;
+    let integer_digits = pos - int_start;
     let mut fractional_digits = 0usize;
     if pos < bytes.len() && bytes[pos] == b'.' {
         pos += 1;
-        let start = pos;
+        let frac_start = pos;
         while pos < bytes.len() && bytes[pos].is_ascii_digit() {
             pos += 1;
         }
-        fractional_digits = pos - start;
+        fractional_digits = pos - frac_start;
     }
     if pos != input.len() || integer_digits + fractional_digits == 0 {
         return f64::NAN;
@@ -140,12 +162,18 @@ fn normalize_xml_space(input: &str) -> String {
     out
 }
 
+/// Spec: `XPath` 1.0 §4.4 `round`. Ties go toward +∞, and values in `[-0.5, 0)` become `-0.0`.
 fn xpath_round(n: f64) -> f64 {
     if n.is_nan() || !n.is_finite() {
-        n
-    } else {
-        (n + 0.5).floor()
+        return n;
     }
+    if n == 0.0 {
+        return n;
+    }
+    if (-0.5..0.0).contains(&n) {
+        return -0.0;
+    }
+    (n + 0.5).floor()
 }
 
 const IMPLICIT_XML_NAMESPACE_INDEX: usize = usize::MAX;
@@ -162,15 +190,23 @@ fn namespace_node_parts(doc: &XmlDocument, owner: usize, index: usize) -> (Optio
 }
 
 /// Runtime evaluation context.
+///
+/// `current` is the XSLT current node (XSLT 1.0 §12.4). It stays fixed while `node` changes
+/// inside predicates. For a bare `XPath` expression the two start equal.
 #[derive(Debug, Clone)]
 pub(crate) struct XPathContext<'a> {
     pub document: &'a XmlDocument,
     pub node: XNode,
+    /// XSLT current node. Not the predicate context node.
+    pub current: XNode,
     pub position: usize,
     pub size: usize,
     pub variables: &'a BTreeMap<String, XPathValue>,
     pub namespaces: &'a BTreeMap<String, String>,
 }
+
+/// Maximum recursion depth permitted for `XPath` expression parsing and evaluation.
+const MAX_XPATH_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Expr {
@@ -185,6 +221,46 @@ pub(crate) enum Expr {
         absolute: bool,
         steps: Vec<Step>,
     },
+    /// Primary expression filtered as a whole node-set, not as a per-node location step.
+    ///
+    /// Spec: `XPath` 1.0 §3.3. Proximity position is document order.
+    Filter {
+        base: Box<Expr>,
+        predicates: Vec<Expr>,
+    },
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        let take_children = |expr: &mut Self, stack: &mut Vec<Self>| match expr {
+            Self::Call(_, args) => stack.append(args),
+            Self::Unary(inner) => {
+                stack.push(std::mem::replace(inner.as_mut(), Self::Number(0.0)));
+            }
+            Self::Binary(left, _, right) => {
+                stack.push(std::mem::replace(left.as_mut(), Self::Number(0.0)));
+                stack.push(std::mem::replace(right.as_mut(), Self::Number(0.0)));
+            }
+            Self::Path { base, steps, .. } => {
+                if let Some(base) = base.take() {
+                    stack.push(*base);
+                }
+                for step in steps {
+                    stack.append(&mut step.predicates);
+                }
+            }
+            Self::Filter { base, predicates } => {
+                stack.push(std::mem::replace(base.as_mut(), Self::Number(0.0)));
+                stack.append(predicates);
+            }
+            Self::Literal(_) | Self::Number(_) | Self::Variable(_) => {}
+        };
+        take_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            take_children(&mut node, &mut stack);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,8 +493,21 @@ fn lex(input: &str) -> Result<Vec<Tok>, XsltError> {
 struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 impl Parser {
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, XsltError>,
+    ) -> Result<T, XsltError> {
+        if self.depth >= MAX_XPATH_DEPTH {
+            return Err(XsltError::new("XPath expression recursion limit exceeded"));
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
     fn peek(&self) -> &Tok {
         self.tokens.get(self.pos).unwrap_or(&Tok::End)
     }
@@ -466,80 +555,42 @@ impl Parser {
         }
         Ok(e)
     }
+    fn peek_binary_op(&self) -> Option<(u8, BinaryOp)> {
+        match self.peek() {
+            Tok::Name(n) if n == "or" => Some((1, BinaryOp::Or)),
+            Tok::Name(n) if n == "and" => Some((2, BinaryOp::And)),
+            Tok::Op("=") => Some((3, BinaryOp::Eq)),
+            Tok::Op("!=") => Some((3, BinaryOp::Ne)),
+            Tok::Op("<") => Some((4, BinaryOp::Lt)),
+            Tok::Op("<=") => Some((4, BinaryOp::Le)),
+            Tok::Op(">") => Some((4, BinaryOp::Gt)),
+            Tok::Op(">=") => Some((4, BinaryOp::Ge)),
+            Tok::Op("+") => Some((5, BinaryOp::Add)),
+            Tok::Op("-") => Some((5, BinaryOp::Sub)),
+            Tok::Star => Some((6, BinaryOp::Mul)),
+            Tok::Name(n) if n == "div" => Some((6, BinaryOp::Div)),
+            Tok::Name(n) if n == "mod" => Some((6, BinaryOp::Mod)),
+            _ => None,
+        }
+    }
     fn or_expr(&mut self) -> Result<Expr, XsltError> {
-        let mut x = self.and_expr()?;
-        while matches!(self.peek(), Tok::Name(n) if n == "or") {
-            self.next();
-            x = Expr::Binary(Box::new(x), BinaryOp::Or, Box::new(self.and_expr()?));
-        }
-        Ok(x)
+        self.binary_expr(1)
     }
-    fn and_expr(&mut self) -> Result<Expr, XsltError> {
-        let mut x = self.equality_expr()?;
-        while matches!(self.peek(), Tok::Name(n) if n == "and") {
+    fn binary_expr(&mut self, min_prec: u8) -> Result<Expr, XsltError> {
+        let mut lhs = self.unary_expr()?;
+        while let Some((prec, op)) = self.peek_binary_op() {
+            if prec < min_prec {
+                break;
+            }
             self.next();
-            x = Expr::Binary(Box::new(x), BinaryOp::And, Box::new(self.equality_expr()?));
+            let rhs = self.binary_expr(prec + 1)?;
+            lhs = Expr::Binary(Box::new(lhs), op, Box::new(rhs));
         }
-        Ok(x)
-    }
-    fn equality_expr(&mut self) -> Result<Expr, XsltError> {
-        let mut x = self.relational_expr()?;
-        loop {
-            let op = match self.peek() {
-                Tok::Op("=") => BinaryOp::Eq,
-                Tok::Op("!=") => BinaryOp::Ne,
-                _ => break,
-            };
-            self.next();
-            x = Expr::Binary(Box::new(x), op, Box::new(self.relational_expr()?));
-        }
-        Ok(x)
-    }
-    fn relational_expr(&mut self) -> Result<Expr, XsltError> {
-        let mut x = self.additive_expr()?;
-        loop {
-            let op = match self.peek() {
-                Tok::Op("<") => BinaryOp::Lt,
-                Tok::Op("<=") => BinaryOp::Le,
-                Tok::Op(">") => BinaryOp::Gt,
-                Tok::Op(">=") => BinaryOp::Ge,
-                _ => break,
-            };
-            self.next();
-            x = Expr::Binary(Box::new(x), op, Box::new(self.additive_expr()?));
-        }
-        Ok(x)
-    }
-    fn additive_expr(&mut self) -> Result<Expr, XsltError> {
-        let mut x = self.multiplicative_expr()?;
-        loop {
-            let op = match self.peek() {
-                Tok::Op("+") => BinaryOp::Add,
-                Tok::Op("-") => BinaryOp::Sub,
-                _ => break,
-            };
-            self.next();
-            x = Expr::Binary(Box::new(x), op, Box::new(self.multiplicative_expr()?));
-        }
-        Ok(x)
-    }
-    fn multiplicative_expr(&mut self) -> Result<Expr, XsltError> {
-        let mut x = self.unary_expr()?;
-        loop {
-            let op = match self.peek() {
-                Tok::Star => BinaryOp::Mul,
-                Tok::Name(n) if n == "div" => BinaryOp::Div,
-                Tok::Name(n) if n == "mod" => BinaryOp::Mod,
-                _ => break,
-            };
-            self.next();
-            x = Expr::Binary(Box::new(x), op, Box::new(self.unary_expr()?));
-        }
-        Ok(x)
+        Ok(lhs)
     }
     fn unary_expr(&mut self) -> Result<Expr, XsltError> {
         if self.eat(&Tok::Op("-")) {
-            Ok(Expr::Unary(Box::new(self.unary_expr()?)))
+            self.with_depth(|p| Ok(Expr::Unary(Box::new(p.unary_expr()?))))
         } else {
             self.union_expr()
         }
@@ -611,24 +662,21 @@ impl Parser {
     }
 
     fn filter_expr(&mut self) -> Result<Expr, XsltError> {
-        let mut base = self.primary_expr()?;
-        if matches!(self.peek(), Tok::LBracket) {
-            let mut predicates = Vec::new();
-            while self.eat(&Tok::LBracket) {
-                predicates.push(self.or_expr()?);
-                self.expect(&Tok::RBracket, "]")?;
-            }
-            base = Expr::Path {
-                base: Some(Box::new(base)),
-                absolute: false,
-                steps: vec![Step {
-                    axis: Axis::SelfAxis,
-                    test: NodeTest::NodeType(NodeTypeTest::Node, None),
-                    predicates,
-                }],
-            };
+        let base = self.primary_expr()?;
+        if !matches!(self.peek(), Tok::LBracket) {
+            return Ok(base);
         }
-        Ok(base)
+        let mut predicates = Vec::new();
+        while self.eat(&Tok::LBracket) {
+            predicates.push(self.with_depth(Self::or_expr)?);
+            self.expect(&Tok::RBracket, "]")?;
+        }
+        // Spec: XPath 1.0 §3.3. A filter applies to the whole node-set. It is not `self::node()[p]`,
+        // which would keep every node (each is position 1 on its own self axis).
+        Ok(Expr::Filter {
+            base: Box::new(base),
+            predicates,
+        })
     }
 
     fn primary_expr(&mut self) -> Result<Expr, XsltError> {
@@ -636,23 +684,26 @@ impl Parser {
             Tok::Literal(s) => Ok(Expr::Literal(s)),
             Tok::Number(n) => Ok(Expr::Number(n)),
             Tok::Dollar => Ok(Expr::Variable(self.name()?)),
-            Tok::LParen => {
-                let e = self.or_expr()?;
-                self.expect(&Tok::RParen, ")")?;
+            Tok::LParen => self.with_depth(|p| {
+                let e = p.or_expr()?;
+                p.expect(&Tok::RParen, ")")?;
                 Ok(e)
-            }
+            }),
             Tok::Name(name) if matches!(self.peek(), Tok::LParen) => {
                 self.next();
-                let mut args = Vec::new();
-                if !matches!(self.peek(), Tok::RParen) {
-                    loop {
-                        args.push(self.or_expr()?);
-                        if !self.eat(&Tok::Comma) {
-                            break;
+                let args = self.with_depth(|p| {
+                    let mut args = Vec::new();
+                    if !matches!(p.peek(), Tok::RParen) {
+                        loop {
+                            args.push(p.or_expr()?);
+                            if !p.eat(&Tok::Comma) {
+                                break;
+                            }
                         }
                     }
-                }
-                self.expect(&Tok::RParen, ")")?;
+                    p.expect(&Tok::RParen, ")")?;
+                    Ok(args)
+                })?;
                 Ok(Expr::Call(name, args))
             }
             other => Err(XsltError::new(format!(
@@ -798,7 +849,7 @@ impl Parser {
     fn finish_step(&mut self, axis: Axis, test: NodeTest) -> Result<Step, XsltError> {
         let mut predicates = Vec::new();
         while self.eat(&Tok::LBracket) {
-            predicates.push(self.or_expr()?);
+            predicates.push(self.with_depth(Self::or_expr)?);
             self.expect(&Tok::RBracket, "]")?;
         }
         Ok(Step {
@@ -814,6 +865,7 @@ pub(crate) fn parse_xpath(input: &str) -> Result<Expr, XsltError> {
     Parser {
         tokens: lex(input)?,
         pos: 0,
+        depth: 0,
     }
     .parse()
 }
@@ -985,7 +1037,13 @@ fn axis_nodes(doc: &XmlDocument, node: XNode, axis: Axis) -> Vec<XNode> {
                 let mut out = Vec::new();
                 for element in chain {
                     if let Some(e) = doc.element(element) {
-                        for (index, (prefix, _)) in e.namespace_declarations.iter().enumerate() {
+                        for (index, (prefix, uri)) in e.namespace_declarations.iter().enumerate() {
+                            // Spec: XPath 1.0 §5.4. An empty default-namespace declaration removes
+                            // the default namespace and does not create a namespace node.
+                            if prefix.is_none() && uri.is_none() {
+                                seen.insert(None);
+                                continue;
+                            }
                             if seen.insert(prefix.clone()) {
                                 out.push(XNode::Namespace {
                                     owner: element,
@@ -1068,17 +1126,32 @@ fn expanded_name_matches(
     expected_ns.is_some_and(|expected| Some(expected) == namespace)
 }
 
+/// Spec: `XPath` 1.0 §2.3. Name tests match only the axis principal node type: element on every
+/// axis except `attribute` and `namespace`.
+fn principal_node_matches(doc: &XmlDocument, node: XNode, axis: Axis) -> bool {
+    match axis {
+        Axis::Attribute => matches!(node, XNode::Attribute { .. }),
+        Axis::Namespace => matches!(node, XNode::Namespace { .. }),
+        _ => matches!(node, XNode::Tree(i) if doc.element(i).is_some()),
+    }
+}
+
 fn node_test_matches(
     doc: &XmlDocument,
     node: XNode,
     test: &NodeTest,
     namespaces: &BTreeMap<String, String>,
+    axis: Axis,
 ) -> bool {
+    let name_test = matches!(
+        test,
+        NodeTest::AnyName | NodeTest::LocalOrQName(_) | NodeTest::NamespaceWildcard(_)
+    );
+    if name_test && !principal_node_matches(doc, node, axis) {
+        return false;
+    }
     match test {
-        NodeTest::AnyName => match node {
-            XNode::Tree(i) => doc.element(i).is_some(),
-            XNode::Attribute { .. } | XNode::Namespace { .. } => true,
-        },
+        NodeTest::AnyName => true,
         NodeTest::LocalOrQName(name) => expanded_name_matches(doc, node, name, namespaces),
         NodeTest::NamespaceWildcard(prefix) => {
             let expected = namespaces.get(prefix).map(String::as_str);
@@ -1114,48 +1187,71 @@ fn node_test_matches(
     }
 }
 
-fn eval_step(
-    step: &Step,
+fn predicate_keeps(value: &XPathValue, position: usize) -> bool {
+    match value {
+        XPathValue::Number(n) => *n == (position as f64),
+        other => other.boolean(),
+    }
+}
+
+/// Spec: `XPath` 1.0 §2.4. `nodes` is already in axis order (document order for a forward axis,
+/// reverse document order for a reverse axis). Each predicate sees the node-set left by the
+/// previous predicate.
+fn filter_nodes(
+    mut nodes: Vec<XNode>,
+    predicates: &[Expr],
     ctx: &XPathContext<'_>,
-    input: Vec<XNode>,
+    depth: usize,
 ) -> Result<Vec<XNode>, XsltError> {
-    let mut selected = Vec::new();
-    for node in input {
-        for candidate in axis_nodes(ctx.document, node, step.axis) {
-            if node_test_matches(ctx.document, candidate, &step.test, ctx.namespaces) {
-                selected.push(candidate);
-            }
+    for predicate in predicates {
+        if depth + 1 >= MAX_XPATH_DEPTH {
+            return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
         }
-    }
-    let mut unique = Vec::new();
-    for node in selected {
-        if !unique.contains(&node) {
-            unique.push(node);
-        }
-    }
-    let mut selected = unique;
-    for predicate in &step.predicates {
-        let size = selected.len();
+        let size = nodes.len();
         let mut filtered = Vec::new();
-        for (index, node) in selected.iter().copied().enumerate() {
+        for (index, node) in nodes.iter().copied().enumerate() {
             let sub = XPathContext {
                 node,
                 position: index + 1,
                 size,
                 ..ctx.clone()
             };
-            let value = eval_expr(predicate, &sub)?;
-            let keep = match value {
-                XPathValue::Number(n) => {
-                    n.total_cmp(&((index + 1) as f64)) == std::cmp::Ordering::Equal
-                }
-                other => other.boolean(),
-            };
-            if keep {
+            if predicate_keeps(&eval_expr(predicate, &sub, depth + 1)?, index + 1) {
                 filtered.push(node);
             }
         }
-        selected = filtered;
+        nodes = filtered;
+    }
+    Ok(nodes)
+}
+
+fn eval_step(
+    step: &Step,
+    ctx: &XPathContext<'_>,
+    input: Vec<XNode>,
+    depth: usize,
+) -> Result<Vec<XNode>, XsltError> {
+    if depth >= MAX_XPATH_DEPTH {
+        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    }
+    // Spec: XPath 1.0 §2.1 and §2.4. Predicates apply to each context node's axis node-set
+    // before the results are unioned. `//x[1]` is therefore the first `x` child of every node,
+    // not the first `x` in the document.
+    let mut selected = Vec::new();
+    for node in input {
+        let matched = axis_nodes(ctx.document, node, step.axis)
+            .into_iter()
+            .filter(|candidate| {
+                node_test_matches(
+                    ctx.document,
+                    *candidate,
+                    &step.test,
+                    ctx.namespaces,
+                    step.axis,
+                )
+            })
+            .collect();
+        selected.extend(filter_nodes(matched, &step.predicates, ctx, depth)?);
     }
     sort_dedup(&mut selected);
     Ok(selected)
@@ -1166,11 +1262,15 @@ fn eval_path(
     absolute: bool,
     steps: &[Step],
     ctx: &XPathContext<'_>,
+    depth: usize,
 ) -> Result<XPathValue, XsltError> {
+    if depth >= MAX_XPATH_DEPTH {
+        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    }
     let mut nodes = if absolute {
         vec![XNode::Tree(0)]
     } else if let Some(base) = base {
-        match eval_expr(base, ctx)? {
+        match eval_expr(base, ctx, depth + 1)? {
             XPathValue::Nodes(nodes) => nodes,
             _ => return Err(XsltError::new("path base is not a node-set")),
         }
@@ -1178,28 +1278,31 @@ fn eval_path(
         vec![ctx.node]
     };
     for step in steps {
-        nodes = eval_step(step, ctx, nodes)?;
+        nodes = eval_step(step, ctx, nodes, depth + 1)?;
     }
     sort_dedup(&mut nodes);
     Ok(XPathValue::Nodes(nodes))
 }
 
+/// Spec: `XPath` 1.0 §3.4 (IEEE-754 numeric equality: `-0.0 = 0.0` is true, `NaN = NaN` is false).
 fn primitive_eq(left: &XPathValue, right: &XPathValue, doc: &XmlDocument) -> bool {
     match (left, right) {
         (XPathValue::Boolean(_), _) | (_, XPathValue::Boolean(_)) => {
             left.boolean() == right.boolean()
         }
         (XPathValue::Number(_), _) | (_, XPathValue::Number(_)) => {
-            left.number(doc).total_cmp(&right.number(doc)) == std::cmp::Ordering::Equal
+            left.number(doc) == right.number(doc)
         }
         _ => left.string(doc) == right.string(doc),
     }
 }
 fn compare(op: BinaryOp, left: &XPathValue, right: &XPathValue, doc: &XmlDocument) -> bool {
-    let numeric_relational = matches!(
-        op,
-        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-    );
+    // Spec: XPath 1.0 §3.4 — comparing a node-set and a boolean converts the node-set to boolean.
+    if (matches!(left, XPathValue::Nodes(_)) && matches!(right, XPathValue::Boolean(_)))
+        || (matches!(left, XPathValue::Boolean(_)) && matches!(right, XPathValue::Nodes(_)))
+    {
+        return compare_primitive(op, left, right, doc);
+    }
     if let (XPathValue::Nodes(a), XPathValue::Nodes(b)) = (left, right) {
         return a.iter().any(|x| {
             b.iter().any(|y| {
@@ -1219,7 +1322,6 @@ fn compare(op: BinaryOp, left: &XPathValue, right: &XPathValue, doc: &XmlDocumen
             .iter()
             .any(|n| compare_primitive(op, left, &XPathValue::String(string_value(doc, *n)), doc));
     }
-    let _ = numeric_relational;
     compare_primitive(op, left, right, doc)
 }
 fn compare_primitive(
@@ -1239,7 +1341,10 @@ fn compare_primitive(
     }
 }
 
-fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>) -> Result<XPathValue, XsltError> {
+fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>, depth: usize) -> Result<XPathValue, XsltError> {
+    if depth >= MAX_XPATH_DEPTH {
+        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    }
     match expr {
         Expr::Literal(s) => Ok(XPathValue::String(s.clone())),
         Expr::Number(n) => Ok(XPathValue::Number(*n)),
@@ -1249,25 +1354,36 @@ fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>) -> Result<XPathValue, XsltErro
             .cloned()
             .ok_or_else(|| XsltError::new(format!("undefined XPath variable ${name}"))),
         Expr::Unary(inner) => Ok(XPathValue::Number(
-            -eval_expr(inner, ctx)?.number(ctx.document),
+            -eval_expr(inner, ctx, depth + 1)?.number(ctx.document),
         )),
         Expr::Path {
             base,
             absolute,
             steps,
-        } => eval_path(base.as_deref(), *absolute, steps, ctx),
+        } => eval_path(base.as_deref(), *absolute, steps, ctx, depth + 1),
+        Expr::Filter { base, predicates } => {
+            let XPathValue::Nodes(mut nodes) = eval_expr(base, ctx, depth + 1)? else {
+                return Err(XsltError::new("filter expression requires a node-set"));
+            };
+            sort_dedup(&mut nodes);
+            Ok(XPathValue::Nodes(filter_nodes(
+                nodes, predicates, ctx, depth,
+            )?))
+        }
         Expr::Binary(left, op, right) => match op {
             BinaryOp::Or => Ok(XPathValue::Boolean(
-                eval_expr(left, ctx)?.boolean() || eval_expr(right, ctx)?.boolean(),
+                eval_expr(left, ctx, depth + 1)?.boolean()
+                    || eval_expr(right, ctx, depth + 1)?.boolean(),
             )),
             BinaryOp::And => Ok(XPathValue::Boolean(
-                eval_expr(left, ctx)?.boolean() && eval_expr(right, ctx)?.boolean(),
+                eval_expr(left, ctx, depth + 1)?.boolean()
+                    && eval_expr(right, ctx, depth + 1)?.boolean(),
             )),
             BinaryOp::Union => {
-                let XPathValue::Nodes(mut a) = eval_expr(left, ctx)? else {
+                let XPathValue::Nodes(mut a) = eval_expr(left, ctx, depth + 1)? else {
                     return Err(XsltError::new("union operand is not a node-set"));
                 };
-                let XPathValue::Nodes(mut b) = eval_expr(right, ctx)? else {
+                let XPathValue::Nodes(mut b) = eval_expr(right, ctx, depth + 1)? else {
                     return Err(XsltError::new("union operand is not a node-set"));
                 };
                 a.append(&mut b);
@@ -1280,13 +1396,13 @@ fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>) -> Result<XPathValue, XsltErro
             | BinaryOp::Le
             | BinaryOp::Gt
             | BinaryOp::Ge => {
-                let l = eval_expr(left, ctx)?;
-                let r = eval_expr(right, ctx)?;
+                let l = eval_expr(left, ctx, depth + 1)?;
+                let r = eval_expr(right, ctx, depth + 1)?;
                 Ok(XPathValue::Boolean(compare(*op, &l, &r, ctx.document)))
             }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                let a = eval_expr(left, ctx)?.number(ctx.document);
-                let b = eval_expr(right, ctx)?.number(ctx.document);
+                let a = eval_expr(left, ctx, depth + 1)?.number(ctx.document);
+                let b = eval_expr(right, ctx, depth + 1)?.number(ctx.document);
                 Ok(XPathValue::Number(match op {
                     BinaryOp::Add => a + b,
                     BinaryOp::Sub => a - b,
@@ -1296,7 +1412,7 @@ fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>) -> Result<XPathValue, XsltErro
                 }))
             }
         },
-        Expr::Call(name, args) => eval_function(name, args, ctx),
+        Expr::Call(name, args) => eval_function(name, args, ctx, depth + 1),
     }
 }
 
@@ -1304,10 +1420,14 @@ fn eval_function(
     name: &str,
     args: &[Expr],
     ctx: &XPathContext<'_>,
+    depth: usize,
 ) -> Result<XPathValue, XsltError> {
+    if depth >= MAX_XPATH_DEPTH {
+        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    }
     let values = args
         .iter()
-        .map(|arg| eval_expr(arg, ctx))
+        .map(|arg| eval_expr(arg, ctx, depth + 1))
         .collect::<Result<Vec<_>, _>>()?;
     let arity = |n: usize| -> Result<(), XsltError> {
         if values.len() == n {
@@ -1405,8 +1525,15 @@ fn eval_function(
                             )
                         }),
                     XNode::Namespace { owner, index } => {
-                        let (p, u) = namespace_node_parts(ctx.document, owner, index);
-                        (p, "", if u.is_empty() { None } else { Some(u) })
+                        // Spec: XPath 1.0 §4.1. A namespace node's expanded-name uses the prefix as
+                        // its local part and has an empty namespace URI. `name()` is that prefix.
+                        let prefix = namespace_node_parts(ctx.document, owner, index)
+                            .0
+                            .unwrap_or("");
+                        return match name {
+                            "namespace-uri" => String::new(),
+                            _ => prefix.to_owned(),
+                        };
                     }
                 };
                 match name {
@@ -1569,11 +1696,9 @@ fn eval_function(
             if values.len() > 1 {
                 return Err(XsltError::new("wrong arity for number()"));
             }
-            Ok(XPathValue::Number(xpath_parse_number(
-                &values.first().map_or_else(
-                    || string_value(ctx.document, ctx.node),
-                    |v| v.string(ctx.document),
-                ),
+            Ok(XPathValue::Number(values.first().map_or_else(
+                || xpath_parse_number(&string_value(ctx.document, ctx.node)),
+                |v| v.number(ctx.document),
             )))
         }
         "sum" => {
@@ -1622,8 +1747,10 @@ fn eval_function(
             Ok(XPathValue::Nodes(out))
         }
         "current" => {
+            // Spec: XSLT 1.0 §12.4. `current()` is the outermost context node, not the
+            // predicate context node.
             arity(0)?;
-            Ok(XPathValue::Nodes(vec![ctx.node]))
+            Ok(XPathValue::Nodes(vec![ctx.current]))
         }
         _ => Err(XsltError::new(format!(
             "unsupported XPath function {name}()"
@@ -1653,52 +1780,46 @@ fn pattern_axis_candidates(
     };
     axis_nodes(doc, origin, step.axis)
         .into_iter()
-        .filter(|candidate| node_test_matches(doc, *candidate, &step.test, namespaces))
+        .filter(|candidate| node_test_matches(doc, *candidate, &step.test, namespaces, step.axis))
         .collect()
 }
 
-fn step_pattern_matches(step: &Step, ctx: &XPathContext<'_>) -> Result<bool, XsltError> {
+fn step_pattern_matches(
+    step: &Step,
+    ctx: &XPathContext<'_>,
+    depth: usize,
+) -> Result<bool, XsltError> {
+    if depth >= MAX_XPATH_DEPTH {
+        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    }
     if !matches!(step.axis, Axis::Child | Axis::Attribute) {
         return Ok(false);
     }
-    let node = ctx.node;
-    if !node_test_matches(ctx.document, node, &step.test, ctx.namespaces) {
-        return Ok(false);
-    }
-    let candidates = pattern_axis_candidates(ctx.document, node, step, ctx.namespaces);
-    let position = candidates
-        .iter()
-        .position(|candidate| *candidate == node)
-        .map_or(1, |index| index + 1);
-    let size = candidates.len().max(1);
-    for predicate in &step.predicates {
-        let sub = XPathContext {
-            node,
-            position,
-            size,
-            ..ctx.clone()
-        };
-        let keep = match eval_expr(predicate, &sub)? {
-            XPathValue::Number(n) => n.total_cmp(&(position as f64)) == std::cmp::Ordering::Equal,
-            value => value.boolean(),
-        };
-        if !keep {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    // Spec: XPath 1.0 §2.4. Each predicate filters the node-set, so a later predicate sees
+    // the new proximity positions. `b[2][1]` matches the second `b`.
+    let candidates = pattern_axis_candidates(ctx.document, ctx.node, step, ctx.namespaces);
+    let filtered = filter_nodes(candidates, &step.predicates, ctx, depth)?;
+    Ok(filtered.contains(&ctx.node))
 }
 
 fn pattern_chain_matches(
     steps: &[Step],
     index: usize,
     absolute: bool,
+    required_roots: Option<&[XNode]>,
     ctx: &XPathContext<'_>,
+    depth: usize,
 ) -> Result<bool, XsltError> {
-    if !step_pattern_matches(&steps[index], ctx)? {
+    if depth >= MAX_XPATH_DEPTH {
+        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    }
+    if !step_pattern_matches(&steps[index], ctx, depth + 1)? {
         return Ok(false);
     }
     if index == 0 {
+        if let Some(roots) = required_roots {
+            return Ok(parent(ctx.document, ctx.node).is_some_and(|p| roots.contains(&p)));
+        }
         if !absolute {
             return Ok(true);
         }
@@ -1710,10 +1831,14 @@ fn pattern_chain_matches(
     let previous = &steps[index - 1];
     if is_descendant_or_self_node_step(previous) {
         if index == 1 {
-            // A leading `//` only requires the node to belong to the document tree.
+            // A leading `//` (or `id(...)/`/`key(...)//`) requires an ancestor matching the root.
             let mut current = parent(ctx.document, ctx.node);
             while let Some(node) = current {
-                if node == XNode::Tree(0) {
+                if let Some(roots) = required_roots {
+                    if roots.contains(&node) {
+                        return Ok(true);
+                    }
+                } else if node == XNode::Tree(0) {
                     return Ok(true);
                 }
                 current = parent(ctx.document, node);
@@ -1728,7 +1853,7 @@ fn pattern_chain_matches(
                 size: 1,
                 ..ctx.clone()
             };
-            if pattern_chain_matches(steps, index - 2, absolute, &sub)? {
+            if pattern_chain_matches(steps, index - 2, absolute, required_roots, &sub, depth + 1)? {
                 return Ok(true);
             }
             current = parent(ctx.document, node);
@@ -1744,13 +1869,32 @@ fn pattern_chain_matches(
         size: 1,
         ..ctx.clone()
     };
-    pattern_chain_matches(steps, index - 1, absolute, &sub)
+    pattern_chain_matches(steps, index - 1, absolute, required_roots, &sub, depth + 1)
 }
 
-fn pattern_expression_matches(expr: &Expr, ctx: &XPathContext<'_>) -> Result<bool, XsltError> {
+fn pattern_expression_matches(
+    expr: &Expr,
+    ctx: &XPathContext<'_>,
+    depth: usize,
+) -> Result<bool, XsltError> {
+    if depth >= MAX_XPATH_DEPTH {
+        return Err(XsltError::new("XPath evaluation recursion limit exceeded"));
+    }
     match expr {
         Expr::Binary(left, BinaryOp::Union, right) => {
-            Ok(pattern_expression_matches(left, ctx)? || pattern_expression_matches(right, ctx)?)
+            Ok(pattern_expression_matches(left, ctx, depth + 1)?
+                || pattern_expression_matches(right, ctx, depth + 1)?)
+        }
+        Expr::Call(name, _) if matches!(name.as_str(), "id" | "key") => {
+            let base_ctx = XPathContext {
+                node: XNode::Tree(0),
+                position: 1,
+                size: 1,
+                ..ctx.clone()
+            };
+            Ok(
+                matches!(eval_expr(expr, &base_ctx, depth + 1)?, XPathValue::Nodes(nodes) if nodes.contains(&ctx.node)),
+            )
         }
         Expr::Path {
             base,
@@ -1758,31 +1902,34 @@ fn pattern_expression_matches(expr: &Expr, ctx: &XPathContext<'_>) -> Result<boo
             steps,
         } => {
             if let Some(base) = base {
+                let base_ctx = XPathContext {
+                    node: XNode::Tree(0),
+                    position: 1,
+                    size: 1,
+                    ..ctx.clone()
+                };
+                let XPathValue::Nodes(base_nodes) = eval_expr(base, &base_ctx, depth + 1)? else {
+                    return Ok(false);
+                };
+                if base_nodes.is_empty() {
+                    return Ok(false);
+                }
                 if steps.is_empty() {
-                    let base_ctx = XPathContext {
-                        node: XNode::Tree(0),
-                        position: 1,
-                        size: 1,
-                        ..ctx.clone()
-                    };
-                    return Ok(
-                        matches!(eval_expr(base, &base_ctx)?, XPathValue::Nodes(nodes) if nodes.contains(&ctx.node)),
-                    );
+                    return Ok(base_nodes.contains(&ctx.node));
                 }
-                // Path forms rooted in id()/key() are uncommon; handle them by requiring the
-                // final step chain and then checking that some prefix node is in the base set.
-                // This covers `id('x')/child` without treating the base as a normal sibling step.
-                if !steps.is_empty()
-                    && pattern_chain_matches(steps, steps.len() - 1, *absolute, ctx)?
-                {
-                    return Ok(true);
-                }
-                return Ok(false);
+                return pattern_chain_matches(
+                    steps,
+                    steps.len() - 1,
+                    *absolute,
+                    Some(&base_nodes),
+                    ctx,
+                    depth + 1,
+                );
             }
             if steps.is_empty() {
                 return Ok(*absolute && ctx.node == XNode::Tree(0));
             }
-            pattern_chain_matches(steps, steps.len() - 1, *absolute, ctx)
+            pattern_chain_matches(steps, steps.len() - 1, *absolute, None, ctx, depth + 1)
         }
         _ => Ok(false),
     }
@@ -1803,12 +1950,13 @@ pub(crate) fn xslt_pattern_matches(
     let ctx = XPathContext {
         document: doc,
         node,
+        current: node,
         position: 1,
         size: 1,
         variables,
         namespaces,
     };
-    pattern_expression_matches(&expression, &ctx)
+    pattern_expression_matches(&expression, &ctx, 0)
 }
 
 /// Evaluates a parsed `XPath` expression.
@@ -1819,10 +1967,36 @@ pub(crate) fn evaluate_parsed(
     expr: &Expr,
     ctx: &XPathContext<'_>,
 ) -> Result<XPathValue, XsltError> {
-    eval_expr(expr, ctx)
+    eval_expr(expr, ctx, 0)
 }
 
-/// Parses and evaluates an `XPath` expression.
+/// Parses and evaluates an `XPath` expression with explicit 1-based context position and size.
+///
+/// # Errors
+/// Returns an error for syntax, type mismatches, undefined variables, or unsupported expressions.
+pub(crate) fn evaluate_xpath_expression_at(
+    doc: &XmlDocument,
+    expression: &str,
+    context_node: XNode,
+    position: usize,
+    size: usize,
+    variables: &BTreeMap<String, XPathValue>,
+    namespaces: &BTreeMap<String, String>,
+) -> Result<XPathValue, XsltError> {
+    let expr = parse_xpath(expression)?;
+    let ctx = XPathContext {
+        document: doc,
+        node: context_node,
+        current: context_node,
+        position,
+        size,
+        variables,
+        namespaces,
+    };
+    evaluate_parsed(&expr, &ctx)
+}
+
+/// Parses and evaluates an `XPath` expression at position 1 of 1.
 ///
 /// # Errors
 /// Returns an error for syntax, type mismatches, undefined variables, or unsupported expressions.
@@ -1833,14 +2007,5 @@ pub(crate) fn evaluate_xpath_expression(
     variables: &BTreeMap<String, XPathValue>,
     namespaces: &BTreeMap<String, String>,
 ) -> Result<XPathValue, XsltError> {
-    let expr = parse_xpath(expression)?;
-    let ctx = XPathContext {
-        document: doc,
-        node: context_node,
-        position: 1,
-        size: 1,
-        variables,
-        namespaces,
-    };
-    evaluate_parsed(&expr, &ctx)
+    evaluate_xpath_expression_at(doc, expression, context_node, 1, 1, variables, namespaces)
 }

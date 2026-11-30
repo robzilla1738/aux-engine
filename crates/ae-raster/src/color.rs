@@ -329,22 +329,60 @@ pub fn srgb_encode(value: f32) -> f32 {
     sign * ((1.055 * abs.powf(1.0 / 2.4)) - 0.055)
 }
 
+fn mul_row(row: [f32; 3], r: f32, g: f32, b: f32) -> f32 {
+    (row[0] * r) + (row[1] * g) + (row[2] * b)
+}
+
 fn p3_linear_to_srgb_linear(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    // Inverse of the D65 P3-to-XYZ matrix composed with linear sRGB-to-XYZ.
-    // Constants are the CSS Color 4 §4.7 conversion matrices evaluated in exact
-    // decimal form and then rounded once to binary32.
+    // Spec: CSS Color 4 `XYZ_to_lin_sRGB` × `lin_P3_to_XYZ`, each coefficient
+    // rounded once to binary32.
+    const M: [[f32; 3]; 3] = [
+        [
+            f32::from_bits(0x3f9c_cad7),
+            f32::from_bits(0xbe66_56b8),
+            0.0,
+        ],
+        [
+            f32::from_bits(0xbd2c_43ea),
+            f32::from_bits(0x3f85_621f),
+            0.0,
+        ],
+        [
+            f32::from_bits(0xbca0_def0),
+            f32::from_bits(0xbda1_0bef),
+            f32::from_bits(0x3f8c_943b),
+        ],
+    ];
     (
-        (1.224_940_2 * r) + (-0.224_940_3 * g) + (0.0 * b),
-        (-0.042_030_11 * r) + (1.042_030_1 * g) + (0.0 * b),
-        (-0.019_637_229 * r) + (-0.078_636_05 * g) + (1.098_273_4 * b),
+        mul_row(M[0], r, g, b),
+        mul_row(M[1], r, g, b),
+        mul_row(M[2], r, g, b),
     )
 }
 
 fn srgb_linear_to_p3_linear(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    // Spec: CSS Color 4 `XYZ_to_lin_P3` × `lin_sRGB_to_XYZ`, same rounding.
+    const M: [[f32; 3]; 3] = [
+        [
+            f32::from_bits(0x3f52_8cde),
+            f32::from_bits(0x3e35_cc88),
+            0.0,
+        ],
+        [
+            f32::from_bits(0x3d07_f6a4),
+            f32::from_bits(0x3f77_8096),
+            0.0,
+        ],
+        [
+            f32::from_bits(0x3c8b_f0e0),
+            f32::from_bits(0x3d94_451c),
+            f32::from_bits(0x3f69_17d6),
+        ],
+    ];
     (
-        (0.822_462_1 * r) + (0.177_538_04 * g) + (0.0 * b),
-        (0.033_194_105 * r) + (0.966_805_8 * g) + (0.0 * b),
-        (0.017_082_634 * r) + (0.072_397_55 * g) + (0.910_519_9 * b),
+        mul_row(M[0], r, g, b),
+        mul_row(M[1], r, g, b),
+        mul_row(M[2], r, g, b),
     )
 }
 
@@ -375,5 +413,33 @@ mod tests {
         assert!(srgb.r > 1.0);
         assert!(srgb.g < 0.0);
         Ok(())
+    }
+
+    #[test]
+    fn display_p3_matrices_match_css_color_4_once_rounded() {
+        let (r, g, b) = p3_linear_to_srgb_linear(1.0, 0.0, 0.0);
+        assert_eq!(
+            (r.to_bits(), g.to_bits(), b.to_bits()),
+            (0x3f9c_cad7, 0xbd2c_43ea, 0xbca0_def0)
+        );
+        let (r, g, b) = p3_linear_to_srgb_linear(0.0, 1.0, 0.0);
+        assert_eq!(
+            (r.to_bits(), g.to_bits(), b.to_bits()),
+            (0xbe66_56b8, 0x3f85_621f, 0xbda1_0bef)
+        );
+        let (r, g, b) = p3_linear_to_srgb_linear(0.0, 0.0, 1.0);
+        assert_eq!((r.to_bits(), g.to_bits(), b.to_bits()), (0, 0, 0x3f8c_943b));
+        let (r, g, b) = srgb_linear_to_p3_linear(1.0, 0.0, 0.0);
+        assert_eq!(
+            (r.to_bits(), g.to_bits(), b.to_bits()),
+            (0x3f52_8cde, 0x3d07_f6a4, 0x3c8b_f0e0)
+        );
+        let (r, g, b) = srgb_linear_to_p3_linear(0.0, 0.0, 1.0);
+        assert_eq!((r.to_bits(), g.to_bits(), b.to_bits()), (0, 0, 0x3f69_17d6));
+        let forward = p3_linear_to_srgb_linear(1.0, 0.0, 0.0);
+        let back = srgb_linear_to_p3_linear(forward.0, forward.1, forward.2);
+        assert!((back.0 - 1.0).abs() < 1.0e-6);
+        assert!(back.1.abs() < 1.0e-6);
+        assert!(back.2.abs() < 1.0e-6);
     }
 }

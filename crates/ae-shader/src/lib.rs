@@ -763,6 +763,73 @@ mod tests {
     }
 
     #[test]
+    fn spirv_std430_vec2_column_matrices_use_column_align_stride() -> Result<(), ShaderError> {
+        let source = r"
+            struct Mats {
+                m22: mat2x2<f32>,
+                m32: mat3x2<f32>,
+                m42: mat4x2<f32>,
+                cols: array<mat2x2<f32>, 2>,
+                tail: u32,
+            };
+            @group(0) @binding(0) var<storage, read> buf: Mats;
+            @group(0) @binding(1) var<storage, read_write> out: array<f32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                out[0] = buf.m22[0].x + buf.m32[1].y + buf.m42[3].x + buf.cols[1][0].y + f32(buf.tail);
+            }
+        ";
+        let words = compile_wgsl_to_spirv(source)?;
+        validate_spirv(&words).map_err(|e| {
+            ShaderError::single(ShaderDiagnostic::new(
+                DiagnosticKind::Codegen,
+                e.to_string(),
+            ))
+        })?;
+        let insts = spirv_instructions(&words);
+        let mats_id = find_spirv_named_id(&insts, *b"Mats");
+        assert_ne!(mats_id, 0, "Mats struct type ID must be present");
+        assert_eq!(
+            spirv_member_offsets(&insts, mats_id),
+            vec![(0, 0), (1, 16), (2, 40), (3, 72), (4, 104)],
+            "vec2-column matrices are align 8 / stride 8, so mat2x2 is 16 bytes and array<mat2x2, 2> is 32"
+        );
+        let matrix_strides: Vec<(u32, u32)> = insts
+            .iter()
+            .filter_map(|&(op, ops)| {
+                if op == 72 && ops.len() >= 4 && ops[0] == mats_id && ops[2] == 7 {
+                    Some((ops[1], ops[3]))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            matrix_strides,
+            vec![(0, 8), (1, 8), (2, 8), (3, 8)],
+            "MatrixStride follows AlignOf(vec2), including the array of matrices"
+        );
+        let col_major: Vec<u32> = insts
+            .iter()
+            .filter_map(|&(op, ops)| {
+                if op == 72 && ops.len() >= 3 && ops[0] == mats_id && ops[2] == 5 {
+                    Some(ops[1])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(col_major, vec![0, 1, 2, 3]);
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ops)| op == 71 && ops.len() >= 3 && ops[1] == 6 && ops[2] == 16),
+            "array<mat2x2<f32>, 2> must carry ArrayStride 16"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn msl_handles_float_mod_assign_untyped_consts_and_private_globals() -> Result<(), ShaderError>
     {
         let mod_assign = r"

@@ -1063,7 +1063,7 @@ mod tests {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn live_metal_compiles_stage_in_wrapped_vertex_inputs() -> Result<(), GpuError> {
+    fn live_metal_stage_in_vertex_pipeline_links() -> Result<(), GpuError> {
         let source = r"
             struct VertexOut {
                 @builtin(position) position: vec4<f32>,
@@ -1079,7 +1079,15 @@ mod tests {
             }
         ";
         let device = Device::new(BackendKind::Metal)?;
-        let _library = device.compile_wgsl(source)?;
+        let library = device.compile_wgsl(source)?;
+        let _pipeline = device.create_render_pipeline(
+            &library,
+            RenderEntryPoints {
+                vertex: "vs_main",
+                fragment: "fs_main",
+            },
+            PixelFormat::Rgba8Unorm,
+        )?;
         Ok(())
     }
 

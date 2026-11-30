@@ -358,6 +358,7 @@ impl MetalDevice {
             required_selector(c"setDestinationAlphaBlendFactor:")?,
             5, // MTLBlendFactorOneMinusSourceAlpha
         );
+        attach_stage_in_vertex_descriptor(descriptor.raw(), vertex.raw())?;
 
         let mut error: Id = ptr::null_mut();
         let selector = required_selector(c"newRenderPipelineStateWithDescriptor:error:")?;
@@ -752,6 +753,208 @@ fn mtl_size(size: Extent3d) -> MtlSize {
     }
 }
 
+struct PackedAttribute {
+    index: usize,
+    format: usize,
+    offset: usize,
+}
+
+struct PackedVertexLayout {
+    attributes: Vec<PackedAttribute>,
+    stride: usize,
+}
+
+fn vertex_attribute_layout(data_type: usize) -> Option<(usize, usize, usize)> {
+    // `MTLDataType` to `(MTLVertexFormat, byte size, component alignment)`.
+    // Metal requires each attribute offset to be a multiple of the component size.
+    Some(match data_type {
+        3 => (28, 4, 4),
+        4 => (29, 8, 4),
+        5 => (30, 12, 4),
+        6 => (31, 16, 4),
+        16 => (53, 2, 2),
+        17 => (25, 4, 2),
+        18 => (26, 6, 2),
+        19 => (27, 8, 2),
+        29 => (32, 4, 4),
+        30 => (33, 8, 4),
+        31 => (34, 12, 4),
+        32 => (35, 16, 4),
+        33 => (36, 4, 4),
+        34 => (37, 8, 4),
+        35 => (38, 12, 4),
+        36 => (39, 16, 4),
+        37 => (50, 2, 2),
+        38 => (16, 4, 2),
+        39 => (17, 6, 2),
+        40 => (18, 8, 2),
+        41 => (49, 2, 2),
+        42 => (13, 4, 2),
+        43 => (14, 6, 2),
+        44 => (15, 8, 2),
+        45 => (46, 1, 1),
+        46 => (4, 2, 1),
+        47 => (5, 3, 1),
+        48 => (6, 4, 1),
+        49 => (45, 1, 1),
+        50 => (1, 2, 1),
+        51 => (2, 3, 1),
+        52 => (3, 4, 1),
+        _ => return None,
+    })
+}
+
+fn pack_stage_in_attributes(reflected: &[(usize, usize)]) -> Result<PackedVertexLayout, GpuError> {
+    // Buffer 0, attribute-index order. Stride is a multiple of 4.
+    if reflected.is_empty() {
+        return Err(GpuError::PipelineCreation(
+            "Metal stage-in packing received no attributes".into(),
+        ));
+    }
+    if reflected.len() > 31 {
+        return Err(GpuError::PipelineCreation(format!(
+            "Metal vertex function has {} attributes; the limit is 31",
+            reflected.len()
+        )));
+    }
+    let mut ordered = reflected.to_vec();
+    ordered.sort_by_key(|attribute| attribute.0);
+    let mut attributes = Vec::with_capacity(ordered.len());
+    let mut cursor = 0_usize;
+    let mut previous_index = None;
+    for (index, data_type) in ordered {
+        if previous_index == Some(index) {
+            return Err(GpuError::PipelineCreation(format!(
+                "Metal vertex function repeats attribute index {index}"
+            )));
+        }
+        previous_index = Some(index);
+        if index > 30 {
+            return Err(GpuError::PipelineCreation(format!(
+                "Metal vertex attribute index {index} exceeds 30"
+            )));
+        }
+        let Some((format, size, align)) = vertex_attribute_layout(data_type) else {
+            return Err(GpuError::PipelineCreation(format!(
+                "Metal vertex attribute data type {data_type} has no vertex format"
+            )));
+        };
+        let offset = cursor.checked_next_multiple_of(align).ok_or_else(|| {
+            GpuError::PipelineCreation("Metal vertex attribute offset overflowed".into())
+        })?;
+        cursor = offset.checked_add(size).ok_or_else(|| {
+            GpuError::PipelineCreation("Metal vertex attribute size overflowed".into())
+        })?;
+        attributes.push(PackedAttribute {
+            index,
+            format,
+            offset,
+        });
+    }
+    let stride = cursor
+        .checked_next_multiple_of(4)
+        .ok_or_else(|| GpuError::PipelineCreation("Metal vertex stride overflowed".into()))?;
+    if stride == 0 {
+        return Err(GpuError::PipelineCreation(
+            "Metal vertex layout stride is zero".into(),
+        ));
+    }
+    Ok(PackedVertexLayout { attributes, stride })
+}
+
+fn attach_stage_in_vertex_descriptor(pipeline: Id, vertex_function: Id) -> Result<(), GpuError> {
+    let reflected = ffi::send_id0(vertex_function, required_selector(c"vertexAttributes")?);
+    if reflected.is_null() {
+        return Ok(());
+    }
+    let count = ffi::send_usize0(reflected, required_selector(c"count")?);
+    if count == 0 {
+        return Ok(());
+    }
+    if count > 31 {
+        return Err(GpuError::PipelineCreation(format!(
+            "Metal vertex function reported {count} attributes; the limit is 31"
+        )));
+    }
+    let object_at_index = required_selector(c"objectAtIndex:")?;
+    let attribute_index = required_selector(c"attributeIndex")?;
+    let attribute_type = required_selector(c"attributeType")?;
+    let is_active = required_selector(c"isActive")?;
+    let mut active = Vec::new();
+    for slot in 0..count {
+        let attribute = ffi::send_id1_usize(reflected, object_at_index, slot);
+        if attribute.is_null() {
+            return Err(GpuError::PipelineCreation(
+                "Metal vertexAttributes objectAtIndex: returned null".into(),
+            ));
+        }
+        // `isActive` is Objective-C `BOOL`. Only the low bit of the arm64 return
+        // register is defined for a 0/1 result.
+        if (ffi::send_usize0(attribute, is_active) & 1) == 0 {
+            continue;
+        }
+        active.push((
+            ffi::send_usize0(attribute, attribute_index),
+            ffi::send_usize0(attribute, attribute_type),
+        ));
+    }
+    if active.is_empty() {
+        return Ok(());
+    }
+    let layout = pack_stage_in_attributes(&active)?;
+    let class_object = ffi::class(c"MTLVertexDescriptor").ok_or_else(|| {
+        GpuError::DeviceCreation("Objective-C class MTLVertexDescriptor not found".into())
+    })?;
+    let vertex_descriptor = ffi::send_id0(class_object, required_selector(c"vertexDescriptor")?);
+    if vertex_descriptor.is_null() {
+        return Err(GpuError::ResourceCreation(
+            "MTLVertexDescriptor vertexDescriptor returned null".into(),
+        ));
+    }
+    let attributes = ffi::send_id0(vertex_descriptor, required_selector(c"attributes")?);
+    let layouts = ffi::send_id0(vertex_descriptor, required_selector(c"layouts")?);
+    if attributes.is_null() || layouts.is_null() {
+        return Err(GpuError::PipelineCreation(
+            "MTLVertexDescriptor attributes or layouts returned null".into(),
+        ));
+    }
+    let subscript = required_selector(c"objectAtIndexedSubscript:")?;
+    let set_format = required_selector(c"setFormat:")?;
+    let set_offset = required_selector(c"setOffset:")?;
+    let set_buffer_index = required_selector(c"setBufferIndex:")?;
+    for attribute in &layout.attributes {
+        let descriptor = ffi::send_id1_usize(attributes, subscript, attribute.index);
+        if descriptor.is_null() {
+            return Err(GpuError::PipelineCreation(format!(
+                "Metal vertex attribute {} descriptor returned null",
+                attribute.index
+            )));
+        }
+        ffi::send_void1_usize(descriptor, set_format, attribute.format);
+        ffi::send_void1_usize(descriptor, set_offset, attribute.offset);
+        ffi::send_void1_usize(descriptor, set_buffer_index, 0);
+    }
+    let buffer_layout = ffi::send_id1_usize(layouts, subscript, 0);
+    if buffer_layout.is_null() {
+        return Err(GpuError::PipelineCreation(
+            "Metal vertex buffer layout 0 returned null".into(),
+        ));
+    }
+    ffi::send_void1_usize(
+        buffer_layout,
+        required_selector(c"setStride:")?,
+        layout.stride,
+    );
+    // `MTLVertexStepFunctionPerVertex`.
+    ffi::send_void1_usize(buffer_layout, required_selector(c"setStepFunction:")?, 1);
+    ffi::send_void1_id(
+        pipeline,
+        required_selector(c"setVertexDescriptor:")?,
+        vertex_descriptor,
+    );
+    Ok(())
+}
+
 const fn metal_pixel_format(format: PixelFormat) -> usize {
     match format {
         PixelFormat::Rgba8Unorm => MTL_PIXEL_FORMAT_RGBA8_UNORM,
@@ -774,4 +977,51 @@ const fn metal_texture_usage(usage: TextureUsage) -> usize {
         bits |= 4;
     }
     bits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pack_stage_in_attributes;
+    use crate::GpuError;
+
+    #[test]
+    fn stage_in_vec2_f32_then_vec4_f32_packs_at_offsets_0_and_8() -> Result<(), GpuError> {
+        // Reflected out of order: MTLDataTypeFloat4 = 6, MTLDataTypeFloat2 = 4.
+        let layout = pack_stage_in_attributes(&[(1, 6), (0, 4)])?;
+        assert_eq!(layout.stride, 24);
+        let first = layout
+            .attributes
+            .first()
+            .ok_or_else(|| GpuError::PipelineCreation("missing packed attribute 0".into()))?;
+        assert_eq!((first.index, first.format, first.offset), (0, 29, 0));
+        let second = layout
+            .attributes
+            .get(1)
+            .ok_or_else(|| GpuError::PipelineCreation("missing packed attribute 1".into()))?;
+        assert_eq!((second.index, second.format, second.offset), (1, 31, 8));
+        Ok(())
+    }
+
+    #[test]
+    fn stage_in_half3_stride_rounds_up_to_multiple_of_4() -> Result<(), GpuError> {
+        // MTLDataTypeHalf3 = 18, MTLVertexFormatHalf3 = 26, 6 bytes.
+        let layout = pack_stage_in_attributes(&[(0, 18)])?;
+        let attribute = layout
+            .attributes
+            .first()
+            .ok_or_else(|| GpuError::PipelineCreation("missing packed half3".into()))?;
+        assert_eq!((attribute.format, attribute.offset), (26, 0));
+        assert_eq!(layout.stride, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_in_rejects_matrices_duplicate_indices_and_index_31() {
+        let matrix = pack_stage_in_attributes(&[(0, 7)]);
+        assert!(matrix.is_err(), "float2x2 is not a vertex fetch format");
+        let duplicate = pack_stage_in_attributes(&[(0, 3), (0, 3)]);
+        assert!(duplicate.is_err(), "duplicate attribute index");
+        let high = pack_stage_in_attributes(&[(31, 3)]);
+        assert!(high.is_err(), "attribute index 31 is outside 0..=30");
+    }
 }

@@ -422,9 +422,27 @@ struct VkSubmitInfo {
     p_signal_semaphores: *const c_void,
 }
 
+/// Unique `dlopen` handle. Drop closes it, including when a later symbol load fails.
+#[derive(Debug)]
+struct DlLibrary(*mut c_void);
+
+impl Drop for DlLibrary {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a live dlopen handle uniquely owned by this guard
+            // and is closed exactly once. Vulkan objects that use its symbols are
+            // dropped first by shared-owner ordering.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = dlclose(self.0);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct VulkanApi {
-    library: *mut c_void,
+    library: DlLibrary,
     create_instance: PFN_vkCreateInstance,
     destroy_instance: PFN_vkDestroyInstance,
     enumerate_physical_devices: PFN_vkEnumeratePhysicalDevices,
@@ -470,15 +488,9 @@ struct VulkanApi {
 
 impl Drop for VulkanApi {
     fn drop(&mut self) {
-        if !self.library.is_null() {
-            // SAFETY: `library` is the live dlopen handle owned uniquely by this
-            // object and all Vulkan objects using its symbols have already been
-            // dropped by shared-owner ordering.
-            #[allow(unsafe_code)]
-            unsafe {
-                let _ = dlclose(self.library);
-            }
-        }
+        // Keep the loader mapped until this struct's own teardown finishes.
+        // `DlLibrary` closes the handle when the field drops immediately after.
+        let _ = self.library.0;
     }
 }
 
@@ -505,60 +517,61 @@ impl VulkanApi {
     fn load() -> Result<Self, GpuError> {
         const RTLD_NOW: i32 = 2;
         // SAFETY: The literal is a valid NUL-terminated soname and dlopen only
-        // reads it. The returned handle is owned and later closed once.
+        // reads it. `DlLibrary` owns the handle and closes it exactly once.
         #[allow(unsafe_code)]
-        let library = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), RTLD_NOW) };
-        if library.is_null() {
+        let library = DlLibrary(unsafe { dlopen(c"libvulkan.so.1".as_ptr(), RTLD_NOW) });
+        if library.0.is_null() {
             return Err(GpuError::BackendUnavailable(
                 "libvulkan.so.1 is not installed or not loadable",
             ));
         }
+        let raw = library.0;
         Ok(Self {
             library,
-            create_instance: load_symbol(library, b"vkCreateInstance\0")?,
-            destroy_instance: load_symbol(library, b"vkDestroyInstance\0")?,
-            enumerate_physical_devices: load_symbol(library, b"vkEnumeratePhysicalDevices\0")?,
+            create_instance: load_symbol(raw, b"vkCreateInstance\0")?,
+            destroy_instance: load_symbol(raw, b"vkDestroyInstance\0")?,
+            enumerate_physical_devices: load_symbol(raw, b"vkEnumeratePhysicalDevices\0")?,
             queue_family_properties: load_symbol(
-                library,
+                raw,
                 b"vkGetPhysicalDeviceQueueFamilyProperties\0",
             )?,
-            memory_properties: load_symbol(library, b"vkGetPhysicalDeviceMemoryProperties\0")?,
-            create_device: load_symbol(library, b"vkCreateDevice\0")?,
-            destroy_device: load_symbol(library, b"vkDestroyDevice\0")?,
-            get_device_queue: load_symbol(library, b"vkGetDeviceQueue\0")?,
-            create_buffer: load_symbol(library, b"vkCreateBuffer\0")?,
-            destroy_buffer: load_symbol(library, b"vkDestroyBuffer\0")?,
-            buffer_memory_requirements: load_symbol(library, b"vkGetBufferMemoryRequirements\0")?,
-            allocate_memory: load_symbol(library, b"vkAllocateMemory\0")?,
-            free_memory: load_symbol(library, b"vkFreeMemory\0")?,
-            bind_buffer_memory: load_symbol(library, b"vkBindBufferMemory\0")?,
-            map_memory: load_symbol(library, b"vkMapMemory\0")?,
-            unmap_memory: load_symbol(library, b"vkUnmapMemory\0")?,
-            flush_memory: load_symbol(library, b"vkFlushMappedMemoryRanges\0")?,
-            invalidate_memory: load_symbol(library, b"vkInvalidateMappedMemoryRanges\0")?,
-            create_shader_module: load_symbol(library, b"vkCreateShaderModule\0")?,
-            destroy_shader_module: load_symbol(library, b"vkDestroyShaderModule\0")?,
-            create_descriptor_set_layout: load_symbol(library, b"vkCreateDescriptorSetLayout\0")?,
-            destroy_descriptor_set_layout: load_symbol(library, b"vkDestroyDescriptorSetLayout\0")?,
-            create_pipeline_layout: load_symbol(library, b"vkCreatePipelineLayout\0")?,
-            destroy_pipeline_layout: load_symbol(library, b"vkDestroyPipelineLayout\0")?,
-            create_compute_pipelines: load_symbol(library, b"vkCreateComputePipelines\0")?,
-            destroy_pipeline: load_symbol(library, b"vkDestroyPipeline\0")?,
-            create_descriptor_pool: load_symbol(library, b"vkCreateDescriptorPool\0")?,
-            destroy_descriptor_pool: load_symbol(library, b"vkDestroyDescriptorPool\0")?,
-            allocate_descriptor_sets: load_symbol(library, b"vkAllocateDescriptorSets\0")?,
-            update_descriptor_sets: load_symbol(library, b"vkUpdateDescriptorSets\0")?,
-            create_command_pool: load_symbol(library, b"vkCreateCommandPool\0")?,
-            destroy_command_pool: load_symbol(library, b"vkDestroyCommandPool\0")?,
-            allocate_command_buffers: load_symbol(library, b"vkAllocateCommandBuffers\0")?,
-            free_command_buffers: load_symbol(library, b"vkFreeCommandBuffers\0")?,
-            begin_command_buffer: load_symbol(library, b"vkBeginCommandBuffer\0")?,
-            end_command_buffer: load_symbol(library, b"vkEndCommandBuffer\0")?,
-            cmd_bind_pipeline: load_symbol(library, b"vkCmdBindPipeline\0")?,
-            cmd_bind_descriptor_sets: load_symbol(library, b"vkCmdBindDescriptorSets\0")?,
-            cmd_dispatch: load_symbol(library, b"vkCmdDispatch\0")?,
-            queue_submit: load_symbol(library, b"vkQueueSubmit\0")?,
-            queue_wait_idle: load_symbol(library, b"vkQueueWaitIdle\0")?,
+            memory_properties: load_symbol(raw, b"vkGetPhysicalDeviceMemoryProperties\0")?,
+            create_device: load_symbol(raw, b"vkCreateDevice\0")?,
+            destroy_device: load_symbol(raw, b"vkDestroyDevice\0")?,
+            get_device_queue: load_symbol(raw, b"vkGetDeviceQueue\0")?,
+            create_buffer: load_symbol(raw, b"vkCreateBuffer\0")?,
+            destroy_buffer: load_symbol(raw, b"vkDestroyBuffer\0")?,
+            buffer_memory_requirements: load_symbol(raw, b"vkGetBufferMemoryRequirements\0")?,
+            allocate_memory: load_symbol(raw, b"vkAllocateMemory\0")?,
+            free_memory: load_symbol(raw, b"vkFreeMemory\0")?,
+            bind_buffer_memory: load_symbol(raw, b"vkBindBufferMemory\0")?,
+            map_memory: load_symbol(raw, b"vkMapMemory\0")?,
+            unmap_memory: load_symbol(raw, b"vkUnmapMemory\0")?,
+            flush_memory: load_symbol(raw, b"vkFlushMappedMemoryRanges\0")?,
+            invalidate_memory: load_symbol(raw, b"vkInvalidateMappedMemoryRanges\0")?,
+            create_shader_module: load_symbol(raw, b"vkCreateShaderModule\0")?,
+            destroy_shader_module: load_symbol(raw, b"vkDestroyShaderModule\0")?,
+            create_descriptor_set_layout: load_symbol(raw, b"vkCreateDescriptorSetLayout\0")?,
+            destroy_descriptor_set_layout: load_symbol(raw, b"vkDestroyDescriptorSetLayout\0")?,
+            create_pipeline_layout: load_symbol(raw, b"vkCreatePipelineLayout\0")?,
+            destroy_pipeline_layout: load_symbol(raw, b"vkDestroyPipelineLayout\0")?,
+            create_compute_pipelines: load_symbol(raw, b"vkCreateComputePipelines\0")?,
+            destroy_pipeline: load_symbol(raw, b"vkDestroyPipeline\0")?,
+            create_descriptor_pool: load_symbol(raw, b"vkCreateDescriptorPool\0")?,
+            destroy_descriptor_pool: load_symbol(raw, b"vkDestroyDescriptorPool\0")?,
+            allocate_descriptor_sets: load_symbol(raw, b"vkAllocateDescriptorSets\0")?,
+            update_descriptor_sets: load_symbol(raw, b"vkUpdateDescriptorSets\0")?,
+            create_command_pool: load_symbol(raw, b"vkCreateCommandPool\0")?,
+            destroy_command_pool: load_symbol(raw, b"vkDestroyCommandPool\0")?,
+            allocate_command_buffers: load_symbol(raw, b"vkAllocateCommandBuffers\0")?,
+            free_command_buffers: load_symbol(raw, b"vkFreeCommandBuffers\0")?,
+            begin_command_buffer: load_symbol(raw, b"vkBeginCommandBuffer\0")?,
+            end_command_buffer: load_symbol(raw, b"vkEndCommandBuffer\0")?,
+            cmd_bind_pipeline: load_symbol(raw, b"vkCmdBindPipeline\0")?,
+            cmd_bind_descriptor_sets: load_symbol(raw, b"vkCmdBindDescriptorSets\0")?,
+            cmd_dispatch: load_symbol(raw, b"vkCmdDispatch\0")?,
+            queue_submit: load_symbol(raw, b"vkQueueSubmit\0")?,
+            queue_wait_idle: load_symbol(raw, b"vkQueueWaitIdle\0")?,
         })
     }
 }
@@ -732,12 +745,35 @@ impl VulkanDevice {
             (api.create_instance)(&raw const instance_info, ptr::null(), &raw mut instance)
         };
         check_vk(result, "vkCreateInstance")?;
+        // Own the instance before any later fallible call. Drop destroys a null
+        // device and then this instance, so an early return cannot leak it.
+        let mut shared = SharedDevice {
+            api,
+            instance,
+            device: ptr::null_mut(),
+            queue: ptr::null_mut(),
+            queue_family_index: 0,
+            memory_properties: VkPhysicalDeviceMemoryProperties {
+                type_count: 0,
+                types: [VkMemoryType {
+                    property_flags: 0,
+                    heap_index: 0,
+                }; 32],
+                heap_count: 0,
+                heaps: [VkMemoryHeap { size: 0, flags: 0 }; 16],
+            },
+        };
 
         let mut count = 0_u32;
         // SAFETY: Null output performs the required two-call count query.
         #[allow(unsafe_code)]
-        let result =
-            unsafe { (api.enumerate_physical_devices)(instance, &raw mut count, ptr::null_mut()) };
+        let result = unsafe {
+            (shared.api.enumerate_physical_devices)(
+                shared.instance,
+                &raw mut count,
+                ptr::null_mut(),
+            )
+        };
         if result != VK_SUCCESS && result != VK_INCOMPLETE {
             return Err(GpuError::DeviceCreation(format!(
                 "vkEnumeratePhysicalDevices count failed with VkResult {result}"
@@ -752,8 +788,8 @@ impl VulkanDevice {
         // SAFETY: Vector memory is writable for `count` physical-device handles.
         #[allow(unsafe_code)]
         let result = unsafe {
-            (api.enumerate_physical_devices)(
-                instance,
+            (shared.api.enumerate_physical_devices)(
+                shared.instance,
                 &raw mut count,
                 physical_devices.as_mut_ptr(),
             )
@@ -766,7 +802,11 @@ impl VulkanDevice {
             // SAFETY: Null output performs the queue-family count query.
             #[allow(unsafe_code)]
             unsafe {
-                (api.queue_family_properties)(physical, &raw mut family_count, ptr::null_mut());
+                (shared.api.queue_family_properties)(
+                    physical,
+                    &raw mut family_count,
+                    ptr::null_mut(),
+                );
             }
             let mut families = vec![
                 VkQueueFamilyProperties {
@@ -784,7 +824,7 @@ impl VulkanDevice {
             // SAFETY: `families` is writable for the exact count queried above.
             #[allow(unsafe_code)]
             unsafe {
-                (api.queue_family_properties)(
+                (shared.api.queue_family_properties)(
                     physical,
                     &raw mut family_count,
                     families.as_mut_ptr(),
@@ -835,7 +875,7 @@ impl VulkanDevice {
         // layout and `device` is a valid writable out-handle.
         #[allow(unsafe_code)]
         let result = unsafe {
-            (api.create_device)(
+            (shared.api.create_device)(
                 physical,
                 &raw const device_info,
                 ptr::null(),
@@ -843,35 +883,23 @@ impl VulkanDevice {
             )
         };
         check_vk(result, "vkCreateDevice")?;
+        shared.device = device;
+        shared.queue_family_index = queue_family_index;
         let mut queue = ptr::null_mut();
         // SAFETY: Queue zero was explicitly requested from the selected family.
         #[allow(unsafe_code)]
         unsafe {
-            (api.get_device_queue)(device, queue_family_index, 0, &raw mut queue);
+            (shared.api.get_device_queue)(shared.device, queue_family_index, 0, &raw mut queue);
         }
-        let mut memory_properties = VkPhysicalDeviceMemoryProperties {
-            type_count: 0,
-            types: [VkMemoryType {
-                property_flags: 0,
-                heap_index: 0,
-            }; 32],
-            heap_count: 0,
-            heaps: [VkMemoryHeap { size: 0, flags: 0 }; 16],
-        };
+        shared.queue = queue;
+        let memory_properties = shared.api.memory_properties;
         // SAFETY: `memory_properties` is valid writable memory of the exact type.
         #[allow(unsafe_code)]
         unsafe {
-            (api.memory_properties)(physical, &raw mut memory_properties);
+            memory_properties(physical, &raw mut shared.memory_properties);
         }
         Ok(Self {
-            shared: Rc::new(SharedDevice {
-                api,
-                instance,
-                device,
-                queue,
-                queue_family_index,
-                memory_properties,
-            }),
+            shared: Rc::new(shared),
         })
     }
 
@@ -946,12 +974,21 @@ impl VulkanDevice {
             )
         };
         check_vk(result, "vkCreateDescriptorSetLayout")?;
+        // Install each live handle before the next fallible create. Drop of a
+        // null pipeline or layout is a Vulkan no-op, so a later failure cannot
+        // leak the descriptor layout or pipeline layout.
+        let mut object = VulkanComputePipeline {
+            shared: Rc::clone(&self.shared),
+            pipeline: 0,
+            layout: 0,
+            descriptor_layout,
+        };
         let pipeline_layout_info = VkPipelineLayoutCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
             set_layout_count: 1,
-            p_set_layouts: &raw const descriptor_layout,
+            p_set_layouts: &raw const object.descriptor_layout,
             push_constant_range_count: 0,
             p_push_constant_ranges: ptr::null(),
         };
@@ -967,6 +1004,7 @@ impl VulkanDevice {
             )
         };
         check_vk(result, "vkCreatePipelineLayout")?;
+        object.layout = layout;
         let stage = VkPipelineShaderStageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             p_next: ptr::null(),
@@ -981,7 +1019,7 @@ impl VulkanDevice {
             p_next: ptr::null(),
             flags: 0,
             stage,
-            layout,
+            layout: object.layout,
             base_pipeline_handle: 0,
             base_pipeline_index: -1,
         };
@@ -1000,12 +1038,8 @@ impl VulkanDevice {
             )
         };
         check_vk(result, "vkCreateComputePipelines")?;
-        Ok(VulkanComputePipeline {
-            shared: Rc::clone(&self.shared),
-            pipeline,
-            layout,
-            descriptor_layout,
-        })
+        object.pipeline = pipeline;
+        Ok(object)
     }
 
     pub(crate) fn create_render_pipeline(
@@ -1065,6 +1099,15 @@ impl VulkanDevice {
             )
         };
         check_vk(result, "vkCreateBuffer")?;
+        // Own the buffer before memory selection, which can fail. `memory == 0`
+        // makes `vkFreeMemory` a no-op until a successful allocation is stored.
+        let mut object = VulkanBuffer {
+            shared: Rc::clone(&self.shared),
+            buffer,
+            memory: 0,
+            len,
+            coherent: false,
+        };
         let mut requirements = VkMemoryRequirements {
             size: 0,
             alignment: 0,
@@ -1075,7 +1118,7 @@ impl VulkanDevice {
         unsafe {
             (self.shared.api.buffer_memory_requirements)(
                 self.shared.device,
-                buffer,
+                object.buffer,
                 &raw mut requirements,
             );
         }
@@ -1084,9 +1127,6 @@ impl VulkanDevice {
             requirements.memory_type_bits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
         )?;
-        let coherent = (self.shared.memory_properties.types[memory_type as usize].property_flags
-            & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-            != 0;
         let allocate = VkMemoryAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             p_next: ptr::null(),
@@ -1105,19 +1145,23 @@ impl VulkanDevice {
             )
         };
         check_vk(result, "vkAllocateMemory")?;
+        object.memory = memory;
+        object.coherent = (self.shared.memory_properties.types[memory_type as usize]
+            .property_flags
+            & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+            != 0;
         // SAFETY: Buffer and allocation are live compatible handles, offset zero,
         // and the allocation size exactly satisfies the buffer requirements.
         #[allow(unsafe_code)]
-        let result =
-            unsafe { (self.shared.api.bind_buffer_memory)(self.shared.device, buffer, memory, 0) };
-        check_vk(result, "vkBindBufferMemory")?;
-        let mut object = VulkanBuffer {
-            shared: Rc::clone(&self.shared),
-            buffer,
-            memory,
-            len,
-            coherent,
+        let result = unsafe {
+            (self.shared.api.bind_buffer_memory)(
+                self.shared.device,
+                object.buffer,
+                object.memory,
+                0,
+            )
         };
+        check_vk(result, "vkBindBufferMemory")?;
         if let Some(data) = initial {
             object.write(0, data)?;
         }
@@ -1142,231 +1186,259 @@ impl VulkanDevice {
         pipeline: &VulkanComputePipeline,
         dispatch: ComputeDispatch<'_>,
     ) -> Result<(), GpuError> {
-        let pool_size = VkDescriptorPoolSize {
-            ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: 32,
-        };
-        let pool_info = VkDescriptorPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            max_sets: 1,
-            pool_size_count: 1,
-            p_pool_sizes: &raw const pool_size,
-        };
         let mut descriptor_pool = 0;
-        // SAFETY: Pool create info points to live stack data and output is valid.
-        #[allow(unsafe_code)]
-        let result = unsafe {
-            (self.shared.api.create_descriptor_pool)(
-                self.shared.device,
-                &raw const pool_info,
-                ptr::null(),
-                &raw mut descriptor_pool,
-            )
-        };
-        check_vk(result, "vkCreateDescriptorPool")?;
-        let allocate_info = VkDescriptorSetAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            descriptor_pool,
-            descriptor_set_count: 1,
-            p_set_layouts: &raw const pipeline.descriptor_layout,
-        };
-        let mut descriptor_set = 0;
-        // SAFETY: Layout and pool are live handles and set output is valid.
-        #[allow(unsafe_code)]
-        let result = unsafe {
-            (self.shared.api.allocate_descriptor_sets)(
-                self.shared.device,
-                &raw const allocate_info,
-                &raw mut descriptor_set,
-            )
-        };
-        check_vk(result, "vkAllocateDescriptorSets")?;
-
-        let mut infos = Vec::with_capacity(dispatch.bindings.len());
-        let mut writes = Vec::with_capacity(dispatch.bindings.len());
-        for binding in dispatch.bindings {
-            let crate::BufferInner::Vulkan(buffer) = &binding.buffer.inner;
-            infos.push(VkDescriptorBufferInfo {
-                buffer: buffer.buffer,
-                offset: binding.offset as u64,
-                range: (buffer.len - binding.offset) as u64,
-            });
-        }
-        for (position, binding) in dispatch.bindings.iter().enumerate() {
-            writes.push(VkWriteDescriptorSet {
-                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                p_next: ptr::null(),
-                dst_set: descriptor_set,
-                dst_binding: binding.index,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                p_image_info: ptr::null(),
-                p_buffer_info: &raw const infos[position],
-                p_texel_buffer_view: ptr::null(),
-            });
-        }
-        let write_count = u32::try_from(writes.len()).map_err(|_| {
-            GpuError::Validation("too many Vulkan descriptor writes for u32".into())
-        })?;
-        // SAFETY: `writes` and `infos` vectors remain alive for this synchronous
-        // descriptor update and each write points at its matching live buffer info.
-        #[allow(unsafe_code)]
-        unsafe {
-            (self.shared.api.update_descriptor_sets)(
-                self.shared.device,
-                write_count,
-                writes.as_ptr(),
-                0,
-                ptr::null(),
-            );
-        }
-
-        let command_pool_info = VkCommandPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-            queue_family_index: self.shared.queue_family_index,
-        };
         let mut command_pool = 0;
-        // SAFETY: Create-info is valid and output is writable.
-        #[allow(unsafe_code)]
-        let result = unsafe {
-            (self.shared.api.create_command_pool)(
-                self.shared.device,
-                &raw const command_pool_info,
-                ptr::null(),
-                &raw mut command_pool,
-            )
-        };
-        check_vk(result, "vkCreateCommandPool")?;
-        let allocate_command = VkCommandBufferAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            command_pool,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            command_buffer_count: 1,
-        };
-        let mut command_buffer = ptr::null_mut();
-        // SAFETY: Command pool is live and output points to writable handle memory.
-        #[allow(unsafe_code)]
-        let result = unsafe {
-            (self.shared.api.allocate_command_buffers)(
-                self.shared.device,
-                &raw const allocate_command,
-                &raw mut command_buffer,
-            )
-        };
-        check_vk(result, "vkAllocateCommandBuffers")?;
-        let begin = VkCommandBufferBeginInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            p_inheritance_info: ptr::null(),
-        };
-        // SAFETY: `command_buffer` is a live allocated primary command buffer.
-        #[allow(unsafe_code)]
-        let result =
-            unsafe { (self.shared.api.begin_command_buffer)(command_buffer, &raw const begin) };
-        check_vk(result, "vkBeginCommandBuffer")?;
-        // SAFETY: The pipeline was created for the compute bind point on this device.
-        #[allow(unsafe_code)]
-        unsafe {
-            (self.shared.api.cmd_bind_pipeline)(
-                command_buffer,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                pipeline.pipeline,
-            );
-        }
-        // SAFETY: Descriptor set was allocated from the matching layout and all
-        // bound buffers outlive this synchronous submission.
-        #[allow(unsafe_code)]
-        unsafe {
-            (self.shared.api.cmd_bind_descriptor_sets)(
-                command_buffer,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                pipeline.layout,
-                0,
-                1,
-                &raw const descriptor_set,
-                0,
-                ptr::null(),
-            );
-        }
-        // SAFETY: Workgroup dimensions were validated non-zero by the safe HAL.
-        #[allow(unsafe_code)]
-        unsafe {
-            (self.shared.api.cmd_dispatch)(
-                command_buffer,
-                dispatch
-                    .threads
-                    .width
-                    .div_ceil(dispatch.threads_per_workgroup.width),
-                dispatch
-                    .threads
-                    .height
-                    .div_ceil(dispatch.threads_per_workgroup.height),
-                dispatch
-                    .threads
-                    .depth
-                    .div_ceil(dispatch.threads_per_workgroup.depth),
-            );
-        }
-        // SAFETY: Command buffer is in the recording state.
-        #[allow(unsafe_code)]
-        let result = unsafe { (self.shared.api.end_command_buffer)(command_buffer) };
-        check_vk(result, "vkEndCommandBuffer")?;
-        let submit = VkSubmitInfo {
-            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            p_next: ptr::null(),
-            wait_semaphore_count: 0,
-            p_wait_semaphores: ptr::null(),
-            p_wait_dst_stage_mask: ptr::null(),
-            command_buffer_count: 1,
-            p_command_buffers: &raw const command_buffer,
-            signal_semaphore_count: 0,
-            p_signal_semaphores: ptr::null(),
-        };
-        // SAFETY: Submit info references the live command buffer for this call;
-        // `VulkanDevice` is `!Send + !Sync` so queue submission is single-threaded
-        // and non-reentrant.
-        #[allow(unsafe_code)]
-        let result =
-            unsafe { (self.shared.api.queue_submit)(self.shared.queue, 1, &raw const submit, 0) };
-        check_vk(result, "vkQueueSubmit")?;
-        // SAFETY: Waiting on the live queue is safe, externally synchronized by
-        // `!Send + !Sync` device ownership, and completes before resource destruction.
-        #[allow(unsafe_code)]
-        let result = unsafe { (self.shared.api.queue_wait_idle)(self.shared.queue) };
-        check_vk(result, "vkQueueWaitIdle")?;
-        // SAFETY: Submission completed, so the command buffer is no longer in use.
-        #[allow(unsafe_code)]
-        unsafe {
-            (self.shared.api.free_command_buffers)(
-                self.shared.device,
-                command_pool,
-                1,
-                &raw const command_buffer,
-            );
-        }
-        // SAFETY: Command pool is uniquely owned for this synchronous execution.
-        #[allow(unsafe_code)]
-        unsafe {
-            (self.shared.api.destroy_command_pool)(self.shared.device, command_pool, ptr::null());
-        }
-        // SAFETY: Descriptor pool and set are no longer used after queue idle.
-        #[allow(unsafe_code)]
-        unsafe {
-            (self.shared.api.destroy_descriptor_pool)(
-                self.shared.device,
+        let mut command_buffer: VkCommandBuffer = ptr::null_mut();
+        // `vkQueueWaitIdle` failure can leave the submission pending. Destroying
+        // those objects then is a use-after-free. Every earlier failure is idle.
+        let mut retain_after_failed_wait = false;
+        let outcome = (|| -> Result<(), GpuError> {
+            let pool_size = VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 32,
+            };
+            let pool_info = VkDescriptorPoolCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                max_sets: 1,
+                pool_size_count: 1,
+                p_pool_sizes: &raw const pool_size,
+            };
+            let mut created_descriptor_pool = 0;
+            // SAFETY: Pool create info points to live stack data and output is valid.
+            #[allow(unsafe_code)]
+            let result = unsafe {
+                (self.shared.api.create_descriptor_pool)(
+                    self.shared.device,
+                    &raw const pool_info,
+                    ptr::null(),
+                    &raw mut created_descriptor_pool,
+                )
+            };
+            check_vk(result, "vkCreateDescriptorPool")?;
+            descriptor_pool = created_descriptor_pool;
+            let allocate_info = VkDescriptorSetAllocateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                p_next: ptr::null(),
                 descriptor_pool,
-                ptr::null(),
-            );
+                descriptor_set_count: 1,
+                p_set_layouts: &raw const pipeline.descriptor_layout,
+            };
+            let mut descriptor_set = 0;
+            // SAFETY: Layout and pool are live handles and set output is valid.
+            #[allow(unsafe_code)]
+            let result = unsafe {
+                (self.shared.api.allocate_descriptor_sets)(
+                    self.shared.device,
+                    &raw const allocate_info,
+                    &raw mut descriptor_set,
+                )
+            };
+            check_vk(result, "vkAllocateDescriptorSets")?;
+
+            let mut infos = Vec::with_capacity(dispatch.bindings.len());
+            let mut writes = Vec::with_capacity(dispatch.bindings.len());
+            for binding in dispatch.bindings {
+                let crate::BufferInner::Vulkan(buffer) = &binding.buffer.inner;
+                infos.push(VkDescriptorBufferInfo {
+                    buffer: buffer.buffer,
+                    offset: binding.offset as u64,
+                    range: (buffer.len - binding.offset) as u64,
+                });
+            }
+            for (position, binding) in dispatch.bindings.iter().enumerate() {
+                writes.push(VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: descriptor_set,
+                    dst_binding: binding.index,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: &raw const infos[position],
+                    p_texel_buffer_view: ptr::null(),
+                });
+            }
+            let write_count = u32::try_from(writes.len()).map_err(|_| {
+                GpuError::Validation("too many Vulkan descriptor writes for u32".into())
+            })?;
+            // SAFETY: `writes` and `infos` vectors remain alive for this synchronous
+            // descriptor update and each write points at its matching live buffer info.
+            #[allow(unsafe_code)]
+            unsafe {
+                (self.shared.api.update_descriptor_sets)(
+                    self.shared.device,
+                    write_count,
+                    writes.as_ptr(),
+                    0,
+                    ptr::null(),
+                );
+            }
+
+            let command_pool_info = VkCommandPoolCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+                queue_family_index: self.shared.queue_family_index,
+            };
+            let mut created_command_pool = 0;
+            // SAFETY: Create-info is valid and output is writable.
+            #[allow(unsafe_code)]
+            let result = unsafe {
+                (self.shared.api.create_command_pool)(
+                    self.shared.device,
+                    &raw const command_pool_info,
+                    ptr::null(),
+                    &raw mut created_command_pool,
+                )
+            };
+            check_vk(result, "vkCreateCommandPool")?;
+            command_pool = created_command_pool;
+            let allocate_command = VkCommandBufferAllocateInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                p_next: ptr::null(),
+                command_pool,
+                level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                command_buffer_count: 1,
+            };
+            let mut created_command_buffer = ptr::null_mut();
+            // SAFETY: Command pool is live and output points to writable handle memory.
+            #[allow(unsafe_code)]
+            let result = unsafe {
+                (self.shared.api.allocate_command_buffers)(
+                    self.shared.device,
+                    &raw const allocate_command,
+                    &raw mut created_command_buffer,
+                )
+            };
+            check_vk(result, "vkAllocateCommandBuffers")?;
+            command_buffer = created_command_buffer;
+            let begin = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                p_inheritance_info: ptr::null(),
+            };
+            // SAFETY: `command_buffer` is a live allocated primary command buffer.
+            #[allow(unsafe_code)]
+            let result =
+                unsafe { (self.shared.api.begin_command_buffer)(command_buffer, &raw const begin) };
+            check_vk(result, "vkBeginCommandBuffer")?;
+            // SAFETY: The pipeline was created for the compute bind point on this device.
+            #[allow(unsafe_code)]
+            unsafe {
+                (self.shared.api.cmd_bind_pipeline)(
+                    command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipeline.pipeline,
+                );
+            }
+            // SAFETY: Descriptor set was allocated from the matching layout and all
+            // bound buffers outlive this synchronous submission.
+            #[allow(unsafe_code)]
+            unsafe {
+                (self.shared.api.cmd_bind_descriptor_sets)(
+                    command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipeline.layout,
+                    0,
+                    1,
+                    &raw const descriptor_set,
+                    0,
+                    ptr::null(),
+                );
+            }
+            // SAFETY: Workgroup dimensions were validated non-zero by the safe HAL.
+            #[allow(unsafe_code)]
+            unsafe {
+                (self.shared.api.cmd_dispatch)(
+                    command_buffer,
+                    dispatch
+                        .threads
+                        .width
+                        .div_ceil(dispatch.threads_per_workgroup.width),
+                    dispatch
+                        .threads
+                        .height
+                        .div_ceil(dispatch.threads_per_workgroup.height),
+                    dispatch
+                        .threads
+                        .depth
+                        .div_ceil(dispatch.threads_per_workgroup.depth),
+                );
+            }
+            // SAFETY: Command buffer is in the recording state.
+            #[allow(unsafe_code)]
+            let result = unsafe { (self.shared.api.end_command_buffer)(command_buffer) };
+            check_vk(result, "vkEndCommandBuffer")?;
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: ptr::null(),
+                p_wait_dst_stage_mask: ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &raw const command_buffer,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: ptr::null(),
+            };
+            // SAFETY: Submit info references the live command buffer for this call;
+            // `VulkanDevice` is `!Send + !Sync` so queue submission is single-threaded
+            // and non-reentrant.
+            #[allow(unsafe_code)]
+            let result = unsafe {
+                (self.shared.api.queue_submit)(self.shared.queue, 1, &raw const submit, 0)
+            };
+            check_vk(result, "vkQueueSubmit")?;
+            // SAFETY: Waiting on the live queue is safe, externally synchronized by
+            // `!Send + !Sync` device ownership, and completes before resource destruction.
+            #[allow(unsafe_code)]
+            let result = unsafe { (self.shared.api.queue_wait_idle)(self.shared.queue) };
+            if result != VK_SUCCESS {
+                retain_after_failed_wait = true;
+                return check_vk(result, "vkQueueWaitIdle");
+            }
+            Ok(())
+        })();
+        if !retain_after_failed_wait {
+            if !command_buffer.is_null() {
+                // SAFETY: The command buffer is not pending: either submission never
+                // started or `vkQueueWaitIdle` completed. The pool that allocated it
+                // is still alive.
+                #[allow(unsafe_code)]
+                unsafe {
+                    (self.shared.api.free_command_buffers)(
+                        self.shared.device,
+                        command_pool,
+                        1,
+                        &raw const command_buffer,
+                    );
+                }
+            }
+            // SAFETY: `VK_NULL_HANDLE` command-pool destruction is a no-op. A live
+            // pool from this call is uniquely owned and no longer executing.
+            #[allow(unsafe_code)]
+            unsafe {
+                (self.shared.api.destroy_command_pool)(
+                    self.shared.device,
+                    command_pool,
+                    ptr::null(),
+                );
+            }
+            // SAFETY: `VK_NULL_HANDLE` descriptor-pool destruction is a no-op. A live
+            // pool from this call is uniquely owned and no longer referenced.
+            #[allow(unsafe_code)]
+            unsafe {
+                (self.shared.api.destroy_descriptor_pool)(
+                    self.shared.device,
+                    descriptor_pool,
+                    ptr::null(),
+                );
+            }
         }
-        Ok(())
+        outcome
     }
 
     pub(crate) fn execute_render_pass(
@@ -1565,4 +1637,24 @@ const fn vulkan_buffer_usage(usage: BufferUsage) -> u32 {
         bits |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     }
     bits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VulkanApi;
+
+    #[test]
+    fn vulkan_loader_failure_is_contained() {
+        // Missing sonames fail before an instance exists. A soname that loads
+        // and then misses a symbol must drop `DlLibrary` on the `?` path.
+        // Either result stays inside `Result` and releases the loader handle.
+        let loaded = VulkanApi::load();
+        if let Err(err) = loaded {
+            let text = err.to_string();
+            assert!(
+                text.contains("libvulkan") || text.contains("Vulkan") || text.contains("symbol"),
+                "{text}"
+            );
+        }
+    }
 }

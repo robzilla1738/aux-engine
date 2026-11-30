@@ -141,7 +141,9 @@ const SC_STORAGE_BUFFER: u32 = 12;
 
 // Decorations
 const DEC_BLOCK: u32 = 2;
+const DEC_COL_MAJOR: u32 = 5;
 const DEC_ARRAY_STRIDE: u32 = 6;
+const DEC_MATRIX_STRIDE: u32 = 7;
 const DEC_BUILTIN: u32 = 11;
 const DEC_FLAT: u32 = 14;
 const DEC_NON_WRITABLE: u32 = 24;
@@ -657,6 +659,18 @@ impl<'a> SpirvBuilder<'a> {
                 OP_MEMBER_DECORATE,
                 &[struct_id, member_idx, DEC_OFFSET, offset],
             );
+            if let Some(stride) = matrix_column_stride(field_ty) {
+                push_inst(
+                    &mut self.annotations,
+                    OP_MEMBER_DECORATE,
+                    &[struct_id, member_idx, DEC_COL_MAJOR],
+                );
+                push_inst(
+                    &mut self.annotations,
+                    OP_MEMBER_DECORATE,
+                    &[struct_id, member_idx, DEC_MATRIX_STRIDE, stride],
+                );
+            }
             self.decorate_buffer_reachable_structs(field_ty, depth + 1);
             offset = offset.saturating_add(std430_size(field_ty, &self.struct_defs));
         }
@@ -2589,6 +2603,22 @@ const fn swizzle_index(b: u8) -> Option<u8> {
     }
 }
 
+/// WGSL §14.4.4 column stride: column `i` of `matCxR<f32>` is at `i * AlignOf(vecR)`.
+const fn std430_matrix_column_stride(rows: u8) -> u32 {
+    match rows {
+        2 => 8,
+        _ => 16,
+    }
+}
+
+fn matrix_column_stride(ty: &Type) -> Option<u32> {
+    match ty {
+        Type::Matrix { rows, .. } => Some(std430_matrix_column_stride(*rows)),
+        Type::Array { elem, .. } => matrix_column_stride(elem),
+        _ => None,
+    }
+}
+
 fn std430_align(ty: &Type, structs: &HashMap<&str, &StructDef>) -> u32 {
     std430_align_depth(ty, structs, 0)
 }
@@ -2599,7 +2629,8 @@ fn std430_align_depth(ty: &Type, structs: &HashMap<&str, &StructDef>, depth: u32
     }
     match ty {
         Type::Vector { size: 2, .. } => 8,
-        Type::Vector { size: 3 | 4, .. } | Type::Matrix { .. } => 16,
+        Type::Vector { size: 3 | 4, .. } => 16,
+        Type::Matrix { rows, .. } => std430_matrix_column_stride(*rows),
         Type::Array { elem, .. } => std430_align_depth(elem, structs, depth + 1),
         Type::Struct(name) => structs
             .get(name.as_str())
@@ -2624,7 +2655,7 @@ fn std430_size_depth(ty: &Type, structs: &HashMap<&str, &StructDef>, depth: u32)
     }
     match ty {
         Type::Vector { size, .. } => u32::from(*size) * 4,
-        Type::Matrix { cols, rows, .. } => u32::from(*cols) * align_up(u32::from(*rows) * 4, 16),
+        Type::Matrix { cols, rows, .. } => u32::from(*cols) * std430_matrix_column_stride(*rows),
         Type::Array { elem, count } => {
             let stride = align_up(
                 std430_size_depth(elem, structs, depth + 1),
@@ -2656,7 +2687,7 @@ fn key_std430_size_depth(key: &TypeKey, structs: &HashMap<&str, &StructDef>, dep
     }
     match key {
         TypeKey::Vector(sz, _) => u32::from(*sz) * 4,
-        TypeKey::Matrix(cols, rows, _) => u32::from(*cols) * align_up(u32::from(*rows) * 4, 16),
+        TypeKey::Matrix(cols, rows, _) => u32::from(*cols) * std430_matrix_column_stride(*rows),
         TypeKey::Struct(name) => std430_size_depth(&Type::Struct(name.clone()), structs, depth + 1),
         TypeKey::Array(elem, count) => {
             key_std430_array_stride_depth(elem, structs, depth + 1).saturating_mul(*count)
@@ -2672,7 +2703,8 @@ fn key_std430_align_depth(key: &TypeKey, structs: &HashMap<&str, &StructDef>, de
     }
     match key {
         TypeKey::Vector(2, _) => 8,
-        TypeKey::Vector(3 | 4, _) | TypeKey::Matrix(_, _, _) => 16,
+        TypeKey::Vector(3 | 4, _) => 16,
+        TypeKey::Matrix(_, rows, _) => std430_matrix_column_stride(*rows),
         TypeKey::Array(elem, _) | TypeKey::RuntimeArray(elem) => {
             key_std430_align_depth(elem, structs, depth + 1)
         }
@@ -2795,8 +2827,9 @@ fn spv_type_size_align(
             column_type,
             columns,
         } => {
-            let (column_size, _) = spv_type_size_align(*column_type, types, depth + 1)?;
-            Some((align_up(column_size, 16).saturating_mul(*columns), 16))
+            let (column_size, column_align) = spv_type_size_align(*column_type, types, depth + 1)?;
+            let stride = align_up(column_size, column_align).max(4);
+            Some((stride.saturating_mul(*columns), column_align.max(4)))
         }
         SpvTypeKind::Array { element, length } => {
             let (size, align) = spv_type_size_align(*element, types, depth + 1)?;

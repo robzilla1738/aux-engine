@@ -9,6 +9,9 @@ members = [
     "crates/ae-kernel",
     "crates/ae-renderer",
     "crates/ae-testing",
+    "crates/ae-html",
+    "crates/ae-xml",
+    "crates/ae-xslt",
     "xtask",
 ]
 
@@ -28,6 +31,9 @@ ae-ipc = { path = "crates/ae-ipc" }
 ae-sandbox = { path = "crates/ae-sandbox" }
 ae-kernel = { path = "crates/ae-kernel" }
 ae-testing = { path = "crates/ae-testing" }
+ae-html = { path = "crates/ae-html" }
+ae-xml = { path = "crates/ae-xml" }
+ae-xslt = { path = "crates/ae-xslt" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

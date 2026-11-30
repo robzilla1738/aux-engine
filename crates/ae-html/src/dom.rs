@@ -1,0 +1,728 @@
+//! Compact `NodeSlot`-indexed arena DOM for `ae-html`.
+//!
+//! Maps 1-to-1 to Aux Engine's Dual-Region `SoA` DOM tables in `ae-dom`.
+//!
+//! Spec: WHATWG DOM §4, WHATWG HTML §13.2.6.
+
+use std::fmt::Write as _;
+
+use ae_base::{Atom, AtomTable, NodeSlot, SlotAllocator};
+
+/// Element namespace in HTML documents.
+///
+/// Spec: WHATWG Infra §6 (Namespaces).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Namespace {
+    /// `http://www.w3.org/1999/xhtml`
+    Html,
+    /// `http://www.w3.org/2000/svg`
+    Svg,
+    /// `http://www.w3.org/1998/Math/MathML`
+    MathMl,
+}
+
+impl Namespace {
+    /// Canonical W3C/WHATWG namespace URI.
+    #[must_use]
+    pub const fn as_uri(self) -> &'static str {
+        match self {
+            Self::Html => "http://www.w3.org/1999/xhtml",
+            Self::Svg => "http://www.w3.org/2000/svg",
+            Self::MathMl => "http://www.w3.org/1998/Math/MathML",
+        }
+    }
+
+    /// Prefix used in `html5lib` tree-construction dumps.
+    #[must_use]
+    pub const fn html5lib_prefix(self) -> &'static str {
+        match self {
+            Self::Html => "",
+            Self::Svg => "svg ",
+            Self::MathMl => "math ",
+        }
+    }
+}
+
+/// Foreign attribute namespace adjustments per WHATWG HTML §13.2.6.5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AttrNamespace {
+    /// No namespace (standard HTML or unprefixed foreign attribute).
+    #[default]
+    None,
+    /// `http://www.w3.org/XML/1998/namespace` (`xml:*`).
+    Xml,
+    /// `http://www.w3.org/2000/xmlns/` (`xmlns`, `xmlns:*`).
+    Xmlns,
+    /// `http://www.w3.org/1999/xlink` (`xlink:*`).
+    XLink,
+}
+
+impl AttrNamespace {
+    /// Canonical namespace URI, if any.
+    #[must_use]
+    pub const fn as_uri(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Xml => Some("http://www.w3.org/XML/1998/namespace"),
+            Self::Xmlns => Some("http://www.w3.org/2000/xmlns/"),
+            Self::XLink => Some("http://www.w3.org/1999/xlink"),
+        }
+    }
+
+    /// Prefix used in `html5lib` tree-construction dumps.
+    #[must_use]
+    pub const fn html5lib_prefix(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Xml => "xml ",
+            Self::Xmlns => "xmlns ",
+            Self::XLink => "xlink ",
+        }
+    }
+}
+
+/// Document quirks mode determined by DOCTYPE token.
+///
+/// Spec: WHATWG DOM §4.5, WHATWG HTML §13.2.6.4.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuirksMode {
+    /// Standards (no-quirks) mode.
+    #[default]
+    NoQuirks,
+    /// Almost-standards (limited-quirks) mode.
+    LimitedQuirks,
+    /// Full quirks mode.
+    Quirks,
+}
+
+/// Declarative Shadow DOM encapsulation mode.
+///
+/// Spec: WHATWG DOM §4.8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowRootMode {
+    /// `shadowrootmode="open"`
+    Open,
+    /// `shadowrootmode="closed"`
+    Closed,
+}
+
+/// Shadow root slot assignment mode.
+///
+/// Spec: WHATWG DOM §4.8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SlotAssignmentMode {
+    /// Default automatic name-based slotting.
+    #[default]
+    Named,
+    /// Imperative `HTMLSlotElement.assign()` slotting.
+    Manual,
+}
+
+/// Declarative Shadow Root metadata attached to a host element.
+///
+/// Spec: WHATWG HTML §13.2.6.4.7 (`<template shadowrootmode=...>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowRootData {
+    /// Open or closed shadow root encapsulation.
+    pub mode: ShadowRootMode,
+    /// Whether `shadowrootdelegatesfocus` was specified.
+    pub delegates_focus: bool,
+    /// Whether `shadowrootclonable` was specified.
+    pub clonable: bool,
+    /// Whether `shadowrootserializable` was specified.
+    pub serializable: bool,
+    /// Slot assignment mode (`named` or `manual`).
+    pub slot_assignment: SlotAssignmentMode,
+    /// `DocumentFragment` node slot storing the shadow tree children.
+    pub root: NodeSlot,
+}
+
+/// Interned element attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute {
+    /// Foreign attribute namespace (if adjusted).
+    pub namespace: AttrNamespace,
+    /// Optional prefix atom (`xml`, `xmlns`, `xlink`).
+    pub prefix: Option<Atom>,
+    /// Interned attribute local name.
+    pub local_name: Atom,
+    /// Decoded attribute value.
+    pub value: String,
+}
+
+/// Element payload stored in [`NodeKind::Element`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementData {
+    /// Element namespace (`Html`, `Svg`, or `MathMl`).
+    pub namespace: Namespace,
+    /// Interned local tag name.
+    pub tag: Atom,
+    /// Element attributes in insertion order.
+    pub attributes: Vec<Attribute>,
+    /// Inert document fragment for HTML `<template>` elements.
+    pub template_contents: Option<NodeSlot>,
+    /// Declarative Shadow Root attached to this element, if any.
+    pub shadow_root: Option<ShadowRootData>,
+}
+
+/// DOCTYPE node payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctypeData {
+    /// DOCTYPE name, if present.
+    pub name: Option<String>,
+    /// Public identifier, if present.
+    pub public_id: Option<String>,
+    /// System identifier, if present.
+    pub system_id: Option<String>,
+}
+
+/// Kind of DOM node in [`HtmlDocument`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeKind {
+    /// Document root node.
+    Document,
+    /// Document fragment root (used for fragments, `<template>`, and shadow roots).
+    DocumentFragment,
+    /// `<!DOCTYPE ...>` node.
+    Doctype(DoctypeData),
+    /// HTML, SVG, or MathML element.
+    Element(ElementData),
+    /// Character data text node.
+    Text(String),
+    /// HTML comment node.
+    Comment(String),
+}
+
+/// Arena-allocated DOM node linked via [`NodeSlot`] handles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    /// Generational slot handle for this node.
+    pub slot: NodeSlot,
+    /// Parent node slot, if attached.
+    pub parent: Option<NodeSlot>,
+    /// First child node slot.
+    pub first_child: Option<NodeSlot>,
+    /// Last child node slot.
+    pub last_child: Option<NodeSlot>,
+    /// Previous sibling node slot.
+    pub prev_sibling: Option<NodeSlot>,
+    /// Next sibling node slot.
+    pub next_sibling: Option<NodeSlot>,
+    /// Node payload.
+    pub kind: NodeKind,
+}
+
+/// Arena-backed HTML DOM tree indexed by [`NodeSlot`].
+#[derive(Debug)]
+pub struct HtmlDocument {
+    slots: SlotAllocator,
+    nodes: Vec<Option<Node>>,
+    atoms: AtomTable,
+    root: NodeSlot,
+    quirks_mode: QuirksMode,
+}
+
+impl Default for HtmlDocument {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HtmlDocument {
+    /// Creates an empty HTML document with a root `Document` node.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_root_kind(NodeKind::Document, 64)
+    }
+
+    /// Creates an empty HTML document fragment with a root `DocumentFragment` node.
+    #[must_use]
+    pub fn new_fragment() -> Self {
+        Self::with_root_kind(NodeKind::DocumentFragment, 64)
+    }
+
+    /// Creates an empty HTML document fragment with preallocated node storage.
+    #[must_use]
+    pub fn new_fragment_with_capacity(capacity: usize) -> Self {
+        Self::with_root_kind(NodeKind::DocumentFragment, capacity.max(8))
+    }
+
+    fn with_root_kind(root_kind: NodeKind, capacity: usize) -> Self {
+        let mut slots = SlotAllocator::new();
+        let mut nodes = Vec::with_capacity(capacity);
+        let root = if let Ok(slot) = slots.allocate() {
+            nodes.push(Some(Node {
+                slot,
+                parent: None,
+                first_child: None,
+                last_child: None,
+                prev_sibling: None,
+                next_sibling: None,
+                kind: root_kind,
+            }));
+            slot
+        } else {
+            NodeSlot::new(0, 0)
+        };
+        Self {
+            slots,
+            nodes,
+            atoms: AtomTable::new(),
+            root,
+            quirks_mode: QuirksMode::NoQuirks,
+        }
+    }
+
+    /// Root `Document` or `DocumentFragment` slot.
+    #[must_use]
+    pub const fn root(&self) -> NodeSlot {
+        self.root
+    }
+
+    /// Current document quirks mode.
+    #[must_use]
+    pub const fn quirks_mode(&self) -> QuirksMode {
+        self.quirks_mode
+    }
+
+    /// Updates the document quirks mode.
+    pub const fn set_quirks_mode(&mut self, mode: QuirksMode) {
+        self.quirks_mode = mode;
+    }
+
+    /// Shared string atom table for tags and attributes.
+    #[must_use]
+    pub const fn atoms(&self) -> &AtomTable {
+        &self.atoms
+    }
+
+    /// Interns a string into the document's [`AtomTable`].
+    pub fn intern(&mut self, value: &str) -> Option<Atom> {
+        self.atoms.intern(value).ok()
+    }
+
+    /// Resolves an interned [`Atom`] back to its string slice.
+    #[must_use]
+    pub fn resolve_atom(&self, atom: Atom) -> Option<&str> {
+        self.atoms.resolve(atom)
+    }
+
+    /// Total number of live nodes in the document arena.
+    #[must_use]
+    pub const fn node_count(&self) -> usize {
+        self.slots.live_count()
+    }
+
+    /// Fetches a live node by its [`NodeSlot`].
+    #[must_use]
+    pub fn node(&self, slot: NodeSlot) -> Option<&Node> {
+        if !self.slots.is_live(slot) {
+            return None;
+        }
+        self.nodes.get(slot.index()).and_then(Option::as_ref)
+    }
+
+    /// Mutably fetches a live node by its [`NodeSlot`].
+    pub fn node_mut(&mut self, slot: NodeSlot) -> Option<&mut Node> {
+        if !self.slots.is_live(slot) {
+            return None;
+        }
+        self.nodes.get_mut(slot.index()).and_then(Option::as_mut)
+    }
+
+    fn alloc_node(&mut self, kind: NodeKind) -> Option<NodeSlot> {
+        let slot = self.slots.allocate().ok()?;
+        let idx = slot.index();
+        let node = Node {
+            slot,
+            parent: None,
+            first_child: None,
+            last_child: None,
+            prev_sibling: None,
+            next_sibling: None,
+            kind,
+        };
+        if idx == self.nodes.len() {
+            self.nodes.push(Some(node));
+        } else if let Some(cell) = self.nodes.get_mut(idx) {
+            *cell = Some(node);
+        }
+        Some(slot)
+    }
+
+    /// Allocates a detached `DocumentFragment` node.
+    pub fn create_fragment(&mut self) -> Option<NodeSlot> {
+        self.alloc_node(NodeKind::DocumentFragment)
+    }
+
+    /// Allocates a detached `Doctype` node.
+    pub fn create_doctype(
+        &mut self,
+        name: Option<String>,
+        public_id: Option<String>,
+        system_id: Option<String>,
+    ) -> Option<NodeSlot> {
+        self.alloc_node(NodeKind::Doctype(DoctypeData {
+            name,
+            public_id,
+            system_id,
+        }))
+    }
+
+    /// Allocates a detached `Element` node.
+    pub fn create_element(
+        &mut self,
+        namespace: Namespace,
+        tag_name: &str,
+        attributes: Vec<Attribute>,
+    ) -> Option<NodeSlot> {
+        let tag = self.intern(tag_name)?;
+        let template_contents = if namespace == Namespace::Html && tag_name == "template" {
+            self.create_fragment()
+        } else {
+            None
+        };
+        self.alloc_node(NodeKind::Element(ElementData {
+            namespace,
+            tag,
+            attributes,
+            template_contents,
+            shadow_root: None,
+        }))
+    }
+
+    /// Allocates a detached `Element` node using a pre-interned tag [`Atom`] (non-template).
+    pub fn create_element_with_atom(
+        &mut self,
+        namespace: Namespace,
+        tag: Atom,
+        attributes: Vec<Attribute>,
+    ) -> Option<NodeSlot> {
+        self.alloc_node(NodeKind::Element(ElementData {
+            namespace,
+            tag,
+            attributes,
+            template_contents: None,
+            shadow_root: None,
+        }))
+    }
+
+    /// Returns the `<template>` element's inert `DocumentFragment` slot, if any.
+    #[must_use]
+    pub fn template_contents(&self, slot: NodeSlot) -> Option<NodeSlot> {
+        let NodeKind::Element(el) = &self.node(slot)?.kind else {
+            return None;
+        };
+        el.template_contents
+    }
+
+    /// Attaches a Declarative Shadow Root to `host`. Returns `false` if `host` is not an element
+    /// or already has a shadow root attached.
+    pub fn set_shadow_root(&mut self, host: NodeSlot, shadow: ShadowRootData) -> bool {
+        let Some(Node {
+            kind: NodeKind::Element(el),
+            ..
+        }) = self.node_mut(host)
+        else {
+            return false;
+        };
+        if el.shadow_root.is_some() {
+            return false;
+        }
+        el.shadow_root = Some(shadow);
+        true
+    }
+
+    /// Allocates a detached `Text` node.
+    pub fn create_text(&mut self, text: String) -> Option<NodeSlot> {
+        self.alloc_node(NodeKind::Text(text))
+    }
+
+    /// Allocates a detached `Comment` node.
+    pub fn create_comment(&mut self, data: String) -> Option<NodeSlot> {
+        self.alloc_node(NodeKind::Comment(data))
+    }
+
+    /// Returns the element's `(Namespace, tag_name)` if `slot` is an element.
+    #[must_use]
+    pub fn element_name(&self, slot: NodeSlot) -> Option<(Namespace, &str)> {
+        let NodeKind::Element(el) = &self.node(slot)?.kind else {
+            return None;
+        };
+        let tag = self.atoms.resolve(el.tag)?;
+        Some((el.namespace, tag))
+    }
+
+    /// Returns the element's local tag name if `slot` is an element.
+    #[must_use]
+    pub fn tag_name(&self, slot: NodeSlot) -> Option<&str> {
+        self.element_name(slot).map(|(_, tag)| tag)
+    }
+
+    /// Returns `true` if `slot` is an HTML element with local name `tag`.
+    #[must_use]
+    pub fn is_html_element(&self, slot: NodeSlot, tag: &str) -> bool {
+        matches!(self.element_name(slot), Some((Namespace::Html, name)) if name == tag)
+    }
+
+    /// Looks up the first attribute value with matching unnamespaced `local_name`.
+    #[must_use]
+    pub fn attr_value(&self, slot: NodeSlot, local_name: &str) -> Option<&str> {
+        let NodeKind::Element(el) = &self.node(slot)?.kind else {
+            return None;
+        };
+        let target = self.atoms.get(local_name)?;
+        el.attributes
+            .iter()
+            .find(|a| a.namespace == AttrNamespace::None && a.local_name == target)
+            .map(|a| a.value.as_str())
+    }
+
+    /// Adds an attribute to an element only if no attribute with the same local name exists.
+    pub fn set_attr_if_missing(&mut self, slot: NodeSlot, attr: Attribute) {
+        if let Some(Node {
+            kind: NodeKind::Element(el),
+            ..
+        }) = self.node_mut(slot)
+            && !el
+                .attributes
+                .iter()
+                .any(|existing| existing.local_name == attr.local_name && existing.namespace == attr.namespace)
+        {
+            el.attributes.push(attr);
+        }
+    }
+
+    /// Detaches `child` from its current parent, if any.
+    pub fn remove_from_parent(&mut self, child: NodeSlot) {
+        let Some(node) = self.node(child) else {
+            return;
+        };
+        let Some(parent) = node.parent else {
+            return;
+        };
+        let prev = node.prev_sibling;
+        let next = node.next_sibling;
+
+        if let Some(prev_slot) = prev {
+            if let Some(prev_node) = self.node_mut(prev_slot) {
+                prev_node.next_sibling = next;
+            }
+        } else if let Some(parent_node) = self.node_mut(parent) {
+            parent_node.first_child = next;
+        }
+
+        if let Some(next_slot) = next {
+            if let Some(next_node) = self.node_mut(next_slot) {
+                next_node.prev_sibling = prev;
+            }
+        } else if let Some(parent_node) = self.node_mut(parent) {
+            parent_node.last_child = prev;
+        }
+
+        if let Some(child_node) = self.node_mut(child) {
+            child_node.parent = None;
+            child_node.prev_sibling = None;
+            child_node.next_sibling = None;
+        }
+    }
+
+    /// Appends `child` as the last child of `parent` (detaching from any previous parent).
+    pub fn append_child(&mut self, parent: NodeSlot, child: NodeSlot) {
+        if !self.slots.is_live(parent) || !self.slots.is_live(child) || parent == child {
+            return;
+        }
+        self.remove_from_parent(child);
+
+        let old_last = self.node(parent).and_then(|p| p.last_child);
+        if let Some(last_slot) = old_last {
+            if let Some(last_node) = self.node_mut(last_slot) {
+                last_node.next_sibling = Some(child);
+            }
+        } else if let Some(parent_node) = self.node_mut(parent) {
+            parent_node.first_child = Some(child);
+        }
+
+        if let Some(parent_node) = self.node_mut(parent) {
+            parent_node.last_child = Some(child);
+        }
+        if let Some(child_node) = self.node_mut(child) {
+            child_node.parent = Some(parent);
+            child_node.prev_sibling = old_last;
+            child_node.next_sibling = None;
+        }
+    }
+
+    /// Inserts `child` into `parent` immediately before `reference` (or appends if `reference` is `None`).
+    pub fn insert_before(
+        &mut self,
+        parent: NodeSlot,
+        child: NodeSlot,
+        reference: Option<NodeSlot>,
+    ) {
+        let Some(ref_slot) = reference else {
+            self.append_child(parent, child);
+            return;
+        };
+        if !self.slots.is_live(parent)
+            || !self.slots.is_live(child)
+            || !self.slots.is_live(ref_slot)
+            || child == ref_slot
+        {
+            return;
+        }
+        if self.node(ref_slot).and_then(|n| n.parent) != Some(parent) {
+            self.append_child(parent, child);
+            return;
+        }
+
+        self.remove_from_parent(child);
+        let prev = self.node(ref_slot).and_then(|n| n.prev_sibling);
+
+        if let Some(prev_slot) = prev {
+            if let Some(prev_node) = self.node_mut(prev_slot) {
+                prev_node.next_sibling = Some(child);
+            }
+        } else if let Some(parent_node) = self.node_mut(parent) {
+            parent_node.first_child = Some(child);
+        }
+
+        if let Some(ref_node) = self.node_mut(ref_slot) {
+            ref_node.prev_sibling = Some(child);
+        }
+        if let Some(child_node) = self.node_mut(child) {
+            child_node.parent = Some(parent);
+            child_node.prev_sibling = prev;
+            child_node.next_sibling = Some(ref_slot);
+        }
+    }
+
+    /// Inserts character data at `(parent, before)`, coalescing with an immediately preceding `Text` node.
+    ///
+    /// Spec: WHATWG HTML §13.2.6.1 (insert a character).
+    pub fn insert_text(&mut self, parent: NodeSlot, before: Option<NodeSlot>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let prev_sibling = match before {
+            Some(ref_slot) => self.node(ref_slot).and_then(|n| n.prev_sibling),
+            None => self.node(parent).and_then(|n| n.last_child),
+        };
+        if let Some(prev_slot) = prev_sibling
+            && let Some(Node {
+                kind: NodeKind::Text(existing),
+                ..
+            }) = self.node_mut(prev_slot)
+        {
+            existing.push_str(text);
+            return;
+        }
+        if let Some(text_slot) = self.create_text(text.to_owned()) {
+            self.insert_before(parent, text_slot, before);
+        }
+    }
+
+    /// Moves all children of `from` to the end of `to`.
+    pub fn reparent_children(&mut self, from: NodeSlot, to: NodeSlot) {
+        while let Some(child) = self.node(from).and_then(|n| n.first_child) {
+            self.append_child(to, child);
+        }
+    }
+
+    /// Returns direct child slots of `parent` in document order.
+    #[must_use]
+    pub fn children(&self, parent: NodeSlot) -> Vec<NodeSlot> {
+        let mut out = Vec::new();
+        let mut cur = self.node(parent).and_then(|n| n.first_child);
+        while let Some(slot) = cur {
+            out.push(slot);
+            cur = self.node(slot).and_then(|n| n.next_sibling);
+        }
+        out
+    }
+
+    /// Formats the DOM tree using the canonical `html5lib-tests` tree dump format.
+    #[must_use]
+    pub fn html5lib_tree_dump(&self) -> String {
+        let mut out = String::new();
+        for child in self.children(self.root) {
+            self.dump_node(child, 0, &mut out);
+        }
+        out
+    }
+
+    fn dump_node(&self, slot: NodeSlot, depth: usize, out: &mut String) {
+        let Some(node) = self.node(slot) else {
+            return;
+        };
+        let indent = "  ".repeat(depth);
+        match &node.kind {
+            NodeKind::Document | NodeKind::DocumentFragment => {
+                for child in self.children(slot) {
+                    self.dump_node(child, depth, out);
+                }
+            }
+            NodeKind::Doctype(dt) => {
+                let _ = write!(out, "| {indent}<!DOCTYPE");
+                if let Some(name) = &dt.name {
+                    let _ = write!(out, " {name}");
+                }
+                if dt.public_id.is_some() || dt.system_id.is_some() {
+                    let pub_id = dt.public_id.as_deref().unwrap_or("");
+                    let sys_id = dt.system_id.as_deref().unwrap_or("");
+                    let _ = write!(out, " \"{pub_id}\" \"{sys_id}\"");
+                }
+                out.push_str(">\n");
+            }
+            NodeKind::Text(text) => {
+                let _ = writeln!(out, "| {indent}\"{text}\"");
+            }
+            NodeKind::Comment(data) => {
+                let _ = writeln!(out, "| {indent}<!-- {data} -->");
+            }
+            NodeKind::Element(el) => {
+                let tag = self.atoms.resolve(el.tag).unwrap_or("");
+                let ns_prefix = el.namespace.html5lib_prefix();
+                let _ = writeln!(out, "| {indent}<{ns_prefix}{tag}>");
+
+                let mut attrs: Vec<(String, &str)> = el
+                    .attributes
+                    .iter()
+                    .map(|a| {
+                        let local = self.atoms.resolve(a.local_name).unwrap_or("");
+                        let full = format!("{}{}", a.namespace.html5lib_prefix(), local);
+                        (full, a.value.as_str())
+                    })
+                    .collect();
+                attrs.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let attr_indent = "  ".repeat(depth + 1);
+                for (name, val) in attrs {
+                    let _ = writeln!(out, "| {attr_indent}{name}=\"{val}\"");
+                }
+
+                if let Some(sr) = el.shadow_root {
+                    let mode = match sr.mode {
+                        ShadowRootMode::Open => "open",
+                        ShadowRootMode::Closed => "closed",
+                    };
+                    let _ = writeln!(out, "| {attr_indent}#shadow-root({mode})");
+                    for child in self.children(sr.root) {
+                        self.dump_node(child, depth + 2, out);
+                    }
+                }
+
+                if let Some(tpl_root) = el.template_contents {
+                    let _ = writeln!(out, "| {attr_indent}content");
+                    for child in self.children(tpl_root) {
+                        self.dump_node(child, depth + 2, out);
+                    }
+                }
+
+                for child in self.children(slot) {
+                    self.dump_node(child, depth + 1, out);
+                }
+            }
+        }
+    }
+}

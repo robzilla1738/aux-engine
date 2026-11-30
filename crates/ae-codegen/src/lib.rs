@@ -1,0 +1,417 @@
+//! Integer codegen core: equality saturation, an ISLE lowering table, and arm64 emission.
+//!
+//! Spec: SPEC.md §4 (strict W^X, constant blinding, speculative bounds-check masking)
+//! and §14 (`ae-codegen`).
+//!
+//! [`compile`] does not interpret the IR. [`emulate`] decodes the emitted bytes in safe
+//! Rust. [`execute`] maps those bytes with W^X on Apple Silicon. [`interpret`] is the
+//! IR reference used to check both.
+
+mod arm64;
+mod blind;
+mod egraph;
+mod emu;
+mod error;
+mod ir;
+mod lower;
+mod program;
+mod regalloc;
+mod rewrite;
+mod spectre;
+mod wx;
+
+pub use blind::random_blinding_key;
+pub use error::CodegenError;
+pub use ir::{Function, Opcode, Value, interpret};
+
+/// Knobs for [`compile`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Mask mixed into immediates that occupy more than one move-wide lane.
+    ///
+    /// Zero is legal when every immediate fits in one `MOVZ`. A wider immediate
+    /// then fails with [`CodegenError::BlindingKeyRequired`].
+    pub blinding_key: u64,
+}
+
+/// Machine code for one straight-line integer leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledCode {
+    bytes: Vec<u8>,
+    arg_count: u8,
+}
+
+impl CompiledCode {
+    /// Encoded `AArch64` instructions.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Number of integer arguments the leaf reads from `x0` upward.
+    #[must_use]
+    pub const fn arg_count(&self) -> u8 {
+        self.arg_count
+    }
+}
+
+/// Lowers `func` to `AArch64` machine code.
+///
+/// The pipeline saturates an e-graph, masks bounds checks, extracts a schedule,
+/// blinds wide constants, runs the ISLE table, colors registers, and encodes.
+/// It does not call [`interpret`].
+///
+/// # Errors
+/// Returns [`CodegenError`] when the function is incomplete, a wide immediate
+/// has a zero blinding key, or an instruction cannot be encoded.
+pub fn compile(func: &Function, options: &CompileOptions) -> Result<CompiledCode, CodegenError> {
+    let (mut graph, ret) = egraph::build(func)?;
+    rewrite::saturate(&mut graph)?;
+    spectre::mask_bounds_checks(&mut graph)?;
+    let scheduled = egraph::schedule(&graph, ret)?;
+    let blinded = blind::blind(scheduled, options.blinding_key)?;
+    let lowered = lower::lower(&blinded)?;
+    let machine = regalloc::allocate(&lowered)?;
+    let bytes = arm64::encode(&machine)?;
+    Ok(CompiledCode {
+        bytes,
+        arg_count: func.arg_count(),
+    })
+}
+
+/// Executes `code` by decoding its bytes in safe Rust.
+///
+/// # Errors
+/// Returns [`CodegenError`] when the argument count does not match or a byte
+/// does not decode to an instruction this core emits.
+pub fn emulate(code: &CompiledCode, args: &[u64]) -> Result<u64, CodegenError> {
+    check_args(code.arg_count, args)?;
+    emu::run(&code.bytes, args)
+}
+
+/// Publishes `code` with strict W^X and calls it.
+///
+/// On this Mac the call enters the emitted instructions. Hosts without
+/// `MAP_JIT` return [`CodegenError::JitUnavailable`].
+///
+/// # Errors
+/// Returns [`CodegenError`] when the argument count does not match, the host
+/// cannot publish a JIT page, or an OS call fails.
+pub fn execute(code: &CompiledCode, args: &[u64]) -> Result<u64, CodegenError> {
+    check_args(code.arg_count, args)?;
+    wx::execute(&code.bytes, args)
+}
+
+fn check_args(expected: u8, args: &[u64]) -> Result<(), CodegenError> {
+    if args.len() != usize::from(expected) {
+        return Err(CodegenError::ArgumentCount {
+            expected,
+            actual: args.len(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CompileOptions, CompiledCode, Function, Opcode, check_args, compile, emulate, execute,
+        interpret,
+    };
+    use crate::arm64::{PInst, decode_all};
+    use crate::error::CodegenError;
+
+    fn options(key: u64) -> CompileOptions {
+        CompileOptions { blinding_key: key }
+    }
+
+    fn agree(func: &Function, args: &[u64], key: u64) -> Result<(), CodegenError> {
+        let expected = interpret(func, args)?;
+        let code = compile(func, &options(key))?;
+        assert_eq!(emulate(&code, args)?, expected);
+        check_cpu(&code, args, expected)?;
+        Ok(())
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn check_cpu(code: &CompiledCode, args: &[u64], expected: u64) -> Result<(), CodegenError> {
+        assert_eq!(execute(code, args)?, expected);
+        Ok(())
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    fn check_cpu(code: &CompiledCode, args: &[u64], expected: u64) -> Result<(), CodegenError> {
+        let _ = (code, args, expected);
+        Ok(())
+    }
+
+    fn words(bytes: &[u8]) -> Vec<u32> {
+        let (chunks, _) = bytes.as_chunks::<4>();
+        chunks
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect()
+    }
+
+    #[test]
+    fn add_encodes_the_assembler_bytes_and_runs() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let sum = func.binary(Opcode::Add, func.arg(0)?, func.arg(1)?)?;
+        func.set_return(sum)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        assert_eq!(
+            code.bytes(),
+            &[0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
+        );
+        agree(&func, &[20, 22], 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sub_encodes_a_register_subtract() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let diff = func.binary(Opcode::Sub, func.arg(0)?, func.arg(1)?)?;
+        func.set_return(diff)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        assert_eq!(
+            code.bytes(),
+            &[0x00, 0x00, 0x01, 0xCB, 0xC0, 0x03, 0x5F, 0xD6]
+        );
+        agree(&func, &[50, 8], 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn returning_an_argument_is_a_move_or_ret() -> Result<(), CodegenError> {
+        let mut first = Function::new(2)?;
+        first.set_return(first.arg(0)?)?;
+        let identity = compile(&first, &CompileOptions::default())?;
+        assert_eq!(identity.bytes(), &[0xC0, 0x03, 0x5F, 0xD6]);
+
+        let mut second = Function::new(2)?;
+        second.set_return(second.arg(1)?)?;
+        let moved = compile(&second, &CompileOptions::default())?;
+        assert_eq!(
+            moved.bytes(),
+            &[0xE0, 0x03, 0x01, 0xAA, 0xC0, 0x03, 0x5F, 0xD6]
+        );
+        agree(&first, &[7, 9], 0)?;
+        agree(&second, &[7, 9], 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nested_adds_fold_to_one_immediate() -> Result<(), CodegenError> {
+        let mut func = Function::new(1)?;
+        let twenty = func.iconst(20)?;
+        let twenty_two = func.iconst(22)?;
+        let left = func.binary(Opcode::Add, func.arg(0)?, twenty)?;
+        let sum = func.binary(Opcode::Add, left, twenty_two)?;
+        func.set_return(sum)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        assert_eq!(
+            code.bytes(),
+            &[0x00, 0xA8, 0x00, 0x91, 0xC0, 0x03, 0x5F, 0xD6]
+        );
+        agree(&func, &[1], 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn integer_ops_match_the_interpreter() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let added = func.binary(Opcode::Add, func.arg(0)?, func.arg(1)?)?;
+        let three = func.iconst(3)?;
+        let shifted = func.binary(Opcode::Shl, added, three)?;
+        let back = func.binary(Opcode::Shr, shifted, three)?;
+        let product = func.binary(Opcode::Mul, back, func.arg(1)?)?;
+        let masked = func.binary(Opcode::And, product, func.arg(0)?)?;
+        let either = func.binary(Opcode::Or, masked, func.arg(1)?)?;
+        let mixed = func.binary(Opcode::Xor, either, func.arg(0)?)?;
+        func.set_return(mixed)?;
+        agree(&func, &[0x11, 0x07], 0)?;
+        agree(&func, &[u64::MAX, 2], 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shift_count_keeps_six_bits() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let shifted = func.binary(Opcode::Shl, func.arg(0)?, func.arg(1)?)?;
+        func.set_return(shifted)?;
+        agree(&func, &[1, 70], 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_mask_is_branchless_and_matches() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let index = func.binary(Opcode::And, func.arg(0)?, func.arg(0)?)?;
+        let zero = func.iconst(0)?;
+        let length = func.binary(Opcode::Or, func.arg(1)?, zero)?;
+        let masked = func.checked_index(index, length)?;
+        func.set_return(masked)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        let encoded = words(code.bytes());
+        assert!(encoded.contains(&0xD503_229F));
+        assert!(!encoded.iter().any(|word| word >> 24 == 0x54));
+        assert!(encoded.iter().any(|word| word & 0xFFE0_0C00 == 0x9A80_0000));
+        agree(&func, &[5, 10], 0)?;
+        agree(&func, &[10, 10], 0)?;
+        agree(&func, &[12, 10], 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn constant_bounds_checks_still_emit_csdb() -> Result<(), CodegenError> {
+        let mut func = Function::new(0)?;
+        let index = func.iconst(1)?;
+        let length = func.iconst(4)?;
+        let masked = func.checked_index(index, length)?;
+        func.set_return(masked)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        assert!(words(code.bytes()).contains(&0xD503_229F));
+        agree(&func, &[], 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn wide_constants_are_blinded() -> Result<(), CodegenError> {
+        const SECRET: u64 = 0x1234_5678_9ABC_DEF0;
+        const KEY: u64 = 0x1111_1111_1111_1111;
+        let mut func = Function::new(1)?;
+        let wide = func.iconst(SECRET.cast_signed())?;
+        let sum = func.binary(Opcode::Add, func.arg(0)?, wide)?;
+        func.set_return(sum)?;
+        match compile(&func, &CompileOptions::default()) {
+            Err(CodegenError::BlindingKeyRequired) => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(CodegenError::Internal("missing blinding key")),
+        }
+        let code = compile(&func, &options(KEY))?;
+        assert!(!publishes_immediate(code.bytes(), SECRET)?);
+        assert!(
+            !code
+                .bytes()
+                .windows(8)
+                .any(|window| window == SECRET.to_le_bytes())
+        );
+        let other = compile(&func, &options(0x2222_2222_2222_2222))?;
+        assert_ne!(code.bytes(), other.bytes());
+        agree(&func, &[1], KEY)?;
+        agree(&func, &[1], 0x2222_2222_2222_2222)?;
+        Ok(())
+    }
+
+    #[test]
+    fn one_lane_constant_stays_a_movz() -> Result<(), CodegenError> {
+        let mut func = Function::new(0)?;
+        let narrow = func.iconst(0x1234)?;
+        func.set_return(narrow)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        let insts = decode_all(code.bytes())?;
+        assert!(insts.iter().any(|inst| matches!(
+            inst,
+            PInst::MovZ {
+                imm16: 0x1234,
+                shift_hw: 0,
+                ..
+            }
+        )));
+        agree(&func, &[], 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_bad_shapes() -> Result<(), CodegenError> {
+        assert!(matches!(
+            Function::new(9),
+            Err(CodegenError::TooManyArguments { .. })
+        ));
+        let func = Function::new(0)?;
+        assert!(matches!(
+            compile(&func, &CompileOptions::default()),
+            Err(CodegenError::MissingReturn)
+        ));
+        let mut one = Function::new(1)?;
+        one.set_return(one.arg(0)?)?;
+        let code = compile(&one, &CompileOptions::default())?;
+        assert!(matches!(
+            check_args(code.arg_count(), &[]),
+            Err(CodegenError::ArgumentCount { .. })
+        ));
+        Ok(())
+    }
+
+    fn publishes_immediate(bytes: &[u8], secret: u64) -> Result<bool, CodegenError> {
+        let insts = decode_all(bytes)?;
+        let mut built = [0_u64; 31];
+        let mut pure = [false; 31];
+        for inst in insts {
+            match inst {
+                PInst::MovZ {
+                    dest,
+                    imm16,
+                    shift_hw,
+                } if dest < 31 => {
+                    let index = usize::from(dest);
+                    built[index] =
+                        u64::from(imm16) << u32::from(shift_hw.min(3)).saturating_mul(16);
+                    pure[index] = true;
+                    if built[index] == secret {
+                        return Ok(true);
+                    }
+                }
+                PInst::MovK {
+                    dest,
+                    imm16,
+                    shift_hw,
+                } if dest < 31 && pure[usize::from(dest)] => {
+                    let index = usize::from(dest);
+                    let shift = u32::from(shift_hw.min(3)).saturating_mul(16);
+                    let mask = 0xFFFF_u64 << shift;
+                    built[index] = (built[index] & !mask) | (u64::from(imm16) << shift);
+                    pure[index] = true;
+                    if built[index] == secret {
+                        return Ok(true);
+                    }
+                }
+                PInst::MovZ { .. } | PInst::MovK { .. } => {}
+                other => {
+                    if let Some(dest) = defined_reg(other)
+                        && dest < 31
+                    {
+                        pure[usize::from(dest)] = false;
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn defined_reg(inst: PInst) -> Option<u8> {
+        match inst {
+            PInst::AddReg { dest, .. }
+            | PInst::AddImm { dest, .. }
+            | PInst::SubReg { dest, .. }
+            | PInst::SubImm { dest, .. }
+            | PInst::AndReg { dest, .. }
+            | PInst::OrrReg { dest, .. }
+            | PInst::EorReg { dest, .. }
+            | PInst::Mul { dest, .. }
+            | PInst::Lsl { dest, .. }
+            | PInst::Lsr { dest, .. }
+            | PInst::MovReg { dest, .. }
+            | PInst::Csel { dest, .. }
+            | PInst::LdrSp { dest, .. } => Some(dest),
+            PInst::MovZ { .. }
+            | PInst::MovK { .. }
+            | PInst::Cmp { .. }
+            | PInst::Csdb
+            | PInst::Ret
+            | PInst::SubSp { .. }
+            | PInst::AddSp { .. }
+            | PInst::StrSp { .. } => None,
+        }
+    }
+}

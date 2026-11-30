@@ -7,6 +7,10 @@ name = "ae-base"
 version = "0.1.0"
 
 [[package]]
+name = "ae-codegen"
+version = "0.1.0"
+
+[[package]]
 name = "ae-css"
 version = "0.1.0"
 dependencies = [

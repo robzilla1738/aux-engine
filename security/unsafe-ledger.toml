@@ -34,6 +34,13 @@ justification = "Core runtime 32 GiB heap cage OS virtual-memory syscalls and st
 evidence = ["Kani compressed-pointer harnesses", "Verus SATB/cage invariant model", "comprehensive collector stress tests", "concurrent SATB pause tests", "adversarial overlapping-region and whole-object write-barrier regression tests"]
 
 [[crate]]
+name = "ae-codegen"
+tier = 2
+max_unsafe_blocks = 9
+justification = "Apple Silicon strict W^X publication of ae-codegen machine code: page-size query, MAP_JIT allocation, pthread_jit_write_protect_np write/execute transitions, instruction-cache invalidation, the leaf call, and munmap. Constant blinding and Spectre masking are safe transforms."
+evidence = ["CPU execution of an emitted add leaf", "CPU execution of a spilled xor chain", "emulator agreement with IR interpretation", "SAFETY review"]
+
+[[crate]]
 name = "ae-gpu"
 tier = 1
 max_unsafe_blocks = 85

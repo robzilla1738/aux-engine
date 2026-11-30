@@ -404,12 +404,13 @@ impl CompoundSelector {
         })
     }
 
-    /// Returns `true` if this compound contains a CSS Nesting selector.
+    /// Returns `true` if this compound (or any nested selector inside functional
+    /// pseudo-classes/pseudo-elements) contains a CSS Nesting selector (`&`).
+    ///
+    /// Spec: W3C CSS Nesting Module Level 1 §3.3.
     #[must_use]
     pub fn contains_nesting_selector(&self) -> bool {
-        self.simples
-            .iter()
-            .any(|simple| matches!(simple, SimpleSelector::Nesting))
+        self.simples.iter().any(simple_contains_nesting_selector)
     }
 
     /// Returns `true` if this compound contains any pseudo-element.
@@ -1913,7 +1914,117 @@ pub fn pseudo_class_name(pseudo: &PseudoClass) -> &'static str {
     }
 }
 
-/// Replaces each CSS Nesting `&` in `nested` with `:is(parent)`.
+fn simple_contains_nesting_selector(simple: &SimpleSelector) -> bool {
+    match simple {
+        SimpleSelector::Nesting => true,
+        SimpleSelector::PseudoClass(pseudo) => match pseudo {
+            PseudoClass::Is(list)
+            | PseudoClass::Not(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::HostSelector(list)
+            | PseudoClass::HostContext(list) => list
+                .selectors
+                .iter()
+                .any(ComplexSelector::contains_nesting_selector),
+            PseudoClass::Has(relatives) => relatives
+                .iter()
+                .any(|rel| rel.selector.contains_nesting_selector()),
+            PseudoClass::NthChild(nth) | PseudoClass::NthLastChild(nth) => {
+                nth.of.as_ref().is_some_and(|of| {
+                    of.selectors
+                        .iter()
+                        .any(ComplexSelector::contains_nesting_selector)
+                })
+            }
+            _ => false,
+        },
+        SimpleSelector::PseudoElement(PseudoElement::Slotted(compound)) => {
+            compound.contains_nesting_selector()
+        }
+        _ => false,
+    }
+}
+
+fn substitute_nesting_in_list(list: &SelectorList, parent: &SelectorList) -> SelectorList {
+    SelectorList {
+        selectors: list
+            .selectors
+            .iter()
+            .map(|sel| substitute_nesting_selector(sel, parent))
+            .collect(),
+    }
+}
+
+fn substitute_nesting_in_compound(
+    compound: &CompoundSelector,
+    parent: &SelectorList,
+) -> CompoundSelector {
+    let mut simples = Vec::with_capacity(compound.simples.len());
+    for simple in &compound.simples {
+        match simple {
+            SimpleSelector::Nesting => {
+                simples.push(SimpleSelector::PseudoClass(PseudoClass::Is(parent.clone())));
+            }
+            SimpleSelector::PseudoClass(pseudo) => {
+                let replaced = match pseudo {
+                    PseudoClass::Is(list) => {
+                        PseudoClass::Is(substitute_nesting_in_list(list, parent))
+                    }
+                    PseudoClass::Not(list) => {
+                        PseudoClass::Not(substitute_nesting_in_list(list, parent))
+                    }
+                    PseudoClass::Where(list) => {
+                        PseudoClass::Where(substitute_nesting_in_list(list, parent))
+                    }
+                    PseudoClass::Has(relatives) => PseudoClass::Has(
+                        relatives
+                            .iter()
+                            .map(|rel| RelativeSelector {
+                                combinator: rel.combinator,
+                                selector: substitute_nesting_selector(&rel.selector, parent),
+                            })
+                            .collect(),
+                    ),
+                    PseudoClass::NthChild(nth) => PseudoClass::NthChild(Box::new(NthSelector {
+                        an_plus_b: nth.an_plus_b,
+                        of: nth
+                            .of
+                            .as_ref()
+                            .map(|of| substitute_nesting_in_list(of, parent)),
+                    })),
+                    PseudoClass::NthLastChild(nth) => {
+                        PseudoClass::NthLastChild(Box::new(NthSelector {
+                            an_plus_b: nth.an_plus_b,
+                            of: nth
+                                .of
+                                .as_ref()
+                                .map(|of| substitute_nesting_in_list(of, parent)),
+                        }))
+                    }
+                    PseudoClass::HostSelector(list) => {
+                        PseudoClass::HostSelector(substitute_nesting_in_list(list, parent))
+                    }
+                    PseudoClass::HostContext(list) => {
+                        PseudoClass::HostContext(substitute_nesting_in_list(list, parent))
+                    }
+                    other => other.clone(),
+                };
+                simples.push(SimpleSelector::PseudoClass(replaced));
+            }
+            SimpleSelector::PseudoElement(PseudoElement::Slotted(inner)) => {
+                simples.push(SimpleSelector::PseudoElement(PseudoElement::Slotted(
+                    Box::new(substitute_nesting_in_compound(inner, parent)),
+                )));
+            }
+            other => simples.push(other.clone()),
+        }
+    }
+    CompoundSelector { simples }
+}
+
+/// Replaces each CSS Nesting `&` in `nested` (including recursively inside functional
+/// pseudo-classes such as `:not(&)`, `:is(&)`, `:where(&)`, `:has(&)`, and
+/// `:nth-child(... of &)`) with `:is(parent)`.
 ///
 /// This is the syntactic core of CSS Nesting desugaring. It deliberately uses `:is()` so that a
 /// multi-compound parent selector remains one logical compound at the nesting position.
@@ -1924,18 +2035,11 @@ pub fn substitute_nesting_selector(
     nested: &ComplexSelector,
     parent: &SelectorList,
 ) -> ComplexSelector {
-    let mut compounds = Vec::with_capacity(nested.compounds.len());
-    for compound in &nested.compounds {
-        let mut simples = Vec::with_capacity(compound.simples.len());
-        for simple in &compound.simples {
-            if matches!(simple, SimpleSelector::Nesting) {
-                simples.push(SimpleSelector::PseudoClass(PseudoClass::Is(parent.clone())));
-            } else {
-                simples.push(simple.clone());
-            }
-        }
-        compounds.push(CompoundSelector { simples });
-    }
+    let compounds = nested
+        .compounds
+        .iter()
+        .map(|compound| substitute_nesting_in_compound(compound, parent))
+        .collect();
     ComplexSelector {
         compounds,
         combinators: nested.combinators.clone(),
@@ -2122,6 +2226,30 @@ mod tests {
         let flattened = nest_selector_implicitly(&implicit, &parent, Combinator::Descendant);
         assert_eq!(flattened.combinators[0], Combinator::Descendant);
         assert_eq!(flattened.compounds.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn nesting_desugaring_recurses_into_functional_pseudos() -> Result<(), SelectorParseError> {
+        let parent = parse(".card")?;
+        for input in [
+            ":not(&)",
+            ":is(&)",
+            ":where(&)",
+            ":has(> &)",
+            ":nth-child(2n of &)",
+        ] {
+            let nested = parse(input)?.selectors[0].clone();
+            assert!(
+                nested.contains_nesting_selector(),
+                "{input} must report contains_nesting_selector"
+            );
+            let flattened = substitute_nesting_selector(&nested, &parent);
+            assert!(
+                !flattened.contains_nesting_selector(),
+                "{input} must have no remaining `&` after substitution"
+            );
+        }
         Ok(())
     }
 

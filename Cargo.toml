@@ -30,7 +30,6 @@ ae-ipc = { path = "crates/ae-ipc" }
 ae-sandbox = { path = "crates/ae-sandbox" }
 ae-kernel = { path = "crates/ae-kernel" }
 ae-testing = { path = "crates/ae-testing" }
-sha2 = "0.10"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

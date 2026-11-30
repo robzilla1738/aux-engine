@@ -9,6 +9,7 @@ pub mod conditional;
 pub mod media;
 pub mod parser;
 pub mod selector;
+mod sha256;
 pub mod stylesheet;
 pub mod tokenizer;
 pub mod values;

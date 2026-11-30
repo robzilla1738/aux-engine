@@ -31,7 +31,8 @@ pub enum GrammarCoverage {
 ///
 /// Spec: CSS Cascade Level 4 §7.3 — `initial`, `inherit`, `unset`, `revert`, `revert-layer`
 /// are valid for every property.
-fn is_cascade_wide_keyword(values: &[ComponentValue]) -> bool {
+#[must_use]
+pub fn is_cascade_wide_keyword(values: &[ComponentValue]) -> bool {
     let trimmed = trim_whitespace_slice(values);
     matches!(
         trimmed,
@@ -72,6 +73,24 @@ fn is_length_percentage(values: &[ComponentValue]) -> bool {
     LengthPercentage::parse(trim_whitespace_slice(values)).is_ok()
 }
 
+fn is_non_negative_length_percentage(values: &[ComponentValue]) -> bool {
+    let Ok(lp) = LengthPercentage::parse(trim_whitespace_slice(values)) else {
+        return false;
+    };
+    match lp {
+        LengthPercentage::Length(v, _) | LengthPercentage::Percentage(v) => v >= 0.0,
+        // CSS Values 4 §10.9: math expressions are range-clamped at used-value time.
+        LengthPercentage::Calc(_) => true,
+    }
+}
+
+fn is_non_negative_number(values: &[ComponentValue]) -> bool {
+    matches!(
+        trim_whitespace_slice(values),
+        [ComponentValue::PreservedToken(Token::Number { value, .. })] if *value >= 0.0
+    )
+}
+
 fn is_length(values: &[ComponentValue]) -> bool {
     ae_css::values::parse_length(trim_whitespace_slice(values)).is_ok()
 }
@@ -105,12 +124,16 @@ fn is_time(values: &[ComponentValue]) -> bool {
 /// The grammar class used to validate one property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Grammar {
+    CssWideOnly,
     Color,
     Length,
     LengthPercentage,
     LengthPercentageOrAuto,
     LengthOrAuto,
-    NumberOrAuto,
+    Gap,
+    FontSize,
+    LineHeight,
+    FontWeight,
     Number,
     NonNegativeNumber,
     Integer,
@@ -156,6 +179,21 @@ const BORDER_STYLE_KEYWORDS: &[&str] = &[
 
 const OVERFLOW_KEYWORDS: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
 
+const OVERSCROLL_BEHAVIOR_KEYWORDS: &[&str] = &["auto", "contain", "none"];
+
+const FONT_SIZE_KEYWORDS: &[&str] = &[
+    "xx-small",
+    "x-small",
+    "small",
+    "medium",
+    "large",
+    "x-large",
+    "xx-large",
+    "xxx-large",
+    "smaller",
+    "larger",
+];
+
 /// Looks up the grammar for a standard property. `None` means the property is unknown to
 /// this engine and declarations using it are invalid (dropped), matching the web platform's
 /// treatment of unsupported properties.
@@ -169,13 +207,15 @@ const OVERFLOW_KEYWORDS: &[&str] = &["visible", "hidden", "clip", "scroll", "aut
 #[allow(clippy::too_many_lines, clippy::match_same_arms)]
 fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
     use Grammar::{
-        Angle, BorderWidth, Color, Integer, IntegerOrAuto, Keywords, Length, LengthOrAuto,
-        LengthPercentage, LengthPercentageOrAuto, NonNegativeNumber, Number, NumberOrAuto,
-        Structural, Time,
+        Angle, BorderWidth, Color, CssWideOnly, FontSize, FontWeight, Gap, Integer, IntegerOrAuto,
+        Keywords, Length, LengthOrAuto, LengthPercentage, LengthPercentageOrAuto, LineHeight,
+        NonNegativeNumber, Number, Structural, Time,
     };
     let full = GrammarCoverage::Full;
     let structural = GrammarCoverage::Structural;
     let (grammar, coverage) = match name {
+        // Spec: CSS Cascade Level 5 §3.3 — `all` accepts only CSS-wide keywords.
+        "all" => (CssWideOnly, full),
         // Colors
         "color"
         | "background-color"
@@ -232,12 +272,18 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "padding-inline-end"
         | "padding-block-start"
         | "padding-block-end"
-        | "font-size"
         | "text-indent"
         | "stroke-width"
         | "stroke-miterlimit"
         | "stroke-dashoffset" => (LengthPercentage, full),
-        "line-height" | "font-weight" => (NumberOrAuto, full),
+        // Spec: CSS Box Alignment Level 3 §8.1 (`normal | <length-percentage [0,∞]>`).
+        "row-gap" | "column-gap" => (Gap, full),
+        // Spec: CSS Fonts Level 4 §2.5 (`<absolute-size> | <relative-size> | <length-percentage [0,∞]>`).
+        "font-size" => (FontSize, full),
+        // Spec: CSS Inline Layout Level 3 §2.2 (`normal | <number [0,∞]> | <length [0,∞]> | <percentage [0,∞]>`).
+        "line-height" => (LineHeight, full),
+        // Spec: CSS Fonts Level 4 §2.2 (`normal | bold | bolder | lighter | <number [1,1000]>`).
+        "font-weight" => (FontWeight, full),
         "letter-spacing" | "word-spacing" => (LengthOrAuto, full),
         "border-spacing" | "perspective" | "tab-size" | "border-spacing-x" | "border-spacing-y" => {
             (Length, full)
@@ -281,8 +327,10 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
             ]),
             full,
         ),
-        "overflow-x" | "overflow-y" | "overscroll-behavior-x" | "overscroll-behavior-y" => {
-            (Keywords(OVERFLOW_KEYWORDS), full)
+        "overflow-x" | "overflow-y" => (Keywords(OVERFLOW_KEYWORDS), full),
+        // Spec: CSS Overscroll Behavior Level 1 §2 (`auto | contain | none`).
+        "overscroll-behavior-x" | "overscroll-behavior-y" => {
+            (Keywords(OVERSCROLL_BEHAVIOR_KEYWORDS), full)
         }
         "visibility" => (Keywords(&["visible", "hidden", "collapse"]), full),
         "font-style" => (Keywords(&["normal", "italic", "oblique"]), full),
@@ -604,7 +652,6 @@ fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
         | "descent-override"
         | "line-gap-override"
         | "unicode-range"
-        | "all"
         | "container"
         | "text-wrap"
         | "text-wrap-mode"
@@ -680,6 +727,8 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
         return validate_display(trimmed);
     }
     match grammar {
+        // Cascade-wide keywords and var() already returned true above.
+        Grammar::CssWideOnly => false,
         Grammar::Color => is_color(trimmed),
         Grammar::Length => is_length(trimmed),
         Grammar::LengthPercentage => is_length_percentage(trimmed),
@@ -692,17 +741,28 @@ pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool
         Grammar::LengthOrAuto => {
             is_single_ident_in(trimmed, &["auto", "normal"]) || is_length(trimmed)
         }
-        Grammar::NumberOrAuto => {
-            is_single_ident_in(trimmed, &["auto", "normal", "bold", "bolder", "lighter"])
-                || is_number(trimmed)
+        Grammar::Gap => {
+            is_single_ident_in(trimmed, &["normal"]) || is_non_negative_length_percentage(trimmed)
+        }
+        Grammar::FontSize => {
+            is_single_ident_in(trimmed, FONT_SIZE_KEYWORDS)
+                || is_non_negative_length_percentage(trimmed)
+        }
+        Grammar::LineHeight => {
+            is_single_ident_in(trimmed, &["normal"])
+                || is_non_negative_number(trimmed)
+                || is_non_negative_length_percentage(trimmed)
+        }
+        Grammar::FontWeight => {
+            is_single_ident_in(trimmed, &["normal", "bold", "bolder", "lighter"])
+                || matches!(
+                    trim_whitespace_slice(trimmed),
+                    [ComponentValue::PreservedToken(Token::Number { value, .. })]
+                        if (1.0..=1000.0).contains(value)
+                )
         }
         Grammar::Number => is_number(trimmed),
-        Grammar::NonNegativeNumber => {
-            matches!(
-                trim_whitespace_slice(trimmed),
-                [ComponentValue::PreservedToken(Token::Number { value, .. })] if *value >= 0.0
-            )
-        }
+        Grammar::NonNegativeNumber => is_non_negative_number(trimmed),
         Grammar::Integer => is_integer(trimmed),
         Grammar::IntegerOrAuto => is_single_ident_in(trimmed, &["auto"]) || is_integer(trimmed),
         Grammar::Angle => is_angle(trimmed),
@@ -990,6 +1050,8 @@ pub fn all_longhand_names() -> &'static [&'static str] {
         "visibility",
         "overflow-x",
         "overflow-y",
+        "overscroll-behavior-x",
+        "overscroll-behavior-y",
         "white-space",
         "text-align",
         "vertical-align",
@@ -1088,5 +1150,60 @@ mod tests {
     #[test]
     fn custom_properties_accept_anything() {
         assert!(valid("--Anything-Goes", "literally any tokens 123%"));
+    }
+
+    #[test]
+    fn all_gap_overscroll_font_size_and_line_height_grammars() {
+        // `all` accepts only CSS-wide keywords (or var()).
+        assert!(!valid("all", "red"));
+        assert!(!valid("all", "10px"));
+        assert!(valid("all", "initial"));
+        assert!(valid("all", "inherit"));
+        assert!(valid("all", "unset"));
+        assert!(valid("all", "revert"));
+        assert!(valid("all", "revert-layer"));
+
+        // `row-gap` / `column-gap`: normal | <length-percentage [0,∞]>
+        assert!(valid("row-gap", "normal"));
+        assert!(valid("row-gap", "10px"));
+        assert!(valid("column-gap", "20%"));
+        assert!(!valid("row-gap", "-5px"));
+        assert!(!valid("column-gap", "bogus"));
+
+        // `overscroll-behavior-x/y`: auto | contain | none
+        assert!(valid("overscroll-behavior-x", "auto"));
+        assert!(valid("overscroll-behavior-x", "contain"));
+        assert!(valid("overscroll-behavior-y", "none"));
+        assert!(!valid("overscroll-behavior-x", "scroll"));
+        assert!(!valid("overscroll-behavior-y", "hidden"));
+
+        // `font-size`: absolute-size | relative-size | <length-percentage [0,∞]>
+        for kw in [
+            "xx-small",
+            "x-small",
+            "small",
+            "medium",
+            "large",
+            "x-large",
+            "xx-large",
+            "xxx-large",
+            "smaller",
+            "larger",
+        ] {
+            assert!(valid("font-size", kw), "font-size: {kw} must be valid");
+        }
+        assert!(valid("font-size", "16px"));
+        assert!(valid("font-size", "120%"));
+        assert!(!valid("font-size", "-4px"));
+        assert!(!valid("font-size", "bold"));
+
+        // `line-height`: normal | <number [0,∞]> | <length [0,∞]> | <percentage [0,∞]>
+        assert!(valid("line-height", "normal"));
+        assert!(valid("line-height", "1.5"));
+        assert!(valid("line-height", "20px"));
+        assert!(valid("line-height", "150%"));
+        assert!(!valid("line-height", "bold"));
+        assert!(!valid("line-height", "auto"));
+        assert!(!valid("line-height", "-1"));
     }
 }

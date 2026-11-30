@@ -149,24 +149,52 @@ fn analyze_complex(selector: &ComplexSelector, analysis: &mut InvalidationAnalys
 
 fn analyze_pseudo(pseudo: &PseudoClass, analysis: &mut InvalidationAnalysis) {
     match pseudo {
-        PseudoClass::NthChild(nth) | PseudoClass::NthLastChild(nth) => {
+        PseudoClass::NthChild(nth) => {
             analysis.uses_structural_pseudos = true;
             if let Some(of) = &nth.of {
                 analyze_selector_list(of, analysis);
             }
         }
-        PseudoClass::FirstChild
-        | PseudoClass::LastChild
-        | PseudoClass::OnlyChild
-        | PseudoClass::FirstOfType
-        | PseudoClass::LastOfType
-        | PseudoClass::OnlyOfType
-        | PseudoClass::Empty
-        | PseudoClass::NthOfType(_)
-        | PseudoClass::NthLastOfType(_) => {
+        PseudoClass::NthLastChild(nth) => {
+            analysis.uses_structural_pseudos = true;
+            analysis.attribute_change.preceding_siblings = true;
+            analysis.structural_change.preceding_siblings = true;
+            if let Some(of) = &nth.of {
+                analyze_selector_list(of, analysis);
+            }
+        }
+        PseudoClass::FirstChild | PseudoClass::FirstOfType | PseudoClass::NthOfType(_) => {
             analysis.uses_structural_pseudos = true;
         }
-        PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) => {
+        PseudoClass::LastChild
+        | PseudoClass::OnlyChild
+        | PseudoClass::LastOfType
+        | PseudoClass::OnlyOfType
+        | PseudoClass::NthLastOfType(_) => {
+            // Spec: Selectors 4 §13.3–§13.4 — adding/removing a sibling changes end-relative
+            // indices of preceding siblings.
+            analysis.uses_structural_pseudos = true;
+            analysis.attribute_change.preceding_siblings = true;
+            analysis.structural_change.preceding_siblings = true;
+        }
+        PseudoClass::Empty => {
+            // Spec: Selectors 4 §13.2 — inserting/removing children flips `:empty` on the
+            // parent (an ancestor of the mutated child).
+            analysis.uses_structural_pseudos = true;
+            analysis.attribute_change.ancestors = true;
+            analysis.structural_change.ancestors = true;
+        }
+        PseudoClass::FocusWithin | PseudoClass::TargetWithin => {
+            // Spec: Selectors 4 §8.3, §9.5 — focus/target state changes on a descendant flip
+            // `:focus-within` / `:target-within` on all ancestors.
+            analysis.attribute_change.ancestors = true;
+            analysis.structural_change.ancestors = true;
+        }
+        PseudoClass::Is(list)
+        | PseudoClass::Where(list)
+        | PseudoClass::Not(list)
+        | PseudoClass::HostSelector(list)
+        | PseudoClass::HostContext(list) => {
             analyze_selector_list(list, analysis);
         }
         PseudoClass::Has(relatives) => {
@@ -214,5 +242,46 @@ mod tests {
         let nth = Stylesheet::parse("li:nth-child(2n) { color: red; }");
         let a = analyze_stylesheet(&nth);
         assert!(a.uses_structural_pseudos);
+    }
+
+    #[test]
+    fn end_relative_structural_pseudos_invalidate_preceding_siblings() {
+        for css in [
+            "li:last-child { color: red; }",
+            "li:only-child { color: red; }",
+            "li:nth-last-child(2n) { color: red; }",
+            "li:last-of-type { color: red; }",
+            "li:only-of-type { color: red; }",
+            "li:nth-last-of-type(2n) { color: red; }",
+        ] {
+            let a = analyze_stylesheet(&Stylesheet::parse(css));
+            assert!(
+                a.structural_change.preceding_siblings,
+                "{css} must set structural_change.preceding_siblings"
+            );
+            assert!(
+                a.attribute_change.preceding_siblings,
+                "{css} must set attribute_change.preceding_siblings"
+            );
+        }
+    }
+
+    #[test]
+    fn within_and_empty_pseudos_invalidate_ancestors() {
+        for css in [
+            "form:focus-within { color: red; }",
+            "section:target-within { color: red; }",
+            "div:empty { color: red; }",
+        ] {
+            let a = analyze_stylesheet(&Stylesheet::parse(css));
+            assert!(
+                a.attribute_change.ancestors,
+                "{css} must set attribute_change.ancestors"
+            );
+            assert!(
+                a.structural_change.ancestors,
+                "{css} must set structural_change.ancestors"
+            );
+        }
     }
 }

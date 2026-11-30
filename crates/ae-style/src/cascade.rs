@@ -65,6 +65,12 @@ pub struct CascadeInput {
     /// within the sheet in the low 32 bits, so independent sheets concatenate rather than
     /// compare per-sheet ordinals in isolation.
     pub order: u64,
+    /// Longhand expanded from the `all` shorthand. After `var()` substitution the value
+    /// must be a CSS-wide keyword; anything else invalidates the longhand at computed-value
+    /// time instead of being re-parsed against that longhand's grammar.
+    ///
+    /// Spec: CSS Cascade Level 5 §3.3.
+    pub css_wide_only: bool,
 }
 
 /// Layer-position sentinel sorting after every explicit nested layer at its level.
@@ -216,14 +222,15 @@ pub fn cascade_property_key(name: &str) -> String {
 /// Expands the well-defined multi-longhand shorthands in a declaration list.
 ///
 /// Spec: CSS Cascade Level 5 §4 — a shorthand is expanded to its longhands before the
-/// cascade; if any part is unparseable the whole declaration is dropped (here: left
-/// unexpanded and diagnosed upstream, never half-applied).
+/// cascade. If any component is unparseable, or a CSS-wide keyword is mixed with other
+/// components, the whole declaration is dropped and never half-applied.
 ///
 /// Covered shorthands: `margin`, `padding`, `inset`, `border-width`, `border-style`,
 /// `border-color`, `overflow`, `overscroll-behavior`, `gap` (`row-gap`/`column-gap`),
-/// `place-content`, `place-items`, `place-self`, and `inset-inline`/`inset-block`.
-/// Complex grammar shorthands (`border`, `background`, `font`, `flex`, `grid-*`) remain
-/// single declarations for the layout milestone; they are never silently misapplied.
+/// `place-content`, `place-items`, `place-self`, `inset-inline`/`inset-block`, and `all`
+/// (CSS-wide keywords only, Cascade 5 §3.3). Complex grammar shorthands (`border`,
+/// `background`, `font`, `flex`, `grid-*`) remain single declarations for the layout
+/// milestone; they are never silently misapplied.
 #[must_use]
 pub fn expand_shorthands(declarations: &[RawDeclaration]) -> Vec<RawDeclaration> {
     let mut out = Vec::new();
@@ -289,9 +296,8 @@ pub fn expand_shorthands(declarations: &[RawDeclaration]) -> Vec<RawDeclaration>
                 // grammar accepts only CSS-wide keywords; anything else is invalid and
                 // the declaration drops atomically.
                 let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
-                let keyword_ok =
-                    matches!(trimmed, [ComponentValue::PreservedToken(Token::Ident(_))])
-                        || crate::properties::contains_var_reference_pub(trimmed);
+                let keyword_ok = crate::properties::is_cascade_wide_keyword(trimmed)
+                    || crate::properties::contains_var_reference_pub(trimmed);
                 if keyword_ok {
                     for longhand in crate::properties::all_longhand_names() {
                         out.push(RawDeclaration {
@@ -322,6 +328,13 @@ fn expand_box4(declaration: &RawDeclaration, longhands: &[&str; 4], out: &mut Ve
     if groups.is_empty() || groups.len() > 4 {
         return;
     }
+    if groups.len() > 1
+        && groups
+            .iter()
+            .any(|g| crate::properties::is_cascade_wide_keyword(g))
+    {
+        return;
+    }
     // var()-deferred values cannot be validated yet; everything else must satisfy the
     // longhand grammar of every position it replicates into.
     let replicated: Vec<&[ComponentValue]> = match groups.len() {
@@ -348,33 +361,49 @@ fn expand_box4(declaration: &RawDeclaration, longhands: &[&str; 4], out: &mut Ve
 }
 
 /// Expands a two-component shorthand (`first second`); a single value replicates.
+///
+/// Spec: CSS Cascade Level 4 §4.1 — shorthand expansion is strictly atomic: if there are
+/// more than 2 components, CSS-wide keywords are mixed with other tokens, or any target
+/// longhand rejects its component, the entire shorthand declaration is discarded.
 fn expand_two(declaration: &RawDeclaration, longhands: &[&str; 2], out: &mut Vec<RawDeclaration>) {
     let groups = whitespace_groups(&declaration.value);
     if groups.is_empty() || groups.len() > 2 {
-        out.push(declaration.clone());
         return;
     }
-    let first = groups[0];
-    let second = if groups.len() == 2 {
-        groups[1]
-    } else {
-        groups[0]
-    };
+    if groups.len() > 1
+        && groups
+            .iter()
+            .any(|g| crate::properties::is_cascade_wide_keyword(g))
+    {
+        return;
+    }
+    let pair = [
+        groups[0],
+        if groups.len() == 2 {
+            groups[1]
+        } else {
+            groups[0]
+        },
+    ];
+    for (idx, longhand) in longhands.iter().enumerate() {
+        let group = pair[idx];
+        if !crate::properties::contains_var_reference_pub(group)
+            && !crate::properties::validate_declaration_value(longhand, group)
+        {
+            return;
+        }
+    }
     for (idx, longhand) in longhands.iter().enumerate() {
         out.push(RawDeclaration {
             name: (*longhand).to_owned(),
-            value: if idx == 0 {
-                first.to_vec()
-            } else {
-                second.to_vec()
-            },
+            value: pair[idx].to_vec(),
             important: declaration.important,
         });
     }
 }
 
 /// Splits component values into top-level whitespace-separated groups.
-fn whitespace_groups(values: &[ComponentValue]) -> Vec<&[ComponentValue]> {
+pub(crate) fn whitespace_groups(values: &[ComponentValue]) -> Vec<&[ComponentValue]> {
     let mut groups = Vec::new();
     let mut start = 0_usize;
     let mut in_group = false;
@@ -423,6 +452,7 @@ mod tests {
             specificity: Specificity::ZERO,
             proximity: None,
             order,
+            css_wide_only: false,
         }
     }
 
@@ -556,5 +586,34 @@ mod tests {
         assert!(expanded[3].value.iter().any(|v| {
             matches!(v, ComponentValue::PreservedToken(Token::Dimension { unit, .. }) if unit == "px")
         }));
+    }
+
+    #[test]
+    fn two_component_and_all_shorthands_are_strictly_atomic() {
+        // Invalid `all: red` drops completely.
+        assert_eq!(expand_shorthands(&[decl("all", "red", false)]).len(), 0);
+        assert_ne!(expand_shorthands(&[decl("all", "initial", false)]).len(), 0);
+
+        // Invalid second component drops entire shorthand atomically.
+        assert_eq!(
+            expand_shorthands(&[decl("overflow", "hidden bogus", false)]).len(),
+            0
+        );
+        // Overlong two-component shorthand drops completely (never pushed raw).
+        assert_eq!(
+            expand_shorthands(&[decl("overflow", "hidden auto scroll", false)]).len(),
+            0
+        );
+
+        // Valid `gap` and `overscroll-behavior` expand cleanly.
+        let gap = expand_shorthands(&[decl("gap", "10px 20px", false)]);
+        assert_eq!(gap.len(), 2);
+        assert_eq!(gap[0].name, "row-gap");
+        assert_eq!(gap[1].name, "column-gap");
+
+        let overscroll = expand_shorthands(&[decl("overscroll-behavior", "contain", false)]);
+        assert_eq!(overscroll.len(), 2);
+        assert_eq!(overscroll[0].name, "overscroll-behavior-x");
+        assert_eq!(overscroll[1].name, "overscroll-behavior-y");
     }
 }

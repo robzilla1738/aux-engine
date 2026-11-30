@@ -371,9 +371,13 @@ pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
     if trimmed.len() == 1 {
         match &trimmed[0] {
             ComponentValue::PreservedToken(Token::Ident(ident)) => {
-                // Color properties get typed color resolution; `currentcolor` is resolved
-                // during used-value time per property definitions.
-                if (is_color_property(name) || ident.eq_ignore_ascii_case("currentcolor"))
+                // Spec: CSS Color Level 4 §4.4 — preserve `currentcolor` so the resolver
+                // treats `color: currentcolor` as `inherit` and resolves other properties
+                // against the element's final computed `color` in Pass 4.
+                if ident.eq_ignore_ascii_case("currentcolor") {
+                    return PropertyValue::Keyword("currentcolor".to_owned());
+                }
+                if is_color_property(name)
                     && let Ok(color) = parse_color_from_values(trimmed)
                 {
                     return PropertyValue::Color(color.resolve(Rgba::from_u8(0, 0, 0, 255), false));

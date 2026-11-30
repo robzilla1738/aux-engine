@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 ae-base.workspace = true
-sha2.workspace = true
 
 [lints]
 workspace = true

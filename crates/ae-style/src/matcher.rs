@@ -581,14 +581,23 @@ fn matches_relative<E: Element>(
     let Some(absolutized) = absolutized else {
         return false;
     };
+    // Do NOT pass `ctx.bloom` into `:has()` matching: `ctx.bloom` only contains ancestors of
+    // `anchor`, NOT descendants or siblings of `anchor`, so pruning against it causes false
+    // negatives on selectors like `div:has(.a .b)` or `div:has(+ .a .b)`.
     let scoped_ctx = MatchingContext {
         scope: Some(anchor),
         pseudo: ctx.pseudo,
         namespaces: ctx.namespaces,
-        bloom: ctx.bloom,
+        bloom: None,
         host: ctx.host,
         default_namespace: ctx.default_namespace,
     };
+    let has_inner_combinators = !relative.selector.combinators.is_empty();
+    let has_inner_sibling = relative
+        .selector
+        .combinators
+        .iter()
+        .any(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling));
     match relative.combinator {
         // For descendant and child leading combinators the subject of the absolutized
         // selector can be any descendant of the anchor: `:scope > .a .b` still allows `.b`
@@ -596,13 +605,35 @@ fn matches_relative<E: Element>(
         Combinator::Descendant | Combinator::Child => {
             matches_in_subtree(&absolutized, anchor, &scoped_ctx)
         }
-        Combinator::NextSibling => anchor
-            .next_sibling_element()
-            .is_some_and(|next| matches_complex(&absolutized, &next, &scoped_ctx)),
+        Combinator::NextSibling => {
+            if has_inner_sibling {
+                // e.g. `div:has(+ .a + .b)` or `div:has(+ .a ~ .b .c)`: subject can be any
+                // subsequent sibling of `anchor` or a descendant of one.
+                let mut sibling = anchor.next_sibling_element();
+                while let Some(current) = sibling {
+                    if matches_complex(&absolutized, &current, &scoped_ctx)
+                        || matches_in_subtree(&absolutized, &current, &scoped_ctx)
+                    {
+                        return true;
+                    }
+                    sibling = current.next_sibling_element();
+                }
+                false
+            } else {
+                anchor.next_sibling_element().is_some_and(|next| {
+                    matches_complex(&absolutized, &next, &scoped_ctx)
+                        || (has_inner_combinators
+                            && matches_in_subtree(&absolutized, &next, &scoped_ctx))
+                })
+            }
+        }
         Combinator::SubsequentSibling => {
             let mut sibling = anchor.next_sibling_element();
             while let Some(current) = sibling {
-                if matches_complex(&absolutized, &current, &scoped_ctx) {
+                if matches_complex(&absolutized, &current, &scoped_ctx)
+                    || (has_inner_combinators
+                        && matches_in_subtree(&absolutized, &current, &scoped_ctx))
+                {
                     return true;
                 }
                 sibling = current.next_sibling_element();

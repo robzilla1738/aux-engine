@@ -560,3 +560,24 @@ fn default_expansion_ceiling_stops_billion_laughs_and_allows_ordinary_entities()
     );
     Ok(())
 }
+
+#[test]
+fn unparsed_entities_record_the_system_identifier() -> Result<(), String> {
+    let xml = r#"<!DOCTYPE r [
+        <!ENTITY logo SYSTEM "logo.gif" NDATA gif>
+        <!ENTITY pic PUBLIC "-//example//pic" "pic.png" NDATA png>
+        <!ENTITY parsed SYSTEM "parsed.xml">
+        <!ENTITY logo SYSTEM "second.gif" NDATA gif>
+    ]><r/>"#;
+    let doc = XmlParser::parse_document(xml).map_err(|error| error.to_string())?;
+    if doc.unparsed_entity_uri("logo") != Some("logo.gif") {
+        return Err(format!("logo: {:?}", doc.unparsed_entity_uri("logo")));
+    }
+    if doc.unparsed_entity_uri("pic") != Some("pic.png") {
+        return Err(format!("pic: {:?}", doc.unparsed_entity_uri("pic")));
+    }
+    if doc.unparsed_entity_uri("parsed").is_some() || doc.unparsed_entity_uri("absent").is_some() {
+        return Err("invented an unparsed entity URI".into());
+    }
+    Ok(())
+}

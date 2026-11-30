@@ -277,3 +277,28 @@ fn namespace_nodes_and_principal_node_type_follow_xpath() -> Result<(), String> 
     assert_eq!(default_ns, "urn:a");
     Ok(())
 }
+
+#[test]
+fn bare_xpath_document_errors_and_unparsed_entity_uri_reads_the_source() -> Result<(), String> {
+    let missing = evaluate_xpath("<r/>", "document('a.xml')").map_err(|error| error.to_string());
+    if missing.is_ok() {
+        return Err(format!(
+            "document() without a loader succeeded: {missing:?}"
+        ));
+    }
+    let stylesheet = evaluate_xpath("<r/>", "document('')").map_err(|error| error.to_string());
+    match stylesheet {
+        Err(error) if error.contains("no stylesheet") => {}
+        other => return Err(format!("document('') from XPath: {other:?}")),
+    }
+    let xml = r#"<!DOCTYPE r [<!ENTITY logo SYSTEM "logo.gif" NDATA gif>]><r/>"#;
+    match evaluate_xpath(xml, "unparsed-entity-uri('logo')").map_err(|error| error.to_string())? {
+        XPathResult::String(uri) if uri == "logo.gif" => {}
+        other => return Err(format!("unparsed-entity-uri: {other:?}")),
+    }
+    match evaluate_xpath(xml, "unparsed-entity-uri('absent')").map_err(|error| error.to_string())? {
+        XPathResult::String(uri) if uri.is_empty() => {}
+        other => return Err(format!("absent entity: {other:?}")),
+    }
+    Ok(())
+}

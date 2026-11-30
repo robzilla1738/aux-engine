@@ -111,6 +111,8 @@ pub struct XmlDocument {
     children: Vec<Vec<usize>>,
     parent: Vec<Option<usize>>,
     root_element: Option<usize>,
+    /// System identifiers of unparsed entities, in declaration order. The first declaration wins.
+    unparsed_entities: HashMap<String, String>,
 }
 
 impl XmlDocument {
@@ -120,7 +122,17 @@ impl XmlDocument {
             children: vec![Vec::new()],
             parent: vec![None],
             root_element: None,
+            unparsed_entities: HashMap::new(),
         }
+    }
+
+    /// URI of an unparsed entity declared in this document's DTD.
+    ///
+    /// Spec: XML 1.0 unparsed entity, exposed to XSLT as `unparsed-entity-uri()`.
+    /// The value is the system identifier as written. Absent names have no URI.
+    #[must_use]
+    pub fn unparsed_entity_uri(&self, name: &str) -> Option<&str> {
+        self.unparsed_entities.get(name).map(String::as_str)
     }
     fn add_node(&mut self, parent: usize, node: OutputNode) -> usize {
         let id = self.nodes.len();
@@ -545,6 +557,27 @@ impl<'a> XmlParser<'a> {
         }
         Ok(self.input[start..self.pos].to_owned())
     }
+    /// `SYSTEM` or `PUBLIC` external identifier. Returns the system literal.
+    fn external_id(&mut self) -> Result<String, XmlError> {
+        if self.consume("SYSTEM") {
+            if !self.skip_ws_counted() {
+                return Err(self.err("SYSTEM identifier lacks whitespace"));
+            }
+            return self.literal();
+        }
+        if self.consume("PUBLIC") {
+            if !self.skip_ws_counted() {
+                return Err(self.err("PUBLIC identifier lacks whitespace"));
+            }
+            let _public_id = self.literal()?;
+            if !self.skip_ws_counted() {
+                return Err(self.err("missing whitespace before system identifier"));
+            }
+            return self.literal();
+        }
+        Err(self.err("external entity declaration lacks SYSTEM or PUBLIC"))
+    }
+
     fn literal(&mut self) -> Result<String, XmlError> {
         let quote = self.input[self.pos..]
             .chars()
@@ -802,18 +835,34 @@ impl<'a> XmlParser<'a> {
                 self.construct_entity_replacement(&literal_value, 0, &mut Vec::new())?;
             if parameter {
                 self.parameter_entities.entry(name).or_insert(replacement);
-            } else {
+            } else if !self.document.unparsed_entities.contains_key(&name) {
+                // The first declaration wins. An earlier unparsed entity keeps the name.
                 self.entities.entry(name).or_insert(replacement);
             }
         } else {
-            // External entities are outside this parser's non-validating scope. Consume the
-            // declaration lexically so a later reference is diagnosed as undefined rather than
-            // silently expanding external bytes.
-            while self.pos < self.input.len() && !self.consume(">") {
-                self.pos += self.input[self.pos..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8);
+            // External parsed entities are outside this parser's non-validating scope.
+            // Unparsed entities (NDATA) record the system identifier and are never fetched.
+            let system_id = self.external_id()?;
+            self.skip_ws();
+            if self.starts("NDATA") {
+                if parameter {
+                    return Err(self.err("parameter entity cannot declare NDATA"));
+                }
+                self.pos += 5;
+                if !self.skip_ws_counted() {
+                    return Err(self.err("NDATA must be followed by whitespace"));
+                }
+                let _notation = self.take_name()?;
+                if !self.entities.contains_key(&name) {
+                    self.document
+                        .unparsed_entities
+                        .entry(name)
+                        .or_insert(system_id);
+                }
+            }
+            self.skip_ws();
+            if !self.consume(">") {
+                return Err(self.err("unterminated entity declaration"));
             }
             return Ok(());
         }

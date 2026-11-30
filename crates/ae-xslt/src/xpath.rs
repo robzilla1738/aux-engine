@@ -12,18 +12,78 @@
 // and exact IEEE-754 comparisons required by XPath 1.0.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ae_xml::{XmlDocument, XmlNodeKind};
 
+use crate::docs::DocSet;
 use crate::number::{DecimalFormat, default_decimal_format, format_number};
 use crate::{ResultFragment, XSLT_NAMESPACE, XsltError};
 
 /// `XPath` node identity, including attribute and namespace nodes which are not tree children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum XNode {
-    Tree(usize),
-    Attribute { owner: usize, index: usize },
-    Namespace { owner: usize, index: usize },
+    Tree {
+        doc: u32,
+        index: usize,
+    },
+    Attribute {
+        doc: u32,
+        owner: usize,
+        index: usize,
+    },
+    Namespace {
+        doc: u32,
+        owner: usize,
+        index: usize,
+    },
+}
+
+impl XNode {
+    /// Source-document tree node. Document 0 is the primary source.
+    pub(crate) fn tree(index: usize) -> Self {
+        Self::Tree { doc: 0, index }
+    }
+
+    pub(crate) fn at(doc: u32, index: usize) -> Self {
+        Self::Tree { doc, index }
+    }
+
+    pub(crate) fn doc_id(self) -> u32 {
+        match self {
+            Self::Tree { doc, .. } | Self::Attribute { doc, .. } | Self::Namespace { doc, .. } => {
+                doc
+            }
+        }
+    }
+
+    pub(crate) fn is_root(self) -> bool {
+        matches!(self, Self::Tree { index: 0, .. })
+    }
+
+    /// Tree node in this node's document.
+    pub(crate) fn child(self, index: usize) -> Self {
+        Self::Tree {
+            doc: self.doc_id(),
+            index,
+        }
+    }
+
+    pub(crate) fn attribute_in(self, owner: usize, index: usize) -> Self {
+        Self::Attribute {
+            doc: self.doc_id(),
+            owner,
+            index,
+        }
+    }
+
+    pub(crate) fn namespace_in(self, owner: usize, index: usize) -> Self {
+        Self::Namespace {
+            doc: self.doc_id(),
+            owner,
+            index,
+        }
+    }
 }
 
 /// `XPath` 1.0 value.
@@ -51,12 +111,15 @@ impl XPathValue {
         }
     }
     /// `XPath` string conversion.
+    ///
+    /// A node-set uses the string-value of its first node in document order, read from
+    /// that node's own document.
     #[must_use]
-    pub(crate) fn string(&self, doc: &XmlDocument) -> String {
+    pub(crate) fn string(&self, docs: &DocSet<'_>) -> String {
         match self {
-            Self::Nodes(nodes) => nodes
-                .first()
-                .map_or_else(String::new, |n| string_value(doc, *n)),
+            Self::Nodes(nodes) => nodes.first().map_or_else(String::new, |node| {
+                string_value(&docs.get(node.doc_id()), *node)
+            }),
             Self::ResultTreeFragment(fragment) => fragment.string_value(),
             Self::String(s) => s.clone(),
             Self::Number(n) => xpath_number_string(*n),
@@ -67,7 +130,7 @@ impl XPathValue {
     ///
     /// Spec: `XPath` 1.0 §4.4 (`number()`).
     #[must_use]
-    pub(crate) fn number(&self, doc: &XmlDocument) -> f64 {
+    pub(crate) fn number(&self, docs: &DocSet<'_>) -> f64 {
         match self {
             Self::Number(n) => *n,
             Self::Boolean(b) => {
@@ -78,7 +141,7 @@ impl XPathValue {
                 }
             }
             Self::String(s) => xpath_parse_number(s),
-            Self::Nodes(_) | Self::ResultTreeFragment(_) => xpath_parse_number(&self.string(doc)),
+            Self::Nodes(_) | Self::ResultTreeFragment(_) => xpath_parse_number(&self.string(docs)),
         }
     }
 }
@@ -199,16 +262,37 @@ pub(crate) fn namespace_node_parts(
 /// `current` is the XSLT current node (XSLT 1.0 §12.4). It stays fixed while `node` changes
 /// inside predicates. For a bare `XPath` expression the two start equal.
 #[derive(Debug, Clone)]
-pub(crate) struct XPathContext<'a> {
-    pub document: &'a XmlDocument,
+pub(crate) struct XPathContext<'a, 'b> {
+    pub docs: &'a DocSet<'a>,
     pub node: XNode,
     /// XSLT current node. Not the predicate context node.
     pub current: XNode,
     pub position: usize,
     pub size: usize,
-    pub variables: &'a BTreeMap<String, XPathValue>,
-    pub namespaces: &'a BTreeMap<String, String>,
-    pub decimal_formats: &'a BTreeMap<String, DecimalFormat>,
+    pub variables: &'b BTreeMap<String, XPathValue>,
+    pub namespaces: &'b BTreeMap<String, String>,
+    pub decimal_formats: &'b BTreeMap<String, DecimalFormat>,
+    /// Href of the stylesheet module that contains the expression being evaluated.
+    pub module_base: &'a str,
+}
+
+impl XPathContext<'_, '_> {
+    fn doc(&self) -> Arc<XmlDocument> {
+        self.docs.get(self.node.doc_id())
+    }
+
+    fn parent_of(&self, node: XNode) -> Option<XNode> {
+        parent(&self.docs.get(node.doc_id()), node)
+    }
+}
+
+/// Namespaces, decimal formats, and documents shared by one expression evaluation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EvalEnv<'a, 'b> {
+    pub docs: &'a DocSet<'a>,
+    pub namespaces: &'b BTreeMap<String, String>,
+    pub decimal_formats: &'b BTreeMap<String, DecimalFormat>,
+    pub module_base: &'a str,
 }
 
 /// `XPath` parse and evaluation depth is bounded only by stack protection.
@@ -883,7 +967,7 @@ pub(crate) fn parse_xpath(input: &str) -> Result<Expr, XsltError> {
 #[must_use]
 pub(crate) fn string_value(doc: &XmlDocument, node: XNode) -> String {
     match node {
-        XNode::Tree(index) => match doc.node_kind(index) {
+        XNode::Tree { index, .. } => match doc.node_kind(index) {
             Some(XmlNodeKind::Text) => doc.text(index).unwrap_or("").to_owned(),
             Some(XmlNodeKind::Comment) => doc.comment(index).unwrap_or("").to_owned(),
             Some(XmlNodeKind::ProcessingInstruction) => doc
@@ -891,19 +975,21 @@ pub(crate) fn string_value(doc: &XmlDocument, node: XNode) -> String {
                 .map_or_else(String::new, |(_, data)| data.to_owned()),
             _ => doc.string_value(index),
         },
-        XNode::Attribute { owner, index } => doc
+        XNode::Attribute { owner, index, .. } => doc
             .element(owner)
             .and_then(|e| e.attributes.get(index))
             .map_or_else(String::new, |a| a.value.clone()),
-        XNode::Namespace { owner, index } => namespace_node_parts(doc, owner, index).1.to_owned(),
+        XNode::Namespace { owner, index, .. } => {
+            namespace_node_parts(doc, owner, index).1.to_owned()
+        }
     }
 }
 
-fn node_sort_key(node: XNode) -> (usize, u8, usize) {
+fn node_sort_key(node: XNode) -> (u32, usize, u8, usize) {
     match node {
-        XNode::Tree(i) => (i, 0, 0),
-        XNode::Namespace { owner, index } => (owner, 1, index),
-        XNode::Attribute { owner, index } => (owner, 2, index),
+        XNode::Tree { doc, index } => (doc, index, 0, 0),
+        XNode::Namespace { doc, owner, index } => (doc, owner, 1, index),
+        XNode::Attribute { doc, owner, index } => (doc, owner, 2, index),
     }
 }
 fn sort_dedup(nodes: &mut Vec<XNode>) {
@@ -913,11 +999,11 @@ fn sort_dedup(nodes: &mut Vec<XNode>) {
 
 fn tree_children(doc: &XmlDocument, node: XNode) -> Vec<XNode> {
     match node {
-        XNode::Tree(i) => doc
+        XNode::Tree { index: i, .. } => doc
             .children(i)
             .iter()
             .filter(|x| doc.node_kind(**x) != Some(XmlNodeKind::Doctype))
-            .map(|x| XNode::Tree(*x))
+            .map(|x| node.child(*x))
             .collect(),
         _ => Vec::new(),
     }
@@ -935,9 +1021,9 @@ fn tree_descendants(doc: &XmlDocument, node: XNode) -> Vec<XNode> {
 }
 fn parent(doc: &XmlDocument, node: XNode) -> Option<XNode> {
     match node {
-        XNode::Tree(i) => doc.parent(i).map(XNode::Tree),
+        XNode::Tree { index: i, .. } => doc.parent(i).map(|parent| node.child(parent)),
         XNode::Attribute { owner, .. } | XNode::Namespace { owner, .. } => {
-            doc.element(owner).map(|_| XNode::Tree(owner))
+            doc.element(owner).map(|_| node.child(owner))
         }
     }
 }
@@ -958,20 +1044,20 @@ fn is_ancestor(doc: &XmlDocument, ancestor: XNode, node: XNode) -> bool {
 }
 fn subtree_max(doc: &XmlDocument, node: XNode) -> usize {
     let root = match node {
-        XNode::Tree(i) => i,
+        XNode::Tree { index: i, .. } => i,
         XNode::Attribute { owner, .. } | XNode::Namespace { owner, .. } => owner,
     };
-    tree_descendants(doc, XNode::Tree(root))
+    tree_descendants(doc, node.child(root))
         .iter()
         .fold(root, |max, n| {
             max.max(match n {
-                XNode::Tree(i) => *i,
+                XNode::Tree { index: i, .. } => *i,
                 _ => root,
             })
         })
 }
 fn siblings(doc: &XmlDocument, node: XNode, following: bool) -> Vec<XNode> {
-    let XNode::Tree(index) = node else {
+    let XNode::Tree { index, .. } = node else {
         return Vec::new();
     };
     let Some(p) = doc.parent(index) else {
@@ -982,20 +1068,19 @@ fn siblings(doc: &XmlDocument, node: XNode, following: bool) -> Vec<XNode> {
         return Vec::new();
     };
     if following {
-        children[pos + 1..]
-            .iter()
-            .map(|x| XNode::Tree(*x))
-            .collect()
+        children[pos + 1..].iter().map(|x| node.child(*x)).collect()
     } else {
         children[..pos]
             .iter()
             .rev()
-            .map(|x| XNode::Tree(*x))
+            .map(|x| node.child(*x))
             .collect()
     }
 }
-fn all_tree_nodes(doc: &XmlDocument) -> Vec<XNode> {
-    (0..doc.node_count()).map(XNode::Tree).collect()
+fn all_tree_nodes(doc: &XmlDocument, origin: XNode) -> Vec<XNode> {
+    (0..doc.node_count())
+        .map(|index| origin.child(index))
+        .collect()
 }
 
 fn axis_nodes(doc: &XmlDocument, node: XNode, axis: Axis) -> Vec<XNode> {
@@ -1008,34 +1093,35 @@ fn axis_nodes(doc: &XmlDocument, node: XNode, axis: Axis) -> Vec<XNode> {
         Axis::PrecedingSibling => siblings(doc, node, false),
         Axis::Following => {
             let end = subtree_max(doc, node);
-            all_tree_nodes(doc)
+            all_tree_nodes(doc, node)
                 .into_iter()
-                .filter(|n| matches!(n, XNode::Tree(i) if *i > end))
+                .filter(|n| matches!(n, XNode::Tree { index: i, .. } if *i > end))
                 .collect()
         }
         Axis::Preceding => {
             let start = match node {
-                XNode::Tree(i) => i,
+                XNode::Tree { index: i, .. } => i,
                 XNode::Attribute { owner, .. } | XNode::Namespace { owner, .. } => owner,
             };
-            all_tree_nodes(doc)
+            all_tree_nodes(doc, node)
                 .into_iter()
                 .filter(|n| {
-                    matches!(n, XNode::Tree(i) if *i < start) && !is_ancestor(doc, *n, node)
+                    matches!(n, XNode::Tree { index: i, .. } if *i < start)
+                        && !is_ancestor(doc, *n, node)
                 })
                 .rev()
                 .collect()
         }
         Axis::Attribute => match node {
-            XNode::Tree(owner) => doc.element(owner).map_or_else(Vec::new, |e| {
+            XNode::Tree { index: owner, .. } => doc.element(owner).map_or_else(Vec::new, |e| {
                 (0..e.attributes.len())
-                    .map(|index| XNode::Attribute { owner, index })
+                    .map(|index| node.attribute_in(owner, index))
                     .collect()
             }),
             _ => Vec::new(),
         },
         Axis::Namespace => match node {
-            XNode::Tree(owner) if doc.element(owner).is_some() => {
+            XNode::Tree { index: owner, .. } if doc.element(owner).is_some() => {
                 let mut chain = vec![owner];
                 let mut cur = doc.parent(owner);
                 while let Some(p) = cur {
@@ -1054,19 +1140,13 @@ fn axis_nodes(doc: &XmlDocument, node: XNode, axis: Axis) -> Vec<XNode> {
                                 continue;
                             }
                             if seen.insert(prefix.clone()) {
-                                out.push(XNode::Namespace {
-                                    owner: element,
-                                    index,
-                                });
+                                out.push(node.namespace_in(element, index));
                             }
                         }
                     }
                 }
                 if seen.insert(Some("xml".to_owned())) {
-                    out.push(XNode::Namespace {
-                        owner,
-                        index: IMPLICIT_XML_NAMESPACE_INDEX,
-                    });
+                    out.push(node.namespace_in(owner, IMPLICIT_XML_NAMESPACE_INDEX));
                 }
                 out
             }
@@ -1094,14 +1174,14 @@ fn expanded_name_matches(
 ) -> bool {
     let (prefix, local) = qname_parts(test);
     let (namespace, _node_prefix, node_local) = match node {
-        XNode::Tree(i) => doc.element(i).map_or((None, None, ""), |e| {
+        XNode::Tree { index: i, .. } => doc.element(i).map_or((None, None, ""), |e| {
             (
                 e.name.namespace.as_deref(),
                 e.name.prefix.as_deref(),
                 e.name.local.as_str(),
             )
         }),
-        XNode::Attribute { owner, index } => doc
+        XNode::Attribute { owner, index, .. } => doc
             .element(owner)
             .and_then(|e| e.attributes.get(index))
             .map_or((None, None, ""), |a| {
@@ -1111,7 +1191,7 @@ fn expanded_name_matches(
                     a.name.local.as_str(),
                 )
             }),
-        XNode::Namespace { owner, index } => {
+        XNode::Namespace { owner, index, .. } => {
             return namespace_node_parts(doc, owner, index).0.unwrap_or("") == test;
         }
     };
@@ -1141,7 +1221,7 @@ fn principal_node_matches(doc: &XmlDocument, node: XNode, axis: Axis) -> bool {
     match axis {
         Axis::Attribute => matches!(node, XNode::Attribute { .. }),
         Axis::Namespace => matches!(node, XNode::Namespace { .. }),
-        _ => matches!(node, XNode::Tree(i) if doc.element(i).is_some()),
+        _ => matches!(node, XNode::Tree { index: i, .. } if doc.element(i).is_some()),
     }
 }
 
@@ -1165,10 +1245,10 @@ fn node_test_matches(
         NodeTest::NamespaceWildcard(prefix) => {
             let expected = namespaces.get(prefix).map(String::as_str);
             let (ns, _) = match node {
-                XNode::Tree(i) => doc.element(i).map_or((None, None), |e| {
+                XNode::Tree { index: i, .. } => doc.element(i).map_or((None, None), |e| {
                     (e.name.namespace.as_deref(), e.name.prefix.as_deref())
                 }),
-                XNode::Attribute { owner, index } => doc
+                XNode::Attribute { owner, index, .. } => doc
                     .element(owner)
                     .and_then(|e| e.attributes.get(index))
                     .map_or((None, None), |a| {
@@ -1181,15 +1261,17 @@ fn node_test_matches(
         NodeTest::NodeType(kind, literal) => match kind {
             NodeTypeTest::Node => true,
             NodeTypeTest::Text => {
-                matches!(node, XNode::Tree(i) if doc.node_kind(i) == Some(XmlNodeKind::Text))
+                matches!(node, XNode::Tree { index: i, .. } if doc.node_kind(i) == Some(XmlNodeKind::Text))
             }
             NodeTypeTest::Comment => {
-                matches!(node, XNode::Tree(i) if doc.node_kind(i) == Some(XmlNodeKind::Comment))
+                matches!(node, XNode::Tree { index: i, .. } if doc.node_kind(i) == Some(XmlNodeKind::Comment))
             }
             NodeTypeTest::ProcessingInstruction => match node {
-                XNode::Tree(i) => doc.processing_instruction(i).is_some_and(|(target, _)| {
-                    literal.as_deref().is_none_or(|wanted| wanted == target)
-                }),
+                XNode::Tree { index: i, .. } => {
+                    doc.processing_instruction(i).is_some_and(|(target, _)| {
+                        literal.as_deref().is_none_or(|wanted| wanted == target)
+                    })
+                }
                 _ => false,
             },
         },
@@ -1209,7 +1291,7 @@ fn predicate_keeps(value: &XPathValue, position: usize) -> bool {
 fn filter_nodes(
     mut nodes: Vec<XNode>,
     predicates: &[Expr],
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     depth: usize,
 ) -> Result<Vec<XNode>, XsltError> {
     for predicate in predicates {
@@ -1236,7 +1318,7 @@ fn filter_nodes(
 
 fn eval_step(
     step: &Step,
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     input: Vec<XNode>,
     depth: usize,
 ) -> Result<Vec<XNode>, XsltError> {
@@ -1248,16 +1330,11 @@ fn eval_step(
     // not the first `x` in the document.
     let mut selected = Vec::new();
     for node in input {
-        let matched = axis_nodes(ctx.document, node, step.axis)
+        let doc = ctx.docs.get(node.doc_id());
+        let matched = axis_nodes(&doc, node, step.axis)
             .into_iter()
             .filter(|candidate| {
-                node_test_matches(
-                    ctx.document,
-                    *candidate,
-                    &step.test,
-                    ctx.namespaces,
-                    step.axis,
-                )
+                node_test_matches(&doc, *candidate, &step.test, ctx.namespaces, step.axis)
             })
             .collect();
         selected.extend(filter_nodes(matched, &step.predicates, ctx, depth)?);
@@ -1270,14 +1347,14 @@ fn eval_path(
     base: Option<&Expr>,
     absolute: bool,
     steps: &[Step],
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     depth: usize,
 ) -> Result<XPathValue, XsltError> {
     if depth >= crate::STACK_PROTECTION_LIMIT {
         return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
     let mut nodes = if absolute {
-        vec![XNode::Tree(0)]
+        vec![XNode::at(ctx.node.doc_id(), 0)]
     } else if let Some(base) = base {
         match eval_expr(base, ctx, depth + 1)? {
             XPathValue::Nodes(nodes) => nodes,
@@ -1294,63 +1371,71 @@ fn eval_path(
 }
 
 /// Spec: `XPath` 1.0 §3.4 (IEEE-754 numeric equality: `-0.0 = 0.0` is true, `NaN = NaN` is false).
-fn primitive_eq(left: &XPathValue, right: &XPathValue, doc: &XmlDocument) -> bool {
+fn node_string(docs: &DocSet<'_>, node: XNode) -> String {
+    string_value(&docs.get(node.doc_id()), node)
+}
+
+fn primitive_eq(left: &XPathValue, right: &XPathValue, docs: &DocSet<'_>) -> bool {
     match (left, right) {
         (XPathValue::Boolean(_), _) | (_, XPathValue::Boolean(_)) => {
             left.boolean() == right.boolean()
         }
         (XPathValue::Number(_), _) | (_, XPathValue::Number(_)) => {
-            left.number(doc) == right.number(doc)
+            left.number(docs) == right.number(docs)
         }
-        _ => left.string(doc) == right.string(doc),
+        _ => left.string(docs) == right.string(docs),
     }
 }
-fn compare(op: BinaryOp, left: &XPathValue, right: &XPathValue, doc: &XmlDocument) -> bool {
+fn compare(op: BinaryOp, left: &XPathValue, right: &XPathValue, docs: &DocSet<'_>) -> bool {
     // Spec: XPath 1.0 §3.4 — comparing a node-set and a boolean converts the node-set to boolean.
     if (matches!(left, XPathValue::Nodes(_)) && matches!(right, XPathValue::Boolean(_)))
         || (matches!(left, XPathValue::Boolean(_)) && matches!(right, XPathValue::Nodes(_)))
     {
-        return compare_primitive(op, left, right, doc);
+        return compare_primitive(op, left, right, docs);
     }
     if let (XPathValue::Nodes(a), XPathValue::Nodes(b)) = (left, right) {
         return a.iter().any(|x| {
             b.iter().any(|y| {
-                let xs = XPathValue::String(string_value(doc, *x));
-                let ys = XPathValue::String(string_value(doc, *y));
-                compare_primitive(op, &xs, &ys, doc)
+                let xs = XPathValue::String(node_string(docs, *x));
+                let ys = XPathValue::String(node_string(docs, *y));
+                compare_primitive(op, &xs, &ys, docs)
             })
         });
     }
     if let XPathValue::Nodes(nodes) = left {
         return nodes.iter().any(|n| {
-            compare_primitive(op, &XPathValue::String(string_value(doc, *n)), right, doc)
+            compare_primitive(op, &XPathValue::String(node_string(docs, *n)), right, docs)
         });
     }
     if let XPathValue::Nodes(nodes) = right {
-        return nodes
-            .iter()
-            .any(|n| compare_primitive(op, left, &XPathValue::String(string_value(doc, *n)), doc));
+        return nodes.iter().any(|n| {
+            compare_primitive(op, left, &XPathValue::String(node_string(docs, *n)), docs)
+        });
     }
-    compare_primitive(op, left, right, doc)
+    compare_primitive(op, left, right, docs)
 }
 fn compare_primitive(
     op: BinaryOp,
     left: &XPathValue,
     right: &XPathValue,
-    doc: &XmlDocument,
+    docs: &DocSet<'_>,
 ) -> bool {
     match op {
-        BinaryOp::Eq => primitive_eq(left, right, doc),
-        BinaryOp::Ne => !primitive_eq(left, right, doc),
-        BinaryOp::Lt => left.number(doc) < right.number(doc),
-        BinaryOp::Le => left.number(doc) <= right.number(doc),
-        BinaryOp::Gt => left.number(doc) > right.number(doc),
-        BinaryOp::Ge => left.number(doc) >= right.number(doc),
+        BinaryOp::Eq => primitive_eq(left, right, docs),
+        BinaryOp::Ne => !primitive_eq(left, right, docs),
+        BinaryOp::Lt => left.number(docs) < right.number(docs),
+        BinaryOp::Le => left.number(docs) <= right.number(docs),
+        BinaryOp::Gt => left.number(docs) > right.number(docs),
+        BinaryOp::Ge => left.number(docs) >= right.number(docs),
         _ => false,
     }
 }
 
-fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>, depth: usize) -> Result<XPathValue, XsltError> {
+fn eval_expr(
+    expr: &Expr,
+    ctx: &XPathContext<'_, '_>,
+    depth: usize,
+) -> Result<XPathValue, XsltError> {
     if depth >= crate::STACK_PROTECTION_LIMIT {
         return Err(XsltError::new("XPath stack protection limit exceeded"));
     }
@@ -1363,7 +1448,7 @@ fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>, depth: usize) -> Result<XPathV
             .cloned()
             .ok_or_else(|| XsltError::new(format!("undefined XPath variable ${name}"))),
         Expr::Unary(inner) => Ok(XPathValue::Number(
-            -eval_expr(inner, ctx, depth + 1)?.number(ctx.document),
+            -eval_expr(inner, ctx, depth + 1)?.number(ctx.docs),
         )),
         Expr::Path {
             base,
@@ -1407,11 +1492,11 @@ fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>, depth: usize) -> Result<XPathV
             | BinaryOp::Ge => {
                 let l = eval_expr(left, ctx, depth + 1)?;
                 let r = eval_expr(right, ctx, depth + 1)?;
-                Ok(XPathValue::Boolean(compare(*op, &l, &r, ctx.document)))
+                Ok(XPathValue::Boolean(compare(*op, &l, &r, ctx.docs)))
             }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                let a = eval_expr(left, ctx, depth + 1)?.number(ctx.document);
-                let b = eval_expr(right, ctx, depth + 1)?.number(ctx.document);
+                let a = eval_expr(left, ctx, depth + 1)?.number(ctx.docs);
+                let b = eval_expr(right, ctx, depth + 1)?.number(ctx.docs);
                 Ok(XPathValue::Number(match op {
                     BinaryOp::Add => a + b,
                     BinaryOp::Sub => a - b,
@@ -1428,7 +1513,7 @@ fn eval_expr(expr: &Expr, ctx: &XPathContext<'_>, depth: usize) -> Result<XPathV
 fn eval_function(
     name: &str,
     args: &[Expr],
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     depth: usize,
 ) -> Result<XPathValue, XsltError> {
     if depth >= crate::STACK_PROTECTION_LIMIT {
@@ -1467,21 +1552,21 @@ fn eval_function(
                 XPathValue::Nodes(nodes) => nodes
                     .iter()
                     .flat_map(|n| {
-                        string_value(ctx.document, *n)
+                        node_string(ctx.docs, *n)
                             .split_whitespace()
                             .map(str::to_owned)
                             .collect::<Vec<_>>()
                     })
                     .collect(),
                 v => v
-                    .string(ctx.document)
+                    .string(ctx.docs)
                     .split_whitespace()
                     .map(str::to_owned)
                     .collect(),
             };
             let mut out = Vec::new();
-            for index in 0..ctx.document.node_count() {
-                if let Some(e) = ctx.document.element(index) {
+            for index in 0..ctx.doc().node_count() {
+                if let Some(e) = ctx.doc().element(index) {
                     let matched = e.attributes.iter().any(|a| {
                         wanted.contains(&a.value)
                             && a.name.local == "id"
@@ -1490,7 +1575,7 @@ fn eval_function(
                                     == Some("http://www.w3.org/XML/1998/namespace"))
                     });
                     if matched {
-                        out.push(XNode::Tree(index));
+                        out.push(XNode::at(ctx.node.doc_id(), index));
                     }
                 }
             }
@@ -1508,12 +1593,13 @@ fn eval_function(
                 return Err(XsltError::new(format!("{name}() requires a node-set")));
             };
             let result = node.map_or_else(String::new, |n| {
+                let doc = ctx.docs.get(n.doc_id());
                 let (prefix, local, uri) = match n {
-                    XNode::Tree(i) => {
-                        if let Some((target, _)) = ctx.document.processing_instruction(i) {
+                    XNode::Tree { index: i, .. } => {
+                        if let Some((target, _)) = doc.processing_instruction(i) {
                             (None, target, None)
                         } else {
-                            ctx.document.element(i).map_or((None, "", None), |e| {
+                            doc.element(i).map_or((None, "", None), |e| {
                                 (
                                     e.name.prefix.as_deref(),
                                     e.name.local.as_str(),
@@ -1522,8 +1608,7 @@ fn eval_function(
                             })
                         }
                     }
-                    XNode::Attribute { owner, index } => ctx
-                        .document
+                    XNode::Attribute { owner, index, .. } => doc
                         .element(owner)
                         .and_then(|e| e.attributes.get(index))
                         .map_or((None, "", None), |a| {
@@ -1533,12 +1618,10 @@ fn eval_function(
                                 a.name.namespace.as_deref(),
                             )
                         }),
-                    XNode::Namespace { owner, index } => {
+                    XNode::Namespace { owner, index, .. } => {
                         // Spec: XPath 1.0 §4.1. A namespace node's expanded-name uses the prefix as
                         // its local part and has an empty namespace URI. `name()` is that prefix.
-                        let prefix = namespace_node_parts(ctx.document, owner, index)
-                            .0
-                            .unwrap_or("");
+                        let prefix = namespace_node_parts(&doc, owner, index).0.unwrap_or("");
                         return match name {
                             "namespace-uri" => String::new(),
                             _ => prefix.to_owned(),
@@ -1556,8 +1639,8 @@ fn eval_function(
         "string" => {
             arity(usize::from(!values.is_empty()))?;
             Ok(XPathValue::String(values.first().map_or_else(
-                || string_value(ctx.document, ctx.node),
-                |v| v.string(ctx.document),
+                || node_string(ctx.docs, ctx.node),
+                |v| v.string(ctx.docs),
             )))
         }
         "concat" => {
@@ -1565,37 +1648,37 @@ fn eval_function(
                 return Err(XsltError::new("wrong arity for concat()"));
             }
             Ok(XPathValue::String(
-                values.iter().map(|v| v.string(ctx.document)).collect(),
+                values.iter().map(|v| v.string(ctx.docs)).collect(),
             ))
         }
         "starts-with" => {
             arity(2)?;
             Ok(XPathValue::Boolean(
                 values[0]
-                    .string(ctx.document)
-                    .starts_with(&values[1].string(ctx.document)),
+                    .string(ctx.docs)
+                    .starts_with(&values[1].string(ctx.docs)),
             ))
         }
         "contains" => {
             arity(2)?;
             Ok(XPathValue::Boolean(
                 values[0]
-                    .string(ctx.document)
-                    .contains(&values[1].string(ctx.document)),
+                    .string(ctx.docs)
+                    .contains(&values[1].string(ctx.docs)),
             ))
         }
         "substring-before" => {
             arity(2)?;
-            let a = values[0].string(ctx.document);
-            let b = values[1].string(ctx.document);
+            let a = values[0].string(ctx.docs);
+            let b = values[1].string(ctx.docs);
             Ok(XPathValue::String(
                 a.find(&b).map_or_else(String::new, |p| a[..p].to_owned()),
             ))
         }
         "substring-after" => {
             arity(2)?;
-            let a = values[0].string(ctx.document);
-            let b = values[1].string(ctx.document);
+            let a = values[0].string(ctx.docs);
+            let b = values[1].string(ctx.docs);
             Ok(XPathValue::String(
                 a.find(&b)
                     .map_or_else(String::new, |p| a[p + b.len()..].to_owned()),
@@ -1605,11 +1688,11 @@ fn eval_function(
             if values.len() < 2 || values.len() > 3 {
                 return Err(XsltError::new("wrong arity for substring()"));
             }
-            let s: Vec<char> = values[0].string(ctx.document).chars().collect();
-            let start = xpath_round(values[1].number(ctx.document));
-            let end = values.get(2).map_or(f64::INFINITY, |v| {
-                start + xpath_round(v.number(ctx.document))
-            });
+            let s: Vec<char> = values[0].string(ctx.docs).chars().collect();
+            let start = xpath_round(values[1].number(ctx.docs));
+            let end = values
+                .get(2)
+                .map_or(f64::INFINITY, |v| start + xpath_round(v.number(ctx.docs)));
             let mut out = String::new();
             for (index, ch) in s.iter().enumerate() {
                 let position = (index + 1) as f64;
@@ -1625,10 +1708,7 @@ fn eval_function(
             }
             let length = values
                 .first()
-                .map_or_else(
-                    || string_value(ctx.document, ctx.node),
-                    |v| v.string(ctx.document),
-                )
+                .map_or_else(|| node_string(ctx.docs, ctx.node), |v| v.string(ctx.docs))
                 .chars()
                 .count();
             Ok(XPathValue::Number(length as f64))
@@ -1638,17 +1718,16 @@ fn eval_function(
                 return Err(XsltError::new("wrong arity for normalize-space()"));
             }
             Ok(XPathValue::String(normalize_xml_space(
-                &values.first().map_or_else(
-                    || string_value(ctx.document, ctx.node),
-                    |v| v.string(ctx.document),
-                ),
+                &values
+                    .first()
+                    .map_or_else(|| node_string(ctx.docs, ctx.node), |v| v.string(ctx.docs)),
             )))
         }
         "translate" => {
             arity(3)?;
-            let input = values[0].string(ctx.document);
-            let from: Vec<char> = values[1].string(ctx.document).chars().collect();
-            let to: Vec<char> = values[2].string(ctx.document).chars().collect();
+            let input = values[0].string(ctx.docs);
+            let from: Vec<char> = values[1].string(ctx.docs).chars().collect();
+            let to: Vec<char> = values[2].string(ctx.docs).chars().collect();
             let mut out = String::new();
             'chars: for ch in input.chars() {
                 for (i, f) in from.iter().enumerate() {
@@ -1681,14 +1760,12 @@ fn eval_function(
         }
         "lang" => {
             arity(1)?;
-            let wanted = values[0].string(ctx.document).to_ascii_lowercase();
-            for node in ancestors(ctx.document, ctx.node, true) {
-                if let XNode::Tree(i) = node
-                    && let Some(lang) = ctx.document.attribute(
-                        i,
-                        Some("http://www.w3.org/XML/1998/namespace"),
-                        "lang",
-                    )
+            let wanted = values[0].string(ctx.docs).to_ascii_lowercase();
+            let doc = ctx.doc();
+            for node in ancestors(&doc, ctx.node, true) {
+                if let XNode::Tree { index: i, .. } = node
+                    && let Some(lang) =
+                        doc.attribute(i, Some("http://www.w3.org/XML/1998/namespace"), "lang")
                 {
                     let lang = lang.to_ascii_lowercase();
                     return Ok(XPathValue::Boolean(
@@ -1706,8 +1783,8 @@ fn eval_function(
                 return Err(XsltError::new("wrong arity for number()"));
             }
             Ok(XPathValue::Number(values.first().map_or_else(
-                || xpath_parse_number(&string_value(ctx.document, ctx.node)),
-                |v| v.number(ctx.document),
+                || xpath_parse_number(&node_string(ctx.docs, ctx.node)),
+                |v| v.number(ctx.docs),
             )))
         }
         "sum" => {
@@ -1718,32 +1795,31 @@ fn eval_function(
             Ok(XPathValue::Number(
                 nodes
                     .iter()
-                    .map(|n| xpath_parse_number(&string_value(ctx.document, *n)))
+                    .map(|n| xpath_parse_number(&node_string(ctx.docs, *n)))
                     .sum(),
             ))
         }
         "floor" => {
             arity(1)?;
-            Ok(XPathValue::Number(values[0].number(ctx.document).floor()))
+            Ok(XPathValue::Number(values[0].number(ctx.docs).floor()))
         }
         "ceiling" => {
             arity(1)?;
-            Ok(XPathValue::Number(values[0].number(ctx.document).ceil()))
+            Ok(XPathValue::Number(values[0].number(ctx.docs).ceil()))
         }
         "round" => {
             arity(1)?;
-            let n = values[0].number(ctx.document);
+            let n = values[0].number(ctx.docs);
             Ok(XPathValue::Number(xpath_round(n)))
         }
         "key" => {
             arity(2)?;
-            let key_name = values[0].string(ctx.document);
+            let key_name = values[0].string(ctx.docs);
             let key_values: Vec<String> = match &values[1] {
-                XPathValue::Nodes(nodes) => nodes
-                    .iter()
-                    .map(|n| string_value(ctx.document, *n))
-                    .collect(),
-                value => vec![value.string(ctx.document)],
+                XPathValue::Nodes(nodes) => {
+                    nodes.iter().map(|n| node_string(ctx.docs, *n)).collect()
+                }
+                value => vec![value.string(ctx.docs)],
             };
             let mut out = Vec::new();
             for key_value in key_values {
@@ -1766,13 +1842,15 @@ fn eval_function(
         "element-available" => element_available(ctx, &values),
         "function-available" => function_available(ctx, &values),
         "format-number" => format_number_call(ctx, &values),
+        "document" => document_function(ctx, &values),
+        "unparsed-entity-uri" => unparsed_entity_uri(ctx, &values),
         _ => Err(XsltError::new(format!(
             "unsupported XPath function {name}()"
         ))),
     }
 }
 
-fn generate_id(ctx: &XPathContext<'_>, values: &[XPathValue]) -> Result<XPathValue, XsltError> {
+fn generate_id(ctx: &XPathContext<'_, '_>, values: &[XPathValue]) -> Result<XPathValue, XsltError> {
     if values.len() > 1 {
         return Err(XsltError::new("wrong arity for generate-id()"));
     }
@@ -1791,19 +1869,22 @@ fn generate_id(ctx: &XPathContext<'_>, values: &[XPathValue]) -> Result<XPathVal
         return Ok(XPathValue::String(String::new()));
     };
     let id = match node {
-        XNode::Tree(index) => format!("n{index}"),
-        XNode::Attribute { owner, index } => format!("a{owner}x{index}"),
-        XNode::Namespace { owner, index } => format!("s{owner}x{index}"),
+        XNode::Tree { doc, index } => format!("n{doc}d{index}"),
+        XNode::Attribute { doc, owner, index } => format!("a{doc}d{owner}x{index}"),
+        XNode::Namespace { doc, owner, index } => format!("s{doc}d{owner}x{index}"),
     };
     Ok(XPathValue::String(id))
 }
 
-fn system_property(ctx: &XPathContext<'_>, values: &[XPathValue]) -> Result<XPathValue, XsltError> {
+fn system_property(
+    ctx: &XPathContext<'_, '_>,
+    values: &[XPathValue],
+) -> Result<XPathValue, XsltError> {
     if values.len() != 1 {
         return Err(XsltError::new("wrong arity for system-property()"));
     }
     // Spec: XSLT 1.0 §12.4. `xsl:version` is the number 1.0. Unknown properties are empty.
-    let (uri, local) = expand_function_qname(&values[0].string(ctx.document), ctx.namespaces)?;
+    let (uri, local) = expand_function_qname(&values[0].string(ctx.docs), ctx.namespaces)?;
     if uri.as_deref() == Some(XSLT_NAMESPACE) {
         return Ok(match local.as_str() {
             "version" => XPathValue::Number(1.0),
@@ -1816,52 +1897,52 @@ fn system_property(ctx: &XPathContext<'_>, values: &[XPathValue]) -> Result<XPat
 }
 
 fn element_available(
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     values: &[XPathValue],
 ) -> Result<XPathValue, XsltError> {
     if values.len() != 1 {
         return Err(XsltError::new("wrong arity for element-available()"));
     }
     // Spec: XSLT 1.0 §15. A null namespace is never an instruction. Extension elements
-    // are unavailable. `xsl:apply-imports` is an instruction this processor does not implement.
-    let (uri, local) = expand_function_qname(&values[0].string(ctx.document), ctx.namespaces)?;
+    // are unavailable. Top-level elements and non-instructions stay unavailable.
+    let (uri, local) = expand_function_qname(&values[0].string(ctx.docs), ctx.namespaces)?;
     let available = uri.as_deref() == Some(XSLT_NAMESPACE) && xslt_instruction_implemented(&local);
     Ok(XPathValue::Boolean(available))
 }
 
 fn function_available(
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     values: &[XPathValue],
 ) -> Result<XPathValue, XsltError> {
     if values.len() != 1 {
         return Err(XsltError::new("wrong arity for function-available()"));
     }
-    // Spec: XSLT 1.0 §14.2. Unprefixed names are the core library. `document()` and
-    // `unparsed-entity-uri()` are not implemented, so they are not available.
-    let (uri, local) = expand_function_qname(&values[0].string(ctx.document), ctx.namespaces)?;
+    // Spec: XSLT 1.0 §14.2. Unprefixed names are the core and XSLT function library.
+    // A prefixed name, including `xsl:format-number`, is an extension function.
+    let (uri, local) = expand_function_qname(&values[0].string(ctx.docs), ctx.namespaces)?;
     let available = uri.is_none() && xpath_function_implemented(&local);
     Ok(XPathValue::Boolean(available))
 }
 
 fn format_number_call(
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     values: &[XPathValue],
 ) -> Result<XPathValue, XsltError> {
     if values.len() != 2 && values.len() != 3 {
         return Err(XsltError::new("wrong arity for format-number()"));
     }
-    let number = values[0].number(ctx.document);
-    let pattern = values[1].string(ctx.document);
+    let number = values[0].number(ctx.docs);
+    let pattern = values[1].string(ctx.docs);
     let format = if values.len() == 2 {
         ctx.decimal_formats
             .get("")
             .unwrap_or_else(|| default_decimal_format())
     } else {
-        let key = decimal_format_key(&values[2].string(ctx.document), ctx.namespaces)?;
+        let key = decimal_format_key(&values[2].string(ctx.docs), ctx.namespaces)?;
         ctx.decimal_formats.get(&key).ok_or_else(|| {
             XsltError::new(format!(
                 "unknown decimal format {}",
-                values[2].string(ctx.document)
+                values[2].string(ctx.docs)
             ))
         })?
     };
@@ -1871,7 +1952,8 @@ fn format_number_call(
 fn xslt_instruction_implemented(local: &str) -> bool {
     matches!(
         local,
-        "apply-templates"
+        "apply-imports"
+            | "apply-templates"
             | "call-template"
             | "attribute"
             | "choose"
@@ -1923,12 +2005,124 @@ fn xpath_function_implemented(local: &str) -> bool {
             | "round"
             | "key"
             | "current"
+            | "document"
             | "generate-id"
             | "system-property"
             | "element-available"
             | "function-available"
             | "format-number"
+            | "unparsed-entity-uri"
     )
+}
+
+fn document_function(
+    ctx: &XPathContext<'_, '_>,
+    values: &[XPathValue],
+) -> Result<XPathValue, XsltError> {
+    if values.is_empty() || values.len() > 2 {
+        return Err(XsltError::new("wrong arity for document()"));
+    }
+    // Spec: XSLT 1.0 §12.1. The second argument, when present, is the base node-set.
+    let explicit = if values.len() == 2 {
+        let XPathValue::Nodes(nodes) = &values[1] else {
+            return Err(XsltError::new(
+                "document() second argument must be a node-set",
+            ));
+        };
+        Some(nodes.as_slice())
+    } else {
+        None
+    };
+    match &values[0] {
+        XPathValue::Nodes(nodes) => {
+            let mut out = Vec::new();
+            for node in nodes {
+                let uri = node_string(ctx.docs, *node);
+                let roots = if let Some(bases) = explicit {
+                    document_roots(ctx, &uri, Some(bases))?
+                } else {
+                    document_roots(ctx, &uri, Some(std::slice::from_ref(node)))?
+                };
+                out.extend(roots);
+            }
+            sort_dedup(&mut out);
+            Ok(XPathValue::Nodes(out))
+        }
+        other => Ok(XPathValue::Nodes(document_roots(
+            ctx,
+            &other.string(ctx.docs),
+            explicit,
+        )?)),
+    }
+}
+
+/// Resolves one URI reference. An empty reference is the base document itself.
+/// A fragment identifier is an error: the loader returns a whole document.
+fn document_roots(
+    ctx: &XPathContext<'_, '_>,
+    uri: &str,
+    base_nodes: Option<&[XNode]>,
+) -> Result<Vec<XNode>, XsltError> {
+    if uri.contains('#') {
+        return Err(XsltError::new(
+            "document() fragment identifier cannot be resolved",
+        ));
+    }
+    if uri.is_empty() {
+        let root = if let Some(nodes) = base_nodes {
+            let Some(base) = nodes
+                .iter()
+                .copied()
+                .min_by_key(|node| node_sort_key(*node))
+            else {
+                return Err(XsltError::new("document() base node-set is empty"));
+            };
+            XNode::at(base.doc_id(), 0)
+        } else {
+            let id = ctx
+                .docs
+                .stylesheet_id()
+                .ok_or_else(|| XsltError::new("document() has no stylesheet"))?;
+            XNode::at(id, 0)
+        };
+        return Ok(vec![root]);
+    }
+    let base = if let Some(nodes) = base_nodes {
+        let Some(node) = nodes
+            .iter()
+            .copied()
+            .min_by_key(|node| node_sort_key(*node))
+        else {
+            return Err(XsltError::new("document() base node-set is empty"));
+        };
+        let tree_index = match node {
+            XNode::Tree { index, .. } => index,
+            XNode::Attribute { owner, .. } | XNode::Namespace { owner, .. } => owner,
+        };
+        ctx.docs.base_of(node.doc_id(), tree_index)
+    } else {
+        ctx.module_base.to_owned()
+    };
+    let id = ctx.docs.load(uri, &base)?;
+    Ok(vec![XNode::at(id, 0)])
+}
+
+fn unparsed_entity_uri(
+    ctx: &XPathContext<'_, '_>,
+    values: &[XPathValue],
+) -> Result<XPathValue, XsltError> {
+    if values.len() != 1 {
+        return Err(XsltError::new("wrong arity for unparsed-entity-uri()"));
+    }
+    // Spec: XSLT 1.0 §12.4 and XML 1.0 unparsed entities. The value is the system
+    // identifier recorded for the context node's document. An absent name is empty.
+    let name = values[0].string(ctx.docs);
+    let uri = ctx
+        .doc()
+        .unparsed_entity_uri(&name)
+        .unwrap_or("")
+        .to_owned();
+    Ok(XPathValue::String(uri))
 }
 
 /// Expands a function or property `QName`. Unprefixed names have no namespace.
@@ -1971,10 +2165,10 @@ fn pattern_axis_candidates(
 ) -> Vec<XNode> {
     let origin = match step.axis {
         Axis::Attribute => match node {
-            XNode::Attribute { owner, .. } => XNode::Tree(owner),
+            XNode::Attribute { owner, .. } => node.child(owner),
             _ => return Vec::new(),
         },
-        Axis::Child => parent(doc, node).unwrap_or(XNode::Tree(0)),
+        Axis::Child => parent(doc, node).unwrap_or_else(|| XNode::at(node.doc_id(), 0)),
         _ => return Vec::new(),
     };
     axis_nodes(doc, origin, step.axis)
@@ -1985,7 +2179,7 @@ fn pattern_axis_candidates(
 
 fn step_pattern_matches(
     step: &Step,
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     depth: usize,
 ) -> Result<bool, XsltError> {
     if depth >= crate::STACK_PROTECTION_LIMIT {
@@ -1996,7 +2190,7 @@ fn step_pattern_matches(
     }
     // Spec: XPath 1.0 §2.4. Each predicate filters the node-set, so a later predicate sees
     // the new proximity positions. `b[2][1]` matches the second `b`.
-    let candidates = pattern_axis_candidates(ctx.document, ctx.node, step, ctx.namespaces);
+    let candidates = pattern_axis_candidates(&ctx.doc(), ctx.node, step, ctx.namespaces);
     let filtered = filter_nodes(candidates, &step.predicates, ctx, depth)?;
     Ok(filtered.contains(&ctx.node))
 }
@@ -2006,7 +2200,7 @@ fn pattern_chain_matches(
     index: usize,
     absolute: bool,
     required_roots: Option<&[XNode]>,
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     depth: usize,
 ) -> Result<bool, XsltError> {
     if depth >= crate::STACK_PROTECTION_LIMIT {
@@ -2017,34 +2211,31 @@ fn pattern_chain_matches(
     }
     if index == 0 {
         if let Some(roots) = required_roots {
-            return Ok(parent(ctx.document, ctx.node).is_some_and(|p| roots.contains(&p)));
+            return Ok(ctx.parent_of(ctx.node).is_some_and(|p| roots.contains(&p)));
         }
         if !absolute {
             return Ok(true);
         }
-        return Ok(matches!(
-            parent(ctx.document, ctx.node),
-            Some(XNode::Tree(0))
-        ));
+        return Ok(ctx.parent_of(ctx.node).is_some_and(XNode::is_root));
     }
     let previous = &steps[index - 1];
     if is_descendant_or_self_node_step(previous) {
         if index == 1 {
             // A leading `//` (or `id(...)/`/`key(...)//`) requires an ancestor matching the root.
-            let mut current = parent(ctx.document, ctx.node);
+            let mut current = ctx.parent_of(ctx.node);
             while let Some(node) = current {
                 if let Some(roots) = required_roots {
                     if roots.contains(&node) {
                         return Ok(true);
                     }
-                } else if node == XNode::Tree(0) {
+                } else if node.is_root() {
                     return Ok(true);
                 }
-                current = parent(ctx.document, node);
+                current = ctx.parent_of(node);
             }
             return Ok(false);
         }
-        let mut current = parent(ctx.document, ctx.node);
+        let mut current = ctx.parent_of(ctx.node);
         while let Some(node) = current {
             let sub = XPathContext {
                 node,
@@ -2055,11 +2246,11 @@ fn pattern_chain_matches(
             if pattern_chain_matches(steps, index - 2, absolute, required_roots, &sub, depth + 1)? {
                 return Ok(true);
             }
-            current = parent(ctx.document, node);
+            current = ctx.parent_of(node);
         }
         return Ok(false);
     }
-    let Some(parent_node) = parent(ctx.document, ctx.node) else {
+    let Some(parent_node) = ctx.parent_of(ctx.node) else {
         return Ok(false);
     };
     let sub = XPathContext {
@@ -2073,7 +2264,7 @@ fn pattern_chain_matches(
 
 fn pattern_expression_matches(
     expr: &Expr,
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
     depth: usize,
 ) -> Result<bool, XsltError> {
     if depth >= crate::STACK_PROTECTION_LIMIT {
@@ -2086,7 +2277,7 @@ fn pattern_expression_matches(
         }
         Expr::Call(name, _) if matches!(name.as_str(), "id" | "key") => {
             let base_ctx = XPathContext {
-                node: XNode::Tree(0),
+                node: XNode::at(ctx.node.doc_id(), 0),
                 position: 1,
                 size: 1,
                 ..ctx.clone()
@@ -2102,7 +2293,7 @@ fn pattern_expression_matches(
         } => {
             if let Some(base) = base {
                 let base_ctx = XPathContext {
-                    node: XNode::Tree(0),
+                    node: XNode::at(ctx.node.doc_id(), 0),
                     position: 1,
                     size: 1,
                     ..ctx.clone()
@@ -2126,7 +2317,7 @@ fn pattern_expression_matches(
                 );
             }
             if steps.is_empty() {
-                return Ok(*absolute && ctx.node == XNode::Tree(0));
+                return Ok(*absolute && ctx.node.is_root());
             }
             pattern_chain_matches(steps, steps.len() - 1, *absolute, None, ctx, depth + 1)
         }
@@ -2139,23 +2330,22 @@ fn pattern_expression_matches(
 /// Unlike evaluating a pattern as a location path, this asks whether a particular candidate node
 /// is matched by the rightmost step and its required ancestor chain.
 pub(crate) fn xslt_pattern_matches(
-    doc: &XmlDocument,
+    env: &EvalEnv<'_, '_>,
     node: XNode,
     pattern: &str,
     variables: &BTreeMap<String, XPathValue>,
-    namespaces: &BTreeMap<String, String>,
-    decimal_formats: &BTreeMap<String, DecimalFormat>,
 ) -> Result<bool, XsltError> {
     let expression = parse_xpath(pattern)?;
     let ctx = XPathContext {
-        document: doc,
+        docs: env.docs,
         node,
         current: node,
         position: 1,
         size: 1,
         variables,
-        namespaces,
-        decimal_formats,
+        namespaces: env.namespaces,
+        decimal_formats: env.decimal_formats,
+        module_base: env.module_base,
     };
     pattern_expression_matches(&expression, &ctx, 0)
 }
@@ -2166,7 +2356,7 @@ pub(crate) fn xslt_pattern_matches(
 /// Returns an error for type mismatches, undefined variables, or unsupported expressions.
 pub(crate) fn evaluate_parsed(
     expr: &Expr,
-    ctx: &XPathContext<'_>,
+    ctx: &XPathContext<'_, '_>,
 ) -> Result<XPathValue, XsltError> {
     eval_expr(expr, ctx, 0)
 }
@@ -2175,27 +2365,25 @@ pub(crate) fn evaluate_parsed(
 ///
 /// # Errors
 /// Returns an error for syntax, type mismatches, undefined variables, or unsupported expressions.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_xpath_expression_at(
-    doc: &XmlDocument,
+    env: &EvalEnv<'_, '_>,
     expression: &str,
     context_node: XNode,
     position: usize,
     size: usize,
     variables: &BTreeMap<String, XPathValue>,
-    namespaces: &BTreeMap<String, String>,
-    decimal_formats: &BTreeMap<String, DecimalFormat>,
 ) -> Result<XPathValue, XsltError> {
     let expr = parse_xpath(expression)?;
     let ctx = XPathContext {
-        document: doc,
+        docs: env.docs,
         node: context_node,
         current: context_node,
         position,
         size,
         variables,
-        namespaces,
-        decimal_formats,
+        namespaces: env.namespaces,
+        decimal_formats: env.decimal_formats,
+        module_base: env.module_base,
     };
     evaluate_parsed(&expr, &ctx)
 }
@@ -2205,21 +2393,10 @@ pub(crate) fn evaluate_xpath_expression_at(
 /// # Errors
 /// Returns an error for syntax, type mismatches, undefined variables, or unsupported expressions.
 pub(crate) fn evaluate_xpath_expression(
-    doc: &XmlDocument,
+    env: &EvalEnv<'_, '_>,
     expression: &str,
     context_node: XNode,
     variables: &BTreeMap<String, XPathValue>,
-    namespaces: &BTreeMap<String, String>,
-    decimal_formats: &BTreeMap<String, DecimalFormat>,
 ) -> Result<XPathValue, XsltError> {
-    evaluate_xpath_expression_at(
-        doc,
-        expression,
-        context_node,
-        1,
-        1,
-        variables,
-        namespaces,
-        decimal_formats,
-    )
+    evaluate_xpath_expression_at(env, expression, context_node, 1, 1, variables)
 }

@@ -474,8 +474,8 @@ fn xslt_functions_format_number_and_numbering() -> Result<(), String> {
         "١٢",
         "#12",
         "1/Aux Engine/urn:aux-engine:xslt//",
-        "true/false/false",
-        "true/false/false/true/false",
+        "true/true/false",
+        "true/true/true/true/false",
     ];
     let mut rest = out.as_str();
     for part in expected {
@@ -735,4 +735,160 @@ fn import_and_include_cycles_and_a_missing_loader_are_errors() {
             .is_some_and(|error| error.to_string().contains("no stylesheet loader")),
         "{missing:?}"
     );
+}
+
+fn transform_documents(
+    main: &str,
+    docs: &[(&str, &str)],
+    source: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let mut loader = MapLoader {
+        docs: docs
+            .iter()
+            .map(|(href, xml)| ((*href).to_owned(), (*xml).to_owned()))
+            .collect(),
+        calls: Vec::new(),
+    };
+    let mut stylesheet = XsltStylesheet::compile_with_loader(main, &mut loader)
+        .map_err(|error| error.to_string())?;
+    loader.calls.clear();
+    let text = stylesheet
+        .transform_with_loader(source, &BTreeMap::new(), &mut loader)
+        .map_err(|error| error.to_string())?;
+    Ok((text, loader.calls))
+}
+
+#[test]
+fn unparsed_entity_uri_returns_the_system_identifier_or_empty() -> Result<(), String> {
+    let sheet = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="text"/><xsl:template match="/"><xsl:value-of select="concat(unparsed-entity-uri('logo'), '|', unparsed-entity-uri('pic'), '|', unparsed-entity-uri('missing'), '|', unparsed-entity-uri('absent'))"/></xsl:template></xsl:stylesheet>"#;
+    let source = r#"<!DOCTYPE r [<!ENTITY logo SYSTEM "logo.gif" NDATA gif><!ENTITY pic PUBLIC "-//x//y" "pic.png" NDATA png><!ENTITY missing SYSTEM "nope.xml">]><r/>"#;
+    assert_eq!(transform(sheet, source, &[])?, "logo.gif|pic.png||");
+    Ok(())
+}
+
+#[test]
+fn document_loads_through_the_stylesheet_loader_once() -> Result<(), String> {
+    let sheet = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="text"/><xsl:template match="/"><xsl:value-of select="document('a.xml')/item"/>|<xsl:value-of select="document('a.xml')/item"/></xsl:template></xsl:stylesheet>"#;
+    let (text, calls) = transform_documents(sheet, &[("a.xml", "<item>A</item>")], "<r/>")?;
+    assert_eq!(text, "A|A");
+    assert_eq!(calls, vec![("a.xml".to_owned(), String::new())]);
+
+    let mut bare = XsltStylesheet::compile(sheet).map_err(|error| error.to_string())?;
+    let missing_loader = bare.transform("<r/>", &BTreeMap::new());
+    assert!(
+        missing_loader
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains("no stylesheet loader")),
+        "{missing_loader:?}"
+    );
+    let absent = transform_documents(sheet, &[], "<r/>");
+    assert!(absent.is_err(), "{absent:?}");
+
+    let fragment = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="text"/><xsl:template match="/"><xsl:value-of select="document('a.xml#frag')"/></xsl:template></xsl:stylesheet>"#;
+    let broken = transform_documents(fragment, &[("a.xml", "<item>A</item>")], "<r/>");
+    assert!(
+        broken
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.contains("fragment")),
+        "{broken:?}"
+    );
+
+    let stylesheet_doc = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="text"/><xsl:template match="/"><xsl:value-of select="document('')//xsl:template/@match"/></xsl:template></xsl:stylesheet>"#;
+    assert_eq!(transform(stylesheet_doc, "<r/>", &[])?, "/");
+    Ok(())
+}
+
+#[test]
+fn document_base_follows_the_module_and_the_second_argument() -> Result<(), String> {
+    let included = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="r"><xsl:value-of select="document('sib.xml')/item"/></xsl:template></xsl:stylesheet>"#;
+    let main = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="text"/><xsl:include href="inc.xsl"/></xsl:stylesheet>"#;
+    let (text, calls) = transform_documents(
+        main,
+        &[("inc.xsl", included), ("sib.xml", "<item>S</item>")],
+        "<r/>",
+    )?;
+    assert_eq!(text, "S");
+    assert_eq!(calls, vec![("sib.xml".to_owned(), "inc.xsl".to_owned())]);
+
+    let relative = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="text"/><xsl:template match="/"><xsl:value-of select="document('rel.xml', document('dir/a.xml'))/item"/></xsl:template></xsl:stylesheet>"#;
+    let (relative_text, relative_calls) = transform_documents(
+        relative,
+        &[("dir/a.xml", "<a/>"), ("rel.xml", "<item>R</item>")],
+        "<r/>",
+    )?;
+    assert_eq!(relative_text, "R");
+    assert_eq!(
+        relative_calls,
+        vec![
+            ("dir/a.xml".to_owned(), String::new()),
+            ("rel.xml".to_owned(), "dir/a.xml".to_owned()),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn document_cycles_stop_on_the_repeated_template_node() {
+    let sheet = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:output method="text"/><xsl:template match="item"><xsl:apply-templates select="document(ref)/item"/></xsl:template></xsl:stylesheet>"#;
+    let result = transform_documents(
+        sheet,
+        &[
+            ("a.xml", "<item><ref>b.xml</ref></item>"),
+            ("b.xml", "<item><ref>a.xml</ref></item>"),
+        ],
+        "<item><ref>b.xml</ref></item>",
+    );
+    assert!(
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.contains("recursion cycle")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn apply_imports_uses_the_imported_template_range() -> Result<(), String> {
+    let lib = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="p" priority="1">LOW</xsl:template><xsl:template match="p" priority="5">HIGH</xsl:template><xsl:template match="p" mode="m">MODED</xsl:template><xsl:template match="q">LIB</xsl:template><xsl:template name="wrap">W<xsl:apply-imports/></xsl:template></xsl:stylesheet>"#;
+    let main = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:import href="lib.xsl"/><xsl:output method="text"/><xsl:template match="p">MAIN<xsl:apply-imports/></xsl:template><xsl:template match="q"><xsl:call-template name="wrap"/></xsl:template><xsl:template match="p" mode="m">MODE<xsl:apply-imports/></xsl:template><xsl:template match="s">X<xsl:apply-imports/>Y</xsl:template><xsl:template match="/"><xsl:apply-templates select="//p|//q|//s"/><xsl:apply-templates select="//p" mode="m"/></xsl:template></xsl:stylesheet>"#;
+    let source = "<r><p/><q/><s/></r>";
+    let (text, _) = transform_documents(main, &[("lib.xsl", lib)], source)?;
+    assert_eq!(text, "MAINHIGHWLIBXYMODEMODED");
+
+    let low = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="p">LOW</xsl:template></xsl:stylesheet>"#;
+    let high = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:import href="low.xsl"/><xsl:template match="p">HIGH<xsl:apply-imports/></xsl:template></xsl:stylesheet>"#;
+    let nested = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:import href="high.xsl"/><xsl:output method="text"/><xsl:template match="p">MAIN<xsl:apply-imports/></xsl:template></xsl:stylesheet>"#;
+    assert_eq!(
+        transform_documents(nested, &[("high.xsl", high), ("low.xsl", low)], "<p/>")?.0,
+        "MAINHIGHLOW"
+    );
+
+    let sibling = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="p">HIGH<xsl:apply-imports/></xsl:template></xsl:stylesheet>"#;
+    let beside = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:import href="low.xsl"/><xsl:import href="high.xsl"/><xsl:output method="text"/><xsl:template match="p">MAIN<xsl:apply-imports/></xsl:template></xsl:stylesheet>"#;
+    assert_eq!(
+        transform_documents(beside, &[("low.xsl", low), ("high.xsl", sibling)], "<p/>")?.0,
+        "MAINHIGH"
+    );
+
+    let each = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="p"><xsl:for-each select="."><xsl:apply-imports/></xsl:for-each></xsl:template></xsl:stylesheet>"#;
+    let cleared = transform(each, "<p/>", &[]);
+    assert!(
+        cleared
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.contains("no current template rule")),
+        "{cleared:?}"
+    );
+    let filled = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"><xsl:template match="p"><xsl:apply-imports><xsl:text>no</xsl:text></xsl:apply-imports></xsl:template></xsl:stylesheet>"#;
+    let children = transform(filled, "<p/>", &[]);
+    assert!(
+        children
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.contains("must be empty")),
+        "{children:?}"
+    );
+    Ok(())
 }

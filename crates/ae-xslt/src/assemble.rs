@@ -18,15 +18,20 @@ pub(crate) struct PreparedStylesheet {
     pub document: XmlDocument,
     /// Import precedence of each top-level element node in `document`.
     pub precedence: BTreeMap<usize, u32>,
+    /// Href of the module that contributed each top-level element. The main sheet is `""`.
+    pub module_bases: BTreeMap<usize, String>,
+    /// Lowest precedence imported into the stylesheet that owns each top-level element.
+    ///
+    /// Spec: XSLT 1.0 §5.6. `xsl:apply-imports` considers only that range. A floor equal
+    /// to the element's own precedence means the stylesheet imported nothing.
+    pub import_floors: BTreeMap<usize, u32>,
 }
 
 enum FlatItem {
     /// `href` is the literal attribute. `base` is the href of the stylesheet that contains it.
-    Import {
-        href: String,
-        base: String,
-    },
-    Element(String),
+    Import { href: String, base: String },
+    /// `base` is the href of the stylesheet whose top-level element this was.
+    Element { xml: String, base: String },
 }
 
 pub(crate) fn prepare(
@@ -45,9 +50,12 @@ pub(crate) fn prepare(
                 precedence.insert(child, 0);
             }
         }
+        let import_floors = precedence.clone();
         return Ok(PreparedStylesheet {
             document,
             precedence,
+            module_bases: BTreeMap::new(),
+            import_floors,
         });
     }
     let mut stack = Vec::new();
@@ -87,9 +95,10 @@ fn flatten_xml(
         // attributes (version, exclude-result-prefixes, extension-element-prefixes) are
         // not literal result attributes. Spec: XSLT 1.0 §2.3 and §2.6.1.
         let body = serialize_top_level(&doc, root, true);
-        return Ok(vec![FlatItem::Element(format!(
-            "<xsl:template match=\"/\">{body}</xsl:template>"
-        ))]);
+        return Ok(vec![FlatItem::Element {
+            xml: format!("<xsl:template match=\"/\">{body}</xsl:template>"),
+            base: base.to_owned(),
+        }]);
     }
     Err(XsltError::new(
         "included or imported document is not an XSLT stylesheet",
@@ -158,7 +167,10 @@ fn flatten_children(
             }
             _ => {
                 past_imports = true;
-                rest.push(FlatItem::Element(serialize_top_level(doc, child, false)));
+                rest.push(FlatItem::Element {
+                    xml: serialize_top_level(doc, child, false),
+                    base: base.to_owned(),
+                });
             }
         }
     }
@@ -171,9 +183,10 @@ fn expand_imports(
     loader: &mut dyn StylesheetLoader,
     stack: &mut Vec<String>,
     counter: &mut u32,
-    out: &mut Vec<(String, u32)>,
+    out: &mut Vec<(String, u32, String, u32)>,
 ) -> Result<(), XsltError> {
     let mut index = 0_usize;
+    let import_floor = *counter;
     while let Some(FlatItem::Import { href, base }) = flat.get(index) {
         if stack.iter().any(|active| active == href) {
             return Err(XsltError::new("XSLT stylesheet include or import cycle"));
@@ -191,7 +204,9 @@ fn expand_imports(
         .ok_or_else(|| XsltError::new("XSLT import precedence overflowed"))?;
     for item in flat.iter().skip(index) {
         match item {
-            FlatItem::Element(xml) => out.push((xml.clone(), precedence)),
+            FlatItem::Element { xml, base } => {
+                out.push((xml.clone(), precedence, base.clone(), import_floor));
+            }
             FlatItem::Import { .. } => {
                 return Err(XsltError::new(
                     "xsl:import must precede every other top-level element",
@@ -202,10 +217,10 @@ fn expand_imports(
     Ok(())
 }
 
-fn reparse(parts: &[(String, u32)]) -> Result<PreparedStylesheet, XsltError> {
+fn reparse(parts: &[(String, u32, String, u32)]) -> Result<PreparedStylesheet, XsltError> {
     let mut xml =
         String::from("<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">");
-    for (element, _) in parts {
+    for (element, _, _, _) in parts {
         xml.push_str(element);
     }
     xml.push_str("</xsl:stylesheet>");
@@ -226,12 +241,18 @@ fn reparse(parts: &[(String, u32)]) -> Result<PreparedStylesheet, XsltError> {
         ));
     }
     let mut precedence = BTreeMap::new();
-    for (node, (_, rank)) in elements.iter().copied().zip(parts.iter()) {
+    let mut module_bases = BTreeMap::new();
+    let mut import_floors = BTreeMap::new();
+    for (node, (_, rank, base, floor)) in elements.iter().copied().zip(parts.iter()) {
         precedence.insert(node, *rank);
+        module_bases.insert(node, base.clone());
+        import_floors.insert(node, *floor);
     }
     Ok(PreparedStylesheet {
         document,
         precedence,
+        module_bases,
+        import_floors,
     })
 }
 

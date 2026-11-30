@@ -112,8 +112,14 @@ impl SlotAllocator {
             return false;
         }
         entry.occupied = false;
-        entry.generation = entry.generation.wrapping_add(1).max(1);
-        self.free_list.push(slot.index);
+        if let Some(next_generation) = entry.generation.checked_add(1) {
+            entry.generation = next_generation;
+            self.free_list.push(slot.index);
+        } else {
+            // Never wrap a generation counter. At u32::MAX exhaustion the index is permanently
+            // retired rather than exposing stale handles to an ABA collision.
+            entry.generation = 0;
+        }
         self.live_count -= 1;
         true
     }
@@ -160,6 +166,21 @@ mod tests {
         assert!(allocator.is_live(reused));
         assert!(allocator.is_live(second));
         assert_eq!(allocator.live_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_generation_retires_index_instead_of_wrapping() -> Result<(), SlotError> {
+        let mut allocator = SlotAllocator::new();
+        let slot = allocator.allocate()?;
+        let index = slot.index();
+        allocator.entries[index].generation = u32::MAX;
+        let max_slot = NodeSlot::new(slot.raw_index(), u32::MAX);
+        assert!(allocator.release(max_slot));
+        assert!(!allocator.is_live(max_slot));
+        assert_eq!(allocator.free_list.len(), 0);
+        let next = allocator.allocate()?;
+        assert_ne!(next.raw_index(), slot.raw_index());
         Ok(())
     }
 }

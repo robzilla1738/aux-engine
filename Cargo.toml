@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ae-base",
+    "crates/ae-ipc-schema",
+    "crates/ae-ipc",
+    "crates/ae-sandbox",
+    "crates/ae-kernel",
+    "crates/ae-renderer",
+    "crates/ae-testing",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aux-engine/aux-engine"
+publish = false
+
+[workspace.dependencies]
+ae-base = { path = "crates/ae-base" }
+ae-ipc-schema = { path = "crates/ae-ipc-schema" }
+ae-ipc = { path = "crates/ae-ipc" }
+ae-sandbox = { path = "crates/ae-sandbox" }
+ae-kernel = { path = "crates/ae-kernel" }
+ae-testing = { path = "crates/ae-testing" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+exit = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+as_ptr_cast_mut = "deny"
+cast_lossless = "deny"
+checked_conversions = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release-pgo]
+inherits = "release"
+lto = "fat"

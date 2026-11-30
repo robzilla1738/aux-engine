@@ -1,0 +1,27 @@
+# Machine-enforced unsafe code ledger for Aux Engine.
+# Checked by `cargo xtask verify` on every PR and merge.
+#
+# Rules:
+# 1. Every workspace crate not listed below MUST be Tier 0 (#![forbid(unsafe_code)]).
+# 2. Only Tier 1 (contained OS/SHM/SIMD FFI) and Tier 2 (GC/JIT/sandbox core) crates
+#    may appear in `[[crate]]` entries below.
+# 3. `max_unsafe_blocks` may ONLY decrease unless an architectural exception with
+#    formal proof/audit evidence is approved.
+# 4. Every `unsafe` occurrence in an allowed crate must be immediately preceded by a
+#    `// SAFETY:` justification comment.
+
+schema_version = 1
+
+[[crate]]
+name = "ae-ipc"
+tier = 1
+max_unsafe_blocks = 1
+justification = "Reconstructs OwnedFd from validated inherited IPC file descriptor passed by ae-sandbox."
+evidence = ["Miri/fd validation check", "cross-process integration test"]
+
+[[crate]]
+name = "ae-sandbox"
+tier = 1
+max_unsafe_blocks = 10
+justification = "Applies OS kernel sandbox syscalls (macOS Seatbelt sandbox_init, Linux prctl PR_SET_NO_NEW_PRIVS) and POSIX pre_exec fd dup2/fcntl."
+evidence = ["Seatbelt deny-by-default integration test", "verifier audit"]

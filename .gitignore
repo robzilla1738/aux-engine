@@ -1,0 +1,14 @@
+/target
+/node_modules
+/out
+/coverage
+/fuzz/artifacts
+/fuzz/corpus
+**/*.profraw
+**/*.profdata
+.DS_Store
+*.swp
+*.swo
+.env
+.env.*
+!.env.example

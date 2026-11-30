@@ -1,0 +1,460 @@
+# Aux Engine: End-to-End Execution Graph & Build Plan
+
+> Master dependency graph, ownership map, shared-resource schedule, and completion gates for building **Aux Engine** (`ae-*`) from M0 Foundations through M13 North-Star Graduation.
+> Canonical architectural contract: [SPEC.md](../SPEC.md).
+
+---
+
+## 1. Outcome and Baseline
+
+### Desired Terminal Outcome
+
+Deliver **Aux Engine** (`ae-*`), a standalone, clean-room Rust web engine meeting every North-Star Target in [SPEC.md §1](../SPEC.md#1-mission-philosophy-and-north-star-targets) simultaneously on **macOS (Apple Silicon arm64, priority 1)** and **Linux (x86-64 & arm64, priority 2)**:
+
+- **Standards**: WPT strictly above the best shipping engine (**>= 98.5%** floor across all standard directories; audited `wpt-exclusions.toml`), 100% Interop & Baseline, Test262 **>= 99.8%** across all 4 JS tiers + 100% Stage 4 & Annex B, 100% `html5lib-tests`, WHATWG URL, Encoding, Quirks, and Wasm spec suites.
+- **Performance & Efficiency**: Strictly beat the fastest shipping engine on Speedometer 3.x, JetStream 3, and MotionMark 1.3; zero dropped frames at 120–240 Hz; cold start < 150 ms; pre-warmed spare renderer launch < 5 ms; RSS <= 70% of Chromium with full site isolation; energy <= Safari on Apple Silicon.
+- **Security & Verification**: Zero C/C++ on the default web-content attack surface; `#![forbid(unsafe_code)]` workspace default with ratcheted `security/unsafe-ledger.toml`; formal proofs (Vest, Verus, Kani, Lean 4, SMT ISLE, Miri/CHERI provenance); >= 2 independent boundary failures for renderer-to-OS escape; external red team & bug bounty clean.
+- **Clean-Room Ownership & Zero Nerfs**: Zero forked codebases (`ae-raster`, `ae-gpu` + `ae-shader`, `ae-h2`/`ae-h3`, `ae-a11y` native `NSAccessibility`/`AT-SPI`, and `devtools-ui/` all written from scratch), full device APIs behind permission prompts, pure-safe-Rust XSLT 1.0, un-nerfed MV3 + MV2 blocking `webRequest` + Native Messaging WebExtensions, pure-Rust MVCC storage engine, built-in PDF viewer/print, WebNN, and native `ae-agent` superpowers.
+- **Standalone Delivery**: Multi-language `ae-embed` SDK (Rust, C ABI, Swift, Kotlin, Python, TypeScript), standalone headed reference browser `ae-shell`, and high-density `ae-shell-headless` CLI/server.
+
+### Locked Product & Scope Decisions (2026-11-29)
+
+- **Name & prefix**: Aux Engine (`ae-*`), standalone and embedder-agnostic.
+- **Platforms**: **1. macOS (arm64 primary)**, **2. Linux (x86-64/arm64)**. Cross-platform traits keep Windows/iOS/Android extensible without architectural rework.
+- **Ownership**: Clean-Room Engine (reuse only narrow pure-Rust leaf standards: `rustls`/`aws-lc-rs`, `ICU4X`, `encoding_rs`, `temporal_rs`, `HarfRust`, `Skrifa`/`read-fonts`, `quinn`, `hickory-dns`, `moxcms`, pure-Rust media/image decoders).
+- **License**: Dual `MIT OR Apache-2.0`.
+- **DRM**: ClearKey built in; full sandboxed CDM process architecture ready for commercial licenses.
+- **User-Agent**: Chromium-compatible `User-Agent` + `"AuxEngine"` Client Hints brand (`Sec-CH-UA`), with global/per-site overrides.
+- **Telemetry**: Off by default; opt-in privacy-safe only.
+- **Safe Browsing**: Optional `UrlReputationDelegate` + OHTTP hash-prefix client, off by default in core, never hard-blocks user override.
+
+### Audited Starting Baseline (2026-11-29)
+
+| Layer | Current State | Evidence / Notes |
+| --- | --- | --- |
+| Specification | **Accepted** | [SPEC.md](../SPEC.md) locked with zero open placeholders |
+| Local toolchain | **Verified** | `rustc 1.99.0`, `cargo 1.99.0` (Edition 2024), `cargo-deny 0.21.0`, `node v26.13.1`, `pnpm 11.28.12`, `python3 3.15.2`, `git 2.56.1` |
+| External tools to provision on CI/runners | **Pending** | `cargo-vet`, `cargo-nextest`, `cargo-fuzz`, `cargo-kani`, `verus`, `lean4`, `miri`, pinned WPT/Test262/webref mirrors, pinned macOS & Linux perf lab hardware |
+| M0 Workspace Scaffold | **Verified (`N00`)** | Full `cargo xtask verify` passed (`fmt`, `build`, `clippy -D warnings`, 11/11 tests including live macOS Seatbelt-sandboxed `ae-renderer` child via `ae-kernel` spare pool, `cargo-deny`, `unsafe-ledger` 0 violations, `oxlint@1.95.0` + `anti-slop` 0 warnings/errors, `wpt-exclusions` validated) |
+| Engine feature crates (M1–M13) | **Planned** | Zero stub crates created; every crate enters `Cargo.toml` only when its owning outcome node begins real implementation |
+
+---
+
+## 2. Executable Dependency Graph
+
+**Legend:** Solid arrows (`-->`) = hard implementation prerequisite (interface, schema, or core runtime required to write code). Dashed arrows (`-.->`) = integrated acceptance prerequisite (implementation proceeds in parallel against stable contracts; final gate requires integration).
+
+```mermaid
+flowchart TD
+  N00["N00: M0 Workspace, IPC, Sandbox & CI Ratchets"]
+  N01["N01: M0 Specgen, WPT/Test262 Runners & Differential Oracles"]
+
+  N02["N02: M1 URL (Verus), Encoding & Core Networking (TLS/QUIC/H1-H3)"]
+  N03["N03: M1 HTML5, FastPath, Quirks, XML & Safe XSLT 1.0"]
+  N04["N04: M1 CSS Syntax, Values, Selectors 4 & Serial Style"]
+  N05["N05: M1 Text (HarfRust/Skrifa/ICU4X) & Block/Inline Layout"]
+  N06["N06: M1 Clean-Room GPU HAL (ae-gpu/ae-shader) & Hybrid Raster"]
+
+  N07["N07: M2 Dual-Region Unified GC & 32 GB Heap Sandbox"]
+  N08["N08: M2 JS Frontend, Bytecode, Tier 0 Asm VM, Annex B & Regex"]
+  N09["N09: M2 WebIDL Codegen, Event Loop & Core DOM"]
+
+  N10["N10: M3 Forms, Editing, Selection, OS IME & Off-Thread Compositor"]
+  N11["N11: M4 Parallel Style, Modern CSS, Full LayoutNG & Fragmentation"]
+  N12["N12: M5 Site Isolation, OOPIFs, Partitions & Un-Nerfed WebExtensions"]
+
+  N13["N13: M6 Shared ae-codegen (e-graph/SMT-ISLE) & 4-Tier JS JIT"]
+  N14["N14: M7 Pure-Rust MVCC Storage, Workers, BFCache & Full Device APIs"]
+  N15["N15: M8 Per-Site Decoders, Hardware Media, Audio, WebRTC, WebGPU, WebNN & PDF"]
+  N16["N16: M9 Complete Wasm + Unified GC + JS-Wasm Cross-Inlining"]
+
+  N17["N17: M10 Owned Native A11y (NSAccessibility/AT-SPI) & Native DevTools"]
+  N18["N18: M11 Standalone Multi-Lang SDK (ae-embed) & Reference Shells"]
+  N19["N19: M12 Agent-Native Semantic Tree, Quiescence, CoW Fork & Replay"]
+  N20["N20: M13 Formal Proof Closure, PGO/BOLT Tuning & Red Team"]
+  N21["N21: M13 North-Star Graduation & 1.0 Daily-Driver Certification"]
+
+  N00 --> N01
+  N00 --> N02
+  N00 --> N03
+  N00 --> N04
+  N00 --> N05
+  N00 --> N06
+  N00 --> N07
+  N00 --> N13
+
+  N01 -. oracle gate .-> N02
+  N01 -. oracle gate .-> N03
+  N01 -. oracle gate .-> N04
+  N01 -. oracle gate .-> N05
+  N01 -. oracle gate .-> N06
+
+  N03 --> N09
+  N04 --> N05
+  N04 --> N11
+  N05 --> N06
+  N05 --> N11
+  N07 --> N08
+  N08 --> N09
+  N07 --> N09
+
+  N06 --> N10
+  N09 --> N10
+  N09 --> N11
+  N02 --> N12
+  N09 --> N12
+  N10 --> N12
+
+  N08 --> N13
+  N09 -. DOMJIT .-> N13
+  N02 --> N14
+  N09 --> N14
+  N06 --> N15
+  N02 --> N15
+  N10 --> N15
+  N07 --> N16
+  N13 --> N16
+
+  N10 --> N17
+  N11 -. full geometry .-> N17
+  N12 -. OOPIF stitching .-> N17
+
+  N12 --> N18
+  N17 --> N18
+  N14 --> N19
+  N17 --> N19
+  N18 -. SDK surface .-> N19
+
+  N11 --> N20
+  N12 --> N20
+  N13 --> N20
+  N14 --> N20
+  N15 --> N20
+  N16 --> N20
+  N18 --> N20
+  N19 --> N20
+  N20 --> N21
+```
+
+### Critical Path Analysis
+
+1. **Longest serial engineering spine**: `N00` -> `N07 (Dual-Region Unified GC & 32 GB Cage)` -> `N08 (Tier 0 JS VM)` -> `N13 (Unified ae-codegen + 4-Tier JIT)` -> `N16 (Wasm + JS-Wasm Cross-Inlining)` -> `N20 (Formal Closure & Tuning)` -> `N21 (Graduation)`.
+2. **Second parallel critical spine**: `N00` -> `N04/N05 (Style + LayoutNG)` -> `N09 (DOM)` -> `N10 (Interactive + Compositor)` -> `N11 (Full LayoutNG + Fragmentation)` + `N12 (OOPIFs + Extensions)` -> `N17/N18/N19` -> `N20` -> `N21`.
+3. **Biggest parallelism unlocks**: Locking `ae-base`, `ae-ipc-schema`, and `ae-specgen` in `N00`/`N01` unlocks **7 simultaneous independent workstreams** (Networking, HTML/XML/XSLT, CSS/Style, Text/Layout, Bare-Metal GPU/Raster, Unified GC/JS, and Compiler Backend `ae-jit-masm`/`ae-codegen`) with zero cross-lane file conflicts.
+
+---
+
+## 3. Requirement-to-Node Coverage Table
+
+Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
+
+| SPEC Section | Requirement Area | Owner Node(s) | Final Gate Node |
+| --- | --- | --- | --- |
+| §1 | North-star WPT, Test262, Speedometer, JetStream, MotionMark, RSS, energy, security | `N01`, `N13`, `N15`, `N20` | `N21` |
+| §4 | Process topology, spare pool, OS sandboxes (macOS/Linux), capability IPC, 32 GB heap cage, Spectre/CFI | `N00`, `N07`, `N12`, `N13` | `N20`, `N21` |
+| §5 | Tier 0/1/2 memory safety, unsafe ledger ratchet, Vest/Verus/Kani/Lean 4/SMT/CHERI proofs | `N00`, `N02`, `N07`, `N13`, `N15` | `N20` |
+| §6 | HTTP/1.1, clean-room `ae-h2`/`ae-h3`, QUIC, TLS/PQ, DNS, ORB, Fetch, cache, cookies, proxies, OHTTP hook | `N02`, `N12` | `N21` |
+| §7 | `ae-specgen`, HTML5 + SIMD + preload + `HTMLFastPathParser`, Quirks, CSS3/Selectors4, URL, Encoding, XML/XSLT 1.0 | `N01`, `N02`, `N03`, `N04` | `N21` |
+| §8 | WHATWG Event Loop, microtasks, rendering loop, `WindowProxy`, OOPIF history, BFCache, prerender, `StoragePartition` | `N09`, `N12`, `N14` | `N21` |
+| §9 | Dual-Region Unified GC (`ae-gc`), SoA `NodeSlot`, `Gc<'gc, T>`, WebIDL + DOMJIT, full DOM | `N07`, `N09`, `N13` | `N21` |
+| §10 | Parallel Stylo-class restyle, `:has`, `@scope`, container queries, anchors, animations, Oklch Auto Dark Mode | `N04`, `N11` | `N21` |
+| §11 | 4-pillar LayoutNG (`ConstraintSpace`, `ExclusionSpace`, `BreakToken`, `FragmentTree`), all contexts, fragmentation | `N05`, `N11` | `N21` |
+| §12 | HarfRust, Skrifa, ICU4X, optimal line breaking (`pretty`/`balance`), color fonts, sandboxed WOFF2 | `N05`, `N15` | `N21` |
+| §13 | PaintNG cached display lists, clean-room hybrid `ae-raster`, bare-metal `ae-gpu`/`ae-shader`, compositor, HDR/VRR | `N06`, `N10`, `N15` | `N21` |
+| §14 | 4-tier JS VM + `ae-codegen`, NaN-boxed + compressed slots, DOMJIT, Annex B, Intl/Temporal, dual Regex | `N08`, `N13` | `N21` |
+| §15 | 3-tier Wasm (IPInt, baseline, `ae-codegen`), Wasm GC, SIMD, threads, exceptions, JSPI, JS↔Wasm inlining | `N16` | `N21` |
+| §16 | Per-site decoders, hardware video/audio, `rav1d`, Web Audio + PCM tap, WebRTC, WebGL/WebGPU, WebNN, PDF | `N15` | `N21` |
+| §17 | Workers/Worklets, pure-Rust MVCC `ae-storage-kv` + CoW overlays, IndexedDB/OPFS, full device APIs, WebExtensions | `N12`, `N14` | `N21` |
+| §18 | Forms, customizable `<select>`, `contenteditable`, `EditContext`, Selection, OS IME, DnD, Find-in-Page | `N10` | `N21` |
+| §19 | Renderer a11y tree, AccName/AAM, OOPIF stitching, owned `NSAccessibility` & `AT-SPI` adapters | `N17` | `N21` |
+| §20 | CDP, WebDriver BiDi & Classic, Perfetto tracing, owned native Aux Engine DevTools UI | `N17` | `N21` |
+| §21 | Standalone `ae-embed` (Rust, C ABI, Swift, Kotlin, Python, TS), `ae-shell`, `ae-shell-headless` | `N18` | `N21` |
+| §22 | `ae-agent`: semantic tree/outline/diff, quiescence actor, atomic snapshots, CoW fork, cold snapshot, provenance, WebMCP, replay | `N19` | `N21` |
+| §23–§24 | Perf lab, PGO/LTO/BOLT, SIMD, Fuzzilli/Domato/cargo-fuzz farm, differential Chromium/Gecko/V8 oracles, red team | `N01`, `N20` | `N21` |
+
+---
+
+## 4. Outcome Node Registry
+
+### N00 — M0 Workspace, Core Primitives, IPC, Sandbox & CI Ratchets
+- **State**: `verified` (bootstrapped and verified via `cargo xtask verify` on 2026-11-29)
+- **Requirements covered**: §4 (process skeleton, macOS/Linux sandbox, capability IPC), §5 (Tier 0/1/2 policy, unsafe ledger), §29 (anti-slop CI gates)
+- **Implementation prerequisites**: None
+- **Scope**: Workspace `Cargo.toml` with strict Rust 2024 lints, `crates/ae-base`, `crates/ae-ipc-schema`, `crates/ae-ipc`, `crates/ae-sandbox`, `crates/ae-kernel`, `crates/ae-renderer`, `crates/ae-testing`, `xtask`, `security/unsafe-ledger.toml`, `deny.toml`, `wpt-exclusions.toml`, `.github/workflows/ci.yml`, `oxlint` + `anti-slop` plugin.
+- **Ownership**: Integrator (baseline commit)
+- **Acceptance**: `cargo xtask verify` passes cleanly; real Seatbelt-sandboxed `ae-renderer` spawns via `ae-kernel`'s spare pool on macOS, proves sandbox rejects forbidden filesystem read, completes typed `InitRenderer` → `AssignSite` → `Ping`/`Pong` → `Shutdown` IPC round-trip, and exits 0.
+- **Resources**: Local macOS arm64 + GitHub Actions macOS/Linux runners.
+- **Effort / confidence**: Small, high confidence.
+
+### N01 — M0 Specgen, WPT/Test262 Runners & Differential Oracles
+- **State**: `ready` (immediately after `N00`)
+- **Requirements covered**: §1 (test infrastructure), §7 (`ae-specgen`), §24 (WPT, Test262, html5lib, differential oracles, fuzz farm harnesses)
+- **Implementation prerequisites**: `N00` (`ae-base`, `ae-testing`, `xtask`)
+- **Scope**: `crates/ae-specgen` ingesting pinned `webref` + WHATWG HTML/URL/ARIA tables; `ae-testing` drivers for WPT (`wpt.fyi` output + per-directory ratchet), Test262, `html5lib-tests`, Wasm spec suite, Chromium/Gecko/V8 differential runner, Perf lab telemetry schema, and `cargo-fuzz` + Vest decoder verification harness.
+- **Ownership**: `crates/ae-specgen/`, `crates/ae-testing/`, `tools/oracles/`, `fuzz/`
+- **Acceptance**: `ae-specgen` deterministically generates sample HTML/CSS/WebIDL/AAM tables with zero diffs across runs; WPT/Test262/html5lib smoke harness executes and emits ratchet-verified JSON reports.
+- **Resources**: Pinned spec mirrors (`webref`, WPT, Test262, html5lib), Chromium/Gecko/V8 oracle binaries in CI.
+- **Effort / confidence**: Medium, high confidence.
+
+### N02 — M1 Formally Verified URL, Encoding & Clean-Room Core Networking
+- **State**: `ready` (after `N00`)
+- **Requirements covered**: §5 (Verus URL proof), §6 (HTTP/1.1, clean-room `ae-h2`/`ae-h3`, QUIC, TLS/PQ, DNS, Fetch, ORB, cache, cookies, proxies, UA/Client Hints, optional OHTTP reputation hook)
+- **Implementation prerequisites**: `N00` (`ae-base`, `ae-ipc-schema`, `ae-ipc`)
+- **Acceptance prerequisites**: `N01` (WHATWG URL, Encoding, WPT `/fetch`, `/cors`, `/url` suites)
+- **Scope**: `crates/ae-url` (with Verus proofs), `crates/ae-encoding`, `crates/ae-net` (HTTP/1.1, clean-room HTTP/2 & HTTP/3 over `quinn`, `rustls`+`aws-lc-rs`, `hickory-dns`, RFC 9111 double-keyed cache, RFC 6265bis + CHIPS + Storage Access API, ORB, CSP/CORS, system proxy + sandboxed PAC, WebSocket/WebTransport/SSE).
+- **Ownership**: `crates/ae-url/`, `crates/ae-encoding/`, `crates/ae-net/`
+- **Acceptance**: 100% WHATWG URL & Encoding tests; Verus proof green for `ae-url`; WPT `/fetch`, `/cors`, `/websockets` at or above best shipping engine; zero panics under 24h `cargo-fuzz`.
+- **Effort / confidence**: Large, high confidence.
+
+### N03 — M1 HTML5, FastPath Parser, Quirks, XML & Pure-Rust XSLT 1.0
+- **State**: `ready` (after `N00`; consumes `ae-specgen` tables from `N01`)
+- **Requirements covered**: §7 (HTML5 tokenizer/tree builder, SIMD scanner, speculative preload scanner, `HTMLFastPathParser`, Declarative Shadow DOM, Quirks Mode, XML/XHTML, pure-safe-Rust XSLT 1.0)
+- **Implementation prerequisites**: `N00` (`ae-base`), `N01` (`ae-specgen` HTML tables)
+- **Acceptance prerequisites**: `N01` (`html5lib-tests`, WPT `/html/syntax`, `/quirks`, `/xslt`)
+- **Scope**: `crates/ae-html`, `crates/ae-xml`, `crates/ae-xslt` (all Tier 0 `#![forbid(unsafe_code)]` except optional SIMD leaf in `ae-base`).
+- **Ownership**: `crates/ae-html/`, `crates/ae-xml/`, `crates/ae-xslt/`
+- **Acceptance**: 100% `html5lib-tests` tokenizer + tree-builder + serializer; 100% WPT `/quirks`; `HTMLFastPathParser` >= 5x faster than full tree builder on Speedometer fragment bench with 100% differential equivalence; pure-Rust XSLT passes WPT `/xslt` & OASIS corpus.
+- **Effort / confidence**: Medium-Large, high confidence.
+
+### N04 — M1 CSS Syntax, Typed Values, Selectors 4 & Serial Cascade
+- **State**: `ready` (after `N00`; consumes `ae-specgen` CSS tables from `N01`)
+- **Requirements covered**: §7 (CSS Syntax 3, typed values, compiled Selectors 4), §10 (cascade, layers, `@scope`, nesting, custom properties, initial serial restyle)
+- **Implementation prerequisites**: `N00` (`ae-base`), `N01` (`ae-specgen` CSS tables)
+- **Acceptance prerequisites**: `N01` (WPT `/css/css-syntax`, `/css/selectors`, `/css/css-cascade`)
+- **Scope**: `crates/ae-css`, initial `crates/ae-style` (cascade, rule tree, Bloom filters, computed value structs, shared immutable stylesheet arcs, shared UA stylesheet).
+- **Ownership**: `crates/ae-css/`, `crates/ae-style/`
+- **Acceptance**: WPT `/css/css-syntax`, `/css/selectors`, `/css/css-cascade`, `/css/css-variables` at or above best shipping engine; differential CSS parsing against Stylo/Chromium clean.
+- **Effort / confidence**: Large, high confidence.
+
+### N05 — M1 Text Engine & Initial LayoutNG (Block + Inline)
+- **State**: `planned` (waits on `N04` computed style contract)
+- **Requirements covered**: §11 (4-pillar `ConstraintSpace`/`ExclusionSpace`/`BreakToken`/`FragmentTree`, flat `InlineItems`, Block + Inline + Floats), §12 (`HarfRust`, `Skrifa`, `ICU4X`, fallback, optimal line breaking, color fonts)
+- **Implementation prerequisites**: `N00`, `N04` (computed style struct contract)
+- **Acceptance prerequisites**: `N01` (CSS2 + `css-text` reftest harness), `N06` (CPU rasterizer for reftests)
+- **Scope**: `crates/ae-text`, initial `crates/ae-layout` (4-pillar architecture + Block/Inline/Float formatting contexts + font discovery via CoreText/fontconfig).
+- **Ownership**: `crates/ae-text/`, `crates/ae-layout/`
+- **Acceptance**: CSS2 block/inline/float reftests and WPT `/css/css-text` at or above best shipping engine; zero layout panics under Domato fuzzing.
+- **Effort / confidence**: Large, medium-high confidence.
+
+### N06 — M1 Clean-Room Bare-Metal GPU HAL, Shader Compiler & Hybrid Rasterizer
+- **State**: `ready` (after `N00`)
+- **Requirements covered**: §13 (PaintNG display lists, clean-room hybrid `ae-raster` Tier A instanced + Tier B sparse-strip/compute + deterministic CPU raster, clean-room bare-metal Metal 3/4 & Vulkan 1.3 `ae-gpu`, clean-room `ae-shader` WGSL/GLSL → MSL/SPIR-V, `moxcms` HDR/P3)
+- **Implementation prerequisites**: `N00` (`ae-base`, `ae-ipc-schema`, `ae-ipc`)
+- **Acceptance prerequisites**: `N05` (`FragmentTree` display-list feeding), `N01` (pixel diff oracle)
+- **Scope**: `crates/ae-shader`, `crates/ae-gpu`, `crates/ae-raster`, `crates/ae-paint`.
+- **Ownership**: `crates/ae-shader/`, `crates/ae-gpu/`, `crates/ae-raster/`, `crates/ae-paint/`
+- **Acceptance**: Deterministic CPU rasterizer produces bit-identical output across Apple Silicon and Linux x86-64; Metal 3/4 and Vulkan 1.3 GPU backends match CPU golden pixels within <= 1 LSB; `ae-shader` passes differential validation against `naga` on WGSL/GLSL corpus.
+- **Effort / confidence**: Very Large, medium confidence (shader compiler + Metal/Vulkan HAL validation).
+
+### N07 — M2 Dual-Region Unified GC & 32 GB Heap Sandbox
+- **State**: `ready` (after `N00` — **#1 critical-path priority!**)
+- **Requirements covered**: §4 (32 GB shift-by-3 compressed cage, External Pointer Table, Trusted Space), §5 (Verus GC & cage safety proofs), §9 (`ae-gc`: nursery scavenger + Immix/LXR mark-region, concurrent SATB marking, compile-time `Gc<'gc, T>`, auto write barriers, ephemerons/WeakRef, snapshots)
+- **Implementation prerequisites**: `N00` (`ae-base`, `security/unsafe-ledger.toml`)
+- **Scope**: `crates/ae-gc` (Tier 2 runtime crate with Verus + Kani harnesses + Miri/HWASan stress suite).
+- **Ownership**: `crates/ae-gc/`
+- **Acceptance**: Sub-0.5 ms p99 STW pauses under allocation stress; Verus proofs pass for tri-color SATB invariants & External Pointer Table type safety; Miri/ASan/TSan/Loom clean; verified 32 GB virtual reservation and > 8 GB live-heap allocation without OOM.
+- **Effort / confidence**: Large, medium confidence (formal concurrency proofs + low-pause tuning).
+
+### N08 — M2 JS Frontend, Bytecode, Tier 0 Assembly Interpreter, Annex B & Regex
+- **State**: `planned` (waits on `N07` GC handle/object model contract)
+- **Requirements covered**: §14 (streaming lexer/parser, lazy preparse, register bytecode, `ae-jit-masm` threaded arm64/x86-64 interpreter, NaN-boxed `JsValue` + compressed slots, shapes, ICs, builtins, Annex B + `IsHTMLDDA`, `ICU4X` Intl, `temporal_rs`, dual backtracking+linear `ae-regex`, Realm heap snapshot)
+- **Implementation prerequisites**: `N07` (`ae-gc`)
+- **Acceptance prerequisites**: `N01` (Test262 + V8/JSC differential harness)
+- **Scope**: `crates/ae-js-syntax`, `crates/ae-js-bytecode`, `crates/ae-jit-masm`, `crates/ae-js-vm`, `crates/ae-regex`.
+- **Ownership**: `crates/ae-js-syntax/`, `crates/ae-js-bytecode/`, `crates/ae-jit-masm/`, `crates/ae-js-vm/`, `crates/ae-regex/`
+- **Acceptance**: Test262 **>= 99.5%** in Tier 0 interpreter (100% Stage 4 + 100% Annex B); Realm boot from CoW snapshot < 2 ms; `ae-regex` linear automaton equivalence verified + zero catastrophic backtracking on ReDoS corpus.
+- **Effort / confidence**: Very Large, high confidence.
+
+### N09 — M2 WebIDL Codegen, WHATWG Event Loop & Dual-Region SoA DOM
+- **State**: `planned` (waits on `N03`, `N07`, `N08`)
+- **Requirements covered**: §8 (WHATWG Event Loop, microtasks, rendering loop, `WindowProxy`), §9 (`ae-webidl` bindings + DOMJIT descriptors, `ae-dom` SoA `NodeSlot` tables, Shadow DOM, Custom Elements, Events, MutationObserver, Popover, `<dialog>`, `document.all`)
+- **Implementation prerequisites**: `N01` (`ae-specgen`), `N03` (`ae-html`), `N07` (`ae-gc`), `N08` (`ae-js-vm`)
+- **Scope**: `crates/ae-webidl`, `crates/ae-runtime`, `crates/ae-dom`.
+- **Ownership**: `crates/ae-webidl/`, `crates/ae-runtime/`, `crates/ae-dom/`
+- **Acceptance**: WPT `/dom`, `/html/webappapis`, `/shadow-dom`, `/custom-elements` at or above best shipping engine; zero JS↔DOM wrapper allocations verified in heap profiler.
+- **Effort / confidence**: Very Large, high confidence.
+
+### N10 — M3 Forms, Editing, Selection, OS IME & Off-Main-Thread Compositor
+- **State**: `planned` (waits on `N06`, `N09`)
+- **Requirements covered**: §13 (`ae-compositor`, tiling, off-main-thread scroll/pinch/animations, macOS `CALayer`/`IOSurface` & Linux Wayland delegated surfaces, VRR scheduler), §18 (forms, customizable `<select>`, `contenteditable`, `EditContext`, Selection/Range, `NSTextInputClient`/IBus IME, DnD, clipboard, Find-in-Page)
+- **Implementation prerequisites**: `N06` (`ae-paint`/`ae-raster`/`ae-gpu`), `N09` (`ae-dom`/`ae-runtime`)
+- **Scope**: `crates/ae-compositor`, editing/forms/IME modules in `crates/ae-dom`.
+- **Ownership**: `crates/ae-compositor/`, `crates/ae-dom/src/editing/`, `crates/ae-dom/src/forms/`, `crates/ae-dom/src/ime/`
+- **Acceptance**: WPT `/editing`, `/selection`, `/html/semantics/forms` at or above best shipping engine; zero dropped frames at 120 Hz on scroll corpus on macOS and Linux.
+- **Effort / confidence**: Large, medium-high confidence.
+
+### N11 — M4 Parallel Style, Modern CSS, Full LayoutNG & Unified Fragmentation
+- **State**: `planned` (waits on `N04`, `N05`, `N09`)
+- **Requirements covered**: §10 (parallel Stylo-class restyle, `:has`, container queries, anchor positioning, CSS Color 4/5, View Transitions, Scroll-Driven animations, Oklch Auto Dark Mode), §11 (Flex, Grid+Subgrid+Grid Lanes, Tables, Multicol, Ruby, MathML Core, native SVG, logical writing modes, unified `BreakToken` fragmentation, `content-visibility: auto`)
+- **Implementation prerequisites**: `N04`, `N05`, `N09`
+- **Scope**: Full parallel `crates/ae-style` and full `crates/ae-layout`.
+- **Ownership**: `crates/ae-style/`, `crates/ae-layout/`
+- **Acceptance**: Every `/css/*` WPT directory (including `/css/css-break` > 98.5%, `/css/css-grid`, `/css/css-anchor-position`, `/css/css-contain`) strictly at or above best shipping engine; differential Chromium/Gecko layout-box & screenshot corpus clean.
+- **Effort / confidence**: Very Large, medium confidence (fragmentation + grid/table/anchor interactions).
+
+### N12 — M5 Strict Site Isolation, OOPIFs, Partitions & Un-Nerfed WebExtensions
+- **State**: `planned` (waits on `N02`, `N09`, `N10`)
+- **Requirements covered**: §4 (site-per-process, origin isolation, OOPIF hit-test/focus/scroll/selection/print, full macOS Seatbelt & Linux namespaces/seccomp/Landlock enforcement), §8 (decoupled `StoragePartition`, traversable OOPIF session history), §17 (`ae-extensions`: MV3 + un-nerfed MV2 blocking `webRequest` + Native Messaging + isolated extension host)
+- **Implementation prerequisites**: `N02` (`ae-net`), `N09` (`ae-runtime`/`ae-dom`), `N10` (`ae-compositor`)
+- **Scope**: Full `crates/ae-kernel`, `crates/ae-sandbox`, `crates/ae-renderer`, `crates/ae-extensions`.
+- **Ownership**: `crates/ae-kernel/`, `crates/ae-sandbox/`, `crates/ae-renderer/`, `crates/ae-extensions/`
+- **Acceptance**: Cross-site leak & OOPIF WPT suites 100% clean; new site-isolated renderer launch < 5 ms from spare pool; WPT WebExtensions + real uBlock Origin (MV2 & MV3), 1Password (with Native Messaging), React DevTools, and Vimium pass automated suites.
+- **Effort / confidence**: Very Large, medium-high confidence.
+
+### N13 — M6 Shared `ae-codegen` & 4-Tier JS Optimizing JIT
+- **State**: `ready` for `ae-codegen` core after `N00`; full JS wiring waits on `N08`/`N09`
+- **Requirements covered**: §4 (JIT W^X, constant blinding, Spectre bounds-check masking, optional OOP JIT), §5 (SMT ISLE verifier, Lean 4 deopt/OSR proof, SMT bounds-check elimination), §14 (Tier 1 baseline, Tier 2 fast SSA, Tier 3 `ae-codegen` e-graph + ISLE + SSA regalloc + DOMJIT inlining, bidirectional OSR/deopt)
+- **Implementation prerequisites**: `N00` (`ae-base`), `N08` (`ae-js-vm`/`ae-jit-masm`); `N09` for DOMJIT intrinsics
+- **Scope**: `crates/ae-codegen`, `crates/ae-jit`, `proofs/isle-smt/`, `proofs/lean-deopt/`.
+- **Ownership**: `crates/ae-codegen/`, `crates/ae-jit/`, `proofs/`
+- **Acceptance**: **Speedometer 3.x** and **JetStream 3** strictly beat the fastest shipping engine on pinned Apple Silicon & Linux hardware; Test262 >= 99.8% across all 4 tiers forced on; SMT ISLE & Lean 4 deopt proofs pass; 72h Fuzzilli differential fuzzing zero crashes/mismatches.
+- **Effort / confidence**: Very Large, medium confidence (peak JIT tuning + formal verification).
+
+### N14 — M7 Pure-Rust MVCC Storage, Workers, BFCache & Full Device APIs
+- **State**: `planned` (waits on `N02`, `N09`)
+- **Requirements covered**: §8 (Navigation API, BFCache, Speculation Rules prerender), §17 (`ae-storage-kv` pure-Rust MVCC B-tree with CoW overlays, `ae-storage` IndexedDB/OPFS/Cache API/File System Access, `ae-workers` Dedicated/Shared/Service Workers & Worklets, WebAuthn, FedCM, WebCrypto, full device APIs)
+- **Implementation prerequisites**: `N02` (`ae-net`), `N09` (`ae-runtime`/`ae-dom`)
+- **Scope**: `crates/ae-storage-kv`, `crates/ae-storage`, `crates/ae-workers`, device/crypto modules in `crates/ae-dom`/`crates/ae-kernel`.
+- **Ownership**: `crates/ae-storage-kv/`, `crates/ae-storage/`, `crates/ae-workers/`
+- **Acceptance**: WPT `/IndexedDB`, `/service-workers`, `/streams`, `/navigation-api`, `/webauthn`, `/WebCryptoAPI` at or above best shipping engine; `ae-storage-kv` IndexedDB throughput beats Chromium; CoW overlay fork verified < 1 ms at storage layer.
+- **Effort / confidence**: Very Large, high confidence.
+
+### N15 — M8 Per-Site Decoders, Hardware Media, Audio, WebRTC, WebGPU, WebNN & PDF
+- **State**: `planned` (waits on `N02`, `N06`, `N10`)
+- **Requirements covered**: §5 (Vest-verified image/font/media/PDF container parsers), §16 (`ae-codec`, `ae-media` hardware VideoToolbox/VA-API + `rav1d` + MSE + WebCodecs + ClearKey/sandboxed CDM, `ae-audio` Web Audio + PCM tap, `ae-webrtc` pure Rust, Canvas 2D, WebGL 1/2, WebGPU on `ae-gpu`/`ae-shader`, `ae-webnn` CoreML/MPS/Vulkan, `ae-pdf` viewer & vector print)
+- **Implementation prerequisites**: `N02` (`ae-net`), `N06` (`ae-gpu`/`ae-shader`/`ae-raster`), `N10` (`ae-compositor`)
+- **Scope**: `crates/ae-codec`, `crates/ae-media`, `crates/ae-audio`, `crates/ae-webrtc`, `crates/ae-webnn`, `crates/ae-pdf`.
+- **Ownership**: `crates/ae-codec/`, `crates/ae-media/`, `crates/ae-audio/`, `crates/ae-webrtc/`, `crates/ae-webnn/`, `crates/ae-pdf/`
+- **Acceptance**: **MotionMark 1.3** strictly beats fastest shipping engine; WPT `/webrtc`, `/webgpu`, `/webnn`, `/webcodecs`, `/2dcontext`, `/webaudio` at or above best shipping engine; hardware video overlays active on macOS and Linux; Vest proofs & 24h decoder fuzzing clean.
+- **Effort / confidence**: Very Large, medium confidence (WebRTC + WebGPU + hardware video surface integration).
+
+### N16 — M9 Complete WebAssembly + Unified GC + JS↔Wasm Cross-Inlining
+- **State**: `planned` (waits on `N07`, `N13`)
+- **Requirements covered**: §15 (`ae-wasm`: IPInt interpreter, baseline, `ae-codegen` peak tier with JS↔Wasm & Wasm↔DOM cross-inlining, Wasm GC on `ae-gc`, SIMD/relaxed SIMD, threads, exceptions, tail calls, memory64, JSPI, Component Model)
+- **Implementation prerequisites**: `N07` (`ae-gc`), `N13` (`ae-codegen`)
+- **Scope**: `crates/ae-wasm`.
+- **Ownership**: `crates/ae-wasm/`
+- **Acceptance**: 100% WebAssembly spec suite & WPT `/wasm`; differential fuzzing against Wasmtime/Cranelift & V8 clean; Wasm GC & JS↔Wasm call benchmarks beat shipping engines.
+- **Effort / confidence**: Large, high confidence (reuses `ae-codegen` + `ae-gc`).
+
+### N17 — M10 Owned Native Accessibility & Native Aux Engine DevTools
+- **State**: `planned` (waits on `N10`; full acceptance waits on `N11`, `N12`)
+- **Requirements covered**: §19 (`ae-a11y`: renderer a11y tree, AccName/AAM, OOPIF stitching, owned `NSAccessibility` & `AT-SPI` bridges), §20 (`ae-devtools`: CDP, WebDriver BiDi & Classic, Perfetto tracing, owned native DevTools UI in `devtools-ui/` linted with Oxlint + `anti-slop`)
+- **Implementation prerequisites**: `N10` (`ae-dom`/`ae-compositor`)
+- **Acceptance prerequisites**: `N11` (full `FragmentTree`), `N12` (OOPIFs)
+- **Scope**: `crates/ae-a11y`, `crates/ae-devtools`, `devtools-ui/`.
+- **Ownership**: `crates/ae-a11y/`, `crates/ae-devtools/`, `devtools-ui/`
+- **Acceptance**: 100% WPT `accname`, `wai-aria`, `html-aam`, `core-aam`, `svg-aam`; VoiceOver (macOS) & Orca (Linux) AT suites pass; Puppeteer & Playwright test suites green over CDP and BiDi; `devtools-ui/` passes `oxlint` + renders inside Aux Engine itself with zero errors.
+- **Effort / confidence**: Large, high confidence.
+
+### N18 — M11 Standalone Multi-Language Embedding SDK & Reference Shells
+- **State**: `planned` (waits on `N12`, `N17`)
+- **Requirements covered**: §21 (`ae-embed` Rust API, versioned C ABI `libaux_engine`, generated Swift/Kotlin/Python/TypeScript bindings, `ae-shell` headed reference browser, `ae-shell-headless` CLI/server)
+- **Implementation prerequisites**: `N12` (`ae-kernel`/`ae-extensions`), `N17` (`ae-a11y`/`ae-devtools`)
+- **Scope**: `crates/ae-embed`, `crates/ae-shell`, `crates/ae-shell-headless`, `bindings/{c,swift,kotlin,python,ts}/`.
+- **Ownership**: `crates/ae-embed/`, `crates/ae-shell/`, `crates/ae-shell-headless/`, `bindings/`
+- **Acceptance**: Top-100 web-app daily-driver suite passes in `ae-shell` on macOS and Linux; cold start < 150 ms; RSS <= 70% of Chromium; TS bindings pass `oxlint` + `anti-slop`; C/Swift/Python/TS binding smoke suites green.
+- **Effort / confidence**: Medium-Large, high confidence.
+
+### N19 — M12 Agent-Native Engine Superpowers
+- **State**: `planned` (waits on `N14`, `N17`; SDK exposure via `N18`)
+- **Requirements covered**: §22 (`ae-agent`: sub-ms semantic tree + budgeted outline + in/out-of-viewport diffs, `read_page`, true-quiescence action engine, atomic visual+semantic snapshots with Set-of-Mark, < 10 ms CoW `fork_ephemeral`, cold snapshot/restore, real style/geometry hidden-text provenance tagging, W3C WebMCP, deterministic mode & bit-identical record/replay, resource budgets)
+- **Implementation prerequisites**: `N14` (CoW `ae-storage-kv`), `N17` (`ae-a11y`/`ae-devtools`)
+- **Acceptance prerequisites**: `N18` (`ae-embed`/`ae-shell-headless`)
+- **Scope**: `crates/ae-agent`.
+- **Ownership**: `crates/ae-agent/`
+- **Acceptance**: Incremental semantic tree + diff < 0.5 ms; CoW page fork < 10 ms; 100% bit-identical deterministic replay across macOS and Linux; decisive latency and task-success win over Chromium + CDP on WebArena / Mind2Web benchmarks.
+- **Effort / confidence**: Large, high confidence.
+
+### N20 — M13 Formal Proof Closure, PGO/BOLT/Energy Tuning & Red Team
+- **State**: `planned` (waits on `N11`–`N19`)
+- **Requirements covered**: §5 (every formal proof closed, unsafe ledger ratcheted to floor, CHERI provenance canary green), §23 (PGO, LTO, BOLT, runtime SIMD, memory <= 70% Chromium, energy <= Safari on Apple Silicon), §24 (independent external red team & bug bounty)
+- **Implementation prerequisites**: `N11`, `N12`, `N13`, `N14`, `N15`, `N16`, `N18`, `N19`
+- **Scope**: Whole-engine profiling, proof completion across `proofs/`, memory/power optimization, external red-team findings remediation.
+- **Ownership**: Integrator + dedicated Verification & Performance Optimization lanes.
+- **Acceptance**: Zero open formal proof gaps; zero critical/high external red-team findings; every perf, memory, and energy metric beats target on pinned macOS & Linux perf lab.
+- **Effort / confidence**: Large, medium confidence (external red-team wait + tail perf tuning).
+
+### N21 — M13 North-Star Graduation & 1.0 Daily-Driver Certification
+- **State**: `planned` (waits on `N20`)
+- **Requirements covered**: §1 (Definition of Done — every single north-star row green simultaneously)
+- **Implementation prerequisites**: `N20`
+- **Scope**: Single immutable release candidate audited across one pinned WPT revision, Test262, html5lib/URL/Wasm suites, pinned perf lab, security audit receipts, and full `ae-shell` daily-driver certification on macOS and Linux.
+- **Ownership**: Integrator + independent adversarial sign-off verifier.
+- **Acceptance**: All Section 1 north-star metrics simultaneously green on one commit hash with archived reproducible evidence bundle.
+
+---
+
+## 5. Shared-Resource & Contract Reservation Table
+
+To prevent concurrent AI lanes from colliding on shared files or hardware, every shared seam has **one exclusive writer** at a time. Feature workers submit narrow additive proposals to the Integrator rather than directly editing reserved files.
+
+| Shared Surface / Resource | Exclusive Owner | Coordination Rule |
+| --- | --- | --- |
+| Root `Cargo.toml`, `Cargo.lock`, `deny.toml` | **Integrator** | Workers propose crate additions/deps in PR notes; Integrator batches workspace member & lockfile updates |
+| `security/unsafe-ledger.toml` | **Integrator + Verifier** | Every Tier 1/2 `unsafe` addition requires proof artifact + verifier sign-off before ledger update |
+| `crates/ae-base/` | **Integrator (additive contract)** | Frozen per minor version; new shared atoms/IDs added via additive PRs before consumer lanes start |
+| `crates/ae-ipc-schema/` | **Integrator (schema owner)** | Strictly additive versioned message schemas; decoder & fuzz tests updated atomically with schema |
+| `crates/ae-gc/` handle API (`Gc<'gc, T>`) | **Lane `N07` until frozen, then Integrator** | Freeze public rooting & allocation traits early so `N08`, `N09`, `N16` build cleanly against them |
+| `crates/ae-embed/` public API | **Lane `N18` / Integrator** | Semver-gated; breaking changes require migration note |
+| Pinned Perf Lab (macOS arm64 + Linux) | **Serialized CI Queue** | Exclusive benchmark runs only; never share host during Speedometer/JetStream/MotionMark/power capture |
+| `wpt-exclusions.toml` | **Owner-approved / Integrator** | Additions strictly limited to non-standard ad-tech/deprecated specs with written spec citation |
+
+---
+
+## 6. First Parallel Execution Wave & Dispatch Briefs
+
+The moment `N00` (this initial baseline commit) passes `cargo xtask verify`, **6 parallel implementation lanes + 1 Integrator** can launch immediately on isolated git worktrees:
+
+| Lane | Node | Owned Directories | Consumes | Next Ready Queue After Merge |
+| --- | --- | --- | --- | --- |
+| **Integrator** | Coordination & Gatekeeper | `Cargo.toml`, `security/unsafe-ledger.toml`, `crates/ae-base/`, `crates/ae-ipc-schema/`, `.github/` | All worker branches | Batches M0/M1 merges, runs full `cargo xtask verify` + oracle ratchets |
+| **Worker 1 (Oracles & Codegen)** | `N01` | `crates/ae-specgen/`, `crates/ae-testing/`, `tools/oracles/`, `fuzz/` | `N00` baseline | `N03` (HTML5) or `N14` (Storage) |
+| **Worker 2 (Unified GC & Cage)** *(Critical Path)* | `N07` | `crates/ae-gc/` | `N00` (`ae-base`) | `N08` (JS VM) -> `N13` (JIT) |
+| **Worker 3 (URL & Networking)** | `N02` | `crates/ae-url/`, `crates/ae-encoding/`, `crates/ae-net/` | `N00` (`ae-base`, `ae-ipc`) | `N12` (Isolation/Extensions) |
+| **Worker 4 (Bare-Metal GPU & Raster)** | `N06` | `crates/ae-shader/`, `crates/ae-gpu/`, `crates/ae-raster/`, `crates/ae-paint/` | `N00` (`ae-base`, `ae-ipc`) | `N10` (Compositor) -> `N15` (Media/WebGPU) |
+| **Worker 5 (HTML / XML / XSLT)** | `N03` | `crates/ae-html/`, `crates/ae-xml/`, `crates/ae-xslt/` | `N00` + `N01` spec tables | `N09` (DOM) |
+| **Worker 6 (CSS & Compiler Backend Foundation)** | `N04` (then `N13` `ae-codegen` core) | `crates/ae-css/`, `crates/ae-style/` | `N00` + `N01` CSS tables | `N05` (Text & LayoutNG) |
+
+### Copy-Pasteable First-Wave Dispatch Briefs
+
+- **Worker 1 (`N01`)**:
+  > Deliver `N01` from `N00` baseline commit. Own `crates/ae-specgen/`, `crates/ae-testing/`, `tools/oracles/`, `fuzz/`. Implement deterministic `webref`/WHATWG table codegen and `wpt.fyi`/Test262/`html5lib`/differential oracle runners with regression ratcheting. Propose `Cargo.toml` additions to Integrator. Verify `cargo xtask verify` + deterministic codegen tests + smoke oracle run. Return branch ref, check output, and remaining gaps.
+- **Worker 2 (`N07` — Critical Path)**:
+  > Deliver `N07` from `N00` baseline commit. Own `crates/ae-gc/`. Implement the Dual-Region Unified GC (32 GB shift-by-3 compressed pointer cage, type-tagged External Pointer Table, Trusted Space, bump nursery scavenger, Immix/LXR mark-region old space, concurrent SATB marking, compile-time `Gc<'gc, T>`). Every `unsafe` block must include a `// SAFETY:` proof and proposed `security/unsafe-ledger.toml` entry + Verus/Kani harness. Verify Miri/ASan/TSan stress tests and p99 pause < 0.5 ms.
+- **Worker 3 (`N02`)**:
+  > Deliver `N02` from `N00` baseline commit. Own `crates/ae-url/`, `crates/ae-encoding/`, `crates/ae-net/`. Implement Tier 0 (`#![forbid(unsafe_code)]`) WHATWG URL (with Verus proof model), encoding glue, HTTP/1.1, clean-room `ae-h2`/`ae-h3` over `quinn`, `rustls`+`aws-lc-rs`, `hickory-dns`, RFC 9111 cache, RFC 6265bis + CHIPS, ORB, and optional OHTTP URL reputation hook. Verify 100% WHATWG URL/Encoding tests and fuzz smoke.
+- **Worker 4 (`N06`)**:
+  > Deliver `N06` from `N00` baseline commit. Own `crates/ae-shader/`, `crates/ae-gpu/`, `crates/ae-raster/`, `crates/ae-paint/`. Implement bare-metal Metal 3/4 (macOS) & Vulkan 1.3 (Linux) HAL, clean-room WGSL/GLSL -> MSL/SPIR-V compiler (`naga` differential oracle), hybrid instanced + sparse-strip GPU rasterizer, and bit-identical deterministic CPU rasterizer. Verify GPU vs CPU <= 1 LSB across test scenes and shader differential suite.
+- **Worker 5 (`N03`)**:
+  > Deliver `N03` from `N00` baseline commit. Own `crates/ae-html/`, `crates/ae-xml/`, `crates/ae-xslt/` (Tier 0 `#![forbid(unsafe_code)]`). Implement WHATWG HTML5 tokenizer, tree builder, speculative preload scanner, `HTMLFastPathParser`, Quirks Mode, streaming XML, and pure-safe-Rust XSLT 1.0. Verify 100% `html5lib-tests` + fast-path equivalence tests.
+- **Worker 6 (`N04`)**:
+  > Deliver `N04` from `N00` baseline commit. Own `crates/ae-css/`, `crates/ae-style/` (Tier 0 `#![forbid(unsafe_code)]`). Implement CSS Syntax 3, typed property/value parsers, compiled Selectors 4 matcher, rule tree, ancestor Bloom filters, cascade (`@layer`, `@scope`, nesting), and shared immutable stylesheet arcs. Verify WPT `/css/css-syntax`, `/css/selectors`, `/css/css-cascade`.
+
+---
+
+## 7. Integration, Differential Oracles, & Evidence Reuse Protocol
+
+1. **Rolling Ready Queue**: Do not stall fast lanes waiting for slower siblings. As soon as any node passes its focused checks and independent verifier audit, the Integrator merges it to `main`, updates node states in this file, and dispatches the highest critical-path ready node.
+2. **Independent Adversarial Verification**: No implementing worker approves its own milestone gate. A separate verifier reviews every `unsafe` block against `security/unsafe-ledger.toml`, runs differential oracles (Chromium, Gecko, V8, JSC, Wasmtime, `naga`, `libwebrtc`), and runs fuzzers before flipping a node to `verified`.
+3. **Ratchet-Only Gates**: Every merge to `main` executes `cargo xtask verify` (fmt, clippy `-D warnings`, tests, `cargo-deny`, unsafe-ledger & anti-slop ratchet, `oxlint`) plus applicable conformance/perf ratchets. Regressions block merge unconditionally.
+4. **Evidence Reuse**: Validated unit, proof, and conformance receipts remain valid across unrelated merges and are re-run whenever an owned crate, upstream dependency, compiler toolchain, or oracle harness changes, plus unconditionally at M13 (`N21`).
+5. **Anti-Slop Enforcement**: Zero `todo!()`, `unimplemented!()`, `unwrap()`/`expect()` on untrusted inputs, dead code, or hardcoded test/site hacks.
+
+---
+
+## 8. Terminal Completion Criteria & Execution Handoff
+
+Aux Engine is complete when **Node `N21`** is accepted:
+- Every requirement in Section 3 is mapped to a `verified` & `accepted` node.
+- Every North-Star metric in [SPEC.md §1](../SPEC.md#1-mission-philosophy-and-north-star-targets) passes simultaneously on one commit hash on pinned macOS (arm64) and Linux (x86-64/arm64) hardware.
+- Zero open formal proof failures, zero unresolved external red-team high/critical findings, and `ae-shell` passes full daily-driver certification.
+
+### Reusable Execution Prompt
+
+```text
+Execute docs/ROADMAP-EXECUTION-GRAPH.md toward M13 North-Star Graduation of Aux Engine per SPEC.md.
+Start from the verified N00 baseline commit on main. Use up to 6 parallel implementation workers in isolated git worktrees plus 1 Integrator (and an independent adversarial verifier at each milestone gate).
+Dispatch ready outcomes from the rolling queue starting with Wave 1 (N01, N07, N02, N06, N03, N04), strictly enforcing the Shared-Resource & Contract Reservation Table in Section 5.
+Run `cargo xtask verify` on every merge; treat all conformance, formal proof, unsafe-ledger, and perf ratchets as hard gates. Keep docs/ROADMAP-EXECUTION-GRAPH.md updated as nodes transition from ready -> active -> verified -> accepted. Finish only when N21's Definition of Done holds.
+```

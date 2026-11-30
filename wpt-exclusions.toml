@@ -1,0 +1,21 @@
+# Audited WPT exclusion manifest for Aux Engine.
+# Only non-standard vendor ad-tech or deprecated specifications are permitted here.
+# Every entry requires a written spec citation and owner approval.
+
+schema_version = 1
+
+[[exclusion]]
+directory = "topics"
+reason = "Vendor-specific ad-tech proposal outside standard web platform."
+
+[[exclusion]]
+directory = "fledge"
+reason = "Vendor-specific Protected Audience ad-tech proposal outside standard web platform."
+
+[[exclusion]]
+directory = "attribution-reporting"
+reason = "Vendor-specific ad-tech proposal outside standard web platform."
+
+[[exclusion]]
+directory = "websql"
+reason = "Deprecated and removed from all modern web standards."

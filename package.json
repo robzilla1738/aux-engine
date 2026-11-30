@@ -1,0 +1,14 @@
+{
+  "name": "aux-engine-tooling",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.28.12",
+  "scripts": {
+    "lint": "oxlint",
+    "check:wpt-exclusions": "node tools/ci/check-wpt-exclusions.ts"
+  },
+  "devDependencies": {
+    "@oxlint/plugins": "1.95.0",
+    "oxlint": "1.95.0"
+  }
+}

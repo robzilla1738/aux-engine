@@ -60,7 +60,9 @@ name = "ae-testing"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-ipc-schema",
  "ae-kernel",
+ "ae-specgen",
 ]
 
 [[package]]

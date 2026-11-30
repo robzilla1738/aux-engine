@@ -1,0 +1,1299 @@
+//! Test262 YAML frontmatter parsing and forced four-tier parity matrix execution.
+//!
+//! The harness never guesses where a corpus lives or silently substitutes an executor. Corpus
+//! paths and the engine executor are explicit caller inputs. Test metadata follows the Test262
+//! frontmatter format, and tier coverage follows Aux Engine SPEC §14 (4-tier execution) and
+//! §24 (Test262 conformance gates).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ae_specgen::{JsonValue, to_json_string_pretty};
+
+/// Structured YAML value supported by the Test262 metadata parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YamlValue {
+    /// Missing or explicit null value.
+    Null,
+    /// Scalar text. YAML scalar type coercion is intentionally not applied because Test262
+    /// metadata fields have an externally defined schema.
+    Scalar(String),
+    /// Ordered sequence.
+    Sequence(Vec<YamlValue>),
+    /// String-keyed mapping.
+    Mapping(BTreeMap<String, YamlValue>),
+}
+
+/// YAML parse error with source line information.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YamlError {
+    /// One-based source line.
+    pub line: usize,
+    /// Human-readable diagnostic.
+    pub message: String,
+}
+
+impl fmt::Display for YamlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "YAML error at line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for YamlError {}
+
+/// Parsed Test262 negative expectation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegativeExpectation {
+    /// Expected failure phase (`parse`, `resolution`, or `runtime` in current Test262).
+    pub phase: String,
+    /// Expected ECMAScript error type name.
+    pub error_type: String,
+}
+
+/// Parsed Test262 YAML frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262FrontMatter {
+    /// Required-or-optional human description exactly as authored.
+    pub description: Option<String>,
+    /// Normative explanatory information block.
+    pub info: Option<String>,
+    /// Harness include files.
+    pub includes: Vec<String>,
+    /// Execution mode flags.
+    pub flags: BTreeSet<String>,
+    /// Required ECMAScript proposal/features.
+    pub features: BTreeSet<String>,
+    /// Negative test expectation.
+    pub negative: Option<NegativeExpectation>,
+    /// Additional metadata fields retained in structured form for forward compatibility.
+    pub additional_fields: BTreeMap<String, YamlValue>,
+}
+
+/// A fully loaded Test262 case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262Case {
+    /// Stable corpus-relative identifier using `/` separators.
+    pub test_id: String,
+    /// Explicit path from which the case was loaded.
+    pub path: PathBuf,
+    /// Complete JavaScript source text.
+    pub source: String,
+    /// Parsed YAML frontmatter.
+    pub metadata: Test262FrontMatter,
+}
+
+/// Aux Engine JavaScript execution tier forced by the parity matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Test262Tier {
+    /// Tier 0 bytecode interpreter.
+    Tier0Interpreter,
+    /// Tier 1 baseline template JIT.
+    Tier1BaselineJit,
+    /// Tier 2 fast optimizing SSA JIT.
+    Tier2FastOptimizingJit,
+    /// Tier 3 peak optimizing compiler.
+    Tier3PeakOptimizingCompiler,
+}
+
+impl Test262Tier {
+    /// All four tiers in mandated execution order.
+    pub const ALL: [Self; 4] = [
+        Self::Tier0Interpreter,
+        Self::Tier1BaselineJit,
+        Self::Tier2FastOptimizingJit,
+        Self::Tier3PeakOptimizingCompiler,
+    ];
+
+    /// Stable lowercase report label.
+    #[must_use]
+    pub const fn report_label(self) -> &'static str {
+        match self {
+            Self::Tier0Interpreter => "tier0-interpreter",
+            Self::Tier1BaselineJit => "tier1-baseline-jit",
+            Self::Tier2FastOptimizingJit => "tier2-fast-optimizing-jit",
+            Self::Tier3PeakOptimizingCompiler => "tier3-peak-optimizing-compiler",
+        }
+    }
+}
+
+/// Canonical JavaScript completion classification supplied by an engine adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsCompletion {
+    /// Evaluation completed normally.
+    Normal,
+    /// Runtime completion threw an exception.
+    Throw {
+        /// Canonical ECMAScript error type or thrown-value class.
+        error_type: String,
+        /// Optional diagnostic text.
+        message: Option<String>,
+    },
+    /// Parse/early error completion.
+    ParseError {
+        /// Canonical ECMAScript error type.
+        error_type: String,
+        /// Optional diagnostic text.
+        message: Option<String>,
+    },
+    /// Module resolution error completion.
+    ResolutionError {
+        /// Canonical ECMAScript error type.
+        error_type: String,
+        /// Optional diagnostic text.
+        message: Option<String>,
+    },
+}
+
+/// Infrastructure failure while executing one test in one tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262ExecutionError {
+    /// Human-readable harness diagnostic.
+    pub message: String,
+}
+
+impl fmt::Display for Test262ExecutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Test262 executor error: {}", self.message)
+    }
+}
+
+impl std::error::Error for Test262ExecutionError {}
+
+/// Engine adapter invoked by the parity matrix.
+///
+/// The adapter owns harness prelude injection, module/raw/strict flags, include resolution, and
+/// realm construction. `ae-testing` does not silently approximate JavaScript execution.
+pub trait Test262Executor {
+    /// Executes `case` with exactly one compilation tier forced on.
+    ///
+    /// # Errors
+    /// Returns [`Test262ExecutionError`] only for harness/infrastructure failure. JavaScript
+    /// exceptions and parse errors are represented in [`JsCompletion`].
+    fn execute(
+        &self,
+        tier: Test262Tier,
+        case: &Test262Case,
+    ) -> Result<JsCompletion, Test262ExecutionError>;
+}
+
+/// Per-tier matrix cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262TierCell {
+    /// Completed JavaScript outcome, or an explicit harness error string.
+    pub outcome: Result<JsCompletion, String>,
+    /// Whether the completed outcome satisfies the Test262 metadata expectation.
+    pub expectation_passed: bool,
+}
+
+/// Row for one Test262 case across all four tiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262CaseMatrix {
+    /// Stable test identifier.
+    pub test_id: String,
+    /// One cell for every tier in [`Test262Tier::ALL`].
+    pub cells: BTreeMap<Test262Tier, Test262TierCell>,
+    /// Whether all four tiers produced identical successful completion values.
+    pub completions_parity: bool,
+}
+
+/// Aggregate per-tier pass summary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Test262TierSummary {
+    /// Tests satisfying metadata expectations.
+    pub passed: u64,
+    /// Total matrix rows.
+    pub total: u64,
+    /// Infrastructure failures in this tier.
+    pub harness_errors: u64,
+}
+
+/// Complete four-tier parity matrix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Test262ParityMatrix {
+    /// Ordered rows.
+    pub cases: Vec<Test262CaseMatrix>,
+    /// Aggregate summaries keyed by tier.
+    pub tier_summaries: BTreeMap<Test262Tier, Test262TierSummary>,
+    /// IDs whose completions differ across tiers or hit harness errors.
+    pub divergent_cases: Vec<String>,
+}
+
+/// Errors produced while loading Test262 corpus files or metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Test262Error {
+    /// Filesystem I/O error.
+    Io(String),
+    /// Missing or malformed `/*--- ... ---*/` frontmatter block.
+    Frontmatter(String),
+    /// YAML syntax error.
+    Yaml(YamlError),
+    /// Valid YAML that violates Test262 metadata shape.
+    Metadata(String),
+}
+
+impl fmt::Display for Test262Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "Test262 I/O error: {msg}"),
+            Self::Frontmatter(msg) => write!(f, "Test262 frontmatter error: {msg}"),
+            Self::Yaml(err) => write!(f, "{err}"),
+            Self::Metadata(msg) => write!(f, "Test262 metadata error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Test262Error {}
+
+impl From<YamlError> for Test262Error {
+    fn from(err: YamlError) -> Self {
+        Self::Yaml(err)
+    }
+}
+
+/// Parses the YAML subset used by Test262 frontmatter.
+///
+/// Supported constructs are block mappings, scalar sequences, flow sequences/mappings, quoted
+/// scalars, comments, literal block scalars, and folded block scalars. Unsupported YAML syntax is
+/// rejected explicitly rather than ignored.
+///
+/// # Errors
+/// Returns [`YamlError`] on malformed or unsupported YAML.
+pub fn parse_test262_yaml(input: &str) -> Result<YamlValue, YamlError> {
+    let mut lines = Vec::new();
+    for (index, raw) in input.lines().enumerate() {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if raw.starts_with('\t') {
+            return Err(YamlError {
+                line: index + 1,
+                message: "tab indentation is not valid YAML indentation".to_owned(),
+            });
+        }
+        let indent = raw.bytes().take_while(|byte| *byte == b' ').count();
+        if raw.as_bytes().get(indent) == Some(&b'\t') {
+            return Err(YamlError {
+                line: index + 1,
+                message: "tab indentation is not valid YAML indentation".to_owned(),
+            });
+        }
+        lines.push(YamlLine {
+            number: index + 1,
+            indent,
+            text: raw[indent..].to_owned(),
+        });
+    }
+    let mut parser = YamlParser { lines, pos: 0 };
+    let Some(first) = parser.next_content_index() else {
+        return Ok(YamlValue::Mapping(BTreeMap::new()));
+    };
+    let indent = parser.lines[first].indent;
+    let value = parser.parse_mapping(indent)?;
+    if parser.next_content_index().is_some() {
+        let idx = parser
+            .next_content_index()
+            .unwrap_or_else(|| parser.lines.len().saturating_sub(1));
+        return Err(YamlError {
+            line: parser.lines[idx].number,
+            message: "unexpected trailing YAML content".to_owned(),
+        });
+    }
+    Ok(value)
+}
+
+/// Extracts and parses Test262 `/*--- ... ---*/` YAML frontmatter.
+///
+/// # Errors
+/// Returns [`Test262Error`] for missing delimiters, malformed YAML, or invalid metadata shape.
+pub fn parse_test262_frontmatter(source: &str) -> Result<Test262FrontMatter, Test262Error> {
+    let yaml_source = extract_frontmatter(source)?;
+    let yaml = parse_test262_yaml(&yaml_source)?;
+    frontmatter_from_yaml(yaml)
+}
+
+/// Loads one explicit Test262 case and assigns a stable root-relative test identifier.
+///
+/// # Errors
+/// Returns [`Test262Error`] if `path` cannot be read, is outside `corpus_root`, or has malformed
+/// frontmatter.
+pub fn load_test262_case(path: &Path, corpus_root: &Path) -> Result<Test262Case, Test262Error> {
+    let source = fs::read_to_string(path)
+        .map_err(|err| Test262Error::Io(format!("failed to read {}: {err}", path.display())))?;
+    let relative = path.strip_prefix(corpus_root).map_err(|_| {
+        Test262Error::Io(format!(
+            "test path {} is outside corpus root {}",
+            path.display(),
+            corpus_root.display()
+        ))
+    })?;
+    let test_id = relative.to_string_lossy().replace('\\', "/");
+    let metadata = parse_test262_frontmatter(&source)?;
+    Ok(Test262Case {
+        test_id,
+        path: path.to_path_buf(),
+        source,
+        metadata,
+    })
+}
+
+/// Recursively collects `.js` files below an explicit corpus root in deterministic order.
+///
+/// This function performs no default corpus discovery; callers must supply the root explicitly.
+///
+/// # Errors
+/// Returns [`Test262Error`] if a directory cannot be read.
+pub fn collect_test262_files(corpus_root: &Path) -> Result<Vec<PathBuf>, Test262Error> {
+    let mut files = Vec::new();
+    collect_js_files(corpus_root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+/// Loads explicit Test262 cases in deterministic `test_id` order.
+///
+/// # Errors
+/// Returns [`Test262Error`] on the first unreadable or malformed case.
+pub fn load_test262_cases(
+    paths: &[PathBuf],
+    corpus_root: &Path,
+) -> Result<Vec<Test262Case>, Test262Error> {
+    let mut cases = Vec::with_capacity(paths.len());
+    for path in paths {
+        cases.push(load_test262_case(path, corpus_root)?);
+    }
+    cases.sort_by(|left, right| left.test_id.cmp(&right.test_id));
+    Ok(cases)
+}
+
+/// Runs every case in all four mandatory execution tiers and evaluates both Test262 metadata
+/// expectations and cross-tier completion parity.
+#[must_use]
+pub fn run_test262_parity_matrix(
+    cases: &[Test262Case],
+    executor: &dyn Test262Executor,
+) -> Test262ParityMatrix {
+    let mut rows = Vec::with_capacity(cases.len());
+    let mut summaries = BTreeMap::new();
+    let mut divergent = Vec::new();
+
+    for case in cases {
+        let mut cells = BTreeMap::new();
+        let mut completions = Vec::new();
+        for tier in Test262Tier::ALL {
+            let outcome = executor.execute(tier, case).map_err(|err| err.message);
+            let expectation_passed = outcome
+                .as_ref()
+                .is_ok_and(|completion| completion_satisfies_metadata(&case.metadata, completion));
+            if let Ok(completion) = &outcome {
+                completions.push(completion.clone());
+            }
+            let summary = summaries.entry(tier).or_insert(Test262TierSummary {
+                passed: 0,
+                total: 0,
+                harness_errors: 0,
+            });
+            summary.total += 1;
+            if expectation_passed {
+                summary.passed += 1;
+            }
+            if outcome.is_err() {
+                summary.harness_errors += 1;
+            }
+            cells.insert(
+                tier,
+                Test262TierCell {
+                    outcome,
+                    expectation_passed,
+                },
+            );
+        }
+        let parity = completions.len() == Test262Tier::ALL.len()
+            && completions
+                .first()
+                .is_some_and(|first| completions.iter().all(|item| item == first));
+        if !parity {
+            divergent.push(case.test_id.clone());
+        }
+        rows.push(Test262CaseMatrix {
+            test_id: case.test_id.clone(),
+            cells,
+            completions_parity: parity,
+        });
+    }
+
+    Test262ParityMatrix {
+        cases: rows,
+        tier_summaries: summaries,
+        divergent_cases: divergent,
+    }
+}
+
+/// Returns whether a completion satisfies positive or negative Test262 metadata.
+#[must_use]
+pub fn completion_satisfies_metadata(
+    metadata: &Test262FrontMatter,
+    completion: &JsCompletion,
+) -> bool {
+    match (&metadata.negative, completion) {
+        (None, JsCompletion::Normal) => true,
+        (None, _) | (Some(_), JsCompletion::Normal) => false,
+        (Some(expected), JsCompletion::ParseError { error_type, .. }) => {
+            expected.phase == "parse" && expected.error_type == *error_type
+        }
+        (Some(expected), JsCompletion::ResolutionError { error_type, .. }) => {
+            expected.phase == "resolution" && expected.error_type == *error_type
+        }
+        (Some(expected), JsCompletion::Throw { error_type, .. }) => {
+            expected.phase == "runtime" && expected.error_type == *error_type
+        }
+    }
+}
+
+/// Serializes a parity matrix as deterministic pretty JSON for CI evidence.
+#[must_use]
+pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
+    let mut root = BTreeMap::new();
+    let mut tiers = BTreeMap::new();
+    for (tier, summary) in &matrix.tier_summaries {
+        let mut row = BTreeMap::new();
+        row.insert("passed".to_owned(), json_u64(summary.passed));
+        row.insert("total".to_owned(), json_u64(summary.total));
+        row.insert(
+            "harness_errors".to_owned(),
+            json_u64(summary.harness_errors),
+        );
+        tiers.insert(tier.report_label().to_owned(), JsonValue::Object(row));
+    }
+    root.insert("tiers".to_owned(), JsonValue::Object(tiers));
+    root.insert(
+        "divergent_cases".to_owned(),
+        JsonValue::Array(
+            matrix
+                .divergent_cases
+                .iter()
+                .map(|id| JsonValue::String(id.clone()))
+                .collect(),
+        ),
+    );
+    root.insert(
+        "case_count".to_owned(),
+        json_u64(u64::try_from(matrix.cases.len()).unwrap_or(u64::MAX)),
+    );
+    format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
+}
+
+fn extract_frontmatter(source: &str) -> Result<String, Test262Error> {
+    let open = source
+        .find("/*---")
+        .ok_or_else(|| Test262Error::Frontmatter("missing opening /*--- delimiter".to_owned()))?;
+    if !source[..open].trim().is_empty() {
+        return Err(Test262Error::Frontmatter(
+            "frontmatter opening delimiter must precede all source content".to_owned(),
+        ));
+    }
+    let body_start = open + "/*---".len();
+    let close_offset = source[body_start..]
+        .find("---*/")
+        .ok_or_else(|| Test262Error::Frontmatter("missing closing ---*/ delimiter".to_owned()))?;
+    let body_end = body_start + close_offset;
+    Ok(source[body_start..body_end].to_owned())
+}
+
+fn frontmatter_from_yaml(value: YamlValue) -> Result<Test262FrontMatter, Test262Error> {
+    let YamlValue::Mapping(mut map) = value else {
+        return Err(Test262Error::Metadata(
+            "frontmatter root must be a mapping".to_owned(),
+        ));
+    };
+    let description = take_optional_string(&mut map, "description")?;
+    let info = take_optional_string(&mut map, "info")?;
+    let includes = take_string_list(&mut map, "includes")?.unwrap_or_default();
+    let flags = take_string_list(&mut map, "flags")?
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let features = take_string_list(&mut map, "features")?
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let negative = match map.remove("negative") {
+        None | Some(YamlValue::Null) => None,
+        Some(YamlValue::Mapping(mut negative)) => {
+            let phase = take_required_string(&mut negative, "phase", "negative")?;
+            let error_type = take_required_string(&mut negative, "type", "negative")?;
+            if !matches!(phase.as_str(), "parse" | "resolution" | "runtime") {
+                return Err(Test262Error::Metadata(format!(
+                    "negative.phase must be parse, resolution, or runtime (got '{phase}')"
+                )));
+            }
+            if !negative.is_empty() {
+                return Err(Test262Error::Metadata(
+                    "negative contains unsupported keys".to_owned(),
+                ));
+            }
+            Some(NegativeExpectation { phase, error_type })
+        }
+        Some(_) => {
+            return Err(Test262Error::Metadata(
+                "negative must be a mapping".to_owned(),
+            ));
+        }
+    };
+    Ok(Test262FrontMatter {
+        description,
+        info,
+        includes,
+        flags,
+        features,
+        negative,
+        additional_fields: map,
+    })
+}
+
+fn take_optional_string(
+    map: &mut BTreeMap<String, YamlValue>,
+    key: &str,
+) -> Result<Option<String>, Test262Error> {
+    match map.remove(key) {
+        None | Some(YamlValue::Null) => Ok(None),
+        Some(YamlValue::Scalar(value)) => Ok(Some(value)),
+        Some(_) => Err(Test262Error::Metadata(format!(
+            "field '{key}' must be a scalar string"
+        ))),
+    }
+}
+
+fn take_required_string(
+    map: &mut BTreeMap<String, YamlValue>,
+    key: &str,
+    context: &str,
+) -> Result<String, Test262Error> {
+    match map.remove(key) {
+        Some(YamlValue::Scalar(value)) if !value.is_empty() => Ok(value),
+        _ => Err(Test262Error::Metadata(format!(
+            "{context} missing non-empty scalar field '{key}'"
+        ))),
+    }
+}
+
+fn take_string_list(
+    map: &mut BTreeMap<String, YamlValue>,
+    key: &str,
+) -> Result<Option<Vec<String>>, Test262Error> {
+    match map.remove(key) {
+        None | Some(YamlValue::Null) => Ok(None),
+        Some(YamlValue::Sequence(values)) => {
+            let mut strings = Vec::with_capacity(values.len());
+            for value in values {
+                let YamlValue::Scalar(text) = value else {
+                    return Err(Test262Error::Metadata(format!(
+                        "field '{key}' must contain only scalar strings"
+                    )));
+                };
+                strings.push(text);
+            }
+            Ok(Some(strings))
+        }
+        Some(_) => Err(Test262Error::Metadata(format!(
+            "field '{key}' must be a sequence"
+        ))),
+    }
+}
+
+fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Test262Error> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| Test262Error::Io(format!("failed to list {}: {err}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| Test262Error::Io(format!("dir entry error: {err}")))?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|err| {
+            Test262Error::Io(format!("file type error for {}: {err}", path.display()))
+        })?;
+        if file_type.is_dir() {
+            collect_js_files(&path, out)?;
+        } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("js")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn json_u64(value: u64) -> JsonValue {
+    JsonValue::Number(value as f64)
+}
+
+#[derive(Debug)]
+struct YamlLine {
+    number: usize,
+    indent: usize,
+    text: String,
+}
+
+struct YamlParser {
+    lines: Vec<YamlLine>,
+    pos: usize,
+}
+
+impl YamlParser {
+    fn next_content_index(&self) -> Option<usize> {
+        (self.pos..self.lines.len()).find(|index| {
+            let line = &self.lines[*index];
+            !line.text.trim().is_empty() && !strip_yaml_comment(&line.text).trim().is_empty()
+        })
+    }
+
+    fn parse_mapping(&mut self, indent: usize) -> Result<YamlValue, YamlError> {
+        let mut map = BTreeMap::new();
+        while let Some(index) = self.next_content_index() {
+            let line = &self.lines[index];
+            if line.indent < indent {
+                break;
+            }
+            if line.indent != indent {
+                return Err(YamlError {
+                    line: line.number,
+                    message: format!("expected indentation of {indent} spaces"),
+                });
+            }
+            let content = strip_yaml_comment(&line.text).trim_end().to_owned();
+            if content == "-" || content.starts_with("- ") {
+                return Err(YamlError {
+                    line: line.number,
+                    message: "sequence item found where mapping key was expected".to_owned(),
+                });
+            }
+            let Some((raw_key, raw_rest)) = content.split_once(':') else {
+                return Err(YamlError {
+                    line: line.number,
+                    message: "expected 'key: value' mapping entry".to_owned(),
+                });
+            };
+            let key = parse_mapping_key(raw_key.trim(), line.number)?;
+            if map.contains_key(&key) {
+                return Err(YamlError {
+                    line: line.number,
+                    message: format!("duplicate mapping key '{key}'"),
+                });
+            }
+            self.pos = index + 1;
+            let rest = raw_rest.trim_start();
+            let value = if rest.is_empty() {
+                self.parse_nested_or_null(index, indent)?
+            } else if rest.starts_with('|') || rest.starts_with('>') {
+                YamlValue::Scalar(self.parse_block_scalar(indent, rest, line.number)?)
+            } else {
+                parse_flow_value(rest, line.number)?
+            };
+            map.insert(key, value);
+        }
+        Ok(YamlValue::Mapping(map))
+    }
+
+    fn parse_nested_or_null(
+        &mut self,
+        parent_index: usize,
+        parent_indent: usize,
+    ) -> Result<YamlValue, YamlError> {
+        let Some(next) = self.next_content_index() else {
+            return Ok(YamlValue::Null);
+        };
+        let line = &self.lines[next];
+        if line.indent <= parent_indent {
+            return Ok(YamlValue::Null);
+        }
+        let content = strip_yaml_comment(&line.text).trim_end().to_owned();
+        if content == "-" || content.starts_with("- ") {
+            self.parse_sequence(line.indent)
+        } else if line.indent == parent_indent {
+            Ok(YamlValue::Null)
+        } else if line.indent > parent_indent {
+            self.parse_mapping(line.indent)
+        } else {
+            Err(YamlError {
+                line: self.lines[parent_index].number,
+                message: "invalid nested mapping indentation".to_owned(),
+            })
+        }
+    }
+
+    fn parse_sequence(&mut self, indent: usize) -> Result<YamlValue, YamlError> {
+        let mut values = Vec::new();
+        while let Some(index) = self.next_content_index() {
+            let line = &self.lines[index];
+            if line.indent < indent {
+                break;
+            }
+            if line.indent != indent {
+                return Err(YamlError {
+                    line: line.number,
+                    message: format!("expected sequence indentation of {indent} spaces"),
+                });
+            }
+            let content = strip_yaml_comment(&line.text).trim_end().to_owned();
+            if content != "-" && !content.starts_with("- ") {
+                break;
+            }
+            self.pos = index + 1;
+            let rest = content.strip_prefix('-').unwrap_or_default().trim_start();
+            if rest.is_empty() {
+                values.push(self.parse_nested_or_null(index, indent)?);
+            } else {
+                values.push(parse_flow_value(rest, line.number)?);
+            }
+        }
+        Ok(YamlValue::Sequence(values))
+    }
+
+    fn parse_block_scalar(
+        &mut self,
+        parent_indent: usize,
+        header: &str,
+        line_number: usize,
+    ) -> Result<String, YamlError> {
+        let mut chars = header.chars();
+        let style = chars.next().unwrap_or('|');
+        let chomping = match chars.next() {
+            Some('-') => BlockChomping::Strip,
+            Some('+') => BlockChomping::Keep,
+            _ => BlockChomping::Clip,
+        };
+        if chars.any(|ch| !ch.is_whitespace()) {
+            return Err(YamlError {
+                line: line_number,
+                message: "unsupported block scalar header modifiers".to_owned(),
+            });
+        }
+
+        let mut content_lines = Vec::new();
+        let mut content_indent: Option<usize> = None;
+        while self.pos < self.lines.len() {
+            let line = &self.lines[self.pos];
+            if line.text.trim().is_empty() {
+                content_lines.push(String::new());
+                self.pos += 1;
+                continue;
+            }
+            if line.indent <= parent_indent {
+                break;
+            }
+            let indent = content_indent.get_or_insert(line.indent);
+            if line.indent < *indent {
+                return Err(YamlError {
+                    line: line.number,
+                    message: "block scalar content indentation decreased inconsistently".to_owned(),
+                });
+            }
+            let raw_line = format!("{}{}", " ".repeat(line.indent - *indent), line.text);
+            content_lines.push(raw_line);
+            self.pos += 1;
+        }
+        if content_indent.is_none() {
+            return Ok(String::new());
+        }
+
+        let scalar = if style == '|' {
+            join_literal_block(&content_lines)
+        } else {
+            join_folded_block(&content_lines)
+        };
+        Ok(apply_chomping(scalar, chomping))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BlockChomping {
+    Strip,
+    Clip,
+    Keep,
+}
+
+fn parse_mapping_key(raw: &str, line: usize) -> Result<String, YamlError> {
+    if raw.is_empty() {
+        return Err(YamlError {
+            line,
+            message: "mapping key may not be empty".to_owned(),
+        });
+    }
+    if raw.starts_with('"') || raw.starts_with('\'') {
+        match parse_flow_value(raw, line)? {
+            YamlValue::Scalar(key) => Ok(key),
+            _ => Err(YamlError {
+                line,
+                message: "mapping key must be a scalar".to_owned(),
+            }),
+        }
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+fn parse_flow_value(input: &str, line: usize) -> Result<YamlValue, YamlError> {
+    let mut cursor = FlowCursor {
+        bytes: input.as_bytes(),
+        pos: 0,
+        line,
+    };
+    let value = cursor.parse_value()?;
+    cursor.skip_ws();
+    if cursor.pos != input.len() {
+        return Err(YamlError {
+            line,
+            message: "unexpected trailing characters after flow value".to_owned(),
+        });
+    }
+    Ok(value)
+}
+
+struct FlowCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+}
+
+impl FlowCursor<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<YamlValue, YamlError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'[') => self.parse_flow_sequence(),
+            Some(b'{') => self.parse_flow_mapping(),
+            Some(b'"') => self.parse_double_quoted().map(YamlValue::Scalar),
+            Some(b'\'') => self.parse_single_quoted().map(YamlValue::Scalar),
+            Some(_) => {
+                let start = self.pos;
+                while let Some(byte) = self.peek() {
+                    if matches!(byte, b',' | b']' | b'}') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let raw =
+                    std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| YamlError {
+                        line: self.line,
+                        message: "flow scalar is not valid UTF-8".to_owned(),
+                    })?;
+                let text = raw.trim();
+                if text.is_empty() || text == "null" || text == "~" {
+                    Ok(YamlValue::Null)
+                } else {
+                    Ok(YamlValue::Scalar(text.to_owned()))
+                }
+            }
+            None => Ok(YamlValue::Null),
+        }
+    }
+
+    fn parse_flow_sequence(&mut self) -> Result<YamlValue, YamlError> {
+        self.pos += 1;
+        let mut values = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(YamlValue::Sequence(values));
+            }
+            values.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(YamlValue::Sequence(values));
+                }
+                _ => {
+                    return Err(YamlError {
+                        line: self.line,
+                        message: "expected ',' or ']' in flow sequence".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn parse_flow_mapping(&mut self) -> Result<YamlValue, YamlError> {
+        self.pos += 1;
+        let mut map = BTreeMap::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(YamlValue::Mapping(map));
+            }
+            let key_value = self.parse_value()?;
+            let YamlValue::Scalar(key) = key_value else {
+                return Err(YamlError {
+                    line: self.line,
+                    message: "flow mapping key must be a scalar".to_owned(),
+                });
+            };
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(YamlError {
+                    line: self.line,
+                    message: "expected ':' in flow mapping".to_owned(),
+                });
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            if map.insert(key, value).is_some() {
+                return Err(YamlError {
+                    line: self.line,
+                    message: "duplicate flow mapping key".to_owned(),
+                });
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(YamlValue::Mapping(map));
+                }
+                _ => {
+                    return Err(YamlError {
+                        line: self.line,
+                        message: "expected ',' or '}' in flow mapping".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn parse_double_quoted(&mut self) -> Result<String, YamlError> {
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => out.push(self.parse_escape()?),
+                byte if byte < 0x20 => {
+                    return Err(YamlError {
+                        line: self.line,
+                        message: "unescaped control character in double-quoted scalar".to_owned(),
+                    });
+                }
+                byte if byte.is_ascii() => out.push(char::from(byte)),
+                byte => {
+                    let width = utf8_width(byte).ok_or_else(|| YamlError {
+                        line: self.line,
+                        message: "invalid UTF-8 leading byte in quoted scalar".to_owned(),
+                    })?;
+                    let start = self.pos - 1;
+                    let end = start + width;
+                    let slice = self.bytes.get(start..end).ok_or_else(|| YamlError {
+                        line: self.line,
+                        message: "truncated UTF-8 sequence in quoted scalar".to_owned(),
+                    })?;
+                    let text = std::str::from_utf8(slice).map_err(|_| YamlError {
+                        line: self.line,
+                        message: "invalid UTF-8 in quoted scalar".to_owned(),
+                    })?;
+                    out.push_str(text);
+                    self.pos = end;
+                }
+            }
+        }
+        Err(YamlError {
+            line: self.line,
+            message: "unterminated double-quoted scalar".to_owned(),
+        })
+    }
+
+    fn parse_single_quoted(&mut self) -> Result<String, YamlError> {
+        self.pos += 1;
+        let start = self.pos;
+        let mut out = String::new();
+        let mut index = start;
+        while index < self.bytes.len() {
+            if self.bytes[index] == b'\'' {
+                if self.bytes.get(index + 1) == Some(&b'\'') {
+                    out.push_str(std::str::from_utf8(&self.bytes[start..index]).map_err(|_| {
+                        YamlError {
+                            line: self.line,
+                            message: "invalid UTF-8 in single-quoted scalar".to_owned(),
+                        }
+                    })?);
+                    out.push('\'');
+                    index += 2;
+                    self.pos = index;
+                    continue;
+                }
+                out.push_str(std::str::from_utf8(&self.bytes[start..index]).map_err(|_| {
+                    YamlError {
+                        line: self.line,
+                        message: "invalid UTF-8 in single-quoted scalar".to_owned(),
+                    }
+                })?);
+                self.pos = index + 1;
+                return Ok(out);
+            }
+            index += 1;
+        }
+        Err(YamlError {
+            line: self.line,
+            message: "unterminated single-quoted scalar".to_owned(),
+        })
+    }
+
+    fn parse_escape(&mut self) -> Result<char, YamlError> {
+        let Some(byte) = self.peek() else {
+            return Err(YamlError {
+                line: self.line,
+                message: "unterminated YAML escape".to_owned(),
+            });
+        };
+        self.pos += 1;
+        let escaped = match byte {
+            b'0' => '\0',
+            b'a' => '\u{7}',
+            b'b' => '\u{8}',
+            b't' | b'\t' => '\t',
+            b'n' => '\n',
+            b'v' => '\u{b}',
+            b'f' => '\u{c}',
+            b'r' => '\r',
+            b'e' => '\u{1b}',
+            b'"' => '"',
+            b'/' => '/',
+            b'\\' => '\\',
+            b' ' => ' ',
+            b'x' => return self.parse_hex_escape(2),
+            b'u' => return self.parse_hex_escape(4),
+            b'U' => return self.parse_hex_escape(8),
+            other => {
+                return Err(YamlError {
+                    line: self.line,
+                    message: format!("unsupported YAML escape '\\{}'", char::from(other)),
+                });
+            }
+        };
+        Ok(escaped)
+    }
+
+    fn parse_hex_escape(&mut self, digits: usize) -> Result<char, YamlError> {
+        let start = self.pos;
+        let end = start.saturating_add(digits);
+        let Some(slice) = self.bytes.get(start..end) else {
+            return Err(YamlError {
+                line: self.line,
+                message: "truncated hexadecimal YAML escape".to_owned(),
+            });
+        };
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err(YamlError {
+                line: self.line,
+                message: "invalid hexadecimal YAML escape".to_owned(),
+            });
+        }
+        self.pos = end;
+        let raw = std::str::from_utf8(slice).map_err(|_| YamlError {
+            line: self.line,
+            message: "invalid hexadecimal escape UTF-8".to_owned(),
+        })?;
+        let scalar = u32::from_str_radix(raw, 16).map_err(|_| YamlError {
+            line: self.line,
+            message: "invalid hexadecimal escape digits".to_owned(),
+        })?;
+        char::from_u32(scalar).ok_or_else(|| YamlError {
+            line: self.line,
+            message: "YAML escape does not form a Unicode scalar value".to_owned(),
+        })
+    }
+}
+
+fn strip_yaml_comment(text: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut previous_was_ws = true;
+    for (index, byte) in text.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            previous_was_ws = false;
+            continue;
+        }
+        match byte {
+            b'\\' if in_double => escaped = true,
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double && previous_was_ws => return text[..index].trim_end(),
+            b' ' | b'\t' => previous_was_ws = true,
+            _ => previous_was_ws = false,
+        }
+    }
+    text
+}
+
+fn join_literal_block(lines: &[String]) -> String {
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn join_folded_block(lines: &[String]) -> String {
+    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
+    let mut current = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(current);
+                current = Vec::new();
+            }
+        } else {
+            current.push(line.as_str());
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    paragraphs
+        .iter()
+        .map(|paragraph| paragraph.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn apply_chomping(mut value: String, chomping: BlockChomping) -> String {
+    while value.ends_with('\n') {
+        value.pop();
+    }
+    match chomping {
+        BlockChomping::Strip => value,
+        BlockChomping::Clip => {
+            if !value.is_empty() {
+                value.push('\n');
+            }
+            value
+        }
+        BlockChomping::Keep => {
+            value.push('\n');
+            value
+        }
+    }
+}
+
+fn utf8_width(first: u8) -> Option<usize> {
+    match first {
+        0xC2..=0xDF => Some(2),
+        0xE0..=0xEF => Some(3),
+        0xF0..=0xF4 => Some(4),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = r#"/*---
+description: Addition semantics
+info: |
+  Addition uses IEEE-754 binary64.
+  Second line.
+flags: [noStrict, module]
+includes: [sta.js, assert.js]
+features: [BigInt]
+negative:
+  phase: runtime
+  type: TypeError
+custom-field: preserved
+---*/
+throw new TypeError("x");
+"#;
+
+    #[test]
+    fn parses_test262_frontmatter_yaml() -> Result<(), Test262Error> {
+        let metadata = parse_test262_frontmatter(SOURCE)?;
+        assert_eq!(metadata.description.as_deref(), Some("Addition semantics"));
+        assert_eq!(
+            metadata.info.as_deref(),
+            Some("Addition uses IEEE-754 binary64.\nSecond line.\n")
+        );
+        assert!(metadata.flags.contains("noStrict"));
+        assert!(metadata.flags.contains("module"));
+        assert_eq!(metadata.includes, vec!["sta.js", "assert.js"]);
+        assert!(metadata.features.contains("BigInt"));
+        assert_eq!(
+            metadata.negative,
+            Some(NegativeExpectation {
+                phase: "runtime".to_owned(),
+                error_type: "TypeError".to_owned(),
+            })
+        );
+        assert!(metadata.additional_fields.contains_key("custom-field"));
+        Ok(())
+    }
+
+    struct ScriptedExecutor;
+
+    impl Test262Executor for ScriptedExecutor {
+        fn execute(
+            &self,
+            tier: Test262Tier,
+            _case: &Test262Case,
+        ) -> Result<JsCompletion, Test262ExecutionError> {
+            if tier == Test262Tier::Tier3PeakOptimizingCompiler {
+                Ok(JsCompletion::Normal)
+            } else {
+                Ok(JsCompletion::Throw {
+                    error_type: "TypeError".to_owned(),
+                    message: None,
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn parity_matrix_detects_tier_divergence() -> Result<(), Test262Error> {
+        let metadata = parse_test262_frontmatter(SOURCE)?;
+        let case = Test262Case {
+            test_id: "language/example.js".to_owned(),
+            path: PathBuf::from("language/example.js"),
+            source: SOURCE.to_owned(),
+            metadata,
+        };
+        let matrix = run_test262_parity_matrix(&[case], &ScriptedExecutor);
+        assert_eq!(matrix.cases.len(), 1);
+        assert!(!matrix.cases[0].completions_parity);
+        assert_eq!(matrix.divergent_cases, vec!["language/example.js"]);
+        assert_eq!(
+            matrix
+                .tier_summaries
+                .get(&Test262Tier::Tier0Interpreter)
+                .map(|summary| summary.passed),
+            Some(1)
+        );
+        let json = test262_parity_matrix_json(&matrix);
+        assert!(json.contains("tier0-interpreter"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_yaml_and_frontmatter() {
+        assert!(parse_test262_frontmatter("throw 0;").is_err());
+        assert!(parse_test262_yaml("a: [1,\n").is_err());
+        assert!(parse_test262_yaml("a:\n  b: 1\n c: 2").is_err());
+        assert!(
+            parse_test262_frontmatter(
+                "/*---\nnegative:\n  phase: invalid\n  type: TypeError\n---*/\n"
+            )
+            .is_err()
+        );
+    }
+}

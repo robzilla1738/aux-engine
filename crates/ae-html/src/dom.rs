@@ -185,7 +185,7 @@ pub enum NodeKind {
     DocumentFragment,
     /// `<!DOCTYPE ...>` node.
     Doctype(DoctypeData),
-    /// HTML, SVG, or MathML element.
+    /// HTML, SVG, or `MathML` element.
     Element(ElementData),
     /// Character data text node.
     Text(String),
@@ -484,10 +484,9 @@ impl HtmlDocument {
             kind: NodeKind::Element(el),
             ..
         }) = self.node_mut(slot)
-            && !el
-                .attributes
-                .iter()
-                .any(|existing| existing.local_name == attr.local_name && existing.namespace == attr.namespace)
+            && !el.attributes.iter().any(|existing| {
+                existing.local_name == attr.local_name && existing.namespace == attr.namespace
+            })
         {
             el.attributes.push(attr);
         }
@@ -666,6 +665,8 @@ impl HtmlDocument {
                 let _ = write!(out, "| {indent}<!DOCTYPE");
                 if let Some(name) = &dt.name {
                     let _ = write!(out, " {name}");
+                } else {
+                    out.push(' ');
                 }
                 if dt.public_id.is_some() || dt.system_id.is_some() {
                     let pub_id = dt.public_id.as_deref().unwrap_or("");

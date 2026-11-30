@@ -9,5 +9,8 @@ publish.workspace = true
 [dependencies]
 ae-base = { workspace = true }
 
+[dev-dependencies]
+serde_json = "1.0"
+
 [lints]
 workspace = true

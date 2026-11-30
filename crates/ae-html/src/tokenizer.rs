@@ -425,15 +425,15 @@ impl<'a> Tokenizer<'a> {
     pub(super) fn emit_current_tag(&mut self) {
         self.finish_current_attr();
         if let Some(tag) = self.current_tag.take() {
-            if !tag.is_end_tag {
-                self.last_start_tag_name = Some(tag.name.clone());
-            } else {
+            if tag.is_end_tag {
                 if !tag.attrs.is_empty() {
                     self.parse_error_count += 1;
                 }
                 if tag.self_closing {
                     self.parse_error_count += 1;
                 }
+            } else {
+                self.last_start_tag_name = Some(tag.name.clone());
             }
             self.emit(Token::Tag(tag));
         }
@@ -634,7 +634,7 @@ fn normalize_newlines(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-const fn hex_digit_value(b: u8) -> Option<u32> {
+fn hex_digit_value(b: u8) -> Option<u32> {
     match b {
         b'0'..=b'9' => Some(u32::from(b - b'0')),
         b'a'..=b'f' => Some(u32::from(b - b'a') + 10),

@@ -240,7 +240,7 @@ const FIRST_BYTE_BUCKETS: [(u16, u16); 128] = [
     (0, 0),
 ];
 
-const NAMED_ENTITIES: [(&str, &str); 2231] = [
+static NAMED_ENTITIES: [(&str, &str); 2231] = [
     ("AElig", "\u{00C6}"),
     ("AElig;", "\u{00C6}"),
     ("AMP", "&"),

@@ -1,0 +1,1875 @@
+//! WHATWG HTML tree construction machinery.
+//!
+//! Spec: WHATWG HTML §13.2.6 (tree construction), §13.4 (fragment parsing).
+
+// Token ownership mirrors spec move semantics; large insertion-mode functions are direct,
+// auditable transliterations of the standard algorithms.
+#![allow(
+    clippy::needless_pass_by_value,
+    clippy::too_many_lines,
+    clippy::unused_self
+)]
+
+mod data;
+mod rules;
+
+use ae_base::NodeSlot;
+
+use crate::dom::{
+    AttrNamespace, Attribute, HtmlDocument, Namespace, QuirksMode, ShadowRootData, ShadowRootMode,
+    SlotAssignmentMode,
+};
+use crate::tokenizer::{DoctypeToken, RawAttribute, TagToken, Token, Tokenizer, TokenizerState};
+
+use self::data::doctype_error_and_quirks;
+
+/// All 23 insertion modes used by the HTML tree construction dispatcher.
+///
+/// Spec: WHATWG HTML §13.2.4.1 and §13.2.6.4.1–§13.2.6.4.23.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertionMode {
+    /// §13.2.6.4.1 initial.
+    Initial,
+    /// §13.2.6.4.2 before html.
+    BeforeHtml,
+    /// §13.2.6.4.3 before head.
+    BeforeHead,
+    /// §13.2.6.4.4 in head.
+    InHead,
+    /// §13.2.6.4.5 in head noscript.
+    InHeadNoscript,
+    /// §13.2.6.4.6 after head.
+    AfterHead,
+    /// §13.2.6.4.7 in body.
+    InBody,
+    /// §13.2.6.4.8 text.
+    Text,
+    /// §13.2.6.4.9 in table.
+    InTable,
+    /// §13.2.6.4.10 in table text.
+    InTableText,
+    /// §13.2.6.4.11 in caption.
+    InCaption,
+    /// §13.2.6.4.12 in column group.
+    InColumnGroup,
+    /// §13.2.6.4.13 in table body.
+    InTableBody,
+    /// §13.2.6.4.14 in row.
+    InRow,
+    /// §13.2.6.4.15 in cell.
+    InCell,
+    /// §13.2.6.4.16 in select.
+    InSelect,
+    /// §13.2.6.4.17 in select in table.
+    InSelectInTable,
+    /// §13.2.6.4.18 in template.
+    InTemplate,
+    /// §13.2.6.4.19 after body.
+    AfterBody,
+    /// §13.2.6.4.20 in frameset.
+    InFrameset,
+    /// §13.2.6.4.21 after frameset.
+    AfterFrameset,
+    /// §13.2.6.4.22 after after body.
+    AfterAfterBody,
+    /// §13.2.6.4.23 after after frameset.
+    AfterAfterFrameset,
+}
+
+/// Options governing tree construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlParserOptions {
+    /// Whether scripting is enabled (controls `<noscript>` parsing).
+    pub scripting_enabled: bool,
+    /// Whether the input is an iframe `srcdoc` document.
+    pub iframe_srcdoc: bool,
+    /// Whether declarative shadow roots may attach. Defaults to enabled for maximum capability.
+    pub allow_declarative_shadow_roots: bool,
+}
+
+impl Default for HtmlParserOptions {
+    fn default() -> Self {
+        Self {
+            scripting_enabled: true,
+            iframe_srcdoc: false,
+            allow_declarative_shadow_roots: true,
+        }
+    }
+}
+
+/// A recoverable WHATWG parse error observed during tree construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlParseError {
+    /// Machine-readable error classification.
+    pub code: &'static str,
+    /// Insertion mode active when the error was observed.
+    pub mode: InsertionMode,
+}
+
+/// Fatal parser capacity failure. Ordinary HTML parse errors never use this type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlParserFailure {
+    /// Static description of the exhausted implementation capacity.
+    pub message: &'static str,
+}
+
+impl core::fmt::Display for HtmlParserFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for HtmlParserFailure {}
+
+/// Result of parsing an HTML document or fragment.
+#[derive(Debug)]
+pub struct HtmlParseResult {
+    /// Constructed arena DOM.
+    pub document: HtmlDocument,
+    /// Recoverable parse errors in encounter order.
+    pub errors: Vec<HtmlParseError>,
+}
+
+/// Parse a complete `text/html` document with default options.
+///
+/// Spec: WHATWG HTML §13.2.6.
+///
+/// # Errors
+/// Returns [`HtmlParserFailure`] only if node/atom capacity is exhausted.
+pub fn parse_document(input: &str) -> Result<HtmlParseResult, HtmlParserFailure> {
+    parse_document_with_options(input, HtmlParserOptions::default())
+}
+
+/// Parse a complete `text/html` document with explicit parser options.
+///
+/// Spec: WHATWG HTML §13.2.6.
+///
+/// # Errors
+/// Returns [`HtmlParserFailure`] only if node/atom capacity is exhausted.
+pub fn parse_document_with_options(
+    input: &str,
+    options: HtmlParserOptions,
+) -> Result<HtmlParseResult, HtmlParserFailure> {
+    TreeBuilder::new_document(input, options).run()
+}
+
+/// Parse an HTML fragment in the given element context.
+///
+/// `context_namespace` and `context_tag` identify the context element. HTML tag names are
+/// ASCII-lowercased before use. The returned document's root is a `DocumentFragment`.
+///
+/// Spec: WHATWG HTML §13.4.
+///
+/// # Errors
+/// Returns [`HtmlParserFailure`] only if node/atom capacity is exhausted.
+pub fn parse_fragment(
+    context_namespace: Namespace,
+    context_tag: &str,
+    input: &str,
+) -> Result<HtmlParseResult, HtmlParserFailure> {
+    parse_fragment_with_options(
+        context_namespace,
+        context_tag,
+        input,
+        HtmlParserOptions::default(),
+    )
+}
+
+/// Parse an HTML fragment in the given element context with explicit parser options.
+///
+/// Spec: WHATWG HTML §13.4.
+///
+/// # Errors
+/// Returns [`HtmlParserFailure`] only if node/atom capacity is exhausted.
+pub fn parse_fragment_with_options(
+    context_namespace: Namespace,
+    context_tag: &str,
+    input: &str,
+    options: HtmlParserOptions,
+) -> Result<HtmlParseResult, HtmlParserFailure> {
+    TreeBuilder::new_fragment(context_namespace, context_tag, input, options).run()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplitStatus {
+    NotSplit,
+    Whitespace,
+    NotWhitespace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TreeToken {
+    Tag(TagToken),
+    Comment(String),
+    Characters(SplitStatus, String),
+    NullCharacter,
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ProcessResult {
+    Done,
+    DoneAckSelfClosing,
+    SplitWhitespace(String),
+    Reprocess(InsertionMode, TreeToken),
+    ToPlaintext,
+    ToRawData(TokenizerState),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormattingTag {
+    name: String,
+    attrs: Vec<RawAttribute>,
+}
+
+impl FormattingTag {
+    fn equivalent_modulo_attr_order(&self, other: &Self) -> bool {
+        if self.name != other.name || self.attrs.len() != other.attrs.len() {
+            return false;
+        }
+        let mut a: Vec<(&str, &str)> = self
+            .attrs
+            .iter()
+            .map(|attr| (attr.name.as_str(), attr.value.as_str()))
+            .collect();
+        let mut b: Vec<(&str, &str)> = other
+            .attrs
+            .iter()
+            .map(|attr| (attr.name.as_str(), attr.value.as_str()))
+            .collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        a == b
+    }
+}
+
+impl From<&TagToken> for FormattingTag {
+    fn from(tag: &TagToken) -> Self {
+        Self {
+            name: tag.name.clone(),
+            attrs: tag.attrs.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FormatEntry {
+    Element(NodeSlot, FormattingTag),
+    Marker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertionPoint {
+    Append(NodeSlot),
+    TableFoster { table: NodeSlot, fallback: NodeSlot },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Default,
+    ListItem,
+    Button,
+    Table,
+    Select,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bookmark {
+    Replace(NodeSlot),
+    InsertAfter(NodeSlot),
+}
+
+/// Streaming WHATWG tree builder over the complete input stream.
+#[derive(Debug)]
+pub(super) struct TreeBuilder<'a> {
+    tokenizer: Tokenizer<'a>,
+    document: HtmlDocument,
+    options: HtmlParserOptions,
+    mode: InsertionMode,
+    original_mode: Option<InsertionMode>,
+    template_modes: Vec<InsertionMode>,
+    pending_table_text: Vec<(SplitStatus, String)>,
+    open_elements: Vec<NodeSlot>,
+    active_formatting: Vec<FormatEntry>,
+    head_element: Option<NodeSlot>,
+    form_element: Option<NodeSlot>,
+    frameset_ok: bool,
+    ignore_lf: bool,
+    foster_parenting: bool,
+    context_element: Option<NodeSlot>,
+    errors: Vec<HtmlParseError>,
+    fatal: Option<HtmlParserFailure>,
+}
+
+impl<'a> TreeBuilder<'a> {
+    fn new_document(input: &'a str, options: HtmlParserOptions) -> Self {
+        Self {
+            tokenizer: Tokenizer::new(input),
+            document: HtmlDocument::new(),
+            options,
+            mode: InsertionMode::Initial,
+            original_mode: None,
+            template_modes: Vec::new(),
+            pending_table_text: Vec::new(),
+            open_elements: Vec::new(),
+            active_formatting: Vec::new(),
+            head_element: None,
+            form_element: None,
+            frameset_ok: true,
+            ignore_lf: false,
+            foster_parenting: false,
+            context_element: None,
+            errors: Vec::new(),
+            fatal: None,
+        }
+    }
+
+    fn new_fragment(
+        context_namespace: Namespace,
+        context_tag: &str,
+        input: &'a str,
+        options: HtmlParserOptions,
+    ) -> Self {
+        let mut document = HtmlDocument::new_fragment();
+        let context = document.create_element(context_namespace, context_tag, Vec::new());
+        let mut tokenizer = Tokenizer::new(input);
+        if context_namespace == Namespace::Html {
+            match context_tag {
+                "title" | "textarea" => tokenizer.set_state(TokenizerState::Rcdata),
+                "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+                    tokenizer.set_state(TokenizerState::Rawtext);
+                }
+                "noscript" if options.scripting_enabled => {
+                    tokenizer.set_state(TokenizerState::Rawtext);
+                }
+                "script" => tokenizer.set_state(TokenizerState::ScriptData),
+                "plaintext" => tokenizer.set_state(TokenizerState::Plaintext),
+                _ => {}
+            }
+        }
+
+        let mut builder = Self {
+            tokenizer,
+            document,
+            options,
+            mode: InsertionMode::Initial,
+            original_mode: None,
+            template_modes: Vec::new(),
+            pending_table_text: Vec::new(),
+            open_elements: Vec::new(),
+            active_formatting: Vec::new(),
+            head_element: None,
+            form_element: None,
+            frameset_ok: true,
+            ignore_lf: false,
+            foster_parenting: false,
+            context_element: context,
+            errors: Vec::new(),
+            fatal: None,
+        };
+        builder.create_root(Vec::new());
+        builder.mode = builder.reset_insertion_mode();
+        builder
+    }
+
+    fn run(mut self) -> Result<HtmlParseResult, HtmlParserFailure> {
+        loop {
+            self.sync_cdata_policy();
+            let token = self.tokenizer.next_token();
+            let eof = matches!(token, Token::Eof);
+            self.process_tokenizer_token(token);
+            if let Some(fatal) = self.fatal.clone() {
+                return Err(fatal);
+            }
+            if eof {
+                break;
+            }
+        }
+
+        if self.context_element.is_some() {
+            self.finish_fragment();
+        }
+        Ok(HtmlParseResult {
+            document: self.document,
+            errors: self.errors,
+        })
+    }
+
+    fn finish_fragment(&mut self) {
+        let root = self.document.root();
+        if let Some(&html) = self.open_elements.first() {
+            let children = self.document.children(html);
+            for child in children {
+                self.document.append_child(root, child);
+            }
+            self.document.remove_from_parent(html);
+        }
+    }
+
+    fn process_tokenizer_token(&mut self, token: Token) {
+        let ignore_lf = core::mem::take(&mut self.ignore_lf);
+        let internal = match token {
+            Token::Doctype(doctype) => {
+                self.process_doctype(doctype);
+                return;
+            }
+            Token::Tag(tag) => TreeToken::Tag(tag),
+            Token::Comment(data) => TreeToken::Comment(data),
+            Token::NullChar => TreeToken::NullCharacter,
+            Token::Eof => TreeToken::Eof,
+            Token::Characters(mut text) => {
+                if ignore_lf && text.starts_with('\n') {
+                    text.remove(0);
+                }
+                if text.is_empty() {
+                    return;
+                }
+                TreeToken::Characters(SplitStatus::NotSplit, text)
+            }
+        };
+        self.process_to_completion(internal);
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.4.1 (DOCTYPE processing in the initial insertion mode).
+    fn process_doctype(&mut self, doctype: DoctypeToken) {
+        if self.mode != InsertionMode::Initial {
+            self.parse_error("doctype-in-body");
+            return;
+        }
+        let (error, quirks) = doctype_error_and_quirks(&doctype, self.options.iframe_srcdoc);
+        if error {
+            self.parse_error("bad-doctype");
+        }
+        if let Some(node) =
+            self.document
+                .create_doctype(doctype.name, doctype.public_id, doctype.system_id)
+        {
+            let root = self.document.root();
+            self.document.append_child(root, node);
+        } else {
+            self.capacity_failure();
+        }
+        self.document.set_quirks_mode(quirks);
+        self.mode = InsertionMode::BeforeHtml;
+    }
+
+    /// Processes reprocessing and whitespace splitting until a token is consumed.
+    ///
+    /// Spec: WHATWG HTML §13.2.6 (tree construction dispatcher).
+    fn process_to_completion(&mut self, mut token: TreeToken) {
+        let mut more_tokens: std::collections::VecDeque<TreeToken> =
+            std::collections::VecDeque::default();
+        loop {
+            let self_closing_needs_ack = matches!(
+                &token,
+                TreeToken::Tag(tag) if !tag.is_end_tag && tag.self_closing
+            );
+            let result = if self.is_foreign(&token) {
+                self.step_foreign(token)
+            } else {
+                self.step(self.mode, token)
+            };
+
+            match result {
+                ProcessResult::Done => {
+                    if self_closing_needs_ack {
+                        self.parse_error("unacknowledged-self-closing-tag");
+                    }
+                    let Some(next) = more_tokens.pop_front() else {
+                        return;
+                    };
+                    token = next;
+                }
+                ProcessResult::DoneAckSelfClosing => {
+                    let Some(next) = more_tokens.pop_front() else {
+                        return;
+                    };
+                    token = next;
+                }
+                ProcessResult::Reprocess(mode, next) => {
+                    self.mode = mode;
+                    token = next;
+                }
+                ProcessResult::SplitWhitespace(mut text) => {
+                    if text.is_empty() {
+                        return;
+                    }
+                    let mut split_at = 0usize;
+                    let leading_ws = text
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| matches!(b, b'\t' | b'\n' | 0x0c | b' '));
+                    for (index, ch) in text.char_indices() {
+                        let is_ws = matches!(ch, '\t' | '\n' | '\x0c' | ' ');
+                        if is_ws != leading_ws {
+                            split_at = index;
+                            break;
+                        }
+                    }
+                    if split_at == 0 {
+                        split_at = text.len();
+                    }
+                    let rest = if split_at < text.len() {
+                        Some(text.split_off(split_at))
+                    } else {
+                        None
+                    };
+                    let status = if leading_ws {
+                        SplitStatus::Whitespace
+                    } else {
+                        SplitStatus::NotWhitespace
+                    };
+                    token = TreeToken::Characters(status, text);
+                    if let Some(rest) = rest {
+                        more_tokens.push_back(TreeToken::Characters(SplitStatus::NotSplit, rest));
+                    }
+                }
+                ProcessResult::ToPlaintext => {
+                    self.tokenizer.set_state(TokenizerState::Plaintext);
+                    return;
+                }
+                ProcessResult::ToRawData(state) => {
+                    self.tokenizer.set_state(state);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn sync_cdata_policy(&mut self) {
+        let foreign = self
+            .adjusted_current_node()
+            .and_then(|node| self.document.element_name(node))
+            .is_some_and(|(ns, _)| ns != Namespace::Html);
+        self.tokenizer.set_allow_cdata(foreign);
+    }
+
+    fn capacity_failure(&mut self) -> NodeSlot {
+        self.fatal = Some(HtmlParserFailure {
+            message: "HTML parser node or atom capacity exhausted",
+        });
+        self.document.root()
+    }
+
+    pub(super) fn parse_error(&mut self, code: &'static str) {
+        self.errors.push(HtmlParseError {
+            code,
+            mode: self.mode,
+        });
+    }
+
+    pub(super) fn unexpected(&mut self, _token: &TreeToken) -> ProcessResult {
+        self.parse_error("unexpected-token");
+        ProcessResult::Done
+    }
+
+    fn attrs_from_raw(&mut self, attrs: &[RawAttribute]) -> Vec<Attribute> {
+        let mut out = Vec::with_capacity(attrs.len());
+        for raw in attrs {
+            let mut local = raw.name.as_str();
+            let mut namespace = AttrNamespace::None;
+            let mut prefix: Option<&str> = None;
+            if let Some((pfx, ns, adjusted_local)) = data::adjust_foreign_attribute_name(local) {
+                prefix = (!pfx.is_empty()).then_some(pfx);
+                namespace = match ns {
+                    "xml" => AttrNamespace::Xml,
+                    "xmlns" => AttrNamespace::Xmlns,
+                    "xlink" => AttrNamespace::XLink,
+                    _ => AttrNamespace::None,
+                };
+                local = adjusted_local;
+            }
+            let Some(local_atom) = self.document.intern(local) else {
+                self.capacity_failure();
+                continue;
+            };
+            let prefix_atom = prefix.and_then(|p| self.document.intern(p));
+            out.push(Attribute {
+                namespace,
+                prefix: prefix_atom,
+                local_name: local_atom,
+                value: raw.value.clone(),
+            });
+        }
+        out
+    }
+
+    fn attrs_from_raw_no_foreign(&mut self, attrs: &[RawAttribute]) -> Vec<Attribute> {
+        let mut out = Vec::with_capacity(attrs.len());
+        for raw in attrs {
+            let Some(local_atom) = self.document.intern(&raw.name) else {
+                self.capacity_failure();
+                continue;
+            };
+            out.push(Attribute {
+                namespace: AttrNamespace::None,
+                prefix: None,
+                local_name: local_atom,
+                value: raw.value.clone(),
+            });
+        }
+        out
+    }
+
+    fn create_html_element(&mut self, name: &str, attrs: Vec<Attribute>) -> NodeSlot {
+        self.document
+            .create_element(Namespace::Html, name, attrs)
+            .unwrap_or_else(|| self.capacity_failure())
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.1 (appropriate place for inserting a node).
+    fn appropriate_place_for_insertion(&self, override_target: Option<NodeSlot>) -> InsertionPoint {
+        let target = override_target
+            .or_else(|| self.current_node())
+            .unwrap_or(self.document.root());
+        let foster_target = self.document.element_name(target).is_some_and(|(ns, tag)| {
+            ns == Namespace::Html && matches!(tag, "table" | "tbody" | "tfoot" | "thead" | "tr")
+        });
+
+        if !(self.foster_parenting && foster_target) {
+            if self.document.is_html_element(target, "template")
+                && let Some(contents) = self.document.template_contents(target)
+            {
+                return InsertionPoint::Append(contents);
+            }
+            return InsertionPoint::Append(target);
+        }
+
+        for (index, element) in self.open_elements.iter().enumerate().rev() {
+            if self.document.is_html_element(*element, "template") {
+                if let Some(contents) = self.document.template_contents(*element) {
+                    return InsertionPoint::Append(contents);
+                }
+            } else if self.document.is_html_element(*element, "table") {
+                let fallback = index
+                    .checked_sub(1)
+                    .and_then(|i| self.open_elements.get(i).copied())
+                    .unwrap_or(self.document.root());
+                return InsertionPoint::TableFoster {
+                    table: *element,
+                    fallback,
+                };
+            }
+        }
+        self.open_elements.first().copied().map_or(
+            InsertionPoint::Append(self.document.root()),
+            InsertionPoint::Append,
+        )
+    }
+
+    fn insert_node_at(&mut self, point: InsertionPoint, child: NodeSlot) {
+        match point {
+            InsertionPoint::Append(parent) => self.document.append_child(parent, child),
+            InsertionPoint::TableFoster { table, fallback } => {
+                if let Some(parent) = self.document.node(table).and_then(|node| node.parent) {
+                    self.document.insert_before(parent, child, Some(table));
+                } else {
+                    self.document.append_child(fallback, child);
+                }
+            }
+        }
+    }
+
+    fn insertion_point_details(&self, point: InsertionPoint) -> (NodeSlot, Option<NodeSlot>) {
+        match point {
+            InsertionPoint::Append(parent) => (parent, None),
+            InsertionPoint::TableFoster { table, fallback } => {
+                if let Some(parent) = self.document.node(table).and_then(|node| node.parent) {
+                    (parent, Some(table))
+                } else {
+                    (fallback, None)
+                }
+            }
+        }
+    }
+
+    fn insert_text_appropriately(&mut self, text: &str, override_target: Option<NodeSlot>) {
+        let point = self.appropriate_place_for_insertion(override_target);
+        let (parent, before) = self.insertion_point_details(point);
+        self.document.insert_text(parent, before, text);
+    }
+
+    pub(super) fn append_text(&mut self, text: String) -> ProcessResult {
+        self.insert_text_appropriately(&text, None);
+        ProcessResult::Done
+    }
+
+    pub(super) fn append_comment(&mut self, text: String) -> ProcessResult {
+        let Some(comment) = self.document.create_comment(text) else {
+            self.capacity_failure();
+            return ProcessResult::Done;
+        };
+        let point = self.appropriate_place_for_insertion(None);
+        self.insert_node_at(point, comment);
+        ProcessResult::Done
+    }
+
+    pub(super) fn append_comment_to_doc(&mut self, text: String) -> ProcessResult {
+        if let Some(comment) = self.document.create_comment(text) {
+            let root = self.document.root();
+            self.document.append_child(root, comment);
+        } else {
+            self.capacity_failure();
+        }
+        ProcessResult::Done
+    }
+
+    pub(super) fn append_comment_to_html(&mut self, text: String) -> ProcessResult {
+        let Some(comment) = self.document.create_comment(text) else {
+            self.capacity_failure();
+            return ProcessResult::Done;
+        };
+        if let Some(&html) = self.open_elements.first() {
+            self.document.append_child(html, comment);
+        } else {
+            self.append_comment_to_doc(String::new());
+        }
+        ProcessResult::Done
+    }
+
+    pub(super) fn create_root(&mut self, attrs: Vec<RawAttribute>) {
+        let attrs = self.attrs_from_raw_no_foreign(&attrs);
+        let html = self.create_html_element("html", attrs);
+        let root = self.document.root();
+        self.document.append_child(root, html);
+        self.push(html);
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.1 (insert an element at the adjusted insertion location).
+    pub(super) fn insert_element(
+        &mut self,
+        push: bool,
+        namespace: Namespace,
+        name: &str,
+        attrs: Vec<Attribute>,
+    ) -> NodeSlot {
+        let element = self
+            .document
+            .create_element(namespace, name, attrs)
+            .unwrap_or_else(|| self.capacity_failure());
+        let point = self.appropriate_place_for_insertion(None);
+        self.insert_node_at(point, element);
+        if push {
+            self.push(element);
+        }
+        element
+    }
+
+    pub(super) fn insert_element_for(&mut self, tag: TagToken) -> NodeSlot {
+        let attrs = self.attrs_from_raw_no_foreign(&tag.attrs);
+        self.insert_element(true, Namespace::Html, &tag.name, attrs)
+    }
+
+    pub(super) fn insert_and_pop_element_for(&mut self, tag: TagToken) -> NodeSlot {
+        let attrs = self.attrs_from_raw_no_foreign(&tag.attrs);
+        self.insert_element(false, Namespace::Html, &tag.name, attrs)
+    }
+
+    pub(super) fn insert_phantom(&mut self, name: &str) -> NodeSlot {
+        self.insert_element(true, Namespace::Html, name, Vec::new())
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.2 (generic RCDATA/RAWTEXT parsing algorithm).
+    pub(super) fn parse_raw_data(&mut self, tag: TagToken, state: TokenizerState) -> ProcessResult {
+        self.insert_element_for(tag);
+        self.original_mode = Some(self.mode);
+        self.mode = InsertionMode::Text;
+        ProcessResult::ToRawData(state)
+    }
+
+    pub(super) fn insert_script_element(&mut self, tag: TagToken) -> ProcessResult {
+        self.insert_element_for(tag);
+        self.original_mode = Some(self.mode);
+        self.mode = InsertionMode::Text;
+        ProcessResult::ToRawData(TokenizerState::ScriptData)
+    }
+
+    pub(super) fn push(&mut self, element: NodeSlot) {
+        self.open_elements.push(element);
+    }
+
+    pub(super) fn pop(&mut self) -> Option<NodeSlot> {
+        self.open_elements.pop()
+    }
+
+    pub(super) fn current_node(&self) -> Option<NodeSlot> {
+        self.open_elements.last().copied()
+    }
+
+    pub(super) fn adjusted_current_node(&self) -> Option<NodeSlot> {
+        if self.context_element.is_some() && self.open_elements.len() == 1 {
+            self.context_element
+        } else {
+            self.current_node()
+        }
+    }
+
+    pub(super) fn is_fragment(&self) -> bool {
+        self.context_element.is_some()
+    }
+
+    pub(super) fn html_element_slot(&self) -> Option<NodeSlot> {
+        self.open_elements.first().copied()
+    }
+
+    pub(super) fn body_element_slot(&self) -> Option<NodeSlot> {
+        let slot = self.open_elements.get(1).copied()?;
+        self.document.is_html_element(slot, "body").then_some(slot)
+    }
+
+    pub(super) fn element_name(&self, slot: NodeSlot) -> Option<(Namespace, &str)> {
+        self.document.element_name(slot)
+    }
+
+    pub(super) fn is_html_element(&self, slot: NodeSlot, name: &str) -> bool {
+        self.document.is_html_element(slot, name)
+    }
+
+    pub(super) fn current_node_named(&self, name: &str) -> bool {
+        self.current_node()
+            .is_some_and(|node| self.is_html_element(node, name))
+    }
+
+    pub(super) fn in_html_elem_named(&self, name: &str) -> bool {
+        self.open_elements
+            .iter()
+            .any(|node| self.is_html_element(*node, name))
+    }
+
+    fn is_mathml_text_integration_point(&self, slot: NodeSlot) -> bool {
+        self.element_name(slot).is_some_and(|(ns, tag)| {
+            ns == Namespace::MathMl && matches!(tag, "mi" | "mo" | "mn" | "ms" | "mtext")
+        })
+    }
+
+    fn is_svg_html_integration_point(&self, slot: NodeSlot) -> bool {
+        self.element_name(slot).is_some_and(|(ns, tag)| {
+            ns == Namespace::Svg && matches!(tag, "foreignObject" | "desc" | "title")
+        })
+    }
+
+    fn is_mathml_annotation_xml_integration_point(&self, slot: NodeSlot) -> bool {
+        if !self
+            .element_name(slot)
+            .is_some_and(|(ns, tag)| ns == Namespace::MathMl && tag == "annotation-xml")
+        {
+            return false;
+        }
+        self.document
+            .attr_value(slot, "encoding")
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case("text/html")
+                    || value.eq_ignore_ascii_case("application/xhtml+xml")
+            })
+    }
+
+    /// Spec: WHATWG HTML §13.2.6 (tree construction dispatcher foreign-content conditions).
+    pub(super) fn is_foreign(&self, token: &TreeToken) -> bool {
+        if matches!(token, TreeToken::Eof) || self.open_elements.is_empty() {
+            return false;
+        }
+        let Some(current) = self.adjusted_current_node() else {
+            return false;
+        };
+        let Some((ns, _)) = self.element_name(current) else {
+            return false;
+        };
+        if ns == Namespace::Html {
+            return false;
+        }
+
+        if self.is_mathml_text_integration_point(current) {
+            match token {
+                TreeToken::Characters(..) | TreeToken::NullCharacter => return false,
+                TreeToken::Tag(tag)
+                    if !tag.is_end_tag && !matches!(tag.name.as_str(), "mglyph" | "malignmark") =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        if self.is_svg_html_integration_point(current) {
+            match token {
+                TreeToken::Characters(..) | TreeToken::NullCharacter => return false,
+                TreeToken::Tag(tag) if !tag.is_end_tag => return false,
+                _ => {}
+            }
+        }
+
+        if self
+            .element_name(current)
+            .is_some_and(|(ens, tag)| ens == Namespace::MathMl && tag == "annotation-xml")
+        {
+            match token {
+                TreeToken::Tag(tag) if !tag.is_end_tag && tag.name == "svg" => return false,
+                TreeToken::Characters(..) | TreeToken::NullCharacter => {
+                    return !self.is_mathml_annotation_xml_integration_point(current);
+                }
+                TreeToken::Tag(tag) if !tag.is_end_tag => {
+                    return !self.is_mathml_annotation_xml_integration_point(current);
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    pub(super) fn foreign_start_tag(&mut self, mut tag: TagToken) -> ProcessResult {
+        let Some(current) = self.adjusted_current_node() else {
+            return ProcessResult::Done;
+        };
+        let ns = self
+            .element_name(current)
+            .map_or(Namespace::Html, |(element_ns, _)| element_ns);
+        match ns {
+            Namespace::MathMl => {
+                for attr in &mut tag.attrs {
+                    if attr.name == "definitionurl" {
+                        "definitionURL".clone_into(&mut attr.name);
+                    }
+                }
+            }
+            Namespace::Svg => {
+                tag.name = data::adjust_svg_tag_name(&tag.name).to_owned();
+                for attr in &mut tag.attrs {
+                    attr.name = data::adjust_svg_attribute_name(&attr.name).to_owned();
+                }
+            }
+            Namespace::Html => {}
+        }
+        let attrs = self.attrs_from_raw(&tag.attrs);
+        if tag.self_closing {
+            self.insert_element(false, ns, &tag.name, attrs);
+            ProcessResult::DoneAckSelfClosing
+        } else {
+            self.insert_element(true, ns, &tag.name, attrs);
+            ProcessResult::Done
+        }
+    }
+
+    /// Enters `MathML` or SVG foreign content from HTML content, applying all adjustment tables.
+    ///
+    /// Spec: WHATWG HTML §13.2.6.4.7 (`math`/`svg`) and §13.2.6.5.
+    pub(super) fn enter_foreign(
+        &mut self,
+        mut tag: TagToken,
+        namespace: Namespace,
+    ) -> ProcessResult {
+        match namespace {
+            Namespace::MathMl => {
+                for attr in &mut tag.attrs {
+                    if attr.name == "definitionurl" {
+                        "definitionURL".clone_into(&mut attr.name);
+                    }
+                }
+            }
+            Namespace::Svg => {
+                tag.name = data::adjust_svg_tag_name(&tag.name).to_owned();
+                for attr in &mut tag.attrs {
+                    attr.name = data::adjust_svg_attribute_name(&attr.name).to_owned();
+                }
+            }
+            Namespace::Html => {}
+        }
+        let attrs = self.attrs_from_raw(&tag.attrs);
+        if tag.self_closing {
+            self.insert_element(false, namespace, &tag.name, attrs);
+            ProcessResult::DoneAckSelfClosing
+        } else {
+            self.insert_element(true, namespace, &tag.name, attrs);
+            ProcessResult::Done
+        }
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.5 (unexpected HTML start tag in foreign content).
+    pub(super) fn unexpected_start_tag_in_foreign_content(
+        &mut self,
+        tag: TagToken,
+    ) -> ProcessResult {
+        self.parse_error("unexpected-html-element-in-foreign-content");
+        while let Some(current) = self.current_node() {
+            if self
+                .element_name(current)
+                .is_some_and(|(ns, _)| ns == Namespace::Html)
+                || self.is_mathml_text_integration_point(current)
+                || self.is_svg_html_integration_point(current)
+                || self.is_mathml_annotation_xml_integration_point(current)
+            {
+                break;
+            }
+            self.pop();
+        }
+        self.step(self.mode, TreeToken::Tag(tag))
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.1 (insert a foreign element).
+    pub(super) fn insert_foreign_element(
+        &mut self,
+        tag: TagToken,
+        namespace: Namespace,
+        only_add_to_stack: bool,
+    ) -> NodeSlot {
+        let attrs = self.attrs_from_raw_no_foreign(&tag.attrs);
+        let element = self
+            .document
+            .create_element(namespace, &tag.name, attrs)
+            .unwrap_or_else(|| self.capacity_failure());
+        if !only_add_to_stack {
+            let point = self.appropriate_place_for_insertion(None);
+            self.insert_node_at(point, element);
+        }
+        self.push(element);
+        element
+    }
+
+    pub(super) fn should_attach_declarative_shadow(&self, tag: &TagToken) -> bool {
+        self.options.allow_declarative_shadow_roots
+            && tag.attrs.iter().any(|attr| {
+                attr.name == "shadowrootmode" && matches!(attr.value.as_str(), "open" | "closed")
+            })
+            && self.open_elements.len() > 1
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.4.4 (`template shadowrootmode`) and WHATWG DOM §4.8.
+    pub(super) fn attach_declarative_shadow(
+        &mut self,
+        tag: &TagToken,
+        host: NodeSlot,
+        template: NodeSlot,
+    ) -> bool {
+        let mode = match tag
+            .attrs
+            .iter()
+            .find(|attr| attr.name == "shadowrootmode")
+            .map(|attr| attr.value.as_str())
+        {
+            Some("open") => ShadowRootMode::Open,
+            Some("closed") => ShadowRootMode::Closed,
+            _ => return false,
+        };
+        let has = |name: &str| tag.attrs.iter().any(|attr| attr.name == name);
+        let Some(contents) = self.document.template_contents(template) else {
+            return false;
+        };
+        let shadow = ShadowRootData {
+            mode,
+            delegates_focus: has("shadowrootdelegatesfocus"),
+            clonable: has("shadowrootclonable"),
+            serializable: has("shadowrootserializable"),
+            slot_assignment: if tag
+                .attrs
+                .iter()
+                .any(|attr| attr.name == "shadowrootslotassignment" && attr.value == "manual")
+            {
+                SlotAssignmentMode::Manual
+            } else {
+                SlotAssignmentMode::Named
+            },
+            root: contents,
+        };
+        self.document.set_shadow_root(host, shadow)
+    }
+
+    /// Spec: WHATWG HTML §13.2.4.3 (Noah's Ark clause for active formatting elements).
+    pub(super) fn create_formatting_element_for(&mut self, tag: TagToken) -> NodeSlot {
+        let formatting = FormattingTag::from(&tag);
+        let mut matches = 0usize;
+        let mut first_match = None;
+        for (index, entry) in self.active_formatting.iter().enumerate().rev() {
+            match entry {
+                FormatEntry::Marker => break,
+                FormatEntry::Element(_, old) if old.equivalent_modulo_attr_order(&formatting) => {
+                    first_match = Some(index);
+                    matches += 1;
+                }
+                FormatEntry::Element(..) => {}
+            }
+        }
+        if matches >= 3
+            && let Some(index) = first_match
+        {
+            self.active_formatting.remove(index);
+        }
+        let attrs = self.attrs_from_raw_no_foreign(&tag.attrs);
+        let element = self.insert_element(true, Namespace::Html, &tag.name, attrs);
+        self.active_formatting
+            .push(FormatEntry::Element(element, formatting));
+        element
+    }
+
+    pub(super) fn push_formatting_marker(&mut self) {
+        self.active_formatting.push(FormatEntry::Marker);
+    }
+
+    pub(super) fn clear_active_formatting_to_marker(&mut self) {
+        while let Some(entry) = self.active_formatting.pop() {
+            if matches!(entry, FormatEntry::Marker) {
+                break;
+            }
+        }
+    }
+
+    fn position_in_active_formatting(&self, element: NodeSlot) -> Option<usize> {
+        self.active_formatting
+            .iter()
+            .position(|entry| matches!(entry, FormatEntry::Element(slot, _) if *slot == element))
+    }
+
+    fn is_marker_or_open(&self, entry: &FormatEntry) -> bool {
+        match entry {
+            FormatEntry::Marker => true,
+            FormatEntry::Element(slot, _) => self.open_elements.contains(slot),
+        }
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.1 (reconstruct the active formatting elements).
+    pub(super) fn reconstruct_active_formatting_elements(&mut self) {
+        let Some(last) = self.active_formatting.last() else {
+            return;
+        };
+        if self.is_marker_or_open(last) {
+            return;
+        }
+
+        let mut entry_index = self.active_formatting.len().saturating_sub(1);
+        loop {
+            if entry_index == 0 {
+                break;
+            }
+            entry_index -= 1;
+            if self.is_marker_or_open(&self.active_formatting[entry_index]) {
+                entry_index += 1;
+                break;
+            }
+        }
+
+        loop {
+            let Some(FormatEntry::Element(_, formatting)) =
+                self.active_formatting.get(entry_index).cloned()
+            else {
+                return;
+            };
+            let attrs = self.attrs_from_raw_no_foreign(&formatting.attrs);
+            let element = self.insert_element(true, Namespace::Html, &formatting.name, attrs);
+            self.active_formatting[entry_index] = FormatEntry::Element(element, formatting);
+            if entry_index + 1 >= self.active_formatting.len() {
+                break;
+            }
+            entry_index += 1;
+        }
+    }
+
+    fn special_element(&self, slot: NodeSlot) -> bool {
+        let Some((ns, tag)) = self.element_name(slot) else {
+            return false;
+        };
+        match ns {
+            Namespace::Html => matches!(
+                tag,
+                "address"
+                    | "applet"
+                    | "area"
+                    | "article"
+                    | "aside"
+                    | "base"
+                    | "basefont"
+                    | "bgsound"
+                    | "blockquote"
+                    | "body"
+                    | "br"
+                    | "button"
+                    | "caption"
+                    | "center"
+                    | "col"
+                    | "colgroup"
+                    | "dd"
+                    | "details"
+                    | "dir"
+                    | "div"
+                    | "dl"
+                    | "dt"
+                    | "embed"
+                    | "fieldset"
+                    | "figcaption"
+                    | "figure"
+                    | "footer"
+                    | "form"
+                    | "frame"
+                    | "frameset"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "head"
+                    | "header"
+                    | "hgroup"
+                    | "hr"
+                    | "html"
+                    | "iframe"
+                    | "img"
+                    | "input"
+                    | "keygen"
+                    | "li"
+                    | "link"
+                    | "listing"
+                    | "main"
+                    | "marquee"
+                    | "menu"
+                    | "meta"
+                    | "nav"
+                    | "noembed"
+                    | "noframes"
+                    | "noscript"
+                    | "object"
+                    | "ol"
+                    | "p"
+                    | "param"
+                    | "plaintext"
+                    | "pre"
+                    | "script"
+                    | "search"
+                    | "section"
+                    | "select"
+                    | "source"
+                    | "style"
+                    | "summary"
+                    | "table"
+                    | "tbody"
+                    | "td"
+                    | "template"
+                    | "textarea"
+                    | "tfoot"
+                    | "th"
+                    | "thead"
+                    | "title"
+                    | "tr"
+                    | "track"
+                    | "ul"
+                    | "wbr"
+                    | "xmp"
+            ),
+            Namespace::MathMl => {
+                matches!(tag, "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml")
+            }
+            Namespace::Svg => matches!(tag, "foreignObject" | "desc" | "title"),
+        }
+    }
+
+    fn scope_boundary(&self, slot: NodeSlot, scope: Scope) -> bool {
+        let Some((ns, tag)) = self.element_name(slot) else {
+            return false;
+        };
+        let default_html = ns == Namespace::Html
+            && matches!(
+                tag,
+                "applet"
+                    | "caption"
+                    | "html"
+                    | "table"
+                    | "td"
+                    | "th"
+                    | "marquee"
+                    | "object"
+                    | "template"
+            );
+        let default = default_html
+            || self.is_mathml_text_integration_point(slot)
+            || self.is_svg_html_integration_point(slot)
+            || (ns == Namespace::MathMl && tag == "annotation-xml");
+        match scope {
+            Scope::Default => default,
+            Scope::ListItem => default || (ns == Namespace::Html && matches!(tag, "ol" | "ul")),
+            Scope::Button => default || (ns == Namespace::Html && tag == "button"),
+            Scope::Table => ns == Namespace::Html && matches!(tag, "html" | "table" | "template"),
+            Scope::Select => !(ns == Namespace::Html && matches!(tag, "optgroup" | "option")),
+        }
+    }
+
+    /// Spec: WHATWG HTML §13.2.4.2 (element-specific scopes).
+    pub(super) fn in_scope(&self, scope: Scope, target: NodeSlot) -> bool {
+        for &node in self.open_elements.iter().rev() {
+            if node == target {
+                return true;
+            }
+            if self.scope_boundary(node, scope) {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub(super) fn in_scope_named(&self, scope: Scope, name: &str) -> bool {
+        for &node in self.open_elements.iter().rev() {
+            if self.is_html_element(node, name) {
+                return true;
+            }
+            if self.scope_boundary(node, scope) {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub(super) fn in_scope_any(&self, scope: Scope, names: &[&str]) -> bool {
+        for &node in self.open_elements.iter().rev() {
+            if names.iter().any(|name| self.is_html_element(node, name)) {
+                return true;
+            }
+            if self.scope_boundary(node, scope) {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn cursory_implied_end(&self, slot: NodeSlot) -> bool {
+        self.element_name(slot).is_some_and(|(ns, tag)| {
+            ns == Namespace::Html
+                && matches!(
+                    tag,
+                    "dd" | "dt" | "li" | "option" | "optgroup" | "p" | "rb" | "rp" | "rt" | "rtc"
+                )
+        })
+    }
+
+    fn thorough_implied_end(&self, slot: NodeSlot) -> bool {
+        self.cursory_implied_end(slot)
+            || self.element_name(slot).is_some_and(|(ns, tag)| {
+                ns == Namespace::Html
+                    && matches!(
+                        tag,
+                        "caption" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr"
+                    )
+            })
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.3 (generate implied end tags).
+    pub(super) fn generate_implied_end_tags(&mut self, thorough: bool) {
+        loop {
+            let Some(current) = self.current_node() else {
+                return;
+            };
+            let matches = if thorough {
+                self.thorough_implied_end(current)
+            } else {
+                self.cursory_implied_end(current)
+            };
+            if !matches {
+                return;
+            }
+            self.pop();
+        }
+    }
+
+    pub(super) fn generate_implied_end_except(&mut self, except: &str) {
+        loop {
+            let Some(current) = self.current_node() else {
+                return;
+            };
+            if self.is_html_element(current, except) || !self.cursory_implied_end(current) {
+                return;
+            }
+            self.pop();
+        }
+    }
+
+    pub(super) fn pop_until_current_html(&mut self, names: &[&str]) {
+        while let Some(current) = self.current_node() {
+            if names.iter().any(|name| self.is_html_element(current, name)) {
+                return;
+            }
+            if self.pop().is_none() {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn pop_until_html(&mut self, names: &[&str]) -> usize {
+        let mut count = 0usize;
+        while let Some(current) = self.current_node() {
+            count += 1;
+            let matched = names.iter().any(|name| self.is_html_element(current, name));
+            self.pop();
+            if matched {
+                break;
+            }
+        }
+        count
+    }
+
+    pub(super) fn pop_until_named(&mut self, name: &str) -> usize {
+        self.pop_until_html(&[name])
+    }
+
+    pub(super) fn expect_to_close(&mut self, name: &str) {
+        if self.pop_until_named(name) != 1 {
+            self.parse_error("unexpected-open-element-while-closing");
+        }
+    }
+
+    pub(super) fn close_p_element(&mut self) {
+        self.generate_implied_end_except("p");
+        self.expect_to_close("p");
+    }
+
+    pub(super) fn close_p_element_in_button_scope(&mut self) {
+        if self.in_scope_named(Scope::Button, "p") {
+            self.close_p_element();
+        }
+    }
+
+    pub(super) fn is_type_hidden(tag: &TagToken) -> bool {
+        tag.attrs
+            .iter()
+            .any(|attr| attr.name == "type" && attr.value.eq_ignore_ascii_case("hidden"))
+    }
+
+    pub(super) fn foster_parent_in_body(&mut self, token: TreeToken) -> ProcessResult {
+        self.foster_parenting = true;
+        let result = self.step(InsertionMode::InBody, token);
+        self.foster_parenting = false;
+        result
+    }
+
+    pub(super) fn process_chars_in_table(&mut self, token: TreeToken) -> ProcessResult {
+        let table_outer = self.current_node().is_some_and(|node| {
+            self.element_name(node).is_some_and(|(ns, tag)| {
+                ns == Namespace::Html && matches!(tag, "table" | "tbody" | "tfoot" | "thead" | "tr")
+            })
+        });
+        if table_outer {
+            self.pending_table_text.clear();
+            self.original_mode = Some(self.mode);
+            ProcessResult::Reprocess(InsertionMode::InTableText, token)
+        } else {
+            self.parse_error("unexpected-characters-in-table");
+            self.foster_parent_in_body(token)
+        }
+    }
+
+    /// Spec: WHATWG HTML §13.2.6 (reset the insertion mode appropriately).
+    pub(super) fn reset_insertion_mode(&self) -> InsertionMode {
+        for (index, node) in self.open_elements.iter().enumerate().rev() {
+            let last = index == 0;
+            let effective = if last {
+                self.context_element.unwrap_or(*node)
+            } else {
+                *node
+            };
+            let Some((ns, tag)) = self.element_name(effective) else {
+                continue;
+            };
+            if ns != Namespace::Html {
+                continue;
+            }
+            match tag {
+                "select" => {
+                    if last {
+                        return InsertionMode::InSelect;
+                    }
+                    for ancestor in self.open_elements[..index].iter().rev() {
+                        if self.is_html_element(*ancestor, "template") {
+                            return InsertionMode::InSelect;
+                        }
+                        if self.is_html_element(*ancestor, "table") {
+                            return InsertionMode::InSelectInTable;
+                        }
+                    }
+                    return InsertionMode::InSelect;
+                }
+                "td" | "th" if !last => return InsertionMode::InCell,
+                "tr" => return InsertionMode::InRow,
+                "tbody" | "thead" | "tfoot" => return InsertionMode::InTableBody,
+                "caption" => return InsertionMode::InCaption,
+                "colgroup" => return InsertionMode::InColumnGroup,
+                "table" => return InsertionMode::InTable,
+                "template" => {
+                    return self
+                        .template_modes
+                        .last()
+                        .copied()
+                        .unwrap_or(InsertionMode::InTemplate);
+                }
+                "head" if !last => return InsertionMode::InHead,
+                "body" => return InsertionMode::InBody,
+                "frameset" => return InsertionMode::InFrameset,
+                "html" => {
+                    return if self.head_element.is_none() {
+                        InsertionMode::BeforeHead
+                    } else {
+                        InsertionMode::AfterHead
+                    };
+                }
+                _ => {}
+            }
+        }
+        InsertionMode::InBody
+    }
+
+    pub(super) fn close_the_cell(&mut self) {
+        self.generate_implied_end_tags(false);
+        if self.pop_until_html(&["td", "th"]) != 1 {
+            self.parse_error("expected-to-close-cell");
+        }
+        self.clear_active_formatting_to_marker();
+    }
+
+    pub(super) fn check_body_end(&mut self) {
+        const OK: &[&str] = &[
+            "dd", "dt", "li", "optgroup", "option", "p", "rp", "rt", "tbody", "td", "tfoot", "th",
+            "thead", "tr", "body", "html",
+        ];
+        for &element in &self.open_elements {
+            let ok = self
+                .element_name(element)
+                .is_some_and(|(ns, tag)| ns == Namespace::Html && OK.contains(&tag));
+            if !ok {
+                self.parse_error("unexpected-open-element-at-end-of-body");
+                return;
+            }
+        }
+    }
+
+    pub(super) fn stop_parsing(&mut self) -> ProcessResult {
+        ProcessResult::Done
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.4.7 (the adoption agency algorithm).
+    pub(super) fn adoption_agency(&mut self, subject: &str) {
+        if self.current_node_named(subject)
+            && self
+                .current_node()
+                .and_then(|node| self.position_in_active_formatting(node))
+                .is_none()
+        {
+            self.pop();
+            return;
+        }
+
+        for _ in 0..8 {
+            let mut formatting_entry = None;
+            for (index, entry) in self.active_formatting.iter().enumerate().rev() {
+                match entry {
+                    FormatEntry::Marker => break,
+                    FormatEntry::Element(slot, tag) if tag.name == subject => {
+                        formatting_entry = Some((index, *slot, tag.clone()));
+                        break;
+                    }
+                    FormatEntry::Element(..) => {}
+                }
+            }
+            let Some((formatting_index, formatting_element, formatting_tag)) = formatting_entry
+            else {
+                self.process_end_tag_in_body(TagToken {
+                    is_end_tag: true,
+                    name: subject.to_owned(),
+                    self_closing: false,
+                    attrs: Vec::new(),
+                });
+                return;
+            };
+
+            let Some(mut formatting_stack_index) = self
+                .open_elements
+                .iter()
+                .rposition(|slot| *slot == formatting_element)
+            else {
+                self.parse_error("formatting-element-not-open");
+                self.active_formatting.remove(formatting_index);
+                return;
+            };
+
+            if !self.in_scope(Scope::Default, formatting_element) {
+                self.parse_error("formatting-element-not-in-scope");
+                return;
+            }
+            if self.current_node() != Some(formatting_element) {
+                self.parse_error("formatting-element-not-current-node");
+            }
+
+            let mut furthest = None;
+            for (index, slot) in self
+                .open_elements
+                .iter()
+                .enumerate()
+                .skip(formatting_stack_index + 1)
+            {
+                if self.special_element(*slot) {
+                    furthest = Some((index, *slot));
+                    break;
+                }
+            }
+            let Some((furthest_block_index, furthest_block)) = furthest else {
+                self.open_elements.truncate(formatting_stack_index);
+                self.active_formatting.remove(formatting_index);
+                return;
+            };
+
+            let Some(common_ancestor) = formatting_stack_index
+                .checked_sub(1)
+                .and_then(|index| self.open_elements.get(index).copied())
+            else {
+                return;
+            };
+            let mut bookmark = Bookmark::Replace(formatting_element);
+            let mut node_index = furthest_block_index;
+            let mut last_node = furthest_block;
+            let mut inner_counter = 0usize;
+
+            loop {
+                inner_counter += 1;
+                if node_index == 0 {
+                    return;
+                }
+                node_index -= 1;
+                let mut node = self.open_elements[node_index];
+                if node == formatting_element {
+                    break;
+                }
+
+                if inner_counter > 3 {
+                    if let Some(position) = self.position_in_active_formatting(node) {
+                        self.active_formatting.remove(position);
+                    }
+                    self.open_elements.remove(node_index);
+                    if node_index < formatting_stack_index {
+                        formatting_stack_index = formatting_stack_index.saturating_sub(1);
+                    }
+                    continue;
+                }
+
+                let Some(node_formatting_index) = self.position_in_active_formatting(node) else {
+                    self.open_elements.remove(node_index);
+                    if node_index < formatting_stack_index {
+                        formatting_stack_index = formatting_stack_index.saturating_sub(1);
+                    }
+                    continue;
+                };
+
+                let Some(FormatEntry::Element(_, node_tag)) =
+                    self.active_formatting.get(node_formatting_index).cloned()
+                else {
+                    return;
+                };
+                let attrs = self.attrs_from_raw_no_foreign(&node_tag.attrs);
+                let new_element = self
+                    .document
+                    .create_element(Namespace::Html, &node_tag.name, attrs)
+                    .unwrap_or_else(|| self.capacity_failure());
+                self.open_elements[node_index] = new_element;
+                self.active_formatting[node_formatting_index] =
+                    FormatEntry::Element(new_element, node_tag);
+                node = new_element;
+
+                if last_node == furthest_block {
+                    bookmark = Bookmark::InsertAfter(node);
+                }
+                self.document.remove_from_parent(last_node);
+                self.document.append_child(node, last_node);
+                last_node = node;
+            }
+
+            self.document.remove_from_parent(last_node);
+            self.insert_node_at(
+                self.appropriate_place_for_insertion(Some(common_ancestor)),
+                last_node,
+            );
+
+            let attrs = self.attrs_from_raw_no_foreign(&formatting_tag.attrs);
+            let new_element = self
+                .document
+                .create_element(Namespace::Html, &formatting_tag.name, attrs)
+                .unwrap_or_else(|| self.capacity_failure());
+            let new_entry = FormatEntry::Element(new_element, formatting_tag);
+
+            self.document.reparent_children(furthest_block, new_element);
+            self.document.append_child(furthest_block, new_element);
+
+            match bookmark {
+                Bookmark::Replace(to_replace) => {
+                    if let Some(index) = self.position_in_active_formatting(to_replace) {
+                        self.active_formatting[index] = new_entry;
+                    }
+                }
+                Bookmark::InsertAfter(previous) => {
+                    if let Some(index) = self.position_in_active_formatting(previous) {
+                        self.active_formatting.insert(index + 1, new_entry);
+                    }
+                    if let Some(old_index) = self.position_in_active_formatting(formatting_element)
+                    {
+                        self.active_formatting.remove(old_index);
+                    }
+                }
+            }
+
+            if let Some(position) = self
+                .open_elements
+                .iter()
+                .rposition(|slot| *slot == formatting_element)
+            {
+                self.open_elements.remove(position);
+            }
+            if let Some(index) = self
+                .open_elements
+                .iter()
+                .position(|slot| *slot == furthest_block)
+            {
+                self.open_elements.insert(index + 1, new_element);
+            }
+        }
+    }
+
+    /// Spec: WHATWG HTML §13.2.6.4.7 (any other end tag in the "in body" insertion mode).
+    pub(super) fn process_end_tag_in_body(&mut self, tag: TagToken) {
+        let mut match_index = None;
+        for (index, element) in self.open_elements.iter().enumerate().rev() {
+            if self.is_html_element(*element, &tag.name) {
+                match_index = Some(index);
+                break;
+            }
+            if self.special_element(*element) {
+                self.parse_error("special-element-while-closing-generic-tag");
+                return;
+            }
+        }
+        let Some(index) = match_index else {
+            self.parse_error("unmatched-end-tag");
+            return;
+        };
+        self.generate_implied_end_except(&tag.name);
+        if index + 1 != self.open_elements.len() {
+            self.parse_error("misnested-end-tag");
+        }
+        self.open_elements.truncate(index);
+    }
+
+    pub(super) fn handle_misnested_a_tags(&mut self, tag: &TagToken) {
+        let mut found = None;
+        for entry in self.active_formatting.iter().rev() {
+            match entry {
+                FormatEntry::Marker => break,
+                FormatEntry::Element(slot, _) if self.is_html_element(*slot, "a") => {
+                    found = Some(*slot);
+                    break;
+                }
+                FormatEntry::Element(..) => {}
+            }
+        }
+        let Some(node) = found else {
+            return;
+        };
+        self.parse_error("misnested-a-tag");
+        self.adoption_agency("a");
+        if let Some(index) = self.position_in_active_formatting(node) {
+            self.active_formatting.remove(index);
+        }
+        if let Some(index) = self.open_elements.iter().rposition(|slot| *slot == node) {
+            self.open_elements.remove(index);
+        }
+        let _ = tag;
+    }
+
+    pub(super) fn add_attrs_if_missing(&mut self, element: NodeSlot, attrs: &[RawAttribute]) {
+        for attr in attrs {
+            let Some(local) = self.document.intern(&attr.name) else {
+                self.capacity_failure();
+                continue;
+            };
+            self.document.set_attr_if_missing(
+                element,
+                Attribute {
+                    namespace: AttrNamespace::None,
+                    prefix: None,
+                    local_name: local,
+                    value: attr.value.clone(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn current_node_is_heading(&self) -> bool {
+        self.current_node().is_some_and(|node| {
+            self.element_name(node).is_some_and(|(ns, tag)| {
+                ns == Namespace::Html && matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            })
+        })
+    }
+
+    pub(super) fn quirks_mode(&self) -> QuirksMode {
+        self.document.quirks_mode()
+    }
+
+    pub(super) fn mode(&self) -> InsertionMode {
+        self.mode
+    }
+
+    pub(super) fn set_mode(&mut self, mode: InsertionMode) {
+        self.mode = mode;
+    }
+
+    pub(super) fn original_mode(&mut self) -> Option<InsertionMode> {
+        self.original_mode.take()
+    }
+
+    pub(super) fn template_modes(&mut self) -> &mut Vec<InsertionMode> {
+        &mut self.template_modes
+    }
+
+    pub(super) fn head_element(&self) -> Option<NodeSlot> {
+        self.head_element
+    }
+
+    pub(super) fn set_head_element(&mut self, element: NodeSlot) {
+        self.head_element = Some(element);
+    }
+
+    pub(super) fn form_element(&self) -> Option<NodeSlot> {
+        self.form_element
+    }
+
+    pub(super) fn set_form_element(&mut self, element: Option<NodeSlot>) {
+        self.form_element = element;
+    }
+
+    pub(super) fn frameset_ok(&self) -> bool {
+        self.frameset_ok
+    }
+
+    pub(super) fn set_frameset_ok(&mut self, value: bool) {
+        self.frameset_ok = value;
+    }
+
+    pub(super) fn set_ignore_lf(&mut self, value: bool) {
+        self.ignore_lf = value;
+    }
+
+    pub(super) fn scripting_enabled(&self) -> bool {
+        self.options.scripting_enabled
+    }
+
+    pub(super) fn open_elements(&self) -> &[NodeSlot] {
+        &self.open_elements
+    }
+
+    pub(super) fn open_elements_mut(&mut self) -> &mut Vec<NodeSlot> {
+        &mut self.open_elements
+    }
+
+    pub(super) fn remove_from_stack(&mut self, element: NodeSlot) {
+        if let Some(index) = self.open_elements.iter().rposition(|slot| *slot == element) {
+            self.open_elements.remove(index);
+        }
+    }
+
+    pub(super) fn document_mut(&mut self) -> &mut HtmlDocument {
+        &mut self.document
+    }
+
+    pub(super) fn pending_table_text(&mut self) -> &mut Vec<(SplitStatus, String)> {
+        &mut self.pending_table_text
+    }
+}

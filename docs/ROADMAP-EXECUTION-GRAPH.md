@@ -187,7 +187,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Small, high confidence.
 
 ### N01 — M0 Specgen, WPT/Test262 Runners & Differential Oracles
-- **State**: `active` (Wave 1 Worker 1 on `lane/n01-specgen-oracles`)
+- **State**: `active` (Wave 1 checkpoint merged from `lane/n01-specgen-oracles` @ `5154090` after independent adversarial verification; full acceptance awaits pinned upstream CI mirrors & real reference oracle binaries)
 - **Requirements covered**: §1 (test infrastructure), §7 (`ae-specgen`), §24 (WPT, Test262, html5lib, differential oracles, fuzz farm harnesses)
 - **Implementation prerequisites**: `N00` (`ae-base`, `ae-testing`, `xtask`)
 - **Scope**: `crates/ae-specgen` ingesting pinned `webref` + WHATWG HTML/URL/ARIA tables; `ae-testing` drivers for WPT (`wpt.fyi` output + per-directory ratchet), Test262, `html5lib-tests`, Wasm spec suite, Chromium/Gecko/V8 differential runner, Perf lab telemetry schema, and `cargo-fuzz` + Vest decoder verification harness.

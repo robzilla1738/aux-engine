@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/ae-base",
+    "crates/ae-specgen",
     "crates/ae-ipc-schema",
     "crates/ae-ipc",
     "crates/ae-sandbox",
@@ -21,6 +22,7 @@ publish = false
 
 [workspace.dependencies]
 ae-base = { path = "crates/ae-base" }
+ae-specgen = { path = "crates/ae-specgen" }
 ae-ipc-schema = { path = "crates/ae-ipc-schema" }
 ae-ipc = { path = "crates/ae-ipc" }
 ae-sandbox = { path = "crates/ae-sandbox" }

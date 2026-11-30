@@ -4,6 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod html5lib;
+pub mod ipc_fuzz;
+pub mod oracle;
+pub mod perf;
+pub mod test262;
+pub mod url_suite;
+pub mod wasm_suite;
+pub mod wpt;
+
 /// Pass/total summary for a single test directory (for example `css-break` or `dom`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectoryScore {

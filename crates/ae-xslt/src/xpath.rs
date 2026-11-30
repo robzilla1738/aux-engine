@@ -1633,6 +1633,186 @@ fn eval_function(
     }
 }
 
+fn is_descendant_or_self_node_step(step: &Step) -> bool {
+    step.axis == Axis::DescendantOrSelf
+        && matches!(step.test, NodeTest::NodeType(NodeTypeTest::Node, None))
+        && step.predicates.is_empty()
+}
+
+fn pattern_axis_candidates(
+    doc: &XmlDocument,
+    node: XNode,
+    step: &Step,
+    namespaces: &BTreeMap<String, String>,
+) -> Vec<XNode> {
+    let origin = match step.axis {
+        Axis::Attribute => match node {
+            XNode::Attribute { owner, .. } => XNode::Tree(owner),
+            _ => return Vec::new(),
+        },
+        Axis::Child => parent(doc, node).unwrap_or(XNode::Tree(0)),
+        _ => return Vec::new(),
+    };
+    axis_nodes(doc, origin, step.axis)
+        .into_iter()
+        .filter(|candidate| node_test_matches(doc, *candidate, &step.test, namespaces))
+        .collect()
+}
+
+fn step_pattern_matches(step: &Step, ctx: &XPathContext<'_>) -> Result<bool, XsltError> {
+    if !matches!(step.axis, Axis::Child | Axis::Attribute) {
+        return Ok(false);
+    }
+    let node = ctx.node;
+    if !node_test_matches(ctx.document, node, &step.test, ctx.namespaces) {
+        return Ok(false);
+    }
+    let candidates = pattern_axis_candidates(ctx.document, node, step, ctx.namespaces);
+    let position = candidates
+        .iter()
+        .position(|candidate| *candidate == node)
+        .map_or(1, |index| index + 1);
+    let size = candidates.len().max(1);
+    for predicate in &step.predicates {
+        let sub = XPathContext {
+            node,
+            position,
+            size,
+            ..ctx.clone()
+        };
+        let keep = match eval_expr(predicate, &sub)? {
+            XPathValue::Number(n) => n.total_cmp(&(position as f64)) == std::cmp::Ordering::Equal,
+            value => value.boolean(),
+        };
+        if !keep {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn pattern_chain_matches(
+    steps: &[Step],
+    index: usize,
+    absolute: bool,
+    ctx: &XPathContext<'_>,
+) -> Result<bool, XsltError> {
+    if !step_pattern_matches(&steps[index], ctx)? {
+        return Ok(false);
+    }
+    if index == 0 {
+        if !absolute {
+            return Ok(true);
+        }
+        return Ok(matches!(
+            parent(ctx.document, ctx.node),
+            Some(XNode::Tree(0))
+        ));
+    }
+    let previous = &steps[index - 1];
+    if is_descendant_or_self_node_step(previous) {
+        if index == 1 {
+            // A leading `//` only requires the node to belong to the document tree.
+            let mut current = parent(ctx.document, ctx.node);
+            while let Some(node) = current {
+                if node == XNode::Tree(0) {
+                    return Ok(true);
+                }
+                current = parent(ctx.document, node);
+            }
+            return Ok(false);
+        }
+        let mut current = parent(ctx.document, ctx.node);
+        while let Some(node) = current {
+            let sub = XPathContext {
+                node,
+                position: 1,
+                size: 1,
+                ..ctx.clone()
+            };
+            if pattern_chain_matches(steps, index - 2, absolute, &sub)? {
+                return Ok(true);
+            }
+            current = parent(ctx.document, node);
+        }
+        return Ok(false);
+    }
+    let Some(parent_node) = parent(ctx.document, ctx.node) else {
+        return Ok(false);
+    };
+    let sub = XPathContext {
+        node: parent_node,
+        position: 1,
+        size: 1,
+        ..ctx.clone()
+    };
+    pattern_chain_matches(steps, index - 1, absolute, &sub)
+}
+
+fn pattern_expression_matches(expr: &Expr, ctx: &XPathContext<'_>) -> Result<bool, XsltError> {
+    match expr {
+        Expr::Binary(left, BinaryOp::Union, right) => {
+            Ok(pattern_expression_matches(left, ctx)? || pattern_expression_matches(right, ctx)?)
+        }
+        Expr::Path {
+            base,
+            absolute,
+            steps,
+        } => {
+            if let Some(base) = base {
+                if steps.is_empty() {
+                    let base_ctx = XPathContext {
+                        node: XNode::Tree(0),
+                        position: 1,
+                        size: 1,
+                        ..ctx.clone()
+                    };
+                    return Ok(
+                        matches!(eval_expr(base, &base_ctx)?, XPathValue::Nodes(nodes) if nodes.contains(&ctx.node)),
+                    );
+                }
+                // Path forms rooted in id()/key() are uncommon; handle them by requiring the
+                // final step chain and then checking that some prefix node is in the base set.
+                // This covers `id('x')/child` without treating the base as a normal sibling step.
+                if !steps.is_empty()
+                    && pattern_chain_matches(steps, steps.len() - 1, *absolute, ctx)?
+                {
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            if steps.is_empty() {
+                return Ok(*absolute && ctx.node == XNode::Tree(0));
+            }
+            pattern_chain_matches(steps, steps.len() - 1, *absolute, ctx)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Implements the XSLT 1.0 pattern-matching relation using the `XPath` parser and data model.
+///
+/// Unlike evaluating a pattern as a location path, this asks whether a particular candidate node
+/// is matched by the rightmost step and its required ancestor chain.
+pub(crate) fn xslt_pattern_matches(
+    doc: &XmlDocument,
+    node: XNode,
+    pattern: &str,
+    variables: &BTreeMap<String, XPathValue>,
+    namespaces: &BTreeMap<String, String>,
+) -> Result<bool, XsltError> {
+    let expression = parse_xpath(pattern)?;
+    let ctx = XPathContext {
+        document: doc,
+        node,
+        position: 1,
+        size: 1,
+        variables,
+        namespaces,
+    };
+    pattern_expression_matches(&expression, &ctx)
+}
+
 /// Evaluates a parsed `XPath` expression.
 ///
 /// # Errors

@@ -51,9 +51,11 @@ fn is_void(document: &HtmlDocument, slot: NodeSlot) -> bool {
 }
 
 fn raw_text_parent(document: &HtmlDocument, slot: NodeSlot) -> bool {
-    document
-        .element_name(slot)
-        .is_some_and(|(ns, tag)| ns == Namespace::Html && RAW_TEXT_ELEMENTS.contains(&tag))
+    document.element_name(slot).is_some_and(|(ns, tag)| {
+        ns == Namespace::Html
+            && (RAW_TEXT_ELEMENTS.contains(&tag)
+                || (tag == "noscript" && document.scripting_enabled()))
+    })
 }
 
 fn serialize_node(document: &HtmlDocument, slot: NodeSlot, out: &mut String) {

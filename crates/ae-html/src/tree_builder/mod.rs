@@ -331,6 +331,7 @@ impl<'a> TreeBuilder<'a> {
         options: HtmlParserOptions,
     ) -> Self {
         let mut document = HtmlDocument::new_fragment();
+        document.set_scripting_enabled(options.scripting_enabled);
         let context = document.create_element(context_namespace, context_tag, Vec::new());
         let mut tokenizer = Tokenizer::new(input);
         if context_namespace == Namespace::Html {
@@ -1024,12 +1025,45 @@ impl<'a> TreeBuilder<'a> {
         element
     }
 
+    fn valid_shadow_host(&self, host: NodeSlot) -> bool {
+        let Some((namespace, local)) = self.document.element_name(host) else {
+            return false;
+        };
+        if namespace != Namespace::Html {
+            return false;
+        }
+        matches!(
+            local,
+            "article"
+                | "aside"
+                | "blockquote"
+                | "body"
+                | "div"
+                | "footer"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "header"
+                | "main"
+                | "nav"
+                | "p"
+                | "section"
+                | "span"
+        ) || local.contains('-')
+    }
+
     pub(super) fn should_attach_declarative_shadow(&self, tag: &TagToken) -> bool {
         self.options.allow_declarative_shadow_roots
             && tag.attrs.iter().any(|attr| {
-                attr.name == "shadowrootmode" && matches!(attr.value.as_str(), "open" | "closed")
+                attr.name == "shadowrootmode"
+                    && matches!(attr.value.to_ascii_lowercase().as_str(), "open" | "closed")
             })
-            && self.open_elements.len() > 1
+            && self
+                .adjusted_current_node()
+                .is_some_and(|host| self.valid_shadow_host(host))
     }
 
     /// Spec: WHATWG HTML §13.2.6.4.4 (`template shadowrootmode`) and WHATWG DOM §4.8.
@@ -1045,8 +1079,8 @@ impl<'a> TreeBuilder<'a> {
             .find(|attr| attr.name == "shadowrootmode")
             .map(|attr| attr.value.as_str())
         {
-            Some("open") => ShadowRootMode::Open,
-            Some("closed") => ShadowRootMode::Closed,
+            Some(value) if value.eq_ignore_ascii_case("open") => ShadowRootMode::Open,
+            Some(value) if value.eq_ignore_ascii_case("closed") => ShadowRootMode::Closed,
             _ => return false,
         };
         let has = |name: &str| tag.attrs.iter().any(|attr| attr.name == name);
@@ -1058,11 +1092,9 @@ impl<'a> TreeBuilder<'a> {
             delegates_focus: has("shadowrootdelegatesfocus"),
             clonable: has("shadowrootclonable"),
             serializable: has("shadowrootserializable"),
-            slot_assignment: if tag
-                .attrs
-                .iter()
-                .any(|attr| attr.name == "shadowrootslotassignment" && attr.value == "manual")
-            {
+            slot_assignment: if tag.attrs.iter().any(|attr| {
+                attr.name == "shadowrootslotassignment" && attr.value.eq_ignore_ascii_case("manual")
+            }) {
                 SlotAssignmentMode::Manual
             } else {
                 SlotAssignmentMode::Named

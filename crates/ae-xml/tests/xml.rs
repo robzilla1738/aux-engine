@@ -1,6 +1,7 @@
 //! Strict XML 1.0 and namespace well-formedness tests.
 
 use ae_xml::{XmlEvent, XmlParser};
+use std::fmt::Write as _;
 
 #[test]
 fn parses_namespaced_document_and_entity() -> Result<(), String> {
@@ -194,4 +195,140 @@ fn invalid_chars_pi_targets_and_xml_declarations_are_strict() {
 fn entity_introducing_markup_into_attribute_is_rejected() {
     let xml = r#"<!DOCTYPE r [<!ENTITY x "<">]><r a="&x;"/>"#;
     assert!(XmlParser::parse_document(xml).is_err());
+}
+
+#[test]
+fn exponential_entity_graph_is_rejected_before_expansion_work() -> Result<(), String> {
+    // Thirty-two doubling stages would produce more than four billion bytes if expanded.
+    // A correct implementation must account the graph with memoization and reject before the
+    // nested parser constructs the replacement tree.
+    let mut declarations = String::from("<!ENTITY e0 'x'>");
+    for index in 1..32 {
+        let previous = index - 1;
+        write!(
+            declarations,
+            "<!ENTITY e{index} '&e{previous};&e{previous};'>"
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let xml = format!("<!DOCTYPE r [{declarations}]><r>&e31;</r>");
+    let mut parser = XmlParser::new(&xml);
+    parser.set_entity_expansion_limit(1024);
+    let mut error = None;
+    loop {
+        match parser.next_event() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    let error = error.ok_or("exponential entity expansion was accepted")?;
+    if !error.message.contains("entity expansion limit") {
+        return Err(format!("wrong entity error: {error}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_entities_are_rejected_during_preaccounting() {
+    let xml = "<!DOCTYPE r [<!ENTITY a '&b;'><!ENTITY b '&a;'>]><r>&a;</r>";
+    let error = XmlParser::parse_document(xml).err();
+    assert!(
+        error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("recursive entity")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn cumulative_entity_expansion_budget_is_enforced_across_references() {
+    let xml = "<!DOCTYPE r [<!ENTITY x '0123456789'>]><r>&x;&x;</r>";
+    let mut parser = XmlParser::new(xml);
+    parser.set_entity_expansion_limit(15);
+    let mut error = None;
+    loop {
+        match parser.next_event() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(
+        error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("entity expansion limit")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn xmlfoo_pi_at_document_start_and_dtd_misc_do_not_leak() -> Result<(), String> {
+    let xml = "<?xmlfoo start?><!DOCTYPE r [<!--dtd-comment--><?dtd-pi data?>]><r/>";
+    let mut parser = XmlParser::new(xml);
+    let mut events = Vec::new();
+    while let Some(event) = parser.next_event().map_err(|e| e.to_string())? {
+        events.push(event);
+    }
+    if !events.iter().any(|event| matches!(event, XmlEvent::ProcessingInstruction { target, .. } if target == "xmlfoo")) {
+        return Err(format!("initial xmlfoo PI missing or misparsed: {events:?}"));
+    }
+    let leaked_comment = events
+        .iter()
+        .any(|event| matches!(event, XmlEvent::Comment(c) if c == "dtd-comment"));
+    let leaked_pi = events.iter().any(|event| {
+        matches!(event, XmlEvent::ProcessingInstruction { target, .. } if target == "dtd-pi")
+    });
+    if leaked_comment || leaked_pi {
+        return Err(format!("DTD misc leaked into event stream: {events:?}"));
+    }
+    let doc = parser.document();
+    if doc.children(0).iter().any(|n| {
+        doc.comment(*n) == Some("dtd-comment")
+            || doc
+                .processing_instruction(*n)
+                .is_some_and(|(target, _)| target == "dtd-pi")
+    }) {
+        return Err("DTD misc leaked into document tree".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn character_reference_newlines_and_entity_namespace_context_are_preserved() -> Result<(), String> {
+    let xml = r#"<!DOCTYPE r [<!ENTITY x "<p:b/>">]><r xmlns:p="urn:p">a&#10;&#xD;<p:c/>&x;</r>"#;
+    let doc = XmlParser::parse_document(xml).map_err(|e| e.to_string())?;
+    let root = doc.root_element().ok_or("missing root")?;
+    if !doc.string_value(root).contains("a\n\r") {
+        return Err(format!(
+            "referenced newline normalized away: {:?}",
+            doc.string_value(root)
+        ));
+    }
+    let entity_element = doc
+        .children(root)
+        .iter()
+        .copied()
+        .find(|n| doc.element(*n).is_some_and(|e| e.name.local == "b"))
+        .ok_or("entity element missing")?;
+    if doc
+        .element(entity_element)
+        .and_then(|e| e.name.namespace.as_deref())
+        != Some("urn:p")
+    {
+        return Err("entity replacement did not inherit namespace context".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn ampersands_in_entity_comments_and_cdata_are_not_false_entity_references() {
+    let xml = r#"<!DOCTYPE r [<!ENTITY x "<!-- a&b --><![CDATA[c&d]]>">]><r>&x;</r>"#;
+    assert!(XmlParser::parse_document(xml).is_ok());
 }

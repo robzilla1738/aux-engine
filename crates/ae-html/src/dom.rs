@@ -220,6 +220,7 @@ pub struct HtmlDocument {
     atoms: AtomTable,
     root: NodeSlot,
     quirks_mode: QuirksMode,
+    scripting_enabled: bool,
 }
 
 impl Default for HtmlDocument {
@@ -270,6 +271,7 @@ impl HtmlDocument {
             atoms: AtomTable::new(),
             root,
             quirks_mode: QuirksMode::NoQuirks,
+            scripting_enabled: true,
         }
     }
 
@@ -288,6 +290,18 @@ impl HtmlDocument {
     /// Updates the document quirks mode.
     pub const fn set_quirks_mode(&mut self, mode: QuirksMode) {
         self.quirks_mode = mode;
+    }
+
+    /// Whether scripting was enabled when this document was parsed. This is part of the
+    /// serialization context for `<noscript>` raw-text round-tripping.
+    #[must_use]
+    pub const fn scripting_enabled(&self) -> bool {
+        self.scripting_enabled
+    }
+
+    /// Records the scripting mode that produced this document.
+    pub const fn set_scripting_enabled(&mut self, enabled: bool) {
+        self.scripting_enabled = enabled;
     }
 
     /// Shared string atom table for tags and attributes.

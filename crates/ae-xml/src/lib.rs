@@ -252,6 +252,12 @@ struct OpenElement {
     namespaces: HashMap<String, Option<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntityExpansionAccounting {
+    Enabled,
+    Preaccounted,
+}
+
 /// Pull XML parser over a UTF-8 string input.
 #[derive(Debug)]
 pub struct XmlParser<'a> {
@@ -263,6 +269,7 @@ pub struct XmlParser<'a> {
     expansion_bytes: usize,
     entity_depth: usize,
     max_expansion_bytes: usize,
+    entity_expansion_accounting: EntityExpansionAccounting,
     document: XmlDocument,
     current_node: usize,
     started: bool,
@@ -289,6 +296,7 @@ impl<'a> XmlParser<'a> {
             expansion_bytes: 0,
             entity_depth: 0,
             max_expansion_bytes: 4 * 1024 * 1024,
+            entity_expansion_accounting: EntityExpansionAccounting::Enabled,
             document: XmlDocument::new(),
             current_node: 0,
             started: false,
@@ -460,7 +468,12 @@ impl<'a> XmlParser<'a> {
     }
 
     fn xml_decl(&mut self) -> Result<(), XmlError> {
-        if self.pos == 0 && self.starts("<?xml") {
+        let declaration = self.starts("<?xml")
+            && self.input[self.pos + 5..]
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '?'));
+        if self.pos == 0 && declaration {
             let end = self.input[self.pos..]
                 .find("?>")
                 .ok_or_else(|| self.err("unterminated XML declaration"))?;
@@ -593,9 +606,9 @@ impl<'a> XmlParser<'a> {
                 if self.starts("<!ENTITY") {
                     self.entity_decl()?;
                 } else if self.starts("<!--") {
-                    self.comment()?;
+                    self.dtd_comment()?;
                 } else if self.starts("<?") {
-                    self.pi()?;
+                    self.dtd_pi()?;
                 } else if self.starts("<") {
                     self.skip_markup_decl()?;
                 } else {
@@ -618,6 +631,32 @@ impl<'a> XmlParser<'a> {
             public_id,
             system_id,
         })
+    }
+
+    fn dtd_comment(&mut self) -> Result<(), XmlError> {
+        self.pos += 4;
+        let data = self.scan_until("-->", "comment")?;
+        if data.contains("--") || data.ends_with('-') {
+            return Err(self.err("-- in XML comment"));
+        }
+        if Self::invalid_text(&data) {
+            return Err(self.err("invalid XML character in comment"));
+        }
+        Ok(())
+    }
+
+    fn dtd_pi(&mut self) -> Result<(), XmlError> {
+        self.pos += 2;
+        let target = self.take_name()?;
+        if target.eq_ignore_ascii_case("xml") {
+            return Err(self.err("reserved processing instruction target"));
+        }
+        self.skip_ws();
+        let data = self.scan_until("?>", "processing instruction")?;
+        if Self::invalid_text(&data) {
+            return Err(self.err("invalid XML character in processing instruction"));
+        }
+        Ok(())
     }
 
     fn entity_decl(&mut self) -> Result<(), XmlError> {
@@ -866,27 +905,71 @@ impl<'a> XmlParser<'a> {
     }
 
     /// Computes the fully expanded byte cost of references in entity replacement text without
-    /// allocating that expansion. This is a security boundary: the cost is charged before any
-    /// recursively expanded buffer can be constructed.
-    fn expansion_cost_text(&self, text: &str, depth: usize) -> Result<usize, XmlError> {
+    /// allocating that expansion. Entity costs are memoized, so exponential entity graphs are
+    /// rejected in polynomial time rather than after exponential recursive work or allocation.
+    fn expansion_cost_text_impl(
+        &self,
+        text: &str,
+        depth: usize,
+        visiting: &mut Vec<String>,
+        cache: &mut HashMap<String, usize>,
+    ) -> Result<usize, XmlError> {
         if depth >= 32 {
             return Err(self.err("entity recursion limit exceeded"));
         }
         let mut cost = 0usize;
         let mut pos = 0usize;
+        // References are not expanded inside comments or CDATA sections. Mask those lexical ranges
+        // so security accounting does not reject valid replacement text while still charging its bytes.
+        let mut masked = vec![false; text.len()];
+        for (start_marker, end_marker) in &[("<!--", "-->"), ("<![CDATA[", "]]>")] {
+            let mut scan = 0usize;
+            while let Some(off) = text[scan..].find(start_marker) {
+                let start = scan + off;
+                let end = text[start + start_marker.len()..]
+                    .find(end_marker)
+                    .map_or(text.len(), |i| {
+                        start + start_marker.len() + i + end_marker.len()
+                    });
+                masked[start..end].fill(true);
+                scan = end;
+            }
+        }
         while let Some(off) = text[pos..].find('&') {
             let amp = pos + off;
             cost = cost.saturating_add(amp - pos);
+            if masked.get(amp).copied().unwrap_or(false) {
+                cost = cost.saturating_add(1);
+                pos = amp + 1;
+                continue;
+            }
             let (body, next) = Self::reference_body(text, amp).map_err(|m| self.err(m))?;
             let reference_cost = match body.as_str() {
                 "amp" | "lt" | "gt" | "apos" | "quot" => 1,
                 _ if body.starts_with('#') => Self::char_reference_text(&body)?.len(),
                 name => {
-                    let replacement = self
-                        .entities
-                        .get(name)
-                        .ok_or_else(|| self.err(format!("undefined entity &{name};")))?;
-                    self.expansion_cost_text(replacement, depth + 1)?
+                    if visiting.iter().any(|x| x == name) {
+                        return Err(self.err(format!("recursive entity &{name};")));
+                    }
+                    if let Some(cached) = cache.get(name) {
+                        *cached
+                    } else {
+                        let replacement = self
+                            .entities
+                            .get(name)
+                            .ok_or_else(|| self.err(format!("undefined entity &{name};")))?
+                            .clone();
+                        visiting.push(name.to_owned());
+                        let nested = self.expansion_cost_text_impl(
+                            &replacement,
+                            depth + 1,
+                            visiting,
+                            cache,
+                        )?;
+                        visiting.pop();
+                        cache.insert(name.to_owned(), nested);
+                        nested
+                    }
                 }
             };
             cost = cost.saturating_add(reference_cost);
@@ -896,7 +979,14 @@ impl<'a> XmlParser<'a> {
         Ok(cost)
     }
 
+    fn expansion_cost_text(&self, text: &str, depth: usize) -> Result<usize, XmlError> {
+        self.expansion_cost_text_impl(text, depth, &mut Vec::new(), &mut HashMap::new())
+    }
+
     fn account_entity_expansion(&mut self, name: &str) -> Result<(), XmlError> {
+        if self.entity_expansion_accounting == EntityExpansionAccounting::Preaccounted {
+            return Ok(());
+        }
         let replacement = self
             .entities
             .get(name)
@@ -942,59 +1032,73 @@ impl<'a> XmlParser<'a> {
         destination_parent: usize,
         events: &mut Vec<XmlEvent>,
     ) -> Result<(), XmlError> {
-        match source.node_kind(source_node) {
-            Some(XmlNodeKind::Element) => {
-                let element = source
-                    .element(source_node)
-                    .ok_or_else(|| self.err("entity node kind mismatch"))?
-                    .clone();
-                let name = element.name.clone();
-                let attributes = element.attributes.clone();
-                let dest = self
-                    .document
-                    .add_node(destination_parent, OutputNode::Element(element));
-                events.push(XmlEvent::StartElement {
-                    name: name.clone(),
-                    attributes,
-                });
-                for &child in source.children(source_node) {
-                    self.clone_entity_tree_node(source, child, dest, events)?;
-                }
-                events.push(XmlEvent::EndElement { name });
-                Ok(())
-            }
-            Some(XmlNodeKind::Text) => {
-                let text = source.text(source_node).unwrap_or("").to_owned();
-                self.document
-                    .add_node(destination_parent, OutputNode::Text(text.clone()));
-                events.push(XmlEvent::Text(text));
-                Ok(())
-            }
-            Some(XmlNodeKind::Comment) => {
-                let data = source.comment(source_node).unwrap_or("").to_owned();
-                self.document
-                    .add_node(destination_parent, OutputNode::Comment(data.clone()));
-                events.push(XmlEvent::Comment(data));
-                Ok(())
-            }
-            Some(XmlNodeKind::ProcessingInstruction) => {
-                let (target, data) = source
-                    .processing_instruction(source_node)
-                    .ok_or_else(|| self.err("entity processing instruction mismatch"))?;
-                let target = target.to_owned();
-                let data = data.to_owned();
-                self.document.add_node(
-                    destination_parent,
-                    OutputNode::Pi {
-                        target: target.clone(),
-                        data: data.clone(),
-                    },
-                );
-                events.push(XmlEvent::ProcessingInstruction { target, data });
-                Ok(())
-            }
-            _ => Err(self.err("DOCTYPE is not valid in entity replacement content")),
+        enum Work {
+            Node(usize, usize),
+            End(XmlName),
         }
+        let mut work = vec![Work::Node(source_node, destination_parent)];
+        while let Some(item) = work.pop() {
+            match item {
+                Work::End(name) => events.push(XmlEvent::EndElement { name }),
+                Work::Node(source_node, destination_parent) => {
+                    match source.node_kind(source_node) {
+                        Some(XmlNodeKind::Element) => {
+                            let element = source
+                                .element(source_node)
+                                .ok_or_else(|| self.err("entity node kind mismatch"))?
+                                .clone();
+                            let name = element.name.clone();
+                            let attributes = element.attributes.clone();
+                            let dest = self
+                                .document
+                                .add_node(destination_parent, OutputNode::Element(element));
+                            events.push(XmlEvent::StartElement {
+                                name: name.clone(),
+                                attributes,
+                            });
+                            work.push(Work::End(name));
+                            for &child in source.children(source_node).iter().rev() {
+                                work.push(Work::Node(child, dest));
+                            }
+                        }
+                        Some(XmlNodeKind::Text) => {
+                            let text = source.text(source_node).unwrap_or("").to_owned();
+                            self.document
+                                .add_node(destination_parent, OutputNode::Text(text.clone()));
+                            events.push(XmlEvent::Text(text));
+                        }
+                        Some(XmlNodeKind::Comment) => {
+                            let data = source.comment(source_node).unwrap_or("").to_owned();
+                            self.document
+                                .add_node(destination_parent, OutputNode::Comment(data.clone()));
+                            events.push(XmlEvent::Comment(data));
+                        }
+                        Some(XmlNodeKind::ProcessingInstruction) => {
+                            let (target, data) =
+                                source.processing_instruction(source_node).ok_or_else(|| {
+                                    self.err("entity processing instruction mismatch")
+                                })?;
+                            let target = target.to_owned();
+                            let data = data.to_owned();
+                            self.document.add_node(
+                                destination_parent,
+                                OutputNode::Pi {
+                                    target: target.clone(),
+                                    data: data.clone(),
+                                },
+                            );
+                            events.push(XmlEvent::ProcessingInstruction { target, data });
+                        }
+                        _ => {
+                            return Err(
+                                self.err("DOCTYPE is not valid in entity replacement content")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reparse general entity replacement text as XML content. This intentionally does not
@@ -1019,6 +1123,7 @@ impl<'a> XmlParser<'a> {
         let mut nested = XmlParser::new(&wrapper);
         nested.entities.clone_from(&self.entities);
         nested.max_expansion_bytes = self.max_expansion_bytes;
+        nested.entity_expansion_accounting = EntityExpansionAccounting::Preaccounted;
         let mut parse_result = Ok(());
         while parse_result.is_ok() {
             match nested.next_event() {

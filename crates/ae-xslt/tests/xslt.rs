@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ae_xslt::XsltStylesheet;
+use std::collections::BTreeMap;
 
 fn transform(stylesheet: &str, source: &str, params: &[(&str, &str)]) -> Result<String, String> {
     let mut xslt = XsltStylesheet::compile(stylesheet).map_err(|e| e.to_string())?;
@@ -61,7 +62,10 @@ fn choose_call_template_params_and_constructed_nodes() -> Result<(), String> {
     let out = transform(ss, r#"<in name="N"/>"#, &[])?;
     assert!(out.contains(r#"<created value="N">"#), "{out}");
     assert!(out.contains("<!--ok--><?pi data?>"), "{out}");
-    assert!(out.contains("<yes></yes>"), "{out}");
+    assert!(
+        out.contains("<yes/>") || out.contains("<yes></yes>"),
+        "{out}"
+    );
     Ok(())
 }
 
@@ -110,4 +114,100 @@ fn modes_do_not_leak_and_unknown_xslt_instructions_error() -> Result<(), String>
 fn template_variables_do_not_escape_lexical_scope() {
     let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><out><wrap><xsl:variable name="x">inside</xsl:variable></wrap><xsl:if test="$x">leaked</xsl:if></out></xsl:template></xsl:stylesheet>"#;
     assert!(transform(ss, "<doc/>", &[]).is_err());
+}
+
+#[test]
+fn indirect_named_template_cycle_is_bounded_without_process_abort() {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><xsl:call-template name="a"/></xsl:template><xsl:template name="a"><xsl:call-template name="b"/></xsl:template><xsl:template name="b"><xsl:call-template name="a"/></xsl:template></xsl:stylesheet>"#;
+    let result = transform(ss, "<doc/>", &[]);
+    assert!(
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.contains("recursion limit")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn recursion_budget_recovers_after_error_and_success() -> Result<(), String> {
+    let recursive = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><xsl:call-template name="loop"/></xsl:template><xsl:template name="loop"><xsl:call-template name="loop"/></xsl:template></xsl:stylesheet>"#;
+    let mut stylesheet = XsltStylesheet::compile(recursive).map_err(|e| e.to_string())?;
+    assert!(stylesheet.transform("<doc/>", &BTreeMap::new()).is_err());
+    // A failed transformation must release every recursion guard rather than poison future use.
+    assert!(stylesheet.transform("<doc/>", &BTreeMap::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn pattern_predicates_and_ancestor_chains_select_correct_templates() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><out><xsl:apply-templates select="/doc/chapter/item"/></out></xsl:template><xsl:template match="item">plain</xsl:template><xsl:template match="item[@type='x']">typed</xsl:template><xsl:template match="chapter/item[@type='y']">child</xsl:template></xsl:stylesheet>"#;
+    let out = transform(
+        ss,
+        r#"<doc><chapter><item type="x"/><item type="y"/><item/></chapter></doc>"#,
+        &[],
+    )?;
+    if !out.contains("typedchildplain") {
+        return Err(format!("wrong pattern matching output: {out}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn attribute_node_templates_and_copy_of_attributes_work() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><out><xsl:apply-templates select="/doc/item/@type"/><holder><xsl:copy-of select="/doc/item/@type"/></holder></out></xsl:template><xsl:template match="@type">attr:<xsl:value-of select="."/>;</xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, r#"<doc><item type="x"/></doc>"#, &[])?;
+    if !out.contains("attr:x;") {
+        return Err(format!("attribute template did not run: {out}"));
+    }
+    if !out.contains(r#"<holder type="x"></holder>"#) && !out.contains(r#"<holder type="x"/>"#) {
+        return Err(format!(
+            "copy-of attribute did not create result attribute: {out}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn copy_on_text_nodes_preserves_text_instead_of_element_markup() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><out><xsl:apply-templates select="/doc/item/text()"/></out></xsl:template><xsl:template match="text()"><xsl:copy/></xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, "<doc><item>hello</item></doc>", &[])?;
+    if !out.contains("<out>hello</out>") {
+        return Err(format!("text copy failed: {out}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn literal_result_attributes_and_attribute_ordering_errors_are_enforced() {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><out a="base"><xsl:attribute name="a">override</xsl:attribute><xsl:attribute name="b">two</xsl:attribute></out></xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, "<doc/>", &[]);
+    assert!(
+        out.as_ref()
+            .is_ok_and(|x| x.contains(r#"<out a="override" b="two">"#)
+                || x.contains(r#"<out a="override" b="two"/>"#)),
+        "{out:?}"
+    );
+    let late = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><out>text<xsl:attribute name="a">late</xsl:attribute></out></xsl:template></xsl:stylesheet>"#;
+    assert!(transform(late, "<doc/>", &[]).is_err());
+}
+
+#[test]
+fn text_output_method_omits_markup_and_xml_declaration() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output method="text"/><xsl:template match="/">A<out><xsl:value-of select="/doc/b"/></out>C</xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, "<doc><b>B</b></doc>", &[])?;
+    if out != "ABC" {
+        return Err(format!("wrong text output: {out:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn namespace_aware_patterns_match_expanded_names() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:p="urn:p"><xsl:template match="/"><out><xsl:apply-templates select="/doc/p:item"/></out></xsl:template><xsl:template match="p:item">hit</xsl:template><xsl:template match="item">miss</xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, r#"<doc xmlns:p="urn:p"><p:item/></doc>"#, &[])?;
+    if !out.contains("hit") || out.contains("miss") {
+        return Err(format!("namespace pattern failed: {out}"));
+    }
+    Ok(())
 }

@@ -113,3 +113,58 @@ fn declarative_shadow_dom_attaches_open_and_closed_roots() -> Result<(), String>
     }
     Ok(())
 }
+
+#[test]
+fn declarative_shadow_dom_validates_hosts_and_ascii_case_insensitive_mode() -> Result<(), String> {
+    let parsed = parse_document(
+        "<em><template shadowrootmode=open><b>invalid</b></template></em><div><template shadowrootmode=OPEN><b>valid</b></template></div><x-host><template shadowrootmode=CLOSED></template></x-host>",
+    )
+    .map_err(|e| e.to_string())?;
+    if count_shadow_roots(&parsed.document, parsed.document.root()) != 2 {
+        return Err(format!(
+            "wrong shadow root count:\n{}",
+            parsed.document.html5lib_tree_dump()
+        ));
+    }
+    let html = serialize_document(&parsed.document);
+    if !html.contains("<em><template shadowrootmode=\"open\"><b>invalid</b></template></em>") {
+        return Err(format!(
+            "invalid em host did not remain an ordinary template: {html}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn noscript_parser_and_serializer_use_consistent_scripting_mode() -> Result<(), String> {
+    let scripted = parse_document("<noscript><b>x</b></noscript>").map_err(|e| e.to_string())?;
+    let html = serialize_document(&scripted.document);
+    if !html.contains("<noscript><b>x</b></noscript>") {
+        return Err(format!(
+            "scripting-enabled noscript was not raw round-trip: {html}"
+        ));
+    }
+    let reparsed = parse_document(&html).map_err(|e| e.to_string())?;
+    if serialize_document(&reparsed.document) != html {
+        return Err("scripting-enabled noscript round-trip was not stable".into());
+    }
+
+    let options = ae_html::HtmlParserOptions {
+        scripting_enabled: false,
+        ..ae_html::HtmlParserOptions::default()
+    };
+    let unscripted = ae_html::parse_document_with_options("<noscript><b>x</b></noscript>", options)
+        .map_err(|e| e.to_string())?;
+    let html = serialize_document(&unscripted.document);
+    if !unscripted.document.html5lib_tree_dump().contains("<b>") {
+        return Err("scripting-disabled noscript did not parse child markup".into());
+    }
+    let reparsed =
+        ae_html::parse_document_with_options(&html, options).map_err(|e| e.to_string())?;
+    if serialize_document(&reparsed.document) != html {
+        return Err(format!(
+            "scripting-disabled noscript tree was not stable: {html}"
+        ));
+    }
+    Ok(())
+}

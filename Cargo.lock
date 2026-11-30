@@ -49,6 +49,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-specgen"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+]
+
+[[package]]
 name = "ae-testing"
 version = "0.1.0"
 dependencies = [

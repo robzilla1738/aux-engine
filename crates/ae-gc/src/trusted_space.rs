@@ -1,0 +1,658 @@
+//! Out-of-cage Trusted Space metadata arena.
+//!
+//! Spec: SPEC.md §4 (Trusted Space), §9 (Unified GC Metadata).
+//!
+//! Lives completely outside the 32 GiB virtual heap cage in normal host memory,
+//! making it unreachable by arbitrary in-cage [`CompressedPtr`] offsets:
+//! - [`TypeDescriptor`] table (sizes, alignments, trace/update/drop function pointers)
+//! - Authoritative per-cell metadata (`CellRecord`) and sharded concurrent mark directory
+//! - Lock-free epoch-stamped tri-color mark bitmap slab (`MarkSlab`)
+//! - Out-of-cage hidden-class / shape descriptor slots (`ShapeDescriptor`)
+
+use std::any::{TypeId, type_name};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use ae_base::NodeSlot;
+
+use crate::cage::{CageMapping, CompressedPtr, HeapCage, VerifiedCell};
+use crate::error::GcError;
+use crate::rooting::{PointerUpdater, Trace, Tracer};
+
+const MARK_SEGMENT_LEN: usize = 4096;
+const MARK_SEGMENT_COUNT: usize = 2048; // 8,388,608 concurrent live cell slots
+const DIR_SHARDS: usize = 64;
+
+/// Tri-color SATB marking state for a GC cell (stored out-of-cage in Trusted Space).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MarkColor {
+    /// Unvisited in the current cycle (candidate for sweep after Final Remark).
+    White = 0,
+    /// Reachable and queued for outgoing reference scanning.
+    Gray = 1,
+    /// Reachable and fully scanned (or allocated Black during an active SATB cycle).
+    Black = 2,
+}
+
+impl MarkColor {
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Gray,
+            2 => Self::Black,
+            _ => Self::White,
+        }
+    }
+}
+
+/// Unique identifier for a registered Rust type in Trusted Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeDescriptorId(pub u32);
+
+/// Unique identifier for an out-of-cage hidden-class / shape descriptor slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShapeId(pub u32);
+
+/// Hidden-class / shape metadata slot stored in Trusted Space (unreachable from the 32 GiB cage).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeDescriptor {
+    /// Unique shape identifier.
+    pub id: ShapeId,
+    /// Optional parent shape in the transition tree.
+    pub parent: Option<ShapeId>,
+    /// Number of named properties described by this shape.
+    pub property_count: u16,
+    /// Number of inline object slots.
+    pub inline_slot_count: u16,
+    /// Shape flags (frozen, sealed, dictionary mode, DOMJIT fast-path).
+    pub flags: u32,
+    /// Human-readable diagnostic label.
+    pub label: String,
+}
+
+/// Region within the 32 GiB cage where a live GC cell currently resides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellRegion {
+    /// Bump-allocated young generation nursery cell with tenuring survival age.
+    Nursery {
+        /// Number of minor scavenges survived so far.
+        age: u8,
+    },
+    /// Old-space Immix mark-region block cell.
+    Immix {
+        /// Immix block index within Old Space.
+        block_id: u32,
+        /// Starting 128-byte line index within the 32 KiB block (`0..256`).
+        start_line: u16,
+        /// Number of 128-byte lines spanned by this cell.
+        line_count: u16,
+    },
+    /// Dedicated chunk-aligned large object allocation (> Immix medium threshold).
+    LargeObject {
+        /// Byte offset inside the 32 GiB cage (chunk-aligned).
+        start_offset: usize,
+        /// Committed byte length (multiple of `CAGE_CHUNK_SIZE`).
+        committed_len: usize,
+    },
+}
+
+pub(crate) type TraceFn = fn(&HeapCage, CompressedPtr, &mut Tracer<'_>);
+pub(crate) type SyncTraceFn = fn(&CageMapping, CompressedPtr, &mut Tracer<'_>);
+pub(crate) type UpdateFn = fn(&mut HeapCage, CompressedPtr, &mut PointerUpdater<'_>);
+pub(crate) type DropFn = fn(&mut HeapCage, CompressedPtr);
+
+/// Out-of-cage type descriptor storing size, alignment, and GC dispatch hooks.
+#[derive(Clone)]
+pub struct TypeDescriptor {
+    /// Descriptor table index.
+    pub id: TypeDescriptorId,
+    /// Rust concrete `TypeId`.
+    pub type_id: TypeId,
+    /// Rust diagnostic type name.
+    pub type_name: &'static str,
+    /// Byte size (`size_of::<T>()`).
+    pub size: usize,
+    /// Byte alignment (`align_of::<T>()`).
+    pub align: usize,
+    /// `true` when `T: Sync`, allowing lock-free concurrent background thread tracing.
+    pub concurrent_trace_safe: bool,
+    pub(crate) trace_fn: TraceFn,
+    pub(crate) trace_sync_fn: Option<SyncTraceFn>,
+    pub(crate) update_fn: UpdateFn,
+    pub(crate) drop_fn: DropFn,
+}
+
+impl fmt::Debug for TypeDescriptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypeDescriptor")
+            .field("id", &self.id)
+            .field("type_name", &self.type_name)
+            .field("size", &self.size)
+            .field("align", &self.align)
+            .field("concurrent_trace_safe", &self.concurrent_trace_safe)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Authoritative out-of-cage metadata record for a single live GC cell.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CellRecord {
+    pub(crate) ptr: CompressedPtr,
+    pub(crate) descriptor_id: TypeDescriptorId,
+    pub(crate) mark_slot: u32,
+    pub(crate) size: usize,
+    pub(crate) align: usize,
+    pub(crate) region: CellRegion,
+    pub(crate) dom_slot: Option<NodeSlot>,
+}
+
+/// Lock-free epoch-stamped tri-color mark slab living in Trusted Space.
+///
+/// Each mark word packs `(epoch: u32, color: u8)` into an `AtomicU64`. Advancing
+/// `current_epoch` resets every cell to `MarkColor::White` in **O(1)** time without
+/// scanning the heap during STW Initial Mark.
+pub(crate) struct MarkSlab {
+    segments: Vec<OnceLock<Box<[AtomicU64; MARK_SEGMENT_LEN]>>>,
+}
+
+impl fmt::Debug for MarkSlab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let allocated_segments = self.segments.iter().filter(|s| s.get().is_some()).count();
+        f.debug_struct("MarkSlab")
+            .field("allocated_segments", &allocated_segments)
+            .field("max_slots", &(MARK_SEGMENT_LEN * MARK_SEGMENT_COUNT))
+            .finish()
+    }
+}
+
+impl MarkSlab {
+    pub(crate) fn new() -> Self {
+        let mut segments = Vec::with_capacity(MARK_SEGMENT_COUNT);
+        for _ in 0..MARK_SEGMENT_COUNT {
+            segments.push(OnceLock::new());
+        }
+        Self { segments }
+    }
+
+    fn slot_atomic(&self, mark_slot: u32) -> Option<&AtomicU64> {
+        let idx = mark_slot as usize;
+        let seg_idx = idx / MARK_SEGMENT_LEN;
+        let off = idx % MARK_SEGMENT_LEN;
+        let cell = self.segments.get(seg_idx)?;
+        let segment = cell.get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU64::new(0))));
+        Some(&segment[off])
+    }
+
+    pub(crate) fn ensure_slot(&self, mark_slot: u32) -> Result<(), GcError> {
+        self.slot_atomic(mark_slot)
+            .map(|_| ())
+            .ok_or(GcError::OutOfMemory {
+                requested_bytes: size_of::<AtomicU64>(),
+            })
+    }
+
+    pub(crate) fn color_of(&self, mark_slot: u32, current_epoch: u32) -> MarkColor {
+        let Some(atom) = self.slot_atomic(mark_slot) else {
+            return MarkColor::White;
+        };
+        let packed = atom.load(Ordering::Acquire);
+        let epoch = (packed >> 8) as u32;
+        if epoch != current_epoch {
+            MarkColor::White
+        } else {
+            MarkColor::from_u8((packed & 0xFF) as u8)
+        }
+    }
+
+    /// Atomically transitions a White cell to Gray for `current_epoch`.
+    /// Returns `true` iff this call won the transition (cell must be pushed to Gray queue).
+    pub(crate) fn try_mark_gray(&self, mark_slot: u32, current_epoch: u32) -> bool {
+        let Some(atom) = self.slot_atomic(mark_slot) else {
+            return false;
+        };
+        let target = pack_mark(current_epoch, MarkColor::Gray);
+        let mut current = atom.load(Ordering::Acquire);
+        loop {
+            let epoch = (current >> 8) as u32;
+            let color = if epoch == current_epoch {
+                MarkColor::from_u8((current & 0xFF) as u8)
+            } else {
+                MarkColor::White
+            };
+            if color != MarkColor::White {
+                return false;
+            }
+            match atom.compare_exchange_weak(
+                current,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    pub(crate) fn mark_black(&self, mark_slot: u32, current_epoch: u32) {
+        if let Some(atom) = self.slot_atomic(mark_slot) {
+            atom.store(pack_mark(current_epoch, MarkColor::Black), Ordering::Release);
+        }
+    }
+
+    pub(crate) fn clear_slot(&self, mark_slot: u32) {
+        if let Some(atom) = self.slot_atomic(mark_slot) {
+            atom.store(0, Ordering::Release);
+        }
+    }
+}
+
+const fn pack_mark(epoch: u32, color: MarkColor) -> u64 {
+    ((epoch as u64) << 8) | (color as u64)
+}
+
+/// Compact cell entry read by the concurrent SATB background marker thread.
+#[derive(Clone, Copy)]
+pub(crate) struct ConcurrentCellInfo {
+    pub(crate) mark_slot: u32,
+    pub(crate) trace_sync: Option<SyncTraceFn>,
+}
+
+impl fmt::Debug for ConcurrentCellInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConcurrentCellInfo")
+            .field("mark_slot", &self.mark_slot)
+            .field("is_sync", &self.trace_sync.is_some())
+            .finish()
+    }
+}
+
+/// Sharded concurrent cell lookup directory enabling lock-free/low-contention background
+/// marking alongside mutator allocations.
+pub(crate) struct ConcurrentCellDirectory {
+    shards: Vec<RwLock<HashMap<CompressedPtr, ConcurrentCellInfo>>>,
+}
+
+impl fmt::Debug for ConcurrentCellDirectory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConcurrentCellDirectory")
+            .field("shards", &self.shards.len())
+            .finish()
+    }
+}
+
+impl ConcurrentCellDirectory {
+    pub(crate) fn new() -> Self {
+        let mut shards = Vec::with_capacity(DIR_SHARDS);
+        for _ in 0..DIR_SHARDS {
+            shards.push(RwLock::new(HashMap::new()));
+        }
+        Self { shards }
+    }
+
+    const fn shard_idx(ptr: CompressedPtr) -> usize {
+        // Fibonacci-style mix over raw 32-bit compressed offset.
+        let mixed = ptr.raw().wrapping_mul(0x9E37_79B1);
+        ((mixed >> 26) as usize) & (DIR_SHARDS - 1)
+    }
+
+    pub(crate) fn insert(&self, ptr: CompressedPtr, info: ConcurrentCellInfo) {
+        let shard = &self.shards[Self::shard_idx(ptr)];
+        if let Ok(mut map) = shard.write() {
+            map.insert(ptr, info);
+        }
+    }
+
+    pub(crate) fn remove(&self, ptr: CompressedPtr) {
+        let shard = &self.shards[Self::shard_idx(ptr)];
+        if let Ok(mut map) = shard.write() {
+            map.remove(&ptr);
+        }
+    }
+
+    pub(crate) fn get(&self, ptr: CompressedPtr) -> Option<ConcurrentCellInfo> {
+        let shard = &self.shards[Self::shard_idx(ptr)];
+        shard.read().ok()?.get(&ptr).copied()
+    }
+}
+
+/// Out-of-cage Trusted Space metadata arena owned by [`crate::GcHeap`].
+#[derive(Debug)]
+pub struct TrustedSpace {
+    descriptors: Vec<TypeDescriptor>,
+    type_id_to_desc: HashMap<TypeId, TypeDescriptorId>,
+    cells: HashMap<CompressedPtr, CellRecord>,
+    next_mark_slot: u32,
+    free_mark_slots: Vec<u32>,
+    mark_slab: Arc<MarkSlab>,
+    directory: Arc<ConcurrentCellDirectory>,
+    shapes: Vec<ShapeDescriptor>,
+}
+
+impl TrustedSpace {
+    /// Creates a fresh out-of-cage Trusted Space arena.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            descriptors: Vec::new(),
+            type_id_to_desc: HashMap::new(),
+            cells: HashMap::new(),
+            next_mark_slot: 0,
+            free_mark_slots: Vec::new(),
+            mark_slab: Arc::new(MarkSlab::new()),
+            directory: Arc::new(ConcurrentCellDirectory::new()),
+            shapes: Vec::new(),
+        }
+    }
+
+    /// Registers or retrieves the [`TypeDescriptorId`] for a `Trace + Sync` type.
+    pub fn register_sync_type<T: Trace + Sync + 'static>(&mut self) -> TypeDescriptorId {
+        self.register_type_internal::<T>(Some(trace_sync_trampoline::<T>))
+    }
+
+    /// Registers or retrieves the [`TypeDescriptorId`] for a thread-local (`!Sync`) `Trace` type.
+    pub fn register_local_type<T: Trace + 'static>(&mut self) -> TypeDescriptorId {
+        self.register_type_internal::<T>(None)
+    }
+
+    fn register_type_internal<T: Trace + 'static>(
+        &mut self,
+        trace_sync_fn: Option<SyncTraceFn>,
+    ) -> TypeDescriptorId {
+        let tid = TypeId::of::<T>();
+        if let Some(&existing) = self.type_id_to_desc.get(&tid) {
+            // Upgrade descriptor to concurrent-safe if later registered via `alloc` (`Sync`).
+            if trace_sync_fn.is_some()
+                && let Some(desc) = self.descriptors.get_mut(existing.0 as usize)
+                && desc.trace_sync_fn.is_none()
+            {
+                desc.trace_sync_fn = trace_sync_fn;
+                desc.concurrent_trace_safe = true;
+            }
+            return existing;
+        }
+        let id = TypeDescriptorId(
+            u32::try_from(self.descriptors.len()).unwrap_or(u32::MAX),
+        );
+        self.descriptors.push(TypeDescriptor {
+            id,
+            type_id: tid,
+            type_name: type_name::<T>(),
+            size: size_of::<T>(),
+            align: align_of::<T>(),
+            concurrent_trace_safe: trace_sync_fn.is_some(),
+            trace_fn: trace_trampoline::<T>,
+            trace_sync_fn,
+            update_fn: update_trampoline::<T>,
+            drop_fn: drop_trampoline::<T>,
+        });
+        self.type_id_to_desc.insert(tid, id);
+        id
+    }
+
+    /// Looks up a registered [`TypeDescriptor`] by ID.
+    #[must_use]
+    pub fn descriptor(&self, id: TypeDescriptorId) -> Option<&TypeDescriptor> {
+        self.descriptors.get(id.0 as usize)
+    }
+
+    /// Returns all registered type descriptors.
+    #[must_use]
+    pub fn descriptors(&self) -> &[TypeDescriptor] {
+        &self.descriptors
+    }
+
+    /// Allocates an out-of-cage [`ShapeDescriptor`] slot (hidden class metadata).
+    ///
+    /// # Errors
+    /// Returns [`GcError::OutOfMemory`] if `u32::MAX` shapes are exhausted.
+    pub fn register_shape(
+        &mut self,
+        parent: Option<ShapeId>,
+        property_count: u16,
+        inline_slot_count: u16,
+        flags: u32,
+        label: impl Into<String>,
+    ) -> Result<ShapeId, GcError> {
+        let raw = u32::try_from(self.shapes.len()).map_err(|_| GcError::OutOfMemory {
+            requested_bytes: size_of::<ShapeDescriptor>(),
+        })?;
+        let id = ShapeId(raw);
+        self.shapes.push(ShapeDescriptor {
+            id,
+            parent,
+            property_count,
+            inline_slot_count,
+            flags,
+            label: label.into(),
+        });
+        Ok(id)
+    }
+
+    /// Reads an out-of-cage [`ShapeDescriptor`] by ID.
+    #[must_use]
+    pub fn shape(&self, id: ShapeId) -> Option<&ShapeDescriptor> {
+        self.shapes.get(id.0 as usize)
+    }
+
+    /// Number of currently live cells tracked in Trusted Space.
+    #[must_use]
+    pub fn live_cell_count(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub(crate) fn shared_mark_slab(&self) -> Arc<MarkSlab> {
+        Arc::clone(&self.mark_slab)
+    }
+
+    pub(crate) fn shared_directory(&self) -> Arc<ConcurrentCellDirectory> {
+        Arc::clone(&self.directory)
+    }
+
+    pub(crate) fn alloc_mark_slot(&mut self) -> Result<u32, GcError> {
+        let slot = if let Some(reused) = self.free_mark_slots.pop() {
+            reused
+        } else {
+            let slot = self.next_mark_slot;
+            self.next_mark_slot = self
+                .next_mark_slot
+                .checked_add(1)
+                .ok_or(GcError::OutOfMemory {
+                    requested_bytes: size_of::<AtomicU64>(),
+                })?;
+            slot
+        };
+        self.mark_slab.ensure_slot(slot)?;
+        self.mark_slab.clear_slot(slot);
+        Ok(slot)
+    }
+
+    pub(crate) fn insert_cell(
+        &mut self,
+        ptr: CompressedPtr,
+        descriptor_id: TypeDescriptorId,
+        region: CellRegion,
+        dom_slot: Option<NodeSlot>,
+        allocate_black_epoch: Option<u32>,
+    ) -> Result<u32, GcError> {
+        let desc = self
+            .descriptors
+            .get(descriptor_id.0 as usize)
+            .ok_or(GcError::InvalidPointer(ptr))?;
+        let size = desc.size;
+        let align = desc.align;
+        let trace_sync = desc.trace_sync_fn;
+
+        let mark_slot = self.alloc_mark_slot()?;
+        if let Some(epoch) = allocate_black_epoch {
+            self.mark_slab.mark_black(mark_slot, epoch);
+        }
+
+        let record = CellRecord {
+            ptr,
+            descriptor_id,
+            mark_slot,
+            size,
+            align,
+            region,
+            dom_slot,
+        };
+        self.cells.insert(ptr, record);
+        self.directory.insert(
+            ptr,
+            ConcurrentCellInfo {
+                mark_slot,
+                trace_sync,
+            },
+        );
+        Ok(mark_slot)
+    }
+
+    pub(crate) fn remove_cell(&mut self, ptr: CompressedPtr) -> Option<CellRecord> {
+        let record = self.cells.remove(&ptr)?;
+        self.directory.remove(ptr);
+        self.mark_slab.clear_slot(record.mark_slot);
+        self.free_mark_slots.push(record.mark_slot);
+        Some(record)
+    }
+
+    pub(crate) fn relocate_cell(
+        &mut self,
+        old_ptr: CompressedPtr,
+        new_ptr: CompressedPtr,
+        new_region: CellRegion,
+    ) -> Option<CellRecord> {
+        let mut record = self.cells.remove(&old_ptr)?;
+        self.directory.remove(old_ptr);
+        record.ptr = new_ptr;
+        record.region = new_region;
+
+        let trace_sync = self
+            .descriptors
+            .get(record.descriptor_id.0 as usize)
+            .and_then(|d| d.trace_sync_fn);
+
+        self.cells.insert(new_ptr, record);
+        self.directory.insert(
+            new_ptr,
+            ConcurrentCellInfo {
+                mark_slot: record.mark_slot,
+                trace_sync,
+            },
+        );
+        Some(record)
+    }
+
+    pub(crate) fn get_cell(&self, ptr: CompressedPtr) -> Option<&CellRecord> {
+        self.cells.get(&ptr)
+    }
+
+    pub(crate) fn cells_iter(&self) -> impl Iterator<Item = &CellRecord> {
+        self.cells.values()
+    }
+
+    pub(crate) fn color_of(&self, ptr: CompressedPtr, current_epoch: u32) -> MarkColor {
+        let Some(record) = self.cells.get(&ptr) else {
+            return MarkColor::White;
+        };
+        self.mark_slab.color_of(record.mark_slot, current_epoch)
+    }
+
+    pub(crate) fn try_mark_gray(&self, ptr: CompressedPtr, current_epoch: u32) -> bool {
+        let Some(record) = self.cells.get(&ptr) else {
+            return false;
+        };
+        self.mark_slab.try_mark_gray(record.mark_slot, current_epoch)
+    }
+
+    pub(crate) fn mark_black(&self, ptr: CompressedPtr, current_epoch: u32) {
+        if let Some(record) = self.cells.get(&ptr) {
+            self.mark_slab.mark_black(record.mark_slot, current_epoch);
+        }
+    }
+
+    /// Validates that `ptr` is a live cell of concrete Rust type `T`, minting a [`VerifiedCell<T>`].
+    pub(crate) fn verify_live<T: 'static>(
+        &self,
+        ptr: CompressedPtr,
+    ) -> Result<VerifiedCell<T>, GcError> {
+        let record = self
+            .cells
+            .get(&ptr)
+            .ok_or(GcError::InvalidPointer(ptr))?;
+        let desc = self
+            .descriptors
+            .get(record.descriptor_id.0 as usize)
+            .ok_or(GcError::InvalidPointer(ptr))?;
+        if desc.type_id != TypeId::of::<T>() {
+            return Err(GcError::TypeMismatch {
+                ptr,
+                expected: type_name::<T>(),
+                actual: desc.type_name,
+            });
+        }
+        if record.size != size_of::<T>() || record.align != align_of::<T>() {
+            return Err(GcError::TypeMismatch {
+                ptr,
+                expected: type_name::<T>(),
+                actual: desc.type_name,
+            });
+        }
+        Ok(VerifiedCell::new_verified(ptr))
+    }
+
+    /// Validates that `ptr` is any live cell (for type-erased `Gc<'gc, ()>`).
+    pub(crate) fn verify_any_live(&self, ptr: CompressedPtr) -> Result<(), GcError> {
+        if self.cells.contains_key(&ptr) {
+            Ok(())
+        } else {
+            Err(GcError::InvalidPointer(ptr))
+        }
+    }
+}
+
+impl Default for TrustedSpace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn trace_trampoline<T: Trace + 'static>(
+    cage: &HeapCage,
+    ptr: CompressedPtr,
+    tracer: &mut Tracer<'_>,
+) {
+    let verified = VerifiedCell::<T>::new_verified(ptr);
+    if let Ok(obj) = cage.cell_ref(&verified) {
+        obj.trace(tracer);
+    }
+}
+
+fn trace_sync_trampoline<T: Trace + Sync + 'static>(
+    mapping: &CageMapping,
+    ptr: CompressedPtr,
+    tracer: &mut Tracer<'_>,
+) {
+    let verified = VerifiedCell::<T>::new_verified(ptr);
+    if let Ok(obj) = mapping.cell_ref_verified(&verified) {
+        obj.trace(tracer);
+    }
+}
+
+fn update_trampoline<T: Trace + 'static>(
+    cage: &mut HeapCage,
+    ptr: CompressedPtr,
+    updater: &mut PointerUpdater<'_>,
+) {
+    let verified = VerifiedCell::<T>::new_verified(ptr);
+    if let Ok(obj) = cage.cell_mut(&verified) {
+        obj.update_pointers(updater);
+    }
+}
+
+fn drop_trampoline<T: Trace + 'static>(cage: &mut HeapCage, ptr: CompressedPtr) {
+    let verified = VerifiedCell::<T>::new_verified(ptr);
+    let _ = cage.drop_cell(&verified);
+}

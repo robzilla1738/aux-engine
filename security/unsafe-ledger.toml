@@ -31,4 +31,4 @@ name = "ae-gc"
 tier = 2
 max_unsafe_blocks = 15
 justification = "Core runtime 32 GiB heap cage OS virtual-memory syscalls and strict-provenance object relocation, isolated to cage.rs."
-evidence = ["Kani compressed-pointer harnesses", "Verus SATB/cage invariant model", "Miri strict-provenance stress suite", "concurrent SATB pause tests"]
+evidence = ["Kani compressed-pointer harnesses", "Verus SATB/cage invariant model", "comprehensive collector stress tests", "concurrent SATB pause tests"]

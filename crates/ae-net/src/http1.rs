@@ -276,11 +276,10 @@ pub fn parse_request_head_limited(
     let Some((section, consumed)) = header_section(input, max_header_bytes)? else {
         return Ok(None);
     };
-    let mut lines = section.split(|byte| *byte == b'\r');
+    let mut lines = split_crlf_strict(section)?.into_iter();
     let Some(request_line) = lines.next() else {
         return Err(Http1Error::InvalidStartLine);
     };
-    let request_line = strip_lf(request_line)?;
 
     let parts: Vec<&[u8]> = request_line.split(|byte| *byte == b' ').collect();
     if parts.len() != 3 {
@@ -328,11 +327,10 @@ pub fn parse_response_head_limited(
     let Some((section, consumed)) = header_section(input, max_header_bytes)? else {
         return Ok(None);
     };
-    let mut lines = section.split(|byte| *byte == b'\r');
+    let mut lines = split_crlf_strict(section)?.into_iter();
     let Some(status_line) = lines.next() else {
         return Err(Http1Error::InvalidStartLine);
     };
-    let status_line = strip_lf(status_line)?;
 
     let first_space = status_line
         .iter()
@@ -377,6 +375,33 @@ pub fn parse_response_head_limited(
     )))
 }
 
+/// Splits a header section into field lines with strict CRLF validation.
+/// RFC 9112 §3/§5: lines terminate in CRLF — never a bare CR. Splitting on
+/// `\r` means every fragment after the first MUST begin with `\n`; anything
+/// else is a bare-CR smuggling primitive (the previous implementation silently
+/// treated bare CR as a line boundary). Returns clean lines without CR/LF.
+///
+/// # Errors
+/// Returns [`Http1Error::InvalidHeaderLine`] on any bare CR.
+fn split_crlf_strict(section: &[u8]) -> Result<Vec<&[u8]>, Http1Error> {
+    let mut out = Vec::new();
+    for (index, fragment) in section.split(|byte| *byte == b'\r').enumerate() {
+        if index == 0 {
+            out.push(fragment);
+            continue;
+        }
+        let stripped = fragment
+            .strip_prefix(b"\n")
+            .ok_or(Http1Error::InvalidHeaderLine)?;
+        if stripped.is_empty() {
+            // `\r\r\n` yields an empty continuation — another bare-CR shape.
+            return Err(Http1Error::InvalidHeaderLine);
+        }
+        out.push(stripped);
+    }
+    Ok(out)
+}
+
 fn header_section(
     input: &[u8],
     max_header_bytes: usize,
@@ -396,14 +421,6 @@ fn header_section(
     Ok(None)
 }
 
-fn strip_lf(line: &[u8]) -> Result<&[u8], Http1Error> {
-    if line.first() == Some(&b'\n') {
-        line.get(1..).ok_or(Http1Error::InvalidStartLine)
-    } else {
-        Ok(line)
-    }
-}
-
 fn bytes_to_utf8(bytes: &[u8]) -> Result<String, Http1Error> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
@@ -415,8 +432,7 @@ where
     I: Iterator<Item = &'a [u8]>,
 {
     let mut headers = Headers::new();
-    for raw_with_lf in lines {
-        let raw = raw_with_lf.strip_prefix(b"\n").unwrap_or(raw_with_lf);
+    for raw in lines {
         if raw.is_empty() {
             continue;
         }
@@ -1264,5 +1280,20 @@ mod tests {
         assert!(parse_response_head(b"HTTP/1.1 200\r\n\r\n\r\n").is_err());
         // Truncated digit run stays rejected.
         assert!(parse_response_head(b"HTTP/1.1 20 \r\n\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn bare_cr_is_not_a_line_terminator() {
+        // RFC 9112 §5 smuggling regression: `\rX-Injected:` must never split a
+        // header line — bare CR is invalid data, not a boundary. The previous
+        // parser treated it as one, desynchronizing intermediaries.
+        let raw = b"HTTP/1.1 200 OK\rX-Injected: yes\r\nContent-Length: 0\r\n\r\n";
+        assert!(parse_response_head(raw).is_err());
+        // `\r\r\n` (bare CR adjacent to a real CRLF) is likewise rejected.
+        let raw2 = b"HTTP/1.1 200 OK\r\nX-A: b\r\r\nContent-Length: 0\r\n\r\n";
+        assert!(parse_response_head(raw2).is_err());
+        // Legal CRLF-only heads still parse.
+        let ok = parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assert!(ok.is_ok_and(|o| o.is_some()));
     }
 }

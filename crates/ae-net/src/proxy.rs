@@ -45,6 +45,8 @@ pub enum ProxyError {
     /// RFC 1928/1929 length fields are one octet; silently truncating
     /// security-relevant input is never acceptable.
     InputTooLong,
+    /// CONNECT authority or header bytes would inject control characters (CR/LF/NUL).
+    InvalidAuthority,
 }
 
 impl fmt::Display for ProxyError {
@@ -99,12 +101,34 @@ pub fn parse_pac_result(result: &str) -> Result<ProxyConfig, ProxyError> {
 }
 
 /// Builds an HTTP CONNECT request head. Spec: RFC 9110 §9.3.6 — authority-form target.
-#[must_use]
 pub fn connect_request(
     authority_host: &str,
     authority_port: u16,
     extra_headers: &[(String, String)],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ProxyError> {
+    // CRLF injection validation: the authority host is interpolated into both
+    // the request line and the Host header. A host containing CR/LF/NUL or other
+    // control bytes would smuggle attacker-chosen header lines through the proxy
+    // (e.g. `example.com\r\nX-Injected: yes`). Header names must be tokens and
+    // values must not contain CR/LF either — the infallible previous signature
+    // made rejection impossible by construction.
+    fn has_ctl(input: &str) -> bool {
+        input
+            .bytes()
+            .any(|b| matches!(b, 0x00..=0x1F | 0x7F) || b == b' ')
+    }
+    if authority_host.is_empty() || has_ctl(authority_host) {
+        return Err(ProxyError::InvalidAuthority);
+    }
+    for (name, value) in extra_headers {
+        let name_ok = !name.is_empty()
+            && name.bytes().all(|b| {
+                matches!(b, b'!' | b'#'..=b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z')
+            });
+        if !name_ok || value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0x00)) {
+            return Err(ProxyError::InvalidAuthority);
+        }
+    }
     let mut out = format!(
         "CONNECT {authority_host}:{authority_port} HTTP/1.1\r\nHost: {authority_host}:{authority_port}\r\n"
     );
@@ -113,7 +137,7 @@ pub fn connect_request(
         let _ = write!(out, "{name}: {value}\r\n");
     }
     out.push_str("\r\n");
-    out.into_bytes()
+    Ok(out.into_bytes())
 }
 
 /// SOCKS5 client handshake/connection codec. Spec: RFC 1928 §3–§6, RFC 1929 auth.
@@ -201,12 +225,40 @@ pub fn socks5_connect_request(host: &str, port: u16) -> Result<Vec<u8>, ProxyErr
 /// # Errors
 /// Returns [`ProxyError::SocksFailure`] with the reply code or malformed-response errors.
 pub fn socks5_connect_reply(response: &[u8]) -> Result<(), ProxyError> {
+    // RFC 1928 §6: the reply is VER/REP/RSV/ATYP followed by the bound address
+    // whose length depends on ATYP — IPv4: 4+4+2, domain: 4+1+len+2, IPv6:
+    // 4+16+2. Accepting a 4-byte header as a complete success reply treats a
+    // TRUNCATED reply as established, after which the client would speak TLS or
+    // HTTP into a broken tunnel.
     if response.len() < 4 || response.first() != Some(&0x05) {
         return Err(ProxyError::MalformedResponse);
     }
     let rep = response.get(1).copied().unwrap_or(0x01);
     if rep != 0 {
         return Err(ProxyError::SocksFailure(rep));
+    }
+    if response.get(2) != Some(&0x00) {
+        return Err(ProxyError::MalformedResponse);
+    }
+    let required = match response.get(3).copied() {
+        Some(0x01) => 4usize.saturating_add(4).saturating_add(2),
+        Some(0x04) => 4usize.saturating_add(16).saturating_add(2),
+        Some(0x03) => {
+            let name_len = usize::from(
+                response
+                    .get(4)
+                    .copied()
+                    .ok_or(ProxyError::MalformedResponse)?,
+            );
+            4usize
+                .saturating_add(1)
+                .saturating_add(name_len)
+                .saturating_add(2)
+        }
+        _ => return Err(ProxyError::MalformedResponse),
+    };
+    if response.len() < required {
+        return Err(ProxyError::MalformedResponse);
     }
     Ok(())
 }
@@ -248,7 +300,18 @@ mod tests {
         assert_eq!(req.first(), Some(&0x05));
         assert_eq!(req.get(3), Some(&0x03)); // domain form
         assert_eq!(req.last(), Some(&0xBB)); // 443 low byte
-        assert!(socks5_connect_reply(&[0x05, 0x00, 0x00, 0x01]).is_ok());
+        // RFC 1928 §6: a bare VER/REP/RSV/ATYP header with no bound address is
+        // TRUNCATED, not a success — the tunnel must not be treated as established.
+        assert!(matches!(
+            socks5_connect_reply(&[0x05, 0x00, 0x00, 0x01]),
+            Err(ProxyError::MalformedResponse)
+        ));
+        // Complete IPv4-form success reply (4 + 4 + 2 bytes) is accepted.
+        assert!(socks5_connect_reply(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]).is_ok());
+        // Complete domain-form success reply: len 3 "abc" + port.
+        assert!(
+            socks5_connect_reply(&[0x05, 0x00, 0x00, 0x03, 3, b'a', b'b', b'c', 0, 80]).is_ok()
+        );
         assert!(matches!(
             socks5_connect_reply(&[0x05, 0x05, 0x00, 0x01]),
             Err(ProxyError::SocksFailure(5))
@@ -262,7 +325,9 @@ mod tests {
             "example.com",
             443,
             &[("Proxy-Authorization".to_owned(), "Basic x".to_owned())],
-        );
+        )
+        .unwrap_or_default();
+        assert!(!bytes.is_empty(), "CONNECT request must serialize");
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
         assert!(text.contains("Proxy-Authorization: Basic x\r\n"));
@@ -300,5 +365,44 @@ mod tests {
         let max_host = "h".repeat(255);
         assert!(socks5_connect_request(&max_host, 443).is_ok());
         assert!(socks5_userpass_auth(&"u".repeat(255), "pw").is_ok());
+    }
+
+    #[test]
+    fn connect_authority_rejects_crlf_injection() {
+        // Smuggling regression: a host containing CR/LF used to interpolate raw
+        // into the request line, injecting attacker-chosen headers into the
+        // proxy tunnel setup.
+        let injected = connect_request("example.com\r\nX-Injected: yes", 443, &[]);
+        assert!(matches!(injected, Err(ProxyError::InvalidAuthority)));
+        let nul = connect_request("example.com\0.evil", 443, &[]);
+        assert!(matches!(nul, Err(ProxyError::InvalidAuthority)));
+        // Header values carrying CR/LF are rejected as well.
+        let bad_header = connect_request(
+            "example.com",
+            443,
+            &[("X-Test".to_owned(), "a\r\nInjected: yes".to_owned())],
+        );
+        assert!(matches!(bad_header, Err(ProxyError::InvalidAuthority)));
+        // Legal inputs still produce well-formed requests.
+        let ok = connect_request("example.com", 443, &[]);
+        assert!(ok.is_ok_and(|bytes| {
+            String::from_utf8_lossy(&bytes).starts_with("CONNECT example.com:443 HTTP/1.1\r\n")
+        }));
+    }
+
+    #[test]
+    fn socks5_reply_validates_atyp_dependent_length() {
+        // Truncated success replies must not establish tunnels.
+        assert!(socks5_connect_reply(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1]).is_err());
+        // IPv6 form: 4 + 16 + 2 = 22 bytes.
+        let mut v6 = vec![0x05, 0x00, 0x00, 0x04];
+        v6.extend([0u8; 16]);
+        v6.extend([0, 80]);
+        assert!(socks5_connect_reply(&v6).is_ok());
+        assert!(socks5_connect_reply(&v6[..20]).is_err());
+        // Reserved byte must be zero.
+        assert!(socks5_connect_reply(&[0x05, 0x00, 0x01, 0x01, 127, 0, 0, 1, 0, 80]).is_err());
+        // Unknown ATYP is malformed.
+        assert!(socks5_connect_reply(&[0x05, 0x00, 0x00, 0x09, 0, 0, 0, 0, 0, 0]).is_err());
     }
 }

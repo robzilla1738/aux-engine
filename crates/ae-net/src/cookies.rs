@@ -58,6 +58,8 @@ pub enum CookieError {
     NoneRequiresSecure,
     /// Cookie exceeds implementation limits.
     TooLarge,
+    /// Domain attribute names a public suffix (RFC 6265bis §5.6).
+    PublicSuffixDomain,
 }
 
 impl fmt::Display for CookieError {
@@ -67,6 +69,7 @@ impl fmt::Display for CookieError {
             Self::DomainMismatch => f.write_str("cookie domain mismatch"),
             Self::NoneRequiresSecure => f.write_str("SameSite=None requires Secure"),
             Self::TooLarge => f.write_str("cookie too large"),
+            Self::PublicSuffixDomain => f.write_str("cookie domain is a public suffix"),
         }
     }
 }
@@ -193,6 +196,15 @@ pub fn parse_set_cookie(
         }
     }
 
+    // RFC 6265bis §5.6 (storage model, step on domain attribute): a Domain
+    // attribute naming a PUBLIC SUFFIX aborts the set — otherwise a hostile
+    // subdomain could plant cookies visible across every registrant of
+    // co.uk / appspot.com / github.io / …. Host-only cookies (no Domain
+    // attribute) are never affected. Evaluation uses the real Mozilla PSL,
+    // not a suffix approximation.
+    if !host_only && ae_url::is_public_suffix(&domain) {
+        return Err(CookieError::PublicSuffixDomain);
+    }
     if secure && !secure_scheme {
         // Spec: RFC 6265bis §5.6 step — Secure cookies only from secure schemes
         // (localhost exception handled by caller passing secure_scheme=true).
@@ -302,7 +314,17 @@ pub struct CookieStore {
 impl CookieStore {
     /// Inserts or replaces a cookie; expired cookies are removed.
     /// The CHIPS partition key is the caller-computed serialized top-level site.
-    pub fn store(&mut self, mut cookie: Cookie, partition: Option<String>, now_unix: u64) {
+    ///
+    /// `from_secure_scheme` records whether the response carrying this cookie
+    /// arrived over a secure channel — RFC 6265bis §5.6 secure-overlay
+    /// protection depends on it.
+    pub fn store(
+        &mut self,
+        mut cookie: Cookie,
+        partition: Option<String>,
+        now_unix: u64,
+        from_secure_scheme: bool,
+    ) {
         // The effective partition must be assigned BEFORE computing any removal
         // key: an expired partitioned cookie is removed from the partition it
         // would be stored in, not from the empty/previous key it was parsed with.
@@ -313,8 +335,75 @@ impl CookieStore {
             self.remove(&cookie);
             return;
         }
+        // RFC 6265bis §5.6 storage step: an insecure channel must never overlay
+        // (replace or shadow) an existing SECURE cookie with the same
+        // name/domain/path — otherwise a network attacker with any cleartext
+        // subdomain response could overwrite session cookies planted over TLS.
+        if !cookie.secure && !from_secure_scheme {
+            let key = Self::key_for(&cookie);
+            if self
+                .cookies
+                .get(&key)
+                .is_some_and(|existing| existing.secure)
+            {
+                return;
+            }
+        }
         let key = Self::key_for(&cookie);
         self.cookies.insert(key, cookie);
+        self.evict_within_limits(now_unix);
+    }
+
+    /// RFC 6265bis §6.1 capacity enforcement: user agents must support at least
+    /// 50 cookies per registrable domain and 3000 total. Eviction order: expired
+    /// cookies first, then oldest by creation time — never the cookie just
+    /// stored, and never silently unbounded growth (the previous behavior).
+    fn evict_within_limits(&mut self, now_unix: u64) {
+        const MAX_TOTAL: usize = 3000;
+        const MAX_PER_DOMAIN: usize = 50;
+        let now = i64::try_from(now_unix).unwrap_or(0);
+        // Pass 1: drop expired entries regardless of pressure.
+        let expired_keys: Vec<_> = self
+            .cookies
+            .iter()
+            .filter(|(_, c)| !c.session && c.expires_unix <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired_keys {
+            self.cookies.remove(&key);
+        }
+        // Pass 2: per-registrable-domain pressure, oldest first.
+        let mut per_domain: std::collections::HashMap<String, Vec<(u64, _)>> =
+            std::collections::HashMap::new();
+        for (key, cookie) in &self.cookies {
+            let registrable = ae_url::registrable_domain_str(&cookie.domain);
+            per_domain
+                .entry(registrable)
+                .or_default()
+                .push((cookie.creation_unix, key.clone()));
+        }
+        for mut entries in per_domain.into_values() {
+            if entries.len() > MAX_PER_DOMAIN {
+                entries.sort_by_key(|(creation, _)| *creation);
+                let excess = entries.len() - MAX_PER_DOMAIN;
+                for (_, key) in entries.into_iter().take(excess) {
+                    self.cookies.remove(&key);
+                }
+            }
+        }
+        // Pass 3: total pressure, oldest first.
+        if self.cookies.len() > MAX_TOTAL {
+            let mut all: Vec<(u64, _)> = self
+                .cookies
+                .iter()
+                .map(|(k, c)| (c.creation_unix, k.clone()))
+                .collect();
+            all.sort_by_key(|(creation, _)| *creation);
+            let excess = self.cookies.len() - MAX_TOTAL;
+            for (_, key) in all.into_iter().take(excess) {
+                self.cookies.remove(&key);
+            }
+        }
     }
 
     fn key_for(cookie: &Cookie) -> (String, String, String, String) {
@@ -439,7 +528,7 @@ mod tests {
         assert_eq!(cookie.name, "id");
         assert!(cookie.host_only);
         let mut store = CookieStore::default();
-        store.store(cookie, None, 1000);
+        store.store(cookie, None, 1000, true);
         fn req<'a>(host: &'a str, partition: Option<&'a str>) -> CookieRequest<'a> {
             CookieRequest {
                 host,
@@ -483,7 +572,7 @@ mod tests {
         )?;
         cookie.partition_key = Some(String::new());
         let mut store = CookieStore::default();
-        store.store(cookie, Some("https://top-a.example".to_owned()), 0);
+        store.store(cookie, Some("https://top-a.example".to_owned()), 0, true);
         fn req(partition: &str) -> CookieRequest<'_> {
             CookieRequest {
                 host: "example.com",
@@ -539,7 +628,7 @@ mod tests {
             true,
             1000,
         )?;
-        store.store(live, Some("site-a".to_owned()), 1000);
+        store.store(live, Some("site-a".to_owned()), 1000, true);
         assert_eq!(store.cookies_for(&reqp(Some("site-a"), 1001)).len(), 1);
         // Overwrite with an immediately-expired version in the same partition.
         let tombstone = parse_set_cookie(
@@ -549,7 +638,7 @@ mod tests {
             true,
             1001,
         )?;
-        store.store(tombstone, Some("site-a".to_owned()), 1001);
+        store.store(tombstone, Some("site-a".to_owned()), 1001, true);
         assert_eq!(
             store.cookies_for(&reqp(Some("site-a"), 1002)).len(),
             0,
@@ -575,7 +664,7 @@ mod tests {
         );
         assert!(cookie.expires_unix < 0, "pre-1970 epoch must be negative");
         let mut store = CookieStore::default();
-        store.store(cookie, None, 1000);
+        store.store(cookie, None, 1000, true);
         fn req(now: u64) -> CookieRequest<'static> {
             CookieRequest {
                 host: "example.com",
@@ -630,5 +719,120 @@ mod tests {
         )?;
         assert_eq!(c.expires_unix, 6000);
         Ok(())
+    }
+
+    #[test]
+    fn public_suffix_domains_are_rejected() {
+        // RFC 6265bis §5.6 regression: Domain attributes naming public suffixes
+        // must abort — otherwise hostile subdomains plant cross-registrant cookies.
+        // Uses the REAL PSL: co.uk is a suffix; appspot.com is a private suffix;
+        // city.kawasaki.jp is an exception rule and NOT a suffix.
+        assert_eq!(
+            parse_set_cookie("a=1; Domain=co.uk", "www.example.co.uk", "/", true, 1000).map(|_| ()),
+            Err(CookieError::PublicSuffixDomain)
+        );
+        assert_eq!(
+            parse_set_cookie(
+                "a=1; Domain=appspot.com",
+                "foo.appspot.com",
+                "/",
+                true,
+                1000
+            )
+            .map(|_| ()),
+            Err(CookieError::PublicSuffixDomain)
+        );
+        // Exception-rule domains are registrable, not suffixes — allowed.
+        assert!(
+            parse_set_cookie(
+                "a=1; Domain=city.kawasaki.jp",
+                "city.kawasaki.jp",
+                "/",
+                true,
+                1000
+            )
+            .is_ok()
+        );
+        // Ordinary registrable parent domains still work.
+        assert!(
+            parse_set_cookie(
+                "a=1; Domain=example.co.uk",
+                "www.example.co.uk",
+                "/",
+                true,
+                1000
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn insecure_channel_cannot_overlay_secure_cookie() {
+        // RFC 6265bis §5.6 regression: a cleartext response must never replace a
+        // Secure cookie — that is a network-attacker session fixation primitive.
+        let mut store = CookieStore::default();
+        let secure_cookie = parse_set_cookie("sess=secret; Secure", "example.com", "/", true, 1000)
+            .unwrap_or_else(|_| unreachable!("parse"));
+        store.store(secure_cookie, None, 1000, true);
+        // Cleartext overwrite attempt with same name/domain/path, no Secure flag.
+        let attacker = parse_set_cookie("sess=evil", "example.com", "/", false, 1001)
+            .unwrap_or_else(|_| unreachable!("parse"));
+        store.store(attacker, None, 1001, false);
+        let req = CookieRequest {
+            host: "example.com",
+            path: "/",
+            secure_scheme: true,
+            same_site_for_cookies: true,
+            is_top_level_navigation: true,
+            safe_method: true,
+            partition: None,
+            has_storage_access: false,
+            now_unix: 1002,
+        };
+        let cookies = store.cookies_for(&req);
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(
+            cookies.first().map(|c| c.value.as_str()),
+            Some("secret"),
+            "secure cookie must survive the cleartext overlay attempt"
+        );
+        // A LEGITIMATE secure-channel update still replaces.
+        let update = parse_set_cookie("sess=newsecret; Secure", "example.com", "/", true, 1002)
+            .unwrap_or_else(|_| unreachable!("parse"));
+        store.store(update, None, 1002, true);
+        let cookies = store.cookies_for(&req);
+        assert_eq!(cookies.first().map(|c| c.value.as_str()), Some("newsecret"));
+    }
+
+    #[test]
+    fn capacity_eviction_removes_expired_then_oldest() {
+        // RFC 6265bis §6.1 regression: stores must not grow without bound.
+        let mut store = CookieStore::default();
+        // Plant 55 distinct cookies on the same registrable domain — over the
+        // 50-per-domain minimum — oldest first.
+        for index in 0..55u64 {
+            let set = format!("c{index}=v; Path=/");
+            let cookie = parse_set_cookie(&set, "example.com", "/", true, 1000)
+                .unwrap_or_else(|_| unreachable!("parse"));
+            store.store(cookie, None, 1000 + index, true);
+        }
+        let count = store
+            .cookies_for(&CookieRequest {
+                host: "example.com",
+                path: "/",
+                secure_scheme: true,
+                same_site_for_cookies: true,
+                is_top_level_navigation: true,
+                safe_method: true,
+                partition: None,
+                has_storage_access: false,
+                now_unix: 2000,
+            })
+            .len();
+        assert!(count <= 50, "per-domain cap must hold, got {count}");
+        assert!(
+            count >= 45,
+            "eviction must not destroy within-limit cookies, got {count}"
+        );
     }
 }

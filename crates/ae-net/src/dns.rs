@@ -70,11 +70,11 @@ pub fn resolve(
     timeout: std::time::Duration,
 ) -> Result<Vec<IpAddr>, ResolveError> {
     let mut answers = Vec::new();
-    for (query_type, family) in [(1u16, "A"), (28u16, "AAAA")] {
-        let _ = family;
-        let id = random_id(host, query_type);
+    for query_type in [1u16, 28u16] {
+        let id = random_id()?;
         let query = build_query(id, host, query_type).map_err(ResolveError::Wire)?;
         let response = udp_exchange(server, &query, timeout)?;
+        validate_response_shape(&response, id, host, query_type).map_err(ResolveError::Wire)?;
         let parsed = parse_response(&response, id).map_err(ResolveError::Wire)?;
         answers.extend(parsed.ipv4.iter().copied().map(IpAddr::V4));
         answers.extend(parsed.ipv6.iter().copied().map(IpAddr::V6));
@@ -85,14 +85,64 @@ pub fn resolve(
     Ok(happy_eyeballs_order(&answers))
 }
 
-fn random_id(host: &str, query_type: u16) -> u16 {
-    // Deterministic-enough query id without pulling an RNG dependency into the
-    // networking core; the response matcher still validates id+question echo.
-    let mut hash = 0u16;
-    for byte in host.bytes().chain(query_type.to_be_bytes()) {
-        hash = hash.wrapping_mul(31).wrapping_add(u16::from(byte));
+fn random_id() -> Result<u16, ResolveError> {
+    // RFC 5452 §6: query IDs must be unpredictable — a deterministic hash of
+    // the query (the original implementation) lets an off-path attacker race a
+    // forged answer. aws-lc-rs is already the crate's cryptographic provider,
+    // so the CSPRNG comes from there rather than a new dependency. Entropy
+    // failure aborts the resolution: falling back to any fixed id would
+    // reintroduce the predictability this function exists to eliminate.
+    let mut bytes = [0u8; 2];
+    aws_lc_rs::rand::fill(&mut bytes)
+        .map_err(|_| ResolveError::Io(std::io::Error::other("CSPRNG unavailable")))?;
+    Ok(u16::from_be_bytes(bytes))
+}
+
+/// Validates that a UDP response packet is consistent with the query: RFC 1035
+/// §4.1.1 QR bit set, matching id, and the question section echoing the asked
+/// name/type/class. Off-path or mismatched traffic must never reach the answer
+/// parser even when the id collides.
+fn validate_response_shape(
+    message: &[u8],
+    expected_id: u16,
+    query_name: &str,
+    query_type: u16,
+) -> Result<(), DnsError> {
+    if message.len() < 12 {
+        return Err(DnsError::Malformed);
     }
-    hash
+    let id = u16::from_be_bytes([message[0], message[1]]);
+    if id != expected_id {
+        return Err(DnsError::Malformed);
+    }
+    let flags = u16::from_be_bytes([message[2], message[3]]);
+    // QR bit (0x8000) must be SET in a response — a reflected query is not an answer.
+    if flags & 0x8000 == 0 {
+        return Err(DnsError::Malformed);
+    }
+    // Question echo: walk the first question and compare qtype/qclass/name wire
+    // form. Name comparison is byte-exact on the wire encoding of the query —
+    // servers echo the question verbatim.
+    let qdcount = u16::from_be_bytes([message[4], message[5]]);
+    if qdcount != 1 {
+        return Err(DnsError::Malformed);
+    }
+    let mut expected_wire = Vec::new();
+    encode_name(query_name, &mut expected_wire)?;
+    let qend = 12usize
+        .checked_add(expected_wire.len())
+        .and_then(|v| v.checked_add(4))
+        .ok_or(DnsError::Malformed)?;
+    let question = message.get(12..qend).ok_or(DnsError::Malformed)?;
+    if question.len() != expected_wire.len().saturating_add(4)
+        || !question.starts_with(&expected_wire)
+        || question.get(expected_wire.len()..expected_wire.len().saturating_add(2))
+            != Some(&query_type.to_be_bytes())
+        || question.get(expected_wire.len().saturating_add(2)..) != Some(&1u16.to_be_bytes())
+    {
+        return Err(DnsError::Malformed);
+    }
+    Ok(())
 }
 
 fn udp_exchange(
@@ -113,9 +163,64 @@ fn udp_exchange(
         .set_write_timeout(Some(timeout))
         .map_err(ResolveError::Io)?;
     socket.send_to(query, server).map_err(ResolveError::Io)?;
-    let mut buf = [0u8; 1500];
-    let (len, _) = socket.recv_from(&mut buf).map_err(ResolveError::Io)?;
-    Ok(buf[..len].to_vec())
+    let mut buf = [0u8; 4096];
+    // RFC 5452 §6: responses from any source other than the queried server are
+    // dropped, not parsed — accepting the first packet from ANY address makes
+    // blind injection trivially reliable.
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let (len, from) = socket.recv_from(&mut buf).map_err(ResolveError::Io)?;
+        if from != server {
+            if std::time::Instant::now() >= deadline {
+                return Err(ResolveError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no response from the queried server",
+                )));
+            }
+            continue;
+        }
+        let response = buf[..len].to_vec();
+        // RFC 1035 §4.2.1/§4.2.2: a truncated (TC) UDP answer must be retried
+        // over TCP — the partial answer is not usable.
+        if response.len() >= 4 {
+            let flags = u16::from_be_bytes([response[2], response[3]]);
+            if flags & 0x0200 != 0 {
+                return tcp_exchange(server, query, timeout);
+            }
+        }
+        return Ok(response);
+    }
+}
+
+/// RFC 1035 §4.2.2 TCP fallback: two-octet length-prefixed wire format.
+fn tcp_exchange(
+    server: std::net::SocketAddr,
+    query: &[u8],
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, ResolveError> {
+    use std::io::{Read, Write};
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&server, timeout).map_err(ResolveError::Io)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(ResolveError::Io)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(ResolveError::Io)?;
+    let len = u16::try_from(query.len()).map_err(|_| ResolveError::Wire(DnsError::TooLong))?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .map_err(ResolveError::Io)?;
+    stream.write_all(query).map_err(ResolveError::Io)?;
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).map_err(ResolveError::Io)?;
+    let response_len = usize::from(u16::from_be_bytes(len_buf));
+    if response_len > 65_535 || response_len == 0 {
+        return Err(ResolveError::Wire(DnsError::Malformed));
+    }
+    let mut response = vec![0u8; response_len];
+    stream.read_exact(&mut response).map_err(ResolveError::Io)?;
+    Ok(response)
 }
 
 /// A parsed DNS response's address answers.
@@ -179,6 +284,11 @@ pub fn parse_response(message: &[u8], expected_id: u16) -> Result<DnsAnswers, Dn
         return Err(DnsError::Malformed);
     }
     let flags = u16::from_be_bytes([message[2], message[3]]);
+    // RFC 1035 §4.1.1: QR must be set — a message without it is a QUERY, and
+    // parsing reflected queries as answers is a cache-poisoning primitive.
+    if flags & 0x8000 == 0 {
+        return Err(DnsError::Malformed);
+    }
     let rcode = u8::try_from(flags & 0x0F).unwrap_or(0);
     if rcode != 0 {
         return Err(DnsError::Rcode(rcode));
@@ -327,7 +437,9 @@ mod tests {
     #[test]
     fn rejects_rcode_and_bad_id() -> Result<(), DnsError> {
         let mut response = build_query(1, "x.example", 1)?;
-        response[3] = 0x83; // NXDOMAIN
+        // A real NXDOMAIN response has QR set — 0x8083 = QR | rcode 3.
+        response[2] = 0x80;
+        response[3] = 0x83;
         assert_eq!(parse_response(&response, 1), Err(DnsError::Rcode(3)));
         assert_eq!(parse_response(&response, 2), Err(DnsError::Malformed));
         Ok(())
@@ -345,5 +457,51 @@ mod tests {
         assert!(ordered.first().is_some_and(IpAddr::is_ipv6));
         assert_eq!(ordered.len(), 4);
         assert!(ordered.get(1).is_some_and(IpAddr::is_ipv4));
+    }
+
+    #[test]
+    fn response_without_qr_bit_is_rejected() {
+        // RFC 1035 §4.1.1 regression: a reflected query (QR clear) must never
+        // parse as an answer — the codec itself guarantees this, not just the
+        // resolution path.
+        let mut query = build_query(0x1234, "example.com", 1).unwrap_or_default();
+        assert_ne!(query.len(), 0);
+        // Zero the flags entirely: QR clear, no bits — this is what a query
+        // looks like coming back off-path.
+        query[2] = 0;
+        query[3] = 0;
+        assert!(parse_response(&query, 0x1234).is_err());
+    }
+
+    #[test]
+    fn question_echo_mismatch_is_rejected() {
+        // RFC 5452-adjacent regression: even a matching id must not suffice when
+        // the question section echoes a different name or type.
+        let query = build_query(0x1234, "example.com", 1).unwrap_or_default();
+        let mut response = query.clone();
+        response[2] = 0x81;
+        response[3] = 0x80; // QR+RD+RA, rcode 0
+        assert!(validate_response_shape(&response, 0x1234, "example.com", 1).is_ok());
+        // Different question name than asked.
+        assert!(validate_response_shape(&response, 0x1234, "other.com", 1).is_err());
+        // Different question type than asked.
+        assert!(validate_response_shape(&response, 0x1234, "example.com", 28).is_err());
+        // Wrong id.
+        assert!(validate_response_shape(&response, 0x9999, "example.com", 1).is_err());
+    }
+
+    #[test]
+    fn query_ids_are_unpredictable() {
+        // RFC 5452 §6 regression: ids must not be a deterministic function of
+        // the query. Two consecutive draws differing is the minimal smoke test —
+        // the deterministic hash implementation ALWAYS produced equality here.
+        let first = random_id().unwrap_or(0);
+        let mut same_count = 0;
+        for _ in 0..100 {
+            if random_id().unwrap_or(0) == first {
+                same_count += 1;
+            }
+        }
+        assert!(same_count < 100, "deterministic id generator detected");
     }
 }

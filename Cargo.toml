@@ -43,6 +43,9 @@ bytes = "1"
 # ICU4X-backed UTS #46 (WHATWG configuration) — replaces hand-rolled partial
 # IDNA mapping per SPEC §7 approved-dependency policy.
 idna = "1"
+# Compiled-in Mozilla Public Suffix List — replaces the hardcoded suffix
+# approximation (which could never represent the real list's ~9000 rules).
+psl = "2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

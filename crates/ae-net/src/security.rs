@@ -771,14 +771,22 @@ pub fn parse_csp_source_list(value: &str) -> CspSourceList {
                     list.schemes.insert(lower.trim_end_matches(':').to_owned());
                 } else {
                     // host-source grammar: [scheme-part "://"] host-part [":" port-part] [path-part]
-                    let (scheme, rest) = match lower.split_once("://") {
-                        Some((sch, remainder)) => (Some(sch.to_owned()), remainder.to_owned()),
-                        None => (None, lower.clone()),
+                    // CSP3 §6.7.2.12: paths compare CASE-SENSITIVELY, while schemes
+                    // and hosts are case-insensitive — so only the part before the
+                    // first `/` may be lowercased. The previous implementation
+                    // lowercased the whole token, corrupting every mixed-case path.
+                    let original = token;
+                    let (scheme_part, rest_original) = match original.split_once("://") {
+                        Some((sch, remainder)) => {
+                            (Some(sch.to_ascii_lowercase()), remainder.to_owned())
+                        }
+                        None => (None, original.to_owned()),
                     };
-                    let (hostport, path) = match rest.split_once('/') {
+                    let (hostport_original, path) = match rest_original.split_once('/') {
                         Some((hp, p)) => (hp.to_owned(), format!("/{p}")),
-                        None => (rest.clone(), String::new()),
+                        None => (rest_original.clone(), String::new()),
                     };
+                    let hostport = hostport_original.to_ascii_lowercase();
                     let (hostpart, portpart) = match hostport.rsplit_once(':') {
                         Some((h, pp))
                             if !h.contains(']')
@@ -797,20 +805,30 @@ pub fn parse_csp_source_list(value: &str) -> CspSourceList {
                     } else {
                         hostpart.clone()
                     };
-                    let (port, any_port) = match portpart.as_deref() {
-                        Some("*") => (None, true),
-                        Some(digits) => (digits.parse::<u16>().ok(), false),
-                        None => (None, false),
-                    };
-                    list.hosts.push(CspHostSource {
-                        scheme,
-                        host,
-                        wildcard,
-                        any_host,
-                        port,
-                        any_port,
-                        path,
-                    });
+                    // CSP3: a port that does not fit the numeric port range can
+                    // never match any real URL — but it must NOT degrade into an
+                    // absent port (which would match default-port URLs). Such a
+                    // source expression is invalid and dropped entirely.
+                    let invalid_port = matches!(
+                        portpart.as_deref(),
+                        Some(digits) if digits != "*" && digits.parse::<u16>().is_err()
+                    );
+                    if !invalid_port {
+                        let (port, any_port) = match portpart.as_deref() {
+                            Some("*") => (None, true),
+                            Some(digits) => (digits.parse::<u16>().ok(), false),
+                            None => (None, false),
+                        };
+                        list.hosts.push(CspHostSource {
+                            scheme: scheme_part,
+                            host,
+                            wildcard,
+                            any_host,
+                            port,
+                            any_port,
+                            path,
+                        });
+                    }
                 }
             }
         }
@@ -882,10 +900,15 @@ pub fn csp_source_allows(
         return true;
     }
     list.hosts.iter().any(|source| {
-        let scheme_ok = source
-            .scheme
-            .as_deref()
-            .is_none_or(|scheme| csp_scheme_matches(scheme, &target.scheme));
+        // CSP3 §6.7.2.9: when the source expression has no scheme-part, the
+        // protected resource's origin scheme is used instead — a schemeless
+        // `example.com` on an https page does NOT authorize `http://example.com`,
+        // and `*` does not authorize custom schemes. Previously an absent source
+        // scheme matched everything unconditionally.
+        let scheme_ok = match source.scheme.as_deref() {
+            Some(scheme) => csp_scheme_matches(scheme, &target.scheme),
+            None => csp_scheme_matches(&origin.scheme, &target.scheme),
+        };
         scheme_ok
             && csp_host_matches(source, &target.host)
             && csp_port_matches(source, &target.scheme, target.port)
@@ -1198,5 +1221,66 @@ mod tests {
             &on443,
             "/a b/file.js"
         ));
+    }
+
+    #[test]
+    fn csp_schemeless_source_uses_protected_origin_scheme() {
+        // CSP3 §6.7.2.9 regression: absent source scheme used to match anything,
+        // so `example.com` on an https page authorized cleartext http loads.
+        let protected = SecurityOrigin::new("https", "app.example.com", None);
+        let list = parse_csp_source_list("example.com");
+        let http_target = SecurityOrigin::new("http", "example.com", None);
+        assert!(!csp_source_allows(&list, &protected, &http_target, "/"));
+        let https_target = SecurityOrigin::new("https", "example.com", None);
+        assert!(csp_source_allows(&list, &protected, &https_target, "/"));
+        // Upgrade tolerance still applies in the correct direction: an http
+        // protected page may load https subresources.
+        let http_page = SecurityOrigin::new("http", "app.example.com", None);
+        assert!(csp_source_allows(&list, &http_page, &https_target, "/"));
+    }
+
+    #[test]
+    fn csp_out_of_range_port_never_matches() {
+        // Regression: `:99999` overflowed u16 parsing and silently became an
+        // absent port, matching default-port URLs it must never authorize.
+        let protected = SecurityOrigin::new("https", "app.example.com", None);
+        let badport = parse_csp_source_list("example.com:99999");
+        let target = SecurityOrigin::new("https", "example.com", None);
+        assert!(!csp_source_allows(&badport, &protected, &target, "/"));
+        assert!(
+            badport.hosts.is_empty(),
+            "invalid-port source must be dropped"
+        );
+    }
+
+    #[test]
+    fn csp_paths_are_case_sensitive() {
+        // Regression: the whole token was lowercased, corrupting mixed-case paths.
+        let protected = SecurityOrigin::new("https", "app.example.com", None);
+        let list = parse_csp_source_list("example.com/CaseSensitive/");
+        let target = SecurityOrigin::new("https", "example.com", None);
+        assert!(csp_source_allows(
+            &list,
+            &protected,
+            &target,
+            "/CaseSensitive/x"
+        ));
+        assert!(!csp_source_allows(
+            &list,
+            &protected,
+            &target,
+            "/casesensitive/x"
+        ));
+    }
+
+    #[test]
+    fn csp_wildcard_host_does_not_authorize_custom_schemes() {
+        // `*` is schemeless — custom schemes must not match through it.
+        let protected = SecurityOrigin::new("https", "app.example.com", None);
+        let star = parse_csp_source_list("*");
+        let custom = SecurityOrigin::new("custom", "example.com", None);
+        assert!(!csp_source_allows(&star, &protected, &custom, "/"));
+        let https = SecurityOrigin::new("https", "anything.example", None);
+        assert!(csp_source_allows(&star, &protected, &https, "/"));
     }
 }

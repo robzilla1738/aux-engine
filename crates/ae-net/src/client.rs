@@ -399,6 +399,17 @@ impl HttpClient {
                         method: request.method.clone(),
                         uri: url.serialize(true),
                         vary_key,
+                        date_unix: response
+                            .headers
+                            .get("date")
+                            .and_then(|v| v.as_str())
+                            .and_then(crate::cache::parse_http_date),
+                        age_secs: response
+                            .headers
+                            .get("age")
+                            .and_then(|v| v.as_str())
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0),
                     },
                 );
             }
@@ -480,7 +491,8 @@ impl HttpClient {
                     now,
                 )
             {
-                self.cookies.store(cookie, Some(partition_key.clone()), now);
+                self.cookies
+                    .store(cookie, Some(partition_key.clone()), now, secure);
             }
         }
     }

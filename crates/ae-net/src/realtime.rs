@@ -349,10 +349,12 @@ impl SseParser {
             .map_or((line, ""), |(f, v)| (f, v.strip_prefix(' ').unwrap_or(v)));
         match field {
             "data" => {
-                if !self.data.is_empty() {
-                    self.data.push('\n');
-                }
+                // HTML §9.2.8 process-field: "append the field value to the data
+                // buffer, then append a single U+000A LINE FEED" — EVERY data
+                // line, including empty ones. Joining conditionally on non-empty
+                // content collapsed leading empty data lines out of existence.
                 self.data.push_str(value);
+                self.data.push('\n');
             }
             "event" => value.clone_into(&mut self.event_type),
             "id" => {
@@ -377,8 +379,14 @@ impl SseParser {
             self.event_type.clear();
             return None;
         }
+        // HTML §9.2.8 dispatch step 3: "If the data buffer's last character is a
+        // U+000A LINE FEED character, then remove the last character."
+        let mut data = std::mem::take(&mut self.data);
+        if data.ends_with('\n') {
+            data.pop();
+        }
         let event = SseEvent {
-            data: std::mem::take(&mut self.data),
+            data,
             event_type: if self.event_type.is_empty() {
                 "message".to_owned()
             } else {

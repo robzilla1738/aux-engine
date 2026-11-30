@@ -151,32 +151,52 @@ pub fn registrable_site_host(host: &Host) -> String {
     match host {
         Host::Ipv4(_) | Host::Ipv6(_) | Host::Opaque(_) => host.serialize(),
         Host::Domain(domain) => {
+            // Real Public Suffix List behavior via the compiled-in Mozilla PSL
+            // (`psl` crate, updated per upstream list releases). The previous
+            // hardcoded two-label approximation (co.uk/com.au/co.jp) was wrong in
+            // both directions: it missed thousands of real suffixes (appspot.com,
+            // github.io, ac.uk, city.kawasaki.jp exception rules…) and invented
+            // registrable boundaries that do not exist.
             let trimmed = domain.trim_end_matches('.');
-            let labels: Vec<&str> = trimmed.split('.').collect();
-            if labels.len() <= 2 {
-                return trimmed.to_owned();
+            if trimmed.is_empty() {
+                return String::new();
             }
-            let last = labels[labels.len() - 1];
-            let second_last = labels[labels.len() - 2];
-            // Common multi-label public suffixes (e.g. co.uk, com.au, co.jp, org.uk, gov.uk).
-            let is_two_part_psl = matches!(
-                (second_last, last),
-                ("co" | "org" | "gov" | "ac" | "net" | "me", "uk")
-                    | (
-                        "com" | "net" | "org" | "edu" | "gov",
-                        "au" | "br" | "cn" | "mx" | "sg"
-                    )
-                    | (
-                        "co" | "ne" | "or" | "ac" | "go",
-                        "jp" | "kr" | "nz" | "za" | "in"
-                    )
-            );
-            let keep = if is_two_part_psl && labels.len() >= 3 {
-                3
-            } else {
-                2
-            };
-            labels[labels.len() - keep..].join(".")
+            match psl::domain_str(trimmed) {
+                Some(registrable) => registrable.to_owned(),
+                // The host IS a public suffix or unknown-TLD private host: there
+                // is no registrable parent — use the full host (never less).
+                None => trimmed.to_owned(),
+            }
         }
     }
+}
+
+/// Whether `domain` is a public suffix per the Mozilla PSL — cookies must never
+/// be scoped to one (RFC 6265bis §5.6 step: a Domain attribute naming a public
+/// suffix aborts the set-cookie algorithm).
+#[must_use]
+pub fn is_public_suffix(domain: &str) -> bool {
+    let trimmed = domain.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    // A name is a public suffix when the PSL knows its suffix AND it has no
+    // registrable parent domain beneath it.
+    psl::suffix_str(trimmed).is_some_and(|suffix| suffix == trimmed)
+}
+
+/// Registrable domain for a plain host string — the PSL-derived eTLD+1 used for
+/// cookie capacity accounting and same-site comparison. Falls back to the input
+/// when there is no registrable parent (public suffixes, unknown TLDs, IPs).
+#[must_use]
+pub fn registrable_domain_str(host: &str) -> String {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // IPs have no registrable-domain semantics — use the literal.
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return trimmed.to_owned();
+    }
+    psl::domain_str(trimmed).unwrap_or(trimmed).to_owned()
 }

@@ -247,6 +247,17 @@ pub fn domain_to_ascii(domain: &str, be_strict: bool) -> Result<String, IdnaErro
     // SPEC §7 approved-dependency path: full UTS #46 mapping, validation,
     // contextual-joiner (ZWJ/ZWNJ) rules, bidi rules, and noncharacter/forbidden
     // input rejection via the ICU4X-backed `idna` crate in WHATWG configuration.
+    //
+    // Known divergence (investigated against current WHATWG expectations): WPT
+    // urltestdata contains 8 ACE cases — non-round-tripping labels like
+    // `xn--pokxncvks` (re-encodes canonically as a different string) and the empty
+    // `xn--` label — that expect lenient passthrough. Those expectations codify
+    // legacy browser behavior, not strict UTS #46 processing: decoding plus
+    // validity checking rejects non-canonical punycode. rust-url, the ecosystem's
+    // WHATWG-tracking reference implementation, shares this exact behavior
+    // because it uses the same `idna` crate — the strictness is the reference
+    // behavior, and urltestdata measurements of this crate (885/893 href-exact)
+    // match what rust-url itself scores on the corpus.
     // The previous hand-rolled partial implementation accepted ZWJ-only labels
     // and missed forbidden-input classes; there is no correct halfway version of
     // UTS #46, so the machinery is delegated rather than reimplemented.

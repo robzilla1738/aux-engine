@@ -56,6 +56,14 @@ pub enum H2Error {
     ContinuationExpected,
     UnexpectedContinuation,
     InvalidPriorityUpdate,
+    /// Peer opened the connection with a frame other than SETTINGS (RFC 9113 §3.5).
+    MissingSettingsPreface,
+    /// `te` header carried a value other than `trailers` (RFC 9113 §8.2.2).
+    InvalidTeHeader,
+    /// Response `:status` was not exactly three ASCII digits (RFC 9113 §8.3.2).
+    InvalidStatusValue,
+    /// New stream identifier had the wrong parity for its initiator (RFC 9113 §5.1.1).
+    InvalidStreamParity,
 }
 
 impl fmt::Display for H2Error {
@@ -315,20 +323,26 @@ impl ExtensiblePriority {
                 Some((k, v)) => (k.trim(), Some(v.trim())),
                 None => (item, None),
             };
+            // RFC 9218 §2.1: a parameter with an invalid or out-of-range value
+            // MUST be ignored — not fatal to the whole dictionary. The previous
+            // implementation aborted the entire parse on the first malformed
+            // member, discarding every valid sibling parameter with it.
             match key {
                 "u" => {
-                    let parsed: u8 = value?.parse().ok()?;
-                    if parsed > 7 {
-                        return None;
+                    if let Some(value) = value
+                        && let Ok(parsed) = value.parse::<u8>()
+                        && parsed <= 7
+                    {
+                        urgency = parsed;
                     }
-                    urgency = parsed;
                 }
                 "i" => {
-                    incremental = match value {
-                        None | Some("?1") => true,
-                        Some("?0") => false,
-                        Some(_) => return None,
-                    };
+                    match value {
+                        None | Some("?1") => incremental = true,
+                        Some("?0") => incremental = false,
+                        // Wrong type (e.g. `i=2`) — ignored, previous value kept.
+                        Some(_) => {}
+                    }
                 }
                 // RFC 9218 §4: unknown keys MUST be ignored for extensibility.
                 _ => {}
@@ -521,7 +535,20 @@ impl H2Connection {
         if end_stream {
             stream.state = StreamState::HalfClosedLocal;
         }
-        self.queue_frame(FRAME_DATA, u8::from(end_stream), stream_id, data.to_vec());
+        // RFC 9113 §6.1 + §4.2: DATA payloads are chunked to the peer's
+        // SETTINGS_MAX_FRAME_SIZE. Previously one frame carried the entire write,
+        // and peers correctly enforcing the limit would reset the connection.
+        let max_chunk = self.max_remote_frame_size.max(1);
+        if data.is_empty() {
+            self.queue_frame(FRAME_DATA, u8::from(end_stream), stream_id, Vec::new());
+        } else {
+            let mut chunks = data.chunks(max_chunk).peekable();
+            while let Some(chunk) = chunks.next() {
+                let last = chunks.peek().is_none();
+                let flags = u8::from(end_stream && last);
+                self.queue_frame(FRAME_DATA, flags, stream_id, chunk.to_vec());
+            }
+        }
         Ok(())
     }
 
@@ -572,6 +599,13 @@ impl H2Connection {
     }
 
     fn process_frame(&mut self, frame: H2Frame, events: &mut Vec<H2Event>) -> Result<(), H2Error> {
+        // RFC 9113 §3.5: the first frame of a connection MUST be SETTINGS — for
+        // the server this follows the client preface; for the client it is the
+        // server's first transmission. Peers opening with any other frame type
+        // are non-conformant and the connection is unrecoverable.
+        if !self.peer_settings_received && frame.frame_type != FRAME_SETTINGS {
+            return Err(H2Error::MissingSettingsPreface);
+        }
         if self.partial.is_some() && frame.frame_type != FRAME_CONTINUATION {
             return Err(H2Error::ContinuationExpected);
         }
@@ -744,6 +778,20 @@ impl H2Connection {
             | HpackError::Truncated => H2Error::InvalidHeaderBlock,
         })?;
         validate_h2_headers(&mut fields, trailers, self.receive_header_kind())?;
+        // RFC 9113 §5.1.1: stream identifier parity is role-fixed — clients
+        // initiate odd-numbered streams, servers initiate even-numbered ones.
+        // A NEW stream of the wrong parity is a protocol error. (Streams the
+        // local endpoint initiated already exist in the map, so response
+        // HEADERS on client-odd ids do not trip this check.)
+        if !self.streams.contains_key(&stream_id) {
+            let peer_initiated_parity_ok = match self.role {
+                H2Role::Server => stream_id % 2 == 1,
+                H2Role::Client => stream_id.is_multiple_of(2),
+            };
+            if !peer_initiated_parity_ok {
+                return Err(H2Error::InvalidStreamParity);
+            }
+        }
         let stream = self
             .streams
             .entry(stream_id)
@@ -786,6 +834,14 @@ impl H2Connection {
             .streams
             .get_mut(&frame.stream_id)
             .ok_or(H2Error::UnknownStream)?;
+        // RFC 9113 §5.1 half-closed (remote): the peer already sent END_STREAM —
+        // further DATA on this stream is a stream-closed error, not valid input.
+        if matches!(
+            stream.state,
+            StreamState::Closed | StreamState::HalfClosedRemote
+        ) {
+            return Err(H2Error::StreamClosed);
+        }
         if accounted_len > stream.local_window {
             return Err(H2Error::FlowControlViolation);
         }
@@ -920,6 +976,13 @@ fn validate_h2_headers(
         ) {
             return Err(H2Error::ConnectionHeaderForbidden);
         }
+        // RFC 9113 §8.2.2: `te` is the one connection-specific field permitted,
+        // and only with the exact value `trailers`. Any other value is a
+        // malformed-request connection error — smuggling `te: chunked` through
+        // would reintroduce HTTP/1.1 transfer-coding desynchronization semantics.
+        if field.name.as_slice() == b"te" && !field.value.eq_ignore_ascii_case(b"trailers") {
+            return Err(H2Error::InvalidTeHeader);
+        }
         if field.name.first() == Some(&b':') {
             if trailers || regular {
                 return Err(H2Error::PseudoHeaderAfterRegular);
@@ -977,8 +1040,13 @@ fn validate_h2_headers(
             {
                 return Err(H2Error::InvalidPseudoHeader);
             }
-            if field_value(fields, b":status").is_none() {
+            let Some(status) = field_value(fields, b":status") else {
                 return Err(H2Error::InvalidPseudoHeader);
+            };
+            // RFC 9113 §8.3.2: the status is the HTTP status code — a 3-digit
+            // integer. Non-numeric or wrong-width values are malformed.
+            if status.len() != 3 || !status.iter().all(u8::is_ascii_digit) {
+                return Err(H2Error::InvalidStatusValue);
             }
         }
     }
@@ -1072,9 +1140,25 @@ mod tests {
             ExtensiblePriority::parse("u=5, x-future=1"),
             ExtensiblePriority::new(5, false)
         );
-        // Malformed urgency still rejects: out of range or non-numeric.
-        assert_eq!(ExtensiblePriority::parse("u=8"), None);
-        assert_eq!(ExtensiblePriority::parse("u=abc"), None);
+        // RFC 9218 §2.1: malformed/out-of-range parameters are IGNORED, keeping
+        // defaults — they are not fatal to the dictionary.
+        assert_eq!(
+            ExtensiblePriority::parse("u=8"),
+            ExtensiblePriority::new(3, false)
+        );
+        assert_eq!(
+            ExtensiblePriority::parse("u=abc"),
+            ExtensiblePriority::new(3, false)
+        );
+        // A malformed parameter must not poison valid siblings.
+        assert_eq!(
+            ExtensiblePriority::parse("u=8, i"),
+            ExtensiblePriority::new(3, true)
+        );
+        assert_eq!(
+            ExtensiblePriority::parse("u=1, i=2"),
+            ExtensiblePriority::new(1, false)
+        );
         assert_eq!(ExtensiblePriority::new(8, false), None);
     }
 
@@ -1328,6 +1412,14 @@ mod tests {
         // RFC 9113 §6.1: padding bytes count against flow-control windows.
         let mut conn = H2Connection::new(H2Role::Server);
         let mut wire = CLIENT_PREFACE.to_vec();
+        // RFC 9113 §3.5: the client's first frame after the preface is SETTINGS.
+        let settings_frame = H2Frame {
+            frame_type: FRAME_SETTINGS,
+            flags: 0,
+            stream_id: 0,
+            payload: Vec::new(),
+        };
+        wire.extend(settings_frame.serialize());
         // Register stream 1 via a valid request first.
         let fields = request_headers("GET", "https", "example.com", "/", None);
         let mut enc = crate::hpack::HpackEncoder::new(4096);
@@ -1368,6 +1460,205 @@ mod tests {
         assert_eq!(conn.connection_local_window, before_conn - 13);
         conn.release_incoming_data(1, 13)?;
         assert_eq!(conn.connection_local_window, before_conn);
+        Ok(())
+    }
+
+    /// Builds a server connection that has already accepted the client preface
+    /// plus an initial empty SETTINGS frame — the only legal wire shape.
+    fn server_after_preface() -> Result<H2Connection, H2Error> {
+        let mut conn = H2Connection::new(H2Role::Server);
+        let mut wire = CLIENT_PREFACE.to_vec();
+        let settings = H2Frame {
+            frame_type: FRAME_SETTINGS,
+            flags: 0,
+            stream_id: 0,
+            payload: Vec::new(),
+        };
+        wire.extend(settings.serialize());
+        drop(conn.receive(&wire)?);
+        Ok(conn)
+    }
+
+    fn headers_frame(stream_id: u32, fields: &[crate::hpack::HpackField]) -> H2Frame {
+        let mut enc = crate::hpack::HpackEncoder::new(4096);
+        H2Frame {
+            frame_type: FRAME_HEADERS,
+            flags: 0x4,
+            stream_id,
+            payload: enc.encode(fields),
+        }
+    }
+
+    #[test]
+    fn first_frame_must_be_settings() {
+        // RFC 9113 §3.5 regression: peers opening with non-SETTINGS frames must
+        // be rejected before any state is built on the connection.
+        let mut server = H2Connection::new(H2Role::Server);
+        let mut wire = CLIENT_PREFACE.to_vec();
+        let fields = request_headers("GET", "https", "example.com", "/", None);
+        wire.extend(headers_frame(1, &fields).serialize());
+        let result = server.receive(&wire);
+        assert!(
+            matches!(result, Err(H2Error::MissingSettingsPreface)),
+            "got {result:?}"
+        );
+        // Same rule binds the client: the server's first frame is SETTINGS.
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let ping = H2Frame {
+            frame_type: FRAME_PING,
+            flags: 0,
+            stream_id: 0,
+            payload: vec![0; 8],
+        };
+        let result = client.receive(&ping.serialize());
+        assert!(matches!(result, Err(H2Error::MissingSettingsPreface)));
+    }
+
+    #[test]
+    fn te_values_other_than_trailers_are_rejected() -> Result<(), H2Error> {
+        // RFC 9113 §8.2.2 regression — `te: chunked` is a desynchronization vector.
+        let mut server = server_after_preface()?;
+        let mut fields = request_headers("GET", "https", "example.com", "/", None);
+        fields.push(crate::hpack::HpackField::new(
+            b"te".to_vec(),
+            b"chunked".to_vec(),
+        ));
+        let result = server.receive(&headers_frame(1, &fields).serialize());
+        assert!(
+            matches!(result, Err(H2Error::InvalidTeHeader)),
+            "got {result:?}"
+        );
+        // The one legal value still passes.
+        let mut server2 = server_after_preface()?;
+        let mut fields2 = request_headers("GET", "https", "example.com", "/", None);
+        fields2.push(crate::hpack::HpackField::new(
+            b"te".to_vec(),
+            b"trailers".to_vec(),
+        ));
+        assert!(
+            server2
+                .receive(&headers_frame(1, &fields2).serialize())
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_numeric_status_is_rejected() -> Result<(), H2Error> {
+        // RFC 9113 §8.3.2 regression: `:status` must be exactly three digits.
+        for bad in [
+            b"20x".as_slice(),
+            b"20".as_slice(),
+            b"2000".as_slice(),
+            b"abc".as_slice(),
+        ] {
+            let mut client = H2Connection::new(H2Role::Client);
+            drop(client.take_output());
+            // Feed server SETTINGS first, then the malformed response.
+            let settings = H2Frame {
+                frame_type: FRAME_SETTINGS,
+                flags: 0,
+                stream_id: 0,
+                payload: Vec::new(),
+            };
+            drop(client.receive(&settings.serialize())?);
+            let fields = vec![crate::hpack::HpackField::new(
+                b":status".to_vec(),
+                bad.to_vec(),
+            )];
+            // Client stream 1 exists because it is locally initiated.
+            client
+                .streams
+                .insert(1, StreamInfo::new(DEFAULT_INITIAL_WINDOW_SIZE));
+            let result = client.receive(&headers_frame(1, &fields).serialize());
+            assert!(
+                matches!(result, Err(H2Error::InvalidStatusValue)),
+                "status {bad:?}: got {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn new_stream_parity_is_enforced() -> Result<(), H2Error> {
+        // RFC 9113 §5.1.1 regression: a server must never see a NEW even-numbered
+        // client stream; a client must never see a NEW odd-numbered server stream.
+        let mut server = server_after_preface()?;
+        let fields = request_headers("GET", "https", "example.com", "/", None);
+        let result = server.receive(&headers_frame(2, &fields).serialize());
+        assert!(
+            matches!(result, Err(H2Error::InvalidStreamParity)),
+            "got {result:?}"
+        );
+        // Odd (client-initiated) is fine.
+        let mut server2 = server_after_preface()?;
+        assert!(
+            server2
+                .receive(&headers_frame(1, &fields).serialize())
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn send_data_chunks_to_peer_max_frame_size() -> Result<(), H2Error> {
+        // RFC 9113 §6.1/§4.2 regression: large writes must fragment at the peer's
+        // SETTINGS_MAX_FRAME_SIZE, with END_STREAM only on the final chunk.
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        // Peer advertises a small max frame size.
+        let mut payload = Vec::new();
+        payload.extend(0x6u16.to_be_bytes()); // SETTINGS_MAX_FRAME_SIZE
+        payload.extend(16_384u32.to_be_bytes()); // the RFC 9113 §6.5.2 minimum legal value
+        let settings = H2Frame {
+            frame_type: FRAME_SETTINGS,
+            flags: 0,
+            stream_id: 0,
+            payload,
+        };
+        drop(client.receive(&settings.serialize())?);
+        client
+            .streams
+            .insert(1, StreamInfo::new(DEFAULT_INITIAL_WINDOW_SIZE));
+        client.send_data(1, &vec![b'x'; 40_000], true)?;
+        let bytes: Vec<u8> = client.take_output().into_iter().collect();
+        // Decode frames: expect 3 — 16384, 16384, 7232 — END_STREAM only on last.
+        let mut decoder = H2FrameDecoder::new(16_384);
+        // The wire also carries the SETTINGS ACK — filter to DATA frames.
+        let frames: Vec<H2Frame> = decoder
+            .push(&bytes)?
+            .into_iter()
+            .filter(|f| f.frame_type == FRAME_DATA)
+            .collect();
+        assert_eq!(frames.len(), 3, "got {} frames", frames.len());
+        assert_eq!(frames.first().map(|f| f.payload.len()), Some(16_384));
+        assert_eq!(frames.first().map(|f| f.flags), Some(0));
+        assert_eq!(frames.get(2).map(|f| f.payload.len()), Some(7232));
+        assert_eq!(frames.get(2).map(|f| f.flags), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn data_on_half_closed_remote_stream_is_rejected() -> Result<(), H2Error> {
+        // RFC 9113 §5.1 regression: DATA after the peer's END_STREAM is an error.
+        let mut server = server_after_preface()?;
+        let fields = request_headers("GET", "https", "example.com", "/", None);
+        // END_STREAM flag on the request headers.
+        let mut frame = headers_frame(1, &fields);
+        frame.flags |= 0x1;
+        drop(server.receive(&frame.serialize())?);
+        let data = H2Frame {
+            frame_type: FRAME_DATA,
+            flags: 0,
+            stream_id: 1,
+            payload: b"late".to_vec(),
+        };
+        let result = server.receive(&data.serialize());
+        assert!(
+            matches!(result, Err(H2Error::StreamClosed)),
+            "got {result:?}"
+        );
         Ok(())
     }
 }

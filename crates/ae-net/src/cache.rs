@@ -31,6 +31,44 @@ pub struct CacheEntry {
     pub uri: String,
     /// Vary-selected request header values keyed by header name.
     pub vary_key: Vec<(String, String)>,
+    /// `Date` header value at receipt (Unix seconds), for age calculation.
+    pub date_unix: Option<u64>,
+    /// `Age` header value at receipt (seconds), for age calculation.
+    pub age_secs: u64,
+}
+
+impl CacheEntry {
+    /// RFC 9111 §4.2.3 current-age calculation: corrected initial age plus
+    /// resident time. Using `now - stored_at` alone undercounts age for
+    /// responses that spent time in upstream/shared caches or in transit.
+    ///
+    /// `request_time`/`response_time` collapse to `stored_at` here (same-hop
+    /// delay is not separately tracked), so `response_delay` is zero and the
+    /// corrected initial age is `max(apparent_age, age_value)`.
+    #[must_use]
+    pub fn current_age(&self, now_unix: u64) -> u64 {
+        let apparent_age = self
+            .date_unix
+            .map_or(0, |date| self.stored_at_unix.saturating_sub(date));
+        let corrected_initial_age = apparent_age.max(self.age_secs);
+        let resident_time = now_unix.saturating_sub(self.stored_at_unix);
+        corrected_initial_age.saturating_add(resident_time)
+    }
+
+    /// RFC 9111 §4.3 conditional revalidation headers derived from stored
+    /// validators: `ETag` → `If-None-Match`, `Last-Modified` →
+    /// `If-Modified-Since` (ETag preferred when both exist).
+    /// Spec: RFC 9110 §13.1.1/§13.1.3, RFC 9111 §4.3.1.
+    #[must_use]
+    pub fn revalidation_headers(&self) -> Vec<(String, String)> {
+        if let Some(etag) = self.headers.get("etag").and_then(|v| v.as_str()) {
+            return vec![("if-none-match".to_owned(), etag.to_owned())];
+        }
+        if let Some(lm) = self.headers.get("last-modified").and_then(|v| v.as_str()) {
+            return vec![("if-modified-since".to_owned(), lm.to_owned())];
+        }
+        Vec::new()
+    }
 }
 
 /// Cache policy decision for a request.
@@ -178,15 +216,20 @@ fn header_text<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
 pub fn freshness_lifetime(headers: &Headers, status: u16, now_unix: u64) -> u64 {
     let cc = header_text(headers, "cache-control").map(str::to_ascii_lowercase);
     if let Some(cc) = cc.as_deref() {
-        for directive in cc.split(',') {
-            let directive = directive.trim();
-            if let Some(value) = directive
-                .strip_prefix("s-maxage=")
-                .or_else(|| directive.strip_prefix("max-age="))
-                && let Ok(secs) = value.trim_matches('"').parse::<u64>()
-            {
-                return secs;
+        // RFC 9111 §5.2.2.10: s-maxage overrides max-age and Expires. Scanning
+        // directive order and returning the first max-age match inverted that
+        // precedence whenever max-age was serialized first.
+        let mut max_age = None;
+        let mut s_maxage = None;
+        for directive in cc.split(',').map(str::trim) {
+            if let Some(value) = directive.strip_prefix("s-maxage=") {
+                s_maxage = value.trim_matches('"').parse::<u64>().ok().or(s_maxage);
+            } else if let Some(value) = directive.strip_prefix("max-age=") {
+                max_age = value.trim_matches('"').parse::<u64>().ok().or(max_age);
             }
+        }
+        if let Some(secs) = s_maxage.or(max_age) {
+            return secs;
         }
     }
     if let (Some(expires), Some(date)) = (
@@ -300,28 +343,39 @@ impl HttpCache {
         let Some(variants) = self.entries.get(&key) else {
             return (CacheDecision::Miss, None);
         };
-        let entry = variants
-            .iter()
-            .find(|entry| match header_text(&entry.headers, "vary") {
-                None => true,
-                Some(vary) => vary
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .all(|name| {
-                        entry
-                            .vary_key
-                            .iter()
-                            .find(|(n, _)| n == name)
-                            .is_some_and(|(_, v)| {
-                                request_headers
-                                    .get(name)
-                                    .and_then(|hv| hv.as_str())
-                                    .unwrap_or_default()
-                                    == v
-                            })
-                    }),
-            });
+        // RFC 9111 §4.1 secondary key matching: selecting header field names are
+        // case-insensitive and MUST be normalized before comparison (previously the
+        // stored key was lowercased but the Vary name was not, so mixed-case Vary
+        // never matched). A `*` member NEVER matches — such responses are stored
+        // but not reusable (previously `*` matched trivially, letting unmatchable
+        // responses leak to arbitrary requests).
+        let entry = variants.iter().find(|entry| {
+            let Some(vary) = header_text(&entry.headers, "vary") else {
+                return true;
+            };
+            let names: Vec<String> = vary
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            if names.iter().any(|n| n == "*") {
+                return false;
+            }
+            names.iter().all(|name| {
+                entry
+                    .vary_key
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .is_some_and(|(_, v)| {
+                        request_headers
+                            .get(name)
+                            .and_then(|hv| hv.as_str())
+                            .unwrap_or_default()
+                            == v
+                    })
+            })
+        });
         let Some(entry) = entry else {
             return (CacheDecision::Miss, None);
         };
@@ -344,7 +398,7 @@ impl HttpCache {
         if directives.contains(&"no-cache") {
             return (CacheDecision::Revalidate, Some(entry));
         }
-        let age = now_unix.saturating_sub(entry.stored_at_unix);
+        let age = entry.current_age(now_unix);
         let mut lifetime = entry.freshness_lifetime_secs;
         for directive in &directives {
             if let Some(value) = directive.strip_prefix("max-age=")
@@ -353,8 +407,28 @@ impl HttpCache {
                 lifetime = lifetime.min(secs);
             }
         }
-        if directives.iter().any(|d| d.starts_with("max-stale")) {
-            // max-stale relaxes freshness: stale responses may be served.
+        // RFC 9111 §5.2.1.7 only-if-cached: the client accepts ONLY a cached
+        // response — no network forward, no revalidation. Serve the matching
+        // entry as-is regardless of freshness state.
+        if directives.contains(&"only-if-cached") {
+            return (CacheDecision::Fresh, Some(entry));
+        }
+        // RFC 9111 §5.2.1.2 max-stale: a VALUE bounds acceptable staleness —
+        // staleness = age - freshness_lifetime; responses staler than the bound
+        // must be revalidated. Bare max-stale (no value) accepts any staleness.
+        // Previously the presence of any max-stale token relaxed freshness
+        // without limit, so `max-stale=5` served responses 90 seconds stale.
+        if let Some(bare_or_bounded) = directives.iter().find(|d| d.starts_with("max-stale")) {
+            if let Some(value) = bare_or_bounded.strip_prefix("max-stale=")
+                && let Ok(bound) = value.trim_matches('"').parse::<u64>()
+            {
+                let staleness = age.saturating_sub(lifetime);
+                return if staleness <= bound {
+                    (CacheDecision::Fresh, Some(entry))
+                } else {
+                    (CacheDecision::Revalidate, Some(entry))
+                };
+            }
             return (CacheDecision::Fresh, Some(entry));
         }
         if let Some(min_fresh) = directives
@@ -502,6 +576,8 @@ mod tests {
             method: "GET".to_owned(),
             uri: "https://example.com/x".to_owned(),
             vary_key: Vec::new(),
+            date_unix: None,
+            age_secs: 0,
         };
         cache.store(&partition()?, entry);
         let req = Headers::new();
@@ -547,6 +623,8 @@ mod tests {
             method: "GET".to_owned(),
             uri: uri.to_owned(),
             vary_key,
+            date_unix: None,
+            age_secs: 0,
         })
     }
 
@@ -677,5 +755,169 @@ mod tests {
             CacheDecision::Fresh
         ));
         Ok(())
+    }
+
+    fn custom_entry(
+        headers: Headers,
+        uri: &str,
+        stored_at: u64,
+        lifetime: u64,
+        vary_key: Vec<(String, String)>,
+    ) -> CacheEntry {
+        CacheEntry {
+            status: 200,
+            headers,
+            body: b"body".to_vec(),
+            stored_at_unix: stored_at,
+            freshness_lifetime_secs: lifetime,
+            method: "GET".into(),
+            uri: uri.into(),
+            vary_key,
+            date_unix: None,
+            age_secs: 0,
+        }
+    }
+
+    #[test]
+    fn vary_star_never_matches_any_request() -> TestResult<()> {
+        // RFC 9111 §4.1: `Vary: *` stored responses are never reusable.
+        let pa = partition()?;
+        let mut headers = Headers::new();
+        headers
+            .append_str("cache-control", "max-age=500")
+            .map_err(|e| format!("{e:?}"))?;
+        headers
+            .append_str("vary", "*")
+            .map_err(|e| format!("{e:?}"))?;
+        let key = HttpCache::vary_key_for(&headers, &Headers::new());
+        let mut cache = HttpCache::default();
+        cache.store(
+            &pa,
+            custom_entry(headers, "https://a.example/x", 1000, 500, key),
+        );
+        let (decision, _) = cache.lookup(&pa, "GET", "https://a.example/x", &Headers::new(), 1001);
+        assert_eq!(decision, CacheDecision::Miss, "Vary:* must never match");
+        Ok(())
+    }
+
+    #[test]
+    fn vary_names_are_case_insensitive_in_both_directions() -> TestResult<()> {
+        // Regression: mixed-case `Vary: Accept-Encoding` previously never matched
+        // because only the stored key was lowercased.
+        let pa = partition()?;
+        let mut headers = Headers::new();
+        headers
+            .append_str("cache-control", "max-age=500")
+            .map_err(|e| format!("{e:?}"))?;
+        headers
+            .append_str("vary", "Accept-Encoding")
+            .map_err(|e| format!("{e:?}"))?;
+        let mut req = Headers::new();
+        req.append_str("accept-encoding", "gzip")
+            .map_err(|e| format!("{e:?}"))?;
+        let key = HttpCache::vary_key_for(&headers, &req);
+        let mut cache = HttpCache::default();
+        cache.store(
+            &pa,
+            custom_entry(headers, "https://a.example/v", 1000, 500, key),
+        );
+        let (decision, _) = cache.lookup(&pa, "GET", "https://a.example/v", &req, 1001);
+        assert_eq!(decision, CacheDecision::Fresh, "mixed-case Vary must match");
+        Ok(())
+    }
+
+    #[test]
+    fn s_maxage_overrides_max_age_regardless_of_order() -> TestResult<()> {
+        // RFC 9111 §5.2.2.10 — regression: directive iteration order used to win.
+        for cc in ["max-age=10, s-maxage=60", "s-maxage=60, max-age=10"] {
+            let mut headers = Headers::new();
+            headers
+                .append_str("cache-control", cc)
+                .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(freshness_lifetime(&headers, 200, 0), 60, "{cc}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn max_stale_is_bounded_by_its_value() -> TestResult<()> {
+        // Regression: any max-stale token used to relax freshness without limit.
+        let pa = partition()?;
+        let mut headers = Headers::new();
+        headers
+            .append_str("cache-control", "max-age=10")
+            .map_err(|e| format!("{e:?}"))?;
+        let mut cache = HttpCache::default();
+        cache.store(
+            &pa,
+            custom_entry(headers, "https://a.example/s", 1000, 10, vec![]),
+        );
+        let mut req = Headers::new();
+        req.append_str("cache-control", "max-stale=5")
+            .map_err(|e| format!("{e:?}"))?;
+        // 90 seconds stale exceeds the 5-second bound.
+        let (decision, _) = cache.lookup(&pa, "GET", "https://a.example/s", &req, 1100);
+        assert_eq!(decision, CacheDecision::Revalidate);
+        // 3 seconds stale is within the bound.
+        let (decision, _) = cache.lookup(&pa, "GET", "https://a.example/s", &req, 1013);
+        assert_eq!(decision, CacheDecision::Fresh);
+        // Bare max-stale accepts any staleness.
+        let mut req2 = Headers::new();
+        req2.append_str("cache-control", "max-stale")
+            .map_err(|e| format!("{e:?}"))?;
+        let (decision, _) = cache.lookup(&pa, "GET", "https://a.example/s", &req2, 1100);
+        assert_eq!(decision, CacheDecision::Fresh);
+        Ok(())
+    }
+
+    #[test]
+    fn only_if_cached_serves_without_revalidation() -> TestResult<()> {
+        // RFC 9111 §5.2.1.7 — even a stale entry is served; no network forward.
+        let pa = partition()?;
+        let mut headers = Headers::new();
+        headers
+            .append_str("cache-control", "max-age=10")
+            .map_err(|e| format!("{e:?}"))?;
+        let mut cache = HttpCache::default();
+        cache.store(
+            &pa,
+            custom_entry(headers, "https://a.example/o", 1000, 10, vec![]),
+        );
+        let mut req = Headers::new();
+        req.append_str("cache-control", "only-if-cached")
+            .map_err(|e| format!("{e:?}"))?;
+        let (decision, _) = cache.lookup(&pa, "GET", "https://a.example/o", &req, 9999);
+        assert_eq!(decision, CacheDecision::Fresh);
+        Ok(())
+    }
+
+    #[test]
+    fn current_age_uses_date_and_age_headers() {
+        // RFC 9111 §4.2.3 — regression: resident time alone undercounted age.
+        let mut headers = Headers::new();
+        drop(headers.append_str("cache-control", "max-age=100"));
+        drop(headers.append_str("age", "40"));
+        let mut e = custom_entry(headers, "https://a.example/age", 1000, 100, vec![]);
+        e.age_secs = 40;
+        // Age header contributes 40 seconds of initial age even at receipt instant.
+        assert_eq!(e.current_age(1000), 40);
+        assert_eq!(e.current_age(1010), 50);
+    }
+
+    #[test]
+    fn revalidation_headers_prefer_etag_then_last_modified() {
+        // RFC 9111 §4.3.1 conditional revalidation construction.
+        let mut headers = Headers::new();
+        drop(headers.append_str("etag", "\"abc\""));
+        drop(headers.append_str("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"));
+        let e = custom_entry(headers, "https://a.example/r", 1000, 100, vec![]);
+        assert_eq!(
+            e.revalidation_headers(),
+            vec![("if-none-match".to_owned(), "\"abc\"".to_owned())]
+        );
+        let mut headers2 = Headers::new();
+        drop(headers2.append_str("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"));
+        let e2 = custom_entry(headers2, "https://a.example/r2", 1000, 100, vec![]);
+        assert_eq!(e2.revalidation_headers().len(), 1);
     }
 }

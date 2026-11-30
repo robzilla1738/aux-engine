@@ -1214,6 +1214,19 @@ impl ParserCtx<'_> {
 
     /// Spec: WHATWG URL §4.3 — opaque path state.
     fn step_opaque_path(&mut self, c: Option<char>) -> StepAction {
+        // WHATWG URL §4.3 opaque-path trailing-space rule: a SPACE immediately
+        // preceding the query/fragment delimiter (or EOF) is percent-encoded.
+        // Otherwise the serialization would round-trip incorrectly: trailing
+        // input whitespace is stripped on reparse, silently mutating the path.
+        // Interior spaces remain literal — only the delimiter-adjacent one.
+        if matches!(c, None | Some('?' | '#'))
+            && let UrlPath::Opaque(ref mut path) = self.url.path
+            && path.ends_with(' ')
+        {
+            let len = path.len();
+            let replace_at = len.saturating_sub(1);
+            path.replace_range(replace_at..len, "%20");
+        }
         match c {
             Some('?') => {
                 self.url.query = Some(String::new());

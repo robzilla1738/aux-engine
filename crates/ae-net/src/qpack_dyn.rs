@@ -298,9 +298,18 @@ impl QpackDecoderDyn {
                         .0
                         .to_vec()
                 } else {
-                    // Dynamic name reference: absolute index.
+                    // RFC 9204 §4.3.2: "when T=0, the number is the RELATIVE
+                    // index of the entry in the dynamic table" — relative index
+                    // 0 is the newest insertion, so absolute =
+                    // insert_count - index - 1. Treating it as an absolute index
+                    // silently renames entries after the first insertion.
+                    let absolute = self
+                        .table
+                        .insert_count()
+                        .checked_sub(index.saturating_add(1))
+                        .ok_or(H3Error::Malformed)?;
                     self.table
-                        .get_absolute(index)
+                        .get_absolute(absolute)
                         .ok_or(H3Error::Malformed)?
                         .0
                         .clone()
@@ -494,12 +503,12 @@ pub fn decode_insert_count(
     max_entries: u64,
     total_inserted: u64,
 ) -> Result<u64, H3Error> {
-    // RFC 9204 §4.5.1.1 pseudocode, verbatim semantics.
+    // RFC 9204 §4.5.1.1 pseudocode, verbatim semantics: an encoded insert count
+    // of zero decodes to zero UNCONDITIONALLY — a field section referencing no
+    // dynamic entries stays legal no matter how full the table is. The previous
+    // implementation invented an error case the RFC does not contain.
     if encoded == 0 {
-        if total_inserted == 0 {
-            return Ok(0);
-        }
-        return Err(H3Error::Malformed);
+        return Ok(0);
     }
     let full_range = max_entries.saturating_mul(2);
     if max_entries == 0 || encoded > full_range {
@@ -677,5 +686,41 @@ mod tests {
             Some((b"custom-key".as_slice(), b"custom-value".as_slice()))
         );
         Ok(())
+    }
+
+    fn hexbytes(input: &str) -> Vec<u8> {
+        let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+        (0..clean.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(clean.get(i..i + 2).unwrap_or("00"), 16).ok())
+            .collect()
+    }
+
+    #[test]
+    fn encoded_insert_count_zero_is_always_valid() {
+        // RFC 9204 §4.5.1.1 regression: EncodedInsertCount=0 decodes to zero
+        // unconditionally — a section referencing no dynamic entries stays legal
+        // regardless of table population. The decoder used to invent an error.
+        let mut decoder = QpackDecoderDyn::new(220);
+        let setup =
+            hexbytes("3fbd01 c00f 7777772e6578616d706c652e636f6d c10c 2f73616d706c652f70617468");
+        assert!(decoder.apply_encoder_instructions(&setup).is_ok());
+        let decoded = decoder.decode_section(&[0x00, 0x00]);
+        assert_eq!(decoded.ok().map(|v| v.len()), Some(0));
+    }
+
+    #[test]
+    fn encoder_instruction_dynamic_name_reference_is_relative() {
+        // RFC 9204 §4.3.2 regression: T=0 name references are RELATIVE indexes —
+        // treating them as absolute silently renamed entries after the first insert.
+        let mut decoder = QpackDecoderDyn::new(220);
+        let mut stream = hexbytes("3fbd01"); // capacity 220
+        stream.extend(hexbytes("c0 01 61")); // insert :authority="a" (static name idx 0)
+        stream.extend(hexbytes("c1 02 2f78")); // insert :path="/x" (static name idx 1)
+        stream.extend(hexbytes("81 01 7a")); // insert dynamic-name rel-idx 1, value "z"
+        assert!(decoder.apply_encoder_instructions(&stream).is_ok());
+        // relative 1 with insert_count 2 → absolute 0 → the FIRST insertion (:authority).
+        let newest = decoder.table().get_absolute(2).map(|(n, _)| n.clone());
+        assert_eq!(newest.as_deref(), Some(b":authority".as_slice()));
     }
 }

@@ -14,7 +14,7 @@ pub mod punycode;
 pub mod search_params;
 
 pub use host::{Host, parse_ipv4, parse_ipv6, serialize_ipv4, serialize_ipv6};
-pub use origin::{Origin, registrable_site_host};
+pub use origin::{Origin, is_public_suffix, registrable_domain_str, registrable_site_host};
 pub use parser::{ParserState, Url, UrlError, UrlPath, default_port, is_special_scheme};
 pub use percent::{
     PercentEncodeSet, form_urlencoded_encode_bytes, percent_decode_bytes, percent_decode_str,
@@ -293,6 +293,26 @@ mod idna_regression_tests {
         assert_eq!(
             parsed.map(|u| u.serialize(true)).as_deref(),
             Some("http://foo/abcd")
+        );
+    }
+
+    #[test]
+    fn opaque_path_trailing_space_before_delimiter_is_encoded() {
+        // WHATWG opaque-path rule: a space immediately preceding `?`/`#` percent-
+        // encodes so the serialization round-trips; interior spaces stay literal.
+        assert_eq!(
+            Url::parse("non-special:opaque  ?hi")
+                .ok()
+                .map(|u| u.serialize(false))
+                .as_deref(),
+            Some("non-special:opaque %20?hi")
+        );
+        assert_eq!(
+            Url::parse("non-special:opaque  x?hi")
+                .ok()
+                .map(|u| u.serialize(false))
+                .as_deref(),
+            Some("non-special:opaque  x?hi")
         );
     }
 }

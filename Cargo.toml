@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "crates/ae-base",
+    "crates/ae-url",
+    "crates/ae-encoding",
+    "crates/ae-net",
     "crates/ae-ipc-schema",
     "crates/ae-ipc",
     "crates/ae-sandbox",
@@ -21,11 +24,20 @@ publish = false
 
 [workspace.dependencies]
 ae-base = { path = "crates/ae-base" }
+ae-url = { path = "crates/ae-url" }
+ae-encoding = { path = "crates/ae-encoding" }
+ae-net = { path = "crates/ae-net" }
 ae-ipc-schema = { path = "crates/ae-ipc-schema" }
 ae-ipc = { path = "crates/ae-ipc" }
 ae-sandbox = { path = "crates/ae-sandbox" }
 ae-kernel = { path = "crates/ae-kernel" }
 ae-testing = { path = "crates/ae-testing" }
+encoding_rs = "0.8.44"
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-pki-types = "1.16.0"
+rustls-platform-verifier = "0.7.1"
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs", "aws-lc-rs", "bloom"] }
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

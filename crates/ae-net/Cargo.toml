@@ -1,0 +1,20 @@
+[package]
+name = "ae-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ae-base.workspace = true
+ae-url.workspace = true
+ae-encoding.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-platform-verifier.workspace = true
+quinn-proto.workspace = true
+hickory-proto.workspace = true
+
+[lints]
+workspace = true

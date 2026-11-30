@@ -1,0 +1,224 @@
+#![forbid(unsafe_code)]
+
+//! Clean-room, Tier 0 (`#![forbid(unsafe_code)]`) WHATWG URL Standard implementation
+//! for Aux Engine (`ae-url`), paired with formal Verus state-machine model in
+//! `proofs/verus/ae_url_state_machine.rs`.
+//!
+//! Spec: WHATWG URL Standard (<https://url.spec.whatwg.org/>) and RFC 3492 (Punycode).
+
+pub mod host;
+pub mod origin;
+pub mod parser;
+pub mod percent;
+pub mod punycode;
+pub mod search_params;
+
+pub use host::{Host, parse_ipv4, parse_ipv6, serialize_ipv4, serialize_ipv6};
+pub use origin::{Origin, registrable_site_host};
+pub use parser::{ParserState, Url, UrlError, UrlPath, default_port, is_special_scheme};
+pub use percent::{
+    PercentEncodeSet, form_urlencoded_encode_bytes, percent_decode_bytes, percent_decode_str,
+    percent_encode_bytes, utf8_percent_encode,
+};
+pub use punycode::{IdnaError, domain_to_ascii, domain_to_unicode};
+pub use search_params::UrlSearchParams;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ae_base::SiteKey;
+
+    #[test]
+    fn parses_standard_and_relative_urls() -> Result<(), UrlError> {
+        let base = Url::parse("https://Example.COM:443/a/b/c?x=1#frag")?;
+        assert_eq!(base.href(), "https://example.com/a/b/c?x=1#frag");
+        assert_eq!(base.protocol(), "https:");
+        assert_eq!(base.hostname(), "example.com");
+        assert_eq!(base.port(), None);
+        assert_eq!(base.port_or_known_default(), Some(443));
+        assert_eq!(base.pathname(), "/a/b/c");
+        assert_eq!(base.search(), "?x=1");
+        assert_eq!(base.hash(), "#frag");
+        assert_eq!(
+            base.as_site_key(),
+            SiteKey::new("https", "example.com").ok()
+        );
+
+        assert_eq!(base.join("../d")?.href(), "https://example.com/a/d");
+        assert_eq!(base.join("/root")?.href(), "https://example.com/root");
+        assert_eq!(base.join("?q=2")?.href(), "https://example.com/a/b/c?q=2");
+        assert_eq!(
+            base.join("#top")?.href(),
+            "https://example.com/a/b/c?x=1#top"
+        );
+        assert_eq!(
+            base.join("//cdn.example.org/img.png")?.href(),
+            "https://cdn.example.org/img.png"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn handles_backslashes_and_dot_segments_in_special_schemes() -> Result<(), UrlError> {
+        let u = Url::parse("http:\\\\example.com\\foo\\..\\bar\\%2e\\baz")?;
+        assert_eq!(u.href(), "http://example.com/bar/baz");
+
+        let u2 = Url::parse("https://example.com/a/%2e%2e/b/.%2E/c")?;
+        assert_eq!(u2.href(), "https://example.com/c");
+
+        // Tabs, newlines, and leading/trailing C0 controls are stripped per §4.3.
+        let u3 = Url::parse(" \x01ht\ttp://ex\nample.com/pa\rth ")?;
+        assert_eq!(u3.href(), "http://example.com/path");
+        Ok(())
+    }
+
+    #[test]
+    fn handles_credentials_and_multiple_at_signs() -> Result<(), UrlError> {
+        let u = Url::parse("https://u@ser:p@ss@example.com:8443/path")?;
+        assert_eq!(u.username(), "u%40ser");
+        assert_eq!(u.password(), "p%40ss");
+        assert_eq!(u.hostname(), "example.com");
+        assert_eq!(u.port(), Some(8443));
+        assert_eq!(u.host(), "example.com:8443");
+        assert_eq!(u.href(), "https://u%40ser:p%40ss@example.com:8443/path");
+
+        assert_eq!(Url::parse("https://user@/path"), Err(UrlError::EmptyHost));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_ipv4_decimal_octal_hex_and_rejects_overflow() -> Result<(), UrlError> {
+        assert_eq!(Url::parse("http://0x7f.0.0.1/")?.hostname(), "127.0.0.1");
+        assert_eq!(Url::parse("http://0177.0.0.1./")?.hostname(), "127.0.0.1");
+        assert_eq!(Url::parse("http://2130706433/")?.hostname(), "127.0.0.1");
+        assert_eq!(Url::parse("http://192.168.1/")?.hostname(), "192.168.0.1");
+        assert_eq!(
+            Url::parse("http://256.0.0.1/"),
+            Err(UrlError::InvalidIpv4Address)
+        );
+        assert_eq!(
+            Url::parse("http://1.2.3.4.5/"),
+            Err(UrlError::InvalidIpv4Address)
+        );
+        assert_eq!(
+            Url::parse("http://08.0.0.1/"),
+            Err(UrlError::InvalidIpv4Address)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_and_compresses_ipv6_including_embedded_ipv4() -> Result<(), UrlError> {
+        let loopback = Url::parse("http://[0:0:0:0:0:0:0:1]:8080/")?;
+        assert_eq!(loopback.hostname(), "[::1]");
+        assert_eq!(loopback.host(), "[::1]:8080");
+
+        let longest = Url::parse("http://[2001:0db8:0:0:1:0:0:0]/")?;
+        assert_eq!(longest.hostname(), "[2001:db8:0:0:1::]");
+
+        let tie_leftmost = Url::parse("http://[1:0:0:2:0:0:3:4]/")?;
+        assert_eq!(tie_leftmost.hostname(), "[1::2:0:0:3:4]");
+
+        let embedded = Url::parse("http://[::ffff:192.0.2.128]/")?;
+        assert_eq!(embedded.hostname(), "[::ffff:c000:280]");
+
+        assert_eq!(
+            Url::parse("http://[::1::2]/"),
+            Err(UrlError::InvalidIpv6Address)
+        );
+        assert_eq!(
+            Url::parse("http://[::ffff:01.0.0.1]/"),
+            Err(UrlError::InvalidIpv6Address)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn punycode_and_idna_round_trip() -> Result<(), UrlError> {
+        let u = Url::parse("https://bücher.example/straße")?;
+        assert_eq!(u.hostname(), "xn--bcher-kva.example");
+        assert_eq!(domain_to_unicode(&u.hostname()), "bücher.example");
+        assert_eq!(u.pathname(), "/stra%C3%9Fe");
+
+        let jp = Url::parse("https://日本語。jp/")?;
+        assert_eq!(jp.hostname(), "xn--wgv71a119e.jp");
+        assert_eq!(domain_to_unicode(&jp.hostname()), "日本語.jp");
+
+        // Invalid punycode must be rejected.
+        assert_eq!(Url::parse("https://xn--/"), Err(UrlError::InvalidDomain));
+        Ok(())
+    }
+
+    #[test]
+    fn handles_file_urls_and_windows_drive_letters() -> Result<(), UrlError> {
+        let f1 = Url::parse("file://localhost/etc/hosts")?;
+        assert_eq!(f1.href(), "file:///etc/hosts");
+        assert_eq!(f1.hostname(), "");
+
+        let f2 = Url::parse("file:///C|/Windows/System32/../System")?;
+        assert_eq!(f2.href(), "file:///C:/Windows/System");
+
+        let f3 = f2.join("../../../../root.txt")?;
+        assert_eq!(f3.href(), "file:///C:/root.txt");
+
+        let f4 = f2.join("/other")?;
+        assert_eq!(f4.href(), "file:///C:/other");
+        assert!(f1.origin().is_opaque());
+        assert_eq!(f1.origin().serialize(), "null");
+        Ok(())
+    }
+
+    #[test]
+    fn handles_non_special_and_opaque_urls_and_origins() -> Result<(), UrlError> {
+        let mail = Url::parse("mailto:user@example.com?subject=hi there")?;
+        assert!(mail.has_opaque_path());
+        assert_eq!(mail.pathname(), "user@example.com");
+        assert_eq!(mail.search(), "?subject=hi%20there");
+        assert!(mail.origin().is_opaque());
+        // Distinct opaque origins are never equal.
+        assert_ne!(mail.origin(), mail.origin());
+
+        let custom = Url::parse("foo:/.//bar")?;
+        assert_eq!(custom.href(), "foo:/.//bar");
+
+        let blob = Url::parse("blob:https://example.com:8443/550e8400-e29b")?;
+        assert_eq!(blob.origin().serialize(), "https://example.com:8443");
+        assert_eq!(
+            blob.as_site_key(),
+            SiteKey::new("https", "example.com").ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setters_and_search_params_follow_whatwg() -> Result<(), UrlError> {
+        let mut u = Url::parse("http://example.com:8080/a/b?b=2&a=1&a=3#old")?;
+        u.set_protocol("https");
+        assert_eq!(u.protocol(), "https:");
+        u.set_port("443");
+        assert_eq!(u.port(), None);
+        u.set_username("alice");
+        u.set_password("s:e/c");
+        u.set_hostname("sub.example.co.uk");
+        u.set_pathname("/x/y");
+        u.set_search("?k=hello world&z=1");
+        u.set_hash("#new");
+        assert_eq!(
+            u.href(),
+            "https://alice:s%3Ae%2Fc@sub.example.co.uk/x/y?k=hello%20world&z=1#new"
+        );
+        assert_eq!(u.as_site_key(), SiteKey::new("https", "example.co.uk").ok());
+
+        let mut sp = UrlSearchParams::parse("?b=2&a=1&b=3&space=hello+world");
+        assert_eq!(sp.get("space"), Some("hello world"));
+        assert_eq!(sp.get_all("b"), vec!["2", "3"]);
+        sp.set("b", "9");
+        assert_eq!(sp.get_all("b"), vec!["9"]);
+        sp.append("a", "0");
+        sp.sort();
+        assert_eq!(sp.serialize(), "a=1&a=0&b=9&space=hello+world");
+        sp.delete("a", Some("1"));
+        assert_eq!(sp.get_all("a"), vec!["0"]);
+        Ok(())
+    }
+}

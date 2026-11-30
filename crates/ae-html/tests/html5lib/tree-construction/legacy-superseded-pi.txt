@@ -1,0 +1,8 @@
+# The final pre-removal html5lib snapshot still encodes the pre-2026 treatment of
+# question-mark markup as bogus comments. Current WHATWG HTML tokenization and the
+# supplemental WPT processing-instructions.dat fixture define real PI tokens instead.
+# These exact legacy cases are therefore semantically superseded, not silently absent.
+html5test-com.dat::12
+tests1.dat::40
+tests1.dat::44
+tests1.dat::47

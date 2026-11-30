@@ -207,7 +207,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence.
 
 ### N03 — M1 HTML5, FastPath Parser, Quirks, XML & Pure-Rust XSLT 1.0
-- **State**: `active` (Wave 1 Worker 5 on `lane/n03-html-xml-xslt`)
+- **State**: `verified` (checkpoint merged from `lane/n03-html-xml-xslt` @ `41aa56d`. html5lib tree, tokenizer, and serializer corpora passed on the lane. Full WPT `/xslt` and the OASIS corpus are not vendored. `format-number` has no locale data. `key()` indexes the source document only.)
 - **Requirements covered**: §7 (HTML5 tokenizer/tree builder, SIMD scanner, speculative preload scanner, `HTMLFastPathParser`, Declarative Shadow DOM, Quirks Mode, XML/XHTML, pure-safe-Rust XSLT 1.0)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N01` (`ae-specgen` HTML tables)
 - **Acceptance prerequisites**: `N01` (`html5lib-tests`, WPT `/html/syntax`, `/quirks`, `/xslt`)

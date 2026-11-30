@@ -13,6 +13,9 @@ members = [
     "crates/ae-kernel",
     "crates/ae-renderer",
     "crates/ae-testing",
+    "crates/ae-html",
+    "crates/ae-xml",
+    "crates/ae-xslt",
     "xtask",
 ]
 
@@ -36,6 +39,9 @@ ae-ipc = { path = "crates/ae-ipc" }
 ae-sandbox = { path = "crates/ae-sandbox" }
 ae-kernel = { path = "crates/ae-kernel" }
 ae-testing = { path = "crates/ae-testing" }
+ae-html = { path = "crates/ae-html" }
+ae-xml = { path = "crates/ae-xml" }
+ae-xslt = { path = "crates/ae-xslt" }
 encoding_rs = "0.8.44"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = "1.16.0"

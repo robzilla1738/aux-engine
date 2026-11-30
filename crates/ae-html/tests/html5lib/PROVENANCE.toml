@@ -1,0 +1,7 @@
+# Provenance pin for html5lib parser fixtures.
+# Do not edit fixture contents in-place. Update the pin, regenerate SHA256SUMS files,
+# and document intentional exclusions in the relevant harness.
+upstream = "https://github.com/html5lib/html5lib-tests"
+commit = "9329e64694e7835d0dcff9811e22856ef6ad16f9"
+commit_date = "2026-06-22"
+note = "Last upstream commit before tree-construction fixtures moved to WPT in 224991ec10db04f056a89eed8b0bd8695fd2950e. Files are verbatim; hashes are recorded in SHA256SUMS-*.txt."

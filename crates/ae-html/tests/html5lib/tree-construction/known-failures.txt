@@ -1,0 +1,2 @@
+# Explicit conformance ratchet. Entries are file::case-number.
+# Currently empty: all non-scripted, non-superseded copied cases pass.

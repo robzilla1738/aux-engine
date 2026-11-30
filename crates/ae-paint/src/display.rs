@@ -192,8 +192,13 @@ fn clips_contain_point(
         match clip_node.shape {
             ClipShape::Rect(rect) => {
                 let transform = trees.transforms.to_root(clip_node.transform)?;
-                let device_rect = transform.transform_rect_bounds(rect);
-                if !device_rect.contains(point) {
+                let Some(inverse) = transform.inverse() else {
+                    return Err(PaintError::Unsupported(
+                        "clip transform is not invertible, so exact hit testing is impossible"
+                            .into(),
+                    ));
+                };
+                if !rect.contains(inverse.transform_point(point)) {
                     return Ok(false);
                 }
             }

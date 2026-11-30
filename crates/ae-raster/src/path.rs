@@ -122,6 +122,9 @@ impl Path {
         for command in &self.commands {
             match *command {
                 PathCommand::MoveTo(point) => {
+                    if has_current && !same_point(current, subpath_start) {
+                        push_segment(&mut out, current, subpath_start)?;
+                    }
                     current = point;
                     subpath_start = point;
                     has_current = true;
@@ -155,6 +158,9 @@ impl Path {
                     }
                 }
             }
+        }
+        if has_current && !same_point(current, subpath_start) {
+            push_segment(&mut out, current, subpath_start)?;
         }
         Ok(out)
     }

@@ -817,9 +817,11 @@ impl<'a> Validator<'a> {
             }
             Expr::TypeConstruct { ty, args } => {
                 self.check_type_defined(ty, Some(span));
+                let mut arg_types = Vec::with_capacity(args.len());
                 for arg in args {
-                    let _ = self.check_expr(arg, scopes, span);
+                    arg_types.push(self.check_expr(arg, scopes, span));
                 }
+                self.check_type_constructor(ty, args, &arg_types, span);
                 Some(ty.clone())
             }
             Expr::Call { callee, args } => self.check_call(callee, args, scopes, span),
@@ -1056,11 +1058,32 @@ impl<'a> Validator<'a> {
                     ),
                 );
             }
+            if args.len() == sdef.fields.len() {
+                for ((field, actual), arg) in sdef.fields.iter().zip(&arg_types).zip(args) {
+                    if let Some(actual) = actual
+                        && !types_compatible(&field.ty, actual, is_int_literal(arg))
+                    {
+                        self.push_err(
+                            Some(span),
+                            format!(
+                                "struct '{}' field '{}' expects {:?}, got {actual:?}",
+                                callee, field.name, field.ty
+                            ),
+                        );
+                    }
+                }
+            }
             return Some(Type::Struct(callee.to_owned()));
         }
 
         // User-defined function call.
         if let Some(func) = self.functions.get(callee).copied() {
+            if func.stage.is_some() {
+                self.push_err(
+                    Some(span),
+                    format!("entry-point function '{callee}' cannot be called"),
+                );
+            }
             if args.len() != func.params.len() {
                 self.push_err(
                     Some(span),
@@ -1072,6 +1095,19 @@ impl<'a> Validator<'a> {
                     ),
                 );
             }
+            for ((param, actual), arg) in func.params.iter().zip(&arg_types).zip(args) {
+                if let Some(actual) = actual
+                    && !types_compatible(&param.ty, actual, is_int_literal(arg))
+                {
+                    self.push_err(
+                        Some(span),
+                        format!(
+                            "function '{}' parameter '{}' expects {:?}, got {actual:?}",
+                            callee, param.name, param.ty
+                        ),
+                    );
+                }
+            }
             return Some(func.return_type.clone());
         }
 
@@ -1079,6 +1115,185 @@ impl<'a> Validator<'a> {
         self.check_builtin_call(callee, &arg_types, span)
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn check_type_constructor(
+        &mut self,
+        ty: &Type,
+        args: &[Expr],
+        arg_types: &[Option<Type>],
+        span: SourceSpan,
+    ) {
+        match ty {
+            Type::Scalar(target) => {
+                if args.len() != 1 {
+                    self.push_err(
+                        Some(span),
+                        format!(
+                            "scalar constructor {ty:?} expects exactly 1 argument, got {}",
+                            args.len()
+                        ),
+                    );
+                    return;
+                }
+                if let Some(Some(actual)) = arg_types.first() {
+                    let valid = match (target, actual) {
+                        (ScalarType::Bool, Type::Scalar(ScalarType::Bool)) => true,
+                        (target, Type::Scalar(source))
+                            if target.is_numeric() && source.is_numeric() =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !valid {
+                        self.push_err(
+                            Some(span),
+                            format!("cannot construct {ty:?} from {actual:?}"),
+                        );
+                    }
+                }
+            }
+            Type::Vector { size, scalar } => {
+                if args.is_empty() {
+                    return;
+                }
+                let mut components = 0_u32;
+                for (actual, arg) in arg_types.iter().zip(args) {
+                    let Some(actual) = actual else { continue };
+                    match actual {
+                        Type::Scalar(source) => {
+                            if !constructor_scalar_compatible(*scalar, *source) {
+                                self.push_err(
+                                    Some(span),
+                                    format!(
+                                        "vector constructor {ty:?} cannot use scalar component {actual:?}"
+                                    ),
+                                );
+                            }
+                            components += 1;
+                        }
+                        Type::Vector {
+                            size: source_size,
+                            scalar: source,
+                        } => {
+                            if !constructor_scalar_compatible(*scalar, *source) {
+                                self.push_err(
+                                    Some(span),
+                                    format!(
+                                        "vector constructor {ty:?} cannot use vector component {actual:?}"
+                                    ),
+                                );
+                            }
+                            components += u32::from(*source_size);
+                        }
+                        _ => {
+                            self.push_err(
+                                Some(span),
+                                format!("vector constructor {ty:?} cannot use {actual:?}"),
+                            );
+                        }
+                    }
+                    if is_int_literal(arg) && scalar.is_numeric() {
+                        // Integer literals in WGSL are abstract before concretization and may be
+                        // used as exact components of an explicitly typed constructor.
+                    }
+                }
+                let exact_scalar_splat =
+                    args.len() == 1 && matches!(arg_types.first(), Some(Some(Type::Scalar(_))));
+                if components != u32::from(*size) && !exact_scalar_splat {
+                    self.push_err(
+                        Some(span),
+                        format!(
+                            "vector constructor {ty:?} needs exactly {} components or one scalar splat, got {components}",
+                            u32::from(*size)
+                        ),
+                    );
+                }
+            }
+            Type::Matrix { cols, rows, scalar } => {
+                if args.is_empty() {
+                    return;
+                }
+                let mut components = 0_u32;
+                for actual in arg_types.iter().flatten() {
+                    match actual {
+                        Type::Scalar(source) => {
+                            if !constructor_scalar_compatible(*scalar, *source) {
+                                self.push_err(
+                                    Some(span),
+                                    format!("matrix constructor {ty:?} cannot use {actual:?}"),
+                                );
+                            }
+                            components += 1;
+                        }
+                        Type::Vector {
+                            size,
+                            scalar: source,
+                        } => {
+                            if size != rows || !constructor_scalar_compatible(*scalar, *source) {
+                                self.push_err(
+                                    Some(span),
+                                    format!(
+                                        "matrix constructor {ty:?} columns must be vec{rows} of {scalar:?}, got {actual:?}"
+                                    ),
+                                );
+                            }
+                            components += u32::from(*size);
+                        }
+                        _ => self.push_err(
+                            Some(span),
+                            format!("matrix constructor {ty:?} cannot use {actual:?}"),
+                        ),
+                    }
+                }
+                let expected = u32::from(*cols) * u32::from(*rows);
+                if components != expected {
+                    self.push_err(
+                        Some(span),
+                        format!(
+                            "matrix constructor {ty:?} needs exactly {expected} components, got {components}"
+                        ),
+                    );
+                }
+            }
+            Type::Array { elem, count } => {
+                if args.is_empty() {
+                    return;
+                }
+                if let Some(count) = count
+                    && args.len() != usize::try_from(*count).unwrap_or(usize::MAX)
+                {
+                    self.push_err(
+                        Some(span),
+                        format!(
+                            "array constructor expects {count} elements, got {}",
+                            args.len()
+                        ),
+                    );
+                }
+                for (actual, arg) in arg_types.iter().zip(args) {
+                    if let Some(actual) = actual
+                        && !types_compatible(elem, actual, is_int_literal(arg))
+                    {
+                        self.push_err(
+                            Some(span),
+                            format!("array constructor element expects {elem:?}, got {actual:?}"),
+                        );
+                    }
+                }
+            }
+            Type::Struct(_) => self.push_err(
+                Some(span),
+                "struct values must be constructed through their struct constructor call",
+            ),
+            Type::Void | Type::Texture2d(_) | Type::Sampler => self.push_err(
+                Some(span),
+                format!("type {ty:?} does not have a value constructor"),
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn check_builtin_call(
         &mut self,
         callee: &str,
@@ -1086,85 +1301,331 @@ impl<'a> Validator<'a> {
         span: SourceSpan,
     ) -> Option<Type> {
         let first_ty = arg_types.first().and_then(Option::as_ref);
+        let require_arity = |validator: &mut Self, expected: usize| {
+            let matches = arg_types.len() == expected;
+            if !matches {
+                validator.push_err(
+                    Some(span),
+                    format!(
+                        "builtin '{callee}' expects {expected} arguments, got {}",
+                        arg_types.len()
+                    ),
+                );
+            }
+            matches
+        };
+        let same_shapes = |validator: &mut Self, upto: usize| {
+            let Some(first) = first_ty.cloned() else {
+                return false;
+            };
+            let mut valid = true;
+            for actual in arg_types.iter().take(upto).skip(1).flatten() {
+                if *actual != first {
+                    validator.push_err(
+                        Some(span),
+                        format!(
+                            "builtin '{callee}' requires matching operand shapes/types, got {first:?} and {actual:?}"
+                        ),
+                    );
+                    valid = false;
+                }
+            }
+            valid
+        };
+
         match callee {
-            "abs" | "sqrt" | "sin" | "cos" | "tan" | "atan" | "floor" | "ceil" | "round"
-            | "fract" | "exp" | "log" | "sign" | "normalize" => {
-                if arg_types.len() != 1 {
-                    self.push_err(Some(span), format!("builtin '{callee}' expects 1 argument"));
-                }
-                first_ty.cloned()
-            }
-            "min" | "max" | "pow" | "atan2" | "step" | "reflect" | "cross" => {
-                if arg_types.len() != 2 {
+            "abs" | "sign" => {
+                require_arity(self, 1);
+                if let Some(ty) = first_ty
+                    && ty.scalar().is_none_or(|scalar| !scalar.is_numeric())
+                {
                     self.push_err(
                         Some(span),
-                        format!("builtin '{callee}' expects 2 arguments"),
+                        format!("builtin '{callee}' requires numeric scalar/vector, got {ty:?}"),
                     );
                 }
                 first_ty.cloned()
             }
-            "clamp" | "mix" | "smoothstep" | "fma" => {
-                if arg_types.len() != 3 {
+            "sqrt" | "sin" | "cos" | "tan" | "atan" | "floor" | "ceil" | "round" | "fract"
+            | "exp" | "log" => {
+                require_arity(self, 1);
+                if let Some(ty) = first_ty
+                    && ty.scalar() != Some(ScalarType::F32)
+                {
                     self.push_err(
                         Some(span),
-                        format!("builtin '{callee}' expects 3 arguments"),
+                        format!("builtin '{callee}' requires floating scalar/vector, got {ty:?}"),
                     );
+                }
+                first_ty.cloned()
+            }
+            "normalize" => {
+                require_arity(self, 1);
+                match first_ty {
+                    Some(Type::Vector {
+                        scalar: ScalarType::F32,
+                        ..
+                    }) => first_ty.cloned(),
+                    Some(ty) => {
+                        self.push_err(
+                            Some(span),
+                            format!("builtin 'normalize' requires float vector, got {ty:?}"),
+                        );
+                        first_ty.cloned()
+                    }
+                    None => None,
+                }
+            }
+            "min" | "max" => {
+                require_arity(self, 2);
+                same_shapes(self, 2);
+                if let Some(ty) = first_ty
+                    && ty.scalar().is_none_or(|scalar| !scalar.is_numeric())
+                {
+                    self.push_err(
+                        Some(span),
+                        format!("builtin '{callee}' requires numeric operands, got {ty:?}"),
+                    );
+                }
+                first_ty.cloned()
+            }
+            "pow" | "atan2" | "step" => {
+                require_arity(self, 2);
+                same_shapes(self, 2);
+                if let Some(ty) = first_ty
+                    && ty.scalar() != Some(ScalarType::F32)
+                {
+                    self.push_err(
+                        Some(span),
+                        format!("builtin '{callee}' requires floating operands, got {ty:?}"),
+                    );
+                }
+                first_ty.cloned()
+            }
+            "reflect" => {
+                require_arity(self, 2);
+                same_shapes(self, 2);
+                if !matches!(
+                    first_ty,
+                    Some(Type::Vector {
+                        scalar: ScalarType::F32,
+                        ..
+                    })
+                ) {
+                    self.push_err(
+                        Some(span),
+                        format!(
+                            "builtin 'reflect' requires matching float vectors, got {first_ty:?}"
+                        ),
+                    );
+                }
+                first_ty.cloned()
+            }
+            "cross" => {
+                require_arity(self, 2);
+                same_shapes(self, 2);
+                if !matches!(
+                    first_ty,
+                    Some(Type::Vector {
+                        size: 3,
+                        scalar: ScalarType::F32,
+                    })
+                ) {
+                    self.push_err(
+                        Some(span),
+                        format!(
+                            "builtin 'cross' requires two vec3<f32> operands, got {first_ty:?}"
+                        ),
+                    );
+                }
+                first_ty.cloned()
+            }
+            "clamp" => {
+                require_arity(self, 3);
+                same_shapes(self, 3);
+                if let Some(ty) = first_ty
+                    && ty.scalar().is_none_or(|scalar| !scalar.is_numeric())
+                {
+                    self.push_err(
+                        Some(span),
+                        format!("builtin 'clamp' requires numeric operands, got {ty:?}"),
+                    );
+                }
+                first_ty.cloned()
+            }
+            "fma" | "smoothstep" => {
+                require_arity(self, 3);
+                same_shapes(self, 3);
+                if let Some(ty) = first_ty
+                    && ty.scalar() != Some(ScalarType::F32)
+                {
+                    self.push_err(
+                        Some(span),
+                        format!("builtin '{callee}' requires floating operands, got {ty:?}"),
+                    );
+                }
+                first_ty.cloned()
+            }
+            "mix" => {
+                require_arity(self, 3);
+                same_shapes(self, 2);
+                if let Some(ty) = first_ty
+                    && ty.scalar() != Some(ScalarType::F32)
+                {
+                    self.push_err(
+                        Some(span),
+                        format!("builtin 'mix' requires floating operands, got {ty:?}"),
+                    );
+                }
+                if let (Some(first), Some(Some(third))) = (first_ty, arg_types.get(2)) {
+                    let valid = *third == *first
+                        || matches!(
+                            (&first, third),
+                            (Type::Vector { .. }, Type::Scalar(ScalarType::F32))
+                        );
+                    if !valid {
+                        self.push_err(
+                            Some(span),
+                            format!("builtin 'mix' interpolation operand must be f32 or match {first:?}, got {third:?}"),
+                        );
+                    }
                 }
                 first_ty.cloned()
             }
             "select" => {
-                if arg_types.len() != 3 {
-                    self.push_err(Some(span), "builtin 'select' expects 3 arguments");
-                }
-                if let Some(Some(cond_ty)) = arg_types.get(2)
-                    && cond_ty.scalar() != Some(ScalarType::Bool)
-                {
-                    self.push_err(
-                        Some(span),
-                        format!("select condition must be bool, got {cond_ty:?}"),
-                    );
+                require_arity(self, 3);
+                same_shapes(self, 2);
+                if let (Some(first), Some(Some(cond_ty))) = (first_ty, arg_types.get(2)) {
+                    let valid = match (&first, cond_ty) {
+                        (Type::Scalar(_), Type::Scalar(ScalarType::Bool)) => true,
+                        (
+                            Type::Vector { size, .. },
+                            Type::Vector {
+                                size: cond_size,
+                                scalar: ScalarType::Bool,
+                            },
+                        ) if size == cond_size => true,
+                        _ => false,
+                    };
+                    if !valid {
+                        self.push_err(
+                            Some(span),
+                            format!("select condition must be bool-shaped like {first:?}, got {cond_ty:?}"),
+                        );
+                    }
                 }
                 first_ty.cloned()
             }
             "dot" | "distance" => {
-                if arg_types.len() != 2 {
+                require_arity(self, 2);
+                same_shapes(self, 2);
+                if !matches!(
+                    first_ty,
+                    Some(Type::Vector {
+                        scalar: ScalarType::F32,
+                        ..
+                    })
+                ) {
                     self.push_err(
                         Some(span),
-                        format!("builtin '{callee}' expects 2 arguments"),
+                        format!(
+                            "builtin '{callee}' requires matching float vectors, got {first_ty:?}"
+                        ),
                     );
                 }
                 Some(Type::Scalar(ScalarType::F32))
             }
             "length" => {
-                if arg_types.len() != 1 {
-                    self.push_err(Some(span), "builtin 'length' expects 1 argument");
+                require_arity(self, 1);
+                if !matches!(
+                    first_ty,
+                    Some(
+                        Type::Scalar(ScalarType::F32)
+                            | Type::Vector {
+                                scalar: ScalarType::F32,
+                                ..
+                            }
+                    )
+                ) {
+                    self.push_err(
+                        Some(span),
+                        format!("builtin 'length' requires float scalar/vector, got {first_ty:?}"),
+                    );
                 }
                 Some(Type::Scalar(ScalarType::F32))
             }
             "textureSample" => {
-                if arg_types.len() != 3 {
-                    self.push_err(Some(span), "builtin 'textureSample' expects 3 arguments");
+                require_arity(self, 3);
+                let valid_texture = matches!(first_ty, Some(Type::Texture2d(ScalarType::F32)));
+                let valid_sampler = matches!(arg_types.get(1), Some(Some(Type::Sampler)));
+                let valid_coords = matches!(
+                    arg_types.get(2),
+                    Some(Some(Type::Vector {
+                        size: 2,
+                        scalar: ScalarType::F32,
+                    }))
+                );
+                if !valid_texture || !valid_sampler || !valid_coords {
+                    self.push_err(
+                        Some(span),
+                        "textureSample requires (texture_2d<f32>, sampler, vec2<f32>)",
+                    );
                 }
                 Some(Type::vec_f32(4))
             }
             "textureLoad" => {
-                if arg_types.len() != 3 {
-                    self.push_err(Some(span), "builtin 'textureLoad' expects 3 arguments");
+                require_arity(self, 3);
+                let valid_texture = matches!(first_ty, Some(Type::Texture2d(ScalarType::F32)));
+                let valid_coords = matches!(
+                    arg_types.get(1),
+                    Some(Some(Type::Vector {
+                        size: 2,
+                        scalar: ScalarType::I32 | ScalarType::U32,
+                    }))
+                );
+                let valid_lod = matches!(
+                    arg_types.get(2),
+                    Some(Some(Type::Scalar(ScalarType::I32 | ScalarType::U32)))
+                );
+                if !valid_texture || !valid_coords || !valid_lod {
+                    self.push_err(
+                        Some(span),
+                        "textureLoad requires (texture_2d<f32>, vec2<integer>, integer lod)",
+                    );
                 }
                 Some(Type::vec_f32(4))
             }
             "textureDimensions" => {
-                if arg_types.is_empty() || arg_types.len() > 2 {
+                if !matches!(first_ty, Some(Type::Texture2d(_)))
+                    || !(1..=2).contains(&arg_types.len())
+                {
                     self.push_err(
                         Some(span),
-                        "builtin 'textureDimensions' expects 1 or 2 arguments",
+                        "textureDimensions requires a texture and optional integer LOD",
+                    );
+                }
+                if arg_types.len() == 2
+                    && !matches!(
+                        arg_types.get(1),
+                        Some(Some(Type::Scalar(ScalarType::I32 | ScalarType::U32)))
+                    )
+                {
+                    self.push_err(
+                        Some(span),
+                        "textureDimensions LOD must be an integer scalar",
                     );
                 }
                 Some(Type::vec_u32(2))
             }
             "arrayLength" => {
-                if arg_types.len() != 1 {
-                    self.push_err(Some(span), "builtin 'arrayLength' expects 1 argument");
+                require_arity(self, 1);
+                if !matches!(first_ty, Some(Type::Array { count: None, .. })) {
+                    self.push_err(
+                        Some(span),
+                        format!(
+                            "arrayLength requires runtime-sized array reference, got {first_ty:?}"
+                        ),
+                    );
                 }
                 Some(Type::Scalar(ScalarType::U32))
             }
@@ -1178,6 +1639,10 @@ impl<'a> Validator<'a> {
 
 const fn is_int_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::IntLit(_))
+}
+
+fn constructor_scalar_compatible(target: ScalarType, source: ScalarType) -> bool {
+    target == source || (target.is_numeric() && source.is_numeric())
 }
 
 fn types_compatible(expected: &Type, actual: &Type, actual_is_int_lit: bool) -> bool {

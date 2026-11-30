@@ -7,7 +7,7 @@
 //! SVG 2 §9.4.3 (fill rules); Compositing and Blending 1 §5.1 (`source-over`).
 
 use crate::RasterError;
-use crate::color::LinearColor;
+use crate::color::{LinearColor, PremulLinearColor};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, LineSegment};
 use crate::scene::{DisplayCommand, DisplayScene, Image};
@@ -41,7 +41,7 @@ impl CpuRasterizer {
         let pixel_count = width
             .checked_mul(height)
             .ok_or_else(|| RasterError::Validation("scene pixel count overflows usize".into()))?;
-        let mut framebuffer = vec![scene.background; pixel_count];
+        let mut framebuffer = vec![PremulLinearColor::from_straight(scene.background); pixel_count];
 
         for command in &scene.commands {
             match command {
@@ -103,14 +103,14 @@ impl CpuRasterizer {
 
         let mut pixels = Vec::with_capacity(pixel_count.saturating_mul(4));
         for color in framebuffer {
-            pixels.extend_from_slice(&color.to_rgba8_srgb());
+            pixels.extend_from_slice(&color.to_straight().to_rgba8_srgb());
         }
         Image::new(scene.width, scene.height, pixels)
     }
 }
 
 fn rasterize_rect(
-    framebuffer: &mut [LinearColor],
+    framebuffer: &mut [PremulLinearColor],
     width: u32,
     height: u32,
     rect: Rect,
@@ -139,7 +139,8 @@ fn rasterize_rect(
             if coverage == 0.0 {
                 continue;
             }
-            let color = color_at(center_x, center_y).scaled_alpha(coverage);
+            let color = PremulLinearColor::from_straight(color_at(center_x, center_y))
+                .scaled_coverage(coverage);
             blend_pixel(framebuffer, width, x, y, color)?;
         }
     }
@@ -147,7 +148,7 @@ fn rasterize_rect(
 }
 
 fn rasterize_path(
-    framebuffer: &mut [LinearColor],
+    framebuffer: &mut [PremulLinearColor],
     width: u32,
     height: u32,
     segments: &[LineSegment],
@@ -195,35 +196,40 @@ fn rasterize_path(
                     let px = exact_u32_to_f32(x)
                         + ((exact_u32_to_f32(sample_x) + 0.5)
                             / exact_u32_to_f32(REFERENCE_SAMPLES_PER_AXIS));
-                    if sample_is_filled(px, py, segments, fill_rule) {
+                    let in_clip = clip.is_none_or(|clip| {
+                        px >= clip.x0 && px < clip.x1 && py >= clip.y0 && py < clip.y1
+                    });
+                    if in_clip && sample_is_filled(px, py, segments, fill_rule) {
                         covered += 1;
                     }
                 }
             }
             let sample_count = REFERENCE_SAMPLES_PER_AXIS * REFERENCE_SAMPLES_PER_AXIS;
-            let mut coverage = exact_u32_to_f32(covered) / exact_u32_to_f32(sample_count);
+            let coverage = exact_u32_to_f32(covered) / exact_u32_to_f32(sample_count);
             if coverage == 0.0 {
                 continue;
-            }
-            if let Some(clip) = clip {
-                coverage *=
-                    rect_coverage(clip, exact_u32_to_f32(x) + 0.5, exact_u32_to_f32(y) + 0.5);
             }
             if coverage == 0.0 {
                 continue;
             }
-            blend_pixel(framebuffer, width, x, y, color.scaled_alpha(coverage))?;
+            blend_pixel(
+                framebuffer,
+                width,
+                x,
+                y,
+                PremulLinearColor::from_straight(color).scaled_coverage(coverage),
+            )?;
         }
     }
     Ok(())
 }
 
 fn blend_pixel(
-    framebuffer: &mut [LinearColor],
+    framebuffer: &mut [PremulLinearColor],
     width: u32,
     x: u32,
     y: u32,
-    color: LinearColor,
+    color: PremulLinearColor,
 ) -> Result<(), RasterError> {
     let width_usize = usize::try_from(width)
         .map_err(|_| RasterError::Validation("scene width does not fit usize".into()))?;

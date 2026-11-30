@@ -28,6 +28,7 @@ struct MslEmitter<'a> {
     globals_by_name: HashMap<&'a str, &'a GlobalVar>,
     fn_globals: HashMap<&'a str, Vec<&'a str>>,
     stage_in_substitutions: HashMap<String, String>,
+    stage_member_substitutions: HashMap<(String, String), String>,
     out: String,
 }
 
@@ -46,6 +47,7 @@ impl<'a> MslEmitter<'a> {
             globals_by_name,
             fn_globals,
             stage_in_substitutions: HashMap::new(),
+            stage_member_substitutions: HashMap::new(),
             out: String::with_capacity(2048),
         }
     }
@@ -61,7 +63,7 @@ impl<'a> MslEmitter<'a> {
             let ty_str =
                 c.ty.as_ref()
                     .map_or_else(|| infer_const_msl_type(&c.init), msl_type);
-            let _ = write!(self.out, "constant {ty_str} {} = ", c.name);
+            let _ = write!(self.out, "constant {ty_str} {} = ", msl_ident(&c.name));
             self.emit_expr(&c.init, None);
             self.out.push_str(";\n");
         }
@@ -70,53 +72,137 @@ impl<'a> MslEmitter<'a> {
         }
 
         for func in &self.module.functions {
+            if func.stage.is_none() {
+                self.emit_helper_prototype(func);
+            }
+        }
+        if self
+            .module
+            .functions
+            .iter()
+            .any(|func| func.stage.is_none())
+        {
+            self.out.push('\n');
+        }
+
+        for func in &self.module.functions {
             self.emit_function(func);
         }
     }
 
+    fn emit_helper_prototype(&mut self, func: &Function) {
+        let ret_ty = msl_type(&func.return_type);
+        let mut param_parts: Vec<String> = func
+            .params
+            .iter()
+            .map(|param| format!("{} {}", msl_type(&param.ty), msl_ident(&param.name)))
+            .collect();
+        let used_globals = self
+            .fn_globals
+            .get(func.name.as_str())
+            .cloned()
+            .unwrap_or_default();
+        for gname in &used_globals {
+            if let Some(g) = self.globals_by_name.get(gname) {
+                param_parts.push(msl_global_param(g, false));
+            }
+        }
+        let _ = writeln!(
+            self.out,
+            "{ret_ty} {}({});",
+            msl_ident(&func.name),
+            param_parts.join(", ")
+        );
+    }
+
     fn emit_struct(&mut self, s: &StructDef) {
-        let _ = writeln!(self.out, "struct {} {{", s.name);
+        let _ = writeln!(self.out, "struct {} {{", msl_ident(&s.name));
         for field in &s.fields {
             let ty_str = msl_type(&field.ty);
             let attr = field
                 .binding
                 .map_or_else(String::new, msl_struct_field_attr);
-            let _ = writeln!(self.out, "    {ty_str} {}{attr};", field.name);
+            let _ = writeln!(self.out, "    {ty_str} {}{attr};", msl_ident(&field.name));
         }
         self.out.push_str("};\n\n");
     }
 
+    #[allow(clippy::too_many_lines)]
     fn emit_function(&mut self, func: &Function) {
         self.stage_in_substitutions.clear();
-        let stage_inputs = stage_in_inputs(func);
-        if !stage_inputs.is_empty() {
-            let wrapper_name = stage_in_wrapper_name(func);
-            let _ = writeln!(self.out, "struct {wrapper_name} {{");
-            for param in &stage_inputs {
-                let ty_str = msl_type(&param.ty);
+        self.stage_member_substitutions.clear();
+
+        let mut consumed_params = HashSet::new();
+        let mut wrapper_fields = Vec::new();
+        let mut generated_builtin_params = Vec::new();
+        if matches!(
+            func.stage,
+            Some(ShaderStage::Vertex | ShaderStage::Fragment)
+        ) {
+            let mut next_input = 0_u32;
+            for param in &func.params {
                 if let Some(IoBinding::Location {
                     index,
                     interpolation,
                 }) = param.binding
                 {
-                    let attr = if func.stage == Some(ShaderStage::Vertex) {
-                        format!("[[attribute({index})]]")
-                    } else {
-                        let interp = match interpolation {
-                            Some(Interpolation::Flat) => " [[flat]]",
-                            Some(Interpolation::Linear) => " [[center_no_perspective]]",
-                            Some(Interpolation::Perspective) | None => "",
-                        };
-                        format!("[[user(loc{index})]]{interp}")
-                    };
-                    let _ = writeln!(self.out, "    {ty_str} {} {attr};", param.name);
+                    let field_name = format!("in{next_input}");
+                    next_input += 1;
+                    let attr = stage_in_location_attr(func.stage, index, interpolation);
+                    wrapper_fields.push((field_name.clone(), param.ty.clone(), attr));
+                    self.stage_in_substitutions
+                        .insert(param.name.clone(), format!("__ae_stage_in.{field_name}"));
+                    consumed_params.insert(param.name.clone());
+                    continue;
+                }
+
+                if func.stage == Some(ShaderStage::Vertex)
+                    && param.binding.is_none()
+                    && let Type::Struct(struct_name) = &param.ty
+                    && let Some(sdef) = self.module.find_struct(struct_name)
+                {
+                    consumed_params.insert(param.name.clone());
+                    for field in &sdef.fields {
+                        match field.binding {
+                            Some(IoBinding::Location {
+                                index,
+                                interpolation,
+                            }) => {
+                                let field_name = format!("in{next_input}");
+                                next_input += 1;
+                                let attr = stage_in_location_attr(func.stage, index, interpolation);
+                                wrapper_fields.push((field_name.clone(), field.ty.clone(), attr));
+                                self.stage_member_substitutions.insert(
+                                    (param.name.clone(), field.name.clone()),
+                                    format!("__ae_stage_in.{field_name}"),
+                                );
+                            }
+                            Some(IoBinding::Builtin(builtin)) => {
+                                let generated = format!("__ae_builtin_{next_input}");
+                                next_input += 1;
+                                generated_builtin_params.push(format!(
+                                    "{} {} [[{}]]",
+                                    msl_type(&field.ty),
+                                    generated,
+                                    msl_builtin(builtin)
+                                ));
+                                self.stage_member_substitutions
+                                    .insert((param.name.clone(), field.name.clone()), generated);
+                            }
+                            None => {}
+                        }
+                    }
                 }
             }
-            self.out.push_str("};\n\n");
-            for param in &stage_inputs {
-                self.stage_in_substitutions
-                    .insert(param.name.clone(), format!("__ae_stage_in.{}", param.name));
+        }
+
+        if !wrapper_fields.is_empty() {
+            let wrapper_name = stage_in_wrapper_name(func);
+            let _ = writeln!(self.out, "struct {wrapper_name} {{");
+            for (field_name, ty, attr) in &wrapper_fields {
+                let _ = writeln!(self.out, "    {} {} {};", msl_type(ty), field_name, attr);
             }
+            self.out.push_str("};\n\n");
         }
 
         let stage_kw = match func.stage {
@@ -126,17 +212,17 @@ impl<'a> MslEmitter<'a> {
             None => "",
         };
         let ret_ty = msl_type(&func.return_type);
-        let _ = write!(self.out, "{stage_kw}{ret_ty} {}(", func.name);
+        let _ = write!(self.out, "{stage_kw}{ret_ty} {}(", msl_ident(&func.name));
 
         let mut param_parts = Vec::new();
-        if !stage_inputs.is_empty() {
+        if !wrapper_fields.is_empty() {
             param_parts.push(format!(
                 "{} __ae_stage_in [[stage_in]]",
                 stage_in_wrapper_name(func)
             ));
         }
         for p in &func.params {
-            if stage_inputs.iter().any(|input| input.name == p.name) {
+            if consumed_params.contains(&p.name) {
                 continue;
             }
             let ty_str = msl_type(&p.ty);
@@ -147,8 +233,9 @@ impl<'a> MslEmitter<'a> {
                 (Some(stage), Some(binding)) => msl_param_attr(stage, binding),
                 _ => String::new(),
             };
-            param_parts.push(format!("{ty_str} {}{attr}", p.name));
+            param_parts.push(format!("{ty_str} {}{attr}", msl_ident(&p.name)));
         }
+        param_parts.extend(generated_builtin_params);
 
         let used_globals = self
             .fn_globals
@@ -179,18 +266,18 @@ impl<'a> MslEmitter<'a> {
         match stmt {
             Stmt::Let { name, ty, init, .. } => {
                 let ty_str = ty.as_ref().map_or_else(|| "auto".to_owned(), msl_type);
-                let _ = write!(self.out, "{pad}const {ty_str} {name} = ");
+                let _ = write!(self.out, "{pad}const {ty_str} {} = ", msl_ident(name));
                 self.emit_expr(init, None);
                 self.out.push_str(";\n");
             }
             Stmt::Var { name, ty, init, .. } => {
                 let ty_str = ty.as_ref().map_or_else(|| "auto".to_owned(), msl_type);
                 if let Some(init_expr) = init {
-                    let _ = write!(self.out, "{pad}{ty_str} {name} = ");
+                    let _ = write!(self.out, "{pad}{ty_str} {} = ", msl_ident(name));
                     self.emit_expr(init_expr, None);
                     self.out.push_str(";\n");
                 } else {
-                    let _ = writeln!(self.out, "{pad}{ty_str} {name} = {{}};");
+                    let _ = writeln!(self.out, "{pad}{ty_str} {} = {{}};", msl_ident(name));
                 }
             }
             Stmt::Assign {
@@ -324,7 +411,7 @@ impl<'a> MslEmitter<'a> {
                 if let Some(substitution) = self.stage_in_substitutions.get(name) {
                     self.out.push_str(substitution);
                 } else {
-                    self.out.push_str(name);
+                    self.out.push_str(&msl_ident(name));
                 }
             }
             Expr::Unary { op, expr: inner } => {
@@ -354,9 +441,17 @@ impl<'a> MslEmitter<'a> {
                 self.out.push(')');
             }
             Expr::Member { base, field } => {
+                if let Expr::Ident(base_name) = base.as_ref()
+                    && let Some(substitution) = self
+                        .stage_member_substitutions
+                        .get(&(base_name.clone(), field.clone()))
+                {
+                    self.out.push_str(substitution);
+                    return;
+                }
                 self.emit_expr(base, None);
                 self.out.push('.');
-                self.out.push_str(field);
+                self.out.push_str(&msl_ident(field));
             }
             Expr::Index { base, index } => {
                 self.emit_expr(base, None);
@@ -430,7 +525,7 @@ impl<'a> MslEmitter<'a> {
             return;
         }
         if self.struct_names.contains(callee) {
-            let _ = write!(self.out, "{callee}{{");
+            let _ = write!(self.out, "{}{{", msl_ident(callee));
             for (i, arg) in args.iter().enumerate() {
                 if i > 0 {
                     self.out.push_str(", ");
@@ -441,7 +536,7 @@ impl<'a> MslEmitter<'a> {
             return;
         }
 
-        let _ = write!(self.out, "{callee}(");
+        let _ = write!(self.out, "{}(", msl_ident(callee));
         let mut first = true;
         for arg in args {
             if !first {
@@ -456,28 +551,73 @@ impl<'a> MslEmitter<'a> {
                     self.out.push_str(", ");
                 }
                 first = false;
-                self.out.push_str(gname);
+                self.out.push_str(&msl_ident(gname));
             }
         }
         self.out.push(')');
     }
 }
 
-fn stage_in_inputs(func: &Function) -> Vec<&crate::ir::Param> {
-    if !matches!(
-        func.stage,
-        Some(ShaderStage::Vertex | ShaderStage::Fragment)
-    ) {
-        return Vec::new();
-    }
-    func.params
-        .iter()
-        .filter(|param| matches!(param.binding, Some(IoBinding::Location { .. })))
-        .collect()
+fn stage_in_wrapper_name(func: &Function) -> String {
+    format!("__AeStageIn_{}", msl_ident(&func.name))
 }
 
-fn stage_in_wrapper_name(func: &Function) -> String {
-    format!("__AeStageIn_{}", func.name)
+fn stage_in_location_attr(
+    stage: Option<ShaderStage>,
+    index: u32,
+    interpolation: Option<Interpolation>,
+) -> String {
+    if stage == Some(ShaderStage::Vertex) {
+        format!("[[attribute({index})]]")
+    } else {
+        let interp = match interpolation {
+            Some(Interpolation::Flat) => " [[flat]]",
+            Some(Interpolation::Linear) => " [[center_no_perspective]]",
+            Some(Interpolation::Perspective) | None => "",
+        };
+        format!("[[user(loc{index})]]{interp}")
+    }
+}
+
+/// Emits a deterministic Metal-safe identifier. Normal ASCII identifiers are
+/// preserved for readable entry-point lookup; reserved words, leading-underscore
+/// identifiers, and non-ASCII WGSL identifiers use an injective hexadecimal
+/// escaping. In particular the valid WGSL entry-point name `main` never collides
+/// with Metal's reserved `main` symbol.
+fn msl_ident(name: &str) -> String {
+    let normal_ascii = name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let reserved = matches!(
+        name,
+        "main"
+            | "template"
+            | "class"
+            | "namespace"
+            | "union"
+            | "enum"
+            | "operator"
+            | "friend"
+            | "this"
+            | "new"
+            | "delete"
+            | "const"
+            | "constexpr"
+            | "auto"
+            | "inline"
+            | "static"
+            | "extern"
+            | "virtual"
+            | "using"
+            | "metal"
+    );
+    if normal_ascii && !reserved {
+        return name.to_owned();
+    }
+    let mut out = String::from("_ae");
+    for byte in name.as_bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn msl_scalar(s: ScalarType) -> &'static str {
@@ -503,7 +643,7 @@ fn msl_type(ty: &Type) -> String {
                 e
             }
         }
-        Type::Struct(name) => name.clone(),
+        Type::Struct(name) => msl_ident(name),
         Type::Texture2d(s) => format!("texture2d<{}>", msl_scalar(*s)),
         Type::Sampler => "sampler".to_owned(),
     }
@@ -564,7 +704,7 @@ const fn msl_builtin(b: Builtin) -> &'static str {
 
 fn msl_global_param(g: &GlobalVar, include_slot_attr: bool) -> String {
     let slot = g.binding.map_or(0, crate::ir::ResourceBinding::flat_slot);
-    let name = &g.name;
+    let name = msl_ident(&g.name);
     match g.address_space {
         AddressSpace::Uniform => {
             let ty = msl_type(&g.ty);

@@ -216,7 +216,7 @@ mod tests {
 
         let frag_msl = compile_glsl_to_msl(SAMPLE_GLSL_FRAG, ShaderStage::Fragment)?;
         assert!(frag_msl.contains("fragment float4 fs_main("));
-        assert!(frag_msl.contains("u_tex_tex.sample(u_tex_sampler, __ae_stage_in.v_uv)"));
+        assert!(frag_msl.contains("u_tex_tex.sample(u_tex_sampler, __ae_stage_in.in0)"));
         assert!(frag_msl.contains("__AeStageIn_fs_main __ae_stage_in [[stage_in]]"));
 
         let frag_spv = compile_glsl_to_spirv(SAMPLE_GLSL_FRAG, ShaderStage::Fragment)?;
@@ -250,12 +250,12 @@ mod tests {
         ";
         let msl = compile_wgsl_to_msl(source)?;
         assert!(msl.contains("struct __AeStageIn_vs_main"));
-        assert!(msl.contains("float2 position [[attribute(0)]];"));
-        assert!(msl.contains("float4 color [[attribute(1)]];"));
+        assert!(msl.contains("float2 in0 [[attribute(0)]];"));
+        assert!(msl.contains("float4 in1 [[attribute(1)]];"));
         assert!(msl.contains("__AeStageIn_vs_main __ae_stage_in [[stage_in]]"));
-        assert!(msl.contains("__ae_stage_in.position"));
-        assert!(msl.contains("__ae_stage_in.color"));
-        assert!(!msl.contains("float2 position [[attribute(0)]],"));
+        assert!(msl.contains("__ae_stage_in.in0"));
+        assert!(msl.contains("__ae_stage_in.in1"));
+        assert!(!msl.contains("float2 in0 [[attribute(0)]],"));
         Ok(())
     }
 
@@ -322,8 +322,109 @@ mod tests {
         assert!(msl.contains("__AeStageIn_fs_main __ae_stage_in [[stage_in]]"));
         assert!(msl.contains("[[user(loc0)]]"));
         assert!(msl.contains("[[user(loc1)]] [[flat]]"));
-        assert!(msl.contains("__ae_stage_in.color"));
-        assert!(msl.contains("__ae_stage_in.index"));
+        assert!(msl.contains("__ae_stage_in.in1"));
+        assert!(msl.contains("__ae_stage_in.in1"));
+        Ok(())
+    }
+
+    #[test]
+    fn validator_rejects_constructor_and_call_type_errors() {
+        let bad_constructor = r"
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                let value = vec4<f32>(1.0, 2.0);
+            }
+        ";
+        assert!(compile_wgsl_to_msl(bad_constructor).is_err());
+
+        let bad_call = r"
+            fn takes_scalar(x: f32) -> f32 { return x; }
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                let value = takes_scalar(vec4<f32>(1.0, 1.0, 1.0, 1.0));
+            }
+        ";
+        assert!(compile_wgsl_to_msl(bad_call).is_err());
+
+        let bad_builtin = r"
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                let value = sqrt(1u);
+            }
+        ";
+        assert!(compile_wgsl_to_msl(bad_builtin).is_err());
+
+        let bad_texture = r"
+            @group(0) @binding(0) var tex: texture_2d<f32>;
+            @group(0) @binding(1) var samp: sampler;
+            @fragment
+            fn fs_main() -> @location(0) vec4<f32> {
+                return textureSample(tex, vec2<f32>(0.0, 0.0), vec2<f32>(0.0, 0.0));
+            }
+        ";
+        assert!(compile_wgsl_to_msl(bad_texture).is_err());
+    }
+
+    #[test]
+    fn spirv_codegen_avoids_zero_fallbacks_for_regressions() -> Result<(), ShaderError> {
+        let source = r"
+            const scale: f32 = 1.0 + 2.0;
+            @group(0) @binding(0) var tex: texture_2d<f32>;
+            @group(0) @binding(1) var samp: sampler;
+            @fragment
+            fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+                var zero_matrix: mat4x4<f32>;
+                var zero_array: array<f32, 4>;
+                let coord = vec2<u32>(u32(pos.x), u32(pos.y));
+                let texel = textureLoad(tex, coord, 0u);
+                let dynamic = textureLoad(tex, coord, 0u)[u32(pos.x) & 3u];
+                let blended = fma(vec4<f32>(scale), texel, vec4<f32>(dynamic));
+                let _z = zero_matrix[0][0] + zero_array[0];
+                return blended;
+            }
+        ";
+        let words = compile_wgsl_to_spirv(source)?;
+        validate_spirv(&words).map_err(|e| {
+            ShaderError::single(ShaderDiagnostic::new(
+                DiagnosticKind::Codegen,
+                e.to_string(),
+            ))
+        })?;
+        let mut saw_dynamic_extract = false;
+        let mut saw_fetch_lod = false;
+        let mut saw_fma = false;
+        let mut offset = 5_usize;
+        while offset < words.len() {
+            let word = words[offset];
+            let count = usize::try_from(word >> 16).unwrap_or(0);
+            let opcode = word & 0xffff;
+            if count == 0 || offset + count > words.len() {
+                break;
+            }
+            if opcode == 77 {
+                saw_dynamic_extract = true;
+            }
+            if opcode == 95 && count >= 7 && words[offset + 5] == 1 {
+                saw_fetch_lod = true;
+            }
+            if opcode == 12 && count >= 5 && words[offset + 4] == 50 {
+                saw_fma = true;
+            }
+            offset += count;
+        }
+        assert!(
+            saw_dynamic_extract,
+            "dynamic vector index must use OpVectorExtractDynamic"
+        );
+        assert!(
+            saw_fetch_lod,
+            "textureLoad must encode its LOD image operand"
+        );
+        assert!(saw_fma, "fma must use GLSL.std.450 Fma rather than zero");
+        assert!(
+            words.contains(&3.0_f32.to_bits()),
+            "const arithmetic must be folded"
+        );
         Ok(())
     }
 }

@@ -27,6 +27,7 @@ pub fn lower_display_list(
     display_list: &DisplayList,
     trees: &PaintPropertyTrees,
 ) -> Result<DisplayScene, PaintError> {
+    validate_opacity_group_atomicity(display_list, trees)?;
     let mut commands = Vec::with_capacity(display_list.items.len());
     for item in &display_list.items {
         let transform = trees.item_transform(item)?;
@@ -65,6 +66,30 @@ pub fn lower_display_list(
     }
     DisplayScene::new(width, height, background, commands)
         .map_err(|err| PaintError::Raster(err.to_string()))
+}
+
+fn validate_opacity_group_atomicity(
+    display_list: &DisplayList,
+    trees: &PaintPropertyTrees,
+) -> Result<(), PaintError> {
+    let mut counts = std::collections::HashMap::<crate::properties::EffectNodeId, usize>::new();
+    for item in &display_list.items {
+        if trees.effects.opacity_to_root(item.effect)? == 0.0 {
+            continue;
+        }
+        if let Some(group) = trees.effects.nearest_opacity_group(item.effect)? {
+            *counts.entry(group).or_insert(0) += 1;
+        }
+    }
+    for (group, count) in counts {
+        if count > 1 {
+            return Err(PaintError::Unsupported(format!(
+                "group opacity node {} contains {count} items and requires atomic offscreen group compositing",
+                group.0
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn lower_solid_rect(

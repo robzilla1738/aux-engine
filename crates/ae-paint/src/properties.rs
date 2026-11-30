@@ -333,6 +333,48 @@ impl EffectTree {
         Ok(opacity)
     }
 
+    /// Returns effect ids from outermost ancestor to `id`.
+    ///
+    /// # Errors
+    /// Returns errors for invalid ids or cycles.
+    pub fn chain_ids_to_root(&self, mut id: EffectNodeId) -> Result<Vec<EffectNodeId>, PaintError> {
+        let mut chain = Vec::new();
+        loop {
+            let node = self.node(id)?;
+            chain.push(id);
+            let Some(parent) = node.parent else {
+                break;
+            };
+            if parent == id {
+                return Err(PaintError::Validation(
+                    "effect tree contains a self-cycle".into(),
+                ));
+            }
+            id = parent;
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// Returns the nearest ancestor-or-self node that introduces group opacity.
+    ///
+    /// # Errors
+    /// Returns errors for invalid ids, invalid opacity, or cycles.
+    pub fn nearest_opacity_group(
+        &self,
+        id: EffectNodeId,
+    ) -> Result<Option<EffectNodeId>, PaintError> {
+        let mut result = None;
+        for effect_id in self.chain_ids_to_root(id)? {
+            let opacity = self.node(effect_id)?.opacity;
+            validate_opacity(opacity)?;
+            if opacity < 1.0 {
+                result = Some(effect_id);
+            }
+        }
+        Ok(result)
+    }
+
     /// Returns all filters from outermost ancestor to `id`.
     ///
     /// # Errors

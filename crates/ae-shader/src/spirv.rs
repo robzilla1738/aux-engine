@@ -43,6 +43,8 @@ const OP_TYPE_FUNCTION: u16 = 33;
 const OP_CONSTANT_TRUE: u16 = 41;
 const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
+const OP_CONSTANT_COMPOSITE: u16 = 44;
+const OP_CONSTANT_NULL: u16 = 46;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_PARAMETER: u16 = 55;
 const OP_FUNCTION_END: u16 = 56;
@@ -53,6 +55,7 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_VECTOR_EXTRACT_DYNAMIC: u16 = 77;
 const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
@@ -186,6 +189,7 @@ impl std::error::Error for SpirvValidationError {}
 /// Returns [`ShaderError`] if module validation or SPIR-V emission fails.
 pub fn emit_spirv(module: &ShaderModule) -> Result<Vec<u32>, ShaderError> {
     let _validated = validate_module(module)?;
+    preflight_spirv_codegen(module)?;
     let mut builder = SpirvBuilder::new(module);
     builder.build();
     let words = builder.assemble();
@@ -196,6 +200,157 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<Vec<u32>, ShaderError> {
         ))
     })?;
     Ok(words)
+}
+
+fn codegen_error(message: impl Into<String>) -> ShaderError {
+    ShaderError::single(ShaderDiagnostic::new(DiagnosticKind::Codegen, message))
+}
+
+/// Explicitly rejects valid IR forms this backend cannot yet lower correctly.
+/// This is deliberately a hard compile error, never silent zero substitution.
+fn preflight_spirv_codegen(module: &ShaderModule) -> Result<(), ShaderError> {
+    for constant in &module.consts {
+        if !supported_const_expr(&constant.init, module) {
+            return Err(codegen_error(format!(
+                "SPIR-V backend cannot yet constant-evaluate initializer for '{}'; non-literal aggregate/member/index/call const expressions are explicitly unsupported",
+                constant.name
+            )));
+        }
+    }
+    for global in &module.globals {
+        if let Some(init) = &global.init
+            && !supported_const_expr(init, module)
+        {
+            return Err(codegen_error(format!(
+                "SPIR-V backend cannot yet constant-evaluate initializer for global '{}'",
+                global.name
+            )));
+        }
+    }
+    for func in &module.functions {
+        preflight_stmts(&func.body, module)?;
+    }
+    Ok(())
+}
+
+fn supported_const_expr(expr: &Expr, module: &ShaderModule) -> bool {
+    match expr {
+        Expr::BoolLit(_) | Expr::IntLit(_) | Expr::UintLit(_) | Expr::FloatLit(_) => true,
+        Expr::Ident(name) => module.consts.iter().any(|constant| constant.name == *name),
+        Expr::Unary { expr, .. } => supported_const_expr(expr, module),
+        Expr::Binary { lhs, rhs, .. } => scalar_shaped_const(lhs) && scalar_shaped_const(rhs),
+        Expr::TypeConstruct { args, .. } => {
+            args.iter().all(|arg| supported_const_expr(arg, module))
+        }
+        _ => false,
+    }
+}
+
+fn scalar_shaped_const(expr: &Expr) -> bool {
+    match expr {
+        Expr::BoolLit(_) | Expr::IntLit(_) | Expr::UintLit(_) | Expr::FloatLit(_) => true,
+        Expr::Unary { expr, .. } => scalar_shaped_const(expr),
+        Expr::Binary { lhs, rhs, .. } => scalar_shaped_const(lhs) && scalar_shaped_const(rhs),
+        _ => false,
+    }
+}
+
+fn preflight_stmts(stmts: &[Stmt], module: &ShaderModule) -> Result<(), ShaderError> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { init, .. } => preflight_expr(init, module)?,
+            Stmt::Var { init, .. } => {
+                if let Some(init) = init {
+                    preflight_expr(init, module)?;
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                preflight_expr(target, module)?;
+                preflight_expr(value, module)?;
+            }
+            Stmt::Expr { expr, .. } => preflight_expr(expr, module)?,
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                preflight_expr(cond, module)?;
+                preflight_stmts(then_block, module)?;
+                preflight_stmts(else_block, module)?;
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+                ..
+            } => {
+                if let Some(init) = init {
+                    preflight_stmts(std::slice::from_ref(init), module)?;
+                }
+                if let Some(cond) = cond {
+                    preflight_expr(cond, module)?;
+                }
+                if let Some(update) = update {
+                    preflight_stmts(std::slice::from_ref(update), module)?;
+                }
+                preflight_stmts(body, module)?;
+            }
+            Stmt::While { cond, body, .. } => {
+                preflight_expr(cond, module)?;
+                preflight_stmts(body, module)?;
+            }
+            Stmt::Loop { body, .. } => preflight_stmts(body, module)?,
+            Stmt::Return { value, .. } => {
+                if let Some(value) = value {
+                    preflight_expr(value, module)?;
+                }
+            }
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn preflight_expr(expr: &Expr, module: &ShaderModule) -> Result<(), ShaderError> {
+    match expr {
+        Expr::Index { base, index } => {
+            let rvalue_array_or_matrix = match base.as_ref() {
+                Expr::TypeConstruct { ty, .. } => {
+                    matches!(ty, Type::Array { .. } | Type::Matrix { .. })
+                }
+                Expr::Call { callee, .. } => module.find_function(callee).is_some_and(|func| {
+                    matches!(func.return_type, Type::Array { .. } | Type::Matrix { .. })
+                }),
+                _ => false,
+            };
+            if rvalue_array_or_matrix {
+                return Err(codegen_error(
+                    "SPIR-V backend explicitly rejects dynamic/constant indexing of rvalue arrays and matrices until temporary composite lowering is implemented",
+                ));
+            }
+            preflight_expr(base, module)?;
+            preflight_expr(index, module)?;
+        }
+        Expr::Unary { expr, .. } => preflight_expr(expr, module)?,
+        Expr::Binary { lhs, rhs, .. } => {
+            preflight_expr(lhs, module)?;
+            preflight_expr(rhs, module)?;
+        }
+        Expr::Member { base, .. } => preflight_expr(base, module)?,
+        Expr::TypeConstruct { args, .. } | Expr::Call { args, .. } => {
+            for arg in args {
+                preflight_expr(arg, module)?;
+            }
+        }
+        Expr::BoolLit(_)
+        | Expr::IntLit(_)
+        | Expr::UintLit(_)
+        | Expr::FloatLit(_)
+        | Expr::Ident(_) => {}
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1258,6 +1413,7 @@ impl<'a> SpirvBuilder<'a> {
                 }
                 let (bv, bt) = self.emit_expr(base, scopes, insts);
                 let _ = self.emit_expr(index, scopes, insts);
+                let base_is_vector = matches!(&bt, Type::Vector { .. });
                 let elem_ty = match bt {
                     Type::Array { elem, .. } => *elem,
                     Type::Vector { scalar, .. } => Type::Scalar(scalar),
@@ -1266,7 +1422,15 @@ impl<'a> SpirvBuilder<'a> {
                 };
                 let ty_id = self.type_id(&elem_ty);
                 let id = self.alloc_id();
-                push_inst(insts, OP_COMPOSITE_EXTRACT, &[ty_id, id, bv, 0]);
+                if base_is_vector {
+                    let (index_id, _) = self.emit_expr(index, scopes, insts);
+                    push_inst(insts, OP_VECTOR_EXTRACT_DYNAMIC, &[ty_id, id, bv, index_id]);
+                } else {
+                    // Arrays and matrices that are genuine rvalues are rejected by the
+                    // SPIR-V preflight below. Addressable array/matrix indexing has
+                    // already been handled through OpAccessChain above.
+                    push_inst(insts, OP_COMPOSITE_EXTRACT, &[ty_id, id, bv, 0]);
+                }
                 (id, elem_ty)
             }
             Expr::TypeConstruct { ty, args } => self.emit_type_construct(ty, args, scopes, insts),
@@ -1424,7 +1588,7 @@ impl<'a> SpirvBuilder<'a> {
             push_inst(
                 insts,
                 OP_IMAGE_FETCH,
-                &[res_ty_id, res_id, eval[0].0, eval[1].0],
+                &[res_ty_id, res_id, eval[0].0, eval[1].0, 1, eval[2].0],
             );
             return (res_id, res_ty);
         }
@@ -1494,6 +1658,7 @@ impl<'a> SpirvBuilder<'a> {
             "mix" => Some(46),
             "step" => Some(48),
             "smoothstep" => Some(49),
+            "fma" => Some(50),
             "length" => Some(66),
             "distance" => Some(67),
             "cross" => Some(68),
@@ -1701,33 +1866,27 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn zero_value(&mut self, ty: &Type, insts: &mut Vec<u32>) -> u32 {
+    fn zero_value(&mut self, ty: &Type, _insts: &mut Vec<u32>) -> u32 {
         match ty {
             Type::Scalar(ScalarType::Bool) => self.const_bool(false),
             Type::Scalar(ScalarType::I32) => self.const_i32(0),
             Type::Scalar(ScalarType::U32) => self.const_u32(0),
-            Type::Vector { size, scalar } => {
-                let z = self.zero_value(&Type::Scalar(*scalar), insts);
-                self.splat_scalar(z, *size, *scalar, insts)
-            }
-            Type::Struct(sname) => {
-                let ty_id = self.type_id(ty);
-                let field_tys: Vec<Type> = self
-                    .struct_defs
-                    .get(sname.as_str())
-                    .map(|s| s.fields.iter().map(|f| f.ty.clone()).collect())
-                    .unwrap_or_default();
-                let mut ops = vec![ty_id, 0];
-                for ft in &field_tys {
-                    ops.push(self.zero_value(ft, insts));
-                }
-                let id = self.alloc_id();
-                ops[1] = id;
-                push_inst(insts, OP_COMPOSITE_CONSTRUCT, &ops);
-                id
+            Type::Vector { .. } | Type::Matrix { .. } | Type::Array { .. } | Type::Struct(_) => {
+                self.const_null(ty)
             }
             _ => self.const_f32(0.0),
         }
+    }
+
+    fn const_null(&mut self, ty: &Type) -> u32 {
+        let ty_id = self.type_id(ty);
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_CONSTANT_NULL,
+            &[ty_id, id],
+        );
+        id
     }
 
     fn eval_const_expr(&mut self, expr: &Expr, hint: Option<&Type>) -> (u32, Type) {
@@ -1743,6 +1902,13 @@ impl<'a> SpirvBuilder<'a> {
             }
             Expr::UintLit(v) => (self.const_u32(*v), Type::Scalar(ScalarType::U32)),
             Expr::FloatLit(v) => (self.const_f32(*v), Type::Scalar(ScalarType::F32)),
+            Expr::Ident(name) => {
+                if let Some((id, ty)) = self.const_values.get(name).cloned() {
+                    (id, ty)
+                } else {
+                    (self.const_f32(0.0), Type::Scalar(ScalarType::F32))
+                }
+            }
             Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: inner,
@@ -1752,10 +1918,103 @@ impl<'a> SpirvBuilder<'a> {
                     self.const_i32(v.wrapping_neg()),
                     Type::Scalar(ScalarType::I32),
                 ),
-                _ => (self.const_f32(0.0), Type::Scalar(ScalarType::F32)),
+                _ => {
+                    let (inner_id, inner_ty) = self.eval_const_expr(inner, hint);
+                    (inner_id, inner_ty)
+                }
             },
+            Expr::Binary { op, lhs, rhs } => {
+                if let Some((id, ty)) = self.fold_scalar_const_binary(*op, lhs, rhs, hint) {
+                    (id, ty)
+                } else {
+                    (self.const_f32(0.0), Type::Scalar(ScalarType::F32))
+                }
+            }
+            Expr::TypeConstruct { ty, args } => {
+                if args.is_empty() {
+                    return (self.const_null(ty), ty.clone());
+                }
+                if matches!(
+                    ty,
+                    Type::Vector { .. } | Type::Array { .. } | Type::Matrix { .. }
+                ) {
+                    let ty_id = self.type_id(ty);
+                    let mut ids = Vec::new();
+                    for arg in args {
+                        ids.push(self.eval_const_expr(arg, None).0);
+                    }
+                    let id = self.alloc_id();
+                    let mut ops = vec![ty_id, id];
+                    ops.extend(ids);
+                    push_inst(&mut self.types_consts_globals, OP_CONSTANT_COMPOSITE, &ops);
+                    (id, ty.clone())
+                } else {
+                    self.eval_const_expr(&args[0], Some(ty))
+                }
+            }
             _ => (self.const_f32(0.0), Type::Scalar(ScalarType::F32)),
         }
+    }
+
+    fn fold_scalar_const_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        hint: Option<&Type>,
+    ) -> Option<(u32, Type)> {
+        let lv = scalar_const_value(lhs)?;
+        let rv = scalar_const_value(rhs)?;
+        let value = match (op, lv, rv) {
+            (BinaryOp::Add, ConstScalar::F32(a), ConstScalar::F32(b)) => ConstScalar::F32(a + b),
+            (BinaryOp::Sub, ConstScalar::F32(a), ConstScalar::F32(b)) => ConstScalar::F32(a - b),
+            (BinaryOp::Mul, ConstScalar::F32(a), ConstScalar::F32(b)) => ConstScalar::F32(a * b),
+            (BinaryOp::Div, ConstScalar::F32(a), ConstScalar::F32(b)) => ConstScalar::F32(a / b),
+            (BinaryOp::Add, ConstScalar::I32(a), ConstScalar::I32(b)) => {
+                ConstScalar::I32(a.wrapping_add(b))
+            }
+            (BinaryOp::Sub, ConstScalar::I32(a), ConstScalar::I32(b)) => {
+                ConstScalar::I32(a.wrapping_sub(b))
+            }
+            (BinaryOp::Mul, ConstScalar::I32(a), ConstScalar::I32(b)) => {
+                ConstScalar::I32(a.wrapping_mul(b))
+            }
+            (BinaryOp::Add, ConstScalar::U32(a), ConstScalar::U32(b)) => {
+                ConstScalar::U32(a.wrapping_add(b))
+            }
+            (BinaryOp::Sub, ConstScalar::U32(a), ConstScalar::U32(b)) => {
+                ConstScalar::U32(a.wrapping_sub(b))
+            }
+            (BinaryOp::Mul, ConstScalar::U32(a), ConstScalar::U32(b)) => {
+                ConstScalar::U32(a.wrapping_mul(b))
+            }
+            _ => return None,
+        };
+        let ty = match value {
+            ConstScalar::F32(_) => Type::Scalar(ScalarType::F32),
+            ConstScalar::I32(_) => {
+                if hint == Some(&Type::Scalar(ScalarType::U32)) {
+                    Type::Scalar(ScalarType::U32)
+                } else {
+                    Type::Scalar(ScalarType::I32)
+                }
+            }
+            ConstScalar::U32(_) => Type::Scalar(ScalarType::U32),
+            ConstScalar::Bool(_) => Type::Scalar(ScalarType::Bool),
+        };
+        let id = match value {
+            ConstScalar::F32(v) => self.const_f32(v),
+            ConstScalar::I32(v) => {
+                if ty == Type::Scalar(ScalarType::U32) {
+                    self.const_u32(u32::try_from(v).unwrap_or(0))
+                } else {
+                    self.const_i32(v)
+                }
+            }
+            ConstScalar::U32(v) => self.const_u32(v),
+            ConstScalar::Bool(v) => self.const_bool(v),
+        };
+        Some((id, ty))
     }
 
     fn const_bool(&mut self, v: bool) -> u32 {
@@ -1891,6 +2150,12 @@ impl<'a> SpirvBuilder<'a> {
                     OP_TYPE_ARRAY,
                     &[id, elem_id, len_id],
                 );
+                let stride = key_std430_size(elem, &self.struct_defs).max(4);
+                push_inst(
+                    &mut self.annotations,
+                    OP_DECORATE,
+                    &[id, DEC_ARRAY_STRIDE, stride],
+                );
                 id
             }
             TypeKey::RuntimeArray(elem) => {
@@ -2001,6 +2266,69 @@ impl<'a> SpirvBuilder<'a> {
         let mut ops = vec![target_id];
         encode_string_words(name, &mut ops);
         push_inst(&mut self.names, OP_NAME, &ops);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConstScalar {
+    Bool(bool),
+    I32(i32),
+    U32(u32),
+    F32(f32),
+}
+
+fn scalar_const_value(expr: &Expr) -> Option<ConstScalar> {
+    match expr {
+        Expr::BoolLit(v) => Some(ConstScalar::Bool(*v)),
+        Expr::IntLit(v) => Some(ConstScalar::I32(*v)),
+        Expr::UintLit(v) => Some(ConstScalar::U32(*v)),
+        Expr::FloatLit(v) => Some(ConstScalar::F32(*v)),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match scalar_const_value(expr)? {
+            ConstScalar::I32(v) => Some(ConstScalar::I32(v.wrapping_neg())),
+            ConstScalar::F32(v) => Some(ConstScalar::F32(-v)),
+            _ => None,
+        },
+        Expr::Binary { op, lhs, rhs } => {
+            let l = scalar_const_value(lhs)?;
+            let r = scalar_const_value(rhs)?;
+            match (op, l, r) {
+                (BinaryOp::Add, ConstScalar::F32(a), ConstScalar::F32(b)) => {
+                    Some(ConstScalar::F32(a + b))
+                }
+                (BinaryOp::Sub, ConstScalar::F32(a), ConstScalar::F32(b)) => {
+                    Some(ConstScalar::F32(a - b))
+                }
+                (BinaryOp::Mul, ConstScalar::F32(a), ConstScalar::F32(b)) => {
+                    Some(ConstScalar::F32(a * b))
+                }
+                (BinaryOp::Div, ConstScalar::F32(a), ConstScalar::F32(b)) => {
+                    Some(ConstScalar::F32(a / b))
+                }
+                (BinaryOp::Add, ConstScalar::I32(a), ConstScalar::I32(b)) => {
+                    Some(ConstScalar::I32(a.wrapping_add(b)))
+                }
+                (BinaryOp::Sub, ConstScalar::I32(a), ConstScalar::I32(b)) => {
+                    Some(ConstScalar::I32(a.wrapping_sub(b)))
+                }
+                (BinaryOp::Mul, ConstScalar::I32(a), ConstScalar::I32(b)) => {
+                    Some(ConstScalar::I32(a.wrapping_mul(b)))
+                }
+                (BinaryOp::Add, ConstScalar::U32(a), ConstScalar::U32(b)) => {
+                    Some(ConstScalar::U32(a.wrapping_add(b)))
+                }
+                (BinaryOp::Sub, ConstScalar::U32(a), ConstScalar::U32(b)) => {
+                    Some(ConstScalar::U32(a.wrapping_sub(b)))
+                }
+                (BinaryOp::Mul, ConstScalar::U32(a), ConstScalar::U32(b)) => {
+                    Some(ConstScalar::U32(a.wrapping_mul(b)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

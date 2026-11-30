@@ -28,6 +28,7 @@ const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
 const MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB: usize = 71;
 const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
 const MTL_PIXEL_FORMAT_RGBA16_FLOAT: usize = 115;
+const MTL_PIXEL_FORMAT_RGBA32_FLOAT: usize = 125;
 const MTL_LOAD_ACTION_CLEAR: usize = 2;
 const MTL_STORE_ACTION_STORE: usize = 1;
 const MTL_PRIMITIVE_TYPE_TRIANGLE: usize = 3;
@@ -331,7 +332,7 @@ impl MetalDevice {
         ffi::send_void1_usize(
             attachment,
             required_selector(c"setSourceRGBBlendFactor:")?,
-            4, // MTLBlendFactorSourceAlpha
+            1, // MTLBlendFactorOne: fragment output is premultiplied
         );
         ffi::send_void1_usize(
             attachment,
@@ -748,6 +749,7 @@ const fn metal_pixel_format(format: PixelFormat) -> usize {
         PixelFormat::Rgba8UnormSrgb => MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB,
         PixelFormat::Bgra8Unorm => MTL_PIXEL_FORMAT_BGRA8_UNORM,
         PixelFormat::Rgba16Float => MTL_PIXEL_FORMAT_RGBA16_FLOAT,
+        PixelFormat::Rgba32Float => MTL_PIXEL_FORMAT_RGBA32_FLOAT,
     }
 }
 

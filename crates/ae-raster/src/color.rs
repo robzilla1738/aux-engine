@@ -137,6 +137,77 @@ impl LinearColor {
     }
 }
 
+/// Premultiplied-alpha linear color used as the coherent intermediate framebuffer
+/// representation on CPU and GPU rasterizers.
+///
+/// RGB channels store `straight_rgb * alpha`. This representation makes
+/// Porter-Duff source-over a linear accumulation and avoids unrepresentable
+/// color/alpha pairs while compositing transparent scenes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PremulLinearColor {
+    /// Premultiplied linear red channel.
+    pub(crate) r: f32,
+    /// Premultiplied linear green channel.
+    pub(crate) g: f32,
+    /// Premultiplied linear blue channel.
+    pub(crate) b: f32,
+    /// Straight alpha channel in `[0, 1]`.
+    pub(crate) a: f32,
+}
+
+impl PremulLinearColor {
+    /// Converts straight-alpha linear input into the canonical premultiplied state.
+    #[must_use]
+    pub(crate) fn from_straight(color: LinearColor) -> Self {
+        Self {
+            r: color.r * color.a,
+            g: color.g * color.a,
+            b: color.b * color.a,
+            a: color.a,
+        }
+    }
+
+    /// Scales color and alpha by geometric coverage.
+    #[must_use]
+    pub(crate) fn scaled_coverage(self, coverage: f32) -> Self {
+        Self {
+            r: self.r * coverage,
+            g: self.g * coverage,
+            b: self.b * coverage,
+            a: self.a * coverage,
+        }
+    }
+
+    /// Porter-Duff source-over compositing in premultiplied form.
+    ///
+    /// Spec: Compositing and Blending Level 1 §5.1 (`source-over`).
+    #[must_use]
+    pub(crate) fn source_over(self, dst: Self) -> Self {
+        let inv_src_a = 1.0 - self.a;
+        Self {
+            r: self.r + (dst.r * inv_src_a),
+            g: self.g + (dst.g * inv_src_a),
+            b: self.b + (dst.b * inv_src_a),
+            a: self.a + (dst.a * inv_src_a),
+        }
+    }
+
+    /// Converts back to straight alpha for final encoding. Fully transparent
+    /// pixels have indeterminate straight color and canonically become black.
+    #[must_use]
+    pub(crate) fn to_straight(self) -> LinearColor {
+        if self.a == 0.0 {
+            return LinearColor::TRANSPARENT;
+        }
+        LinearColor {
+            r: self.r / self.a,
+            g: self.g / self.a,
+            b: self.b / self.a,
+            a: self.a,
+        }
+    }
+}
+
 /// Gamma-encoded color paired with its color space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color {

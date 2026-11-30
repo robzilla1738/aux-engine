@@ -14,7 +14,7 @@ use ae_gpu::{
 };
 
 use crate::RasterError;
-use crate::color::{LinearColor, quantize_u8, srgb_decode, srgb_encode};
+use crate::color::{LinearColor, PremulLinearColor, quantize_u8, srgb_encode};
 use crate::cpu::{REFERENCE_FLATTEN_TOLERANCE, REFERENCE_SAMPLES_PER_AXIS};
 use crate::geometry::{Rect, exact_u32_to_f32};
 use crate::path::{FillRule, LineSegment, Path};
@@ -121,7 +121,8 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             y,
         );
     }
-    return vec4<f32>(color.x, color.y, color.z, color.w * coverage);
+    let alpha = color.w * coverage;
+    return vec4<f32>(color.x * alpha, color.y * alpha, color.z * alpha, alpha);
 }
 ";
 
@@ -178,27 +179,17 @@ fn axis_coverage(edge0: f32, edge1: f32, center: f32) -> f32 {
     return clamp(min(edge1, hi) - max(edge0, lo), 0.0, 1.0);
 }
 
-fn clip_coverage(clip: vec4<f32>, x: f32, y: f32) -> f32 {
-    return axis_coverage(clip.x, clip.z, x) * axis_coverage(clip.y, clip.w, y);
+fn sample_in_clip(clip: vec4<f32>, x: f32, y: f32) -> bool {
+    return x >= clip.x && x < clip.z && y >= clip.y && y < clip.w;
 }
 
-fn source_over(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
+fn source_over_premul(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
     let inv_src_a = 1.0 - src.w;
-    let out_a = src.w + (dst.w * inv_src_a);
-    if (out_a == 0.0) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    }
-    let src_r = src.x * src.w;
-    let src_g = src.y * src.w;
-    let src_b = src.z * src.w;
-    let dst_r = (dst.x * dst.w) * inv_src_a;
-    let dst_g = (dst.y * dst.w) * inv_src_a;
-    let dst_b = (dst.z * dst.w) * inv_src_a;
     return vec4<f32>(
-        (src_r + dst_r) / out_a,
-        (src_g + dst_g) / out_a,
-        (src_b + dst_b) / out_a,
-        out_a,
+        src.x + (dst.x * inv_src_a),
+        src.y + (dst.y * inv_src_a),
+        src.z + (dst.z * inv_src_a),
+        src.w + (dst.w * inv_src_a),
     );
 }
 
@@ -226,22 +217,22 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (even_odd) {
                         hit = inside_even_odd(sample_x, sample_y, job.z, job.w);
                     }
-                    if (hit) {
+                    if (hit && sample_in_clip(clip, sample_x, sample_y)) {
                         covered = covered + 1u;
                     }
                 }
             }
-            let coverage0 = f32(covered) / f32(samples * samples);
-            let coverage = coverage0 * clip_coverage(clip, f32(px) + 0.5, f32(py) + 0.5);
+            let coverage = f32(covered) / f32(samples * samples);
             if (coverage > 0.0) {
                 let index = (py * width) + px;
+                let alpha = path_color.w * coverage;
                 let src = vec4<f32>(
-                    path_color.x,
-                    path_color.y,
-                    path_color.z,
-                    path_color.w * coverage,
+                    path_color.x * alpha,
+                    path_color.y * alpha,
+                    path_color.z * alpha,
+                    alpha,
                 );
-                framebuffer[index] = source_over(src, framebuffer[index]);
+                framebuffer[index] = source_over_premul(src, framebuffer[index]);
             }
         }
     }
@@ -282,7 +273,7 @@ impl HybridRasterizer {
                     vertex: "vs_main",
                     fragment: "fs_main",
                 },
-                PixelFormat::Rgba8UnormSrgb,
+                PixelFormat::Rgba32Float,
             )
             .map_err(RasterError::Gpu)?;
         let path_library = device.compile_wgsl(TIER_B_WGSL).map_err(RasterError::Gpu)?;
@@ -326,7 +317,7 @@ impl HybridRasterizer {
             .device
             .create_texture(
                 Extent3d::new(scene.width, scene.height, 1),
-                PixelFormat::Rgba8UnormSrgb,
+                PixelFormat::Rgba32Float,
                 usage,
             )
             .map_err(RasterError::Gpu)?;
@@ -334,7 +325,6 @@ impl HybridRasterizer {
         // Initialize once up front so path-only scenes never read undefined texture
         // memory and path/rect interleaving always composites over the background.
         write_background_to_texture(&self.device, &mut target, scene)?;
-        let mut cleared = true;
         let mut batch = Vec::new();
         for command in &scene.commands {
             match command {
@@ -363,17 +353,18 @@ impl HybridRasterizer {
                     color,
                     clip,
                 } => {
-                    self.flush_tier_a(scene, &mut target, &mut cleared, &mut batch)?;
+                    self.flush_tier_a(scene, &mut target, &mut batch)?;
                     self.execute_tier_b(scene, &mut target, path, *fill_rule, *color, *clip)?;
                 }
             }
         }
-        self.flush_tier_a(scene, &mut target, &mut cleared, &mut batch)?;
+        self.flush_tier_a(scene, &mut target, &mut batch)?;
 
-        let rgba = self
+        let premul_bytes = self
             .device
             .read_texture(&target)
             .map_err(RasterError::Gpu)?;
+        let rgba = premul_linear_to_rgba8(&premul_bytes)?;
         Image::new(scene.width, scene.height, rgba)
     }
 
@@ -381,7 +372,6 @@ impl HybridRasterizer {
         &self,
         scene: &DisplayScene,
         target: &mut Texture,
-        cleared: &mut bool,
         batch: &mut Vec<QuadInstanceData>,
     ) -> Result<(), RasterError> {
         if batch.is_empty() {
@@ -427,21 +417,11 @@ impl HybridRasterizer {
                 index: 1,
             },
         ];
-        let clear_color = if *cleared {
-            None
-        } else {
-            Some([
-                f64::from(scene.background.r),
-                f64::from(scene.background.g),
-                f64::from(scene.background.b),
-                f64::from(scene.background.a),
-            ])
-        };
         self.device
             .execute_render_pass(RenderPassDesc {
                 pipeline: &self.quad_pipeline,
                 target,
-                clear_color,
+                clear_color: None,
                 vertex_buffers: &bindings,
                 draw: DrawCommand {
                     topology: PrimitiveTopology::TriangleList,
@@ -451,7 +431,6 @@ impl HybridRasterizer {
                 },
             })
             .map_err(RasterError::Gpu)?;
-        *cleared = true;
         batch.clear();
         Ok(())
     }
@@ -475,8 +454,7 @@ impl HybridRasterizer {
                 "Tier B sparse-strip compute execution requires a tested Metal backend in this milestone",
             )));
         }
-        let rgba = self.device.read_texture(target).map_err(RasterError::Gpu)?;
-        let mut linear = rgba_to_linear(&rgba);
+        let mut linear = self.device.read_texture(target).map_err(RasterError::Gpu)?;
         let prepared = prepare_strip_jobs(scene.width, scene.height, &segments)?;
         if prepared.job_count == 0 {
             return Ok(());
@@ -578,9 +556,8 @@ impl HybridRasterizer {
             .read_buffer(&framebuffer_buffer, 0, linear.len())
             .map_err(RasterError::Gpu)?;
         linear.copy_from_slice(&readback);
-        let rgba_out = linear_to_rgba(&linear)?;
         self.device
-            .write_texture(target, &rgba_out)
+            .write_texture(target, &linear)
             .map_err(RasterError::Gpu)?;
         Ok(())
     }
@@ -715,7 +692,7 @@ fn write_background_to_texture(
     target: &mut Texture,
     scene: &DisplayScene,
 ) -> Result<(), RasterError> {
-    let rgba = scene.background.to_rgba8_srgb();
+    let background = PremulLinearColor::from_straight(scene.background);
     let pixel_count = usize::try_from(scene.width)
         .ok()
         .and_then(|w| {
@@ -724,57 +701,50 @@ fn write_background_to_texture(
                 .and_then(|h| w.checked_mul(h))
         })
         .ok_or_else(|| RasterError::Validation("scene pixel count overflows usize".into()))?;
-    let mut bytes = Vec::with_capacity(pixel_count.saturating_mul(4));
+    let mut bytes = Vec::with_capacity(pixel_count.saturating_mul(16));
     for _ in 0..pixel_count {
-        bytes.extend_from_slice(&rgba);
+        for value in [background.r, background.g, background.b, background.a] {
+            push_f32(&mut bytes, value);
+        }
     }
     device
         .write_texture(target, &bytes)
         .map_err(RasterError::Gpu)
 }
 
-fn rgba_to_linear(rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity((rgba.len() / 4).saturating_mul(16));
-    for pixel in rgba.as_chunks::<4>().0 {
-        let encoded = [
-            f32::from(pixel[0]) / 255.0,
-            f32::from(pixel[1]) / 255.0,
-            f32::from(pixel[2]) / 255.0,
-            f32::from(pixel[3]) / 255.0,
-        ];
-        let linear = [
-            srgb_decode(encoded[0]),
-            srgb_decode(encoded[1]),
-            srgb_decode(encoded[2]),
-            encoded[3],
-        ];
-        for value in linear {
-            push_f32(&mut out, value);
-        }
-    }
-    out
-}
-
-fn linear_to_rgba(linear: &[u8]) -> Result<Vec<u8>, RasterError> {
+fn premul_linear_to_rgba8(linear: &[u8]) -> Result<Vec<u8>, RasterError> {
     if !linear.len().is_multiple_of(16) {
         return Err(RasterError::Validation(
-            "linear framebuffer byte length is not vec4-aligned".into(),
+            "premultiplied linear framebuffer byte length is not vec4-aligned".into(),
         ));
     }
     let mut out = Vec::with_capacity((linear.len() / 16).saturating_mul(4));
     for texel in linear.as_chunks::<16>().0 {
-        for channel_index in 0..4 {
+        let mut values = [0.0_f32; 4];
+        for (channel_index, value) in values.iter_mut().enumerate() {
             let start = channel_index * 4;
-            let value = f32::from_le_bytes([
+            *value = f32::from_le_bytes([
                 texel[start],
                 texel[start + 1],
                 texel[start + 2],
                 texel[start + 3],
             ]);
+        }
+        let straight = PremulLinearColor {
+            r: values[0],
+            g: values[1],
+            b: values[2],
+            a: values[3],
+        }
+        .to_straight();
+        for (channel_index, value) in [straight.r, straight.g, straight.b, straight.a]
+            .iter()
+            .enumerate()
+        {
             let encoded = if channel_index == 3 {
-                value
+                *value
             } else {
-                srgb_encode(value)
+                srgb_encode(*value)
             };
             out.push(quantize_u8(encoded));
         }
@@ -915,6 +885,163 @@ mod tests {
             .zip(&gpu.pixels)
             .fold(0_u8, |max, (a, b)| max.max(a.abs_diff(*b)));
         assert!(max_delta <= 1, "path-only max delta {max_delta}");
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn assert_cpu_gpu_within_one_lsb(scene: &DisplayScene) -> Result<u8, RasterError> {
+        let cpu = CpuRasterizer::new().rasterize(scene)?;
+        let gpu = HybridRasterizer::new()?.rasterize(scene)?;
+        let mut max_delta = 0_u8;
+        for (index, (cpu_px, gpu_px)) in cpu.pixels.iter().zip(&gpu.pixels).enumerate() {
+            let delta = cpu_px.abs_diff(*gpu_px);
+            if delta > max_delta {
+                max_delta = delta;
+            }
+            assert!(
+                delta <= 1,
+                "byte {index} cpu={cpu_px} gpu={gpu_px} delta={delta}"
+            );
+        }
+        Ok(max_delta)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_transparent_overlapping_alpha_matches_cpu() -> Result<(), RasterError> {
+        let red_half = LinearColor::new(1.0, 0.0, 0.0, 0.5)?;
+        let blue_half = LinearColor::new(0.0, 0.0, 1.0, 0.5)?;
+        let scene = DisplayScene::new(
+            24,
+            24,
+            LinearColor::TRANSPARENT,
+            vec![
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(2.25, 2.25, 17.75, 17.75)?,
+                    color: red_half,
+                    clip: None,
+                },
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(8.25, 6.25, 21.75, 20.75)?,
+                    color: blue_half,
+                    clip: None,
+                },
+            ],
+        )?;
+        let max_delta = assert_cpu_gpu_within_one_lsb(&scene)?;
+        assert!(max_delta <= 1, "transparent alpha max delta {max_delta}");
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_interleaved_alpha_path_rect_path_matches_cpu() -> Result<(), RasterError> {
+        let mut first = crate::path::Path::builder();
+        first.move_to(2.2, 2.4)?;
+        first.line_to(21.8, 4.1)?;
+        first.line_to(9.0, 19.8)?;
+        // Deliberately not closed: filling must implicitly close this subpath.
+        let mut second = crate::path::Path::builder();
+        second.move_to(14.0, 3.0)?;
+        second.line_to(23.0, 13.5)?;
+        second.line_to(12.5, 22.0)?;
+        second.line_to(8.5, 11.0)?;
+        second.close();
+        let scene = DisplayScene::new(
+            26,
+            26,
+            LinearColor::TRANSPARENT,
+            vec![
+                DisplayCommand::FillPath {
+                    path: first.finish(),
+                    fill_rule: FillRule::NonZero,
+                    color: LinearColor::new(1.0, 0.15, 0.0, 0.45)?,
+                    clip: None,
+                },
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(5.5, 5.5, 19.5, 18.5)?,
+                    color: LinearColor::new(0.0, 0.2, 1.0, 0.5)?,
+                    clip: None,
+                },
+                DisplayCommand::FillPath {
+                    path: second.finish(),
+                    fill_rule: FillRule::NonZero,
+                    color: LinearColor::new(0.0, 0.8, 0.2, 0.35)?,
+                    clip: None,
+                },
+            ],
+        )?;
+        let max_delta = assert_cpu_gpu_within_one_lsb(&scene)?;
+        assert!(max_delta <= 1, "interleaved alpha max delta {max_delta}");
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_clipped_even_odd_self_intersecting_path_matches_cpu() -> Result<(), RasterError> {
+        let mut star = crate::path::Path::builder();
+        star.move_to(4.0, 13.0)?;
+        star.line_to(24.0, 13.0)?;
+        star.line_to(8.0, 24.0)?;
+        star.line_to(14.0, 3.0)?;
+        star.line_to(20.0, 24.0)?;
+        // Open self-intersecting contour is implicitly closed for filling.
+        let scene = DisplayScene::new(
+            28,
+            28,
+            LinearColor::TRANSPARENT,
+            vec![DisplayCommand::FillPath {
+                path: star.finish(),
+                fill_rule: FillRule::EvenOdd,
+                color: LinearColor::new(0.9, 0.3, 0.1, 0.7)?,
+                clip: Some(Rect::new(6.25, 5.5, 22.75, 21.25)?),
+            }],
+        )?;
+        let max_delta = assert_cpu_gpu_within_one_lsb(&scene)?;
+        assert!(max_delta <= 1, "clipped even-odd max delta {max_delta}");
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_missing_and_extra_geometry_are_observably_compared() -> Result<(), RasterError> {
+        let base = DisplayScene::new(
+            20,
+            20,
+            LinearColor::TRANSPARENT,
+            vec![DisplayCommand::SolidRect {
+                rect: Rect::new(2.0, 2.0, 18.0, 18.0)?,
+                color: LinearColor::new(0.2, 0.4, 1.0, 0.4)?,
+                clip: None,
+            }],
+        )?;
+        let mut triangle = crate::path::Path::builder();
+        triangle.move_to(8.0, 5.0)?;
+        triangle.line_to(17.0, 15.0)?;
+        triangle.line_to(4.0, 15.0)?;
+        triangle.close();
+        let mut commands = base.commands.clone();
+        commands.push(DisplayCommand::FillPath {
+            path: triangle.finish(),
+            fill_rule: FillRule::NonZero,
+            color: LinearColor::new(1.0, 0.0, 0.0, 0.6)?,
+            clip: None,
+        });
+        let with_extra = DisplayScene::new(20, 20, LinearColor::TRANSPARENT, commands)?;
+        let base_cpu = CpuRasterizer::new().rasterize(&base)?;
+        let extra_cpu = CpuRasterizer::new().rasterize(&with_extra)?;
+        assert_ne!(
+            base_cpu.pixel(12, 12),
+            extra_cpu.pixel(12, 12),
+            "CPU oracle must observe the additional triangle"
+        );
+        assert_eq!(
+            base_cpu.pixel(1, 1),
+            extra_cpu.pixel(1, 1),
+            "pixels outside the additional geometry must remain unchanged"
+        );
+        assert_cpu_gpu_within_one_lsb(&base)?;
+        assert_cpu_gpu_within_one_lsb(&with_extra)?;
         Ok(())
     }
 }

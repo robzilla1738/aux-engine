@@ -1,0 +1,84 @@
+#![forbid(unsafe_code)]
+
+//! Element tree and the layout entry points.
+//!
+//! Spec: CSS Display 3 §2 (box tree) and CSS 2.2 §9.4 (normal flow).
+
+use ae_style::ComputedStyle;
+use ae_text::FontSet;
+
+use crate::block::{self, BlockContext};
+use crate::constraint::ConstraintSpace;
+use crate::error::LayoutError;
+use crate::exclusion::ExclusionSpace;
+use crate::fragment::FragmentTree;
+use crate::token::BreakToken;
+use crate::used::{Inherited, Role};
+
+/// One element and the computed style the formatters read.
+#[derive(Debug, Clone)]
+pub struct ElementNode<'a> {
+    /// Computed style. Layout does not invent a parallel property bag.
+    pub style: &'a ComputedStyle,
+    /// Child nodes in source order.
+    pub children: Vec<Node<'a>>,
+}
+
+/// A child of an element.
+#[derive(Debug, Clone)]
+pub enum Node<'a> {
+    /// Element box.
+    Element(ElementNode<'a>),
+    /// Text node. Shaping and white space run in the inline formatter.
+    Text(&'a str),
+}
+
+/// A fragment tree and, when the box fragmented, where to resume.
+#[derive(Debug, Clone)]
+pub struct LayoutResult {
+    /// Root border box. Children share its coordinate space.
+    pub fragment_tree: FragmentTree,
+    /// Resume point for the next fragment, if the box broke.
+    pub break_token: Option<BreakToken>,
+}
+
+/// Lays out `root` in `constraint`.
+///
+/// # Errors
+/// Returns [`LayoutError::Unsupported`] when a layout-affecting value is not
+/// implemented, and [`LayoutError::Text`] when shaping or font selection fails.
+pub fn layout(
+    root: &ElementNode<'_>,
+    fonts: &FontSet,
+    constraint: &ConstraintSpace,
+) -> Result<LayoutResult, LayoutError> {
+    layout_with_break(root, fonts, constraint, None)
+}
+
+/// Lays out `root`, resuming at `break_token` when a previous fragment broke.
+///
+/// # Errors
+/// Returns [`LayoutError::Unsupported`] when a layout-affecting value is not
+/// implemented, and [`LayoutError::Text`] when shaping or font selection fails.
+pub fn layout_with_break(
+    root: &ElementNode<'_>,
+    fonts: &FontSet,
+    constraint: &ConstraintSpace,
+    break_token: Option<&BreakToken>,
+) -> Result<LayoutResult, LayoutError> {
+    let ctx = BlockContext {
+        fonts,
+        constraint,
+        role: Role::Root,
+        resume: break_token,
+        inherited: &Inherited::root(),
+    };
+    let mut exclusions = ExclusionSpace::new();
+    let laid = block::layout_block(root, &ctx, &mut exclusions)?;
+    Ok(LayoutResult {
+        fragment_tree: FragmentTree {
+            root: laid.fragment,
+        },
+        break_token: laid.break_token,
+    })
+}

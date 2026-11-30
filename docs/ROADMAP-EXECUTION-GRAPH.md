@@ -227,7 +227,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence.
 
 ### N05 — M1 Text Engine & Initial LayoutNG (Block + Inline)
-- **State**: `active` (Wave 2 on `lane/n05-layout`, based on `eca5022`)
+- **State**: `verified` (checkpoint merged from `lane/n05-layout` @ `f9dff0d`. Block, inline, and float geometry tests passed on the lane. Flex, grid, tables, positioning, and the WPT/CSS2 reftest suites are still open.)
 - **Requirements covered**: §11 (4-pillar `ConstraintSpace`/`ExclusionSpace`/`BreakToken`/`FragmentTree`, flat `InlineItems`, Block + Inline + Floats), §12 (`HarfRust`, `Skrifa`, `ICU4X`, fallback, optimal line breaking, color fonts)
 - **Implementation prerequisites**: `N00`, `N04` (computed style struct contract)
 - **Acceptance prerequisites**: `N01` (CSS2 + `css-text` reftest harness), `N06` (CPU rasterizer for reftests)

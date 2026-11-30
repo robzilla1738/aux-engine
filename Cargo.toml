@@ -10,6 +10,8 @@ members = [
     "crates/ae-net",
     "crates/ae-css",
     "crates/ae-style",
+    "crates/ae-text",
+    "crates/ae-layout",
     "crates/ae-ipc-schema",
     "crates/ae-ipc",
     "crates/ae-sandbox",
@@ -44,6 +46,8 @@ ae-encoding = { path = "crates/ae-encoding" }
 ae-net = { path = "crates/ae-net" }
 ae-css = { path = "crates/ae-css" }
 ae-style = { path = "crates/ae-style" }
+ae-text = { path = "crates/ae-text" }
+ae-layout = { path = "crates/ae-layout" }
 ae-ipc-schema = { path = "crates/ae-ipc-schema" }
 ae-ipc = { path = "crates/ae-ipc" }
 ae-sandbox = { path = "crates/ae-sandbox" }
@@ -70,6 +74,12 @@ idna = "1"
 # Compiled-in Mozilla Public Suffix List — replaces the hardcoded suffix
 # approximation (which could never represent the real list's ~9000 rules).
 psl = "2"
+# SPEC §12 / §25: HarfRust shaping and Skrifa metrics share one read-fonts.
+# ICU4X covers UAX #14 line breaking and UAX #29 grapheme boundaries.
+harfrust = "0.16.2"
+skrifa = "0.50.0"
+icu_segmenter = { version = "2.4", features = ["compiled_data", "auto"] }
+icu_properties = { version = "2.4", features = ["compiled_data"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

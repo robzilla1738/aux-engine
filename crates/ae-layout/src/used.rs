@@ -1,0 +1,935 @@
+#![forbid(unsafe_code)]
+
+//! Used values for block and inline formatting.
+//!
+//! Spec: CSS 2.2 §8.3, §9.4, §9.7, §10.2–§10.5; CSS Backgrounds 3 §3.4
+//! (`border-style: none` forces a used border width of 0); CSS Fonts 4 §2;
+//! CSS Text 3 §3–§5; CSS Display 3 §2.7. Absent longhands use
+//! [`ae_style::computed::initial_value`] when that table has one. `max-width`
+//! and `max-height` are stored there as `auto`; CSS initial is `none`, so
+//! `auto` is treated as no cap.
+
+use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token, ValueContext};
+use ae_style::computed::{ComputedStyle, PropertyValue, initial_value};
+use ae_style::is_inherited_property;
+use ae_text::{BaseDirection, FontQuery, UnicodeBidi};
+
+use crate::error::LayoutError;
+use crate::exclusion::{Clear, FloatSide};
+
+/// Parent font facts needed to resolve `em`, `bolder`, and `lighter`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Inherited {
+    pub font_size: f64,
+    pub font_weight: u16,
+    pub root_font_size: f64,
+}
+
+impl Inherited {
+    pub(crate) fn root() -> Self {
+        Self {
+            font_size: 16.0,
+            font_weight: 400,
+            root_font_size: 16.0,
+        }
+    }
+
+    pub(crate) fn child(self, style: &UsedStyle) -> Self {
+        Self {
+            font_size: style.font.size_px,
+            font_weight: style.font.weight,
+            root_font_size: self.root_font_size,
+        }
+    }
+}
+
+/// Box role for blockification (CSS Display 3 §2.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Root,
+    InFlow,
+    Float,
+    Anonymous,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Display {
+    None,
+    Block,
+    Inline,
+    InlineBlock,
+    FlowRoot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoxSizing {
+    ContentBox,
+    BorderBox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WhiteSpace {
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WordBreak {
+    Normal,
+    BreakAll,
+    KeepAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverflowWrap {
+    Normal,
+    Anywhere,
+    BreakWord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextAlign {
+    Start,
+    End,
+    Left,
+    Right,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BreakMode {
+    Auto,
+    Avoid,
+    Forced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverflowAxes {
+    Visible,
+    NotVisible,
+}
+
+/// A length that still needs a percentage basis, or a keyword.
+#[derive(Debug, Clone)]
+pub(crate) enum Specified {
+    Auto,
+    None,
+    Length(LengthPercentage),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Edges<T> {
+    pub top: T,
+    pub right: T,
+    pub bottom: T,
+    pub left: T,
+}
+
+impl Edges<f64> {
+    pub(crate) fn horizontal(&self) -> f64 {
+        self.left + self.right
+    }
+
+    pub(crate) fn vertical(&self) -> f64 {
+        self.top + self.bottom
+    }
+}
+
+/// Resolved style the formatters actually read. Not a second computed-style type.
+#[derive(Debug, Clone)]
+pub(crate) struct UsedStyle {
+    pub display: Display,
+    pub relative: bool,
+    pub float_side: Option<FloatSide>,
+    pub clear: Clear,
+    pub direction: BaseDirection,
+    pub box_sizing: BoxSizing,
+    pub width: Specified,
+    pub height: Specified,
+    pub min_width: Specified,
+    pub max_width: Specified,
+    pub min_height: Specified,
+    pub max_height: Specified,
+    pub margin: Edges<Specified>,
+    pub padding: Edges<LengthPercentage>,
+    pub border: Edges<f64>,
+    pub font: FontQuery,
+    pub font_size: f64,
+    pub root_font_size: f64,
+    pub line_height: Option<f64>,
+    pub white_space: WhiteSpace,
+    pub word_break: WordBreak,
+    pub overflow_wrap: OverflowWrap,
+    pub text_align: TextAlign,
+    pub letter_spacing: f64,
+    pub word_spacing: f64,
+    pub text_indent: LengthPercentage,
+    pub inset: Edges<Specified>,
+    pub overflow: OverflowAxes,
+    pub break_before: BreakMode,
+    pub break_after: BreakMode,
+    pub break_inside: BreakMode,
+    pub tab_size: f64,
+}
+
+pub(crate) fn resolve(
+    style: &ComputedStyle,
+    inherited: &Inherited,
+) -> Result<UsedStyle, LayoutError> {
+    reject_unimplemented(style)?;
+    let font_size = resolve_font_size(style, inherited)?;
+    let weight = resolve_weight(style, inherited.font_weight)?;
+    let font = FontQuery {
+        families: font_families(style),
+        weight,
+        italic: font_italic(style)?,
+        stretch: font_stretch(style)?,
+        size_px: font_size,
+        direction: direction(style)?,
+        unicode_bidi: unicode_bidi(style)?,
+        lang: None,
+        variations: Vec::new(),
+    };
+    Ok(UsedStyle {
+        display: display_of(style)?,
+        relative: relative_of(style)?,
+        float_side: float_of(style)?,
+        clear: clear_of(style)?,
+        direction: font.direction,
+        box_sizing: box_sizing_of(style)?,
+        width: read_size(style, "width", false)?,
+        height: read_size(style, "height", false)?,
+        min_width: read_size(style, "min-width", false)?,
+        max_width: max_size(style, "max-width")?,
+        min_height: read_size(style, "min-height", false)?,
+        max_height: max_size(style, "max-height")?,
+        margin: Edges {
+            top: read_size(style, "margin-top", false)?,
+            right: read_size(style, "margin-right", false)?,
+            bottom: read_size(style, "margin-bottom", false)?,
+            left: read_size(style, "margin-left", false)?,
+        },
+        padding: Edges {
+            top: read_padding(style, "padding-top")?,
+            right: read_padding(style, "padding-right")?,
+            bottom: read_padding(style, "padding-bottom")?,
+            left: read_padding(style, "padding-left")?,
+        },
+        border: Edges {
+            top: border_width(style, "top", font_size, inherited.root_font_size)?,
+            right: border_width(style, "right", font_size, inherited.root_font_size)?,
+            bottom: border_width(style, "bottom", font_size, inherited.root_font_size)?,
+            left: border_width(style, "left", font_size, inherited.root_font_size)?,
+        },
+        line_height: line_height_of(style, font_size, inherited.root_font_size)?,
+        white_space: white_space_of(style)?,
+        word_break: word_break_of(style)?,
+        overflow_wrap: overflow_wrap_of(style)?,
+        text_align: text_align_of(style)?,
+        letter_spacing: spacing(style, "letter-spacing", font_size, inherited.root_font_size)?,
+        word_spacing: spacing(style, "word-spacing", font_size, inherited.root_font_size)?,
+        text_indent: read_padding(style, "text-indent")?,
+        inset: Edges {
+            top: read_size(style, "top", false)?,
+            right: read_size(style, "right", false)?,
+            bottom: read_size(style, "bottom", false)?,
+            left: read_size(style, "left", false)?,
+        },
+        overflow: overflow_of(style)?,
+        break_before: break_mode(style, "break-before", "page-break-before")?,
+        break_after: break_mode(style, "break-after", "page-break-after")?,
+        break_inside: break_mode(style, "break-inside", "page-break-inside")?,
+        tab_size: tab_size_of(style, font_size, inherited.root_font_size)?,
+        font,
+        font_size,
+        root_font_size: inherited.root_font_size,
+    })
+}
+
+pub(crate) fn blockify(display: Display, role: Role) -> Display {
+    let forced = matches!(role, Role::Root | Role::Float);
+    if forced && matches!(display, Display::Inline | Display::InlineBlock) {
+        Display::Block
+    } else {
+        display
+    }
+}
+
+pub(crate) fn establishes_bfc(style: &UsedStyle, role: Role) -> bool {
+    matches!(role, Role::Root | Role::Float)
+        || matches!(style.display, Display::FlowRoot | Display::InlineBlock)
+        || style.float_side.is_some()
+        || style.overflow == OverflowAxes::NotVisible
+}
+
+/// Anonymous block (CSS 2.2 §9.2.1.1): inherited longhands, initial box edges.
+pub(crate) fn anonymous_style(parent: &ComputedStyle) -> ComputedStyle {
+    let mut properties = std::collections::HashMap::new();
+    for (name, value) in &parent.properties {
+        if is_inherited_property(name) {
+            properties.insert(name.clone(), value.clone());
+        }
+    }
+    let keyword =
+        |map: &mut std::collections::HashMap<String, PropertyValue>, name: &str, value: &str| {
+            map.insert(name.to_owned(), PropertyValue::Keyword(value.to_owned()));
+        };
+    keyword(&mut properties, "display", "block");
+    keyword(&mut properties, "float", "none");
+    keyword(&mut properties, "clear", "none");
+    keyword(&mut properties, "position", "static");
+    keyword(&mut properties, "width", "auto");
+    keyword(&mut properties, "height", "auto");
+    let zero = PropertyValue::LengthPercentage(zero_len());
+    for side in ["top", "right", "bottom", "left"] {
+        properties.insert(format!("margin-{side}"), zero.clone());
+        properties.insert(format!("padding-{side}"), zero.clone());
+        properties.insert(format!("border-{side}-width"), zero.clone());
+        keyword(&mut properties, &format!("border-{side}-style"), "none");
+    }
+    ComputedStyle {
+        properties,
+        custom_properties: std::collections::HashMap::new(),
+        had_invalid_var: false,
+    }
+}
+
+pub(crate) fn value_context(
+    font_size: f64,
+    root_font_size: f64,
+    basis: Option<f64>,
+) -> ValueContext {
+    ValueContext {
+        font_size,
+        root_font_size,
+        line_height: font_size * 1.2,
+        root_line_height: root_font_size * 1.2,
+        percentage_basis: basis,
+        ..ValueContext::default()
+    }
+}
+
+pub(crate) fn resolve_length(
+    length: &LengthPercentage,
+    font_size: f64,
+    root_font_size: f64,
+    basis: Option<f64>,
+) -> Option<f64> {
+    length.resolve(&value_context(font_size, root_font_size, basis))
+}
+
+pub(crate) fn resolve_specified(
+    spec: &Specified,
+    font_size: f64,
+    root_font_size: f64,
+    basis: Option<f64>,
+) -> SpecifiedPx {
+    match spec {
+        Specified::Auto => SpecifiedPx::Auto,
+        Specified::None => SpecifiedPx::None,
+        Specified::Length(length) => match resolve_length(length, font_size, root_font_size, basis)
+        {
+            Some(px) => SpecifiedPx::Px(px),
+            None => SpecifiedPx::Auto,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SpecifiedPx {
+    Auto,
+    None,
+    Px(f64),
+}
+
+impl SpecifiedPx {
+    pub(crate) fn px(self) -> Option<f64> {
+        match self {
+            Self::Px(value) => Some(value),
+            Self::Auto | Self::None => None,
+        }
+    }
+}
+
+pub(crate) fn padding_px(length: &LengthPercentage, font_size: f64, root: f64, basis: f64) -> f64 {
+    resolve_length(length, font_size, root, Some(basis))
+        .unwrap_or(0.0)
+        .max(0.0)
+}
+
+pub(crate) fn margin_px(spec: &Specified, font_size: f64, root: f64, basis: f64) -> Option<f64> {
+    match resolve_specified(spec, font_size, root, Some(basis)) {
+        SpecifiedPx::Px(value) => Some(value),
+        SpecifiedPx::Auto | SpecifiedPx::None => None,
+    }
+}
+
+fn zero_len() -> LengthPercentage {
+    LengthPercentage::Length(0.0, LengthUnit::Px)
+}
+
+fn read_size(
+    style: &ComputedStyle,
+    name: &str,
+    allow_none: bool,
+) -> Result<Specified, LayoutError> {
+    match style.get(name) {
+        None => match initial_value(name) {
+            Some(PropertyValue::Keyword(keyword)) => keyword_size(&keyword, allow_none, name),
+            _ => Ok(Specified::Length(zero_len())),
+        },
+        Some(value) => specified_from(value, allow_none, name),
+    }
+}
+
+fn max_size(style: &ComputedStyle, name: &str) -> Result<Specified, LayoutError> {
+    Ok(match read_size(style, name, true)? {
+        Specified::Auto => Specified::None,
+        other => other,
+    })
+}
+
+fn specified_from(
+    value: &PropertyValue,
+    allow_none: bool,
+    name: &str,
+) -> Result<Specified, LayoutError> {
+    match value {
+        PropertyValue::Keyword(keyword) => keyword_size(keyword, allow_none, name),
+        PropertyValue::LengthPercentage(length) => Ok(Specified::Length(length.clone())),
+        PropertyValue::Percentage(percent) => {
+            Ok(Specified::Length(LengthPercentage::Percentage(*percent)))
+        }
+        PropertyValue::Number(number) if number.abs() <= f64::EPSILON => {
+            Ok(Specified::Length(zero_len()))
+        }
+        other => Err(LayoutError::unsupported(name, &other.serialize())),
+    }
+}
+
+fn keyword_size(keyword: &str, allow_none: bool, name: &str) -> Result<Specified, LayoutError> {
+    match keyword {
+        "auto" => Ok(Specified::Auto),
+        "none" if allow_none => Ok(Specified::None),
+        "min-content" | "max-content" | "fit-content" | "stretch" => {
+            Err(LayoutError::unsupported(name, keyword))
+        }
+        _ => Err(LayoutError::unsupported(name, keyword)),
+    }
+}
+
+fn read_padding(style: &ComputedStyle, name: &str) -> Result<LengthPercentage, LayoutError> {
+    match read_size(style, name, false)? {
+        Specified::Length(length) => Ok(length),
+        Specified::Auto => Err(LayoutError::unsupported(name, "auto")),
+        Specified::None => Err(LayoutError::unsupported(name, "none")),
+    }
+}
+
+fn border_width(
+    style: &ComputedStyle,
+    side: &str,
+    font_size: f64,
+    root: f64,
+) -> Result<f64, LayoutError> {
+    let style_name = format!("border-{side}-style");
+    let keyword = keyword_or(style, &style_name, "none")?;
+    if keyword == "none" || keyword == "hidden" {
+        return Ok(0.0);
+    }
+    if !matches!(
+        keyword.as_str(),
+        "solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset"
+    ) {
+        return Err(LayoutError::unsupported(&style_name, &keyword));
+    }
+    let width_name = format!("border-{side}-width");
+    match style.get(&width_name) {
+        None => Ok(3.0),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "thin" => Ok(1.0),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "medium" => Ok(3.0),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "thick" => Ok(5.0),
+        Some(PropertyValue::LengthPercentage(length)) => {
+            Ok(resolve_length(length, font_size, root, None)
+                .unwrap_or(3.0)
+                .max(0.0))
+        }
+        Some(other) => Err(LayoutError::unsupported(&width_name, &other.serialize())),
+    }
+}
+
+fn keyword_or(style: &ComputedStyle, name: &str, fallback: &str) -> Result<String, LayoutError> {
+    match style.get(name) {
+        None => Ok(match initial_value(name) {
+            Some(PropertyValue::Keyword(keyword)) => keyword,
+            _ => fallback.to_owned(),
+        }),
+        Some(PropertyValue::Keyword(keyword)) => Ok(keyword.clone()),
+        Some(other) => Err(LayoutError::unsupported(name, &other.serialize())),
+    }
+}
+
+fn one_keyword(
+    style: &ComputedStyle,
+    name: &str,
+    fallback: &str,
+    allowed: &[&str],
+) -> Result<String, LayoutError> {
+    let value = keyword_or(style, name, fallback)?;
+    if allowed.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(LayoutError::unsupported(name, &value))
+    }
+}
+
+fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
+    let value = one_keyword(
+        style,
+        "display",
+        "inline",
+        &["inline", "block", "inline-block", "flow-root", "none"],
+    )?;
+    Ok(match value.as_str() {
+        "none" => Display::None,
+        "block" => Display::Block,
+        "inline-block" => Display::InlineBlock,
+        "flow-root" => Display::FlowRoot,
+        _ => Display::Inline,
+    })
+}
+
+fn relative_of(style: &ComputedStyle) -> Result<bool, LayoutError> {
+    let value = one_keyword(style, "position", "static", &["static", "relative"])?;
+    Ok(value == "relative")
+}
+
+fn float_of(style: &ComputedStyle) -> Result<Option<FloatSide>, LayoutError> {
+    let value = one_keyword(style, "float", "none", &["none", "left", "right"])?;
+    Ok(match value.as_str() {
+        "left" => Some(FloatSide::Left),
+        "right" => Some(FloatSide::Right),
+        _ => None,
+    })
+}
+
+fn clear_of(style: &ComputedStyle) -> Result<Clear, LayoutError> {
+    let value = one_keyword(style, "clear", "none", &["none", "left", "right", "both"])?;
+    Ok(match value.as_str() {
+        "left" => Clear::Left,
+        "right" => Clear::Right,
+        "both" => Clear::Both,
+        _ => Clear::None,
+    })
+}
+
+fn direction(style: &ComputedStyle) -> Result<BaseDirection, LayoutError> {
+    let value = one_keyword(style, "direction", "ltr", &["ltr", "rtl"])?;
+    Ok(if value == "rtl" {
+        BaseDirection::Rtl
+    } else {
+        BaseDirection::Ltr
+    })
+}
+
+fn unicode_bidi(style: &ComputedStyle) -> Result<UnicodeBidi, LayoutError> {
+    let value = one_keyword(
+        style,
+        "unicode-bidi",
+        "normal",
+        &[
+            "normal",
+            "embed",
+            "isolate",
+            "bidi-override",
+            "isolate-override",
+            "plaintext",
+        ],
+    )?;
+    Ok(match value.as_str() {
+        "embed" => UnicodeBidi::Embed,
+        "isolate" => UnicodeBidi::Isolate,
+        "bidi-override" => UnicodeBidi::Override,
+        "isolate-override" => UnicodeBidi::IsolateOverride,
+        "plaintext" => UnicodeBidi::Plaintext,
+        _ => UnicodeBidi::Normal,
+    })
+}
+
+fn box_sizing_of(style: &ComputedStyle) -> Result<BoxSizing, LayoutError> {
+    let value = one_keyword(
+        style,
+        "box-sizing",
+        "content-box",
+        &["content-box", "border-box"],
+    )?;
+    Ok(if value == "border-box" {
+        BoxSizing::BorderBox
+    } else {
+        BoxSizing::ContentBox
+    })
+}
+
+fn white_space_of(style: &ComputedStyle) -> Result<WhiteSpace, LayoutError> {
+    let mut mode = if style.get("white-space").is_some() {
+        let value = one_keyword(
+            style,
+            "white-space",
+            "normal",
+            &["normal", "nowrap", "pre", "pre-wrap", "pre-line"],
+        )?;
+        match value.as_str() {
+            "nowrap" => WhiteSpace::Nowrap,
+            "pre" => WhiteSpace::Pre,
+            "pre-wrap" => WhiteSpace::PreWrap,
+            "pre-line" => WhiteSpace::PreLine,
+            _ => WhiteSpace::Normal,
+        }
+    } else {
+        WhiteSpace::Normal
+    };
+    if let Some(value) = style.get("text-wrap") {
+        let PropertyValue::Keyword(keyword) = value else {
+            return Err(LayoutError::unsupported("text-wrap", &value.serialize()));
+        };
+        mode = match keyword.as_str() {
+            "wrap" | "auto" => mode,
+            "nowrap" => match mode {
+                WhiteSpace::Pre | WhiteSpace::PreWrap => WhiteSpace::Pre,
+                WhiteSpace::PreLine | WhiteSpace::Normal | WhiteSpace::Nowrap => WhiteSpace::Nowrap,
+            },
+            _ => return Err(LayoutError::unsupported("text-wrap", keyword)),
+        };
+    }
+    Ok(mode)
+}
+
+fn word_break_of(style: &ComputedStyle) -> Result<WordBreak, LayoutError> {
+    let value = one_keyword(
+        style,
+        "word-break",
+        "normal",
+        &["normal", "break-all", "keep-all"],
+    )?;
+    Ok(match value.as_str() {
+        "break-all" => WordBreak::BreakAll,
+        "keep-all" => WordBreak::KeepAll,
+        _ => WordBreak::Normal,
+    })
+}
+
+fn overflow_wrap_of(style: &ComputedStyle) -> Result<OverflowWrap, LayoutError> {
+    let name = if style.get("overflow-wrap").is_some() {
+        "overflow-wrap"
+    } else {
+        "word-wrap"
+    };
+    if name == "word-wrap" && style.get(name).is_none() {
+        return Ok(OverflowWrap::Normal);
+    }
+    let value = one_keyword(style, name, "normal", &["normal", "anywhere", "break-word"])?;
+    Ok(match value.as_str() {
+        "anywhere" => OverflowWrap::Anywhere,
+        "break-word" => OverflowWrap::BreakWord,
+        _ => OverflowWrap::Normal,
+    })
+}
+
+fn text_align_of(style: &ComputedStyle) -> Result<TextAlign, LayoutError> {
+    let value = one_keyword(
+        style,
+        "text-align",
+        "start",
+        &["start", "end", "left", "right", "center"],
+    )?;
+    Ok(match value.as_str() {
+        "end" => TextAlign::End,
+        "left" => TextAlign::Left,
+        "right" => TextAlign::Right,
+        "center" => TextAlign::Center,
+        _ => TextAlign::Start,
+    })
+}
+
+fn overflow_of(style: &ComputedStyle) -> Result<OverflowAxes, LayoutError> {
+    let allowed = &["visible", "hidden", "scroll", "auto", "clip"][..];
+    let x = one_keyword(style, "overflow-x", "visible", allowed)?;
+    let y = one_keyword(style, "overflow-y", "visible", allowed)?;
+    Ok(if x == "visible" && y == "visible" {
+        OverflowAxes::Visible
+    } else {
+        OverflowAxes::NotVisible
+    })
+}
+
+fn break_mode(style: &ComputedStyle, name: &str, alias: &str) -> Result<BreakMode, LayoutError> {
+    let value = if style.get(name).is_some() {
+        keyword_or(style, name, "auto")?
+    } else if style.get(alias).is_some() {
+        keyword_or(style, alias, "auto")?
+    } else {
+        "auto".to_owned()
+    };
+    Ok(match value.as_str() {
+        "auto" => BreakMode::Auto,
+        "avoid" | "avoid-page" | "avoid-column" | "avoid-region" => BreakMode::Avoid,
+        "always" | "page" | "left" | "right" | "column" | "region" | "recto" | "verso" => {
+            BreakMode::Forced
+        }
+        _ => return Err(LayoutError::unsupported(name, &value)),
+    })
+}
+
+fn reject_unimplemented(style: &ComputedStyle) -> Result<(), LayoutError> {
+    let keywords: &[(&str, &[&str])] = &[
+        ("writing-mode", &["horizontal-tb"]),
+        ("text-orientation", &["mixed"]),
+        ("text-combine-upright", &["none"]),
+        ("box-decoration-break", &["slice"]),
+        ("column-count", &["auto"]),
+        ("column-width", &["auto"]),
+        ("font-kerning", &["auto", "normal"]),
+        ("font-feature-settings", &["normal"]),
+        ("font-variation-settings", &["normal"]),
+        ("text-transform", &["none"]),
+        ("hanging-punctuation", &["none"]),
+        ("initial-letter", &["normal"]),
+        ("font-variant", &["normal"]),
+        ("font-variant-ligatures", &["normal"]),
+        ("font-variant-caps", &["normal"]),
+        ("font-variant-numeric", &["normal"]),
+        ("font-variant-east-asian", &["normal"]),
+        ("hyphens", &["manual", "none"]),
+        ("text-justify", &["auto"]),
+        ("vertical-align", &["baseline"]),
+        ("line-break", &["auto"]),
+    ];
+    for (name, allowed) in keywords {
+        if let Some(value) = style.get(name) {
+            match value {
+                PropertyValue::Keyword(keyword) if allowed.contains(&keyword.as_str()) => {}
+                other => return Err(LayoutError::unsupported(name, &other.serialize())),
+            }
+        }
+    }
+    expect_number(style, "widows", 2.0)?;
+    expect_number(style, "orphans", 2.0)?;
+    Ok(())
+}
+
+fn expect_number(style: &ComputedStyle, name: &str, initial: f64) -> Result<(), LayoutError> {
+    match style.get(name) {
+        None => Ok(()),
+        Some(PropertyValue::Number(value)) if (value - initial).abs() <= 0.01 => Ok(()),
+        Some(other) => Err(LayoutError::unsupported(name, &other.serialize())),
+    }
+}
+
+fn resolve_font_size(style: &ComputedStyle, inherited: &Inherited) -> Result<f64, LayoutError> {
+    let Some(value) = style.get("font-size") else {
+        return Ok(16.0);
+    };
+    match value {
+        PropertyValue::Keyword(keyword) => absolute_font_size(keyword, inherited.font_size),
+        PropertyValue::LengthPercentage(length) => Ok(resolve_length(
+            length,
+            inherited.font_size,
+            inherited.root_font_size,
+            Some(inherited.font_size),
+        )
+        .unwrap_or(inherited.font_size)
+        .max(0.0)),
+        PropertyValue::Percentage(percent) => Ok((inherited.font_size * percent / 100.0).max(0.0)),
+        other => Err(LayoutError::unsupported("font-size", &other.serialize())),
+    }
+}
+
+fn absolute_font_size(keyword: &str, parent: f64) -> Result<f64, LayoutError> {
+    Ok(match keyword {
+        "xx-small" => 9.6,
+        "x-small" => 12.0,
+        "small" => 16.0 * 8.0 / 9.0,
+        "medium" => 16.0,
+        "large" => 19.2,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "xxx-large" => 48.0,
+        "smaller" => parent / 1.2,
+        "larger" => parent * 1.2,
+        _ => return Err(LayoutError::unsupported("font-size", keyword)),
+    })
+}
+
+fn resolve_weight(style: &ComputedStyle, parent: u16) -> Result<u16, LayoutError> {
+    let Some(value) = style.get("font-weight") else {
+        return Ok(400);
+    };
+    match value {
+        PropertyValue::Keyword(keyword) => match keyword.as_str() {
+            "normal" => Ok(400),
+            "bold" => Ok(700),
+            "bolder" => Ok(bolder(parent)),
+            "lighter" => Ok(lighter(parent)),
+            _ => Err(LayoutError::unsupported("font-weight", keyword)),
+        },
+        PropertyValue::Number(number) => finite_u16(*number, 1, 1000)
+            .ok_or_else(|| LayoutError::unsupported("font-weight", &number.to_string())),
+        other => Err(LayoutError::unsupported("font-weight", &other.serialize())),
+    }
+}
+
+fn bolder(parent: u16) -> u16 {
+    match parent {
+        0..=349 => 400,
+        350..=549 => 700,
+        _ => 900,
+    }
+}
+
+fn lighter(parent: u16) -> u16 {
+    match parent {
+        0..=549 => 100,
+        550..=749 => 400,
+        _ => 700,
+    }
+}
+
+fn font_italic(style: &ComputedStyle) -> Result<bool, LayoutError> {
+    match style.get("font-style") {
+        None => Ok(false),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => Ok(false),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "italic" || keyword == "oblique" => {
+            Ok(true)
+        }
+        Some(other) => Err(LayoutError::unsupported("font-style", &other.serialize())),
+    }
+}
+
+fn font_stretch(style: &ComputedStyle) -> Result<f64, LayoutError> {
+    match style.get("font-stretch") {
+        None => Ok(100.0),
+        Some(PropertyValue::Keyword(keyword)) => stretch_keyword(keyword),
+        Some(
+            PropertyValue::Percentage(percent)
+            | PropertyValue::LengthPercentage(LengthPercentage::Percentage(percent)),
+        ) => Ok(*percent),
+        Some(other) => Err(LayoutError::unsupported("font-stretch", &other.serialize())),
+    }
+}
+
+fn stretch_keyword(keyword: &str) -> Result<f64, LayoutError> {
+    Ok(match keyword {
+        "ultra-condensed" => 50.0,
+        "extra-condensed" => 62.5,
+        "condensed" => 75.0,
+        "semi-condensed" => 87.5,
+        "normal" => 100.0,
+        "semi-expanded" => 112.5,
+        "expanded" => 125.0,
+        "extra-expanded" => 150.0,
+        "ultra-expanded" => 200.0,
+        _ => return Err(LayoutError::unsupported("font-stretch", keyword)),
+    })
+}
+
+fn font_families(style: &ComputedStyle) -> Vec<String> {
+    match style.get("font-family") {
+        Some(PropertyValue::Keyword(name)) => vec![name.clone()],
+        Some(PropertyValue::Tokens(tokens)) => family_list(tokens),
+        _ => Vec::new(),
+    }
+}
+
+fn family_list(tokens: &[ComponentValue]) -> Vec<String> {
+    let mut families = Vec::new();
+    let mut current = String::new();
+    for token in tokens {
+        match token {
+            ComponentValue::PreservedToken(Token::Comma) => {
+                push_family(&mut families, &mut current);
+            }
+            ComponentValue::PreservedToken(Token::Ident(ident) | Token::String(ident)) => {
+                if !current.is_empty() {
+                    current.push(' ');
+                }
+                current.push_str(ident);
+            }
+            _ => {}
+        }
+    }
+    push_family(&mut families, &mut current);
+    families
+}
+
+fn push_family(families: &mut Vec<String>, current: &mut String) {
+    let name = current.trim().to_owned();
+    if !name.is_empty() {
+        families.push(name);
+    }
+    current.clear();
+}
+
+fn line_height_of(
+    style: &ComputedStyle,
+    font_size: f64,
+    root: f64,
+) -> Result<Option<f64>, LayoutError> {
+    let Some(value) = style.get("line-height") else {
+        return Ok(None);
+    };
+    Ok(Some(match value {
+        PropertyValue::Keyword(keyword) if keyword == "normal" => return Ok(None),
+        PropertyValue::Number(number) => font_size * number,
+        PropertyValue::Percentage(percent) => font_size * percent / 100.0,
+        PropertyValue::LengthPercentage(length) => {
+            resolve_length(length, font_size, root, Some(font_size)).unwrap_or(font_size * 1.2)
+        }
+        other => return Err(LayoutError::unsupported("line-height", &other.serialize())),
+    }))
+}
+
+fn spacing(
+    style: &ComputedStyle,
+    name: &str,
+    font_size: f64,
+    root: f64,
+) -> Result<f64, LayoutError> {
+    let Some(value) = style.get(name) else {
+        return Ok(0.0);
+    };
+    match value {
+        PropertyValue::Keyword(keyword) if keyword == "normal" => Ok(0.0),
+        PropertyValue::LengthPercentage(length) => {
+            Ok(resolve_length(length, font_size, root, Some(font_size)).unwrap_or(0.0))
+        }
+        PropertyValue::Number(number) if number.abs() <= f64::EPSILON => Ok(0.0),
+        other => Err(LayoutError::unsupported(name, &other.serialize())),
+    }
+}
+
+fn tab_size_of(style: &ComputedStyle, font_size: f64, root: f64) -> Result<f64, LayoutError> {
+    match style.get("tab-size") {
+        None => Ok(8.0),
+        Some(PropertyValue::Number(number)) if *number >= 0.0 => Ok(*number),
+        Some(PropertyValue::LengthPercentage(length)) => {
+            Ok(resolve_length(length, font_size, root, None)
+                .unwrap_or(0.0)
+                .max(0.0))
+        }
+        Some(other) => Err(LayoutError::unsupported("tab-size", &other.serialize())),
+    }
+}
+
+fn finite_u16(value: f64, min: u16, max: u16) -> Option<u16> {
+    if !value.is_finite() {
+        return None;
+    }
+    let rounded = value.round();
+    if rounded < f64::from(min) || rounded > f64::from(max) {
+        return None;
+    }
+    format!("{rounded:.0}").parse().ok()
+}

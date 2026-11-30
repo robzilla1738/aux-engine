@@ -1,0 +1,282 @@
+#![forbid(unsafe_code)]
+
+//! Clean-room shader compiler for Aux Engine (`ae-shader`).
+//!
+//! Parses `WGSL` and `GLSL ES 3.00` into a unified typed Shader IR, validates
+//! types, bindings, entry points, and workgroup limits without panicking, and
+//! emits Metal Shading Language (`MSL 3.x`) and binary `SPIR-V 1.5`.
+
+pub mod glsl;
+pub mod ir;
+pub mod msl;
+pub mod spirv;
+pub mod validate;
+pub mod wgsl;
+
+pub use glsl::parse_glsl;
+pub use ir::{
+    AddressSpace, AssignOp, BinaryOp, Builtin, ConstDecl, DiagnosticKind, Expr, Function,
+    GlobalVar, Interpolation, IoBinding, Param, ResourceBinding, ScalarType, ShaderDiagnostic,
+    ShaderError, ShaderModule, ShaderStage, SourceSpan, Stmt, StructDef, StructField, Type,
+    UnaryOp,
+};
+pub use msl::emit_msl;
+pub use spirv::{
+    SPIRV_MAGIC, SPIRV_VERSION_1_5, SpirvSummary, SpirvValidationError, emit_spirv, validate_spirv,
+};
+pub use validate::{ValidatedModule, validate_module};
+pub use wgsl::parse_wgsl;
+
+/// Compiles `WGSL` source into validated Metal Shading Language (`MSL 3.x`).
+///
+/// # Errors
+/// Returns [`ShaderError`] if parsing or validation fails.
+pub fn compile_wgsl_to_msl(source: &str) -> Result<String, ShaderError> {
+    let module = parse_wgsl(source)?;
+    emit_msl(&module)
+}
+
+/// Compiles `WGSL` source into a validated `SPIR-V 1.5` binary word stream.
+///
+/// # Errors
+/// Returns [`ShaderError`] if parsing, validation, or SPIR-V emission fails.
+pub fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, ShaderError> {
+    let module = parse_wgsl(source)?;
+    emit_spirv(&module)
+}
+
+/// Compiles `GLSL ES 3.00` source for `stage` into validated `MSL 3.x`.
+///
+/// # Errors
+/// Returns [`ShaderError`] if parsing or validation fails.
+pub fn compile_glsl_to_msl(source: &str, stage: ShaderStage) -> Result<String, ShaderError> {
+    let module = parse_glsl(source, stage)?;
+    emit_msl(&module)
+}
+
+/// Compiles `GLSL ES 3.00` source for `stage` into validated `SPIR-V 1.5` words.
+///
+/// # Errors
+/// Returns [`ShaderError`] if parsing, validation, or SPIR-V emission fails.
+pub fn compile_glsl_to_spirv(source: &str, stage: ShaderStage) -> Result<Vec<u32>, ShaderError> {
+    let module = parse_glsl(source, stage)?;
+    emit_spirv(&module)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_WGSL_COMPUTE: &str = r"
+        struct Params {
+            scale: f32,
+            bias: f32,
+        };
+
+        @group(0) @binding(0) var<uniform> params: Params;
+        @group(0) @binding(1) var<storage, read> input_data: array<f32>;
+        @group(0) @binding(2) var<storage, read_write> output_data: array<f32>;
+
+        fn apply_curve(v: f32) -> f32 {
+            let clamped = clamp(v * params.scale + params.bias, 0.0, 1.0);
+            return smoothstep(0.0, 1.0, clamped);
+        }
+
+        @compute @workgroup_size(64, 1, 1)
+        fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+            let idx = gid.x;
+            output_data[idx] = apply_curve(input_data[idx]);
+        }
+    ";
+
+    const SAMPLE_WGSL_RENDER: &str = r"
+        struct VertexOut {
+            @builtin(position) pos: vec4<f32>,
+            @location(0) uv: vec2<f32>,
+            @location(1) @interpolate(flat) prim_idx: u32,
+        };
+
+        @group(0) @binding(0) var tex: texture_2d<f32>;
+        @group(0) @binding(1) var samp: sampler;
+
+        @vertex
+        fn vs_main(
+            @builtin(vertex_index) vid: u32,
+            @builtin(instance_index) iid: u32,
+        ) -> VertexOut {
+            var x: f32 = -1.0;
+            var y: f32 = -1.0;
+            if (vid == 1u) {
+                x = 3.0;
+            } else if (vid == 2u) {
+                y = 3.0;
+            }
+            return VertexOut(vec4<f32>(x, y, 0.0, 1.0), vec2<f32>(x * 0.5 + 0.5, y * 0.5 + 0.5), iid);
+        }
+
+        @fragment
+        fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+            let sampled = textureSample(tex, samp, in.uv);
+            let boost = select(0.5, 1.0, in.prim_idx == 0u);
+            return vec4<f32>(sampled.rgb * boost, sampled.a);
+        }
+    ";
+
+    const SAMPLE_GLSL_VERT: &str = r"
+        #version 300 es
+        precision highp float;
+        layout(location = 0) in vec2 a_pos;
+        layout(location = 1) in vec2 a_uv;
+        uniform mat4 u_mvp;
+        out vec2 v_uv;
+
+        void main() {
+            v_uv = a_uv;
+            gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
+        }
+    ";
+
+    const SAMPLE_GLSL_FRAG: &str = r"
+        #version 300 es
+        precision mediump float;
+        in vec2 v_uv;
+        uniform sampler2D u_tex;
+        uniform vec4 u_tint;
+        out vec4 frag_color;
+
+        void main() {
+            vec4 c = texture(u_tex, v_uv);
+            float lum = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+            vec3 mixed = mix(c.rgb, vec3(lum), 0.25);
+            frag_color = vec4(mixed, c.a) * u_tint;
+        }
+    ";
+
+    #[test]
+    fn wgsl_compute_compiles_to_msl_and_spirv() -> Result<(), ShaderError> {
+        let msl = compile_wgsl_to_msl(SAMPLE_WGSL_COMPUTE)?;
+        assert!(msl.contains("#include <metal_stdlib>"));
+        assert!(msl.contains("kernel void cs_main("));
+        assert!(msl.contains("[[thread_position_in_grid]]"));
+        assert!(msl.contains("[[buffer(0)]]"));
+        assert!(msl.contains("[[buffer(1)]]"));
+        assert!(msl.contains("[[buffer(2)]]"));
+
+        let spv = compile_wgsl_to_spirv(SAMPLE_WGSL_COMPUTE)?;
+        assert_eq!(spv[0], SPIRV_MAGIC);
+        assert_eq!(spv[1], SPIRV_VERSION_1_5);
+        let summary = validate_spirv(&spv).map_err(|e| {
+            ShaderError::single(ShaderDiagnostic::new(
+                DiagnosticKind::Codegen,
+                e.to_string(),
+            ))
+        })?;
+        assert_eq!(summary.entry_points, vec!["cs_main"]);
+        assert!(summary.instruction_count > 20);
+        Ok(())
+    }
+
+    #[test]
+    fn wgsl_render_pipeline_compiles_to_msl_and_spirv() -> Result<(), ShaderError> {
+        let msl = compile_wgsl_to_msl(SAMPLE_WGSL_RENDER)?;
+        assert!(msl.contains("vertex VertexOut vs_main("));
+        assert!(msl.contains("fragment float4 fs_main("));
+        assert!(msl.contains("[[position]]"));
+        assert!(msl.contains("[[flat]]"));
+        assert!(msl.contains("[[texture(0)]]"));
+        assert!(msl.contains("[[sampler(1)]]"));
+        assert!(msl.contains("tex.sample(samp, in.uv)"));
+        assert!(msl.contains("metal::select("));
+
+        let spv = compile_wgsl_to_spirv(SAMPLE_WGSL_RENDER)?;
+        let summary = validate_spirv(&spv).map_err(|e| {
+            ShaderError::single(ShaderDiagnostic::new(
+                DiagnosticKind::Codegen,
+                e.to_string(),
+            ))
+        })?;
+        assert_eq!(summary.entry_points, vec!["vs_main", "fs_main"]);
+        Ok(())
+    }
+
+    #[test]
+    fn glsl_vertex_and_fragment_lower_to_msl_and_spirv() -> Result<(), ShaderError> {
+        let vert_msl = compile_glsl_to_msl(SAMPLE_GLSL_VERT, ShaderStage::Vertex)?;
+        assert!(vert_msl.contains("vertex GlslVertexOut vs_main("));
+        assert!(vert_msl.contains("[[position]]"));
+
+        let vert_spv = compile_glsl_to_spirv(SAMPLE_GLSL_VERT, ShaderStage::Vertex)?;
+        let vert_summary = validate_spirv(&vert_spv).map_err(|e| {
+            ShaderError::single(ShaderDiagnostic::new(
+                DiagnosticKind::Codegen,
+                e.to_string(),
+            ))
+        })?;
+        assert_eq!(vert_summary.entry_points, vec!["vs_main"]);
+
+        let frag_msl = compile_glsl_to_msl(SAMPLE_GLSL_FRAG, ShaderStage::Fragment)?;
+        assert!(frag_msl.contains("fragment float4 fs_main("));
+        assert!(frag_msl.contains("u_tex_tex.sample(u_tex_sampler, v_uv)"));
+
+        let frag_spv = compile_glsl_to_spirv(SAMPLE_GLSL_FRAG, ShaderStage::Fragment)?;
+        let frag_summary = validate_spirv(&frag_spv).map_err(|e| {
+            ShaderError::single(ShaderDiagnostic::new(
+                DiagnosticKind::Codegen,
+                e.to_string(),
+            ))
+        })?;
+        assert_eq!(frag_summary.entry_points, vec!["fs_main"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_shaders_with_structured_diagnostics() {
+        // Binding collision
+        let collision = r"
+            @group(0) @binding(1) var<uniform> a: vec4<f32>;
+            @group(0) @binding(1) var<uniform> b: vec4<f32>;
+            @compute @workgroup_size(1) fn main() {}
+        ";
+        assert!(compile_wgsl_to_msl(collision).is_err());
+
+        // Oversized workgroup
+        let bad_wg = r"
+            @compute @workgroup_size(64, 64, 1)
+            fn main() {}
+        ";
+        assert!(compile_wgsl_to_msl(bad_wg).is_err());
+
+        // Type mismatch (bool + f32)
+        let bad_types = r"
+            @compute @workgroup_size(1)
+            fn main() {
+                let x = true + 1.0;
+            }
+        ";
+        assert!(compile_wgsl_to_msl(bad_types).is_err());
+
+        // Mutation of immutable `let`
+        let bad_assign = r"
+            @compute @workgroup_size(1)
+            fn main() {
+                let x = 1.0;
+                x = 2.0;
+            }
+        ";
+        assert!(compile_wgsl_to_msl(bad_assign).is_err());
+
+        // Invalid swizzle
+        let bad_swizzle = r"
+            @compute @workgroup_size(1)
+            fn main() {
+                let v = vec2<f32>(1.0, 2.0);
+                let z = v.z;
+            }
+        ";
+        assert!(compile_wgsl_to_msl(bad_swizzle).is_err());
+
+        // Malformed SPIR-V binary rejected by validator
+        assert!(validate_spirv(&[0xDEAD_BEEF, SPIRV_VERSION_1_5, 0, 10, 0]).is_err());
+        assert!(validate_spirv(&[SPIRV_MAGIC, SPIRV_VERSION_1_5, 0, 0, 0]).is_err());
+    }
+}

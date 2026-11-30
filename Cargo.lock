@@ -49,6 +49,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-shader"
+version = "0.1.0"
+
+[[package]]
 name = "ae-testing"
 version = "0.1.0"
 dependencies = [

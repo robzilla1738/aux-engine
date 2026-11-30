@@ -7,6 +7,7 @@ members = [
     "crates/ae-sandbox",
     "crates/ae-kernel",
     "crates/ae-renderer",
+    "crates/ae-shader",
     "crates/ae-testing",
     "xtask",
 ]
@@ -25,6 +26,7 @@ ae-ipc-schema = { path = "crates/ae-ipc-schema" }
 ae-ipc = { path = "crates/ae-ipc" }
 ae-sandbox = { path = "crates/ae-sandbox" }
 ae-kernel = { path = "crates/ae-kernel" }
+ae-shader = { path = "crates/ae-shader" }
 ae-testing = { path = "crates/ae-testing" }
 
 [workspace.lints.rust]

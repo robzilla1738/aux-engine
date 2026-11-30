@@ -2,10 +2,11 @@
 //!
 //! Spec: SPEC.md §4 (32 GB Heap Sandbox Cage), §5 (Tier 2 Core Runtime), §14 (Hybrid Value Encoding).
 //!
-//! This module is the **sole `unsafe` boundary** in `ae-gc`: all OS virtual-memory
-//! syscalls (`mmap`, `munmap`, `mprotect`, `madvise`) and strict-provenance cage
-//! pointer operations live here behind verified bounds, alignment, commit, and
-//! Trusted Space type-identity checks.
+//! This module owns all raw-memory and OS FFI `unsafe` operations in `ae-gc`
+//! (`mmap`, `munmap`, `mprotect`, `madvise`, and strict-provenance cage pointer
+//! operations behind verified bounds, alignment, commit, and Trusted Space
+//! type-identity checks). Outside this module, `rooting.rs` and `weak.rs` hold
+//! only the `unsafe trait Trace` proof boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -814,39 +815,6 @@ impl HeapCage {
             return Err(CageError::UncommittedRange { offset, len });
         }
         self.mapping.ptr_at(offset, len)
-    }
-
-    /// Reads raw bytes from a committed range inside the cage (e.g., for snapshot serialization).
-    ///
-    /// # Errors
-    /// Returns [`CageError`] if the range is out of bounds or uncommitted.
-    pub fn read_bytes(&self, cptr: CompressedPtr, len: usize) -> Result<Vec<u8>, CageError> {
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let raw = self.resolve_ptr(cptr, len)?;
-        // SAFETY: `raw` is validated in-bounds and committed for `len` bytes, and `&self`
-        // prevents concurrent mutable byte writes to this region.
-        #[allow(unsafe_code)]
-        let slice = unsafe { std::slice::from_raw_parts(raw.as_ptr(), len) };
-        Ok(slice.to_vec())
-    }
-
-    /// Writes raw bytes into a committed range inside the cage (e.g., for snapshot restoration).
-    ///
-    /// # Errors
-    /// Returns [`CageError`] if the range is out of bounds or uncommitted.
-    pub fn write_bytes(&mut self, cptr: CompressedPtr, bytes: &[u8]) -> Result<(), CageError> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let raw = self.resolve_ptr(cptr, bytes.len())?;
-        // SAFETY: `raw` is validated in-bounds and committed for `bytes.len()` bytes, and
-        // `&mut self` guarantees exclusive access to the target slice.
-        #[allow(unsafe_code)]
-        let slice = unsafe { std::slice::from_raw_parts_mut(raw.as_ptr(), bytes.len()) };
-        slice.copy_from_slice(bytes);
-        Ok(())
     }
 
     /// Initializes a freshly allocated cage slot with `value`.

@@ -8,7 +8,7 @@
 //! pointers are recorded in Trusted Space, remembered old-to-young references are updated,
 //! dead nursery objects are finalized, and From/To semi-spaces swap in microseconds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::cage::{CAGE_ALIGNMENT, CAGE_CHUNK_SIZE, CompressedPtr, HeapCage, align_up};
 use crate::error::GcError;
@@ -137,6 +137,19 @@ impl RememberedSet {
     /// Replaces the remembered set with a freshly rebuilt set of old owners.
     pub(crate) fn replace_owners(&mut self, new_owners: BTreeSet<CompressedPtr>) {
         self.old_owners = new_owners;
+    }
+
+    /// Updates remembered old-space owner addresses after moving collection (e.g., Immix evacuation).
+    pub(crate) fn apply_forwarding(&mut self, forwarding: &HashMap<CompressedPtr, CompressedPtr>) {
+        if self.old_owners.is_empty() || forwarding.is_empty() {
+            return;
+        }
+        let mut updated = BTreeSet::new();
+        for owner in std::mem::take(&mut self.old_owners) {
+            let next = forwarding.get(&owner).copied().unwrap_or(owner);
+            updated.insert(next);
+        }
+        self.old_owners = updated;
     }
 }
 

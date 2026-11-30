@@ -245,6 +245,34 @@ impl SatbShared {
             mutator_gray.extend(scan.mutator_gray);
         }
     }
+
+    fn resume_worker_if_active(&self) {
+        // Always release the pause flag so an unwinding caller or inactive cycle can never leave
+        // `pause_requested` latched and deadlock subsequent `wait_for_concurrent_marking` calls.
+        self.pause_requested.store(false, Ordering::Release);
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if let Ok(mut ctrl) = self.control.lock() {
+            ctrl.state = WorkerState::Running { epoch };
+            self.wake_worker.notify_one();
+        }
+    }
+}
+
+/// RAII guard keeping the concurrent SATB worker paused until dropped.
+///
+/// Guarantees `pause_requested` is always cleared and the worker resumed on normal return,
+/// early `?` error returns, and unwinding panics (for example from a user `SnapshotCodec`).
+pub(crate) struct SatbPauseGuard {
+    shared: Arc<SatbShared>,
+}
+
+impl Drop for SatbPauseGuard {
+    fn drop(&mut self) {
+        self.shared.resume_worker_if_active();
+    }
 }
 
 /// Summary statistics for stop-the-world (STW) GC pauses.
@@ -492,16 +520,80 @@ impl SatbCoordinator {
         }
     }
 
+    /// Pauses the background marker thread and returns an RAII guard that resumes it on drop.
+    pub(crate) fn pause_guard(&self) -> SatbPauseGuard {
+        self.pause_worker();
+        SatbPauseGuard {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Resumes the background marker thread if an active SATB marking cycle is still running.
     pub(crate) fn resume_worker_if_active(&self) {
-        if !self.shared.active.load(Ordering::Acquire) {
-            return;
+        self.shared.resume_worker_if_active();
+    }
+
+    /// Extracts all queued gray, mutator-gray, and SATB pre-write entries matching `pred`.
+    ///
+    /// The caller must have paused/quiesced the background marker thread first. Non-matching
+    /// entries remain untouched in their original queues.
+    pub(crate) fn take_matching_work(
+        &self,
+        mut pred: impl FnMut(CompressedPtr) -> bool,
+    ) -> (Vec<CompressedPtr>, Vec<CompressedPtr>) {
+        let mut matching_gray = Vec::new();
+        if let Ok(mut gray) = self.shared.gray_queue.lock() {
+            let mut keep = VecDeque::with_capacity(gray.len());
+            while let Some(ptr) = gray.pop_front() {
+                if pred(ptr) {
+                    matching_gray.push(ptr);
+                } else {
+                    keep.push_back(ptr);
+                }
+            }
+            *gray = keep;
         }
-        let epoch = self.shared.epoch.load(Ordering::Acquire);
-        self.shared.pause_requested.store(false, Ordering::Release);
-        if let Ok(mut ctrl) = self.shared.control.lock() {
-            ctrl.state = WorkerState::Running { epoch };
-            self.shared.wake_worker.notify_one();
+        if let Ok(mut mgray) = self.shared.mutator_gray_queue.lock() {
+            let mut keep = VecDeque::with_capacity(mgray.len());
+            while let Some(ptr) = mgray.pop_front() {
+                if pred(ptr) {
+                    matching_gray.push(ptr);
+                } else {
+                    keep.push_back(ptr);
+                }
+            }
+            *mgray = keep;
+        }
+        let mut matching_satb = Vec::new();
+        if let Ok(mut satb) = self.shared.satb_buffer.lock() {
+            let mut keep = Vec::with_capacity(satb.len());
+            for ptr in satb.drain(..) {
+                if pred(ptr) {
+                    matching_satb.push(ptr);
+                } else {
+                    keep.push(ptr);
+                }
+            }
+            *satb = keep;
+        }
+        (matching_gray, matching_satb)
+    }
+
+    /// Re-enqueues newly grayed old-space objects discovered while draining nursery SATB work.
+    pub(crate) fn push_gray_batch(
+        &self,
+        sync_gray: Vec<CompressedPtr>,
+        local_gray: Vec<CompressedPtr>,
+    ) {
+        if !sync_gray.is_empty()
+            && let Ok(mut gray) = self.shared.gray_queue.lock()
+        {
+            gray.extend(sync_gray);
+        }
+        if !local_gray.is_empty()
+            && let Ok(mut mgray) = self.shared.mutator_gray_queue.lock()
+        {
+            mgray.extend(local_gray);
         }
     }
 

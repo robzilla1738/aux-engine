@@ -210,7 +210,7 @@ pub struct GcBarrierToken<'gc> {
     _brand: PhantomData<fn(&'gc ()) -> &'gc ()>,
 }
 
-impl GcBarrierToken<'_> {
+impl<'gc> GcBarrierToken<'gc> {
     pub(crate) const fn new() -> Self {
         Self {
             _brand: PhantomData,
@@ -219,13 +219,13 @@ impl GcBarrierToken<'_> {
 
     /// Creates a direct typed edge to a live handle inside this transaction.
     #[must_use]
-    pub fn field<T: ?Sized>(&self, gc: Gc<'_, T>) -> GcField<T> {
+    pub fn field<T: ?Sized>(&self, gc: Gc<'gc, T>) -> GcField<T> {
         GcField::new(gc)
     }
 
     /// Creates a direct optional typed edge inside this transaction.
     #[must_use]
-    pub fn field_option<T: ?Sized>(&self, gc: Option<Gc<'_, T>>) -> GcField<T> {
+    pub fn field_option<T: ?Sized>(&self, gc: Option<Gc<'gc, T>>) -> GcField<T> {
         GcField::from_option(gc)
     }
 }

@@ -407,6 +407,7 @@ impl GcHeap {
             let mut registry = self.roots.lock().map_err(|_| GcError::LockPoisoned)?;
             registry.unregister(old.root_id, old.root_generation);
         }
+        self.record_satb_pre_write(ptr);
         Ok(())
     }
 
@@ -606,6 +607,23 @@ impl GcHeap {
                 queue.push_back(ptr);
             }
         }
+        // Rescan every persistent root, named root, and FinalizationRegistry strong held value
+        // during Final Remark so objects rooted or registered while SATB marking was active can
+        // never remain White and be swept.
+        let mut remark_roots = Vec::new();
+        {
+            let registry = self.roots.lock().map_err(|_| GcError::LockPoisoned)?;
+            registry.collect_live_ptrs(&mut remark_roots);
+        }
+        for entry in self.named_roots.values() {
+            remark_roots.push(entry.ptr);
+        }
+        self.finalization.collect_held_roots(&mut remark_roots);
+        for ptr in remark_roots {
+            if self.trusted.try_mark_gray(ptr, epoch) {
+                queue.push_back(ptr);
+            }
+        }
         let mut remark_traced = self.drain_mark_queue(queue, epoch);
 
         // Final Remark repairs insertion-edge mutations recorded by unforgeable barrier
@@ -779,24 +797,25 @@ impl GcHeap {
             self.sweep_major()?;
         }
         let stw_start = Instant::now();
-        self.satb.pause_worker();
+        let pause_guard = self.satb.pause_guard();
+
+        // If a concurrent SATB major cycle is active, trace all pending SATB nursery worklists
+        // (gray, !Sync mutator-gray, SATB pre-write buffer, and mutated nursery owners) BEFORE
+        // minor GC sweeps dead nursery objects so no old-space targets reachable through dying
+        // nursery holders are lost.
+        if self.satb.is_active() {
+            self.drain_satb_nursery_before_minor();
+        }
 
         let discovery = self.discover_minor_live();
         let live_young = discovery.live_young;
         let live_young_ptrs: BTreeSet<CompressedPtr> = live_young.keys().copied().collect();
-        let plans = match self.prepare_minor_evacuation_plans(&live_young) {
-            Ok(plans) => plans,
-            Err(err) => {
-                self.satb.resume_worker_if_active();
-                return Err(err);
-            }
-        };
+        let plans = self.prepare_minor_evacuation_plans(&live_young)?;
 
         let evacuation = match self.execute_minor_evacuation(plans) {
             Ok(evacuation) => evacuation,
             Err(err) => {
                 self.nursery.reset_to_space_after_aborted_scavenge();
-                self.satb.resume_worker_if_active();
                 return Err(err);
             }
         };
@@ -834,7 +853,7 @@ impl GcHeap {
         let elapsed = stw_start.elapsed();
         self.pause_stats.record(elapsed);
         self.minor_collections = self.minor_collections.saturating_add(1);
-        self.satb.resume_worker_if_active();
+        drop(pause_guard);
         if let Some(payload) = first_destructor_panic {
             resume_unwind(payload);
         }
@@ -845,6 +864,86 @@ impl GcHeap {
             remembered_owners: remembered_count,
             duration_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
         })
+    }
+
+    /// Drains every pending SATB reference rooted in or passing through From-Space nursery
+    /// objects while the background SATB worker is paused, shading any old-space targets before
+    /// minor collection sweeps unreachable nursery cells.
+    fn drain_satb_nursery_before_minor(&mut self) {
+        let epoch = self.satb.current_epoch();
+        let (matching_gray, matching_satb) = self
+            .satb
+            .take_matching_work(|ptr| self.nursery.in_from_space(ptr));
+
+        let mut young_gray = VecDeque::from(matching_gray);
+        for ptr in matching_satb {
+            if self.trusted.try_mark_gray(ptr, epoch) {
+                young_gray.push_back(ptr);
+            }
+        }
+        // Catch any From-Space cell currently marked Gray regardless of queue placement.
+        for record in self.trusted.cells_iter() {
+            if self.nursery.in_from_space(record.ptr)
+                && self.trusted.color_of(record.ptr, epoch) == MarkColor::Gray
+            {
+                young_gray.push_back(record.ptr);
+            }
+        }
+
+        let mut old_sync_gray = Vec::new();
+        let mut old_local_gray = Vec::new();
+        let mut children = Vec::with_capacity(16);
+
+        // Also capture outgoing edges of any mutated From-Space owner (allocated Black during
+        // active SATB) before minor GC can sweep it.
+        let mutated_young: Vec<CompressedPtr> = self
+            .satb_mutated_owners
+            .iter()
+            .copied()
+            .filter(|&ptr| self.nursery.in_from_space(ptr))
+            .collect();
+        for owner in mutated_young {
+            self.trace_children_into(owner, &mut children);
+            for &child in &children {
+                if self.trusted.try_mark_gray(child, epoch) {
+                    if self.nursery.in_from_space(child) {
+                        young_gray.push_back(child);
+                    } else if self.is_concurrent_trace_safe(child) {
+                        old_sync_gray.push(child);
+                    } else {
+                        old_local_gray.push(child);
+                    }
+                }
+            }
+        }
+
+        while let Some(ptr) = young_gray.pop_front() {
+            if self.trusted.color_of(ptr, epoch) != MarkColor::Gray {
+                continue;
+            }
+            self.trace_children_into(ptr, &mut children);
+            for &child in &children {
+                if self.trusted.try_mark_gray(child, epoch) {
+                    if self.nursery.in_from_space(child) {
+                        young_gray.push_back(child);
+                    } else if self.is_concurrent_trace_safe(child) {
+                        old_sync_gray.push(child);
+                    } else {
+                        old_local_gray.push(child);
+                    }
+                }
+            }
+            self.trusted.mark_black(ptr, epoch);
+        }
+
+        self.satb.push_gray_batch(old_sync_gray, old_local_gray);
+    }
+
+    fn is_concurrent_trace_safe(&self, ptr: CompressedPtr) -> bool {
+        self.trusted
+            .get_cell(ptr)
+            .and_then(|record| self.trusted.descriptor(record.descriptor_id))
+            .is_some_and(|descriptor| descriptor.concurrent_trace_safe)
     }
 
     fn prepare_minor_evacuation_plans(
@@ -949,6 +1048,8 @@ impl GcHeap {
                 continue;
             };
             let step = (|| -> Result<(), GcError> {
+                self.trusted
+                    .validate_non_overlapping(destination.ptr, plan.record.size)?;
                 self.cage
                     .relocate_bytes(plan.old_ptr, destination.ptr, plan.record.size)?;
                 self.trusted
@@ -999,10 +1100,14 @@ impl GcHeap {
         &self,
         registry: &SnapshotTypeRegistry,
     ) -> Result<HeapSnapshot, SnapshotError> {
-        self.satb.pause_worker();
-        let result = self.create_snapshot_inner(registry);
-        self.satb.resume_worker_if_active();
-        result
+        if self.pending_major_sweep.is_some() {
+            return Err(SnapshotError::HeapError(
+                "cannot create snapshot while a major sweep is pending; call sweep_major() first"
+                    .to_owned(),
+            ));
+        }
+        let _pause_guard = self.satb.pause_guard();
+        self.create_snapshot_inner(registry)
     }
 
     /// Restores an offset-preserving snapshot into a fresh heap.
@@ -1238,10 +1343,15 @@ impl GcHeap {
         let &(descriptor_id, _type_id, init_fn) = type_map.get(&cell.type_id).ok_or_else(|| {
             SnapshotError::HeapError("cell references unknown snapshot type".to_owned())
         })?;
-        let descriptor = heap.trusted.descriptor(descriptor_id).ok_or_else(|| {
-            SnapshotError::HeapError("restored type descriptor missing".to_owned())
-        })?;
-        let region = Self::restore_snapshot_cell_region(heap, cell, descriptor.size)?;
+        let object_size = heap
+            .trusted
+            .descriptor(descriptor_id)
+            .ok_or_else(|| SnapshotError::HeapError("restored type descriptor missing".to_owned()))?
+            .size;
+        let region = Self::restore_snapshot_cell_region(heap, cell, object_size)?;
+        heap.trusted
+            .validate_non_overlapping(cell.ptr, object_size)
+            .map_err(|err| SnapshotError::HeapError(err.to_string()))?;
         init_fn(&mut heap.cage, cell.ptr, &cell.bytes)?;
         heap.trusted
             .insert_cell(cell.ptr, descriptor_id, region, cell.dom_slot, None)
@@ -1641,7 +1751,12 @@ impl GcHeap {
         &self,
         registry: &SnapshotTypeRegistry,
     ) -> Result<HeapSnapshot, SnapshotError> {
-        let mut records: Vec<CellRecord> = self.trusted.cells_iter().copied().collect();
+        let mut records: Vec<CellRecord> = self
+            .trusted
+            .cells_iter()
+            .copied()
+            .filter(|record| !self.trusted.is_pending_death(record.ptr))
+            .collect();
         records.sort_by_key(|record| record.ptr);
 
         let mut types = Vec::<SnapshotTypeEntry>::new();
@@ -1842,9 +1957,16 @@ impl GcHeap {
             )
         };
 
-        self.cage.init_cell(ptr, value)?;
+        // Validate non-overlap and register metadata in Trusted Space BEFORE `ptr::write`
+        // (`init_cell`) so an overlapping allocation can never overwrite an initialized live cell.
+        // The cell is not yet published to the concurrent marker directory until initialization
+        // and initial edge capture succeed.
         self.trusted
             .insert_cell(ptr, descriptor_id, region, dom_slot, active_epoch)?;
+        if let Err(err) = self.cage.init_cell(ptr, value) {
+            let _ = self.trusted.remove_cell(ptr);
+            return Err(err.into());
+        }
         self.record_allocation_edges(ptr, region);
         // The background marker may observe the object only after initialization, Trusted Space
         // registration, and initial edge capture have all completed. This closes the partial
@@ -1970,6 +2092,15 @@ impl GcHeap {
         self.finalization.apply_forwarding(forwarding);
         self.ephemerons.apply_forwarding(forwarding);
         self.satb.apply_forwarding(forwarding);
+        if !self.satb_mutated_owners.is_empty() {
+            let mut forwarded_owners = BTreeSet::new();
+            for owner in std::mem::take(&mut self.satb_mutated_owners) {
+                let next = forwarding.get(&owner).copied().unwrap_or(owner);
+                forwarded_owners.insert(next);
+            }
+            self.satb_mutated_owners = forwarded_owners;
+        }
+        self.nursery.remembered_mut().apply_forwarding(forwarding);
         Ok(())
     }
 
@@ -1997,6 +2128,7 @@ impl GcHeap {
         // Invalidate object identity before destructor invocation. From this point onward the
         // object is dead even if the destructor panics; teardown will never run it again.
         self.nursery.remembered_mut().remove(ptr);
+        self.satb_mutated_owners.remove(&ptr);
         let _removed = self.trusted.remove_cell(ptr);
         self.trusted.clear_pending_death(ptr);
 
@@ -2156,6 +2288,8 @@ impl GcHeap {
                 line_count: alloc.line_count,
             };
             let step = (|| -> Result<(), GcError> {
+                self.trusted
+                    .validate_non_overlapping(alloc.ptr, record.size)?;
                 self.cage
                     .relocate_bytes(record.ptr, alloc.ptr, record.size)?;
                 self.trusted.relocate_cell(record.ptr, alloc.ptr, region)?;
@@ -2398,19 +2532,13 @@ impl<'gc> GcScope<'gc> {
         handle: Gc<'gc, T>,
         f: impl FnOnce(&mut T, &GcBarrierToken<'gc>) -> R,
     ) -> Result<R, GcError> {
-        self.heap.satb.pause_worker();
+        let pause_guard = self.heap.satb.pause_guard();
         let owner_ptr = handle.compressed();
         let old_edges = self.heap.trace_children(owner_ptr);
         for old in old_edges {
             self.heap.record_satb_pre_write(old);
         }
-        let verified = match self.heap.trusted.verify_live::<T>(owner_ptr) {
-            Ok(verified) => verified,
-            Err(err) => {
-                self.heap.satb.resume_worker_if_active();
-                return Err(err);
-            }
-        };
+        let verified = self.heap.trusted.verify_live::<T>(owner_ptr)?;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let cell = match self.heap.cage.cell_mut(&verified).map_err(GcError::Cage) {
                 Ok(cell) => cell,
@@ -2425,7 +2553,7 @@ impl<'gc> GcScope<'gc> {
             self.heap
                 .record_generational_post_write(owner_ptr, new_edge);
         }
-        self.heap.satb.resume_worker_if_active();
+        drop(pause_guard);
         match outcome {
             Ok(result) => result,
             Err(payload) => resume_unwind(payload),
@@ -2490,9 +2618,14 @@ impl<'gc> GcScope<'gc> {
     /// # Errors
     /// Returns [`GcError::LockPoisoned`] or propagates root-table exhaustion.
     pub fn root<T: 'static>(&mut self, handle: Gc<'gc, T>) -> Result<Root<T>, GcError> {
-        self.heap.trusted.verify_live::<T>(handle.compressed())?;
-        let mut registry = self.heap.roots.lock().map_err(|_| GcError::LockPoisoned)?;
-        let (id, generation) = registry.register::<T>(handle.compressed())?;
+        let ptr = handle.compressed();
+        self.heap.trusted.verify_live::<T>(ptr)?;
+        let (id, generation) = {
+            let mut registry = self.heap.roots.lock().map_err(|_| GcError::LockPoisoned)?;
+            registry.register::<T>(ptr)?
+        };
+        // Shade newly rooted objects during active SATB marking so they cannot remain White.
+        self.heap.record_satb_pre_write(ptr);
         Ok(Root::new(id, generation, Arc::clone(&self.heap.roots)))
     }
 
@@ -2573,21 +2706,36 @@ impl<'gc> GcScope<'gc> {
 
     /// Inserts or replaces an ephemeron `(key -> value)` edge.
     pub fn ephemeron_set(&mut self, map: EphemeronMapId, key: Gc<'gc, ()>, value: Gc<'gc, ()>) {
-        self.heap
+        if let Some(old_val) = self
+            .heap
             .ephemerons
-            .set(map, key.compressed(), value.compressed());
+            .set(map, key.compressed(), value.compressed())
+        {
+            self.heap.record_satb_pre_write(old_val);
+        }
     }
 
     /// Reads an ephemeron value if both entry and value remain live.
+    ///
+    /// During active SATB marking, returning an ephemeron value triggers the SATB read/shade
+    /// barrier so a White value cannot be swept if the ephemeron entry is subsequently deleted.
     pub fn ephemeron_get(&mut self, map: EphemeronMapId, key: Gc<'gc, ()>) -> Option<Gc<'gc, ()>> {
         let ptr = self.heap.ephemerons.get(map, key.compressed())?;
         self.heap.trusted.verify_any_live(ptr).ok()?;
+        if self.heap.satb.is_active() {
+            self.heap.satb.record_weak_resurrection(ptr);
+        }
         Some(Gc::from_compressed_verified(ptr))
     }
 
     /// Deletes an ephemeron entry. Returns `true` when present.
     pub fn ephemeron_delete(&mut self, map: EphemeronMapId, key: Gc<'gc, ()>) -> bool {
-        self.heap.ephemerons.delete(map, key.compressed())
+        if let Some(old_val) = self.heap.ephemerons.delete(map, key.compressed()) {
+            self.heap.record_satb_pre_write(old_val);
+            true
+        } else {
+            false
+        }
     }
 
     /// Creates a `FinalizationRegistry` identity.
@@ -2606,11 +2754,16 @@ impl<'gc> GcScope<'gc> {
         held_gc: Option<Gc<'gc, ()>>,
         unregister_token: Option<u64>,
     ) {
+        let held_ptr = held_gc.map(Gc::compressed);
+        if let Some(ptr) = held_ptr {
+            // Strong held values must be shaded immediately when registered during active SATB.
+            self.heap.record_satb_pre_write(ptr);
+        }
         self.heap.finalization.register(
             registry,
             target.compressed(),
             held_value,
-            held_gc.map(Gc::compressed),
+            held_ptr,
             unregister_token,
         );
     }

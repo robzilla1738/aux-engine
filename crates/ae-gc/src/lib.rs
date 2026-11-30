@@ -50,6 +50,25 @@
 //!
 //! let _forbidden = GcField::from_option(None);
 //! ```
+//!
+//! A `Gc<'gc_a, T>` minted in one heap's mutation scope cannot be injected into another heap's
+//! `GcBarrierToken<'gc_b>::field`:
+//!
+//! ```compile_fail
+//! use ae_base::NodeSlot;
+//! use ae_gc::{DomNodeCell, GcHeap};
+//!
+//! let mut heap_a = GcHeap::new().unwrap();
+//! let mut heap_b = GcHeap::new().unwrap();
+//! heap_a.mutate(|mut scope_a| {
+//!     let a_obj = scope_a.alloc(42_u64).unwrap();
+//!     heap_b.mutate(|mut scope_b| {
+//!         let _forged = scope_b
+//!             .alloc_with(|edges_b| DomNodeCell::new(NodeSlot::new(1, 1), edges_b.field(a_obj)))
+//!             .unwrap();
+//!     });
+//! });
+//! ```
 
 //! `!Send` payloads cannot migrate with the heap to another thread:
 //!

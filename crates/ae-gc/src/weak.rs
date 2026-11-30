@@ -16,10 +16,13 @@ use std::any::{TypeId, type_name};
 use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::cage::CompressedPtr;
 use crate::rooting::{PointerUpdater, Trace, Tracer};
+
+static NEXT_WEAK_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Weak handle to a GC-managed object of type `T`.
 ///
@@ -27,6 +30,7 @@ use crate::rooting::{PointerUpdater, Trace, Tracer};
 /// `Copy`: cloning shares the same logical weak reference, and destruction of the final clone
 /// retires/reuses the underlying trusted-space slot instead of leaking its identifier forever.
 pub struct WeakRef<T: 'static> {
+    table_id: u64,
     id: u32,
     generation: u64,
     lease: Arc<WeakLease>,
@@ -39,13 +43,18 @@ pub(crate) struct WeakLease {
 }
 
 impl<T: 'static> WeakRef<T> {
-    pub(crate) fn new(id: u32, generation: u64, lease: Arc<WeakLease>) -> Self {
+    pub(crate) fn new(table_id: u64, id: u32, generation: u64, lease: Arc<WeakLease>) -> Self {
         Self {
+            table_id,
             id,
             generation,
             lease,
             _marker: PhantomData,
         }
+    }
+
+    pub(crate) const fn table_id(&self) -> u64 {
+        self.table_id
     }
 
     pub(crate) const fn id(&self) -> u32 {
@@ -55,11 +64,16 @@ impl<T: 'static> WeakRef<T> {
     pub(crate) const fn generation(&self) -> u64 {
         self.generation
     }
+
+    pub(crate) const fn lease(&self) -> &Arc<WeakLease> {
+        &self.lease
+    }
 }
 
 impl<T: 'static> Clone for WeakRef<T> {
     fn clone(&self) -> Self {
         Self {
+            table_id: self.table_id,
             id: self.id,
             generation: self.generation,
             lease: Arc::clone(&self.lease),
@@ -70,7 +84,8 @@ impl<T: 'static> Clone for WeakRef<T> {
 
 impl<T: 'static> PartialEq for WeakRef<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.table_id == other.table_id
+            && self.id == other.id
             && self.generation == other.generation
             && Arc::ptr_eq(&self.lease, &other.lease)
     }
@@ -113,16 +128,24 @@ struct WeakSlot {
 ///
 /// Slots are reused only after the final clone of their handle is dropped and the generation is
 /// advanced. This gives cheap amortized reclamation while preventing stale-handle ABA resurrection.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct WeakTable {
+    table_id: u64,
     slots: Vec<WeakSlot>,
     free_slots: Vec<u32>,
     scan_cursor: usize,
 }
 
+impl Default for WeakTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WeakTable {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
+            table_id: NEXT_WEAK_TABLE_ID.fetch_add(1, Ordering::Relaxed),
             slots: Vec::new(),
             free_slots: Vec::new(),
             scan_cursor: 0,
@@ -196,7 +219,7 @@ impl WeakTable {
             slot.target = Some(target);
             slot.lease = Arc::downgrade(&lease);
             slot.active = true;
-            return Ok(WeakRef::new(id, slot.generation, lease));
+            return Ok(WeakRef::new(self.table_id, id, slot.generation, lease));
         }
         let id = u32::try_from(self.slots.len()).map_err(|_| {
             crate::error::GcError::InvalidConfiguration("weak-reference table exhausted")
@@ -208,13 +231,20 @@ impl WeakTable {
             lease: Arc::downgrade(&lease),
             active: true,
         });
-        Ok(WeakRef::new(id, 1, lease))
+        Ok(WeakRef::new(self.table_id, id, 1, lease))
     }
 
     pub(crate) fn deref<T: 'static>(&self, weak: &WeakRef<T>) -> Option<CompressedPtr> {
+        if weak.table_id() != self.table_id {
+            return None;
+        }
         let slot = self.slots.get(weak.id() as usize)?;
         if !slot.active || slot.generation != weak.generation() || slot.type_id != TypeId::of::<T>()
         {
+            return None;
+        }
+        let slot_lease = slot.lease.upgrade()?;
+        if !Arc::ptr_eq(&slot_lease, weak.lease()) {
             return None;
         }
         slot.target
@@ -439,14 +469,22 @@ impl EphemeronTable {
     }
 
     /// Inserts or updates `(key -> value)` in ephemeron `map_id`.
-    pub(crate) fn set(&mut self, map_id: EphemeronMapId, key: CompressedPtr, value: CompressedPtr) {
+    /// Returns the overwritten previous value when `key` was already present.
+    pub(crate) fn set(
+        &mut self,
+        map_id: EphemeronMapId,
+        key: CompressedPtr,
+        value: CompressedPtr,
+    ) -> Option<CompressedPtr> {
         for entry in &mut self.entries {
             if entry.map_id == map_id && entry.key == key {
+                let previous = entry.value;
                 entry.value = value;
-                return;
+                return Some(previous);
             }
         }
         self.entries.push(EphemeronEntry { map_id, key, value });
+        None
     }
 
     /// Looks up the value mapped by `key` in `map_id`.
@@ -457,12 +495,17 @@ impl EphemeronTable {
             .map(|e| e.value)
     }
 
-    /// Removes `key` from `map_id`. Returns `true` if an entry existed.
-    pub(crate) fn delete(&mut self, map_id: EphemeronMapId, key: CompressedPtr) -> bool {
-        let before = self.entries.len();
-        self.entries
-            .retain(|e| !(e.map_id == map_id && e.key == key));
-        self.entries.len() != before
+    /// Removes `key` from `map_id`. Returns the removed value if an entry existed.
+    pub(crate) fn delete(
+        &mut self,
+        map_id: EphemeronMapId,
+        key: CompressedPtr,
+    ) -> Option<CompressedPtr> {
+        let index = self
+            .entries
+            .iter()
+            .position(|e| e.map_id == map_id && e.key == key)?;
+        Some(self.entries.swap_remove(index).value)
     }
 
     /// Returns all values whose key satisfies `is_marked(key)` while `value` is not yet marked.

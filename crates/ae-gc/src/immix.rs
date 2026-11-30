@@ -426,35 +426,69 @@ impl ImmixSpace {
             return Err(GcError::ObjectTooLarge { size });
         }
 
-        let block_id = if let Some(&existing_id) = self.offset_to_block.get(&block_cage_offset) {
+        if let Some(&existing_id) = self.offset_to_block.get(&block_cage_offset) {
+            let meta = self.blocks.get(&existing_id).ok_or(GcError::OutOfMemory {
+                requested_bytes: eff_size,
+            })?;
+            if meta.status == BlockStatus::Free || meta.status == BlockStatus::EvacuateCandidate {
+                return Err(GcError::InvalidConfiguration(
+                    "attempted allocation into a free or evacuation-candidate Immix block",
+                ));
+            }
+            let mut search_line = 0;
+            let mut found_aligned = None;
+            while let Some((start_line, end_line)) = meta.next_free_hole(search_line) {
+                let hole_start = meta.cage_offset + start_line * IMMIX_LINE_SIZE;
+                let hole_end = meta.cage_offset + end_line * IMMIX_LINE_SIZE;
+                if let Some(aligned) = align_up(hole_start, eff_align)
+                    && let Some(obj_end) = aligned.checked_add(eff_size)
+                    && obj_end <= hole_end
+                {
+                    found_aligned = Some(aligned);
+                    break;
+                }
+                search_line = end_line;
+            }
+            let Some(aligned) = found_aligned else {
+                return Err(GcError::OutOfMemory {
+                    requested_bytes: eff_size,
+                });
+            };
             cage.commit_range(block_cage_offset, IMMIX_BLOCK_SIZE)?;
-            existing_id
-        } else {
-            cage.reserve_region(
+            // Explicit-offset allocation into the block backing `active_hole` invalidates the
+            // bump cursor so normal allocations can never walk into or overlap the sparse object.
+            if self
+                .active_hole
+                .is_some_and(|hole| hole.block_id == existing_id)
+            {
+                self.active_hole = None;
+            }
+            return self.commit_alloc_in_block(existing_id, aligned, eff_size, None);
+        }
+
+        cage.reserve_region(
+            block_cage_offset,
+            IMMIX_BLOCK_SIZE,
+            CageRegionKind::ImmixBlock,
+        )?;
+        if let Err(err) = cage.commit_range(block_cage_offset, IMMIX_BLOCK_SIZE) {
+            let _rollback = cage.release_region_exact(
                 block_cage_offset,
                 IMMIX_BLOCK_SIZE,
                 CageRegionKind::ImmixBlock,
-            )?;
-            if let Err(err) = cage.commit_range(block_cage_offset, IMMIX_BLOCK_SIZE) {
-                let _rollback = cage.release_region_exact(
-                    block_cage_offset,
-                    IMMIX_BLOCK_SIZE,
-                    CageRegionKind::ImmixBlock,
-                );
-                return Err(err.into());
-            }
-            let id = self.next_block_id;
-            self.next_block_id = self
-                .next_block_id
-                .checked_add(1)
-                .ok_or(GcError::OutOfMemory {
-                    requested_bytes: IMMIX_BLOCK_SIZE,
-                })?;
-            self.blocks
-                .insert(id, BlockMeta::new(id, block_cage_offset));
-            self.offset_to_block.insert(block_cage_offset, id);
-            id
-        };
+            );
+            return Err(err.into());
+        }
+        let block_id = self.next_block_id;
+        self.next_block_id = self
+            .next_block_id
+            .checked_add(1)
+            .ok_or(GcError::OutOfMemory {
+                requested_bytes: IMMIX_BLOCK_SIZE,
+            })?;
+        self.blocks
+            .insert(block_id, BlockMeta::new(block_id, block_cage_offset));
+        self.offset_to_block.insert(block_cage_offset, block_id);
 
         let meta = self.blocks.get(&block_id).ok_or(GcError::OutOfMemory {
             requested_bytes: eff_size,
@@ -467,7 +501,7 @@ impl ImmixSpace {
                 && let Some(obj_end) = aligned.checked_add(eff_size)
                 && obj_end <= hole_end
             {
-                return self.commit_alloc_in_block(block_id, aligned, eff_size);
+                return self.commit_alloc_in_block(block_id, aligned, eff_size, None);
             }
             search_line = end_line;
         }
@@ -543,6 +577,12 @@ impl ImmixSpace {
             id
         };
 
+        if self
+            .active_hole
+            .is_some_and(|hole| hole.block_id == block_id)
+        {
+            self.active_hole = None;
+        }
         if let Some(meta) = self.blocks.get_mut(&block_id) {
             BlockMeta::set_lines(&mut meta.line_occupied, start_line, line_count);
             BlockMeta::set_lines(&mut meta.line_marks, start_line, line_count);
@@ -851,10 +891,13 @@ impl ImmixSpace {
         if avoid_block == Some(hole.block_id) {
             return Ok(None);
         }
-        let block_status = self.blocks.get(&hole.block_id).map(|meta| meta.status);
+        let Some(meta) = self.blocks.get(&hole.block_id) else {
+            self.active_hole = None;
+            return Ok(None);
+        };
         if matches!(
-            block_status,
-            None | Some(BlockStatus::Free | BlockStatus::EvacuateCandidate)
+            meta.status,
+            BlockStatus::Free | BlockStatus::EvacuateCandidate
         ) {
             self.active_hole = None;
             return Ok(None);
@@ -868,9 +911,27 @@ impl ImmixSpace {
         if obj_end > hole.limit_offset {
             return Ok(None);
         }
+        let rel_cursor = hole.cursor_offset.saturating_sub(meta.cage_offset);
+        let allow_partial_line = if rel_cursor.is_multiple_of(IMMIX_LINE_SIZE) {
+            None
+        } else {
+            u16::try_from(rel_cursor / IMMIX_LINE_SIZE).ok()
+        };
+        let rel_start = aligned.saturating_sub(meta.cage_offset);
+        let rel_end = obj_end.saturating_sub(meta.cage_offset);
+        let start_line = rel_start / IMMIX_LINE_SIZE;
+        let end_line = rel_end.div_ceil(IMMIX_LINE_SIZE);
+        for line in start_line..end_line {
+            let is_allowed_partial = allow_partial_line.is_some_and(|l| usize::from(l) == line);
+            if !is_allowed_partial && BlockMeta::is_line_set(&meta.line_occupied, line) {
+                self.active_hole = None;
+                return Ok(None);
+            }
+        }
+        let alloc =
+            self.commit_alloc_in_block(hole.block_id, aligned, eff_size, allow_partial_line)?;
         hole.cursor_offset = obj_end;
         self.active_hole = Some(hole);
-        let alloc = self.commit_alloc_in_block(hole.block_id, aligned, eff_size)?;
         Ok(Some(alloc))
     }
 
@@ -879,6 +940,7 @@ impl ImmixSpace {
         block_id: u32,
         aligned_offset: usize,
         eff_size: usize,
+        allow_partial_start_line: Option<u16>,
     ) -> Result<ImmixAlloc, GcError> {
         let meta = self.blocks.get_mut(&block_id).ok_or(GcError::OutOfMemory {
             requested_bytes: eff_size,
@@ -910,6 +972,15 @@ impl ImmixSpace {
         let end_line = u16::try_from(end_byte.div_ceil(IMMIX_LINE_SIZE))
             .map_err(|_| GcError::InvalidConfiguration("Immix end line exceeds metadata width"))?;
         let line_count = end_line.saturating_sub(start_line).max(1);
+        for line in usize::from(start_line)..usize::from(start_line) + usize::from(line_count) {
+            let is_allowed_partial =
+                allow_partial_start_line.is_some_and(|l| usize::from(l) == line);
+            if !is_allowed_partial && BlockMeta::is_line_set(&meta.line_occupied, line) {
+                return Err(GcError::InvalidConfiguration(
+                    "Immix allocation overlaps an already-occupied line",
+                ));
+            }
+        }
         BlockMeta::set_lines(&mut meta.line_occupied, start_line, line_count);
         meta.live_objects += 1;
         let ptr = CompressedPtr::from_offset(aligned_offset)?;

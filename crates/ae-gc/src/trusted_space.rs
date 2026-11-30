@@ -10,14 +10,14 @@
 //! - Out-of-cage hidden-class / shape descriptor slots (`ShapeDescriptor`)
 
 use std::any::{TypeId, type_name};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use ae_base::NodeSlot;
 
-use crate::cage::{CageMapping, CompressedPtr, HeapCage, VerifiedCell};
+use crate::cage::{CAGE_ALIGNMENT, CageMapping, CompressedPtr, HeapCage, VerifiedCell};
 use crate::error::GcError;
 use crate::rooting::{PointerUpdater, Trace, Tracer};
 
@@ -336,6 +336,10 @@ pub struct TrustedSpace {
     descriptors: Vec<TypeDescriptor>,
     type_id_to_desc: HashMap<TypeId, TypeDescriptorId>,
     cells: HashMap<CompressedPtr, CellRecord>,
+    /// Disjoint half-open byte extents `[start_offset, end_offset)` for every cell in `cells`
+    /// (including `pending_death` cells until sweep removes them). Enforces O(log N) non-overlap
+    /// before any raw `ptr::write` or relocation into the cage.
+    live_extents: BTreeMap<usize, usize>,
     pending_death: HashSet<CompressedPtr>,
     next_mark_slot: u32,
     free_mark_slots: Vec<u32>,
@@ -352,6 +356,7 @@ impl TrustedSpace {
             descriptors: Vec::new(),
             type_id_to_desc: HashMap::new(),
             cells: HashMap::new(),
+            live_extents: BTreeMap::new(),
             pending_death: HashSet::new(),
             next_mark_slot: 0,
             free_mark_slots: Vec::new(),
@@ -492,6 +497,34 @@ impl TrustedSpace {
         Ok(slot)
     }
 
+    /// Validates that `[ptr, ptr + size.max(CAGE_ALIGNMENT))` does not overlap any live or
+    /// pending-death cell currently tracked in Trusted Space.
+    pub(crate) fn validate_non_overlapping(
+        &self,
+        ptr: CompressedPtr,
+        size: usize,
+    ) -> Result<(usize, usize), GcError> {
+        if self.cells.contains_key(&ptr) {
+            return Err(GcError::DuplicateCell(ptr));
+        }
+        if self.pending_death.contains(&ptr) {
+            return Err(GcError::InvalidPointer(ptr));
+        }
+        let start = ptr.offset().ok_or(GcError::InvalidPointer(ptr))?;
+        let eff_size = size.max(CAGE_ALIGNMENT);
+        let end = start
+            .checked_add(eff_size)
+            .ok_or(GcError::ObjectTooLarge { size })?;
+        if let Some((&_prev_start, &prev_end)) = self.live_extents.range(..end).next_back()
+            && prev_end > start
+        {
+            return Err(GcError::InvalidConfiguration(
+                "allocated cell range overlaps an existing live cell",
+            ));
+        }
+        Ok((start, end))
+    }
+
     pub(crate) fn insert_cell(
         &mut self,
         ptr: CompressedPtr,
@@ -500,12 +533,6 @@ impl TrustedSpace {
         dom_slot: Option<NodeSlot>,
         allocate_black_epoch: Option<u32>,
     ) -> Result<u32, GcError> {
-        if self.cells.contains_key(&ptr) {
-            return Err(GcError::DuplicateCell(ptr));
-        }
-        if self.pending_death.contains(&ptr) {
-            return Err(GcError::InvalidPointer(ptr));
-        }
         let desc = self
             .descriptors
             .get(descriptor_id.0 as usize)
@@ -513,6 +540,7 @@ impl TrustedSpace {
         let size = desc.size;
         let align = desc.align;
         let trace_sync = desc.trace_sync_fn;
+        let (start, end) = self.validate_non_overlapping(ptr, size)?;
 
         let mark_slot = self.alloc_mark_slot()?;
         if let Some(epoch) = allocate_black_epoch {
@@ -529,6 +557,7 @@ impl TrustedSpace {
             dom_slot,
         };
         self.cells.insert(ptr, record);
+        self.live_extents.insert(start, end);
         // Concurrent publication is deliberately a separate second phase. The heap first finishes
         // object initialization, metadata registration, and allocation-edge capture; only then may
         // the background marker observe this cell in the lock-free directory.
@@ -553,6 +582,9 @@ impl TrustedSpace {
 
     pub(crate) fn remove_cell(&mut self, ptr: CompressedPtr) -> Option<CellRecord> {
         let record = self.cells.remove(&ptr)?;
+        if let Some(start) = ptr.offset() {
+            self.live_extents.remove(&start);
+        }
         self.directory.remove(ptr);
         self.mark_slab.clear_slot(record.mark_slot);
         self.free_mark_slots.push(record.mark_slot);
@@ -565,16 +597,25 @@ impl TrustedSpace {
         new_ptr: CompressedPtr,
         new_region: CellRegion,
     ) -> Result<CellRecord, GcError> {
-        if old_ptr != new_ptr && self.cells.contains_key(&new_ptr) {
-            return Err(GcError::DuplicateCell(new_ptr));
-        }
-        if self.pending_death.contains(&new_ptr) {
-            return Err(GcError::InvalidPointer(new_ptr));
-        }
+        let existing = *self
+            .cells
+            .get(&old_ptr)
+            .ok_or(GcError::InvalidPointer(old_ptr))?;
+        let new_span = if old_ptr == new_ptr {
+            None
+        } else {
+            Some(self.validate_non_overlapping(new_ptr, existing.size)?)
+        };
         let mut record = self
             .cells
             .remove(&old_ptr)
             .ok_or(GcError::InvalidPointer(old_ptr))?;
+        if let Some((new_start, new_end)) = new_span {
+            if let Some(old_start) = old_ptr.offset() {
+                self.live_extents.remove(&old_start);
+            }
+            self.live_extents.insert(new_start, new_end);
+        }
         self.directory.remove(old_ptr);
         record.ptr = new_ptr;
         record.region = new_region;
@@ -633,6 +674,11 @@ impl TrustedSpace {
     /// Clears one pending-death tombstone after sweep removes its cell metadata.
     pub(crate) fn clear_pending_death(&mut self, ptr: CompressedPtr) {
         self.pending_death.remove(&ptr);
+    }
+
+    /// Returns `true` if `ptr` has been marked pending death by Final Remark.
+    pub(crate) fn is_pending_death(&self, ptr: CompressedPtr) -> bool {
+        self.pending_death.contains(&ptr)
     }
 
     /// Validates that `ptr` is a live cell of concrete Rust type `T`, minting a [`VerifiedCell<T>`].

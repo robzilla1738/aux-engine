@@ -33,7 +33,11 @@ impl Node {
         }
     }
 
-    fn with_child(value: u64, child: Option<Gc<'_, Node>>, edges: &GcBarrierToken<'_>) -> Self {
+    fn with_child<'gc>(
+        value: u64,
+        child: Option<Gc<'gc, Node>>,
+        edges: &GcBarrierToken<'gc>,
+    ) -> Self {
         Self {
             child: edges.field_option(child),
             value: AtomicU64::new(value),
@@ -59,10 +63,10 @@ struct LocalNode {
 }
 
 impl LocalNode {
-    fn with_child(
+    fn with_child<'gc>(
         value: u64,
-        child: Option<Gc<'_, LocalNode>>,
-        edges: &GcBarrierToken<'_>,
+        child: Option<Gc<'gc, LocalNode>>,
+        edges: &GcBarrierToken<'gc>,
     ) -> Self {
         Self {
             child: edges.field_option(child),
@@ -96,7 +100,7 @@ impl MediumNode {
         }
     }
 
-    fn with_child(fill: u64, child: Gc<'_, Node>, edges: &GcBarrierToken<'_>) -> Self {
+    fn with_child<'gc>(fill: u64, child: Gc<'gc, Node>, edges: &GcBarrierToken<'gc>) -> Self {
         Self {
             padding: [fill; 639],
             child: edges.field(child),
@@ -356,7 +360,7 @@ impl InteriorMutexOwner {
         }
     }
 
-    fn with_child(child: Gc<'_, Node>, edges: &GcBarrierToken<'_>) -> Self {
+    fn with_child<'gc>(child: Gc<'gc, Node>, edges: &GcBarrierToken<'gc>) -> Self {
         Self {
             edge: Mutex::new(edges.field(child)),
             _padding: [0; 520],
@@ -1331,6 +1335,516 @@ fn dropped_weak_handles_reuse_slots_without_stale_resurrection() -> TestResult {
         "weak slots grew without bound: {}",
         heap.stats().weak_slots
     );
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn sparse_alloc_in_active_hole_block_never_overlaps_live_cells() -> TestResult {
+    let mut heap = GcHeap::with_config(GcConfig {
+        reserved_bytes: 16 * 1024 * 1024,
+        nursery_semi_space_bytes: CAGE_CHUNK_SIZE,
+        tenure_age: 2,
+    })?;
+    let (victim_root, victim_before, victim_after) =
+        heap.mutate(|mut scope| -> Result<_, GcError> {
+            let mut first_immix = None;
+            for i in 0..5000_u64 {
+                let h = scope.alloc(i)?;
+                let Some(off) = h.compressed().offset() else {
+                    return Err(GcError::InvalidPointer(h.compressed()));
+                };
+                if off >= 0x20000 {
+                    first_immix = Some(off);
+                    break;
+                }
+            }
+            let first_off =
+                first_immix.ok_or(GcError::InvalidConfiguration("expected spill into Immix"))?;
+            let block_offset = (first_off / CAGE_CHUNK_SIZE) * CAGE_CHUNK_SIZE;
+
+            let victim = scope.alloc_at_sparse_offset(block_offset, 0xCAFE_BABE_DEAD_BEEF_u64)?;
+            let before = *scope.get(victim)?;
+            let _ = scope.alloc(0_u64)?;
+            for _ in 0..16 {
+                let _ = scope.alloc(String::from("must_not_overwrite_sparse_cell"))?;
+            }
+            let after = *scope.get(victim)?;
+            Ok((scope.root(victim)?, before, after))
+        })?;
+    assert_eq!(victim_before, 0xCAFE_BABE_DEAD_BEEF);
+    assert_eq!(victim_after, victim_before);
+    assert!(victim_root.compressed().is_some());
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn sparse_alloc_on_free_block_rejects_without_committing_pages() -> TestResult {
+    let mut heap = GcHeap::with_config(GcConfig {
+        reserved_bytes: 16 * 1024 * 1024,
+        nursery_semi_space_bytes: CAGE_CHUNK_SIZE,
+        tenure_age: 2,
+    })?;
+    let sparse_off = 4 * 1024 * 1024;
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        let _ = scope.alloc_at_sparse_offset(sparse_off, 123_u64)?;
+        Ok(())
+    })?;
+    let _ = heap.collect_major()?;
+    let committed_before = heap.stats().committed_bytes;
+    let res = heap.mutate(|mut scope| {
+        scope
+            .alloc_at_sparse_offset(sparse_off, 456_u64)
+            .map(Gc::compressed)
+    });
+    let committed_after = heap.stats().committed_bytes;
+    assert!(res.is_err());
+    assert_eq!(committed_after, committed_before);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn satb_ephemeron_get_delete_set_and_root_preserve_live_objects() -> TestResult {
+    let mut heap = test_heap()?;
+    let (key1_root, key2_root, key3_root, weak_v2, weak_v3, map) =
+        heap.mutate(|mut scope| -> Result<_, GcError> {
+            let key1 = scope.alloc(1_u64)?;
+            let val1 = scope.alloc(())?;
+            let key2 = scope.alloc(2_u64)?;
+            let val2 = scope.alloc(0xFACE_FEED_u64)?;
+            let key3 = scope.alloc(3_u64)?;
+            let val3 = scope.alloc(0xDEAD_BEEF_u64)?;
+            let map = scope.create_ephemeron_map();
+            scope.ephemeron_set(map, key1.erase(), val1.erase());
+            scope.ephemeron_set(map, key2.erase(), val2.erase());
+            scope.ephemeron_set(map, key3.erase(), val3.erase());
+            Ok((
+                scope.root(key1)?,
+                scope.root(key2)?,
+                scope.root(key3)?,
+                scope.weak(val2)?,
+                scope.weak(val3)?,
+                map,
+            ))
+        })?;
+
+    heap.begin_major_collection()?;
+    heap.wait_for_concurrent_marking();
+    let _ = heap.process_main_thread_marking()?;
+
+    // 1. ephemeron_get + ephemeron_delete + scope.root on val1 (must stay live via root)
+    // 2. ephemeron_set overwriting val2 WITHOUT calling ephemeron_get (tests set pre-write barrier)
+    // 3. ephemeron_delete removing val3 WITHOUT calling ephemeron_get (tests delete pre-write barrier)
+    let val1_root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let k1 = scope.handle_from_root(&key1_root)?;
+        let v1 = scope
+            .ephemeron_get(map, k1.erase())
+            .ok_or(GcError::InvalidConfiguration("ephemeron 1 hit expected"))?;
+        assert!(scope.ephemeron_delete(map, k1.erase()));
+        let v1_root = scope.root(v1)?;
+
+        let k2 = scope.handle_from_root(&key2_root)?;
+        let replacement = scope.alloc(999_u64)?;
+        scope.ephemeron_set(map, k2.erase(), replacement.erase());
+
+        let k3 = scope.handle_from_root(&key3_root)?;
+        assert!(scope.ephemeron_delete(map, k3.erase()));
+        Ok(v1_root)
+    })?;
+
+    let remark = heap.finish_major_remark()?;
+    let sweep = heap.sweep_major()?;
+    assert_eq!(remark.dead_objects_pending_sweep, 0);
+    assert_eq!(sweep.cells_swept, 0);
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        let _ = scope.handle_from_root(&val1_root)?;
+        let v2 = scope
+            .upgrade_weak(&weak_v2)?
+            .ok_or(GcError::InvalidConfiguration(
+                "overwritten ephemeron value swept",
+            ))?;
+        assert_eq!(*scope.get(v2)?, 0xFACE_FEED);
+        let v3 = scope
+            .upgrade_weak(&weak_v3)?
+            .ok_or(GcError::InvalidConfiguration(
+                "deleted ephemeron value swept",
+            ))?;
+        assert_eq!(*scope.get(v3)?, 0xDEAD_BEEF);
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn satb_finalization_register_preserves_held_gc() -> TestResult {
+    let mut heap = test_heap()?;
+    let (key_root, map, reg) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let key = scope.alloc(1_u64)?;
+        let held = scope.alloc(String::from("must stay alive as held_gc"))?;
+        let map = scope.create_ephemeron_map();
+        let reg = scope.create_finalization_registry();
+        scope.ephemeron_set(map, key.erase(), held.erase());
+        Ok((scope.root(key)?, map, reg))
+    })?;
+
+    heap.begin_major_collection()?;
+    heap.wait_for_concurrent_marking();
+    let _ = heap.process_main_thread_marking()?;
+
+    let held_ptr = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let k = scope.handle_from_root(&key_root)?;
+        let v = scope
+            .ephemeron_get(map, k.erase())
+            .ok_or(GcError::InvalidConfiguration("ephemeron hit expected"))?;
+        let ptr = v.compressed();
+        assert!(scope.ephemeron_delete(map, k.erase()));
+        scope.finalization_register(reg, k.erase(), 0x777, Some(v), None);
+        Ok(ptr)
+    })?;
+
+    let remark = heap.finish_major_remark()?;
+    let sweep = heap.sweep_major()?;
+    assert_eq!(remark.dead_objects_pending_sweep, 0);
+    assert_eq!(sweep.cells_swept, 0);
+    assert_eq!(heap.stats().live_cells, 2);
+    audit(&heap)?;
+
+    drop(key_root);
+    let _ = heap.collect_major()?;
+    let records = heap.drain_finalization_records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].held_value, 0x777);
+    assert_eq!(records[0].held_gc, Some(held_ptr));
+    assert_eq!(heap.stats().live_cells, 1);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn cross_heap_weakref_upgrade_always_returns_none() -> TestResult {
+    let mut heap_a = test_heap()?;
+    let mut heap_b = test_heap()?;
+
+    let (_root_a, weak_a) = heap_a.mutate(|mut scope| -> Result<_, GcError> {
+        let a = scope.alloc(111_u64)?;
+        Ok((scope.root(a)?, scope.weak(a)?))
+    })?;
+    let (_root_b, weak_b) = heap_b.mutate(|mut scope| -> Result<_, GcError> {
+        let b = scope.alloc(222_u64)?;
+        Ok((scope.root(b)?, scope.weak(b)?))
+    })?;
+
+    let foreign_in_b = heap_b.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(&weak_a)?.is_some())
+    })?;
+    assert!(!foreign_in_b);
+    let foreign_in_a = heap_a.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(&weak_b)?.is_some())
+    })?;
+    assert!(!foreign_in_a);
+    let local_b_value = heap_b.mutate(|mut scope| -> Result<Option<u64>, GcError> {
+        scope
+            .upgrade_weak(&weak_b)?
+            .map(|h| scope.get(h).copied())
+            .transpose()
+    })?;
+    assert_eq!(local_b_value, Some(222));
+    Ok(())
+}
+
+#[test]
+fn minor_gc_during_active_satb_preserves_old_targets_of_dying_gray_nursery_holders() -> TestResult {
+    struct TrackedOld {
+        drops: Arc<AtomicU64>,
+        _padding: [u64; 520],
+    }
+
+    impl Drop for TrackedOld {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // SAFETY: TrackedOld has no GC edges.
+    unsafe impl Trace for TrackedOld {
+        fn trace(&self, _tracer: &mut Tracer<'_>) {}
+        fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+    }
+
+    struct LocalHolder {
+        child: GcField<TrackedOld>,
+        _local_marker: std::cell::Cell<u64>,
+    }
+
+    // SAFETY: LocalHolder traces and updates exactly its one inline GcField.
+    unsafe impl Trace for LocalHolder {
+        fn trace(&self, tracer: &mut Tracer<'_>) {
+            tracer.mark_field(&self.child);
+        }
+        fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+            updater.update_field(&mut self.child);
+        }
+    }
+
+    let drops = Arc::new(AtomicU64::new(0));
+    let mut heap = test_heap()?;
+
+    let (holder_root, child_weak) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let old_child = scope.alloc(TrackedOld {
+            drops: Arc::clone(&drops),
+            _padding: [7; 520],
+        })?;
+        let holder = scope.alloc_local_with(|edges| LocalHolder {
+            child: edges.field(old_child),
+            _local_marker: std::cell::Cell::new(0),
+        })?;
+        Ok((scope.root(holder)?, scope.weak(old_child)?))
+    })?;
+
+    heap.begin_major_collection()?;
+    heap.wait_for_concurrent_marking();
+
+    let child_root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let h = scope.handle_from_root(&holder_root)?;
+        let c = scope
+            .read_field(h, |x| &x.child)?
+            .ok_or(GcError::InvalidConfiguration("expected old child"))?;
+        scope.root(c)
+    })?;
+
+    // Drop the !Sync nursery holder while it is still unscanned in mutator_gray_queue, then run
+    // minor GC before finishing the major SATB cycle.
+    drop(holder_root);
+    let minor = heap.collect_minor()?;
+    assert_eq!(minor.dead_objects_swept, 1);
+
+    let _ = heap.process_main_thread_marking()?;
+    let remark = heap.finish_major_remark()?;
+    let sweep = heap.sweep_major()?;
+    assert_eq!(remark.dead_objects_pending_sweep, 0);
+    assert_eq!(sweep.cells_swept, 0);
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        let _ = scope.handle_from_root(&child_root)?;
+        assert!(scope.upgrade_weak(&child_weak)?.is_some());
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn satb_mutated_owners_forwarded_during_minor_gc() -> TestResult {
+    struct SyncHolder {
+        child: GcField<()>,
+    }
+
+    // SAFETY: SyncHolder traces and updates exactly its one inline GcField.
+    unsafe impl Trace for SyncHolder {
+        fn trace(&self, tracer: &mut Tracer<'_>) {
+            tracer.mark_field(&self.child);
+        }
+        fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+            updater.update_field(&mut self.child);
+        }
+    }
+
+    struct TrackedOld {
+        drops: Arc<AtomicU64>,
+        _padding: [u64; 520],
+    }
+
+    impl Drop for TrackedOld {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // SAFETY: TrackedOld has no GC edges.
+    unsafe impl Trace for TrackedOld {
+        fn trace(&self, _tracer: &mut Tracer<'_>) {}
+        fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+    }
+
+    let drops = Arc::new(AtomicU64::new(0));
+    let mut heap = test_heap()?;
+
+    let (key_root, map) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let key = scope.alloc(1_u64)?;
+        let val = scope.alloc(TrackedOld {
+            drops: Arc::clone(&drops),
+            _padding: [9; 520],
+        })?;
+        let map = scope.create_ephemeron_map();
+        scope.ephemeron_set(map, key.erase(), val.erase());
+        Ok((scope.root(key)?, map))
+    })?;
+
+    heap.begin_major_collection()?;
+    heap.wait_for_concurrent_marking();
+    let _ = heap.process_main_thread_marking()?;
+
+    let owner_root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let owner = scope.alloc(SyncHolder {
+            child: GcField::null(),
+        })?;
+        let k = scope.handle_from_root(&key_root)?;
+        let v = scope
+            .ephemeron_get(map, k.erase())
+            .ok_or(GcError::InvalidConfiguration("ephemeron hit expected"))?;
+        assert!(scope.ephemeron_delete(map, k.erase()));
+        scope.write_field(owner, |o| &o.child, Some(v))?;
+        scope.root(owner)
+    })?;
+
+    let owner_before = owner_root.compressed();
+    let minor = heap.collect_minor()?;
+    assert!(minor.survivors_copied >= 1);
+    assert_ne!(owner_before, owner_root.compressed());
+
+    let remark = heap.finish_major_remark()?;
+    let sweep = heap.sweep_major()?;
+    assert_eq!(remark.dead_objects_pending_sweep, 0);
+    assert_eq!(sweep.cells_swept, 0);
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn remembered_set_forwarded_during_immix_evacuation() -> TestResult {
+    let mut heap = test_heap()?;
+    let (survivor_owner_root, young_weak) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        // Fill one Immix block with 6 medium objects (~5120 bytes each), rooting only one so
+        // the block becomes a fragmented evacuation candidate on major sweep.
+        let mut rooted_owner = None;
+        for i in 0..6_u64 {
+            let obj = scope.alloc(MediumNode::new(i))?;
+            if i == 0 {
+                rooted_owner = Some(obj);
+            }
+        }
+        let owner = rooted_owner.ok_or(GcError::InvalidConfiguration("missing owner"))?;
+        let young = scope.alloc(Node::new(0xBEEF))?;
+        scope.write_field(owner, |m| &m.child, Some(young))?;
+        Ok((scope.root(owner)?, scope.weak(young)?))
+    })?;
+
+    let before_owner = survivor_owner_root.compressed();
+    assert_eq!(heap.stats().remembered_owners, 1);
+
+    // Major collection sweeps the 5 dead medium objects and opportunistically evacuates the
+    // surviving owner to a fresh Immix block, forwarding its address in `nursery.remembered`.
+    let (_remark, sweep) = heap.collect_major()?;
+    assert!(sweep.evacuated_objects >= 1);
+    let after_owner = survivor_owner_root.compressed();
+    assert_ne!(before_owner, after_owner);
+    assert_eq!(heap.stats().remembered_owners, 1);
+
+    // Minor GC must keep the young child alive through the forwarded old-space owner.
+    let minor = heap.collect_minor()?;
+    assert_eq!(minor.dead_objects_swept, 0);
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        let upgraded = scope
+            .upgrade_weak(&young_weak)?
+            .ok_or(GcError::InvalidConfiguration("young child lost"))?;
+        assert_eq!(scope.get(upgraded)?.value.load(Ordering::Acquire), 0xBEEF);
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn create_snapshot_rejects_when_major_sweep_is_pending() -> TestResult {
+    let mut registry = SnapshotTypeRegistry::new();
+    registry.register_sync::<SnapshotPod>("aux.test.SnapshotPod");
+
+    let mut heap = test_heap()?;
+    let live_root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let _dead = scope.alloc(SnapshotPod {
+            alpha: 1,
+            beta: 2,
+            gamma: 3,
+        })?;
+        let live = scope.alloc(SnapshotPod {
+            alpha: 42,
+            beta: 7,
+            gamma: 9,
+        })?;
+        scope.root(live)
+    })?;
+    heap.register_named_root("live", &live_root)?;
+
+    heap.begin_major_collection()?;
+    heap.wait_for_concurrent_marking();
+    let _ = heap.process_main_thread_marking()?;
+    let remark = heap.finish_major_remark()?;
+    assert_eq!(remark.dead_objects_pending_sweep, 1);
+    assert!(heap.is_major_sweep_pending());
+
+    let snapshot_err = heap.create_snapshot(&registry);
+    assert!(snapshot_err.is_err());
+
+    let sweep = heap.sweep_major()?;
+    assert_eq!(sweep.cells_swept, 1);
+    let snapshot = heap.create_snapshot(&registry)?;
+    assert_eq!(snapshot.cells.len(), 1);
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic)]
+fn panicking_snapshot_codec_resumes_satb_worker_without_deadlock() -> TestResult {
+    struct PanickingSnapshotCell {
+        value: u64,
+    }
+
+    // SAFETY: PanickingSnapshotCell has no GC edges.
+    unsafe impl Trace for PanickingSnapshotCell {
+        fn trace(&self, _tracer: &mut Tracer<'_>) {}
+        fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+    }
+
+    impl ae_gc::snapshot::SnapshotCodec for PanickingSnapshotCell {
+        fn encode_snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
+            let _ = self.value;
+            panic!("intentional codec panic for SATB pause-guard regression");
+        }
+
+        fn decode_snapshot(_bytes: &[u8]) -> Result<Self, SnapshotError> {
+            Ok(Self { value: 0 })
+        }
+    }
+
+    let mut registry = SnapshotTypeRegistry::new();
+    registry.register_sync::<PanickingSnapshotCell>("aux.test.PanickingSnapshotCell");
+
+    let mut heap = test_heap()?;
+    let root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let cell = scope.alloc(PanickingSnapshotCell { value: 99 })?;
+        scope.root(cell)
+    })?;
+
+    heap.begin_major_collection()?;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = heap.create_snapshot(&registry);
+    }));
+    assert!(panicked.is_err());
+
+    // The RAII pause guard must have cleared `pause_requested` and resumed the SATB worker,
+    // so waiting for concurrent marking and finishing the cycle completes without deadlocking.
+    heap.wait_for_concurrent_marking();
+    let _ = heap.process_main_thread_marking()?;
+    let remark = heap.finish_major_remark()?;
+    let sweep = heap.sweep_major()?;
+    assert_eq!(remark.dead_objects_pending_sweep, 0);
+    assert_eq!(sweep.cells_swept, 0);
+    assert!(root.compressed().is_some());
     audit(&heap)?;
     Ok(())
 }

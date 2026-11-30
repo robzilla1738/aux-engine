@@ -1,0 +1,2364 @@
+//! Recursive-descent ECMAScript parser.
+//!
+//! Spec: ECMA-262 §12.9 (ASI), §13–§15, Annex B.1.3 and B.3.3.
+//! Nesting is bounded only by a host stack guard so a hostile script returns
+//! [`SyntaxError`] instead of overflowing the thread.
+
+use crate::ast::*;
+use crate::lex::{Kw, Lexer, Tok, Token, allows_regexp};
+
+const MAX_DEPTH: u32 = 100_000;
+
+/// Syntax error in untrusted source. Carries a 1-based line and column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxError {
+    /// Diagnostic.
+    pub message: String,
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based column.
+    pub column: u32,
+}
+
+impl SyntaxError {
+    pub(crate) fn at(src: &str, offset: usize, message: impl Into<String>) -> Self {
+        let mut line = 1u32;
+        let mut column = 1u32;
+        for (index, ch) in src.char_indices() {
+            if index >= offset {
+                break;
+            }
+            if ch == '\n' {
+                line = line.saturating_add(1);
+                column = 1;
+            } else {
+                column = column.saturating_add(1);
+            }
+        }
+        Self {
+            message: message.into(),
+            line,
+            column,
+        }
+    }
+}
+
+impl std::fmt::Display for SyntaxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "syntax error at {}:{}: {}",
+            self.line, self.column, self.message
+        )
+    }
+}
+
+impl std::error::Error for SyntaxError {}
+
+/// Parses `source` as a script (not a module).
+///
+/// # Errors
+/// Returns [`SyntaxError`] for invalid syntax, rejected language features, or a host
+/// stack guard trip. Does not panic.
+pub fn parse_script(source: &str) -> Result<Script, SyntaxError> {
+    let mut parser = Parser::new(source)?;
+    let mut body = parser.parse_stmt_list(0, true)?;
+    if parser.cur.kind != Tok::Eof {
+        return Err(parser.err("unexpected token after script"));
+    }
+    let strict = has_use_strict(&body);
+    if strict {
+        propagate_strict(&mut body);
+        enforce_strict_list(&body)?;
+    }
+    Ok(Script { body, strict })
+}
+
+struct Mark {
+    i: usize,
+    template: bool,
+    cur: Token,
+}
+
+struct Parser<'a> {
+    lex: Lexer<'a>,
+    cur: Token,
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Result<Self, SyntaxError> {
+        let mut lex = Lexer::new(source);
+        let cur = lex.read(true)?;
+        Ok(Self { lex, cur })
+    }
+
+    fn err(&self, message: impl Into<String>) -> SyntaxError {
+        SyntaxError::at(self.lex.source(), self.cur.offset, message)
+    }
+
+    fn depth(&self, depth: u32) -> Result<(), SyntaxError> {
+        if depth > MAX_DEPTH {
+            return Err(self.err("expression nesting exceeded the host parser stack"));
+        }
+        Ok(())
+    }
+
+    fn mark(&self) -> Mark {
+        let (i, template) = self.lex.mark();
+        Mark {
+            i,
+            template,
+            cur: self.cur.clone(),
+        }
+    }
+
+    fn rewind(&mut self, mark: Mark) {
+        self.lex.rewind(mark.i, mark.template);
+        self.cur = mark.cur;
+    }
+
+    fn advance(&mut self) -> Result<(), SyntaxError> {
+        let regex = allows_regexp(&self.cur.kind);
+        self.cur = self.lex.read(regex)?;
+        Ok(())
+    }
+
+    fn bump_if(&mut self, expected: Tok) -> Result<bool, SyntaxError> {
+        if self.cur.kind == expected {
+            self.advance()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn expect(&mut self, expected: Tok, label: &str) -> Result<(), SyntaxError> {
+        if self.cur.kind == expected {
+            self.advance()?;
+            Ok(())
+        } else {
+            Err(self.err(format!("expected {label}")))
+        }
+    }
+
+    fn at_kw(&self, kw: Kw) -> bool {
+        matches!(self.cur.kind, Tok::Kw(got) if got == kw)
+    }
+
+    fn eat_kw(&mut self, kw: Kw) -> Result<bool, SyntaxError> {
+        if self.at_kw(kw) {
+            self.advance()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn ident_text(&self) -> Option<String> {
+        match &self.cur.kind {
+            Tok::Ident(name) => Some(name.clone()),
+            Tok::Kw(kw) => sloppy_keyword_name(*kw).map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    fn take_name(&mut self, strict: bool, lexical: bool) -> Result<String, SyntaxError> {
+        let Some(name) = self.ident_text() else {
+            return Err(self.err("expected identifier"));
+        };
+        if matches!(self.cur.kind, Tok::Kw(kw) if sloppy_keyword_name(kw).is_none()) {
+            return Err(self.err(format!("'{name}' is reserved")));
+        }
+        if matches!(self.cur.kind, Tok::Kw(_)) && strict {
+            return Err(self.err(format!("'{name}' is reserved in strict mode")));
+        }
+        if lexical && name == "let" {
+            return Err(self.err("'let' is not a valid lexical binding name"));
+        }
+        if strict && (name == "eval" || name == "arguments") {
+            return Err(self.err("cannot bind 'eval' or 'arguments' in strict mode"));
+        }
+        self.advance()?;
+        Ok(name)
+    }
+
+    fn parse_stmt_list(&mut self, depth: u32, until_eof: bool) -> Result<Vec<Stmt>, SyntaxError> {
+        self.depth(depth)?;
+        let mut body = Vec::new();
+        while (until_eof || self.cur.kind != Tok::RBrace) && self.cur.kind != Tok::Eof {
+            body.push(self.parse_stmt(depth + 1, false)?);
+        }
+        Ok(body)
+    }
+
+    fn parse_stmt(&mut self, depth: u32, annex_ok: bool) -> Result<Stmt, SyntaxError> {
+        self.depth(depth)?;
+        match self.cur.kind {
+            Tok::Semi => {
+                self.advance()?;
+                Ok(Stmt::Empty)
+            }
+            Tok::LBrace => self.parse_block(depth + 1),
+            Tok::Kw(Kw::Var) => self.parse_var(depth, VarKind::Var),
+            Tok::Kw(Kw::Const) => self.parse_var(depth, VarKind::Const),
+            Tok::Kw(Kw::Let) => {
+                if self.let_is_decl()? {
+                    self.parse_var(depth, VarKind::Let)
+                } else {
+                    self.parse_expr_stmt(depth)
+                }
+            }
+            Tok::Kw(Kw::Function) => {
+                self.advance()?;
+                if self.cur.kind == Tok::Star {
+                    return Err(self.err("generators are not implemented"));
+                }
+                let func = self.parse_function(depth + 1, false, false, false)?;
+                Ok(Stmt::Function {
+                    func,
+                    annex_b: annex_ok,
+                })
+            }
+            Tok::Kw(Kw::Class) => {
+                self.advance()?;
+                Ok(Stmt::Class(self.parse_class(depth + 1, false)?))
+            }
+            Tok::Kw(Kw::If) => self.parse_if(depth),
+            Tok::Kw(Kw::While) => self.parse_while(depth),
+            Tok::Kw(Kw::Do) => self.parse_do(depth),
+            Tok::Kw(Kw::For) => self.parse_for(depth),
+            Tok::Kw(Kw::Switch) => self.parse_switch(depth),
+            Tok::Kw(Kw::Return) => self.parse_return(depth),
+            Tok::Kw(Kw::Throw) => self.parse_throw(depth),
+            Tok::Kw(Kw::Break) => self.parse_break_cont(depth, true),
+            Tok::Kw(Kw::Continue) => self.parse_break_cont(depth, false),
+            Tok::Kw(Kw::Try) => self.parse_try(depth),
+            Tok::Kw(Kw::With) => self.parse_with(depth),
+            Tok::Kw(Kw::Debugger) => {
+                self.advance()?;
+                self.semi()?;
+                Ok(Stmt::Debugger)
+            }
+            Tok::Kw(Kw::Import) => Err(self.err("import declarations are not implemented")),
+            Tok::Kw(Kw::Export) => Err(self.err("export declarations are not implemented")),
+            Tok::Kw(Kw::Enum) => Err(self.err("'enum' is reserved")),
+            Tok::Ident(_) => {
+                if self.cur_is("async") {
+                    let mark = self.mark();
+                    self.advance()?;
+                    if self.at_kw(Kw::Function) {
+                        return Err(self.err("async functions are not implemented"));
+                    }
+                    self.rewind(mark);
+                }
+                if self.follows_colon()? {
+                    self.parse_label(depth)
+                } else {
+                    self.parse_expr_stmt(depth)
+                }
+            }
+            _ => self.parse_expr_stmt(depth),
+        }
+    }
+
+    fn cur_is(&self, name: &str) -> bool {
+        matches!(&self.cur.kind, Tok::Ident(got) if got == name)
+    }
+
+    fn follows_colon(&mut self) -> Result<bool, SyntaxError> {
+        let mark = self.mark();
+        self.advance()?;
+        let yes = self.cur.kind == Tok::Colon && !self.cur.newline_before;
+        self.rewind(mark);
+        Ok(yes)
+    }
+
+    fn let_is_decl(&mut self) -> Result<bool, SyntaxError> {
+        let mark = self.mark();
+        self.advance()?;
+        let yes = self.binding_start();
+        self.rewind(mark);
+        Ok(yes)
+    }
+
+    fn binding_start(&self) -> bool {
+        matches!(self.cur.kind, Tok::LBrace | Tok::LBrack) || self.ident_text().is_some()
+    }
+
+    fn parse_block(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.expect(Tok::LBrace, "'{'")?;
+        let mut body = Vec::new();
+        while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
+            let annex = matches!(self.cur.kind, Tok::Kw(Kw::Function));
+            body.push(self.parse_stmt(depth + 1, annex)?);
+        }
+        self.expect(Tok::RBrace, "'}'")?;
+        Ok(Stmt::Block(body))
+    }
+
+    fn parse_label(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        let name = self.take_name(false, false)?;
+        self.expect(Tok::Colon, "':'")?;
+        let body = self.parse_stmt(depth + 1, false)?;
+        Ok(Stmt::Label {
+            name,
+            body: Box::new(body),
+        })
+    }
+
+    fn parse_expr_stmt(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        if self.cur_is("using") {
+            let mark = self.mark();
+            self.advance()?;
+            if self.ident_text().is_some() {
+                return Err(self.err("explicit resource management is not implemented"));
+            }
+            self.rewind(mark);
+        }
+        let expr = self.parse_expression(depth + 1, true)?;
+        self.semi()?;
+        Ok(Stmt::Expr(expr))
+    }
+
+    fn parse_var(&mut self, depth: u32, kind: VarKind) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        let decls = self.parse_decl_list(depth + 1, kind, true)?;
+        self.semi()?;
+        Ok(Stmt::Var { kind, decls })
+    }
+
+    fn parse_decl_list(
+        &mut self,
+        depth: u32,
+        kind: VarKind,
+        allow_in: bool,
+    ) -> Result<Vec<VarDecl>, SyntaxError> {
+        let mut decls = Vec::new();
+        loop {
+            let binding = self.parse_binding(depth + 1, kind != VarKind::Var)?;
+            let init = if self.bump_if(Tok::Eq)? {
+                Some(self.parse_assign(depth + 1, allow_in)?)
+            } else {
+                if matches!(kind, VarKind::Const) && !matches!(binding, Binding::Ident(_)) {
+                    return Err(self.err("const destructuring requires an initializer"));
+                }
+                if matches!(kind, VarKind::Const) {
+                    return Err(self.err("const declaration requires an initializer"));
+                }
+                None
+            };
+            decls.push(VarDecl { binding, init });
+            if !self.bump_if(Tok::Comma)? {
+                break;
+            }
+        }
+        Ok(decls)
+    }
+
+    fn parse_if(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        self.expect(Tok::LParen, "'('")?;
+        let test = self.parse_expression(depth + 1, true)?;
+        self.expect(Tok::RParen, "')'")?;
+        let consequent = Box::new(self.parse_stmt(depth + 1, false)?);
+        let alternate = if self.eat_kw(Kw::Else)? {
+            Some(Box::new(self.parse_stmt(depth + 1, false)?))
+        } else {
+            None
+        };
+        Ok(Stmt::If {
+            test,
+            consequent,
+            alternate,
+        })
+    }
+
+    fn parse_while(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        self.expect(Tok::LParen, "'('")?;
+        let test = self.parse_expression(depth + 1, true)?;
+        self.expect(Tok::RParen, "')'")?;
+        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        Ok(Stmt::While { test, body })
+    }
+
+    fn parse_do(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        if !self.eat_kw(Kw::While)? {
+            return Err(self.err("expected 'while'"));
+        }
+        self.expect(Tok::LParen, "'('")?;
+        let test = self.parse_expression(depth + 1, true)?;
+        self.expect(Tok::RParen, "')'")?;
+        let _ = self.bump_if(Tok::Semi)?;
+        Ok(Stmt::Do { body, test })
+    }
+
+    fn parse_for(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        self.expect(Tok::LParen, "'('")?;
+        if self.bump_if(Tok::Semi)? {
+            return self.finish_c_for(depth, None);
+        }
+        if self.at_kw(Kw::Var)
+            || self.at_kw(Kw::Const)
+            || (self.at_kw(Kw::Let) && self.let_is_decl()?)
+        {
+            let kind = if self.at_kw(Kw::Const) {
+                VarKind::Const
+            } else if self.at_kw(Kw::Let) {
+                VarKind::Let
+            } else {
+                VarKind::Var
+            };
+            self.advance()?;
+            let binding = self.parse_binding(depth + 1, kind != VarKind::Var)?;
+            if self.at_kw(Kw::In) || self.cur_is("of") {
+                return self.finish_for_each(depth, ForLeft::Decl { kind, binding });
+            }
+            let init_expr = if self.bump_if(Tok::Eq)? {
+                Some(self.parse_assign(depth + 1, false)?)
+            } else {
+                None
+            };
+            if self.at_kw(Kw::In) || self.cur_is("of") {
+                if init_expr.is_some() {
+                    return Err(self.err("for-in/of declaration cannot have an initializer"));
+                }
+                return self.finish_for_each(depth, ForLeft::Decl { kind, binding });
+            }
+            let mut decls = vec![VarDecl {
+                binding,
+                init: init_expr,
+            }];
+            if self.bump_if(Tok::Comma)? {
+                decls.extend(self.parse_decl_list(depth + 1, kind, false)?);
+            }
+            self.expect(Tok::Semi, "';'")?;
+            return self.finish_c_for(depth, Some(ForInit::Decl { kind, decls }));
+        }
+        let expr = self.parse_expression(depth + 1, false)?;
+        if self.at_kw(Kw::In) || self.cur_is("of") {
+            return self.finish_for_each(depth, ForLeft::Expr(expr));
+        }
+        self.expect(Tok::Semi, "';'")?;
+        self.finish_c_for(depth, Some(ForInit::Expr(expr)))
+    }
+
+    fn finish_for_each(&mut self, depth: u32, left: ForLeft) -> Result<Stmt, SyntaxError> {
+        let of = self.cur_is("of");
+        if of {
+            self.advance()?;
+        } else if !self.eat_kw(Kw::In)? {
+            return Err(self.err("expected 'in' or 'of'"));
+        }
+        let right = self.parse_expression(depth + 1, true)?;
+        self.expect(Tok::RParen, "')'")?;
+        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        if of {
+            Ok(Stmt::ForOf { left, right, body })
+        } else {
+            Ok(Stmt::ForIn { left, right, body })
+        }
+    }
+
+    fn finish_c_for(&mut self, depth: u32, init: Option<ForInit>) -> Result<Stmt, SyntaxError> {
+        let test = if self.cur.kind == Tok::Semi {
+            None
+        } else {
+            Some(self.parse_expression(depth + 1, true)?)
+        };
+        self.expect(Tok::Semi, "';'")?;
+        let update = if self.cur.kind == Tok::RParen {
+            None
+        } else {
+            Some(self.parse_expression(depth + 1, true)?)
+        };
+        self.expect(Tok::RParen, "')'")?;
+        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        Ok(Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        })
+    }
+
+    fn parse_switch(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        self.expect(Tok::LParen, "'('")?;
+        let discriminant = self.parse_expression(depth + 1, true)?;
+        self.expect(Tok::RParen, "')'")?;
+        self.expect(Tok::LBrace, "'{'")?;
+        let mut cases = Vec::new();
+        while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
+            let test = if self.eat_kw(Kw::Case)? {
+                let expr = self.parse_expression(depth + 1, true)?;
+                self.expect(Tok::Colon, "':'")?;
+                Some(expr)
+            } else if self.eat_kw(Kw::Default)? {
+                self.expect(Tok::Colon, "':'")?;
+                None
+            } else {
+                return Err(self.err("expected 'case' or 'default'"));
+            };
+            let mut body = Vec::new();
+            while !matches!(self.cur.kind, Tok::RBrace | Tok::Eof)
+                && !self.at_kw(Kw::Case)
+                && !self.at_kw(Kw::Default)
+            {
+                body.push(self.parse_stmt(depth + 1, false)?);
+            }
+            cases.push(SwitchCase { test, body });
+        }
+        self.expect(Tok::RBrace, "'}'")?;
+        Ok(Stmt::Switch {
+            discriminant,
+            cases,
+        })
+    }
+
+    fn parse_return(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        let argument = if self.cur.newline_before
+            || matches!(self.cur.kind, Tok::Semi | Tok::RBrace | Tok::Eof)
+        {
+            None
+        } else {
+            Some(self.parse_expression(depth + 1, true)?)
+        };
+        self.semi()?;
+        Ok(Stmt::Return(argument))
+    }
+
+    fn parse_throw(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        if self.cur.newline_before {
+            return Err(self.err("newline is not allowed after 'throw'"));
+        }
+        let argument = self.parse_expression(depth + 1, true)?;
+        self.semi()?;
+        Ok(Stmt::Throw(argument))
+    }
+
+    fn parse_break_cont(&mut self, _depth: u32, is_break: bool) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        let label = if !self.cur.newline_before && self.ident_text().is_some() {
+            Some(self.take_name(false, false)?)
+        } else {
+            None
+        };
+        self.semi()?;
+        if is_break {
+            Ok(Stmt::Break(label))
+        } else {
+            Ok(Stmt::Continue(label))
+        }
+    }
+
+    fn parse_try(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        let Stmt::Block(block) = self.parse_block(depth + 1)? else {
+            return Err(self.err("expected try block"));
+        };
+        let handler = if self.eat_kw(Kw::Catch)? {
+            let param = if self.bump_if(Tok::LParen)? {
+                let binding = self.parse_binding(depth + 1, true)?;
+                self.expect(Tok::RParen, "')'")?;
+                Some(binding)
+            } else {
+                None
+            };
+            let Stmt::Block(body) = self.parse_block(depth + 1)? else {
+                return Err(self.err("expected catch block"));
+            };
+            Some(Catch { param, body })
+        } else {
+            None
+        };
+        let finalizer = if self.eat_kw(Kw::Finally)? {
+            let Stmt::Block(body) = self.parse_block(depth + 1)? else {
+                return Err(self.err("expected finally block"));
+            };
+            Some(body)
+        } else {
+            None
+        };
+        if handler.is_none() && finalizer.is_none() {
+            return Err(self.err("try requires catch or finally"));
+        }
+        Ok(Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        })
+    }
+
+    fn parse_with(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        self.advance()?;
+        self.expect(Tok::LParen, "'('")?;
+        let object = self.parse_expression(depth + 1, true)?;
+        self.expect(Tok::RParen, "')'")?;
+        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        Ok(Stmt::With { object, body })
+    }
+
+    fn semi(&mut self) -> Result<(), SyntaxError> {
+        if self.bump_if(Tok::Semi)? {
+            return Ok(());
+        }
+        if self.cur.newline_before || matches!(self.cur.kind, Tok::RBrace | Tok::Eof) {
+            return Ok(());
+        }
+        Err(self.err("expected ';'"))
+    }
+
+    fn parse_expression(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        let first = self.parse_assign(depth + 1, allow_in)?;
+        if self.cur.kind != Tok::Comma {
+            return Ok(first);
+        }
+        let mut items = vec![first];
+        while self.bump_if(Tok::Comma)? {
+            items.push(self.parse_assign(depth + 1, allow_in)?);
+        }
+        Ok(Expr::Sequence(items))
+    }
+
+    fn parse_assign(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        if self.cur.kind == Tok::Spread {
+            self.advance()?;
+            let inner = self.parse_assign(depth + 1, allow_in)?;
+            return Ok(Expr::Spread(Box::new(inner)));
+        }
+        let left = self.parse_cond(depth + 1, allow_in)?;
+        let Some(op) = assign_op(&self.cur.kind) else {
+            return Ok(left);
+        };
+        self.advance()?;
+        let right = self.parse_assign(depth + 1, allow_in)?;
+        Ok(Expr::Assign {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        })
+    }
+
+    fn parse_cond(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        let test = self.parse_or(depth + 1, allow_in)?;
+        if !self.bump_if(Tok::Question)? {
+            return Ok(test);
+        }
+        let consequent = self.parse_assign(depth + 1, true)?;
+        self.expect(Tok::Colon, "':'")?;
+        let alternate = self.parse_assign(depth + 1, allow_in)?;
+        Ok(Expr::Conditional {
+            test: Box::new(test),
+            consequent: Box::new(consequent),
+            alternate: Box::new(alternate),
+        })
+    }
+
+    fn parse_or(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_nullish, |tok| match tok {
+            Tok::OrOr => Some(BinOp::Or),
+            _ => None,
+        })
+    }
+
+    fn parse_nullish(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_and, |tok| match tok {
+            Tok::Qq => Some(BinOp::Nullish),
+            _ => None,
+        })
+    }
+
+    fn parse_and(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_bitor, |tok| match tok {
+            Tok::AndAnd => Some(BinOp::And),
+            _ => None,
+        })
+    }
+
+    fn parse_bitor(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_bitxor, |tok| match tok {
+            Tok::Pipe => Some(BinOp::BitOr),
+            _ => None,
+        })
+    }
+
+    fn parse_bitxor(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_bitand, |tok| match tok {
+            Tok::Caret => Some(BinOp::BitXor),
+            _ => None,
+        })
+    }
+
+    fn parse_bitand(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_eq, |tok| match tok {
+            Tok::Amp => Some(BinOp::BitAnd),
+            _ => None,
+        })
+    }
+
+    fn parse_eq(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_rel, |tok| match tok {
+            Tok::EqEq => Some(BinOp::Eq),
+            Tok::Ne => Some(BinOp::Ne),
+            Tok::EqEqEq => Some(BinOp::Seq),
+            Tok::NeEq => Some(BinOp::Sne),
+            _ => None,
+        })
+    }
+
+    fn parse_rel(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        let mut left = self.parse_shift(depth + 1, allow_in)?;
+        loop {
+            let op = match &self.cur.kind {
+                Tok::Lt => BinOp::Lt,
+                Tok::Gt => BinOp::Gt,
+                Tok::Lte => BinOp::Lte,
+                Tok::Gte => BinOp::Gte,
+                Tok::Kw(Kw::Instanceof) => BinOp::Instanceof,
+                Tok::Kw(Kw::In) if allow_in => BinOp::In,
+                _ => break,
+            };
+            self.advance()?;
+            let right = self.parse_shift(depth + 1, allow_in)?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_add, |tok| match tok {
+            Tok::Shl => Some(BinOp::Shl),
+            Tok::Shr => Some(BinOp::Shr),
+            Tok::UShr => Some(BinOp::UShr),
+            _ => None,
+        })
+    }
+
+    fn parse_add(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_mul, |tok| match tok {
+            Tok::Plus => Some(BinOp::Add),
+            Tok::Minus => Some(BinOp::Sub),
+            _ => None,
+        })
+    }
+
+    fn parse_mul(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.bin_loop(depth, allow_in, Self::parse_pow, |tok| match tok {
+            Tok::Star => Some(BinOp::Mul),
+            Tok::Slash => Some(BinOp::Div),
+            Tok::Percent => Some(BinOp::Rem),
+            _ => None,
+        })
+    }
+
+    // `in` sits below `**`, so this flag exists only to match the bin_loop callback.
+    #[allow(clippy::only_used_in_recursion)]
+    fn parse_pow(&mut self, depth: u32, allow_in: bool) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        let left = self.parse_unary(depth + 1)?;
+        if self.cur.kind == Tok::StarStar {
+            self.advance()?;
+            let right = self.parse_pow(depth + 1, allow_in)?;
+            return Ok(Expr::Binary {
+                op: BinOp::Pow,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+        }
+        Ok(left)
+    }
+
+    fn bin_loop(
+        &mut self,
+        depth: u32,
+        allow_in: bool,
+        mut lower: impl FnMut(&mut Self, u32, bool) -> Result<Expr, SyntaxError>,
+        map: impl Fn(&Tok) -> Option<BinOp>,
+    ) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        let mut left = lower(self, depth + 1, allow_in)?;
+        while let Some(op) = map(&self.cur.kind) {
+            self.advance()?;
+            let right = lower(self, depth + 1, allow_in)?;
+            check_logical_mix(op, &left, &right).map_err(|message| self.err(message))?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        if !self.cur.newline_before && matches!(self.cur.kind, Tok::Inc | Tok::Dec) {
+            let op = if self.cur.kind == Tok::Inc {
+                UpdateOp::Inc
+            } else {
+                UpdateOp::Dec
+            };
+            self.advance()?;
+            let argument = self.parse_unary(depth + 1)?;
+            return Ok(Expr::Update {
+                op,
+                prefix: true,
+                argument: Box::new(argument),
+            });
+        }
+        let op = match self.cur.kind {
+            Tok::Plus => Some(UnaryOp::Plus),
+            Tok::Minus => Some(UnaryOp::Minus),
+            Tok::Bang => Some(UnaryOp::Not),
+            Tok::Tilde => Some(UnaryOp::BitNot),
+            Tok::Kw(Kw::Typeof) => Some(UnaryOp::Typeof),
+            Tok::Kw(Kw::Void) => Some(UnaryOp::Void),
+            Tok::Kw(Kw::Delete) => Some(UnaryOp::Delete),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.advance()?;
+            let argument = self.parse_unary(depth + 1)?;
+            return Ok(Expr::Unary {
+                op,
+                argument: Box::new(argument),
+            });
+        }
+        if self.at_kw(Kw::New) {
+            return self.parse_new(depth + 1);
+        }
+        let primary = self.parse_primary(depth + 1)?;
+        self.parse_postfix(depth + 1, primary, false)
+    }
+
+    fn parse_new(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        self.advance()?;
+        if self.bump_if(Tok::Dot)? {
+            if self.cur_is("target") {
+                self.advance()?;
+                return Ok(Expr::NewTarget);
+            }
+            return Err(self.err("expected 'new.target'"));
+        }
+        let callee_base = if self.at_kw(Kw::New) {
+            self.parse_new(depth + 1)?
+        } else {
+            let primary = self.parse_primary(depth + 1)?;
+            self.parse_postfix(depth + 1, primary, true)?
+        };
+        let arguments = if self.cur.kind == Tok::LParen {
+            self.parse_args(depth + 1)?
+        } else {
+            Vec::new()
+        };
+        let node = Expr::New {
+            callee: Box::new(callee_base),
+            arguments,
+        };
+        self.parse_postfix(depth + 1, node, false)
+    }
+
+    fn parse_postfix(
+        &mut self,
+        depth: u32,
+        mut expr: Expr,
+        stop_call: bool,
+    ) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        loop {
+            if self.cur.kind == Tok::QDot {
+                self.advance()?;
+                if self.cur.kind == Tok::LParen {
+                    let arguments = self.parse_args(depth + 1)?;
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        arguments,
+                        optional: true,
+                    };
+                    continue;
+                }
+                if self.cur.kind == Tok::LBrack {
+                    self.advance()?;
+                    let property = self.parse_expression(depth + 1, true)?;
+                    self.expect(Tok::RBrack, "']'")?;
+                    expr = Expr::Member {
+                        object: Box::new(expr),
+                        property: Box::new(property),
+                        computed: true,
+                        optional: true,
+                    };
+                    continue;
+                }
+                let property = self.property_name()?;
+                expr = Expr::Member {
+                    object: Box::new(expr),
+                    property: Box::new(property),
+                    computed: false,
+                    optional: true,
+                };
+            } else if self.cur.kind == Tok::Dot {
+                self.advance()?;
+                let property = self.property_name()?;
+                expr = Expr::Member {
+                    object: Box::new(expr),
+                    property: Box::new(property),
+                    computed: false,
+                    optional: false,
+                };
+            } else if self.cur.kind == Tok::LBrack {
+                self.advance()?;
+                let property = self.parse_expression(depth + 1, true)?;
+                self.expect(Tok::RBrack, "']'")?;
+                expr = Expr::Member {
+                    object: Box::new(expr),
+                    property: Box::new(property),
+                    computed: true,
+                    optional: false,
+                };
+            } else if self.cur.kind == Tok::LParen {
+                if stop_call {
+                    break;
+                }
+                let arguments = self.parse_args(depth + 1)?;
+                expr = Expr::Call {
+                    callee: Box::new(expr),
+                    arguments,
+                    optional: false,
+                };
+            } else if matches!(self.cur.kind, Tok::Inc | Tok::Dec) && !self.cur.newline_before {
+                let op = if self.cur.kind == Tok::Inc {
+                    UpdateOp::Inc
+                } else {
+                    UpdateOp::Dec
+                };
+                self.advance()?;
+                expr = Expr::Update {
+                    op,
+                    prefix: false,
+                    argument: Box::new(expr),
+                };
+            } else if matches!(self.cur.kind, Tok::Template { .. }) {
+                return Err(self.err("tagged templates are not implemented"));
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
+    }
+
+    fn property_name(&mut self) -> Result<Expr, SyntaxError> {
+        if let Some(name) = self.ident_text() {
+            self.advance()?;
+            return Ok(Expr::String {
+                value: name,
+                legacy_octal_escape: false,
+            });
+        }
+        if let Tok::Kw(kw) = self.cur.kind {
+            let Some(name) = keyword_token_name(kw) else {
+                return Err(self.err("expected property name"));
+            };
+            self.advance()?;
+            return Ok(Expr::String {
+                value: name.to_owned(),
+                legacy_octal_escape: false,
+            });
+        }
+        Err(self.err("expected property name"))
+    }
+
+    fn parse_args(&mut self, depth: u32) -> Result<Vec<Arg>, SyntaxError> {
+        self.expect(Tok::LParen, "'('")?;
+        let mut args = Vec::new();
+        if self.bump_if(Tok::RParen)? {
+            return Ok(args);
+        }
+        loop {
+            if self.cur.kind == Tok::Spread {
+                self.advance()?;
+                args.push(Arg::Spread(self.parse_assign(depth + 1, true)?));
+            } else {
+                args.push(Arg::Expr(self.parse_assign(depth + 1, true)?));
+            }
+            if self.bump_if(Tok::Comma)? {
+                if self.cur.kind == Tok::RParen {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.expect(Tok::RParen, "')'")?;
+        Ok(args)
+    }
+
+    fn parse_primary(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        self.depth(depth)?;
+        match self.cur.kind.clone() {
+            Tok::Ident(name) => {
+                if name == "async" {
+                    let mark = self.mark();
+                    self.advance()?;
+                    if self.ident_text().is_some() && self.lookahead_is_arrow()? {
+                        return Err(self.err("async arrows are not implemented"));
+                    }
+                    if self.at_kw(Kw::Function) {
+                        return Err(self.err("async functions are not implemented"));
+                    }
+                    self.rewind(mark);
+                }
+                let owned = match &self.cur.kind {
+                    Tok::Ident(name) => name.clone(),
+                    _ => return Err(self.err("expected identifier")),
+                };
+                self.advance()?;
+                if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+                    self.advance()?;
+                    return self.parse_arrow(
+                        depth + 1,
+                        vec![BindingElement {
+                            binding: Binding::Ident(owned),
+                            default: None,
+                        }],
+                        None,
+                    );
+                }
+                Ok(Expr::Ident(owned))
+            }
+            Tok::Kw(Kw::This) => {
+                self.advance()?;
+                Ok(Expr::This)
+            }
+            Tok::Kw(Kw::Super) => {
+                self.advance()?;
+                Ok(Expr::Super)
+            }
+            Tok::Kw(Kw::Null) => {
+                self.advance()?;
+                Ok(Expr::Null)
+            }
+            Tok::Kw(Kw::True) => {
+                self.advance()?;
+                Ok(Expr::Bool(true))
+            }
+            Tok::Kw(Kw::False) => {
+                self.advance()?;
+                Ok(Expr::Bool(false))
+            }
+            Tok::Kw(Kw::Function) => {
+                self.advance()?;
+                if self.cur.kind == Tok::Star {
+                    return Err(self.err("generators are not implemented"));
+                }
+                Ok(Expr::Function(self.parse_function(
+                    depth + 1,
+                    true,
+                    false,
+                    false,
+                )?))
+            }
+            Tok::Kw(Kw::Class) => {
+                self.advance()?;
+                Ok(Expr::Class(self.parse_class(depth + 1, true)?))
+            }
+            Tok::Number { value, legacy } => {
+                self.advance()?;
+                Ok(Expr::Number { value, legacy })
+            }
+            Tok::String {
+                value,
+                legacy_octal_escape,
+            } => {
+                self.advance()?;
+                Ok(Expr::String {
+                    value,
+                    legacy_octal_escape,
+                })
+            }
+            Tok::Regex { pattern, flags } => {
+                self.advance()?;
+                Ok(Expr::Regex { pattern, flags })
+            }
+            Tok::Template { cooked, tail } => self.parse_template(depth + 1, cooked, tail),
+            Tok::LParen => self.parse_paren(depth + 1),
+            Tok::LBrack => self.parse_array(depth + 1),
+            Tok::LBrace => self.parse_object(depth + 1),
+            Tok::Kw(kw) if sloppy_keyword_name(kw).is_some() => {
+                let name = sloppy_keyword_name(kw).unwrap_or("").to_owned();
+                self.advance()?;
+                Ok(Expr::Ident(name))
+            }
+            _ => Err(self.err("expected expression")),
+        }
+    }
+
+    fn lookahead_is_arrow(&mut self) -> Result<bool, SyntaxError> {
+        let mark = self.mark();
+        let name = self.ident_text().is_some();
+        if name {
+            self.advance()?;
+        }
+        let yes = self.cur.kind == Tok::Arrow;
+        self.rewind(mark);
+        Ok(yes)
+    }
+
+    fn parse_paren(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        self.expect(Tok::LParen, "'('")?;
+        if self.bump_if(Tok::RParen)? {
+            if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+                self.advance()?;
+                return self.parse_arrow(depth + 1, Vec::new(), None);
+            }
+            return Err(self.err("empty parentheses are not an expression"));
+        }
+        let mut items = Vec::new();
+        let mut rest = None;
+        loop {
+            if self.cur.kind == Tok::Spread {
+                self.advance()?;
+                let binding = self.parse_assign(depth + 1, true)?;
+                rest = Some(Box::new(self.cover_binding(binding)?));
+                if self.bump_if(Tok::Comma)? && self.cur.kind != Tok::RParen {
+                    return Err(self.err("rest parameter must be last"));
+                }
+                break;
+            }
+            items.push(self.parse_assign(depth + 1, true)?);
+            if self.bump_if(Tok::Comma)? {
+                if self.cur.kind == Tok::RParen {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.expect(Tok::RParen, "')'")?;
+        if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+            self.advance()?;
+            let mut params = Vec::new();
+            for item in items {
+                params.push(self.cover_element(item)?);
+            }
+            return self.parse_arrow(depth + 1, params, rest);
+        }
+        if rest.is_some() {
+            return Err(self.err("spread is not valid in a parenthesized expression"));
+        }
+        let inner = if items.len() == 1 {
+            match items.into_iter().next() {
+                Some(expr) => expr,
+                None => return Err(self.err("empty parentheses are not an expression")),
+            }
+        } else {
+            Expr::Sequence(items)
+        };
+        Ok(Expr::Paren(Box::new(inner)))
+    }
+
+    fn parse_arrow(
+        &mut self,
+        depth: u32,
+        params: Vec<BindingElement>,
+        rest: Option<Box<Binding>>,
+    ) -> Result<Expr, SyntaxError> {
+        let (body, expression, strict) = if self.cur.kind == Tok::LBrace {
+            self.advance()?;
+            let stmts = self.parse_stmt_list(depth + 1, false)?;
+            self.expect(Tok::RBrace, "'}'")?;
+            let strict = has_use_strict(&stmts);
+            (stmts, None, strict)
+        } else {
+            let expr = self.parse_assign(depth + 1, true)?;
+            (Vec::new(), Some(Box::new(expr)), false)
+        };
+        Ok(Expr::Arrow(Func {
+            name: None,
+            params,
+            rest,
+            body,
+            expression,
+            arrow: true,
+            strict,
+        }))
+    }
+
+    fn parse_array(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        self.expect(Tok::LBrack, "'['")?;
+        let mut elements = Vec::new();
+        loop {
+            if self.bump_if(Tok::RBrack)? {
+                break;
+            }
+            if self.bump_if(Tok::Comma)? {
+                elements.push(None);
+                continue;
+            }
+            if self.cur.kind == Tok::Spread {
+                self.advance()?;
+                elements.push(Some(Expr::Spread(Box::new(
+                    self.parse_assign(depth + 1, true)?,
+                ))));
+            } else {
+                elements.push(Some(self.parse_assign(depth + 1, true)?));
+            }
+            if self.bump_if(Tok::Comma)? {
+                continue;
+            }
+            self.expect(Tok::RBrack, "']'")?;
+            break;
+        }
+        Ok(Expr::Array(elements))
+    }
+
+    fn parse_object(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        self.expect(Tok::LBrace, "'{'")?;
+        let mut props = Vec::new();
+        if self.bump_if(Tok::RBrace)? {
+            return Ok(Expr::Object(props));
+        }
+        loop {
+            if self.cur.kind == Tok::Spread {
+                self.advance()?;
+                props.push(ObjProp::Spread(self.parse_assign(depth + 1, true)?));
+            } else {
+                props.push(self.parse_obj_prop(depth + 1)?);
+            }
+            if self.bump_if(Tok::Comma)? {
+                if self.cur.kind == Tok::RBrace {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.expect(Tok::RBrace, "'}'")?;
+        Ok(Expr::Object(props))
+    }
+
+    fn parse_obj_prop(&mut self, depth: u32) -> Result<ObjProp, SyntaxError> {
+        let (key, method_name) = self.parse_prop_key(depth)?;
+        if self.cur.kind == Tok::LParen {
+            let func = self.parse_method_body(depth + 1, method_name)?;
+            return Ok(ObjProp::Method {
+                key,
+                func,
+                kind: MethodKind::Method,
+            });
+        }
+        if let PropKey::Ident(name) = &key {
+            if (name == "get" || name == "set")
+                && self.cur.kind != Tok::Colon
+                && self.cur.kind != Tok::Comma
+                && self.cur.kind != Tok::RBrace
+            {
+                let kind = if name == "get" {
+                    MethodKind::Getter
+                } else {
+                    MethodKind::Setter
+                };
+                let (real_key, method_name) = self.parse_prop_key(depth)?;
+                let func = self.parse_method_body(depth + 1, method_name)?;
+                return Ok(ObjProp::Method {
+                    key: real_key,
+                    func,
+                    kind,
+                });
+            }
+        }
+        if self.bump_if(Tok::Colon)? {
+            let value = self.parse_assign(depth + 1, true)?;
+            return Ok(ObjProp::Value {
+                key,
+                value,
+                shorthand: false,
+            });
+        }
+        if let PropKey::Ident(name) = key {
+            return Ok(ObjProp::Value {
+                key: PropKey::Ident(name.clone()),
+                value: Expr::Ident(name),
+                shorthand: true,
+            });
+        }
+        Err(self.err("expected ':' after property name"))
+    }
+
+    fn parse_prop_key(&mut self, depth: u32) -> Result<(PropKey, Option<String>), SyntaxError> {
+        if self.bump_if(Tok::LBrack)? {
+            let expr = self.parse_expression(depth + 1, true)?;
+            self.expect(Tok::RBrack, "']'")?;
+            return Ok((PropKey::Computed(expr), None));
+        }
+        match self.cur.kind.clone() {
+            Tok::Ident(name) => {
+                self.advance()?;
+                Ok((PropKey::Ident(name.clone()), Some(name)))
+            }
+            Tok::String {
+                value,
+                legacy_octal_escape: _,
+            } => {
+                self.advance()?;
+                Ok((PropKey::String(value), None))
+            }
+            Tok::Number { value, legacy: _ } => {
+                self.advance()?;
+                Ok((PropKey::Number(value), None))
+            }
+            Tok::Kw(kw) => {
+                let Some(name) = keyword_token_name(kw) else {
+                    return Err(self.err("expected property name"));
+                };
+                self.advance()?;
+                Ok((PropKey::Ident(name.to_owned()), Some(name.to_owned())))
+            }
+            _ => Err(self.err("expected property name")),
+        }
+    }
+
+    fn parse_template(
+        &mut self,
+        depth: u32,
+        first: String,
+        mut tail: bool,
+    ) -> Result<Expr, SyntaxError> {
+        // `cur` is still the chunk that produced `first`.
+        self.advance()?;
+        let mut parts = vec![TemplatePart::Text(first)];
+        while !tail {
+            let expr = self.parse_expression(depth + 1, true)?;
+            if self.cur.kind != Tok::RBrace {
+                return Err(self.err("expected '}' in template"));
+            }
+            self.lex.resume_template();
+            self.cur = self.lex.read(false)?;
+            let Tok::Template {
+                cooked,
+                tail: next_tail,
+            } = self.cur.kind.clone()
+            else {
+                return Err(self.err("expected template continuation"));
+            };
+            self.advance()?;
+            parts.push(TemplatePart::Expr(expr));
+            parts.push(TemplatePart::Text(cooked));
+            tail = next_tail;
+        }
+        Ok(Expr::Template(parts))
+    }
+
+    fn parse_function(
+        &mut self,
+        depth: u32,
+        expression: bool,
+        strict_inherit: bool,
+        method: bool,
+    ) -> Result<Func, SyntaxError> {
+        let name = if method {
+            None
+        } else if expression {
+            if self.ident_text().is_some() && self.cur.kind != Tok::LParen {
+                Some(self.take_name(strict_inherit, false)?)
+            } else {
+                None
+            }
+        } else {
+            Some(self.take_name(strict_inherit, false)?)
+        };
+        self.expect(Tok::LParen, "'('")?;
+        let (params, rest) = self.parse_params(depth + 1)?;
+        self.expect(Tok::RParen, "')'")?;
+        self.expect(Tok::LBrace, "'{'")?;
+        let body = self.parse_stmt_list(depth + 1, false)?;
+        self.expect(Tok::RBrace, "'}'")?;
+        let directive = has_use_strict(&body);
+        if directive && params_are_non_simple(&params, rest.as_deref()) {
+            return Err(self
+                .err("strict directive is not allowed in a function with non-simple parameters"));
+        }
+        let strict = strict_inherit || directive;
+        if strict {
+            enforce_strict_list(&body)?;
+            reject_duplicate_or_strict_params(&params, rest.as_deref())?;
+        } else if params_are_non_simple(&params, rest.as_deref()) {
+            reject_duplicate_or_strict_params(&params, rest.as_deref())?;
+        }
+        Ok(Func {
+            name,
+            params,
+            rest,
+            body,
+            expression: None,
+            arrow: false,
+            strict,
+        })
+    }
+
+    fn parse_method_body(&mut self, depth: u32, name: Option<String>) -> Result<Func, SyntaxError> {
+        let mut func = self.parse_function(depth, true, true, true)?;
+        func.name = name;
+        // ECMA-262 §15.7.1 / §14.3: every method definition is strict mode code.
+        func.strict = true;
+        Ok(func)
+    }
+
+    fn parse_params(
+        &mut self,
+        depth: u32,
+    ) -> Result<(Vec<BindingElement>, Option<Box<Binding>>), SyntaxError> {
+        let mut params = Vec::new();
+        let mut rest = None;
+        if self.cur.kind == Tok::RParen {
+            return Ok((params, rest));
+        }
+        loop {
+            if self.cur.kind == Tok::Spread {
+                self.advance()?;
+                rest = Some(Box::new(self.parse_binding(depth + 1, true)?));
+                let _ = self.bump_if(Tok::Comma)?;
+                break;
+            }
+            let binding = self.parse_binding(depth + 1, true)?;
+            let default = if self.bump_if(Tok::Eq)? {
+                Some(self.parse_assign(depth + 1, true)?)
+            } else {
+                None
+            };
+            params.push(BindingElement { binding, default });
+            if !self.bump_if(Tok::Comma)? {
+                break;
+            }
+            if self.cur.kind == Tok::RParen {
+                break;
+            }
+        }
+        Ok((params, rest))
+    }
+
+    fn parse_binding(&mut self, depth: u32, lexical: bool) -> Result<Binding, SyntaxError> {
+        self.depth(depth)?;
+        if self.bump_if(Tok::LBrack)? {
+            let mut elements = Vec::new();
+            let mut rest = None;
+            loop {
+                if self.bump_if(Tok::RBrack)? {
+                    break;
+                }
+                if self.bump_if(Tok::Comma)? {
+                    elements.push(None);
+                    continue;
+                }
+                if self.cur.kind == Tok::Spread {
+                    self.advance()?;
+                    rest = Some(Box::new(self.parse_binding(depth + 1, lexical)?));
+                    let _ = self.bump_if(Tok::Comma)?;
+                    self.expect(Tok::RBrack, "']'")?;
+                    break;
+                }
+                let binding = self.parse_binding(depth + 1, lexical)?;
+                let default = if self.bump_if(Tok::Eq)? {
+                    Some(self.parse_assign(depth + 1, true)?)
+                } else {
+                    None
+                };
+                elements.push(Some(BindingElement { binding, default }));
+                if self.bump_if(Tok::Comma)? {
+                    continue;
+                }
+                self.expect(Tok::RBrack, "']'")?;
+                break;
+            }
+            return Ok(Binding::Array { elements, rest });
+        }
+        if self.bump_if(Tok::LBrace)? {
+            let mut props = Vec::new();
+            let mut rest = None;
+            if !self.bump_if(Tok::RBrace)? {
+                loop {
+                    if self.cur.kind == Tok::Spread {
+                        self.advance()?;
+                        rest = Some(Box::new(self.parse_binding(depth + 1, lexical)?));
+                        let _ = self.bump_if(Tok::Comma)?;
+                        break;
+                    }
+                    let (key, shorthand) = if self.cur.kind == Tok::LBrack
+                        || matches!(self.cur.kind, Tok::String { .. } | Tok::Number { .. })
+                    {
+                        let (key, _) = self.parse_prop_key(depth)?;
+                        self.expect(Tok::Colon, "':'")?;
+                        (key, None)
+                    } else {
+                        let name = self.take_name(false, lexical)?;
+                        if self.bump_if(Tok::Colon)? {
+                            (PropKey::Ident(name), None)
+                        } else {
+                            (PropKey::Ident(name.clone()), Some(name))
+                        }
+                    };
+                    let binding = if let Some(name) = shorthand {
+                        Binding::Ident(name)
+                    } else {
+                        self.parse_binding(depth + 1, lexical)?
+                    };
+                    let default = if self.bump_if(Tok::Eq)? {
+                        Some(self.parse_assign(depth + 1, true)?)
+                    } else {
+                        None
+                    };
+                    props.push(BindingProp {
+                        key,
+                        binding,
+                        default,
+                    });
+                    if self.bump_if(Tok::Comma)? {
+                        if self.cur.kind == Tok::RBrace {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                self.expect(Tok::RBrace, "'}'")?;
+            }
+            return Ok(Binding::Object { props, rest });
+        }
+        Ok(Binding::Ident(self.take_name(false, lexical)?))
+    }
+
+    fn cover_binding(&mut self, expr: Expr) -> Result<Binding, SyntaxError> {
+        match expr {
+            Expr::Ident(name) => Ok(Binding::Ident(name)),
+            Expr::Assign {
+                op: AssignOp::Assign,
+                left,
+                right,
+            } => {
+                let binding = self.cover_binding(*left)?;
+                // Default lives on BindingElement, so encode it as a single-element trick:
+                // caller lift_defaults unwraps Assign. Here we only handle patterns.
+                let _ = right;
+                Ok(binding)
+            }
+            Expr::Array(items) => {
+                let mut elements = Vec::new();
+                let mut rest = None;
+                for item in items {
+                    let Some(item) = item else {
+                        elements.push(None);
+                        continue;
+                    };
+                    if let Expr::Spread(inner) = item {
+                        rest = Some(Box::new(self.cover_binding(*inner)?));
+                    } else {
+                        elements.push(Some(self.cover_element(item)?));
+                    }
+                }
+                Ok(Binding::Array { elements, rest })
+            }
+            Expr::Object(props) => {
+                let mut out = Vec::new();
+                let mut rest = None;
+                for prop in props {
+                    match prop {
+                        ObjProp::Spread(expr) => rest = Some(Box::new(self.cover_binding(expr)?)),
+                        ObjProp::Value { key, value, .. } => {
+                            let element = self.cover_element(value)?;
+                            out.push(BindingProp {
+                                key,
+                                binding: element.binding,
+                                default: element.default,
+                            });
+                        }
+                        ObjProp::Method { .. } => {
+                            return Err(self.err("method is not a binding pattern"));
+                        }
+                    }
+                }
+                Ok(Binding::Object { props: out, rest })
+            }
+            Expr::Paren(inner) => self.cover_binding(*inner),
+            _ => Err(self.err("invalid binding pattern")),
+        }
+    }
+
+    fn cover_element(&mut self, expr: Expr) -> Result<BindingElement, SyntaxError> {
+        if let Expr::Assign {
+            op: AssignOp::Assign,
+            left,
+            right,
+        } = expr
+        {
+            return Ok(BindingElement {
+                binding: self.cover_binding(*left)?,
+                default: Some(*right),
+            });
+        }
+        Ok(BindingElement {
+            binding: self.cover_binding(expr)?,
+            default: None,
+        })
+    }
+
+    fn parse_class(&mut self, depth: u32, expression: bool) -> Result<Class, SyntaxError> {
+        let name = if expression {
+            if self.ident_text().is_some()
+                && !self.at_kw(Kw::Extends)
+                && self.cur.kind != Tok::LBrace
+            {
+                Some(self.take_name(true, true)?)
+            } else {
+                None
+            }
+        } else {
+            Some(self.take_name(true, true)?)
+        };
+        let super_class = if self.eat_kw(Kw::Extends)? {
+            Some(Box::new(self.parse_lhs(depth + 1)?))
+        } else {
+            None
+        };
+        self.expect(Tok::LBrace, "'{'")?;
+        let mut elements = Vec::new();
+        while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
+            if self.bump_if(Tok::Semi)? {
+                continue;
+            }
+            let is_static = if self.at_kw(Kw::Static) {
+                let mark = self.mark();
+                self.advance()?;
+                if self.cur.kind == Tok::LParen
+                    || self.cur.kind == Tok::Semi
+                    || self.cur.kind == Tok::RBrace
+                {
+                    self.rewind(mark);
+                    false
+                } else if self.cur.kind == Tok::LBrace {
+                    return Err(self.err("static blocks are not implemented"));
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            if self.cur.kind == Tok::Star {
+                return Err(self.err("generators are not implemented"));
+            }
+            let (key, name_hint, kind) = self.parse_class_key(depth)?;
+            if self.cur.kind == Tok::Eq
+                || self.cur.kind == Tok::Semi
+                || self.cur.kind == Tok::RBrace
+            {
+                let init = if self.bump_if(Tok::Eq)? {
+                    Some(self.parse_assign(depth + 1, true)?)
+                } else {
+                    None
+                };
+                elements.push(ClassElement::Field {
+                    key,
+                    init,
+                    is_static,
+                });
+            } else {
+                let func = self.parse_method_body(depth + 1, name_hint)?;
+                elements.push(ClassElement::Method {
+                    key,
+                    func,
+                    kind,
+                    is_static,
+                });
+            }
+        }
+        self.expect(Tok::RBrace, "'}'")?;
+        Ok(Class {
+            name,
+            super_class,
+            elements,
+        })
+    }
+
+    fn parse_class_key(
+        &mut self,
+        depth: u32,
+    ) -> Result<(PropKey, Option<String>, MethodKind), SyntaxError> {
+        if self.cur_is("get") || self.cur_is("set") {
+            let mark = self.mark();
+            let which = if self.cur_is("get") {
+                MethodKind::Getter
+            } else {
+                MethodKind::Setter
+            };
+            self.advance()?;
+            if matches!(
+                self.cur.kind,
+                Tok::LParen | Tok::Eq | Tok::Semi | Tok::RBrace | Tok::Comma
+            ) {
+                self.rewind(mark);
+            } else {
+                let (key, name) = self.parse_prop_key(depth)?;
+                return Ok((key, name, which));
+            }
+        }
+        let (key, name) = self.parse_prop_key(depth)?;
+        Ok((key, name, MethodKind::Method))
+    }
+
+    fn parse_lhs(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+        self.parse_unary(depth)
+    }
+}
+
+fn assign_op(tok: &Tok) -> Option<AssignOp> {
+    Some(match tok {
+        Tok::Eq => AssignOp::Assign,
+        Tok::PlusEq => AssignOp::Add,
+        Tok::MinusEq => AssignOp::Sub,
+        Tok::StarEq => AssignOp::Mul,
+        Tok::SlashEq => AssignOp::Div,
+        Tok::PercentEq => AssignOp::Rem,
+        Tok::StarStarEq => AssignOp::Pow,
+        Tok::ShlEq => AssignOp::Shl,
+        Tok::ShrEq => AssignOp::Shr,
+        Tok::UShrEq => AssignOp::UShr,
+        Tok::AmpEq => AssignOp::BitAnd,
+        Tok::PipeEq => AssignOp::BitOr,
+        Tok::CaretEq => AssignOp::BitXor,
+        _ => return None,
+    })
+}
+
+fn check_logical_mix(op: BinOp, left: &Expr, right: &Expr) -> Result<(), String> {
+    let left_op = bare_logical(left);
+    let right_op = bare_logical(right);
+    let bad = match op {
+        BinOp::Nullish => {
+            matches!(left_op, Some(BinOp::And | BinOp::Or))
+                || matches!(right_op, Some(BinOp::And | BinOp::Or))
+        }
+        BinOp::And | BinOp::Or => {
+            left_op == Some(BinOp::Nullish) || right_op == Some(BinOp::Nullish)
+        }
+        _ => false,
+    };
+    if bad {
+        return Err("cannot mix '??' with '&&' or '||' without parentheses".to_owned());
+    }
+    Ok(())
+}
+
+fn bare_logical(expr: &Expr) -> Option<BinOp> {
+    match expr {
+        Expr::Paren(_) => None,
+        Expr::Binary { op, .. } => Some(*op),
+        _ => None,
+    }
+}
+
+fn sloppy_keyword_name(kw: Kw) -> Option<&'static str> {
+    Some(match kw {
+        Kw::Let => "let",
+        Kw::Yield => "yield",
+        Kw::Static => "static",
+        Kw::Implements => "implements",
+        Kw::Interface => "interface",
+        Kw::Package => "package",
+        Kw::Private => "private",
+        Kw::Protected => "protected",
+        Kw::Public => "public",
+        _ => return None,
+    })
+}
+
+fn keyword_token_name(kw: Kw) -> Option<&'static str> {
+    sloppy_keyword_name(kw).or(Some(match kw {
+        Kw::Break => "break",
+        Kw::Case => "case",
+        Kw::Catch => "catch",
+        Kw::Class => "class",
+        Kw::Const => "const",
+        Kw::Continue => "continue",
+        Kw::Debugger => "debugger",
+        Kw::Default => "default",
+        Kw::Delete => "delete",
+        Kw::Do => "do",
+        Kw::Else => "else",
+        Kw::Enum => "enum",
+        Kw::Export => "export",
+        Kw::Extends => "extends",
+        Kw::False => "false",
+        Kw::Finally => "finally",
+        Kw::For => "for",
+        Kw::Function => "function",
+        Kw::If => "if",
+        Kw::Import => "import",
+        Kw::In => "in",
+        Kw::Instanceof => "instanceof",
+        Kw::New => "new",
+        Kw::Null => "null",
+        Kw::Return => "return",
+        Kw::Super => "super",
+        Kw::Switch => "switch",
+        Kw::This => "this",
+        Kw::Throw => "throw",
+        Kw::True => "true",
+        Kw::Try => "try",
+        Kw::Typeof => "typeof",
+        Kw::Var => "var",
+        Kw::Void => "void",
+        Kw::While => "while",
+        Kw::With => "with",
+        _ => return None,
+    }))
+}
+
+fn propagate_strict(body: &mut [Stmt]) {
+    for stmt in body {
+        propagate_strict_stmt(stmt);
+    }
+}
+
+fn propagate_strict_stmt(stmt: &mut Stmt) {
+    match stmt {
+        Stmt::Block(body) => propagate_strict(body),
+        Stmt::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            propagate_strict_expr(test);
+            propagate_strict_stmt(consequent);
+            if let Some(alt) = alternate {
+                propagate_strict_stmt(alt);
+            }
+        }
+        Stmt::While { test, body } | Stmt::Do { body, test } => {
+            propagate_strict_expr(test);
+            propagate_strict_stmt(body);
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(ForInit::Expr(expr)) = init {
+                propagate_strict_expr(expr);
+            }
+            if let Some(ForInit::Decl { decls, .. }) = init {
+                for decl in decls {
+                    if let Some(expr) = &mut decl.init {
+                        propagate_strict_expr(expr);
+                    }
+                }
+            }
+            if let Some(expr) = test {
+                propagate_strict_expr(expr);
+            }
+            if let Some(expr) = update {
+                propagate_strict_expr(expr);
+            }
+            propagate_strict_stmt(body);
+        }
+        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+            if let ForLeft::Expr(expr) = left {
+                propagate_strict_expr(expr);
+            }
+            propagate_strict_expr(right);
+            propagate_strict_stmt(body);
+        }
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            propagate_strict(block);
+            if let Some(catch) = handler {
+                propagate_strict(&mut catch.body);
+            }
+            if let Some(fin) = finalizer {
+                propagate_strict(fin);
+            }
+        }
+        Stmt::Function { func, .. } => propagate_strict_func(func),
+        Stmt::Class(class) => propagate_strict_class(class),
+        Stmt::Switch {
+            discriminant,
+            cases,
+        } => {
+            propagate_strict_expr(discriminant);
+            for case in cases {
+                if let Some(test) = &mut case.test {
+                    propagate_strict_expr(test);
+                }
+                propagate_strict(&mut case.body);
+            }
+        }
+        Stmt::Label { body, .. } => propagate_strict_stmt(body),
+        Stmt::With { object, body } => {
+            propagate_strict_expr(object);
+            propagate_strict_stmt(body);
+        }
+        Stmt::Expr(expr) | Stmt::Throw(expr) | Stmt::Return(Some(expr)) => {
+            propagate_strict_expr(expr)
+        }
+        Stmt::Var { decls, .. } => {
+            for decl in decls {
+                if let Some(init) = &mut decl.init {
+                    propagate_strict_expr(init);
+                }
+            }
+        }
+        Stmt::Empty | Stmt::Debugger | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(None) => {}
+    }
+}
+
+fn propagate_strict_func(func: &mut Func) {
+    func.strict = true;
+    propagate_strict(&mut func.body);
+    if let Some(expr) = &mut func.expression {
+        propagate_strict_expr(expr);
+    }
+}
+
+fn propagate_strict_class(class: &mut Class) {
+    if let Some(expr) = &mut class.super_class {
+        propagate_strict_expr(expr);
+    }
+    for element in &mut class.elements {
+        match element {
+            ClassElement::Method { func, .. } => propagate_strict_func(func),
+            ClassElement::Field { init, .. } => {
+                if let Some(init) = init {
+                    propagate_strict_expr(init);
+                }
+            }
+        }
+    }
+}
+
+fn propagate_strict_expr(expr: &mut Expr) {
+    match expr {
+        Expr::Array(items) => {
+            for item in items.iter_mut().flatten() {
+                propagate_strict_expr(item);
+            }
+        }
+        Expr::Object(props) => {
+            for prop in props {
+                match prop {
+                    ObjProp::Value { value, .. } | ObjProp::Spread(value) => {
+                        propagate_strict_expr(value)
+                    }
+                    ObjProp::Method { func, .. } => propagate_strict_func(func),
+                }
+            }
+        }
+        Expr::Paren(inner)
+        | Expr::Spread(inner)
+        | Expr::Unary {
+            argument: inner, ..
+        }
+        | Expr::Update {
+            argument: inner, ..
+        } => {
+            propagate_strict_expr(inner);
+        }
+        Expr::Function(func) | Expr::Arrow(func) => propagate_strict_func(func),
+        Expr::Class(class) => propagate_strict_class(class),
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            propagate_strict_expr(left);
+            propagate_strict_expr(right);
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            propagate_strict_expr(test);
+            propagate_strict_expr(consequent);
+            propagate_strict_expr(alternate);
+        }
+        Expr::Call {
+            callee, arguments, ..
+        }
+        | Expr::New { callee, arguments } => {
+            propagate_strict_expr(callee);
+            for arg in arguments {
+                match arg {
+                    Arg::Expr(inner) | Arg::Spread(inner) => propagate_strict_expr(inner),
+                }
+            }
+        }
+        Expr::Member {
+            object, property, ..
+        } => {
+            propagate_strict_expr(object);
+            propagate_strict_expr(property);
+        }
+        Expr::Sequence(items) => {
+            for item in items {
+                propagate_strict_expr(item);
+            }
+        }
+        Expr::Template(parts) => {
+            for part in parts {
+                if let TemplatePart::Expr(inner) = part {
+                    propagate_strict_expr(inner);
+                }
+            }
+        }
+        Expr::Ident(_)
+        | Expr::This
+        | Expr::Super
+        | Expr::NewTarget
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::String { .. }
+        | Expr::Regex { .. } => {}
+    }
+}
+
+fn has_use_strict(body: &[Stmt]) -> bool {
+    for stmt in body {
+        match stmt {
+            Stmt::Expr(Expr::String { value, .. }) if value == "use strict" => return true,
+            Stmt::Expr(Expr::String { .. }) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn params_are_non_simple(params: &[BindingElement], rest: Option<&Binding>) -> bool {
+    rest.is_some()
+        || params
+            .iter()
+            .any(|param| param.default.is_some() || !matches!(param.binding, Binding::Ident(_)))
+}
+
+fn reject_duplicate_or_strict_params(
+    params: &[BindingElement],
+    rest: Option<&Binding>,
+) -> Result<(), SyntaxError> {
+    let mut names = Vec::new();
+    for param in params {
+        collect_binding(&param.binding, &mut names)?;
+    }
+    if let Some(rest) = rest {
+        collect_binding(rest, &mut names)?;
+    }
+    Ok(())
+}
+
+fn collect_binding(binding: &Binding, names: &mut Vec<String>) -> Result<(), SyntaxError> {
+    match binding {
+        Binding::Ident(name) => {
+            if names.iter().any(|have| have == name) {
+                return Err(SyntaxError {
+                    message: format!("duplicate binding '{name}'"),
+                    line: 1,
+                    column: 1,
+                });
+            }
+            names.push(name.clone());
+            Ok(())
+        }
+        Binding::Array { elements, rest } => {
+            for element in elements.iter().flatten() {
+                collect_binding(&element.binding, names)?;
+            }
+            if let Some(rest) = rest {
+                collect_binding(rest, names)?;
+            }
+            Ok(())
+        }
+        Binding::Object { props, rest } => {
+            for prop in props {
+                collect_binding(&prop.binding, names)?;
+            }
+            if let Some(rest) = rest {
+                collect_binding(rest, names)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn enforce_strict_list(body: &[Stmt]) -> Result<(), SyntaxError> {
+    for stmt in body {
+        enforce_strict_stmt(stmt)?;
+    }
+    Ok(())
+}
+
+fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
+    match stmt {
+        Stmt::Empty | Stmt::Debugger | Stmt::Break(_) | Stmt::Continue(_) => Ok(()),
+        Stmt::Block(body) => enforce_strict_list(body),
+        Stmt::Expr(expr) | Stmt::Throw(expr) | Stmt::Return(Some(expr)) => {
+            enforce_strict_expr(expr)
+        }
+        Stmt::Return(None) => Ok(()),
+        Stmt::Var { decls, .. } => {
+            for decl in decls {
+                if let Some(init) = &decl.init {
+                    enforce_strict_expr(init)?;
+                }
+            }
+            Ok(())
+        }
+        Stmt::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            enforce_strict_expr(test)?;
+            enforce_strict_stmt(consequent)?;
+            if let Some(alt) = alternate {
+                enforce_strict_stmt(alt)?;
+            }
+            Ok(())
+        }
+        Stmt::While { test, body } | Stmt::Do { body, test } => {
+            enforce_strict_expr(test)?;
+            enforce_strict_stmt(body)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(ForInit::Expr(expr)) = init {
+                enforce_strict_expr(expr)?;
+            }
+            if let Some(ForInit::Decl { decls, .. }) = init {
+                for decl in decls {
+                    if let Some(init) = &decl.init {
+                        enforce_strict_expr(init)?;
+                    }
+                }
+            }
+            if let Some(test) = test {
+                enforce_strict_expr(test)?;
+            }
+            if let Some(update) = update {
+                enforce_strict_expr(update)?;
+            }
+            enforce_strict_stmt(body)
+        }
+        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+            if let ForLeft::Expr(expr) = left {
+                enforce_strict_expr(expr)?;
+            }
+            enforce_strict_expr(right)?;
+            enforce_strict_stmt(body)
+        }
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            enforce_strict_list(block)?;
+            if let Some(catch) = handler {
+                enforce_strict_list(&catch.body)?;
+            }
+            if let Some(fin) = finalizer {
+                enforce_strict_list(fin)?;
+            }
+            Ok(())
+        }
+        Stmt::Function { func, .. } => enforce_func(func),
+        Stmt::Class(class) => enforce_class(class),
+        Stmt::Switch {
+            discriminant,
+            cases,
+        } => {
+            enforce_strict_expr(discriminant)?;
+            for case in cases {
+                if let Some(test) = &case.test {
+                    enforce_strict_expr(test)?;
+                }
+                enforce_strict_list(&case.body)?;
+            }
+            Ok(())
+        }
+        Stmt::Label { body, .. } => enforce_strict_stmt(body),
+        Stmt::With { .. } => Err(SyntaxError {
+            message: "'with' is not allowed in strict mode".to_owned(),
+            line: 1,
+            column: 1,
+        }),
+    }
+}
+
+fn enforce_func(func: &Func) -> Result<(), SyntaxError> {
+    if func.strict {
+        enforce_strict_list(&func.body)?;
+        if let Some(expr) = &func.expression {
+            enforce_strict_expr(expr)?;
+        }
+    }
+    Ok(())
+}
+
+fn enforce_class(class: &Class) -> Result<(), SyntaxError> {
+    if let Some(super_class) = &class.super_class {
+        enforce_strict_expr(super_class)?;
+    }
+    for element in &class.elements {
+        match element {
+            ClassElement::Method { func, .. } => enforce_func(func)?,
+            ClassElement::Field { init, .. } => {
+                if let Some(init) = init {
+                    enforce_strict_expr(init)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
+    match expr {
+        Expr::Number { legacy, .. } if *legacy != NumericLegacy::None => Err(SyntaxError {
+            message: "legacy octal numeric literal is not allowed in strict mode".to_owned(),
+            line: 1,
+            column: 1,
+        }),
+        Expr::String {
+            legacy_octal_escape: true,
+            ..
+        } => Err(SyntaxError {
+            message: "legacy octal escape is not allowed in strict mode".to_owned(),
+            line: 1,
+            column: 1,
+        }),
+        Expr::Unary {
+            op: UnaryOp::Delete,
+            argument,
+        } if is_bare_ident(argument) => Err(SyntaxError {
+            message: "cannot delete an unqualified identifier in strict mode".to_owned(),
+            line: 1,
+            column: 1,
+        }),
+        Expr::Assign { left, .. } if is_eval_or_arguments(left) => Err(SyntaxError {
+            message: "cannot assign to 'eval' or 'arguments' in strict mode".to_owned(),
+            line: 1,
+            column: 1,
+        }),
+        Expr::Update { argument, .. } if is_eval_or_arguments(argument) => Err(SyntaxError {
+            message: "cannot update 'eval' or 'arguments' in strict mode".to_owned(),
+            line: 1,
+            column: 1,
+        }),
+        Expr::Ident(_)
+        | Expr::This
+        | Expr::Super
+        | Expr::NewTarget
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::String { .. }
+        | Expr::Regex { .. } => Ok(()),
+        Expr::Array(items) => {
+            for item in items.iter().flatten() {
+                enforce_strict_expr(item)?;
+            }
+            Ok(())
+        }
+        Expr::Object(props) => {
+            for prop in props {
+                match prop {
+                    ObjProp::Value { value, .. } | ObjProp::Spread(value) => {
+                        enforce_strict_expr(value)?;
+                    }
+                    ObjProp::Method { func, .. } => enforce_func(func)?,
+                }
+            }
+            Ok(())
+        }
+        Expr::Paren(inner) | Expr::Spread(inner) => enforce_strict_expr(inner),
+        Expr::Function(func) | Expr::Arrow(func) => enforce_func(func),
+        Expr::Class(class) => enforce_class(class),
+        Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
+            enforce_strict_expr(argument)
+        }
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            enforce_strict_expr(left)?;
+            enforce_strict_expr(right)
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            enforce_strict_expr(test)?;
+            enforce_strict_expr(consequent)?;
+            enforce_strict_expr(alternate)
+        }
+        Expr::Call {
+            callee, arguments, ..
+        }
+        | Expr::New { callee, arguments } => {
+            enforce_strict_expr(callee)?;
+            for arg in arguments {
+                match arg {
+                    Arg::Expr(expr) | Arg::Spread(expr) => enforce_strict_expr(expr)?,
+                }
+            }
+            Ok(())
+        }
+        Expr::Member {
+            object, property, ..
+        } => {
+            enforce_strict_expr(object)?;
+            enforce_strict_expr(property)
+        }
+        Expr::Sequence(items) => {
+            for item in items {
+                enforce_strict_expr(item)?;
+            }
+            Ok(())
+        }
+        Expr::Template(parts) => {
+            for part in parts {
+                if let TemplatePart::Expr(expr) = part {
+                    enforce_strict_expr(expr)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn is_bare_ident(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Paren(inner) => is_bare_ident(inner),
+        _ => false,
+    }
+}
+
+fn is_eval_or_arguments(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(name) => name == "eval" || name == "arguments",
+        Expr::Paren(inner) => is_eval_or_arguments(inner),
+        _ => false,
+    }
+}

@@ -1,0 +1,1101 @@
+//! Streaming ECMAScript lexer.
+//!
+//! Spec: ECMA-262 §12.1–§12.9 and Annex B.1.2 (legacy octal / non-octal decimal).
+
+use unicode_ident::{is_xid_continue, is_xid_start};
+
+use crate::ast::NumericLegacy;
+use crate::parse::SyntaxError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kw {
+    Break,
+    Case,
+    Catch,
+    Class,
+    Const,
+    Continue,
+    Debugger,
+    Default,
+    Delete,
+    Do,
+    Else,
+    Enum,
+    Export,
+    Extends,
+    False,
+    Finally,
+    For,
+    Function,
+    If,
+    Implements,
+    Import,
+    In,
+    Instanceof,
+    Interface,
+    Let,
+    New,
+    Null,
+    Package,
+    Private,
+    Protected,
+    Public,
+    Return,
+    Static,
+    Super,
+    Switch,
+    This,
+    Throw,
+    True,
+    Try,
+    Typeof,
+    Var,
+    Void,
+    While,
+    With,
+    Yield,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Tok {
+    Eof,
+    Ident(String),
+    Kw(Kw),
+    Number {
+        value: f64,
+        legacy: NumericLegacy,
+    },
+    String {
+        value: String,
+        legacy_octal_escape: bool,
+    },
+    Regex {
+        pattern: String,
+        flags: String,
+    },
+    Template {
+        cooked: String,
+        tail: bool,
+    },
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBrack,
+    RBrack,
+    Dot,
+    Spread,
+    Semi,
+    Comma,
+    Colon,
+    Question,
+    QDot,
+    Qq,
+    Arrow,
+    Inc,
+    Dec,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    StarStar,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Bang,
+    Eq,
+    EqEq,
+    EqEqEq,
+    Ne,
+    NeEq,
+    Lt,
+    Gt,
+    Lte,
+    Gte,
+    Shl,
+    Shr,
+    UShr,
+    AndAnd,
+    OrOr,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    StarStarEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
+    UShrEq,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Token {
+    pub kind: Tok,
+    pub newline_before: bool,
+    pub offset: usize,
+}
+
+pub(crate) struct Lexer<'a> {
+    src: &'a str,
+    i: usize,
+    template: bool,
+}
+
+impl<'a> Lexer<'a> {
+    pub(crate) fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            i: 0,
+            template: false,
+        }
+    }
+
+    pub(crate) fn source(&self) -> &'a str {
+        self.src
+    }
+
+    pub(crate) fn error(&self, message: impl Into<String>) -> SyntaxError {
+        SyntaxError::at(self.src, self.i, message)
+    }
+
+    pub(crate) fn read(&mut self, regexp: bool) -> Result<Token, SyntaxError> {
+        if self.template {
+            return self.read_template_chunk();
+        }
+        let newline_before = self.skip_ws_and_comments()?;
+        let offset = self.i;
+        let Some(ch) = self.peek() else {
+            return Ok(Token {
+                kind: Tok::Eof,
+                newline_before,
+                offset,
+            });
+        };
+        let kind = match ch {
+            '`' => {
+                self.bump();
+                self.template = true;
+                return self.read_template_chunk_from(newline_before, offset);
+            }
+            '/' if regexp => self.read_regexp()?,
+            _ => self.read_token(ch)?,
+        };
+        Ok(Token {
+            kind,
+            newline_before,
+            offset,
+        })
+    }
+
+    fn read_token(&mut self, ch: char) -> Result<Tok, SyntaxError> {
+        match ch {
+            '(' => Ok(self.simple(Tok::LParen)),
+            ')' => Ok(self.simple(Tok::RParen)),
+            '{' => Ok(self.simple(Tok::LBrace)),
+            '}' => Ok(self.simple(Tok::RBrace)),
+            '[' => Ok(self.simple(Tok::LBrack)),
+            ']' => Ok(self.simple(Tok::RBrack)),
+            ';' => Ok(self.simple(Tok::Semi)),
+            ',' => Ok(self.simple(Tok::Comma)),
+            ':' => Ok(self.simple(Tok::Colon)),
+            '~' => Ok(self.simple(Tok::Tilde)),
+            '?' => {
+                self.bump();
+                if self.eat('.') {
+                    if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        return Err(self.error("numeric literal cannot follow '?.'"));
+                    }
+                    Ok(Tok::QDot)
+                } else if self.eat('?') {
+                    Ok(Tok::Qq)
+                } else {
+                    Ok(Tok::Question)
+                }
+            }
+            '.' => {
+                self.bump();
+                if self.peek() == Some('.') && self.peek_at(1) == Some('.') {
+                    self.bump();
+                    self.bump();
+                    Ok(Tok::Spread)
+                } else if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.read_number_fraction(String::from("0."), NumericLegacy::None, false)
+                } else {
+                    Ok(Tok::Dot)
+                }
+            }
+            '+' => Ok(self.multi('+', Tok::Plus, Tok::Inc, Tok::PlusEq)),
+            '-' => Ok(self.multi('-', Tok::Minus, Tok::Dec, Tok::MinusEq)),
+            '*' => {
+                self.bump();
+                if self.eat('*') {
+                    if self.eat('=') {
+                        Ok(Tok::StarStarEq)
+                    } else {
+                        Ok(Tok::StarStar)
+                    }
+                } else if self.eat('=') {
+                    Ok(Tok::StarEq)
+                } else {
+                    Ok(Tok::Star)
+                }
+            }
+            '/' => {
+                self.bump();
+                if self.eat('=') {
+                    Ok(Tok::SlashEq)
+                } else {
+                    Ok(Tok::Slash)
+                }
+            }
+            '%' => Ok(self.assign_or(Tok::Percent, Tok::PercentEq)),
+            '&' => {
+                self.bump();
+                if self.eat('&') {
+                    Ok(Tok::AndAnd)
+                } else if self.eat('=') {
+                    Ok(Tok::AmpEq)
+                } else {
+                    Ok(Tok::Amp)
+                }
+            }
+            '|' => {
+                self.bump();
+                if self.eat('|') {
+                    Ok(Tok::OrOr)
+                } else if self.eat('=') {
+                    Ok(Tok::PipeEq)
+                } else {
+                    Ok(Tok::Pipe)
+                }
+            }
+            '^' => Ok(self.assign_or(Tok::Caret, Tok::CaretEq)),
+            '!' => {
+                self.bump();
+                if self.eat('=') {
+                    if self.eat('=') {
+                        Ok(Tok::NeEq)
+                    } else {
+                        Ok(Tok::Ne)
+                    }
+                } else {
+                    Ok(Tok::Bang)
+                }
+            }
+            '=' => {
+                self.bump();
+                if self.eat('=') {
+                    if self.eat('=') {
+                        Ok(Tok::EqEqEq)
+                    } else {
+                        Ok(Tok::EqEq)
+                    }
+                } else if self.eat('>') {
+                    Ok(Tok::Arrow)
+                } else {
+                    Ok(Tok::Eq)
+                }
+            }
+            '<' => {
+                self.bump();
+                if self.eat('<') {
+                    if self.eat('=') {
+                        Ok(Tok::ShlEq)
+                    } else {
+                        Ok(Tok::Shl)
+                    }
+                } else if self.eat('=') {
+                    Ok(Tok::Lte)
+                } else {
+                    Ok(Tok::Lt)
+                }
+            }
+            '>' => {
+                self.bump();
+                if self.eat('>') {
+                    if self.eat('>') {
+                        if self.eat('=') {
+                            Ok(Tok::UShrEq)
+                        } else {
+                            Ok(Tok::UShr)
+                        }
+                    } else if self.eat('=') {
+                        Ok(Tok::ShrEq)
+                    } else {
+                        Ok(Tok::Shr)
+                    }
+                } else if self.eat('=') {
+                    Ok(Tok::Gte)
+                } else {
+                    Ok(Tok::Gt)
+                }
+            }
+            '"' | '\'' => self.read_string(ch),
+            c if c.is_ascii_digit() => self.read_number(),
+            c if is_ident_start(c) || c == '\\' => self.read_ident(),
+            '#' => Err(self.error("private identifiers are not implemented")),
+            '@' => Err(self.error("decorators are not implemented")),
+            _ => Err(self.error(format!("unexpected character U+{:04X}", u32::from(ch)))),
+        }
+    }
+
+    fn simple(&mut self, tok: Tok) -> Tok {
+        self.bump();
+        tok
+    }
+
+    fn assign_or(&mut self, bare: Tok, assign: Tok) -> Tok {
+        self.bump();
+        if self.eat('=') { assign } else { bare }
+    }
+
+    fn multi(&mut self, again: char, bare: Tok, twice: Tok, assign: Tok) -> Tok {
+        self.bump();
+        if self.eat(again) {
+            twice
+        } else if self.eat('=') {
+            assign
+        } else {
+            bare
+        }
+    }
+
+    fn read_ident(&mut self) -> Result<Tok, SyntaxError> {
+        let mut name = String::new();
+        loop {
+            if self.peek() == Some('\\') {
+                self.bump();
+                let ch = self.read_unicode_escape_ident()?;
+                let ok = if name.is_empty() {
+                    is_ident_start(ch)
+                } else {
+                    is_ident_continue(ch)
+                };
+                if !ok {
+                    return Err(self.error("invalid identifier escape"));
+                }
+                name.push(ch);
+                continue;
+            }
+            let Some(ch) = self.peek() else { break };
+            let ok = if name.is_empty() {
+                is_ident_start(ch)
+            } else {
+                is_ident_continue(ch)
+            };
+            if !ok {
+                break;
+            }
+            name.push(ch);
+            self.bump();
+        }
+        if name.is_empty() {
+            return Err(self.error("expected identifier"));
+        }
+        Ok(keyword(&name).map_or(Tok::Ident(name), Tok::Kw))
+    }
+
+    fn read_unicode_escape_ident(&mut self) -> Result<char, SyntaxError> {
+        if !self.eat('u') {
+            return Err(self.error("invalid identifier escape"));
+        }
+        let cp = if self.eat('{') {
+            let start = self.i;
+            while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                self.bump();
+            }
+            if !self.eat('}') {
+                return Err(self.error("unterminated unicode escape"));
+            }
+            let digits = self.src.get(start..self.i.saturating_sub(1)).unwrap_or("");
+            parse_hex_cp(digits).ok_or_else(|| self.error("invalid unicode escape"))?
+        } else {
+            let mut value = 0u32;
+            for _ in 0..4 {
+                let Some(h) = self.bump().filter(|c| c.is_ascii_hexdigit()) else {
+                    return Err(self.error("invalid unicode escape"));
+                };
+                value = (value << 4) | hex_val(h);
+            }
+            value
+        };
+        char::from_u32(cp).ok_or_else(|| self.error("invalid unicode escape"))
+    }
+
+    fn read_number(&mut self) -> Result<Tok, SyntaxError> {
+        let start = self.i;
+        if self.eat('0') {
+            if let Some(mark) = self.peek() {
+                if matches!(mark, 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
+                    self.bump();
+                    let digits = self.take_digits(radix_of(mark));
+                    if digits.is_empty() {
+                        return Err(self.error("missing digits in numeric literal"));
+                    }
+                    self.reject_ident_suffix()?;
+                    let value = int_from_digits(&digits, radix_value(mark))?;
+                    return Ok(Tok::Number {
+                        value,
+                        legacy: NumericLegacy::None,
+                    });
+                }
+            }
+            let rest_start = self.i;
+            let mut saw_89 = false;
+            let mut saw_digit = false;
+            while let Some(c) = self.peek() {
+                if c == '_' {
+                    self.bump();
+                    continue;
+                }
+                if c.is_ascii_digit() {
+                    saw_digit = true;
+                    if c == '8' || c == '9' {
+                        saw_89 = true;
+                    }
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if saw_digit
+                && !self
+                    .peek()
+                    .is_some_and(|c| c == '.' || c == 'e' || c == 'E')
+            {
+                self.reject_bigint_or_ident()?;
+                let text = self.src.get(rest_start..self.i).unwrap_or("");
+                let digits: String = text.chars().filter(|c| *c != '_').collect();
+                if saw_89 {
+                    let value = parse_decimal(&digits)?;
+                    return Ok(Tok::Number {
+                        value,
+                        legacy: NumericLegacy::NonOctalDecimal,
+                    });
+                }
+                let value = int_from_digits(&digits, 8.0)?;
+                return Ok(Tok::Number {
+                    value,
+                    legacy: NumericLegacy::Octal,
+                });
+            }
+            if !saw_digit {
+                let _ = start;
+            }
+        }
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || c == '_' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let mut legacy = NumericLegacy::None;
+        let mut text: String = self
+            .src
+            .get(start..self.i)
+            .unwrap_or("")
+            .chars()
+            .filter(|c| *c != '_')
+            .collect();
+        if text.starts_with('0') && text.len() > 1 && !text.contains(['.', 'e', 'E']) {
+            // already handled above when there is no fraction; a fraction makes it decimal.
+            legacy = NumericLegacy::None;
+        }
+        if self.peek() == Some('.') && self.peek_at(1).is_none_or(|c| c != '.') {
+            self.bump();
+            text.push('.');
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() || c == '_' {
+                    if c != '_' {
+                        text.push(c);
+                    }
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            text.push(self.bump().unwrap_or('e'));
+            if matches!(self.peek(), Some('+' | '-')) {
+                text.push(self.bump().unwrap_or('+'));
+            }
+            let mut any = false;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() || c == '_' {
+                    if c != '_' {
+                        text.push(c);
+                    }
+                    any = true;
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if !any {
+                return Err(self.error("missing exponent"));
+            }
+        }
+        self.reject_bigint_or_ident()?;
+        let value = parse_decimal(&text)?;
+        Ok(Tok::Number { value, legacy })
+    }
+
+    fn read_number_fraction(
+        &mut self,
+        mut text: String,
+        legacy: NumericLegacy,
+        _dummy: bool,
+    ) -> Result<Tok, SyntaxError> {
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || c == '_' {
+                if c != '_' {
+                    text.push(c);
+                }
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            text.push(self.bump().unwrap_or('e'));
+            if matches!(self.peek(), Some('+' | '-')) {
+                text.push(self.bump().unwrap_or('+'));
+            }
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() || c == '_' {
+                    if c != '_' {
+                        text.push(c);
+                    }
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.reject_bigint_or_ident()?;
+        Ok(Tok::Number {
+            value: parse_decimal(&text)?,
+            legacy,
+        })
+    }
+
+    fn reject_bigint_or_ident(&mut self) -> Result<(), SyntaxError> {
+        if self.peek() == Some('n') {
+            return Err(self.error("BigInt literals are not implemented"));
+        }
+        self.reject_ident_suffix()
+    }
+
+    fn reject_ident_suffix(&mut self) -> Result<(), SyntaxError> {
+        if self.peek().is_some_and(is_ident_start) {
+            return Err(self.error("identifier cannot follow a numeric literal"));
+        }
+        Ok(())
+    }
+
+    fn take_digits(&mut self, hex: bool) -> String {
+        let mut out = String::new();
+        while let Some(c) = self.peek() {
+            if c == '_' {
+                self.bump();
+                continue;
+            }
+            let ok = if hex {
+                c.is_ascii_hexdigit()
+            } else {
+                c.is_ascii_digit()
+            };
+            if !ok {
+                break;
+            }
+            out.push(c);
+            self.bump();
+        }
+        out
+    }
+
+    fn read_string(&mut self, quote: char) -> Result<Tok, SyntaxError> {
+        self.bump();
+        let (value, legacy) = self.scan_quoted(quote, false)?;
+        Ok(Tok::String {
+            value,
+            legacy_octal_escape: legacy,
+        })
+    }
+
+    fn scan_quoted(&mut self, quote: char, template: bool) -> Result<(String, bool), SyntaxError> {
+        let mut out = String::new();
+        let mut legacy = false;
+        loop {
+            let Some(ch) = self.bump() else {
+                return Err(self.error(if template {
+                    "unterminated template"
+                } else {
+                    "unterminated string"
+                }));
+            };
+            if !template && ch == quote {
+                break;
+            }
+            if ch == '\\' {
+                let Some(esc) = self.bump() else {
+                    return Err(self.error("unterminated escape"));
+                };
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'v' => out.push('\u{000b}'),
+                    '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => out.push('\0'),
+                    'x' => out.push(self.hex_char(2)?),
+                    'u' => out.push(self.unicode_char()?),
+                    '\n' => {}
+                    '\r' => {
+                        self.eat('\n');
+                    }
+                    '\u{2028}' | '\u{2029}' => {}
+                    c if c.is_ascii_digit() => {
+                        legacy = true;
+                        out.push(self.octal_escape(c)?);
+                    }
+                    other => out.push(other),
+                }
+            } else if is_line_terminator(ch) && !template {
+                return Err(self.error("unterminated string"));
+            } else {
+                out.push(ch);
+            }
+        }
+        Ok((out, legacy))
+    }
+
+    fn hex_char(&mut self, n: usize) -> Result<char, SyntaxError> {
+        let mut value = 0u32;
+        for _ in 0..n {
+            let Some(h) = self.bump().filter(|c| c.is_ascii_hexdigit()) else {
+                return Err(self.error("invalid hex escape"));
+            };
+            value = (value << 4) | hex_val(h);
+        }
+        char::from_u32(value).ok_or_else(|| self.error("invalid hex escape"))
+    }
+
+    fn unicode_char(&mut self) -> Result<char, SyntaxError> {
+        if self.eat('{') {
+            let start = self.i;
+            while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                self.bump();
+            }
+            if !self.eat('}') {
+                return Err(self.error("unterminated unicode escape"));
+            }
+            let digits = self.src.get(start..self.i.saturating_sub(1)).unwrap_or("");
+            let cp = parse_hex_cp(digits).ok_or_else(|| self.error("invalid unicode escape"))?;
+            return char::from_u32(cp).ok_or_else(|| self.error("invalid unicode escape"));
+        }
+        self.hex_char(4)
+    }
+
+    fn octal_escape(&mut self, first: char) -> Result<char, SyntaxError> {
+        let mut value = hex_val(first);
+        let mut count = 1u32;
+        let limit = if first <= '3' { 3 } else { 2 };
+        while count < limit {
+            let Some(c) = self.peek().filter(|c| c.is_ascii_digit() && *c < '8') else {
+                break;
+            };
+            self.bump();
+            value = (value << 3) | hex_val(c);
+            count += 1;
+        }
+        char::from_u32(value).ok_or_else(|| self.error("invalid octal escape"))
+    }
+
+    fn read_regexp(&mut self) -> Result<Tok, SyntaxError> {
+        self.bump();
+        let mut pattern = String::new();
+        let mut in_class = false;
+        loop {
+            let Some(ch) = self.bump() else {
+                return Err(self.error("unterminated regular expression"));
+            };
+            if ch == '\\' {
+                pattern.push('\\');
+                let Some(next) = self.bump() else {
+                    return Err(self.error("unterminated regular expression"));
+                };
+                if is_line_terminator(next) {
+                    return Err(self.error("unterminated regular expression"));
+                }
+                pattern.push(next);
+                continue;
+            }
+            if is_line_terminator(ch) {
+                return Err(self.error("unterminated regular expression"));
+            }
+            if ch == '[' {
+                in_class = true;
+            } else if ch == ']' {
+                in_class = false;
+            } else if ch == '/' && !in_class {
+                break;
+            }
+            pattern.push(ch);
+        }
+        let mut flags = String::new();
+        while self.peek().is_some_and(is_ident_continue) {
+            if let Some(ch) = self.bump() {
+                flags.push(ch);
+            }
+        }
+        Ok(Tok::Regex { pattern, flags })
+    }
+
+    fn read_template_chunk(&mut self) -> Result<Token, SyntaxError> {
+        let newline_before = false;
+        let offset = self.i;
+        self.read_template_chunk_from(newline_before, offset)
+    }
+
+    fn read_template_chunk_from(
+        &mut self,
+        newline_before: bool,
+        offset: usize,
+    ) -> Result<Token, SyntaxError> {
+        let mut cooked = String::new();
+        loop {
+            let Some(ch) = self.bump() else {
+                return Err(self.error("unterminated template"));
+            };
+            if ch == '`' {
+                self.template = false;
+                return Ok(Token {
+                    kind: Tok::Template { cooked, tail: true },
+                    newline_before,
+                    offset,
+                });
+            }
+            if ch == '$' && self.eat('{') {
+                return Ok(Token {
+                    kind: Tok::Template {
+                        cooked,
+                        tail: false,
+                    },
+                    newline_before,
+                    offset,
+                });
+            }
+            if ch == '\\' {
+                let Some(esc) = self.bump() else {
+                    return Err(self.error("unterminated template"));
+                };
+                match esc {
+                    'n' => cooked.push('\n'),
+                    'r' => cooked.push('\r'),
+                    't' => cooked.push('\t'),
+                    'b' => cooked.push('\u{0008}'),
+                    'f' => cooked.push('\u{000c}'),
+                    'v' => cooked.push('\u{000b}'),
+                    '`' | '\\' | '$' => cooked.push(esc),
+                    '\n' => {}
+                    '\r' => {
+                        self.eat('\n');
+                    }
+                    'x' => cooked.push(self.hex_char(2)?),
+                    'u' => cooked.push(self.unicode_char()?),
+                    '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => cooked.push('\0'),
+                    other => cooked.push(other),
+                }
+            } else {
+                cooked.push(ch);
+            }
+        }
+    }
+
+    pub(crate) fn resume_template(&mut self) {
+        self.template = true;
+    }
+
+    pub(crate) fn mark(&self) -> (usize, bool) {
+        (self.i, self.template)
+    }
+
+    pub(crate) fn rewind(&mut self, i: usize, template: bool) {
+        self.i = i;
+        self.template = template;
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<bool, SyntaxError> {
+        if self.i == 0 && self.src.starts_with("#!") {
+            while let Some(ch) = self.peek() {
+                self.bump();
+                if ch == '\n' {
+                    break;
+                }
+            }
+        }
+        let mut newline = false;
+        loop {
+            let Some(ch) = self.peek() else {
+                return Ok(newline);
+            };
+            if ch == '\u{feff}' || is_ws(ch) {
+                if is_line_terminator(ch) {
+                    newline = true;
+                }
+                self.bump();
+                continue;
+            }
+            if ch == '/' && self.peek_at(1) == Some('/') {
+                self.bump();
+                self.bump();
+                while let Some(c) = self.peek() {
+                    if is_line_terminator(c) {
+                        break;
+                    }
+                    self.bump();
+                }
+                continue;
+            }
+            if ch == '/' && self.peek_at(1) == Some('*') {
+                self.bump();
+                self.bump();
+                loop {
+                    let Some(c) = self.bump() else {
+                        return Err(self.error("unterminated block comment"));
+                    };
+                    if is_line_terminator(c) {
+                        newline = true;
+                    }
+                    if c == '*' && self.eat('/') {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Annex B.1.3 HTML-like comments.
+            if ch == '<' && self.starts_with("<!--") {
+                while let Some(c) = self.peek() {
+                    if is_line_terminator(c) {
+                        break;
+                    }
+                    self.bump();
+                }
+                continue;
+            }
+            if ch == '-' && newline && self.starts_with("-->") {
+                while let Some(c) = self.peek() {
+                    if is_line_terminator(c) {
+                        break;
+                    }
+                    self.bump();
+                }
+                continue;
+            }
+            if self.i == 0 && ch == '-' && self.starts_with("-->") {
+                while let Some(c) = self.peek() {
+                    if is_line_terminator(c) {
+                        break;
+                    }
+                    self.bump();
+                }
+                continue;
+            }
+            return Ok(newline);
+        }
+    }
+
+    fn starts_with(&self, text: &str) -> bool {
+        self.src
+            .get(self.i..)
+            .is_some_and(|rest| rest.starts_with(text))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.src.get(self.i..)?.chars().next()
+    }
+
+    fn peek_at(&self, n: usize) -> Option<char> {
+        self.src.get(self.i..)?.chars().nth(n)
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.i += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn eat(&mut self, expected: char) -> bool {
+        if self.peek() == Some(expected) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch == '$' || ch == '_' || is_xid_start(ch)
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '$' || ch == '\u{200c}' || ch == '\u{200d}' || is_xid_continue(ch)
+}
+
+fn is_line_terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn is_ws(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\u{000b}'
+            | '\u{000c}'
+            | ' '
+            | '\u{00a0}'
+            | '\u{feff}'
+            | '\n'
+            | '\r'
+            | '\u{2028}'
+            | '\u{2029}'
+    ) || ch.is_whitespace()
+}
+
+fn keyword(name: &str) -> Option<Kw> {
+    Some(match name {
+        "break" => Kw::Break,
+        "case" => Kw::Case,
+        "catch" => Kw::Catch,
+        "class" => Kw::Class,
+        "const" => Kw::Const,
+        "continue" => Kw::Continue,
+        "debugger" => Kw::Debugger,
+        "default" => Kw::Default,
+        "delete" => Kw::Delete,
+        "do" => Kw::Do,
+        "else" => Kw::Else,
+        "enum" => Kw::Enum,
+        "export" => Kw::Export,
+        "extends" => Kw::Extends,
+        "false" => Kw::False,
+        "finally" => Kw::Finally,
+        "for" => Kw::For,
+        "function" => Kw::Function,
+        "if" => Kw::If,
+        "implements" => Kw::Implements,
+        "import" => Kw::Import,
+        "in" => Kw::In,
+        "instanceof" => Kw::Instanceof,
+        "interface" => Kw::Interface,
+        "let" => Kw::Let,
+        "new" => Kw::New,
+        "null" => Kw::Null,
+        "package" => Kw::Package,
+        "private" => Kw::Private,
+        "protected" => Kw::Protected,
+        "public" => Kw::Public,
+        "return" => Kw::Return,
+        "static" => Kw::Static,
+        "super" => Kw::Super,
+        "switch" => Kw::Switch,
+        "this" => Kw::This,
+        "throw" => Kw::Throw,
+        "true" => Kw::True,
+        "try" => Kw::Try,
+        "typeof" => Kw::Typeof,
+        "var" => Kw::Var,
+        "void" => Kw::Void,
+        "while" => Kw::While,
+        "with" => Kw::With,
+        "yield" => Kw::Yield,
+        _ => return None,
+    })
+}
+
+fn hex_val(ch: char) -> u32 {
+    match ch {
+        '0'..='9' => u32::from(ch) - u32::from('0'),
+        'a'..='f' => u32::from(ch) - u32::from('a') + 10,
+        'A'..='F' => u32::from(ch) - u32::from('A') + 10,
+        _ => 0,
+    }
+}
+
+fn parse_hex_cp(digits: &str) -> Option<u32> {
+    if digits.is_empty() || digits.len() > 6 {
+        return None;
+    }
+    let mut value = 0u32;
+    for ch in digits.chars() {
+        value = value.checked_shl(4)?.checked_add(hex_val(ch))?;
+    }
+    if value > 0x10_FFFF {
+        return None;
+    }
+    Some(value)
+}
+
+fn radix_of(mark: char) -> bool {
+    matches!(mark, 'x' | 'X')
+}
+
+fn radix_value(mark: char) -> f64 {
+    match mark {
+        'x' | 'X' => 16.0,
+        'b' | 'B' => 2.0,
+        _ => 8.0,
+    }
+}
+
+fn int_from_digits(digits: &str, radix: f64) -> Result<f64, SyntaxError> {
+    let mut value = 0.0f64;
+    for ch in digits.chars() {
+        let digit = if ch.is_ascii_digit() {
+            f64::from(u32::from(ch) - u32::from('0'))
+        } else {
+            f64::from(hex_val(ch))
+        };
+        if digit >= radix {
+            return Err(SyntaxError {
+                message: "digit does not fit the numeric literal radix".to_owned(),
+                line: 1,
+                column: 1,
+            });
+        }
+        value = value.mul_add(radix, digit);
+    }
+    Ok(value)
+}
+
+fn parse_decimal(text: &str) -> Result<f64, SyntaxError> {
+    let parsed = text.parse::<f64>().map_err(|_| SyntaxError {
+        message: "invalid numeric literal".to_owned(),
+        line: 1,
+        column: 1,
+    })?;
+    Ok(parsed)
+}
+
+pub(crate) fn allows_regexp(kind: &Tok) -> bool {
+    !matches!(
+        kind,
+        Tok::Ident(_)
+            | Tok::Number { .. }
+            | Tok::String { .. }
+            | Tok::Regex { .. }
+            | Tok::Template { .. }
+            | Tok::RParen
+            | Tok::RBrack
+            | Tok::Kw(Kw::This | Kw::Super | Kw::True | Kw::False | Kw::Null)
+    )
+}

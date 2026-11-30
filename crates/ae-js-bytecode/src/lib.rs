@@ -1,0 +1,83 @@
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::items_after_statements,
+    clippy::struct_excessive_bools,
+    clippy::fn_params_excessive_bools,
+    clippy::doc_markdown,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::too_many_arguments,
+    clippy::single_match_else,
+    clippy::match_same_arms,
+    clippy::must_use_candidate,
+    clippy::missing_const_for_fn,
+    clippy::needless_pass_by_value,
+    clippy::option_if_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::cloned_instead_of_copied,
+    clippy::implicit_clone,
+    clippy::if_not_else,
+    clippy::redundant_else,
+    clippy::unreadable_literal,
+    clippy::match_wildcard_for_single_variants,
+    clippy::needless_range_loop,
+    clippy::manual_let_else,
+    clippy::semicolon_if_nothing_returned,
+    clippy::unused_self,
+    clippy::redundant_closure,
+    clippy::collapsible_if,
+    clippy::collapsible_else_if,
+    clippy::needless_collect,
+    clippy::map_unwrap_or,
+    clippy::wildcard_imports,
+    clippy::struct_field_names,
+    clippy::trivially_copy_pass_by_ref,
+    clippy::return_self_not_must_use
+)]
+
+//! Register bytecode and the compiler that produces it from an ECMAScript script.
+//!
+//! Spec: ECMA-262 §13–§15 (evaluation of statements, functions, and classes) lowered
+//! to a register machine. Every statement the parser accepts is either emitted or
+//! rejected with [`CompileError`]. Nothing is dropped on the floor.
+
+mod compile;
+mod op;
+
+pub use compile::{CompileError, compile_script};
+pub use op::{
+    BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
+    BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
+    BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_METHOD,
+    CALL_NEW, Constant, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, DecodeError, Op, Program,
+    UN_BITNOT, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY,
+    WHEN_NOT_NULLISH, WHEN_NULLISH, WHEN_TRUTHY, WHEN_UNDEF, rebase,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::{Program, compile_script};
+    use ae_js_syntax::parse_script;
+
+    #[test]
+    fn bytecode_round_trip() -> Result<(), String> {
+        let script = parse_script("1 + 2 * 3;").map_err(|err| err.to_string())?;
+        let program = compile_script(&script).map_err(|err| err.to_string())?;
+        let decoded = Program::from_bytes(&program.to_bytes()).map_err(|err| err.to_string())?;
+        if program != decoded {
+            return Err("bytecode image did not round-trip".to_owned());
+        }
+        if program.functions.is_empty() {
+            return Err("script produced no function".to_owned());
+        }
+        Ok(())
+    }
+}

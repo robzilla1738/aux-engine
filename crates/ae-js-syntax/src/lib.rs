@@ -1,0 +1,131 @@
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::items_after_statements,
+    clippy::struct_excessive_bools,
+    clippy::fn_params_excessive_bools,
+    clippy::doc_markdown,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::too_many_arguments,
+    clippy::single_match_else,
+    clippy::match_same_arms,
+    clippy::must_use_candidate,
+    clippy::missing_const_for_fn,
+    clippy::needless_pass_by_value,
+    clippy::option_if_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::cloned_instead_of_copied,
+    clippy::implicit_clone,
+    clippy::if_not_else,
+    clippy::redundant_else,
+    clippy::unreadable_literal,
+    clippy::match_wildcard_for_single_variants,
+    clippy::needless_range_loop,
+    clippy::manual_let_else,
+    clippy::semicolon_if_nothing_returned,
+    clippy::unused_self,
+    clippy::redundant_closure,
+    clippy::collapsible_if,
+    clippy::collapsible_else_if,
+    clippy::needless_collect,
+    clippy::map_unwrap_or,
+    clippy::wildcard_imports,
+    clippy::struct_field_names,
+    clippy::trivially_copy_pass_by_ref,
+    clippy::return_self_not_must_use,
+    clippy::elidable_lifetime_names,
+    clippy::match_overlapping_arm,
+    clippy::manual_map,
+    clippy::needless_raw_string_hashes,
+    clippy::unused_peekable,
+    clippy::range_plus_one
+)]
+
+//! Streaming ECMAScript lexer and parser.
+//!
+//! Spec: ECMA-262 §12 (lexical grammar, ASI §12.9, hashbang §12.5), §13–§15
+//! (expressions, statements, functions, classes), and Annex B.1.1–B.1.3
+//! (legacy octal, non-octal decimal integers, HTML-like comments, sloppy block functions).
+//!
+//! Untrusted source produces [`SyntaxError`]. The parser does not panic on script text.
+//! Modules, `async`/`await`, generators, private fields, decorators, `using`, and `BigInt`
+//! are rejected with an explicit syntax error rather than parsed and dropped.
+
+mod ast;
+mod lex;
+mod parse;
+
+pub use ast::*;
+pub use parse::{SyntaxError, parse_script};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn script(source: &str) -> Result<Script, SyntaxError> {
+        parse_script(source)
+    }
+
+    #[test]
+    fn parses_arithmetic_and_legacy_octal() -> Result<(), SyntaxError> {
+        let parsed = script("1 + 2 * 3;")?;
+        assert!(matches!(parsed.body.first(), Some(Stmt::Expr(_))));
+        let legacy = script("077;")?;
+        match legacy.body.first() {
+            Some(Stmt::Expr(Expr::Number {
+                value,
+                legacy: NumericLegacy::Octal,
+            })) => {
+                assert!((*value - 63.0).abs() < f64::EPSILON);
+            }
+            _ => {
+                return Err(SyntaxError {
+                    message: "expected legacy octal".to_owned(),
+                    line: 1,
+                    column: 1,
+                });
+            }
+        }
+        let non_octal = script("08;")?;
+        match non_octal.body.first() {
+            Some(Stmt::Expr(Expr::Number {
+                value,
+                legacy: NumericLegacy::NonOctalDecimal,
+            })) => {
+                assert!((*value - 8.0).abs() < f64::EPSILON);
+            }
+            _ => {
+                return Err(SyntaxError {
+                    message: "expected non-octal decimal".to_owned(),
+                    line: 1,
+                    column: 1,
+                });
+            }
+        }
+        assert!(script("\"use strict\"; 08;").is_err());
+        assert!(script("\"use strict\"; 077;").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn annex_b_comments_hashbang_and_rejected_syntax() -> Result<(), SyntaxError> {
+        let commented = script("#!shebang\n<!-- html\nvar x = 1;\n-->\nx;")?;
+        assert!(matches!(commented.body.first(), Some(Stmt::Var { .. })));
+        assert!(script("async function f() {}").is_err());
+        assert!(script("function* g() {}").is_err());
+        assert!(script("class C { #x = 1 }").is_err());
+        assert!(script("1n").is_err());
+        assert!(script("import 'x';").is_err());
+        let arrow = script("let f = (a, b) => a + b;")?;
+        assert!(matches!(arrow.body.first(), Some(Stmt::Var { .. })));
+        Ok(())
+    }
+}

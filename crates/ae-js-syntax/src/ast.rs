@@ -1,0 +1,611 @@
+//! ECMAScript script AST produced by the streaming parser.
+//!
+//! Spec: ECMA-262 §13 (statements), §14 (functions), §15 (classes), Annex B.
+
+/// How a numeric literal was spelled. Strict mode rejects the legacy forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericLegacy {
+    /// Modern decimal, hex, binary, octal, or floating literal.
+    None,
+    /// Annex B legacy octal integer (`0` followed only by `0`–`7`).
+    Octal,
+    /// Annex B `NonOctalDecimalIntegerLiteral` (`08`, `09`).
+    NonOctalDecimal,
+}
+
+/// `var` / `let` / `const`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarKind {
+    /// Function-scoped `var` (global object at script top level).
+    Var,
+    /// Block-scoped `let`.
+    Let,
+    /// Block-scoped `const`.
+    Const,
+}
+
+/// Binding pattern. Destructuring covers identifiers, arrays, objects, rest, and defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Binding {
+    /// Simple name.
+    Ident(String),
+    /// `[a, , b = 1, ...rest]`
+    Array {
+        /// Elements. `None` is a hole.
+        elements: Vec<Option<BindingElement>>,
+        /// Rest binding, if present.
+        rest: Option<Box<Binding>>,
+    },
+    /// `{a, b: c = 1, ...rest}`
+    Object {
+        /// Named properties.
+        props: Vec<BindingProp>,
+        /// Rest binding, if present.
+        rest: Option<Box<Binding>>,
+    },
+}
+
+/// One destructuring element with an optional default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BindingElement {
+    /// Nested pattern.
+    pub binding: Binding,
+    /// Initializer used when the value is `undefined`.
+    pub default: Option<Expr>,
+}
+
+/// One object-pattern property.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BindingProp {
+    /// Property name.
+    pub key: PropKey,
+    /// Binding to initialize.
+    pub binding: Binding,
+    /// Initializer used when the value is `undefined`.
+    pub default: Option<Expr>,
+}
+
+/// Property name in an object literal, class, or pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropKey {
+    /// Identifier name.
+    Ident(String),
+    /// String literal name.
+    String(String),
+    /// Numeric literal name.
+    Number(f64),
+    /// Computed name.
+    Computed(Expr),
+}
+
+/// Method kind for object and class methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodKind {
+    /// Ordinary method or constructor.
+    Method,
+    /// Getter.
+    Getter,
+    /// Setter.
+    Setter,
+}
+
+/// Function or arrow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Func {
+    /// Binding name. Absent for anonymous expressions and arrows.
+    pub name: Option<String>,
+    /// Formal parameters, not including rest.
+    pub params: Vec<BindingElement>,
+    /// Rest parameter.
+    pub rest: Option<Box<Binding>>,
+    /// Body statements. Empty when `expression` is set.
+    pub body: Vec<Stmt>,
+    /// Expression body of an arrow.
+    pub expression: Option<Box<Expr>>,
+    /// `true` for `=>` functions.
+    pub arrow: bool,
+    /// Inherited strictness or a `"use strict"` prologue.
+    pub strict: bool,
+}
+
+/// Class declaration or expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Class {
+    /// Binding name.
+    pub name: Option<String>,
+    /// `extends` expression.
+    pub super_class: Option<Box<Expr>>,
+    /// Methods and fields in source order.
+    pub elements: Vec<ClassElement>,
+}
+
+/// One class element.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClassElement {
+    /// Constructor, method, getter, or setter.
+    Method {
+        /// Name.
+        key: PropKey,
+        /// Function value.
+        func: Func,
+        /// Method kind.
+        kind: MethodKind,
+        /// `static` method.
+        is_static: bool,
+    },
+    /// Public instance or static field.
+    Field {
+        /// Name.
+        key: PropKey,
+        /// Initializer.
+        init: Option<Expr>,
+        /// `static` field.
+        is_static: bool,
+    },
+}
+
+/// Variable declarator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VarDecl {
+    /// Binding pattern.
+    pub binding: Binding,
+    /// Initializer.
+    pub init: Option<Expr>,
+}
+
+/// `for` loop initializer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForInit {
+    /// `var` / `let` / `const` declarations.
+    Decl {
+        /// Declaration kind.
+        kind: VarKind,
+        /// Declarators.
+        decls: Vec<VarDecl>,
+    },
+    /// Expression initializer.
+    Expr(Expr),
+}
+
+/// Left-hand side of `for-in` / `for-of`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForLeft {
+    /// Declaration of one binding.
+    Decl {
+        /// Declaration kind.
+        kind: VarKind,
+        /// Binding.
+        binding: Binding,
+    },
+    /// Assignment target expression.
+    Expr(Expr),
+}
+
+/// `catch` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Catch {
+    /// Optional binding (`catch { }` has none).
+    pub param: Option<Binding>,
+    /// Catch body.
+    pub body: Vec<Stmt>,
+}
+
+/// One `switch` clause. `test == None` is `default`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchCase {
+    /// Case expression.
+    pub test: Option<Expr>,
+    /// Statements in the clause.
+    pub body: Vec<Stmt>,
+}
+
+/// Statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    /// Empty statement.
+    Empty,
+    /// Block.
+    Block(Vec<Stmt>),
+    /// Expression statement.
+    Expr(Expr),
+    /// `var` / `let` / `const`.
+    Var {
+        /// Kind.
+        kind: VarKind,
+        /// Declarators.
+        decls: Vec<VarDecl>,
+    },
+    /// `if`.
+    If {
+        /// Test.
+        test: Expr,
+        /// Then branch.
+        consequent: Box<Stmt>,
+        /// Else branch.
+        alternate: Option<Box<Stmt>>,
+    },
+    /// `while`.
+    While {
+        /// Test.
+        test: Expr,
+        /// Body.
+        body: Box<Stmt>,
+    },
+    /// `do`.
+    Do {
+        /// Body.
+        body: Box<Stmt>,
+        /// Test.
+        test: Expr,
+    },
+    /// C-style `for`.
+    For {
+        /// Initializer.
+        init: Option<ForInit>,
+        /// Test.
+        test: Option<Expr>,
+        /// Update.
+        update: Option<Expr>,
+        /// Body.
+        body: Box<Stmt>,
+    },
+    /// `for (lhs in rhs)`.
+    ForIn {
+        /// Left-hand side.
+        left: ForLeft,
+        /// Right-hand side.
+        right: Expr,
+        /// Body.
+        body: Box<Stmt>,
+    },
+    /// `for (lhs of rhs)`.
+    ForOf {
+        /// Left-hand side.
+        left: ForLeft,
+        /// Right-hand side.
+        right: Expr,
+        /// Body.
+        body: Box<Stmt>,
+    },
+    /// `continue`.
+    Continue(Option<String>),
+    /// `break`.
+    Break(Option<String>),
+    /// `return`.
+    Return(Option<Expr>),
+    /// `throw`.
+    Throw(Expr),
+    /// `try`.
+    Try {
+        /// Protected statements.
+        block: Vec<Stmt>,
+        /// Catch clause.
+        handler: Option<Catch>,
+        /// Finally statements.
+        finalizer: Option<Vec<Stmt>>,
+    },
+    /// Function declaration. `annex_b` marks a sloppy block-level function (Annex B.3.3).
+    Function {
+        /// The function.
+        func: Func,
+        /// Hoist as a `var` binding updated when the block runs.
+        annex_b: bool,
+    },
+    /// Class declaration.
+    Class(Class),
+    /// `switch`.
+    Switch {
+        /// Discriminant.
+        discriminant: Expr,
+        /// Clauses.
+        cases: Vec<SwitchCase>,
+    },
+    /// Labelled statement.
+    Label {
+        /// Label.
+        name: String,
+        /// Statement.
+        body: Box<Stmt>,
+    },
+    /// `with` (sloppy only).
+    With {
+        /// Object expression.
+        object: Expr,
+        /// Body.
+        body: Box<Stmt>,
+    },
+    /// `debugger`.
+    Debugger,
+}
+
+/// Unary operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    /// `+`
+    Plus,
+    /// `-`
+    Minus,
+    /// `!`
+    Not,
+    /// `~`
+    BitNot,
+    /// `typeof`
+    Typeof,
+    /// `void`
+    Void,
+    /// `delete`
+    Delete,
+}
+
+/// Update operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOp {
+    /// `++`
+    Inc,
+    /// `--`
+    Dec,
+}
+
+/// Binary operator, including logical and relational operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Rem,
+    /// `**`
+    Pow,
+    /// `<<`
+    Shl,
+    /// `>>`
+    Shr,
+    /// `>>>`
+    UShr,
+    /// `&`
+    BitAnd,
+    /// `|`
+    BitOr,
+    /// `^`
+    BitXor,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `===`
+    Seq,
+    /// `!==`
+    Sne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Lte,
+    /// `>`
+    Gt,
+    /// `>=`
+    Gte,
+    /// `in`
+    In,
+    /// `instanceof`
+    Instanceof,
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+    /// `??`
+    Nullish,
+}
+
+/// Assignment operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    /// `=`
+    Assign,
+    /// `+=`
+    Add,
+    /// `-=`
+    Sub,
+    /// `*=`
+    Mul,
+    /// `/=`
+    Div,
+    /// `%=`
+    Rem,
+    /// `**=`
+    Pow,
+    /// `<<=`
+    Shl,
+    /// `>>=`
+    Shr,
+    /// `>>>=`
+    UShr,
+    /// `&=`
+    BitAnd,
+    /// `|=`
+    BitOr,
+    /// `^=`
+    BitXor,
+}
+
+/// Object literal property.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObjProp {
+    /// `key: value` or shorthand.
+    Value {
+        /// Name.
+        key: PropKey,
+        /// Value.
+        value: Expr,
+        /// `true` for `{name}` shorthand. `{__proto__: v}` is the prototype form only when this is false.
+        shorthand: bool,
+    },
+    /// Method, getter, or setter.
+    Method {
+        /// Name.
+        key: PropKey,
+        /// Function.
+        func: Func,
+        /// Kind.
+        kind: MethodKind,
+    },
+    /// `...expr`
+    Spread(Expr),
+}
+
+/// Call argument.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arg {
+    /// Ordinary argument.
+    Expr(Expr),
+    /// Spread argument.
+    Spread(Expr),
+}
+
+/// Template chunk.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplatePart {
+    /// Cooked text.
+    Text(String),
+    /// Interpolation.
+    Expr(Expr),
+}
+
+/// Expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// Identifier reference.
+    Ident(String),
+    /// `this`.
+    This,
+    /// `super`.
+    Super,
+    /// `new.target`.
+    NewTarget,
+    /// `null`.
+    Null,
+    /// `true` / `false`.
+    Bool(bool),
+    /// Numeric literal.
+    Number {
+        /// Value.
+        value: f64,
+        /// Legacy spelling, if any.
+        legacy: NumericLegacy,
+    },
+    /// String literal.
+    String {
+        /// Value.
+        value: String,
+        /// Contained a legacy octal escape.
+        legacy_octal_escape: bool,
+    },
+    /// Regular expression literal.
+    Regex {
+        /// Pattern source.
+        pattern: String,
+        /// Flags source.
+        flags: String,
+    },
+    /// Array literal. `None` is a hole.
+    Array(Vec<Option<Expr>>),
+    /// Object literal.
+    Object(Vec<ObjProp>),
+    /// Parenthesized expression. Preserved so `??` / `&&` / `||` mixing can see real parentheses.
+    Paren(Box<Expr>),
+    /// Function expression.
+    Function(Func),
+    /// Class expression.
+    Class(Class),
+    /// Arrow function.
+    Arrow(Func),
+    /// Unary operation. `typeof_ident` is the unparenthesized `typeof` Identifier production.
+    Unary {
+        /// Operator.
+        op: UnaryOp,
+        /// Operand.
+        argument: Box<Expr>,
+    },
+    /// `++` / `--`.
+    Update {
+        /// Operator.
+        op: UpdateOp,
+        /// Prefix form.
+        prefix: bool,
+        /// Operand.
+        argument: Box<Expr>,
+    },
+    /// Binary operation.
+    Binary {
+        /// Operator.
+        op: BinOp,
+        /// Left operand.
+        left: Box<Expr>,
+        /// Right operand.
+        right: Box<Expr>,
+    },
+    /// Assignment.
+    Assign {
+        /// Operator.
+        op: AssignOp,
+        /// Left-hand side.
+        left: Box<Expr>,
+        /// Right-hand side.
+        right: Box<Expr>,
+    },
+    /// `?:`
+    Conditional {
+        /// Test.
+        test: Box<Expr>,
+        /// Consequent.
+        consequent: Box<Expr>,
+        /// Alternate.
+        alternate: Box<Expr>,
+    },
+    /// Call.
+    Call {
+        /// Callee.
+        callee: Box<Expr>,
+        /// Arguments.
+        arguments: Vec<Arg>,
+        /// `?.()` short-circuit.
+        optional: bool,
+    },
+    /// `new`.
+    New {
+        /// Constructor.
+        callee: Box<Expr>,
+        /// Arguments.
+        arguments: Vec<Arg>,
+    },
+    /// Member access.
+    Member {
+        /// Object.
+        object: Box<Expr>,
+        /// Property name or computed key.
+        property: Box<Expr>,
+        /// Bracket access.
+        computed: bool,
+        /// `?.` short-circuit.
+        optional: bool,
+    },
+    /// Comma expression.
+    Sequence(Vec<Expr>),
+    /// Untagged template.
+    Template(Vec<TemplatePart>),
+    /// Spread. Valid only inside arrays, objects, calls, and binding covers.
+    Spread(Box<Expr>),
+}
+
+/// Parsed script or function body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Script {
+    /// Top-level statements.
+    pub body: Vec<Stmt>,
+    /// `"use strict"` prologue or an inherited strict context.
+    pub strict: bool,
+}

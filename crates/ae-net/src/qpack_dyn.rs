@@ -57,13 +57,12 @@ impl QpackDynamicTable {
     }
 
     /// Inserts an entry, evicting oldest entries as needed.
-    /// Returns `false` when the entry is too large ever to fit (table is cleared).
-    /// Spec: RFC 9204 §3.2.2.
+    /// Returns `false` when the entry is larger than the table capacity.
+    /// Spec: RFC 9204 §3.2.2 — an oversized entry is not inserted and MUST NOT
+    /// evict existing entries (clearing the table desynchronizes the peer).
     pub fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) -> bool {
         let entry_size = Self::entry_size(&name, &value);
         if entry_size > self.capacity {
-            self.entries.clear();
-            self.size = 0;
             return false;
         }
         self.entries.push_front((name, value));
@@ -154,6 +153,11 @@ impl QpackEncoder {
     /// Spec: RFC 9204 §4.3.2 (Insert Without Name Reference).
     #[must_use]
     pub fn encode_insert_literal(&mut self, name: &[u8], value: &[u8]) -> Vec<u8> {
+        // RFC 9204 §3.2.2: do not emit an insert the table refused. Emitting it
+        // anyway would ack a dynamic entry this encoder does not have.
+        if !self.table.insert(name.to_vec(), value.to_vec()) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         write_prefixed_int(
             &mut out,
@@ -169,7 +173,6 @@ impl QpackEncoder {
             u64::try_from(value.len()).unwrap_or(u64::MAX),
         );
         out.extend_from_slice(value);
-        self.table.insert(name.to_vec(), value.to_vec());
         out
     }
 
@@ -260,14 +263,17 @@ impl QpackEncoder {
 #[derive(Debug)]
 pub struct QpackDecoderDyn {
     table: QpackDynamicTable,
+    /// Maximum capacity negotiated via SETTINGS_QPACK_MAX_TABLE_CAPACITY (RFC 9204 §4.3.1).
+    max_capacity: usize,
 }
 
 impl QpackDecoderDyn {
-    /// Creates a decoder with the advertised capacity.
+    /// Creates a decoder with the advertised maximum capacity.
     #[must_use]
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(max_capacity: usize) -> Self {
         Self {
-            table: QpackDynamicTable::new(capacity),
+            table: QpackDynamicTable::new(max_capacity),
+            max_capacity,
         }
     }
 
@@ -315,7 +321,11 @@ impl QpackDecoderDyn {
                         .clone()
                 };
                 let value = read_string(input, &mut pos)?;
-                self.table.insert(name, value);
+                // RFC 9204 §3.2.2: inserting an entry larger than current capacity is
+                // a QPACK_ENCODER_STREAM_ERROR — never silently ignore & desync.
+                if !self.table.insert(name, value) {
+                    return Err(H3Error::Malformed);
+                }
                 inserted += 1;
             } else if first & 0xE0 == 0x40 || first & 0xE0 == 0x60 {
                 // Insert without name reference '01Hxxxxx' (H bit at 0x20).
@@ -328,13 +338,19 @@ impl QpackDecoderDyn {
                     raw_name
                 };
                 let value = read_string(input, &mut pos)?;
-                self.table.insert(name, value);
+                if !self.table.insert(name, value) {
+                    return Err(H3Error::Malformed);
+                }
                 inserted += 1;
             } else if first & 0xE0 == 0x20 {
-                // Set dynamic table capacity '001xxxxx'
+                // Set dynamic table capacity '001xxxxx' (RFC 9204 §4.3.1): MUST NOT
+                // exceed the decoder's configured SETTINGS_QPACK_MAX_TABLE_CAPACITY.
                 let capacity = read_prefixed_int(input, &mut pos, 5)?;
-                self.table
-                    .set_capacity(usize::try_from(capacity).map_err(|_| H3Error::Malformed)?);
+                let capacity = usize::try_from(capacity).map_err(|_| H3Error::Malformed)?;
+                if capacity > self.max_capacity {
+                    return Err(H3Error::Malformed);
+                }
+                self.table.set_capacity(capacity);
             } else if first & 0xE0 == 0x00 {
                 // Duplicate entry '000xxxxx' (RFC 9204 §4.3.4): the index is
                 // RELATIVE to the current insert count — absolute =
@@ -350,7 +366,9 @@ impl QpackDecoderDyn {
                     .get_absolute(absolute)
                     .ok_or(H3Error::Malformed)?
                     .clone();
-                self.table.insert(name, value);
+                if !self.table.insert(name, value) {
+                    return Err(H3Error::Malformed);
+                }
                 inserted += 1;
             } else {
                 return Err(H3Error::Malformed);
@@ -373,8 +391,8 @@ impl QpackDecoderDyn {
     pub fn decode_section(&self, input: &[u8]) -> Result<Vec<crate::h3::QpackField>, H3Error> {
         let mut pos = 0usize;
         let encoded = read_prefixed_int(input, &mut pos, 8)?;
-        let insert_count =
-            decode_insert_count(encoded, self.table.max_entries(), self.table.insert_count())?;
+        let max_entries = (self.max_capacity / 32) as u64;
+        let insert_count = decode_insert_count(encoded, max_entries, self.table.insert_count())?;
         let base_sign = input.get(pos).copied().unwrap_or_default() & 0x80 != 0;
         let delta_base = read_prefixed_int(input, &mut pos, 7)?;
         let base = if base_sign {
@@ -401,6 +419,10 @@ impl QpackDecoderDyn {
                     });
                 } else {
                     let absolute = base.checked_sub(1 + relative).ok_or(H3Error::Malformed)?;
+                    // RFC 9204 §4.5.1: every dynamic reference MUST satisfy absolute < RIC.
+                    if absolute >= insert_count {
+                        return Err(H3Error::Malformed);
+                    }
                     let (n, v) = self
                         .table
                         .get_absolute(absolute)
@@ -422,6 +444,9 @@ impl QpackDecoderDyn {
                         .to_vec()
                 } else {
                     let absolute = base.checked_sub(1 + relative).ok_or(H3Error::Malformed)?;
+                    if absolute >= insert_count {
+                        return Err(H3Error::Malformed);
+                    }
                     self.table
                         .get_absolute(absolute)
                         .ok_or(H3Error::Malformed)?
@@ -435,6 +460,9 @@ impl QpackDecoderDyn {
                 // §4.5.3): absolute index = Base + post-base index.
                 let post_base = read_prefixed_int(input, &mut pos, 4)?;
                 let absolute = base.checked_add(post_base).ok_or(H3Error::Malformed)?;
+                if absolute >= insert_count {
+                    return Err(H3Error::Malformed);
+                }
                 let (n, v) = self
                     .table
                     .get_absolute(absolute)
@@ -448,6 +476,9 @@ impl QpackDecoderDyn {
                 // (RFC 9204 §4.5.5): 3-bit prefixed post-base index for the name.
                 let post_base = read_prefixed_int(input, &mut pos, 3)?;
                 let absolute = base.checked_add(post_base).ok_or(H3Error::Malformed)?;
+                if absolute >= insert_count {
+                    return Err(H3Error::Malformed);
+                }
                 let name = self
                     .table
                     .get_absolute(absolute)
@@ -592,8 +623,10 @@ mod tests {
         assert_eq!(table.insert_count(), 3);
         assert!(table.get_absolute(0).is_none()); // evicted
         assert!(table.get_absolute(2).is_some());
-        // Oversize entry clears table.
+        // RFC 9204 §3.2.2: an oversized insert does not evict what already fits.
         assert!(!table.insert(vec![b'x'; 200], vec![b'y'; 200]));
+        assert_eq!(table.insert_count(), 3);
+        assert!(table.get_absolute(2).is_some());
     }
 
     #[test]
@@ -722,5 +755,70 @@ mod tests {
         // relative 1 with insert_count 2 → absolute 0 → the FIRST insertion (:authority).
         let newest = decoder.table().get_absolute(2).map(|(n, _)| n.clone());
         assert_eq!(newest.as_deref(), Some(b":authority".as_slice()));
+    }
+
+    #[test]
+    fn set_capacity_exceeding_max_capacity_is_rejected() {
+        // RFC 9204 §4.3.1: capacity > SETTINGS_QPACK_MAX_TABLE_CAPACITY MUST error.
+        let mut dec = QpackDecoderDyn::new(220);
+        let instr = vec![0x3f, 0x81, 0x8d, 0x06]; // Set Dynamic Table Capacity = 100000
+        assert_eq!(
+            dec.apply_encoder_instructions(&instr),
+            Err(H3Error::Malformed)
+        );
+        assert_eq!(dec.table().insert_count(), 0);
+    }
+
+    #[test]
+    fn dynamic_reference_with_ric_zero_is_rejected() -> Result<(), H3Error> {
+        // RFC 9204 §4.5.1: every dynamic table reference must satisfy absolute < RIC.
+        let mut dec = QpackDecoderDyn::new(220);
+        drop(dec.apply_encoder_instructions(&[0xc0, 0x01, b'a'])?);
+        // RIC=0, S=0, DeltaBase=1 -> Base=1, Indexed Dynamic rel=0 (abs=0 >= RIC=0).
+        assert_eq!(
+            dec.decode_section(&[0x00, 0x01, 0x80]),
+            Err(H3Error::Malformed)
+        );
+        // Post-base indexed with RIC=0, Base=0, post-base=0 (abs=0 >= RIC=0).
+        assert_eq!(
+            dec.decode_section(&[0x00, 0x00, 0x10]),
+            Err(H3Error::Malformed)
+        );
+        // Dynamic literal name ref with RIC=0, Base=1, rel=0 (abs=0 >= RIC=0).
+        assert_eq!(
+            dec.decode_section(&[0x00, 0x01, 0x40, 0x01, b'v']),
+            Err(H3Error::Malformed)
+        );
+        // Post-base literal name ref with RIC=0, Base=0, post-base=0 (abs=0 >= RIC=0).
+        assert_eq!(
+            dec.decode_section(&[0x00, 0x00, 0x00, 0x01, b'v']),
+            Err(H3Error::Malformed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_entry_insert_returns_error_without_ack() {
+        // RFC 9204 §3.2.2: entry size > capacity is an encoder stream error.
+        // The failure must not ack and must not drop entries already accepted.
+        let mut dec = QpackDecoderDyn::new(64);
+        assert!(
+            dec.apply_encoder_instructions(&[0x41, b'a', 0x01, b'b'])
+                .is_ok()
+        );
+        assert_eq!(dec.table().insert_count(), 1);
+        let mut instr = vec![0x41, b'a', 100];
+        instr.extend(vec![b'z'; 100]);
+        assert_eq!(
+            dec.apply_encoder_instructions(&instr),
+            Err(H3Error::Malformed)
+        );
+        assert_eq!(dec.table().insert_count(), 1);
+        assert_eq!(
+            dec.table()
+                .get_absolute(0)
+                .map(|(n, v)| (n.as_slice(), v.as_slice())),
+            Some((b"a".as_slice(), b"b".as_slice()))
+        );
     }
 }

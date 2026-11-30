@@ -741,6 +741,14 @@ fn parse_chunk_size(line: &[u8]) -> Result<u64, Http1Error> {
     if line.len() > 8192 {
         return Err(Http1Error::InvalidChunkSize);
     }
+    // RFC 9112 §7.1.1: reject bare CR, LF, NUL, or other forbidden control
+    // bytes anywhere in the chunk-size line (including chunk extensions).
+    if line
+        .iter()
+        .any(|&b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F)
+    {
+        return Err(Http1Error::InvalidChunkSize);
+    }
     let size_end = line
         .iter()
         .position(|byte| *byte == b';')
@@ -788,6 +796,13 @@ pub fn response_body_framing(head: &ResponseHead) -> Result<BodyFraming, Http1Er
     if matches!(head.status, 100..=199 | 204 | 304) {
         return Ok(BodyFraming::None);
     }
+    let has_te = head.headers.contains("transfer-encoding");
+    let has_cl = head.headers.contains("content-length");
+    // RFC 9112 §6.3: a message containing both Transfer-Encoding and
+    // Content-Length is a request/response smuggling vector — reject it.
+    if has_te && has_cl {
+        return Err(Http1Error::ConflictingLength);
+    }
     let codings = head.headers.transfer_codings();
     if !codings.is_empty() {
         if codings.last().is_some_and(|coding| coding == "chunked") {
@@ -796,6 +811,9 @@ pub fn response_body_framing(head: &ResponseHead) -> Result<BodyFraming, Http1Er
             }
             return Err(Http1Error::InvalidTransferCoding);
         }
+        return Err(Http1Error::InvalidTransferCoding);
+    }
+    if has_te {
         return Err(Http1Error::InvalidTransferCoding);
     }
     if let Some(length) = head.headers.content_length()? {
@@ -1010,6 +1028,12 @@ pub fn read_response_from<R: Read>(
                     finished = true;
                     trailers = output.trailers;
                 }
+            }
+            // RFC 9112 §6.1: preserve any bytes read past the terminal chunk
+            // ahead of existing pending bytes for keep-alive / pipelining.
+            let trailing = decoder.take_trailing_bytes();
+            if !trailing.is_empty() {
+                reader.pending.splice(0..0, trailing);
             }
             Ok(Response {
                 head,
@@ -1295,5 +1319,48 @@ mod tests {
         // Legal CRLF-only heads still parse.
         let ok = parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         assert!(ok.is_ok_and(|o| o.is_some()));
+    }
+
+    #[test]
+    fn te_and_cl_simultaneously_rejected_per_rfc9112() -> Result<(), HeaderError> {
+        let mut headers = Headers::new();
+        headers.append_str("transfer-encoding", "chunked")?;
+        headers.append_str("content-length", "5")?;
+        let head = ResponseHead {
+            version: HttpVersion::Http11,
+            status: 200,
+            reason: "OK".to_owned(),
+            headers,
+        };
+        assert!(matches!(
+            response_body_framing(&head),
+            Err(Http1Error::ConflictingLength)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_extension_bare_cr_and_nul_rejected() {
+        let mut dec = ChunkedDecoder::new();
+        assert!(matches!(
+            dec.push(b"5;ext=\rsmug\r\nhello\r\n0\r\n\r\n", true),
+            Err(Http1Error::InvalidChunkSize)
+        ));
+        let mut dec2 = ChunkedDecoder::new();
+        assert!(matches!(
+            dec2.push(b"5;ext=\0bad\r\nhello\r\n0\r\n\r\n", true),
+            Err(Http1Error::InvalidChunkSize)
+        ));
+    }
+
+    #[test]
+    fn chunked_keep_alive_preserves_pipelined_second_response() -> Result<(), Http1Error> {
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
+        let mut reader = Http1Reader::new(io::Cursor::new(wire.as_slice()));
+        let r1 = read_response_from(&mut reader, "GET", 1024)?;
+        let r2 = read_response_from(&mut reader, "GET", 1024)?;
+        assert_eq!(r1.body, b"hello");
+        assert_eq!(r2.body, b"hi");
+        Ok(())
     }
 }

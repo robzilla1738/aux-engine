@@ -218,6 +218,9 @@ struct StreamInfo {
     state: StreamState,
     local_window: i32,
     remote_window: i32,
+    /// Whether non-informational initial headers have been received from the peer.
+    /// Any subsequent HEADERS frame on this stream must be trailers (RFC 9113 §8.1).
+    received_final_headers: bool,
 }
 
 impl StreamInfo {
@@ -226,6 +229,7 @@ impl StreamInfo {
             state: StreamState::Idle,
             local_window: initial,
             remote_window: initial,
+            received_final_headers: false,
         }
     }
 }
@@ -485,6 +489,7 @@ impl H2Connection {
         stream.state = match (stream.state, end_stream) {
             (StreamState::Idle | StreamState::Open, true) => StreamState::HalfClosedLocal,
             (StreamState::Idle | StreamState::Open, false) => StreamState::Open,
+            (StreamState::HalfClosedRemote, true) => StreamState::Closed,
             (state, _) => state,
         };
         Ok(())
@@ -533,7 +538,10 @@ impl H2Connection {
         stream.remote_window -= len;
         self.connection_remote_window -= len;
         if end_stream {
-            stream.state = StreamState::HalfClosedLocal;
+            stream.state = match stream.state {
+                StreamState::HalfClosedRemote => StreamState::Closed,
+                _ => StreamState::HalfClosedLocal,
+            };
         }
         // RFC 9113 §6.1 + §4.2: DATA payloads are chunked to the peer's
         // SETTINGS_MAX_FRAME_SIZE. Previously one frame carried the entire write,
@@ -616,6 +624,13 @@ impl H2Connection {
             FRAME_CONTINUATION => self.process_continuation(&frame, events),
             FRAME_DATA => self.process_data(&frame, events),
             FRAME_RST_STREAM => {
+                // RFC 9113 §5.1 / §6.4: RST_STREAM transitions the stream to Closed so
+                // any subsequent DATA or HEADERS on the reset stream is rejected.
+                let stream = self
+                    .streams
+                    .entry(frame.stream_id)
+                    .or_insert_with(|| StreamInfo::new(DEFAULT_INITIAL_WINDOW_SIZE));
+                stream.state = StreamState::Closed;
                 events.push(H2Event::StreamReset {
                     stream_id: frame.stream_id,
                     error_code: read_u32(&frame.payload, 0)?,
@@ -722,13 +737,20 @@ impl H2Connection {
             }
             payload = payload.get(5..).ok_or(H2Error::InvalidPriority)?;
         }
+        let trailers = self
+            .streams
+            .get(&frame.stream_id)
+            .is_some_and(|s| s.received_final_headers);
         if end_headers {
-            self.finish_header_block(frame.stream_id, payload, end_stream, false, events)
+            self.finish_header_block(frame.stream_id, payload, end_stream, trailers, events)
         } else {
+            // RFC 9113 §4.2: the only size bound is SETTINGS_MAX_FRAME_SIZE,
+            // enforced when the frame is decoded. Accumulated header blocks are
+            // not feature-capped — a legal block may span many max-size frames.
             self.partial = Some(PartialHeaders {
                 stream_id: frame.stream_id,
                 end_stream,
-                trailers: false,
+                trailers,
                 fragments: payload.to_vec(),
             });
             Ok(())
@@ -769,6 +791,20 @@ impl H2Connection {
         trailers: bool,
         events: &mut Vec<H2Event>,
     ) -> Result<(), H2Error> {
+        // RFC 9113 §5.1: HEADERS on a Closed or HalfClosedRemote stream is a
+        // stream-closed protocol error.
+        if self.streams.get(&stream_id).is_some_and(|existing| {
+            matches!(
+                existing.state,
+                StreamState::Closed | StreamState::HalfClosedRemote
+            )
+        }) {
+            return Err(H2Error::StreamClosed);
+        }
+        // RFC 9113 §8.1: a trailer header block MUST carry END_STREAM.
+        if trailers && !end_stream {
+            return Err(H2Error::InvalidHeaderBlock);
+        }
         let mut fields = self.hpack_decoder.decode(block).map_err(|err| match err {
             HpackError::InvalidIndex
             | HpackError::InvalidHuffman
@@ -792,13 +828,21 @@ impl H2Connection {
                 return Err(H2Error::InvalidStreamParity);
             }
         }
+        let is_informational = !trailers
+            && self.receive_header_kind() == HeaderKind::Response
+            && field_value(&fields, b":status").is_some_and(|s| s.first() == Some(&b'1'));
         let stream = self
             .streams
             .entry(stream_id)
             .or_insert_with(|| StreamInfo::new(DEFAULT_INITIAL_WINDOW_SIZE));
+        if !trailers && !is_informational {
+            stream.received_final_headers = true;
+        }
         stream.state = match (stream.state, end_stream) {
             (StreamState::Idle | StreamState::Open, true) => StreamState::HalfClosedRemote,
             (StreamState::Idle | StreamState::Open, false) => StreamState::Open,
+            (StreamState::HalfClosedLocal, true) => StreamState::Closed,
+            (StreamState::HalfClosedLocal, false) => StreamState::HalfClosedLocal,
             (state, _) => state,
         };
         events.push(H2Event::Headers {
@@ -848,7 +892,10 @@ impl H2Connection {
         stream.local_window -= accounted_len;
         let end_stream = frame.flags & 1 != 0;
         if end_stream {
-            stream.state = StreamState::HalfClosedRemote;
+            stream.state = match stream.state {
+                StreamState::HalfClosedLocal => StreamState::Closed,
+                _ => StreamState::HalfClosedRemote,
+            };
         }
         // Flow-control credit is deliberately NOT restored here: windows shrink until
         // the application consumes bytes and calls `release_incoming_data`. Anything
@@ -959,6 +1006,19 @@ fn field_value<'a>(fields: &'a [HpackField], name: &[u8]) -> Option<&'a [u8]> {
         .map(|f| f.value.as_slice())
 }
 
+/// RFC 9113 §8.2.1 field value character validation: forbids NUL, CR, LF,
+/// other C0 controls except HTAB, DEL, and leading/trailing SP or HTAB.
+fn is_valid_h2_field_value(value: &[u8]) -> bool {
+    if value.first().is_some_and(|&b| b == b' ' || b == b'\t')
+        || value.last().is_some_and(|&b| b == b' ' || b == b'\t')
+    {
+        return false;
+    }
+    value
+        .iter()
+        .all(|&b| b == 0x09 || matches!(b, 0x20..=0x7E | 0x80..=0xFF))
+}
+
 fn validate_h2_headers(
     fields: &mut [HpackField],
     trailers: bool,
@@ -967,8 +1027,14 @@ fn validate_h2_headers(
     let mut regular = false;
     let mut seen = std::collections::HashSet::new();
     for field in fields.iter() {
+        if field.name.is_empty() {
+            return Err(H2Error::InvalidHeaderBlock);
+        }
         if field.name.iter().any(u8::is_ascii_uppercase) {
             return Err(H2Error::UppercaseHeaderName);
+        }
+        if !is_valid_h2_field_value(&field.value) {
+            return Err(H2Error::InvalidHeaderBlock);
         }
         if matches!(
             field.name.as_slice(),
@@ -997,6 +1063,11 @@ fn validate_h2_headers(
                 return Err(H2Error::InvalidPseudoHeader);
             }
         } else {
+            // RFC 9113 §8.2.1: regular field names must be RFC 9110 lowercase tokens
+            // (no CR, LF, NUL, spaces, colons, or non-tchar bytes).
+            if !field.name.iter().copied().all(crate::headers::is_tchar) {
+                return Err(H2Error::InvalidHeaderBlock);
+            }
             regular = true;
         }
     }
@@ -1659,6 +1730,111 @@ mod tests {
             matches!(result, Err(H2Error::StreamClosed)),
             "got {result:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_crlf_nul_invalid_names_and_leading_trailing_ws_in_headers() -> Result<(), H2Error> {
+        // RFC 9113 §8.2.1: CRLF/NUL/leading-trailing whitespace in values and
+        // non-token characters in names must be rejected.
+        let bad_cases: Vec<(&[u8], &[u8])> = vec![
+            (b"x-evil", b"ok\r\nSet-Cookie: smuggled=1"),
+            (b"x-nul", b"abc\0def"),
+            (b"x-lead", b" leading"),
+            (b"x-trail", b"trailing "),
+            (b"bad name\r\n", b"v"),
+            (b"bad space", b"v"),
+            (b"X-Upper", b"v"),
+        ];
+        for (name, value) in bad_cases {
+            let mut server = server_after_preface()?;
+            let mut fields = request_headers("GET", "https", "example.com", "/", None);
+            fields.push(HpackField::new(name.to_vec(), value.to_vec()));
+            let res = server.receive(&headers_frame(1, &fields).serialize());
+            assert!(
+                res.is_err(),
+                "header ({name:?}, {value:?}) must be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rst_stream_closes_stream_and_rejects_subsequent_data_and_headers() -> Result<(), H2Error> {
+        let mut server = server_after_preface()?;
+        let fields = request_headers("POST", "https", "example.com", "/upload", None);
+        drop(server.receive(&headers_frame(1, &fields).serialize())?);
+        let rst = H2Frame::new(FRAME_RST_STREAM, 0, 1, 0u32.to_be_bytes().to_vec())?;
+        drop(server.receive(&rst.serialize())?);
+        let data = H2Frame::new(FRAME_DATA, 0x1, 1, b"after-rst".to_vec())?;
+        assert!(matches!(
+            server.receive(&data.serialize()),
+            Err(H2Error::StreamClosed)
+        ));
+        assert!(matches!(
+            server.receive(&headers_frame(1, &fields).serialize()),
+            Err(H2Error::StreamClosed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn valid_response_trailers_accepted_and_second_headers_after_end_stream_rejected()
+    -> Result<(), H2Error> {
+        // Valid response trailers on a client-initiated stream.
+        let mut client = H2Connection::new(H2Role::Client);
+        drop(client.take_output());
+        let sid = client.start_stream(
+            request_headers("GET", "https", "example.com", "/grpc", None),
+            true,
+        )?;
+        drop(client.take_output());
+        let mut enc = HpackEncoder::new(4096);
+        let mut wire = H2Frame::new(FRAME_SETTINGS, 0, 0, vec![])?.serialize();
+        let resp_hdrs = vec![HpackField::new(b":status".to_vec(), b"200".to_vec())];
+        wire.extend(H2Frame::new(FRAME_HEADERS, 0x4, sid, enc.encode(&resp_hdrs))?.serialize());
+        wire.extend(H2Frame::new(FRAME_DATA, 0x0, sid, b"payload".to_vec())?.serialize());
+        let trailers = vec![HpackField::new(b"grpc-status".to_vec(), b"0".to_vec())];
+        wire.extend(H2Frame::new(FRAME_HEADERS, 0x5, sid, enc.encode(&trailers))?.serialize());
+        let events = client.receive(&wire)?;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            H2Event::Headers {
+                stream_id,
+                end_stream: true,
+                trailers: true,
+                ..
+            } if *stream_id == sid
+        )));
+
+        // Second HEADERS after END_STREAM on server stream -> StreamClosed.
+        let mut server = server_after_preface()?;
+        let req = request_headers("GET", "https", "example.com", "/", None);
+        let mut f1 = headers_frame(1, &req);
+        f1.flags |= 0x1;
+        drop(server.receive(&f1.serialize())?);
+        assert!(matches!(
+            server.receive(&f1.serialize()),
+            Err(H2Error::StreamClosed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_size_bound_is_frame_malformation_not_a_block_cap() -> Result<(), H2Error> {
+        // RFC 9113 §4.2: a frame longer than SETTINGS_MAX_FRAME_SIZE is
+        // FRAME_SIZE_ERROR. A header block assembled from many in-limit
+        // CONTINUATION frames is legal and must not be feature-capped.
+        let mut server = server_after_preface()?;
+        let start = H2Frame::new(FRAME_HEADERS, 0x0, 1, vec![0x82; 16_384])?;
+        drop(server.receive(&start.serialize())?);
+        for _ in 0..16 {
+            let cont = H2Frame::new(FRAME_CONTINUATION, 0x0, 1, vec![0x82; 16_384])?;
+            server.receive(&cont.serialize())?;
+        }
+        // Length 16385 (0x004001) exceeds the default 16384 maximum.
+        let over = [0x00, 0x40, 0x01, FRAME_CONTINUATION, 0x00, 0, 0, 0, 1];
+        assert_eq!(server.receive(&over), Err(H2Error::FrameTooLarge));
         Ok(())
     }
 }

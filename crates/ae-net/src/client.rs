@@ -265,13 +265,34 @@ impl HttpClient {
         loop {
             let response = self.fetch_once(&current)?;
             if is_redirect(response.status)
-                && redirects < self.max_redirects
                 && let Some(location) = response.headers.get("location").and_then(|v| v.as_str())
             {
+                if redirects >= self.max_redirects {
+                    return Err(ClientError::RedirectLimit);
+                }
                 let base =
                     Url::parse(&current.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
                 let next = Url::parse_with_base(location, Some(&base))
                     .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+                // Fetch §4.4 HTTP-redirect fetch: cross-origin redirects must strip
+                // sensitive credential headers and update same-site-for-cookies.
+                if base.origin() != next.origin() {
+                    if let Ok(name) = crate::headers::HeaderName::new("authorization") {
+                        current.headers.remove(&name);
+                    }
+                    if let Ok(name) = crate::headers::HeaderName::new("proxy-authorization") {
+                        current.headers.remove(&name);
+                    }
+                    if let Ok(name) = crate::headers::HeaderName::new("cookie") {
+                        current.headers.remove(&name);
+                    }
+                    let next_same_site = next.scheme() == current.partition.top_level_site.scheme()
+                        && ae_url::registrable_domain_str(&next.hostname())
+                            == ae_url::registrable_domain_str(
+                                current.partition.top_level_site.host(),
+                            );
+                    current.same_site_for_cookies = current.same_site_for_cookies && next_same_site;
+                }
                 redirects += 1;
                 current.url = next.serialize(true);
                 if response.status == 303
@@ -370,14 +391,23 @@ impl HttpClient {
         {
             let _ = self.hsts.process_header(&host, hsts_value, now);
         }
-        let request_cc = request
-            .headers
-            .get("cache-control")
-            .and_then(|v| v.as_str());
+        let request_cc_combined: Option<String> = {
+            let vals: Vec<&str> = request
+                .headers
+                .get_all("cache-control")
+                .into_iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            if vals.is_empty() {
+                None
+            } else {
+                Some(vals.join(", "))
+            }
+        };
         if is_storable(
             &request.method,
             response.status,
-            request_cc,
+            request_cc_combined.as_deref(),
             &response.headers,
         ) {
             let lifetime = freshness_lifetime(&response.headers, response.status, now);
@@ -425,6 +455,7 @@ impl HttpClient {
             self.cache
                 .invalidate(&request.partition, &url.serialize(true));
         }
+        response.url = url.serialize(true);
         response.protocol = protocol;
         response.from_cache = false;
         if let Some(conn) = pooled {
@@ -440,6 +471,9 @@ impl HttpClient {
         target: &str,
         secure: bool,
     ) -> Option<String> {
+        if !request.include_credentials {
+            return None;
+        }
         let partition_key = format!(
             "{}://{}",
             request.partition.top_level_site.scheme(),
@@ -475,6 +509,9 @@ impl HttpClient {
         secure: bool,
         headers: &Headers,
     ) {
+        if !request.include_credentials {
+            return;
+        }
         let now = now_unix();
         let partition_key = format!(
             "{}://{}",
@@ -540,7 +577,9 @@ impl HttpClient {
                     Ok((response, transport)) => Ok((
                         response,
                         NegotiatedProtocol::Http11,
-                        Some(PooledConnection(PooledConnectionInner::H1 { transport })),
+                        transport.map(|transport| {
+                            PooledConnection(PooledConnectionInner::H1 { transport })
+                        }),
                     )),
                     Err(err) => Err(err),
                 }
@@ -580,7 +619,9 @@ impl HttpClient {
                             Ok((response, transport)) => Ok((
                                 response,
                                 NegotiatedProtocol::Http11,
-                                Some(PooledConnection(PooledConnectionInner::H1 { transport })),
+                                transport.map(|transport| {
+                                    PooledConnection(PooledConnectionInner::H1 { transport })
+                                }),
                             )),
                             Err(err) => Err(err),
                         }
@@ -633,7 +674,7 @@ impl HttpClient {
         target: &str,
         request: &FetchRequest,
         cookie_header: Option<&str>,
-    ) -> Result<(FetchResponse, Transport), ClientError> {
+    ) -> Result<(FetchResponse, Option<Transport>), ClientError> {
         let mut headers = Headers::new();
         drop(headers.append_str("host", host));
         drop(headers.append_str("user-agent", &self.user_agent.ua_string));
@@ -646,6 +687,11 @@ impl HttpClient {
             drop(headers.append_str("content-length", &request.body.len().to_string()));
         }
         for (name, value) in request.headers.iter() {
+            // Fetch credentials flag unset: Cookie is generated only by the jar.
+            // A caller-supplied Cookie header must not be forwarded either.
+            if !request.include_credentials && name.as_str() == "cookie" {
+                continue;
+            }
             if let Some(v) = value.as_str() {
                 drop(headers.append_str(&name.to_string(), v));
             }
@@ -671,6 +717,24 @@ impl HttpClient {
             crate::http1::read_response(&mut transport_read, &request.method, 64 * 1024 * 1024)
                 .map_err(ClientError::Http1)?;
         let transport = transport_read.transport;
+        // RFC 9112 §9.3: do NOT re-pool a connection after `Connection: close`,
+        // HTTP/1.0 without `Connection: keep-alive`, or close-delimited body.
+        let framing = if request.method.eq_ignore_ascii_case("head") {
+            crate::http1::BodyFraming::None
+        } else {
+            crate::http1::response_body_framing(&response.head)
+                .unwrap_or(crate::http1::BodyFraming::CloseDelimited)
+        };
+        let keep_alive = framing != crate::http1::BodyFraming::CloseDelimited
+            && match response.head.version {
+                crate::http1::HttpVersion::Http11 => {
+                    !response.head.headers.contains_token("connection", "close")
+                }
+                crate::http1::HttpVersion::Http10 => response
+                    .head
+                    .headers
+                    .contains_token("connection", "keep-alive"),
+            };
         Ok((
             FetchResponse {
                 url: String::new(),
@@ -680,7 +744,7 @@ impl HttpClient {
                 protocol: NegotiatedProtocol::Http11,
                 from_cache: false,
             },
-            transport,
+            if keep_alive { Some(transport) } else { None },
         ))
     }
 
@@ -950,6 +1014,164 @@ mod tests {
         // Cache expiry is keyed per partition; cookie jar stored sid=xyz.
         assert!(!client.cookies.is_empty());
         drop(server);
+        Ok(())
+    }
+
+    #[test]
+    fn include_credentials_false_never_sends_or_stores_cookies() -> TestResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || -> TestResult<bool> {
+            let (mut sock, _) = listener.accept()?;
+            let mut reader = crate::http1::Http1Reader::new(sock.try_clone()?);
+            let _ = reader.read_request_head()?;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nSet-Cookie: secret=1; Path=/\r\nContent-Length: 2\r\n\r\nok",
+            )?;
+            sock.flush()?;
+
+            let head2 = reader.read_request_head()?;
+            let saw_cookie = head2.headers.get("cookie").is_some();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?;
+            sock.flush()?;
+            Ok(saw_cookie)
+        });
+
+        let mut client = client()?;
+        let url = format!("http://{addr}/");
+        let p = partition()?;
+        let mut req1 = FetchRequest::get(&url, p.clone());
+        req1.include_credentials = false;
+        let _ = client.fetch(&req1)?;
+        assert!(
+            client.cookies.is_empty(),
+            "Set-Cookie must not be stored when include_credentials is false"
+        );
+
+        // Even if a cookie already exists in the jar, include_credentials=false must not send it.
+        let pre = parse_set_cookie("pre=yes; Path=/", "127.0.0.1", "/", false, now_unix())?;
+        client.cookies.store(pre, None, now_unix(), false);
+        let mut req2 = FetchRequest::get(&url, p);
+        req2.include_credentials = false;
+        req2.headers.append_str("cookie", "explicit=1")?;
+        let _ = client.fetch(&req2)?;
+        let saw_cookie = server
+            .join()
+            .map_err(|_| std::io::Error::other("server panicked"))??;
+        assert!(
+            !saw_cookie,
+            "Cookie header must not be sent when include_credentials is false"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn connection_close_is_not_repooled() -> TestResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || -> TestResult<()> {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept()?;
+                let mut reader = crate::http1::Http1Reader::new(sock.try_clone()?);
+                let _ = reader.read_request_head()?;
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )?;
+                sock.flush()?;
+            }
+            Ok(())
+        });
+
+        let mut client = client()?;
+        let url = format!("http://{addr}/close");
+        let p = partition()?;
+        let r1 = client.fetch(&FetchRequest::get(&url, p.clone()))?;
+        assert_eq!(r1.status, 200);
+        assert_eq!(client.pool.idle_len(), 0);
+        let r2 = client.fetch(&FetchRequest::get(&url, p))?;
+        assert_eq!(r2.status, 200);
+        server
+            .join()
+            .map_err(|_| std::io::Error::other("server panicked"))??;
+        Ok(())
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_credentials_and_enforces_limit() -> TestResult<()> {
+        let l1 = TcpListener::bind("127.0.0.1:0")?;
+        let a1 = l1.local_addr()?;
+        let l2 = TcpListener::bind("127.0.0.1:0")?;
+        let a2 = l2.local_addr()?;
+
+        let s1 = thread::spawn(move || -> TestResult<()> {
+            let (mut sock, _) = l1.accept()?;
+            let mut reader = crate::http1::Http1Reader::new(sock.try_clone()?);
+            let _ = reader.read_request_head()?;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{a2}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes())?;
+            sock.flush()?;
+            Ok(())
+        });
+        let s2 = thread::spawn(move || -> TestResult<(bool, bool, bool)> {
+            let (mut sock, _) = l2.accept()?;
+            let mut reader = crate::http1::Http1Reader::new(sock.try_clone()?);
+            let head = reader.read_request_head()?;
+            let saw_auth = head.headers.get("authorization").is_some();
+            let saw_proxy_auth = head.headers.get("proxy-authorization").is_some();
+            let saw_cookie = head.headers.get("cookie").is_some();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?;
+            sock.flush()?;
+            Ok((saw_auth, saw_proxy_auth, saw_cookie))
+        });
+
+        let mut http = client()?;
+        let mut req = FetchRequest::get(&format!("http://{a1}/start"), partition()?);
+        req.headers
+            .append_str("authorization", "Bearer top-secret")?;
+        req.headers
+            .append_str("proxy-authorization", "Basic c2VjcmV0")?;
+        req.headers.append_str("cookie", "explicit=1")?;
+        let resp = http.fetch(&req)?;
+        assert_eq!(resp.status, 200);
+        s1.join()
+            .map_err(|_| std::io::Error::other("s1 panicked"))??;
+        let (saw_auth, saw_proxy_auth, saw_cookie) = s2
+            .join()
+            .map_err(|_| std::io::Error::other("s2 panicked"))??;
+        assert!(!saw_auth, "Authorization must be stripped cross-origin");
+        assert!(
+            !saw_proxy_auth,
+            "Proxy-Authorization must be stripped cross-origin"
+        );
+        assert!(!saw_cookie, "Cookie must be stripped cross-origin");
+
+        // Exceeding max_redirects must return Err(ClientError::RedirectLimit).
+        let l3 = TcpListener::bind("127.0.0.1:0")?;
+        let a3 = l3.local_addr()?;
+        let s3 = thread::spawn(move || -> TestResult<()> {
+            for _ in 0..2 {
+                let (mut sock, _) = l3.accept()?;
+                let mut reader = crate::http1::Http1Reader::new(sock.try_clone()?);
+                let _ = reader.read_request_head()?;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{a3}/loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                sock.write_all(resp.as_bytes())?;
+                sock.flush()?;
+            }
+            Ok(())
+        });
+        let mut limited = client()?;
+        limited.max_redirects = 1;
+        let res = limited.fetch(&FetchRequest::get(
+            &format!("http://{a3}/loop"),
+            partition()?,
+        ));
+        assert!(matches!(res, Err(ClientError::RedirectLimit)));
+        s3.join()
+            .map_err(|_| std::io::Error::other("s3 panicked"))??;
         Ok(())
     }
 }

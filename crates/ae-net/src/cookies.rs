@@ -56,6 +56,11 @@ pub enum CookieError {
     DomainMismatch,
     /// `Secure` required for `SameSite=None`. Spec: RFC 6265bis §4.1.3.2.
     NoneRequiresSecure,
+    /// `Secure` and secure scheme required for `Partitioned` (CHIPS).
+    PartitionedRequiresSecure,
+    /// Cookie prefix (`__Secure-` or `__Host-`) invariants violated.
+    /// Spec: RFC 6265bis §4.1.3.1–§4.1.3.2.
+    PrefixViolation,
     /// Cookie exceeds implementation limits.
     TooLarge,
     /// Domain attribute names a public suffix (RFC 6265bis §5.6).
@@ -68,12 +73,22 @@ impl fmt::Display for CookieError {
             Self::InvalidCharacters => f.write_str("invalid characters in cookie"),
             Self::DomainMismatch => f.write_str("cookie domain mismatch"),
             Self::NoneRequiresSecure => f.write_str("SameSite=None requires Secure"),
+            Self::PartitionedRequiresSecure => f.write_str("Partitioned requires Secure"),
+            Self::PrefixViolation => f.write_str("cookie prefix requirements violated"),
             Self::TooLarge => f.write_str("cookie too large"),
             Self::PublicSuffixDomain => f.write_str("cookie domain is a public suffix"),
         }
     }
 }
 impl std::error::Error for CookieError {}
+
+fn is_ip_literal(host: &str) -> bool {
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    stripped.parse::<std::net::IpAddr>().is_ok()
+}
 
 fn valid_cookie_octet(byte: u8) -> bool {
     matches!(byte, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E)
@@ -132,6 +147,7 @@ pub fn parse_set_cookie(
     let mut domain = request_host.to_ascii_lowercase();
     let mut host_only = true;
     let mut path = default_path(request_path);
+    let mut has_path_attr = false;
     let mut secure = false;
     let mut http_only = false;
     let mut same_site = SameSite::Lax;
@@ -152,7 +168,12 @@ pub fn parse_set_cookie(
             "domain" => {
                 let candidate = attr_value.trim_start_matches('.').to_ascii_lowercase();
                 let request = request_host.to_ascii_lowercase();
-                if !(request == candidate || request.ends_with(&format!(".{candidate}"))) {
+                // RFC 6265bis §5.1.3 / §5.6: IPv4 and IPv6 literals cannot use
+                // Domain attributes (especially suffix matching like 127.0.0.1 -> 0.1).
+                if candidate.is_empty()
+                    || is_ip_literal(&request)
+                    || !domain_matches(&request, &candidate)
+                {
                     return Err(CookieError::DomainMismatch);
                 }
                 domain = candidate;
@@ -161,6 +182,7 @@ pub fn parse_set_cookie(
             "path" => {
                 if attr_value.starts_with('/') {
                     attr_value.clone_into(&mut path);
+                    has_path_attr = true;
                 }
             }
             "secure" => secure = true,
@@ -213,6 +235,20 @@ pub fn parse_set_cookie(
     if same_site == SameSite::None && !secure {
         return Err(CookieError::NoneRequiresSecure);
     }
+    // CHIPS: Partitioned cookies MUST have Secure and arrive over a secure scheme.
+    if partitioned && !(secure && secure_scheme) {
+        return Err(CookieError::PartitionedRequiresSecure);
+    }
+    // RFC 6265bis §4.1.3: `__Secure-` and `__Host-` are case-sensitive. A
+    // different case is an ordinary name and must not be rejected or rewritten.
+    if name.starts_with("__Secure-") && !(secure && secure_scheme) {
+        return Err(CookieError::PrefixViolation);
+    }
+    if name.starts_with("__Host-")
+        && !(secure && secure_scheme && host_only && has_path_attr && path == "/")
+    {
+        return Err(CookieError::PrefixViolation);
+    }
     Ok(Cookie {
         name,
         value,
@@ -248,8 +284,7 @@ pub fn default_path(request_path: &str) -> String {
 /// Domain-match algorithm. Spec: RFC 6265bis §5.1.3.
 #[must_use]
 pub fn domain_matches(host: &str, domain: &str) -> bool {
-    host == domain
-        || (host.ends_with(&format!(".{domain}")) && host.parse::<std::net::IpAddr>().is_err())
+    host == domain || (host.ends_with(&format!(".{domain}")) && !is_ip_literal(host))
 }
 
 /// Path-match algorithm. Spec: RFC 6265bis §5.1.4.
@@ -331,23 +366,32 @@ impl CookieStore {
         if cookie.partition_key.is_some() {
             cookie.partition_key = partition;
         }
+        // RFC 6265bis §5.7 (storage model): enforce secure-cookie protection
+        // BEFORE checking expiry/deletion! An insecure channel MUST NEVER delete,
+        // overwrite, or shadow an existing Secure cookie (including via
+        // Max-Age=0 / past Expires tombstones or from an insecure subdomain).
+        if !from_secure_scheme {
+            let key = Self::key_for(&cookie);
+            let exact_secure = self
+                .cookies
+                .get(&key)
+                .is_some_and(|existing| existing.secure);
+            let shadows_secure = self.cookies.values().any(|existing| {
+                existing.secure
+                    && existing.name == cookie.name
+                    && existing.partition_key == cookie.partition_key
+                    && (domain_matches(&cookie.domain, &existing.domain)
+                        || domain_matches(&existing.domain, &cookie.domain))
+                    && (path_matches(&cookie.path, &existing.path)
+                        || path_matches(&existing.path, &cookie.path))
+            });
+            if cookie.secure || exact_secure || shadows_secure {
+                return;
+            }
+        }
         if !cookie.session && cookie.expires_unix <= i64::try_from(now_unix).unwrap_or(0) {
             self.remove(&cookie);
             return;
-        }
-        // RFC 6265bis §5.6 storage step: an insecure channel must never overlay
-        // (replace or shadow) an existing SECURE cookie with the same
-        // name/domain/path — otherwise a network attacker with any cleartext
-        // subdomain response could overwrite session cookies planted over TLS.
-        if !cookie.secure && !from_secure_scheme {
-            let key = Self::key_for(&cookie);
-            if self
-                .cookies
-                .get(&key)
-                .is_some_and(|existing| existing.secure)
-            {
-                return;
-            }
         }
         let key = Self::key_for(&cookie);
         self.cookies.insert(key, cookie);
@@ -834,5 +878,191 @@ mod tests {
             count >= 45,
             "eviction must not destroy within-limit cookies, got {count}"
         );
+    }
+
+    #[test]
+    fn cleartext_max_age_zero_cannot_evict_or_fixate_secure_cookie() -> Result<(), CookieError> {
+        // RFC 6265bis §5.7: 2-step cleartext Max-Age=0 tombstone + fixation
+        // bypass MUST fail — secure cookie must remain intact.
+        let mut store = CookieStore::default();
+        let secure_cookie = parse_set_cookie(
+            "sess=victim_secret; Secure; Path=/",
+            "example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        store.store(secure_cookie, None, 1000, true);
+
+        let tombstone = parse_set_cookie(
+            "sess=dead; Max-Age=0; Path=/",
+            "example.com",
+            "/",
+            false,
+            1001,
+        )?;
+        store.store(tombstone, None, 1001, false);
+
+        let evil = parse_set_cookie("sess=attacker; Path=/", "example.com", "/", false, 1002)?;
+        store.store(evil, None, 1002, false);
+
+        let req = CookieRequest {
+            host: "example.com",
+            path: "/",
+            secure_scheme: true,
+            same_site_for_cookies: true,
+            is_top_level_navigation: true,
+            safe_method: true,
+            partition: None,
+            has_storage_access: false,
+            now_unix: 1003,
+        };
+        let found = store.cookies_for(&req);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found.first().map(|c| c.value.as_str()),
+            Some("victim_secret")
+        );
+        assert!(found.first().is_some_and(|c| c.secure));
+
+        // Subdomain cleartext Max-Age=0 tombstone targeting parent Domain=example.com
+        let parent_sec = parse_set_cookie(
+            "auth=topsecret; Domain=example.com; Secure; Path=/",
+            "app.example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        store.store(parent_sec, None, 1000, true);
+        let sub_tombstone = parse_set_cookie(
+            "auth=x; Domain=example.com; Max-Age=0; Path=/",
+            "insecure.example.com",
+            "/",
+            false,
+            1001,
+        )?;
+        store.store(sub_tombstone, None, 1001, false);
+        let req_sub = CookieRequest {
+            host: "app.example.com",
+            path: "/",
+            secure_scheme: true,
+            same_site_for_cookies: true,
+            is_top_level_navigation: true,
+            safe_method: true,
+            partition: None,
+            has_storage_access: false,
+            now_unix: 1002,
+        };
+        let found_sub = store.cookies_for(&req_sub);
+        assert_eq!(found_sub.len(), 1);
+        assert_eq!(
+            found_sub.first().map(|c| c.value.as_str()),
+            Some("topsecret")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ip_literal_domain_chips_and_cookie_prefixes_enforced() {
+        // IPv4 and IPv6 literals must reject Domain= attributes.
+        assert_eq!(
+            parse_set_cookie("a=1; Domain=0.1", "127.0.0.1", "/", true, 1000),
+            Err(CookieError::DomainMismatch)
+        );
+        assert_eq!(
+            parse_set_cookie("a=1; Domain=::1", "[::1]", "/", true, 1000),
+            Err(CookieError::DomainMismatch)
+        );
+
+        // CHIPS: Partitioned requires Secure + secure scheme.
+        assert_eq!(
+            parse_set_cookie("p=1; Partitioned", "example.com", "/", false, 1000),
+            Err(CookieError::PartitionedRequiresSecure)
+        );
+        assert_eq!(
+            parse_set_cookie("p=1; Partitioned", "example.com", "/", true, 1000),
+            Err(CookieError::PartitionedRequiresSecure)
+        );
+        assert!(
+            parse_set_cookie("p=1; Partitioned; Secure", "example.com", "/", true, 1000).is_ok()
+        );
+
+        // __Secure- requires Secure + secure scheme.
+        assert_eq!(
+            parse_set_cookie("__Secure-sid=evil", "example.com", "/", false, 1000),
+            Err(CookieError::PrefixViolation)
+        );
+        assert_eq!(
+            parse_set_cookie("__Secure-sid=evil", "example.com", "/", true, 1000),
+            Err(CookieError::PrefixViolation)
+        );
+        assert!(
+            parse_set_cookie("__Secure-sid=ok; Secure", "example.com", "/", true, 1000).is_ok()
+        );
+
+        // __Host- requires Secure + secure scheme + no Domain + Path=/.
+        assert_eq!(
+            parse_set_cookie(
+                "__Host-sid=evil; Domain=example.com; Path=/sub",
+                "example.com",
+                "/",
+                false,
+                1000
+            ),
+            Err(CookieError::PrefixViolation)
+        );
+        assert_eq!(
+            parse_set_cookie(
+                "__Host-sid=evil; Secure; Domain=example.com; Path=/",
+                "example.com",
+                "/",
+                true,
+                1000
+            ),
+            Err(CookieError::PrefixViolation)
+        );
+        assert_eq!(
+            parse_set_cookie(
+                "__Host-sid=evil; Secure; Path=/sub",
+                "example.com",
+                "/",
+                true,
+                1000
+            ),
+            Err(CookieError::PrefixViolation)
+        );
+        assert_eq!(
+            parse_set_cookie("__Host-sid=evil; Secure", "example.com", "/", true, 1000),
+            Err(CookieError::PrefixViolation)
+        );
+        assert!(
+            parse_set_cookie(
+                "__Host-sid=ok; Secure; Path=/",
+                "example.com",
+                "/",
+                true,
+                1000
+            )
+            .is_ok()
+        );
+        // RFC 6265bis §4.1.3: the prefix match is case-sensitive.
+        assert!(parse_set_cookie("__secure-sid=ok", "example.com", "/", true, 1000).is_ok());
+        assert!(parse_set_cookie("__host-sid=ok", "example.com", "/", true, 1000).is_ok());
+    }
+
+    #[test]
+    fn over_limit_cookie_is_rejected_not_truncated() {
+        // RFC 6265bis §6.1: an over-limit cookie-octet sequence is refused whole.
+        // Truncating it would change the value the server stored.
+        let too_big = format!("n={}", "v".repeat(4096));
+        assert_eq!(
+            parse_set_cookie(&too_big, "example.com", "/", true, 1000),
+            Err(CookieError::TooLarge)
+        );
+        let exact = format!("n={}", "v".repeat(4095));
+        let cookie = parse_set_cookie(&exact, "example.com", "/", true, 1000)
+            .unwrap_or_else(|_| unreachable!("4096 octets is the required minimum"));
+        assert_eq!(cookie.value.len(), 4095);
+        assert!(cookie.value.chars().all(|ch| ch == 'v'));
     }
 }

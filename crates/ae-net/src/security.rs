@@ -205,13 +205,40 @@ impl HstsStore {
     }
 
     /// Rewrites an `http://` URL to `https://` when HSTS applies; caller passes the URL string.
+    /// Spec: RFC 6797 §8.3 — case-insensitive scheme, handles userinfo, drops explicit port 80.
     #[must_use]
     pub fn upgrade_url(&self, url: &str, now_unix: u64) -> Option<String> {
-        let rest = url.strip_prefix("http://")?;
-        let host_port = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        let host = host_port.split(':').next().unwrap_or_default();
+        let prefix = url.get(..7)?;
+        if !prefix.eq_ignore_ascii_case("http://") {
+            return None;
+        }
+        let rest = url.get(7..)?;
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = rest.get(..authority_end).unwrap_or_default();
+        let suffix = rest.get(authority_end..).unwrap_or_default();
+        let (userinfo_with_at, host_port) = match authority.rsplit_once('@') {
+            Some((u, hp)) => (format!("{u}@"), hp),
+            None => (String::new(), authority),
+        };
+        let (host, port) = if host_port.starts_with('[') {
+            let close = host_port.find(']')?;
+            let h = host_port.get(..=close)?;
+            let after = host_port.get(close + 1..).unwrap_or_default();
+            (h, after.strip_prefix(':'))
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (host_port, None),
+            }
+        };
         if self.is_hsts_host(host, now_unix) {
-            Some(format!("https://{rest}"))
+            let port_part = match port {
+                None | Some("80") => String::new(),
+                Some(p) => format!(":{p}"),
+            };
+            Some(format!(
+                "https://{userinfo_with_at}{host}{port_part}{suffix}"
+            ))
         } else {
             None
         }
@@ -256,25 +283,36 @@ pub fn cors_response_check(
         CorsMode::SameOrigin => CorsDecision::Denied,
         CorsMode::NoCors => CorsDecision::Opaque,
         CorsMode::Cors => {
-            let Some(acao) = response_headers.get("access-control-allow-origin") else {
+            // Fetch §4.9 CORS check: there MUST be exactly one
+            // `Access-Control-Allow-Origin` header, never multiple headers or
+            // comma-separated origin lists.
+            let acao_values = response_headers.get_all("access-control-allow-origin");
+            if acao_values.len() != 1 {
                 return CorsDecision::Denied;
-            };
-            let value = acao.as_str().unwrap_or_default().trim();
+            }
+            let value = acao_values
+                .first()
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim();
+            if value.is_empty() || value.contains(',') {
+                return CorsDecision::Denied;
+            }
             if value == "*" && !with_credentials {
                 return CorsDecision::Allowed;
             }
             if value == request_origin.serialize() {
                 if with_credentials {
-                    match response_headers.get("access-control-allow-credentials") {
-                        Some(v)
-                            if v.as_str()
-                                .unwrap_or_default()
-                                .trim()
-                                .eq_ignore_ascii_case("true") =>
-                        {
-                            CorsDecision::Allowed
-                        }
-                        _ => CorsDecision::Denied,
+                    let acac = response_headers.get_all("access-control-allow-credentials");
+                    if acac.len() == 1
+                        && acac
+                            .first()
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|v| v.trim() == "true")
+                    {
+                        CorsDecision::Allowed
+                    } else {
+                        CorsDecision::Denied
                     }
                 } else {
                     CorsDecision::Allowed
@@ -767,14 +805,19 @@ pub fn parse_csp_source_list(value: &str) -> CspSourceList {
                     list.nonces.insert(nonce.to_owned());
                 } else if token.starts_with("'sha") && token.ends_with('\'') {
                     list.hashes.insert(token.trim_matches('\'').to_owned());
-                } else if lower.ends_with(':') && !lower.contains('/') && !lower.contains('.') {
-                    list.schemes.insert(lower.trim_end_matches(':').to_owned());
+                } else if let Some(scheme) = lower.strip_suffix(':')
+                    && !scheme.is_empty()
+                    && scheme.as_bytes()[0].is_ascii_alphabetic()
+                    && scheme
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                {
+                    list.schemes.insert(scheme.to_owned());
                 } else {
                     // host-source grammar: [scheme-part "://"] host-part [":" port-part] [path-part]
                     // CSP3 §6.7.2.12: paths compare CASE-SENSITIVELY, while schemes
                     // and hosts are case-insensitive — so only the part before the
-                    // first `/` may be lowercased. The previous implementation
-                    // lowercased the whole token, corrupting every mixed-case path.
+                    // first `/` may be lowercased.
                     let original = token;
                     let (scheme_part, rest_original) = match original.split_once("://") {
                         Some((sch, remainder)) => {
@@ -787,23 +830,46 @@ pub fn parse_csp_source_list(value: &str) -> CspSourceList {
                         None => (rest_original.clone(), String::new()),
                     };
                     let hostport = hostport_original.to_ascii_lowercase();
-                    let (hostpart, portpart) = match hostport.rsplit_once(':') {
-                        Some((h, pp))
-                            if !h.contains(']')
-                                || pp.chars().all(|c| c.is_ascii_digit() || c == '*') =>
-                        {
-                            (h.to_owned(), Some(pp.to_owned()))
+                    // Handle bracketed IPv6 literals `[::1]` and `[::1]:8080`
+                    // before splitting `:port` so portless IPv6 addresses are
+                    // not split on internal colons.
+                    let (hostpart, portpart) = if hostport.starts_with('[') {
+                        let Some(close) = hostport.find(']') else {
+                            continue;
+                        };
+                        let ipv6_host = hostport.get(..=close).unwrap_or_default().to_owned();
+                        let after = hostport.get(close + 1..).unwrap_or_default();
+                        if after.is_empty() {
+                            (ipv6_host, None)
+                        } else if let Some(pp) = after.strip_prefix(':') {
+                            (ipv6_host, Some(pp.to_owned()))
+                        } else {
+                            continue;
                         }
-                        _ => (hostport.clone(), None),
+                    } else {
+                        match hostport.rsplit_once(':') {
+                            Some((h, pp)) => (h.to_owned(), Some(pp.to_owned())),
+                            None => (hostport.clone(), None),
+                        }
                     };
                     let any_host = hostpart == "*";
-                    let wildcard = hostpart.starts_with("*.");
-                    let host = if wildcard {
-                        hostpart.trim_start_matches("*.").to_owned()
-                    } else if any_host {
-                        String::new()
+                    // CSP3 §4.2: strip at most ONE leading `*.` and reject any
+                    // remaining `*` in host labels (e.g. `*.*.example.com`).
+                    let (wildcard, host) = if any_host {
+                        (false, String::new())
+                    } else if let Some(stripped) = hostpart.strip_prefix("*.") {
+                        if stripped.is_empty()
+                            || stripped.contains('*')
+                            || stripped.starts_with('.')
+                        {
+                            continue;
+                        }
+                        (true, stripped.to_owned())
                     } else {
-                        hostpart.clone()
+                        if hostpart.is_empty() || hostpart.contains('*') {
+                            continue;
+                        }
+                        (false, hostpart.clone())
                     };
                     // CSP3: a port that does not fit the numeric port range can
                     // never match any real URL — but it must NOT degrade into an
@@ -1282,5 +1348,84 @@ mod tests {
         assert!(!csp_source_allows(&star, &protected, &custom, "/"));
         let https = SecurityOrigin::new("https", "anything.example", None);
         assert!(csp_source_allows(&star, &protected, &https, "/"));
+    }
+
+    #[test]
+    fn cors_rejects_duplicate_and_comma_separated_acao_headers() {
+        let org = origin("https", "app.example.com");
+        let mut dup = Headers::new();
+        drop(dup.append_str("access-control-allow-origin", "https://app.example.com"));
+        drop(dup.append_str("access-control-allow-origin", "https://other.example"));
+        assert_eq!(
+            cors_response_check(CorsMode::Cors, &org, &dup, false),
+            CorsDecision::Denied
+        );
+
+        let mut comma = Headers::new();
+        drop(comma.append_str(
+            "access-control-allow-origin",
+            "https://app.example.com, https://other.example",
+        ));
+        assert_eq!(
+            cors_response_check(CorsMode::Cors, &org, &comma, false),
+            CorsDecision::Denied
+        );
+    }
+
+    #[test]
+    fn csp_rejects_double_wildcard_and_supports_ipv6_literals() {
+        let protected = SecurityOrigin::new("https", "app.example.com", None);
+        // Malformed *.*.example.com must be rejected, never silently normalized to *.example.com.
+        let dbl = parse_csp_source_list("*.*.example.com");
+        assert_eq!(dbl.hosts.len(), 0);
+        let sub = SecurityOrigin::new("https", "a.example.com", None);
+        assert!(!csp_source_allows(&dbl, &protected, &sub, "/"));
+
+        // Bare colon must not produce an empty scheme.
+        let colon = parse_csp_source_list(":");
+        assert_eq!(colon.schemes.len(), 0);
+        assert_eq!(colon.hosts.len(), 0);
+
+        // Portless bracketed IPv6 literal http://[::1]/
+        let v6_list = parse_csp_source_list("http://[::1]/");
+        let v6_target = SecurityOrigin::new("http", "[::1]", None);
+        assert_eq!(v6_list.hosts.len(), 1);
+        assert!(csp_source_allows(&v6_list, &protected, &v6_target, "/"));
+
+        // Ported bracketed IPv6 literal http://[::1]:8080/api
+        let v6_port_list = parse_csp_source_list("http://[::1]:8080/api");
+        let v6_port_target = SecurityOrigin::new("http", "[::1]", Some(8080));
+        assert!(csp_source_allows(
+            &v6_port_list,
+            &protected,
+            &v6_port_target,
+            "/api"
+        ));
+        assert!(!csp_source_allows(
+            &v6_port_list,
+            &protected,
+            &v6_target,
+            "/api"
+        ));
+    }
+
+    #[test]
+    fn hsts_upgrade_handles_uppercase_port80_and_userinfo() -> Result<(), HstsError> {
+        let mut hsts = HstsStore::default();
+        hsts.process_header("example.com", "max-age=3600", 1000)?;
+        assert_eq!(
+            hsts.upgrade_url("HTTP://example.com/a", 1001).as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            hsts.upgrade_url("http://example.com:80/a", 1001).as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            hsts.upgrade_url("http://user@example.com/a", 1001)
+                .as_deref(),
+            Some("https://user@example.com/a")
+        );
+        Ok(())
     }
 }

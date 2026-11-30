@@ -209,23 +209,46 @@ fn header_text<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
     headers.get(name)?.as_str()
 }
 
+/// Combines all field values for `name` per RFC 9110 §5.3 (comma-joined, or
+/// semicolon-joined for `Cookie` per RFC 6265 §5.4).
+fn header_combined(headers: &Headers, name: &str) -> Option<String> {
+    let values = headers.get_all(name);
+    if values.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = values.into_iter().filter_map(|v| v.as_str()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let sep = if name.eq_ignore_ascii_case("cookie") {
+        "; "
+    } else {
+        ", "
+    };
+    Some(parts.join(sep))
+}
+
 /// Computes freshness lifetime per RFC 9111 §4.2.1: s-maxage/max-age directives
 /// take precedence over Expires/Date delta, falling back to heuristic freshness
 /// (10% of time since Last-Modified, §4.2.2).
 #[must_use]
 pub fn freshness_lifetime(headers: &Headers, status: u16, now_unix: u64) -> u64 {
-    let cc = header_text(headers, "cache-control").map(str::to_ascii_lowercase);
+    let cc = header_combined(headers, "cache-control").map(|s| s.to_ascii_lowercase());
     if let Some(cc) = cc.as_deref() {
-        // RFC 9111 §5.2.2.10: s-maxage overrides max-age and Expires. Scanning
-        // directive order and returning the first max-age match inverted that
-        // precedence whenever max-age was serialized first.
-        let mut max_age = None;
-        let mut s_maxage = None;
+        // RFC 9111 §5.2.2.10: s-maxage overrides max-age and Expires.
+        // §5.2: repeated directives combine restrictively — the smallest valid
+        // lifetime wins, so a later larger value cannot widen freshness.
+        let mut max_age: Option<u64> = None;
+        let mut s_maxage: Option<u64> = None;
         for directive in cc.split(',').map(str::trim) {
-            if let Some(value) = directive.strip_prefix("s-maxage=") {
-                s_maxage = value.trim_matches('"').parse::<u64>().ok().or(s_maxage);
-            } else if let Some(value) = directive.strip_prefix("max-age=") {
-                max_age = value.trim_matches('"').parse::<u64>().ok().or(max_age);
+            if let Some(value) = directive.strip_prefix("s-maxage=")
+                && let Ok(secs) = value.trim_matches('"').parse::<u64>()
+            {
+                s_maxage = Some(s_maxage.map_or(secs, |prev| prev.min(secs)));
+            } else if let Some(value) = directive.strip_prefix("max-age=")
+                && let Ok(secs) = value.trim_matches('"').parse::<u64>()
+            {
+                max_age = Some(max_age.map_or(secs, |prev| prev.min(secs)));
             }
         }
         if let Some(secs) = s_maxage.or(max_age) {
@@ -263,13 +286,17 @@ pub fn is_storable(
     if !matches!(method, "GET" | "HEAD") {
         return false;
     }
-    let response_cc = header_text(response_headers, "cache-control").map(str::to_ascii_lowercase);
-    for cc in [request_cc.map(str::to_ascii_lowercase), response_cc]
+    let response_cc =
+        header_combined(response_headers, "cache-control").map(|s| s.to_ascii_lowercase());
+    for cc in [request_cc.map(str::to_ascii_lowercase), response_cc.clone()]
         .into_iter()
         .flatten()
     {
         for directive in cc.split(',').map(str::trim) {
-            if matches!(directive, "no-store") || directive.starts_with("private") {
+            if matches!(directive, "no-store")
+                || directive == "private"
+                || directive.starts_with("private=")
+            {
                 return false;
             }
         }
@@ -277,9 +304,11 @@ pub fn is_storable(
     matches!(
         status,
         200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501
-    ) || header_text(response_headers, "cache-control")
-        .is_some_and(|v| v.contains("max-age") || v.contains("public"))
-        || header_text(response_headers, "expires").is_some()
+    ) || response_cc.as_deref().is_some_and(|v| {
+        v.split(',')
+            .map(str::trim)
+            .any(|d| d.starts_with("max-age=") || d.starts_with("s-maxage=") || d == "public")
+    }) || header_text(response_headers, "expires").is_some()
 }
 
 /// Partitioned HTTP cache. Entries never cross partition boundaries.
@@ -308,18 +337,14 @@ impl HttpCache {
         response_headers: &Headers,
         request_headers: &Headers,
     ) -> Vec<(String, String)> {
-        let Some(vary) = header_text(response_headers, "vary") else {
+        let Some(vary) = header_combined(response_headers, "vary") else {
             return Vec::new();
         };
         vary.split(',')
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(|name| {
-                let value = request_headers
-                    .get(name)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_owned();
+                let value = header_combined(request_headers, name).unwrap_or_default();
                 (name.to_ascii_lowercase(), value)
             })
             .collect()
@@ -343,14 +368,11 @@ impl HttpCache {
         let Some(variants) = self.entries.get(&key) else {
             return (CacheDecision::Miss, None);
         };
-        // RFC 9111 §4.1 secondary key matching: selecting header field names are
-        // case-insensitive and MUST be normalized before comparison (previously the
-        // stored key was lowercased but the Vary name was not, so mixed-case Vary
-        // never matched). A `*` member NEVER matches — such responses are stored
-        // but not reusable (previously `*` matched trivially, letting unmatchable
-        // responses leak to arbitrary requests).
+        // RFC 9111 §4.1 secondary key matching: combine ALL Vary header fields
+        // (RFC 9110 §5.3), normalize field names case-insensitively, and reject
+        // any response containing `*` in any Vary field.
         let entry = variants.iter().find(|entry| {
-            let Some(vary) = header_text(&entry.headers, "vary") else {
+            let Some(vary) = header_combined(&entry.headers, "vary") else {
                 return true;
             };
             let names: Vec<String> = vary
@@ -368,29 +390,52 @@ impl HttpCache {
                     .iter()
                     .find(|(n, _)| n == name)
                     .is_some_and(|(_, v)| {
-                        request_headers
-                            .get(name)
-                            .and_then(|hv| hv.as_str())
-                            .unwrap_or_default()
-                            == v
+                        header_combined(request_headers, name).unwrap_or_default() == *v
                     })
             })
         });
         let Some(entry) = entry else {
             return (CacheDecision::Miss, None);
         };
-        if header_text(&entry.headers, "cache-control").is_some_and(|v| {
-            v.to_ascii_lowercase()
-                .split(',')
-                .any(|d| d.trim() == "no-cache")
-        }) {
+        let response_cc =
+            header_combined(&entry.headers, "cache-control").map(|s| s.to_ascii_lowercase());
+        let response_directives: Vec<&str> = response_cc
+            .as_deref()
+            .map(|cc| cc.split(',').map(str::trim).collect())
+            .unwrap_or_default();
+        if response_directives
+            .iter()
+            .any(|d| *d == "no-cache" || d.starts_with("no-cache="))
+        {
             return (CacheDecision::Revalidate, Some(entry));
         }
+        // RFC 9111 §5.2.2.10: s-maxage implies proxy-revalidate, so a stale
+        // s-maxage response cannot be served under max-stale.
+        let has_s_maxage = response_directives.iter().any(|directive| {
+            directive
+                .strip_prefix("s-maxage=")
+                .is_some_and(|value| value.trim_matches('"').parse::<u64>().is_ok())
+        });
+        let response_must_revalidate = has_s_maxage
+            || response_directives
+                .iter()
+                .any(|d| *d == "must-revalidate" || *d == "proxy-revalidate");
         // RFC 9111 §5.2.1 request directives constrain reuse from the cache:
         // no-cache and max-age=0 force revalidation; max-age=N tightens the
         // freshness window; min-fresh requires remaining lifetime; max-stale
-        // (without value) permits serving any stale response.
-        let request_cc = header_text(request_headers, "cache-control").map(str::to_ascii_lowercase);
+        // permits serving stale responses unless must-revalidate / proxy-revalidate.
+        let request_cc =
+            header_combined(request_headers, "cache-control").map(|s| s.to_ascii_lowercase());
+        if request_cc.is_none()
+            && header_combined(request_headers, "pragma").is_some_and(|p| {
+                p.to_ascii_lowercase()
+                    .split(',')
+                    .any(|d| d.trim() == "no-cache")
+            })
+        {
+            // RFC 9111 §5.4: Pragma: no-cache when Cache-Control is absent.
+            return (CacheDecision::Revalidate, Some(entry));
+        }
         let directives: Vec<&str> = request_cc
             .as_deref()
             .map(|cc| cc.split(',').map(str::trim).collect())
@@ -413,24 +458,6 @@ impl HttpCache {
         if directives.contains(&"only-if-cached") {
             return (CacheDecision::Fresh, Some(entry));
         }
-        // RFC 9111 §5.2.1.2 max-stale: a VALUE bounds acceptable staleness —
-        // staleness = age - freshness_lifetime; responses staler than the bound
-        // must be revalidated. Bare max-stale (no value) accepts any staleness.
-        // Previously the presence of any max-stale token relaxed freshness
-        // without limit, so `max-stale=5` served responses 90 seconds stale.
-        if let Some(bare_or_bounded) = directives.iter().find(|d| d.starts_with("max-stale")) {
-            if let Some(value) = bare_or_bounded.strip_prefix("max-stale=")
-                && let Ok(bound) = value.trim_matches('"').parse::<u64>()
-            {
-                let staleness = age.saturating_sub(lifetime);
-                return if staleness <= bound {
-                    (CacheDecision::Fresh, Some(entry))
-                } else {
-                    (CacheDecision::Revalidate, Some(entry))
-                };
-            }
-            return (CacheDecision::Fresh, Some(entry));
-        }
         if let Some(min_fresh) = directives
             .iter()
             .find_map(|d| d.strip_prefix("min-fresh="))
@@ -440,10 +467,37 @@ impl HttpCache {
             return (CacheDecision::Revalidate, Some(entry));
         }
         if age < lifetime {
-            (CacheDecision::Fresh, Some(entry))
-        } else {
-            (CacheDecision::Revalidate, Some(entry))
+            return (CacheDecision::Fresh, Some(entry));
         }
+        // Entry is stale. RFC 9111 §5.2.2.2 / §5.2.2.8: `must-revalidate` and
+        // `proxy-revalidate` prohibit serving a stale entry even when the
+        // request includes `max-stale`.
+        if !response_must_revalidate {
+            // RFC 9111 §5.2.1.2: bare `max-stale` accepts any staleness;
+            // `max-stale=N` bounds it. Repeated values combine restrictively —
+            // the smallest numeric bound wins over a bare token — and a
+            // malformed value (`max-stale=invalid`) is ignored, never unbounded.
+            let mut bare = false;
+            let mut bound: Option<u64> = None;
+            for directive in &directives {
+                if *directive == "max-stale" {
+                    bare = true;
+                } else if let Some(value) = directive.strip_prefix("max-stale=")
+                    && let Ok(secs) = value.trim_matches('"').parse::<u64>()
+                {
+                    bound = Some(bound.map_or(secs, |prev| prev.min(secs)));
+                }
+            }
+            let staleness = age.saturating_sub(lifetime);
+            let allowed = match bound {
+                Some(secs) => staleness <= secs,
+                None => bare,
+            };
+            if allowed {
+                return (CacheDecision::Fresh, Some(entry));
+            }
+        }
+        (CacheDecision::Revalidate, Some(entry))
     }
 
     /// Invalidates entries for a URI after non-error unsafe methods.
@@ -474,7 +528,7 @@ impl HttpCache {
     /// Age header value for a served-from-cache response. Spec: RFC 9111 §4.2.3.
     #[must_use]
     pub fn current_age(entry: &CacheEntry, now_unix: u64) -> u64 {
-        now_unix.saturating_sub(entry.stored_at_unix)
+        entry.current_age(now_unix)
     }
 
     /// Number of stored variant entries.
@@ -494,8 +548,7 @@ impl HttpCache {
         let max = max_staleness.as_secs();
         self.entries.retain(|_, variants| {
             variants.retain(|entry| {
-                now_unix.saturating_sub(entry.stored_at_unix)
-                    <= entry.freshness_lifetime_secs.saturating_add(max)
+                entry.current_age(now_unix) <= entry.freshness_lifetime_secs.saturating_add(max)
             });
             !variants.is_empty()
         });
@@ -919,5 +972,262 @@ mod tests {
         drop(headers2.append_str("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"));
         let e2 = custom_entry(headers2, "https://a.example/r2", 1000, 100, vec![]);
         assert_eq!(e2.revalidation_headers().len(), 1);
+    }
+
+    #[test]
+    fn repeated_vary_headers_star_and_cookie_are_combined() -> TestResult<()> {
+        let pa = partition()?;
+        // Vary: Accept-Encoding + Vary: * -> MUST miss.
+        let mut resp_star = Headers::new();
+        resp_star
+            .append_str("cache-control", "max-age=500")
+            .map_err(|e| format!("{e:?}"))?;
+        resp_star
+            .append_str("vary", "Accept-Encoding")
+            .map_err(|e| format!("{e:?}"))?;
+        resp_star
+            .append_str("vary", "*")
+            .map_err(|e| format!("{e:?}"))?;
+        let mut req = Headers::new();
+        req.append_str("accept-encoding", "gzip")
+            .map_err(|e| format!("{e:?}"))?;
+        let key_star = HttpCache::vary_key_for(&resp_star, &req);
+        let mut cache = HttpCache::default();
+        cache.store(
+            &pa,
+            custom_entry(
+                resp_star,
+                "https://example.com/rep-star",
+                1000,
+                500,
+                key_star,
+            ),
+        );
+        let (dec, _) = cache.lookup(&pa, "GET", "https://example.com/rep-star", &req, 1001);
+        assert_eq!(dec, CacheDecision::Miss);
+
+        // Vary: Accept-Encoding + Vary: Cookie -> Bob MUST miss Alice's response.
+        let mut resp_cookie = Headers::new();
+        resp_cookie
+            .append_str("cache-control", "max-age=500")
+            .map_err(|e| format!("{e:?}"))?;
+        resp_cookie
+            .append_str("vary", "Accept-Encoding")
+            .map_err(|e| format!("{e:?}"))?;
+        resp_cookie
+            .append_str("vary", "Cookie")
+            .map_err(|e| format!("{e:?}"))?;
+        let mut req_alice = Headers::new();
+        req_alice
+            .append_str("accept-encoding", "gzip")
+            .map_err(|e| format!("{e:?}"))?;
+        req_alice
+            .append_str("cookie", "user=alice")
+            .map_err(|e| format!("{e:?}"))?;
+        let key_alice = HttpCache::vary_key_for(&resp_cookie, &req_alice);
+        cache.store(
+            &pa,
+            custom_entry(
+                resp_cookie,
+                "https://example.com/rep-vary",
+                1000,
+                500,
+                key_alice,
+            ),
+        );
+        let mut req_bob = Headers::new();
+        req_bob
+            .append_str("accept-encoding", "gzip")
+            .map_err(|e| format!("{e:?}"))?;
+        req_bob
+            .append_str("cookie", "user=bob")
+            .map_err(|e| format!("{e:?}"))?;
+        let (dec_bob, _) = cache.lookup(&pa, "GET", "https://example.com/rep-vary", &req_bob, 1001);
+        assert_eq!(dec_bob, CacheDecision::Miss);
+        let (dec_alice, _) =
+            cache.lookup(&pa, "GET", "https://example.com/rep-vary", &req_alice, 1001);
+        assert_eq!(dec_alice, CacheDecision::Fresh);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_cache_control_headers_are_combined() -> TestResult<()> {
+        let pa = partition()?;
+        // max-age=500 + no-store -> not storable
+        let mut resp_ns = Headers::new();
+        resp_ns
+            .append_str("cache-control", "max-age=500")
+            .map_err(|e| format!("{e:?}"))?;
+        resp_ns
+            .append_str("cache-control", "no-store")
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(!is_storable("GET", 200, None, &resp_ns));
+
+        // max-age=500 + private -> not storable
+        let mut resp_priv = Headers::new();
+        resp_priv
+            .append_str("cache-control", "max-age=500")
+            .map_err(|e| format!("{e:?}"))?;
+        resp_priv
+            .append_str("cache-control", "private")
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(!is_storable("GET", 200, None, &resp_priv));
+
+        // max-age=500 + no-cache -> lookup returns Revalidate
+        let mut resp_nc = Headers::new();
+        resp_nc
+            .append_str("cache-control", "max-age=500")
+            .map_err(|e| format!("{e:?}"))?;
+        resp_nc
+            .append_str("cache-control", "no-cache")
+            .map_err(|e| format!("{e:?}"))?;
+        let mut cache = HttpCache::default();
+        cache.store(
+            &pa,
+            custom_entry(resp_nc, "https://example.com/rep-nc", 1000, 500, vec![]),
+        );
+        let (dec, _) = cache.lookup(
+            &pa,
+            "GET",
+            "https://example.com/rep-nc",
+            &Headers::new(),
+            1001,
+        );
+        assert_eq!(dec, CacheDecision::Revalidate);
+
+        // max-age=10 + s-maxage=60 -> freshness_lifetime returns 60
+        let mut resp_smax = Headers::new();
+        resp_smax
+            .append_str("cache-control", "max-age=10")
+            .map_err(|e| format!("{e:?}"))?;
+        resp_smax
+            .append_str("cache-control", "s-maxage=60")
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(freshness_lifetime(&resp_smax, 200, 1000), 60);
+        Ok(())
+    }
+
+    #[test]
+    fn max_stale_invalid_and_must_revalidate_and_current_age_consistency() -> TestResult<()> {
+        let pa = partition()?;
+        let mut resp = Headers::new();
+        resp.append_str("cache-control", "max-age=10, must-revalidate")
+            .map_err(|e| format!("{e:?}"))?;
+        let mut e = custom_entry(resp, "https://example.com/mr", 1000, 10, vec![]);
+        e.date_unix = Some(950);
+        e.age_secs = 50;
+        assert_eq!(e.current_age(1005), 55);
+        assert_eq!(HttpCache::current_age(&e, 1005), e.current_age(1005));
+
+        let mut cache = HttpCache::default();
+        cache.store(&pa, e);
+
+        // max-stale=invalid must never allow serving a stale entry.
+        let mut req_bad_ms = Headers::new();
+        req_bad_ms
+            .append_str("cache-control", "max-stale=invalid")
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            cache
+                .lookup(&pa, "GET", "https://example.com/mr", &req_bad_ms, 5000)
+                .0,
+            CacheDecision::Revalidate
+        );
+
+        // Bare max-stale must not bypass must-revalidate.
+        let mut req_ms = Headers::new();
+        req_ms
+            .append_str("cache-control", "max-stale")
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            cache
+                .lookup(&pa, "GET", "https://example.com/mr", &req_ms, 5000)
+                .0,
+            CacheDecision::Revalidate
+        );
+
+        // max-stale=invalid also rejected even without must-revalidate.
+        let mut resp_plain = Headers::new();
+        resp_plain
+            .append_str("cache-control", "max-age=10")
+            .map_err(|e| format!("{e:?}"))?;
+        cache.store(
+            &pa,
+            custom_entry(resp_plain, "https://example.com/plain", 1000, 10, vec![]),
+        );
+        assert_eq!(
+            cache
+                .lookup(&pa, "GET", "https://example.com/plain", &req_bad_ms, 5000)
+                .0,
+            CacheDecision::Revalidate
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_lifetimes_take_the_minimum_and_s_maxage_blocks_max_stale() -> TestResult<()> {
+        // RFC 9111 §5.2: `max-age=10, max-age=100` is 10 in either order.
+        for cc in ["max-age=10, max-age=100", "max-age=100, max-age=10"] {
+            let mut headers = Headers::new();
+            headers
+                .append_str("cache-control", cc)
+                .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(freshness_lifetime(&headers, 200, 0), 10, "{cc}");
+        }
+        let mut both = Headers::new();
+        both.append_str("cache-control", "s-maxage=60, s-maxage=15, max-age=1")
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(freshness_lifetime(&both, 200, 0), 15);
+
+        // RFC 9111 §5.2.2.10: s-maxage implies proxy-revalidate.
+        let pa = partition()?;
+        let mut resp = Headers::new();
+        resp.append_str("cache-control", "s-maxage=10")
+            .map_err(|e| format!("{e:?}"))?;
+        let mut cache = HttpCache::default();
+        cache.store(
+            &pa,
+            custom_entry(resp, "https://example.com/smax", 1000, 10, vec![]),
+        );
+        let mut bare = Headers::new();
+        bare.append_str("cache-control", "max-stale")
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            cache
+                .lookup(&pa, "GET", "https://example.com/smax", &bare, 1100)
+                .0,
+            CacheDecision::Revalidate
+        );
+
+        // Repeated max-stale combines to the tighter bound (5), not the bare token.
+        let mut plain = Headers::new();
+        plain
+            .append_str("cache-control", "max-age=10")
+            .map_err(|e| format!("{e:?}"))?;
+        cache.store(
+            &pa,
+            custom_entry(plain, "https://example.com/ms", 1000, 10, vec![]),
+        );
+        let mut tight = Headers::new();
+        tight
+            .append_str("cache-control", "max-stale, max-stale=100, max-stale=5")
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            cache
+                .lookup(&pa, "GET", "https://example.com/ms", &tight, 1100)
+                .0,
+            CacheDecision::Revalidate
+        );
+        let mut loose = Headers::new();
+        loose
+            .append_str("cache-control", "max-stale=200, max-stale=100")
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            cache
+                .lookup(&pa, "GET", "https://example.com/ms", &loose, 1100)
+                .0,
+            CacheDecision::Fresh
+        );
+        Ok(())
     }
 }

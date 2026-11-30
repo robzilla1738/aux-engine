@@ -251,13 +251,30 @@ pub fn build_query(id: u16, name: &str, query_type: u16) -> Result<Vec<u8>, DnsE
 }
 
 fn encode_name(name: &str, out: &mut Vec<u8>) -> Result<(), DnsError> {
-    let trimmed = name.trim_end_matches('.');
-    if trimmed.is_empty() {
+    // RFC 1035 §2.3.1 / §3.1: reject empty names and empty labels ("a..b",
+    // leading ".", or multiple trailing "..") so we never emit a premature
+    // 0x00 root terminator mid-name.
+    if name.is_empty() {
+        return Err(DnsError::Malformed);
+    }
+    if name == "." {
         out.push(0);
         return Ok(());
     }
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() {
+        return Err(DnsError::Malformed);
+    }
+    let mut wire_len = 1usize; // terminating root label
     for label in trimmed.split('.') {
+        if label.is_empty() {
+            return Err(DnsError::Malformed);
+        }
         if label.len() > 63 {
+            return Err(DnsError::TooLong);
+        }
+        wire_len = wire_len.saturating_add(1 + label.len());
+        if wire_len > 255 {
             return Err(DnsError::TooLong);
         }
         out.push(u8::try_from(label.len()).map_err(|_| DnsError::TooLong)?);
@@ -271,7 +288,7 @@ fn encode_name(name: &str, out: &mut Vec<u8>) -> Result<(), DnsError> {
 }
 
 /// Parses a response message, extracting A/AAAA answers with compression support.
-/// Spec: RFC 1035 §4.1.4 (compression) — pointer chains limited to prevent loops.
+/// Spec: RFC 1035 §4.1.4 (compression) — pointer loops are rejected.
 ///
 /// # Errors
 /// Returns malformed/compression errors or nonzero RCODE failures.
@@ -297,7 +314,7 @@ pub fn parse_response(message: &[u8], expected_id: u16) -> Result<DnsAnswers, Dn
     let ancount = usize::from(u16::from_be_bytes([message[6], message[7]]));
     let mut pos = 12usize;
     for _ in 0..qdcount {
-        pos = skip_name(message, pos, 0)?;
+        pos = skip_name(message, pos)?;
         pos = pos.checked_add(4).ok_or(DnsError::Malformed)?;
         if pos > message.len() {
             return Err(DnsError::Malformed);
@@ -309,7 +326,7 @@ pub fn parse_response(message: &[u8], expected_id: u16) -> Result<DnsAnswers, Dn
         min_ttl: u32::MAX,
     };
     for _ in 0..ancount {
-        pos = skip_name(message, pos, 0)?;
+        pos = skip_name(message, pos)?;
         let end = pos.checked_add(10).ok_or(DnsError::Malformed)?;
         if end > message.len() {
             return Err(DnsError::Malformed);
@@ -345,23 +362,32 @@ pub fn parse_response(message: &[u8], expected_id: u16) -> Result<DnsAnswers, Dn
     Ok(answers)
 }
 
-fn skip_name(message: &[u8], mut pos: usize, depth: u8) -> Result<usize, DnsError> {
-    if depth > 16 {
-        return Err(DnsError::CompressionLoop);
-    }
+fn skip_name(message: &[u8], pos: usize) -> Result<usize, DnsError> {
+    // RFC 1035 §4.1.4: a compression pointer must refer to a prior name and
+    // must not loop. Tracking label offsets rejects cycles without also
+    // rejecting a long non-cyclic chain.
+    let mut seen = Vec::new();
+    skip_name_at(message, pos, &mut seen)
+}
+
+fn skip_name_at(message: &[u8], mut pos: usize, seen: &mut Vec<usize>) -> Result<usize, DnsError> {
     loop {
+        if seen.contains(&pos) {
+            return Err(DnsError::CompressionLoop);
+        }
+        seen.push(pos);
         let len = message.get(pos).copied().ok_or(DnsError::Malformed)?;
         if len == 0 {
             return Ok(pos + 1);
         }
         if len & 0xC0 == 0xC0 {
-            // Pointer occupies two bytes at the top level; following is terminated.
+            // Pointer occupies two bytes; the name continues at the target.
             let second = message.get(pos + 1).copied().ok_or(DnsError::Malformed)?;
             let target = usize::from(len & 0x3F) << 8 | usize::from(second);
             if target >= message.len() {
                 return Err(DnsError::Malformed);
             }
-            let _valid = skip_name(message, target, depth + 1)?; // validate target parses
+            skip_name_at(message, target, seen)?;
             return Ok(pos + 2);
         }
         if len & 0xC0 != 0 {
@@ -503,5 +529,53 @@ mod tests {
             }
         }
         assert!(same_count < 100, "deterministic id generator detected");
+    }
+
+    #[test]
+    fn build_query_rejects_empty_labels() {
+        // RFC 1035 §3.1: empty labels would emit 0x00 root terminator mid-name.
+        assert_eq!(build_query(0x1234, "", 1), Err(DnsError::Malformed));
+        assert_eq!(
+            build_query(0x1234, "evil.com..good.com", 1),
+            Err(DnsError::Malformed)
+        );
+        assert_eq!(
+            build_query(0x1234, ".example.com", 1),
+            Err(DnsError::Malformed)
+        );
+        assert_eq!(
+            build_query(0x1234, "example.com..", 1),
+            Err(DnsError::Malformed)
+        );
+        // Valid FQDN with single trailing dot and root "." remain accepted.
+        assert!(build_query(0x1234, "example.com.", 1).is_ok());
+        assert!(build_query(0x1234, ".", 1).is_ok());
+    }
+
+    #[test]
+    fn compression_pointer_loops_are_rejected() {
+        // RFC 1035 §4.1.4: a pointer to its own offset, and a two-pointer cycle.
+        let mut self_ptr = vec![0u8; 12];
+        self_ptr[0] = 0x12;
+        self_ptr[1] = 0x34;
+        self_ptr[2] = 0x80;
+        self_ptr[5] = 1;
+        self_ptr.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        assert_eq!(
+            parse_response(&self_ptr, 0x1234),
+            Err(DnsError::CompressionLoop)
+        );
+
+        let mut cycle = vec![0u8; 12];
+        cycle[0] = 0x12;
+        cycle[1] = 0x34;
+        cycle[2] = 0x80;
+        cycle[5] = 1;
+        // Offset 12 points at 14; offset 14 points at 12.
+        cycle.extend_from_slice(&[0xC0, 0x0E, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        assert_eq!(
+            parse_response(&cycle, 0x1234),
+            Err(DnsError::CompressionLoop)
+        );
     }
 }

@@ -454,8 +454,9 @@ pub fn qpack_decode(input: &[u8]) -> Result<Vec<QpackField>, H3Error> {
                 name: (*name).to_vec(),
                 value: (*value).to_vec(),
             });
-        } else if first & 0xF0 == 0x50 || first & 0xF0 == 0x40 {
-            // Literal with name reference: '0101' static / '0100' dynamic
+        } else if first & 0xC0 == 0x40 {
+            // RFC 9204 §4.5.6: Literal Field Line With Name Reference '01NTxxxx'.
+            // N bit (0x20) = never-indexed, T bit (0x10): 1 = static, 0 = dynamic.
             if first & 0x10 == 0 {
                 return Err(H3Error::DynamicTableForbidden);
             }
@@ -469,12 +470,10 @@ pub fn qpack_decode(input: &[u8]) -> Result<Vec<QpackField>, H3Error> {
                 value,
             });
         } else if first & 0xE0 == 0x20 {
-            // Literal with literal name '001Nxxx'
+            // Literal with literal name '001NHxxx'
             let name = qpack_read_string_impl(input, &mut pos, 3)?;
             let value = qpack_read_string_impl(input, &mut pos, 7)?;
             fields.push(QpackField { name, value });
-        } else if first & 0xF0 == 0x20 {
-            return Err(H3Error::Malformed);
         } else {
             // Post-base indexed/literal forms reference the dynamic table.
             return Err(H3Error::DynamicTableForbidden);
@@ -554,6 +553,20 @@ mod tests {
         // Nonzero insert count must be rejected in static-only mode.
         assert_eq!(
             qpack_decode(&[0x80, 0x00]),
+            Err(H3Error::DynamicTableForbidden)
+        );
+        // RFC 9204 §4.5.6: never-indexed static-name-ref (N=1, T=1 -> 0x70..=0x7F)
+        // must decode cleanly, while N=1, T=0 (0x60..=0x6F) must reject as dynamic.
+        let never_indexed = qpack_decode(&[0x00, 0x00, 0x70, 0x01, b'a'])?;
+        assert_eq!(
+            never_indexed,
+            vec![QpackField {
+                name: b":authority".to_vec(),
+                value: b"a".to_vec(),
+            }]
+        );
+        assert_eq!(
+            qpack_decode(&[0x00, 0x00, 0x60, 0x01, b'a']),
             Err(H3Error::DynamicTableForbidden)
         );
         Ok(())

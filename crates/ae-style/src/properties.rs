@@ -1,0 +1,772 @@
+//! Property registry and declaration-value grammar validation.
+//!
+//! Spec: CSS Cascading and Inheritance Level 4 §4.1 — a declaration whose property name is
+//! not a supported property is invalid and dropped at parse time; CSS Values Level 4 §1.4 —
+//! a value outside the property's definition grammar makes the declaration invalid. Because
+//! the Syntax-level parser is grammarless by design (CSS Syntax 3 §5.4.6), validation happens
+//! here at the cascade boundary, which is exactly where browser engines drop invalid
+//! declarations before they can influence the cascade.
+//!
+//! Coverage: every property listed below has a real grammar check. Complex multi-type
+//! grammars use a combination of the typed parsers from `ae-css-values`/`ae-css-color` and
+//! keyword tables. Shorthands whose expansion is deferred to the layout milestone validate
+//! only non-emptiness and cascade-wide keywords; they are never misreported as fully
+//! validated — see [`GrammarCoverage`].
+
+use ae_css::color::parse_color_from_values;
+use ae_css::parser::{ComponentValue, trim_whitespace_slice};
+use ae_css::tokenizer::Token;
+use ae_css::values::LengthPercentage;
+
+/// How complete the grammar implementation for one property is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrammarCoverage {
+    /// Full grammar validation for the property's value space.
+    Full,
+    /// Validates non-emptiness and cascade-wide keywords only (complex grammar deferred).
+    Structural,
+}
+
+/// Whether a cascade-wide keyword occupies the entire value.
+///
+/// Spec: CSS Cascade Level 4 §7.3 — `initial`, `inherit`, `unset`, `revert`, `revert-layer`
+/// are valid for every property.
+fn is_cascade_wide_keyword(values: &[ComponentValue]) -> bool {
+    let trimmed = trim_whitespace_slice(values);
+    matches!(
+        trimmed,
+        [ComponentValue::PreservedToken(Token::Ident(ident))] if matches!(
+            ident.to_ascii_lowercase().as_str(),
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+        )
+    )
+}
+
+/// Whether the token stream contains a `var()` reference, which defers validation to
+/// computed-value time (invalid at computed-value time handling lives in the resolver).
+fn contains_var_reference(values: &[ComponentValue]) -> bool {
+    values.iter().any(|value| match value {
+        ComponentValue::Function { name, value } => {
+            name.eq_ignore_ascii_case("var") || contains_var_reference(value)
+        }
+        ComponentValue::SimpleBlock { value, .. } => contains_var_reference(value),
+        ComponentValue::PreservedToken(_) => false,
+    })
+}
+
+fn is_single_ident_in(values: &[ComponentValue], keywords: &[&str]) -> bool {
+    let trimmed = trim_whitespace_slice(values);
+    matches!(
+        trimmed,
+        [ComponentValue::PreservedToken(Token::Ident(ident))]
+            if keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw))
+    )
+}
+
+fn is_length_percentage(values: &[ComponentValue]) -> bool {
+    LengthPercentage::parse(trim_whitespace_slice(values)).is_ok()
+}
+
+fn is_length(values: &[ComponentValue]) -> bool {
+    ae_css::values::parse_length(trim_whitespace_slice(values)).is_ok()
+}
+
+fn is_number(values: &[ComponentValue]) -> bool {
+    matches!(
+        trim_whitespace_slice(values),
+        [ComponentValue::PreservedToken(Token::Number { .. })]
+    )
+}
+
+fn is_integer(values: &[ComponentValue]) -> bool {
+    matches!(
+        trim_whitespace_slice(values),
+        [ComponentValue::PreservedToken(Token::Number { value, .. })] if value.fract() == 0.0
+    )
+}
+
+fn is_color(values: &[ComponentValue]) -> bool {
+    parse_color_from_values(trim_whitespace_slice(values)).is_ok()
+}
+
+fn is_angle(values: &[ComponentValue]) -> bool {
+    ae_css::values::parse_angle(trim_whitespace_slice(values)).is_ok()
+}
+
+fn is_time(values: &[ComponentValue]) -> bool {
+    ae_css::values::parse_time(trim_whitespace_slice(values)).is_ok()
+}
+
+/// The grammar class used to validate one property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grammar {
+    Color,
+    Length,
+    LengthPercentage,
+    LengthPercentageOrAuto,
+    LengthOrAuto,
+    NumberOrAuto,
+    Number,
+    NonNegativeNumber,
+    Integer,
+    IntegerOrAuto,
+    Angle,
+    Time,
+    BorderWidth,
+    Keywords(&'static [&'static str]),
+    /// Complex grammar deferred: validate structural sanity only.
+    Structural,
+}
+
+const DISPLAY_KEYWORDS: &[&str] = &[
+    "none",
+    "block",
+    "inline",
+    "inline-block",
+    "flex",
+    "inline-flex",
+    "grid",
+    "inline-grid",
+    "table",
+    "inline-table",
+    "table-row",
+    "table-cell",
+    "table-column",
+    "table-column-group",
+    "table-header-group",
+    "table-footer-group",
+    "table-row-group",
+    "table-caption",
+    "list-item",
+    "flow-root",
+    "contents",
+    "ruby",
+    "ruby-base",
+    "ruby-text",
+];
+
+const BORDER_STYLE_KEYWORDS: &[&str] = &[
+    "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset",
+];
+
+const OVERFLOW_KEYWORDS: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
+
+/// Looks up the grammar for a standard property. `None` means the property is unknown to
+/// this engine and declarations using it are invalid (dropped), matching the web platform's
+/// treatment of unsupported properties.
+///
+/// The table covers the properties consumed by the UA stylesheet, the layout-critical box
+/// and text properties, and the broadly interoperable set of CSS2.1 + level-3/4 longhands.
+// The property grammar table is inherently one large declarative dispatch. Splitting it
+// would scatter the registry across functions and obscure coverage auditing, and merging
+// same-grammar arms further would force unrelated properties onto shared lines, harming
+// grep-ability of the registry.
+#[allow(clippy::too_many_lines, clippy::match_same_arms)]
+fn property_grammar(name: &str) -> Option<(Grammar, GrammarCoverage)> {
+    use Grammar::{
+        Angle, BorderWidth, Color, Integer, IntegerOrAuto, Keywords, Length, LengthOrAuto,
+        LengthPercentage, LengthPercentageOrAuto, NonNegativeNumber, Number, NumberOrAuto,
+        Structural, Time,
+    };
+    let full = GrammarCoverage::Full;
+    let structural = GrammarCoverage::Structural;
+    let (grammar, coverage) = match name {
+        // Colors
+        "color"
+        | "background-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "outline-color"
+        | "text-decoration-color"
+        | "text-emphasis-color"
+        | "caret-color"
+        | "fill"
+        | "stroke"
+        | "column-rule-color"
+        | "flood-color"
+        | "lighting-color"
+        | "stop-color"
+        | "accent-color" => (Color, full),
+        // Lengths / length-percentages
+        "width"
+        | "height"
+        | "min-width"
+        | "min-height"
+        | "max-width"
+        | "max-height"
+        | "inline-size"
+        | "block-size"
+        | "min-inline-size"
+        | "min-block-size"
+        | "max-inline-size"
+        | "max-block-size"
+        | "top"
+        | "right"
+        | "bottom"
+        | "left"
+        | "inset-inline-start"
+        | "inset-inline-end"
+        | "inset-block-start"
+        | "inset-block-end"
+        | "margin-top"
+        | "margin-right"
+        | "margin-bottom"
+        | "margin-left"
+        | "margin-inline-start"
+        | "margin-inline-end"
+        | "margin-block-start"
+        | "margin-block-end"
+        | "flex-basis" => (LengthPercentageOrAuto, full),
+        "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "padding-inline-start"
+        | "padding-inline-end"
+        | "padding-block-start"
+        | "padding-block-end"
+        | "font-size"
+        | "text-indent"
+        | "stroke-width"
+        | "stroke-miterlimit"
+        | "stroke-dashoffset" => (LengthPercentage, full),
+        "line-height" | "font-weight" => (NumberOrAuto, full),
+        "letter-spacing" | "word-spacing" => (LengthOrAuto, full),
+        "border-spacing" | "perspective" | "tab-size" | "border-spacing-x" | "border-spacing-y" => {
+            (Length, full)
+        }
+        "outline-width"
+        | "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "column-rule-width" => (BorderWidth, full),
+        // Numbers / integers
+        "opacity" | "flex-grow" | "flex-shrink" | "fill-opacity" | "stroke-opacity" => {
+            (NonNegativeNumber, full)
+        }
+        "z-index" => (IntegerOrAuto, full),
+        "orphans" | "widows" | "order" => (Integer, full),
+        "zoom" => (Number, full),
+        // Angles / times
+        "hue-rotate" => (Angle, full),
+        "transition-duration" | "animation-duration" | "transition-delay" | "animation-delay" => {
+            (Time, full)
+        }
+        // Keywords
+        "display" => (Keywords(DISPLAY_KEYWORDS), full),
+        "position" => (
+            Keywords(&["static", "relative", "absolute", "fixed", "sticky"]),
+            full,
+        ),
+        "float" => (
+            Keywords(&["left", "right", "none", "inline-start", "inline-end"]),
+            full,
+        ),
+        "clear" => (
+            Keywords(&[
+                "left",
+                "right",
+                "both",
+                "none",
+                "inline-start",
+                "inline-end",
+            ]),
+            full,
+        ),
+        "overflow-x" | "overflow-y" | "overscroll-behavior-x" | "overscroll-behavior-y" => {
+            (Keywords(OVERFLOW_KEYWORDS), full)
+        }
+        "visibility" => (Keywords(&["visible", "hidden", "collapse"]), full),
+        "font-style" => (Keywords(&["normal", "italic", "oblique"]), full),
+        "font-stretch" => (
+            Keywords(&[
+                "normal",
+                "condensed",
+                "expanded",
+                "ultra-condensed",
+                "extra-condensed",
+                "semi-condensed",
+                "semi-expanded",
+                "extra-expanded",
+                "ultra-expanded",
+            ]),
+            full,
+        ),
+        "font-variant" => (Keywords(&["normal", "small-caps", "none"]), full),
+        "font-kerning" => (Keywords(&["auto", "normal", "none"]), full),
+        "font-synthesis" => (
+            Keywords(&["none", "weight", "style", "small-caps"]),
+            structural,
+        ),
+        "text-align" => (
+            Keywords(&["left", "right", "center", "justify", "start", "end"]),
+            full,
+        ),
+        "text-align-last" => (
+            Keywords(&["left", "right", "center", "justify", "start", "end", "auto"]),
+            full,
+        ),
+        "text-transform" => (
+            Keywords(&["none", "capitalize", "uppercase", "lowercase"]),
+            full,
+        ),
+        "text-decoration-line" => (
+            Keywords(&["none", "underline", "overline", "line-through", "blink"]),
+            full,
+        ),
+        "text-decoration-style" => (
+            Keywords(&["solid", "double", "dotted", "dashed", "wavy"]),
+            full,
+        ),
+        "text-decoration-thickness" | "text-underline-offset" => (LengthPercentageOrAuto, full),
+        "text-justify" => (
+            Keywords(&["auto", "none", "inter-word", "inter-character"]),
+            full,
+        ),
+        "text-overflow" => (Keywords(&["clip", "ellipsis"]), full),
+        "text-rendering" => (
+            Keywords(&[
+                "auto",
+                "optimizeSpeed",
+                "optimizeLegibility",
+                "geometricPrecision",
+            ]),
+            full,
+        ),
+        "white-space" => (
+            Keywords(&[
+                "normal",
+                "pre",
+                "nowrap",
+                "pre-wrap",
+                "pre-line",
+                "break-spaces",
+            ]),
+            full,
+        ),
+        "word-break" => (
+            Keywords(&["normal", "break-all", "keep-all", "break-word"]),
+            full,
+        ),
+        "overflow-wrap" | "word-wrap" => (Keywords(&["normal", "break-word", "anywhere"]), full),
+        "hyphens" => (Keywords(&["none", "manual", "auto"]), full),
+        "line-break" => (
+            Keywords(&["auto", "loose", "normal", "strict", "anywhere"]),
+            full,
+        ),
+        "writing-mode" => (
+            Keywords(&["horizontal-tb", "vertical-rl", "vertical-lr"]),
+            full,
+        ),
+        "direction" => (Keywords(&["ltr", "rtl"]), full),
+        "unicode-bidi" => (
+            Keywords(&[
+                "normal",
+                "embed",
+                "isolate",
+                "bidi-override",
+                "isolate-override",
+                "plaintext",
+            ]),
+            full,
+        ),
+        "text-orientation" => (Keywords(&["mixed", "upright", "sideways"]), full),
+        "list-style-position" => (Keywords(&["inside", "outside"]), full),
+        "list-style-type" | "list-style-image" => (Structural, structural),
+        "border-collapse" => (Keywords(&["separate", "collapse"]), full),
+        "empty-cells" => (Keywords(&["show", "hide"]), full),
+        "caption-side" => (
+            Keywords(&["top", "bottom", "block-start", "block-end"]),
+            full,
+        ),
+        "table-layout" => (Keywords(&["auto", "fixed"]), full),
+        "vertical-align" => (
+            Keywords(&[
+                "baseline",
+                "sub",
+                "super",
+                "top",
+                "text-top",
+                "middle",
+                "bottom",
+                "text-bottom",
+            ]),
+            full,
+        ),
+        "border-top-style"
+        | "border-right-style"
+        | "border-bottom-style"
+        | "border-left-style"
+        | "column-rule-style"
+        | "outline-style" => (Keywords(BORDER_STYLE_KEYWORDS), full),
+        "box-sizing" => (Keywords(&["content-box", "border-box"]), full),
+        "flex-direction" => (
+            Keywords(&["row", "row-reverse", "column", "column-reverse"]),
+            full,
+        ),
+        "flex-wrap" => (Keywords(&["nowrap", "wrap", "wrap-reverse"]), full),
+        "justify-content" | "align-content" => (
+            Keywords(&[
+                "normal",
+                "flex-start",
+                "flex-end",
+                "center",
+                "space-between",
+                "space-around",
+                "space-evenly",
+                "stretch",
+                "start",
+                "end",
+                "left",
+                "right",
+            ]),
+            full,
+        ),
+        "align-items" | "align-self" | "justify-items" | "justify-self" => (
+            Keywords(&[
+                "normal",
+                "flex-start",
+                "flex-end",
+                "center",
+                "stretch",
+                "start",
+                "end",
+                "self-start",
+                "self-end",
+                "baseline",
+                "auto",
+            ]),
+            full,
+        ),
+        "cursor" => (Structural, structural),
+        "pointer-events" => (
+            Keywords(&[
+                "auto",
+                "none",
+                "visiblePainted",
+                "visibleFill",
+                "visibleStroke",
+                "visible",
+                "painted",
+                "fill",
+                "stroke",
+                "all",
+            ]),
+            full,
+        ),
+        "user-select" => (Keywords(&["auto", "none", "text", "all", "contain"]), full),
+        "resize" => (
+            Keywords(&["none", "both", "horizontal", "vertical", "block", "inline"]),
+            full,
+        ),
+        "appearance" => (
+            Keywords(&["none", "auto", "menulist-button", "textfield"]),
+            full,
+        ),
+        "content" => (Structural, structural),
+        "quotes" => (Structural, structural),
+        "transform" => (Structural, structural),
+        "transform-origin" => (Structural, structural),
+        "object-fit" => (
+            Keywords(&["fill", "contain", "cover", "none", "scale-down"]),
+            full,
+        ),
+        "object-position" => (Structural, structural),
+        "aspect-ratio" => (Structural, structural),
+        "container-type" => (
+            Keywords(&["normal", "size", "inline-size", "scroll-state"]),
+            full,
+        ),
+        "container-name" => (Structural, structural),
+        "will-change" => (Structural, structural),
+        "touch-action" => (Structural, structural),
+        "scroll-behavior" => (Keywords(&["auto", "smooth"]), full),
+        "color-scheme" => (Structural, structural),
+        "forced-color-adjust" => (Keywords(&["auto", "none"]), full),
+        "image-rendering" => (
+            Keywords(&["auto", "crisp-edges", "pixelated", "smooth"]),
+            full,
+        ),
+        "speak" => (Keywords(&["auto", "none", "normal"]), full),
+        // Complex shorthands and multi-value properties: structural validation only.
+        "margin"
+        | "padding"
+        | "inset"
+        | "inset-inline"
+        | "inset-block"
+        | "border-width"
+        | "border-style"
+        | "border-color"
+        | "overflow"
+        | "overscroll-behavior"
+        | "gap"
+        | "place-content"
+        | "place-items"
+        | "place-self"
+        | "border"
+        | "border-top"
+        | "border-right"
+        | "border-bottom"
+        | "border-left"
+        | "background"
+        | "background-image"
+        | "background-position"
+        | "background-size"
+        | "background-repeat"
+        | "background-attachment"
+        | "background-clip"
+        | "background-origin"
+        | "font"
+        | "font-family"
+        | "font-feature-settings"
+        | "flex"
+        | "flex-flow"
+        | "grid"
+        | "grid-template"
+        | "grid-template-columns"
+        | "grid-template-rows"
+        | "grid-template-areas"
+        | "grid-auto-columns"
+        | "grid-auto-rows"
+        | "grid-auto-flow"
+        | "grid-column"
+        | "grid-row"
+        | "grid-column-start"
+        | "grid-column-end"
+        | "grid-row-start"
+        | "grid-row-end"
+        | "grid-area"
+        | "transition"
+        | "transition-property"
+        | "transition-timing-function"
+        | "animation"
+        | "animation-name"
+        | "animation-timing-function"
+        | "animation-iteration-count"
+        | "animation-direction"
+        | "animation-fill-mode"
+        | "animation-play-state"
+        | "border-radius"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-left-radius"
+        | "border-bottom-right-radius"
+        | "border-image"
+        | "border-image-source"
+        | "border-image-slice"
+        | "border-image-width"
+        | "border-image-outset"
+        | "border-image-repeat"
+        | "box-shadow"
+        | "text-shadow"
+        | "outline"
+        | "outline-offset"
+        | "list-style"
+        | "text-decoration"
+        | "text-emphasis"
+        | "stroke-dasharray"
+        | "stroke-linecap"
+        | "stroke-linejoin"
+        | "fill-rule"
+        | "clip"
+        | "clip-path"
+        | "filter"
+        | "backdrop-filter"
+        | "mask"
+        | "mask-image"
+        | "counter-reset"
+        | "counter-increment"
+        | "counter-set"
+        | "page-break-before"
+        | "page-break-after"
+        | "page-break-inside"
+        | "break-before"
+        | "break-after"
+        | "break-inside"
+        | "column-count"
+        | "column-width"
+        | "columns"
+        | "column-rule"
+        | "column-span"
+        | "column-fill"
+        | "src"
+        | "font-display"
+        | "size-adjust"
+        | "ascent-override"
+        | "descent-override"
+        | "line-gap-override"
+        | "unicode-range"
+        | "all"
+        | "container"
+        | "text-wrap"
+        | "text-wrap-mode"
+        | "text-wrap-style"
+        | "line-clamp"
+        | "margin-inline"
+        | "margin-block"
+        | "padding-inline"
+        | "padding-block"
+        | "border-inline"
+        | "border-block"
+        | "border-inline-width"
+        | "border-block-width"
+        | "border-inline-style"
+        | "border-block-style"
+        | "border-inline-color"
+        | "border-block-color"
+        | "scroll-margin"
+        | "scroll-padding"
+        | "scroll-snap-type"
+        | "scroll-snap-align"
+        | "scroll-snap-stop"
+        | "overscroll-behavior-inline"
+        | "overscroll-behavior-block" => (Structural, structural),
+        _ => return None,
+    };
+    Some((grammar, coverage))
+}
+
+/// Whether `name` is a property this engine supports (standard property in the registry or
+/// a custom property).
+///
+/// Spec: CSS Cascade Level 4 §4.1 — unsupported properties make a declaration invalid.
+#[must_use]
+pub fn is_known_property(name: &str) -> bool {
+    name.starts_with("--") || property_grammar(&name.to_ascii_lowercase()).is_some()
+}
+
+/// Validates one declaration's value against the property grammar.
+///
+/// Values containing `var()` pass structurally because their validity can only be determined
+/// at computed-value time (CSS Custom Properties 1 §3.1); the resolver enforces the
+/// guaranteed-invalid fallback there. Cascade-wide keywords are valid for every property.
+///
+/// Spec: CSS Values Level 4 §1.4 and individual property definition tables.
+#[must_use]
+pub fn validate_declaration_value(name: &str, values: &[ComponentValue]) -> bool {
+    let trimmed = trim_whitespace_slice(values);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if name.starts_with("--") {
+        return true;
+    }
+    if is_cascade_wide_keyword(trimmed) {
+        return true;
+    }
+    if contains_var_reference(trimmed) {
+        return true;
+    }
+    let Some((grammar, coverage)) = property_grammar(&name.to_ascii_lowercase()) else {
+        return false;
+    };
+    if coverage == GrammarCoverage::Structural {
+        // Complex grammar deferred to the layout milestone: require non-empty and reject the
+        // most common corruption (a lone unknown keyword where the grammar obviously starts
+        // with a typed value is out of scope here — honest structural validation).
+        return true;
+    }
+    match grammar {
+        Grammar::Color => is_color(trimmed),
+        Grammar::Length => is_length(trimmed),
+        Grammar::LengthPercentage => is_length_percentage(trimmed),
+        Grammar::LengthPercentageOrAuto => {
+            is_single_ident_in(
+                trimmed,
+                &["auto", "none", "min-content", "max-content", "fit-content"],
+            ) || is_length_percentage(trimmed)
+        }
+        Grammar::LengthOrAuto => {
+            is_single_ident_in(trimmed, &["auto", "normal"]) || is_length(trimmed)
+        }
+        Grammar::NumberOrAuto => {
+            is_single_ident_in(trimmed, &["auto", "normal", "bold", "bolder", "lighter"])
+                || is_number(trimmed)
+        }
+        Grammar::Number => is_number(trimmed),
+        Grammar::NonNegativeNumber => {
+            matches!(
+                trim_whitespace_slice(trimmed),
+                [ComponentValue::PreservedToken(Token::Number { value, .. })] if *value >= 0.0
+            )
+        }
+        Grammar::Integer => is_integer(trimmed),
+        Grammar::IntegerOrAuto => is_single_ident_in(trimmed, &["auto"]) || is_integer(trimmed),
+        Grammar::Angle => is_angle(trimmed),
+        Grammar::Time => is_time(trimmed),
+        Grammar::BorderWidth => {
+            is_single_ident_in(trimmed, &["thin", "medium", "thick"]) || is_length(trimmed)
+        }
+        Grammar::Keywords(keywords) => {
+            // Multi-keyword grammars (display-outside/inside pairs etc.) validate as: every
+            // whitespace-separated ident must be in the keyword set, at least one present.
+            let mut idents = Vec::new();
+            for value in trimmed {
+                match value {
+                    ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                        idents.push(ident.clone());
+                    }
+                    ComponentValue::PreservedToken(Token::Whitespace) => {}
+                    _ => return false,
+                }
+            }
+            !idents.is_empty()
+                && idents
+                    .iter()
+                    .any(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
+                && idents
+                    .iter()
+                    .all(|ident| keywords.iter().any(|kw| ident.eq_ignore_ascii_case(kw)))
+        }
+        Grammar::Structural => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ae_css::parser::parse_component_values_str;
+
+    fn valid(name: &str, value: &str) -> bool {
+        validate_declaration_value(name, &parse_component_values_str(value))
+    }
+
+    #[test]
+    fn invalid_colors_and_lengths_are_rejected() {
+        assert!(!valid("color", "not-a-real-color"));
+        assert!(!valid("width", "nonsense"));
+        assert!(valid("color", "rgb(1, 2, 3)"));
+        assert!(valid("color", "oklch(0.5 0.1 200)"));
+        assert!(valid("width", "auto"));
+        assert!(valid("width", "50%"));
+        assert!(valid("width", "calc(10px + 2em)"));
+        assert!(!valid("width", ""));
+        assert!(!valid("definitely-not-a-property", "red"));
+    }
+
+    #[test]
+    fn cascade_wide_keywords_and_var_pass_structurally() {
+        assert!(valid("color", "inherit"));
+        assert!(valid("width", "var(--w)"));
+        assert!(valid("width", "var(--w, 10px)"));
+    }
+
+    #[test]
+    fn keyword_properties_enforce_keyword_sets() {
+        assert!(valid("display", "grid"));
+        assert!(valid("display", "inline-block"));
+        assert!(!valid("display", "not-a-display"));
+        assert!(valid("position", "absolute"));
+        assert!(!valid("border-top-style", "rotating"));
+        assert!(valid("border-top-width", "thin"));
+        assert!(valid("border-top-width", "2px"));
+    }
+
+    #[test]
+    fn custom_properties_accept_anything() {
+        assert!(valid("--Anything-Goes", "literally any tokens 123%"));
+    }
+}

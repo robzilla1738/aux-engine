@@ -47,22 +47,29 @@ pub struct StylesheetDiagnostic {
 /// Dotted cascade-layer name (`base.theme`).
 pub type LayerName = Vec<String>;
 
-/// Layer identity in stylesheet order.
+/// One segment of a cascade-layer path. Dotted names (`a.b`) and nested `@layer` blocks both
+/// decompose into multiple segments; tree ordering semantics are defined over these segments.
+///
+/// Spec: CSS Cascade Level 5 §6.4.2 (layer naming and nesting).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum LayerKey {
-    /// Named layer path.
-    Named(LayerName),
-    /// Anonymous layer identity, unique per block/import.
+pub enum LayerSegment {
+    /// One name component of a named layer.
+    Named(String),
+    /// Anonymous layer identity, unique per block/import within one stylesheet.
     Anonymous(u32),
 }
 
-/// Layer ordering entry. The implicit unlayered layer is not listed and is final for normal
-/// declarations, per Cascade 5 §6.4.3.
+/// Full path of nested layer segments from the outermost layer inward.
+pub type LayerPath = Vec<LayerSegment>;
+
+/// Layer ordering entry recording the first declaration of one layer path within this
+/// stylesheet. The resolver merges entries across document stylesheets in order to build the
+/// global layer tree ordering required by CSS Cascade Level 5 §6.4.3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerOrderEntry {
-    /// Stable key.
-    pub key: LayerKey,
-    /// Monotonic order of first appearance.
+    /// Full nested path of the declared layer.
+    pub path: LayerPath,
+    /// Monotonic order of first appearance within this stylesheet.
     pub order: u32,
 }
 
@@ -97,8 +104,10 @@ pub struct CompiledStyleRule {
     pub selector_text: String,
     /// Declarations in this declaration run.
     pub declarations: Vec<RawDeclaration>,
-    /// Layer order index; `None` is the implicit final unlayered layer.
-    pub layer_order: Option<u32>,
+    /// Nested layer path enclosing this rule; empty means unlayered (the implicit final
+    /// outer layer of Cascade 5 §6.4.3). Tree positional ordering is computed by the resolver
+    /// because layer ordering is global across all document stylesheets.
+    pub layer_path: LayerPath,
     /// Nested scopes, outermost first.
     pub scopes: Vec<ScopeSpec>,
     /// Conditional group wrappers, outermost first.
@@ -299,6 +308,10 @@ impl Stylesheet {
         let raw_rules = parse_stylesheet_rules(input);
         let mut builder = StylesheetBuilder::default();
         let rules = builder.build_rule_list(&raw_rules, None, &BuildContext::default());
+        // CSS Namespaces Level 1 §2.1: a selector using a namespace prefix never declared
+        // through `@namespace` is invalid, and the entire style rule must be dropped — the
+        // same error recovery a conforming parser applies at parse time.
+        validate_namespace_prefixes(&mut builder);
         Arc::new(Self {
             rules,
             style_rules: builder.style_rules,
@@ -352,10 +365,10 @@ impl StylesheetCache {
 
 #[derive(Debug, Clone, Default)]
 struct BuildContext {
-    layer: Option<LayerKey>,
-    layer_order: Option<u32>,
+    layer_path: LayerPath,
     conditions: Vec<RuleCondition>,
     scopes: Vec<ScopeSpec>,
+    depth: u32,
 }
 
 #[derive(Debug, Default)]
@@ -386,13 +399,21 @@ impl StylesheetBuilder {
         out
     }
 
-    fn intern_layer(&mut self, key: LayerKey) -> u32 {
-        if let Some(existing) = self.layer_entries.iter().find(|entry| entry.key == key) {
-            return existing.order;
+    /// Registers a layer path and every implicit parent prefix, in outermost-first order,
+    /// so first-appearance ordering is correct even when a nested layer is declared before
+    /// its parent (CSS Cascade 5 §6.4.2: implicit parents are created by dotted/nested use).
+    fn intern_layer_path(&mut self, path: &LayerPath) {
+        for depth in 1..=path.len() {
+            let prefix: LayerPath = path[..depth].to_vec();
+            if self.layer_entries.iter().any(|entry| entry.path == prefix) {
+                continue;
+            }
+            let order = u32::try_from(self.layer_entries.len()).unwrap_or(u32::MAX);
+            self.layer_entries.push(LayerOrderEntry {
+                path: prefix,
+                order,
+            });
         }
-        let order = u32::try_from(self.layer_entries.len()).unwrap_or(u32::MAX);
-        self.layer_entries.push(LayerOrderEntry { key, order });
-        order
     }
 
     fn build_rule_list(
@@ -416,6 +437,16 @@ impl StylesheetBuilder {
         parent: Option<&SelectorList>,
         context: &BuildContext,
     ) -> Vec<CssRule> {
+        if context.depth >= crate::parser::MAX_NESTING_DEPTH {
+            self.diagnostic(
+                "rule nesting exceeds the deterministic depth budget; subtree dropped",
+                format!("depth {}", context.depth),
+            );
+            return Vec::new();
+        }
+        let mut elevated = context.clone();
+        elevated.depth = elevated.depth.saturating_add(1);
+        let context = &elevated;
         if parent.is_none() {
             let raw = parse_rules_from_values(values);
             return self.build_rule_list(&raw, None, context);
@@ -457,6 +488,21 @@ impl StylesheetBuilder {
         parent: Option<&SelectorList>,
         context: &BuildContext,
     ) -> Option<StyleRule> {
+        if context.depth >= crate::parser::MAX_NESTING_DEPTH {
+            self.diagnostic(
+                "style rule nesting exceeds the deterministic depth budget; rule dropped",
+                serialize_component_values(&raw.prelude),
+            );
+            return None;
+        }
+        let mut elevated;
+        let context = if parent.is_some() {
+            elevated = context.clone();
+            elevated.depth = elevated.depth.saturating_add(1);
+            &elevated
+        } else {
+            context
+        };
         let selector_text = serialize_component_values(&raw.prelude);
         let selectors = if let Some(parent) = parent {
             parse_nested_selector_list(&raw.prelude, parent).ok()
@@ -528,7 +574,7 @@ impl StylesheetBuilder {
             selectors: selectors.clone(),
             selector_text: selector_text.to_owned(),
             declarations: declarations.to_vec(),
-            layer_order: context.layer_order,
+            layer_path: context.layer_path.clone(),
             scopes: context.scopes.clone(),
             conditions: context.conditions.clone(),
             source_order,
@@ -628,13 +674,16 @@ impl StylesheetBuilder {
             "import" => {
                 let rule = parse_import(at);
                 if let Some(layer) = &rule.layer {
-                    let key = LayerKey::Named(layer.clone());
-                    let order = self.intern_layer(key.clone());
-                    debug_assert_eq!(self.layer_entries[order as usize].key, key);
+                    let path: LayerPath = layer
+                        .iter()
+                        .map(|seg| LayerSegment::Named(seg.clone()))
+                        .collect();
+                    self.intern_layer_path(&path);
                 } else if rule.anonymous_layer {
                     self.next_anonymous_layer = self.next_anonymous_layer.saturating_add(1);
-                    let key = LayerKey::Anonymous(self.next_anonymous_layer);
-                    self.intern_layer(key);
+                    self.intern_layer_path(&vec![LayerSegment::Anonymous(
+                        self.next_anonymous_layer,
+                    )]);
                 }
                 self.imports.push(rule.clone());
                 Some(CssRule::Import(rule))
@@ -679,23 +728,24 @@ impl StylesheetBuilder {
         if at.block.is_none() {
             let names = parse_layer_names(&at.prelude);
             for name in &names {
-                let key = qualify_layer_name(context.layer.as_ref(), name.clone());
-                self.intern_layer(key);
+                let path = qualify_layer_path(&context.layer_path, name);
+                self.intern_layer_path(&path);
             }
             return CssRule::LayerStatement(names);
         }
         let mut names = parse_layer_names(&at.prelude);
         let name = if names.len() == 1 { names.pop() } else { None };
-        let key = if let Some(name) = name.clone() {
-            qualify_layer_name(context.layer.as_ref(), name)
+        let path = if let Some(name) = name.clone() {
+            qualify_layer_path(&context.layer_path, &name)
         } else {
             self.next_anonymous_layer = self.next_anonymous_layer.saturating_add(1);
-            LayerKey::Anonymous(self.next_anonymous_layer)
+            let mut path = context.layer_path.clone();
+            path.push(LayerSegment::Anonymous(self.next_anonymous_layer));
+            path
         };
-        let order = self.intern_layer(key.clone());
+        self.intern_layer_path(&path);
         let mut nested_context = context.clone();
-        nested_context.layer = Some(key);
-        nested_context.layer_order = Some(order);
+        nested_context.layer_path = path;
         let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
             self.build_nested_block(block, parent, &nested_context)
         });
@@ -789,15 +839,14 @@ impl StylesheetBuilder {
     }
 }
 
-fn qualify_layer_name(parent: Option<&LayerKey>, name: LayerName) -> LayerKey {
-    match parent {
-        Some(LayerKey::Named(prefix)) => {
-            let mut full = prefix.clone();
-            full.extend(name);
-            LayerKey::Named(full)
-        }
-        _ => LayerKey::Named(name),
-    }
+/// Appends a dotted layer name to the enclosing layer path, one segment per dot component.
+///
+/// Spec: CSS Cascade Level 5 §6.4.2 — a layer declared inside `@layer a` as `b` or `a.b`
+/// nesting semantics produce path segments in order.
+fn qualify_layer_path(parent: &LayerPath, name: &LayerName) -> LayerPath {
+    let mut path = parent.clone();
+    path.extend(name.iter().map(|seg| LayerSegment::Named(seg.clone())));
+    path
 }
 
 fn parse_layer_names(values: &[ComponentValue]) -> Vec<LayerName> {
@@ -1052,7 +1101,9 @@ fn parse_keyframe_offsets(values: &[ComponentValue]) -> Vec<f64> {
                     }
                 }
                 [ComponentValue::PreservedToken(Token::Percentage { value, .. })] => {
-                    Some((value / 100.0).clamp(0.0, 1.0))
+                    // CSS Animations 1 §4: keyframe offsets outside 0%-100% are invalid and
+                    // the keyframe selector must be ignored, never clamped.
+                    (0.0..=100.0).contains(value).then_some(value / 100.0)
                 }
                 _ => None,
             }
@@ -1074,6 +1125,100 @@ fn unquote_simple_string(value: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Drops compiled rules whose selectors reference undeclared namespace prefixes.
+///
+/// Spec: CSS Namespaces Level 1 §2.1 and Selectors Level 4 §3.2 — undeclared prefixes make
+/// the selector invalid. Because `@namespace` mappings are only complete once the whole
+/// stylesheet is parsed, validation is a post-pass rather than inline during building.
+fn validate_namespace_prefixes(builder: &mut StylesheetBuilder) {
+    let namespaces = builder.namespaces.clone();
+    let mut valid_rules = Vec::new();
+    let mut dropped = 0_u32;
+    for rule in std::mem::take(&mut builder.style_rules) {
+        if rule
+            .selectors
+            .selectors
+            .iter()
+            .all(|selector| selector_namespaces_declared(selector, &namespaces))
+        {
+            valid_rules.push(rule);
+        } else {
+            dropped = dropped.saturating_add(1);
+            builder.diagnostic(
+                "style rule dropped: selector uses an undeclared namespace prefix",
+                rule.selector_text.clone(),
+            );
+        }
+    }
+    let _ = dropped;
+    builder.style_rules = valid_rules;
+}
+
+fn selector_namespaces_declared(
+    selector: &crate::selector::ComplexSelector,
+    namespaces: &HashMap<String, String>,
+) -> bool {
+    use crate::selector::{PseudoClass, SimpleSelector};
+    fn constraint_declared(
+        constraint: Option<&crate::selector::NamespaceConstraint>,
+        namespaces: &HashMap<String, String>,
+    ) -> bool {
+        !matches!(
+            constraint,
+            Some(crate::selector::NamespaceConstraint::Prefix(prefix))
+                if !namespaces.contains_key(prefix)
+        )
+    }
+    for compound in &selector.compounds {
+        for simple in &compound.simples {
+            match simple {
+                SimpleSelector::Universal(namespace) | SimpleSelector::Type { namespace, .. } => {
+                    if !constraint_declared(namespace.as_ref(), namespaces) {
+                        return false;
+                    }
+                }
+                SimpleSelector::Attribute(attr) => {
+                    if !constraint_declared(attr.namespace.as_ref(), namespaces) {
+                        return false;
+                    }
+                }
+                SimpleSelector::PseudoClass(pseudo) => match pseudo {
+                    PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) => {
+                        if !list
+                            .selectors
+                            .iter()
+                            .all(|sel| selector_namespaces_declared(sel, namespaces))
+                        {
+                            return false;
+                        }
+                    }
+                    PseudoClass::Has(relatives) => {
+                        if !relatives
+                            .iter()
+                            .all(|rel| selector_namespaces_declared(&rel.selector, namespaces))
+                        {
+                            return false;
+                        }
+                    }
+                    PseudoClass::NthChild(nth) | PseudoClass::NthLastChild(nth) => {
+                        if let Some(of) = &nth.of
+                            && !of
+                                .selectors
+                                .iter()
+                                .all(|sel| selector_namespaces_declared(sel, namespaces))
+                        {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1102,7 +1247,7 @@ mod tests {
         assert!(sheet.layer_order.len() >= 2);
         assert_eq!(sheet.style_rules.len(), 1);
         let rule = &sheet.style_rules[0];
-        assert!(rule.layer_order.is_some());
+        assert_eq!(rule.layer_path.len(), 1);
         assert_eq!(rule.conditions.len(), 1);
         assert_eq!(rule.scopes.len(), 1);
         assert!(sheet.keyframes.contains_key("spin"));
@@ -1143,5 +1288,56 @@ mod tests {
         let sheet = Stylesheet::parse(".valid, :unknown { color: red; } .ok { color: blue; }");
         assert_eq!(sheet.style_rules.len(), 1);
         assert_ne!(sheet.diagnostics.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn hostile_nesting_depth_is_bounded_without_crash() {
+        // Probe regression: deeply nested input must not overflow the stack. 4000 levels of
+        // nested blocks far exceeds the deterministic budget; parsing completes with
+        // degraded content instead of a process abort.
+        let mut input = String::new();
+        for _ in 0..4000 {
+            input.push_str("div { ");
+        }
+        input.push_str("color: red;");
+        for _ in 0..4000 {
+            input.push_str(" }");
+        }
+        let sheet = Stylesheet::parse(&input);
+        // The parse completes; deep subtrees are dropped with diagnostics rather than crash.
+        let _ = sheet.style_rules.len();
+    }
+
+    #[test]
+    fn hostile_media_nesting_is_bounded() {
+        let mut input = String::from("@media screen {");
+        for _ in 0..3000 {
+            input.push_str("@media screen {");
+        }
+        input.push_str("div { color: red; }");
+        for _ in 0..3001 {
+            input.push('}');
+        }
+        let sheet = Stylesheet::parse(&input);
+        let _ = sheet.style_rules.len();
+    }
+
+    #[test]
+    fn legitimate_nesting_within_budget_works() {
+        let mut input = String::new();
+        for _ in 0..20 {
+            input.push_str("div { ");
+        }
+        input.push_str("color: red;");
+        for _ in 0..20 {
+            input.push_str(" }");
+        }
+        let sheet = Stylesheet::parse(&input);
+        assert_eq!(sheet.style_rules.len(), 1);
     }
 }

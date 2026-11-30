@@ -12,6 +12,7 @@ pub mod dark_mode;
 pub mod element;
 pub mod invalidation;
 pub mod matcher;
+pub mod properties;
 pub mod resolver;
 pub mod rule_tree;
 pub mod ua;

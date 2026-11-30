@@ -147,14 +147,24 @@ impl AnPlusB {
 }
 
 /// Cursor over a slice of [`Token`]s implementing CSS Syntax Level 3 §5 algorithms.
+/// Maximum component-value nesting depth. Input beyond this budget is recovered as flat
+/// tokens instead of recursing; the value matches the order of magnitude used by shipping
+/// engines for parser hardening while remaining far above any legitimate stylesheet.
+pub const MAX_NESTING_DEPTH: u32 = 128;
+
 struct TokenParser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    depth: u32,
 }
 
 impl<'a> TokenParser<'a> {
     const fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn peek(&self) -> &'a Token {
@@ -254,7 +264,14 @@ impl<'a> TokenParser<'a> {
     }
 
     /// Spec: W3C CSS Syntax Module Level 3 §5.4.7 (Consume a component value).
+    ///
+    /// Nesting deeper than [`MAX_NESTING_DEPTH`] is deterministic error recovery rather than
+    /// unbounded recursion: the offending opener is consumed as a flat preserved token, so a
+    /// hostile stylesheet degrades to shallow content instead of aborting the process.
     fn consume_component_value(&mut self) -> ComponentValue {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return ComponentValue::PreservedToken(self.consume().clone());
+        }
         match self.peek() {
             Token::OpenCurly => ComponentValue::SimpleBlock {
                 kind: BlockKind::Curly,
@@ -277,17 +294,22 @@ impl<'a> TokenParser<'a> {
     fn consume_simple_block_contents(&mut self, kind: BlockKind) -> Vec<ComponentValue> {
         // Consume the opening delimiter.
         self.consume();
+        self.depth = self.depth.saturating_add(1);
         let mut values = Vec::new();
         loop {
             let is_end = match (kind, self.peek()) {
                 (BlockKind::Curly, Token::CloseCurly)
                 | (BlockKind::Square, Token::CloseSquare)
                 | (BlockKind::Paren, Token::CloseParen) => true,
-                (_, Token::Eof) => return values,
+                (_, Token::Eof) => {
+                    self.depth = self.depth.saturating_sub(1);
+                    return values;
+                }
                 _ => false,
             };
             if is_end {
                 self.consume();
+                self.depth = self.depth.saturating_sub(1);
                 return values;
             }
             values.push(self.consume_component_value());
@@ -301,6 +323,7 @@ impl<'a> TokenParser<'a> {
             _ => String::new(),
         };
         let mut values = Vec::new();
+        self.depth = self.depth.saturating_add(1);
         loop {
             match self.peek() {
                 Token::CloseParen => {
@@ -311,6 +334,7 @@ impl<'a> TokenParser<'a> {
                 _ => values.push(self.consume_component_value()),
             }
         }
+        self.depth = self.depth.saturating_sub(1);
         ComponentValue::Function {
             name,
             value: values,

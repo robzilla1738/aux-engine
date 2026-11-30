@@ -13,6 +13,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Maximum element-tree recursion depth for style resolution. Hostile or corrupt trees
+/// deeper than this budget resolve with default styles rather than overflowing the stack.
+pub const MAX_TREE_DEPTH: u32 = 512;
+
 /// Dynamic element state consumed by state pseudo-classes.
 ///
 /// Spec: W3C Selectors Level 4 §9–§12.
@@ -123,6 +127,13 @@ pub trait Element: Clone + PartialEq {
     /// Whether the element is the shadow host for `:host` matching.
     fn is_shadow_host(&self) -> bool {
         false
+    }
+
+    /// Raw `style` attribute text, if present. Inline declarations are element-attached
+    /// cascade participants (CSS Cascade 5 §6.1 criterion 3), so the resolver must see them
+    /// on every element — including ancestors, whose inline custom properties inherit.
+    fn style_attribute(&self) -> Option<String> {
+        None
     }
 }
 
@@ -348,5 +359,9 @@ impl Element for TestElement {
 
     fn directionality(&self) -> String {
         self.tree.nodes.borrow()[self.idx].dir.clone()
+    }
+
+    fn style_attribute(&self) -> Option<String> {
+        self.attribute("style")
     }
 }

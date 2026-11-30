@@ -71,6 +71,21 @@ pub struct InvalidationAnalysis {
     pub uses_structural_pseudos: bool,
 }
 
+impl InvalidationAnalysis {
+    /// Union of two analyses across sheets: any direction required by either sheet.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            attribute_change: self.attribute_change.union(other.attribute_change),
+            structural_change: self.structural_change.union(other.structural_change),
+            uses_has: self.uses_has || other.uses_has,
+            uses_sibling_combinators: self.uses_sibling_combinators
+                || other.uses_sibling_combinators,
+            uses_structural_pseudos: self.uses_structural_pseudos || other.uses_structural_pseudos,
+        }
+    }
+}
+
 impl Default for InvalidationAnalysis {
     fn default() -> Self {
         Self {

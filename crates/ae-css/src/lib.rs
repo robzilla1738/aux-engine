@@ -44,10 +44,10 @@ pub use parser::{
     parse_rules_from_values, parse_style_block_contents, parse_stylesheet_rules,
 };
 pub use stylesheet::{
-    CompiledStyleRule, CssRule, FontFaceRule, ImportRule, KeyframeBlock, KeyframesRule, LayerKey,
-    LayerName, LayerOrderEntry, NamespaceRule, PropertyRule, RuleCondition, ScopeSpec, StyleRule,
-    StyleRuleContent, Stylesheet, StylesheetCache, StylesheetDiagnostic, StylesheetHash,
-    UnknownAtRule,
+    CompiledStyleRule, CssRule, FontFaceRule, ImportRule, KeyframeBlock, KeyframesRule, LayerName,
+    LayerOrderEntry, LayerPath, LayerSegment, NamespaceRule, PropertyRule, RuleCondition,
+    ScopeSpec, StyleRule, StyleRuleContent, Stylesheet, StylesheetCache, StylesheetDiagnostic,
+    StylesheetHash, UnknownAtRule,
 };
 
 pub use tokenizer::{SpannedToken, Token, Tokenizer, preprocess_input, tokenize, tokenize_spanned};

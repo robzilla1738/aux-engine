@@ -826,6 +826,16 @@ fn parse_media_value_at(values: &[ComponentValue], start: usize) -> Option<(Medi
     Some((value, pos))
 }
 
+/// Ordered color-gamut capability rank (Media Queries 4 §5.4).
+fn gamut_rank(gamut: &str) -> u8 {
+    match gamut {
+        "srgb" => 1,
+        "p3" => 2,
+        "rec2020" => 3,
+        _ => 0,
+    }
+}
+
 /// Evaluates one media feature leaf.
 ///
 /// Spec: W3C Media Queries Level 4 §2.4 and §4–§7.
@@ -895,6 +905,11 @@ fn evaluate_plain_feature(name: &str, value: &MediaValue, env: &MediaEnvironment
             let MediaValue::Ident(expected) = value else {
                 return Kleene::False;
             };
+            if name == "color-gamut" {
+                // Media Queries 4 §5.4: gamuts form an ordered capability chain
+                // srgb < p3 < rec2020; a wider display supports every narrower gamut.
+                return Kleene::from_bool(gamut_rank(actual) >= gamut_rank(expected));
+            }
             Kleene::from_bool(actual.eq_ignore_ascii_case(expected))
         }
         FeatureKind::Length
@@ -1003,11 +1018,11 @@ fn feature_kind(name: &str) -> FeatureKind {
         "color"
         | "color-index"
         | "monochrome"
+        | "grid"
         | "horizontal-viewport-segments"
         | "vertical-viewport-segments" => FeatureKind::Number,
         "orientation"
         | "scan"
-        | "grid"
         | "update"
         | "overflow-block"
         | "overflow-inline"
@@ -1048,7 +1063,6 @@ fn feature_discrete_value<'a>(name: &str, env: &'a MediaEnvironment) -> Option<&
             }
         }
         "scan" => env.scan.as_deref(),
-        "grid" => Some(if env.grid { "1" } else { "0" }),
         "update" => Some(&env.update),
         "overflow-block" => Some(&env.overflow_block),
         "overflow-inline" => Some(&env.overflow_inline),
@@ -1084,6 +1098,9 @@ fn feature_number(name: &str, env: &MediaEnvironment) -> Option<f64> {
         "color" => Some(f64::from(env.color_bits)),
         "color-index" => Some(f64::from(env.color_index)),
         "monochrome" => Some(f64::from(env.monochrome_bits)),
+        // Media Queries 4 §2.5: grid is an `<mq-boolean>` numeric feature — 1 for grid
+        // displays, 0 otherwise. `(grid)` boolean context tests nonzero; `(grid: 0)` compares.
+        "grid" => Some(if env.grid { 1.0 } else { 0.0 }),
         "horizontal-viewport-segments" => Some(f64::from(env.horizontal_viewport_segments)),
         "vertical-viewport-segments" => Some(f64::from(env.vertical_viewport_segments)),
         _ => None,
@@ -1225,5 +1242,51 @@ mod tests {
         assert!(parse("(prefers-reduced-motion: reduce)").matches(&env));
         assert!(parse("(pointer: coarse)").matches(&env));
         assert!(!parse("(hover: none)").matches(&env));
+    }
+}
+
+#[cfg(test)]
+mod gamut_grid_tests {
+    use super::*;
+
+    fn parse(input: &str) -> MediaQueryList {
+        parse_media_query_list(&crate::parser::parse_component_values_str(input))
+    }
+
+    #[test]
+    fn grid_is_numeric_mq_boolean() {
+        // Probe regression: `(grid)` must be false in a non-grid environment and `(grid: 0)`
+        // must be true — grid is a numeric mq-boolean, not a discrete presence test.
+        let env = MediaEnvironment::default();
+        assert!(!parse("(grid)").matches(&env));
+        assert!(parse("(grid: 0)").matches(&env));
+        assert!(!parse("(grid: 1)").matches(&env));
+        let grid_env = MediaEnvironment {
+            grid: true,
+            ..MediaEnvironment::default()
+        };
+        assert!(parse("(grid)").matches(&grid_env));
+        assert!(parse("(grid: 1)").matches(&grid_env));
+    }
+
+    #[test]
+    fn color_gamut_uses_ordered_capability_chain() {
+        // Probe regression: a P3 display also supports srgb.
+        let p3_env = MediaEnvironment {
+            color_gamut: "p3".to_owned(),
+            ..MediaEnvironment::default()
+        };
+        assert!(parse("(color-gamut: srgb)").matches(&p3_env));
+        assert!(parse("(color-gamut: p3)").matches(&p3_env));
+        assert!(!parse("(color-gamut: rec2020)").matches(&p3_env));
+        let rec_env = MediaEnvironment {
+            color_gamut: "rec2020".to_owned(),
+            ..MediaEnvironment::default()
+        };
+        assert!(parse("(color-gamut: rec2020)").matches(&rec_env));
+        assert!(parse("(color-gamut: p3)").matches(&rec_env));
+        let srgb_env = MediaEnvironment::default();
+        assert!(parse("(color-gamut: srgb)").matches(&srgb_env));
+        assert!(!parse("(color-gamut: p3)").matches(&srgb_env));
     }
 }

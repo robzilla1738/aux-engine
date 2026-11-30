@@ -32,24 +32,44 @@ pub enum Importance {
 }
 
 /// One declaration input to the cascade with full precedence metadata.
+///
+/// Spec: CSS Cascading and Inheritance Level 5 §6.1 — the criteria in descending order of
+/// precedence are: origin/importance, context, element-attached styles, layers, specificity,
+/// (Cascade 6: weak scope proximity), order of appearance.
 #[derive(Debug, Clone)]
 pub struct CascadeInput {
-    /// Parsed declaration.
+    /// Parsed declaration. Custom property names preserve case; standard property names are
+    /// ASCII case-insensitive and normalized lowercase by the resolver.
     pub declaration: RawDeclaration,
     /// Cascade origin.
     pub origin: CascadeOrigin,
-    /// Layer order index; `None` means the implicit outer (unlayered) layer.
-    pub layer_order: Option<u32>,
-    /// Total count of explicit layer order entries in scope (needed for important reversal).
-    pub layer_count: u32,
-    /// Selector specificity of the winning selector.
+    /// Whether the declaration is element-attached (style attribute) rather than mapped
+    /// through a style rule. Element-attached declarations beat rule-mapped declarations of
+    /// the same origin and importance before layers are even consulted (§6.1 criterion 3).
+    pub element_attached: bool,
+    /// Positional layer segments including the trailing implicit-sub-layer marker
+    /// ([`LAYER_IMPLICIT`]). Empty positions are impossible; unlayered declarations use
+    /// `vec![LAYER_IMPLICIT]` (the implicit outer layer). Compared lexicographically:
+    /// later positions win for normal declarations, earlier positions win for important
+    /// ones (§6.4.3 reversal).
+    pub layer_position: Vec<u32>,
+    /// Selector specificity of the winning selector; zero for element-attached declarations
+    /// because they win or lose on the element-attached criterion, never on specificity.
     pub specificity: Specificity,
+    /// `@scope` proximity: number of scope-root hops between the scoping root and the element.
+    /// `None` for unscoped declarations. Weak criterion: applied only after specificity ties
+    /// and only between two scoped declarations (CSS Cascade 6 §3.5.5).
+    pub proximity: Option<u32>,
     /// Document order of appearance.
     pub order: u32,
-    /// `@scope` proximity: number of scope-root hops between the scoping root and the element;
-    /// `u32::MAX` for unscoped. Lower proximity wins ties.
-    pub proximity: u32,
 }
+
+/// Layer-position sentinel sorting after every explicit nested layer at its level.
+///
+/// Spec: CSS Cascade Level 5 §6.4.3 — within each layer, nested layers sort in appearance
+/// order and the layer's own unlayered rules form an implicit sub-layer *after* them; the
+/// implicit outer layer sorts after all explicit outer layers.
+pub const LAYER_IMPLICIT: u32 = u32::MAX;
 
 impl CascadeInput {
     fn importance(&self) -> Importance {
@@ -65,7 +85,7 @@ impl CascadeInput {
     /// UA normal 0 < user normal 1 < author normal 2 < author important 3
     /// < user important 4 < UA important 5.
     ///
-    /// Spec: CSS Cascade Level 5 §6.4.4.1.
+    /// Spec: CSS Cascade Level 5 §6.1 criterion 1.
     fn origin_rank(&self) -> u8 {
         match (self.origin, self.importance()) {
             (CascadeOrigin::UserAgent, Importance::Normal) => 0,
@@ -77,40 +97,62 @@ impl CascadeInput {
         }
     }
 
-    /// Layer rank: higher wins.
-    /// Normal declarations: later layers beat earlier layers, and the implicit unlayered
-    /// layer beats all explicit layers. Important declarations reverse layer ordering, and
-    /// layered important beats unlayered important.
+    /// Compares cascade precedence exactly per CSS Cascade Level 5 §6.1 and Level 6 §3.5.5.
+    /// Returns [`std::cmp::Ordering::Greater`] when `self` wins over `other`.
     ///
-    /// Spec: CSS Cascade Level 5 §6.4.3.
-    fn layer_rank(&self) -> u32 {
-        let count = u64::from(self.layer_count);
-        match (self.importance(), self.layer_order) {
-            (Importance::Normal, Some(order)) => order.saturating_add(1),
-            // The implicit unlayered layer is final for normal declarations regardless of how
-            // many explicit layers exist (CSS Cascade 5 §6.4.3).
-            (Importance::Normal, None) => u32::MAX - 1,
-            (Importance::Important, Some(order)) => {
-                u32::try_from(count.saturating_sub(u64::from(order)) + 1).unwrap_or(u32::MAX)
-            }
-            (Importance::Important, None) => 0,
-        }
-    }
-
-    /// Full precedence key; lexicographically larger wins.
-    ///
-    /// Spec: CSS Cascade Level 5 §6.4.4 ordering: origin/importance, then scope proximity
-    /// (smaller wins so it is inverted), then layer, specificity, and order of appearance.
+    /// Criteria in order: origin/importance, element-attached, layer position (important
+    /// reversed), specificity, weak scope proximity, order of appearance. Encapsulation
+    /// context is not yet a criterion because shadow DOM trees do not exist before the DOM
+    /// milestone; when they land, the context comparison slots in at position two.
     #[must_use]
-    pub fn precedence_key(&self) -> (u8, u32, u32, Specificity, u32) {
-        (
-            self.origin_rank(),
-            u32::MAX - self.proximity.min(u32::MAX - 1),
-            self.layer_rank(),
-            self.specificity,
-            self.order,
-        )
+    pub fn compare_precedence(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        // 1. Origin and importance.
+        let ordering = self.origin_rank().cmp(&other.origin_rank());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        // 2. (Encapsulation context — no shadow trees exist yet in this engine.)
+        // 3. Element-attached styles beat rule-mapped declarations of the same importance.
+        let ordering = self.element_attached.cmp(&other.element_attached);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        // 4. Layer positions: later wins for normal, earlier wins for important.
+        let ordering = compare_layer_positions(&self.layer_position, &other.layer_position);
+        if ordering != Ordering::Equal {
+            return if self.importance() == Importance::Important {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+        }
+        // 5. Specificity.
+        let ordering = self.specificity.cmp(&other.specificity);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        // 6. Weak scope proximity: only when both declarations are scoped; smaller proximity
+        // (fewer hops from the scoping root) wins. Unscoped participants never gain an
+        // advantage here — the tie falls through to order of appearance (Cascade 6 §3.5.5).
+        if let (Some(a), Some(b)) = (self.proximity, other.proximity) {
+            let ordering = b.cmp(&a);
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        // 7. Order of appearance: later wins.
+        self.order.cmp(&other.order)
     }
+}
+
+/// Lexicographic comparison of layer positions, treating missing trailing segments as
+/// implicitly smaller (a parent layer's own content always sits in its implicit sub-layer,
+/// which sorts after nested layers — so positions are always fully terminated with
+/// [`LAYER_IMPLICIT`] by construction and plain lexicographic order is exactly the flat
+/// order of CSS Cascade 5 §6.4.3).
+fn compare_layer_positions(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+    a.cmp(b)
 }
 
 /// Result of cascading one property: the winning input.
@@ -124,31 +166,47 @@ pub struct CascadedProperty {
 ///
 /// Spec: CSS Cascade Level 5 §6.1 — "the cascade takes an unordered list of declared values
 /// and outputs a single cascaded value per property."
+///
+/// Standard property names are matched ASCII case-insensitively; custom property names are
+/// case-sensitive per CSS Custom Properties Level 1 §2.1 and are never folded.
 #[must_use]
 pub fn cascade_declarations(inputs: &[CascadeInput]) -> Vec<CascadedProperty> {
     let mut winners: Vec<(String, usize)> = Vec::new();
-    let mut ordered: Vec<&CascadeInput> = inputs.iter().collect();
     for (idx, input) in inputs.iter().enumerate() {
-        let name = input.declaration.name.to_ascii_lowercase();
+        let name = cascade_property_key(&input.declaration.name);
         match winners.iter_mut().find(|(n, _)| *n == name) {
             Some((_, best_idx)) => {
                 let best = &inputs[*best_idx];
-                if input.precedence_key() >= best.precedence_key() {
+                // `>=` semantics are encoded inside compare_precedence through order of
+                // appearance: strictly winning candidates replace the incumbent, exact ties
+                // are impossible because order is unique per declaration run.
+                if input.compare_precedence(best) != std::cmp::Ordering::Less {
                     *best_idx = idx;
                 }
             }
             None => winners.push((name, idx)),
         }
     }
-    // Keep output ordered by winning declaration appearance for deterministic downstream use.
     winners.sort_by_key(|(_, idx)| inputs[*idx].order);
-    ordered.clear();
     winners
         .into_iter()
         .map(|(_, idx)| CascadedProperty {
             input: inputs[idx].clone(),
         })
         .collect()
+}
+
+/// Cascade map key for a property name: custom properties are case-sensitive, everything
+/// else is ASCII-insensitive.
+///
+/// Spec: CSS Custom Properties Level 1 §2.1 — "custom property names are case-sensitive".
+#[must_use]
+pub fn cascade_property_key(name: &str) -> String {
+    if name.starts_with("--") {
+        name.to_owned()
+    } else {
+        name.to_ascii_lowercase()
+    }
 }
 
 /// Expands the well-defined multi-longhand shorthands in a declaration list.
@@ -324,12 +382,24 @@ mod tests {
         CascadeInput {
             declaration: decl(name, value, important),
             origin,
-            layer_order: None,
-            layer_count: 0,
+            element_attached: false,
+            layer_position: vec![LAYER_IMPLICIT],
             specificity: Specificity::ZERO,
+            proximity: None,
             order,
-            proximity: u32::MAX,
         }
+    }
+
+    fn winner_value<'a>(out: &'a [CascadedProperty], property: &str) -> &'a [ComponentValue] {
+        out.iter()
+            .find(|c| cascade_property_key(&c.input.declaration.name) == property)
+            .map_or(&[][..], |c| c.input.declaration.value.as_slice())
+    }
+
+    fn has_ident(values: &[ComponentValue], needle: &str) -> bool {
+        values
+            .iter()
+            .any(|v| matches!(v, ComponentValue::PreservedToken(Token::Ident(i)) if i == needle))
     }
 
     #[test]
@@ -345,43 +415,99 @@ mod tests {
     }
 
     #[test]
-    fn later_order_wins_within_same_precedence() {
-        let inputs = vec![
-            input("color", "red", false, CascadeOrigin::Author, 0),
-            input("color", "blue", false, CascadeOrigin::Author, 1),
-        ];
-        let out = cascade_declarations(&inputs);
-        assert_eq!(out.len(), 1);
-        // blue won
-        assert!(
-            out[0].input.declaration.value.iter().any(
-                |v| matches!(v, ComponentValue::PreservedToken(Token::Ident(i)) if i == "blue")
-            )
-        );
+    fn element_attached_beats_rule_mapped_before_layers() {
+        // Probe regression: inline important must beat layered author important.
+        let mut layered_important = input("color", "red", true, CascadeOrigin::Author, 0);
+        layered_important.layer_position = vec![0, LAYER_IMPLICIT];
+        let mut inline_important = input("color", "blue", true, CascadeOrigin::Author, 1);
+        inline_important.element_attached = true;
+        let out = cascade_declarations(&[layered_important, inline_important]);
+        assert!(has_ident(winner_value(&out, "color"), "blue"));
+
+        // Normal element-attached beats layered normal as well.
+        let mut layered = input("color", "red", false, CascadeOrigin::Author, 0);
+        layered.layer_position = vec![0, LAYER_IMPLICIT];
+        let mut inline_normal = input("color", "blue", false, CascadeOrigin::Author, 1);
+        inline_normal.element_attached = true;
+        let out = cascade_declarations(&[layered, inline_normal]);
+        assert!(has_ident(winner_value(&out, "color"), "blue"));
+
+        // But element-attached normal still loses to rule-mapped important (importance first).
+        let rule_important = input("color", "red", true, CascadeOrigin::Author, 0);
+        let mut inline_normal = input("color", "blue", false, CascadeOrigin::Author, 1);
+        inline_normal.element_attached = true;
+        let out = cascade_declarations(&[rule_important, inline_normal]);
+        assert!(has_ident(winner_value(&out, "color"), "red"));
     }
 
     #[test]
-    fn unlayered_normal_beats_layered_and_important_reverses() {
-        let mut layered = input("color", "red", false, CascadeOrigin::Author, 0);
-        layered.layer_order = Some(0);
-        layered.layer_count = 1;
-        let unlayered = input("color", "blue", false, CascadeOrigin::Author, 1);
-        let out = cascade_declarations(&[layered.clone(), unlayered]);
-        assert!(
-            out[0].input.declaration.value.iter().any(
-                |v| matches!(v, ComponentValue::PreservedToken(Token::Ident(i)) if i == "blue")
-            )
-        );
+    fn specificity_precedes_weak_scope_proximity() {
+        // Probe regression: unscoped high-specificity must beat scoped lower-specificity.
+        // #x (1,0,0) unscoped vs scoped div (0,0,1) with proximity 0.
+        let mut unscoped = input("color", "red", false, CascadeOrigin::Author, 0);
+        unscoped.specificity = Specificity::new(1, 0, 0);
+        let mut scoped = input("color", "blue", false, CascadeOrigin::Author, 1);
+        scoped.specificity = Specificity::new(0, 0, 1);
+        scoped.proximity = Some(0);
+        let out = cascade_declarations(&[scoped, unscoped]);
+        assert!(has_ident(winner_value(&out, "color"), "red"));
+    }
 
-        layered.declaration.important = true;
-        let mut unlayered_imp = input("color", "blue", true, CascadeOrigin::Author, 1);
-        unlayered_imp.declaration.important = true;
-        let out = cascade_declarations(&[layered, unlayered_imp]);
-        assert!(
-            out[0].input.declaration.value.iter().any(
-                |v| matches!(v, ComponentValue::PreservedToken(Token::Ident(i)) if i == "red")
-            )
-        );
+    #[test]
+    fn proximity_only_breaks_specificity_ties_between_scoped_rules() {
+        let mut near = input("color", "red", false, CascadeOrigin::Author, 0);
+        near.proximity = Some(0);
+        let mut far = input("color", "blue", false, CascadeOrigin::Author, 1);
+        far.proximity = Some(2);
+        // Equal specificity: nearer scope wins even though it is earlier in source order.
+        let out = cascade_declarations(&[near.clone(), far]);
+        assert!(has_ident(winner_value(&out, "color"), "red"));
+
+        // Unscoped vs scoped falls through to source order (weak criterion).
+        let unscoped = input("color", "green", false, CascadeOrigin::Author, 2);
+        let out = cascade_declarations(&[near.clone(), unscoped]);
+        assert!(has_ident(winner_value(&out, "color"), "green"));
+    }
+
+    #[test]
+    fn nested_layer_tree_positions_compare_correctly() {
+        // Spec example ordering: direct rules in @layer a sort AFTER nested a.b rules
+        // (implicit sub-layer after nested layers), so for normal declarations direct-in-a wins.
+        let mut in_nested = input("color", "red", false, CascadeOrigin::Author, 0);
+        in_nested.layer_position = vec![0, 0, LAYER_IMPLICIT]; // a.b implicit sublayer
+        let mut direct_in_a = input("color", "blue", false, CascadeOrigin::Author, 1);
+        direct_in_a.layer_position = vec![0, LAYER_IMPLICIT]; // a implicit sublayer
+        let out = cascade_declarations(&[in_nested, direct_in_a]);
+        assert!(has_ident(winner_value(&out, "color"), "blue"));
+
+        // Important reverses: nested a.b important beats direct-in-a important.
+        let mut in_nested = input("color", "red", true, CascadeOrigin::Author, 0);
+        in_nested.layer_position = vec![0, 0, LAYER_IMPLICIT];
+        let mut direct_in_a = input("color", "blue", true, CascadeOrigin::Author, 1);
+        direct_in_a.layer_position = vec![0, LAYER_IMPLICIT];
+        let out = cascade_declarations(&[in_nested, direct_in_a]);
+        assert!(has_ident(winner_value(&out, "color"), "red"));
+
+        // Unlayered beats all layered normal.
+        let unlayered = input("color", "green", false, CascadeOrigin::Author, 2);
+        let mut in_nested = input("color", "red", false, CascadeOrigin::Author, 0);
+        in_nested.layer_position = vec![0, 0, LAYER_IMPLICIT];
+        let out = cascade_declarations(&[in_nested, unlayered]);
+        assert!(has_ident(winner_value(&out, "color"), "green"));
+    }
+
+    #[test]
+    fn custom_property_names_are_case_sensitive() {
+        let upper = input("--A", "red", false, CascadeOrigin::Author, 0);
+        let lower = input("--a", "blue", false, CascadeOrigin::Author, 1);
+        let out = cascade_declarations(&[upper, lower]);
+        // Both survive as distinct properties.
+        assert_eq!(out.len(), 2);
+        // Standard properties fold case.
+        let upper = input("COLOR", "red", false, CascadeOrigin::Author, 0);
+        let lower = input("color", "blue", false, CascadeOrigin::Author, 1);
+        let out = cascade_declarations(&[upper, lower]);
+        assert_eq!(out.len(), 1);
     }
 
     #[test]
@@ -390,10 +516,8 @@ mod tests {
         assert_eq!(expanded.len(), 4);
         assert_eq!(expanded[0].name, "margin-top");
         assert_eq!(expanded[3].name, "margin-left");
-        // three values: left replicates right (2px)
-        assert!(expanded[3]
-            .value
-            .iter()
-            .any(|v| matches!(v, ComponentValue::PreservedToken(Token::Dimension { unit, .. }) if unit == "px")));
+        assert!(expanded[3].value.iter().any(|v| {
+            matches!(v, ComponentValue::PreservedToken(Token::Dimension { unit, .. }) if unit == "px")
+        }));
     }
 }

@@ -82,6 +82,7 @@ fn run_verify(root: &Path) -> Result<(), String> {
     run_step(root, &cargo, &["test", "--workspace"])?;
     run_specgen_check(root, &cargo)?;
     run_corpus_smokes(root, &cargo)?;
+    run_parse_audits(root, &cargo)?;
     run_oracle_smoke(root)?;
     run_fuzz_compile_check(root, &cargo)?;
 
@@ -128,25 +129,25 @@ fn run_corpus_smokes(root: &Path, cargo: &str) -> Result<(), String> {
     let rows = [
         (
             "wpt",
-            "tools/testing/fixtures/wpt/adapter.py",
+            "tools/testing/fixtures/wpt/fixture_double.py",
             "tools/testing/fixtures/wpt/cases",
             "target/smoke/wpt.json",
         ),
         (
             "test262",
-            "tools/testing/fixtures/test262/adapter.py",
+            "tools/testing/fixtures/test262/fixture_double.py",
             "tools/testing/fixtures/test262/cases",
             "target/smoke/test262.json",
         ),
         (
             "html5lib-tree",
-            "tools/testing/fixtures/html5lib/tree/adapter.py",
+            "tools/testing/fixtures/html5lib/tree/fixture_double.py",
             "tools/testing/fixtures/html5lib/tree",
             "target/smoke/html-tree.json",
         ),
         (
             "html5lib-tokenizer",
-            "tools/testing/fixtures/html5lib/tokenizer/adapter.py",
+            "tools/testing/fixtures/html5lib/tokenizer/fixture_double.py",
             "tools/testing/fixtures/html5lib/tokenizer",
             "target/smoke/html-tokenizer.json",
         ),
@@ -168,12 +169,108 @@ fn run_corpus_smokes(root: &Path, cargo: &str) -> Result<(), String> {
                 adapter,
                 "--tests",
                 tests,
+                "--baseline",
+                "tools/testing/fixtures/wpt/baseline.json",
+                "--timeout-ms",
+                "30000",
                 "--out",
                 out,
             ],
         )?;
     }
     Ok(())
+}
+
+fn run_parse_audits(root: &Path, cargo: &str) -> Result<(), String> {
+    let fixture_rows = [
+        (
+            "test262-parse",
+            "x",
+            "tools/testing/fixtures/test262/cases",
+            "target/smoke/test262-parse-audit.json",
+        ),
+        (
+            "html5lib-parse",
+            "x",
+            "tools/testing/fixtures/html5lib",
+            "target/smoke/html5lib-parse-audit.json",
+        ),
+        (
+            "wasm-parse",
+            "x",
+            "tools/testing/fixtures/wasm/cases",
+            "target/smoke/wasm-parse-audit.json",
+        ),
+    ];
+    for row in fixture_rows {
+        run_one_parse_audit(root, cargo, row)?;
+    }
+    let upstream_rows = [
+        (
+            "test262-parse",
+            "AUX_TEST262_CORPUS",
+            "target/smoke/upstream-test262-parse-audit.json",
+        ),
+        (
+            "html5lib-parse",
+            "AUX_HTML5LIB_CORPUS",
+            "target/smoke/upstream-html5lib-parse-audit.json",
+        ),
+        (
+            "wasm-parse",
+            "AUX_WAST_CORPUS",
+            "target/smoke/upstream-wasm-parse-audit.json",
+        ),
+        (
+            "webidl-parse",
+            "AUX_WEBIDL_CORPUS",
+            "target/smoke/upstream-webidl-parse-audit.json",
+        ),
+    ];
+    for (mode, env_name, out) in upstream_rows {
+        if let Ok(corpus) = env::var(env_name)
+            && !corpus.trim().is_empty()
+        {
+            run_one_parse_audit(root, cargo, (mode, "x", corpus.as_str(), out))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_one_parse_audit(
+    root: &Path,
+    cargo: &str,
+    (mode, adapter, tests, out): (&str, &str, &str, &str),
+) -> Result<(), String> {
+    run_step(
+        root,
+        cargo,
+        &[
+            "run",
+            "--quiet",
+            "-p",
+            "ae-testing",
+            "--bin",
+            "corpus_smoke",
+            "--",
+            mode,
+            "--adapter",
+            adapter,
+            "--tests",
+            tests,
+            "--out",
+            out,
+        ],
+    )?;
+    let evidence = std::fs::read_to_string(root.join(out))
+        .map_err(|e| format!("read parse audit evidence {out}: {e}"))?;
+    if evidence.contains("\"failures\": []") {
+        Ok(())
+    } else {
+        Err(format!(
+            "parse audit {mode} reported corpus loader failures; see {out}"
+        ))
+    }
 }
 
 fn run_oracle_smoke(root: &Path) -> Result<(), String> {
@@ -191,9 +288,9 @@ fn run_oracle_smoke(root: &Path) -> Result<(), String> {
             "--output",
             "target/smoke/oracle.json",
             "--aux",
-            "tools/testing/fixtures/oracle/aux_adapter.py",
+            "tools/testing/fixtures/oracle/aux_fixture_double.py",
             "--reference",
-            "reference=tools/testing/fixtures/oracle/ref_adapter.py",
+            "reference=tools/testing/fixtures/oracle/reference_fixture_double.py",
         ],
     )
 }

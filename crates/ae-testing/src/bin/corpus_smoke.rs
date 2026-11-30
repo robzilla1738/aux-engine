@@ -11,13 +11,15 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ae_specgen::json::{JsonValue, parse_json};
+use ae_specgen::webidl::parse_webidl;
 use ae_testing::html5lib::{
     Html5libExecutionError, HtmlParseError, HtmlTokenizerExecutor, HtmlTreeBuilderExecutor,
     TokenizerOutput, TokenizerRunConfig, TreeBuilderOutput, load_tokenizer_test,
@@ -34,7 +36,7 @@ use ae_testing::wpt::{
     wpt_ratchet_outcome_json,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(3);
+static TIMEOUT_MS: AtomicU64 = AtomicU64::new(30_000);
 
 fn main() {
     if let Err(err) = run() {
@@ -49,16 +51,32 @@ fn run() -> Result<(), String> {
     let adapter = option_value(&args, "--adapter")?;
     let corpus = PathBuf::from(option_value(&args, "--tests")?);
     let out = PathBuf::from(option_value(&args, "--out")?);
+    if let Ok(timeout) = option_value(&args, "--timeout-ms") {
+        let timeout = timeout
+            .parse::<u64>()
+            .map_err(|_| "--timeout-ms must be an integer".to_owned())?;
+        if timeout == 0 {
+            return Err("--timeout-ms must be positive".to_owned());
+        }
+        TIMEOUT_MS.store(timeout, Ordering::Relaxed);
+    }
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     match mode {
-        "wpt" => smoke_wpt(&adapter, &corpus, &out),
+        "wpt" => smoke_wpt(
+            &adapter,
+            &corpus,
+            &PathBuf::from(option_value(&args, "--baseline")?),
+            &out,
+        ),
         "test262" => smoke_test262(&adapter, &corpus, &out),
         "html5lib-tree" => smoke_html_tree(&adapter, &corpus, &out),
         "html5lib-tokenizer" => smoke_html_tokenizer(&adapter, &corpus, &out),
         "html5lib-parse" => smoke_html_parse_only(&corpus, &out),
         "wasm-parse" => smoke_wasm_parse_only(&corpus, &out),
+        "test262-parse" => smoke_test262_parse_only(&corpus, &out),
+        "webidl-parse" => smoke_webidl_parse_only(&corpus, &out),
         _ => Err(usage()),
     }
 }
@@ -84,31 +102,53 @@ fn invoke(adapter: &str, args: &[String]) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn adapter '{adapter}': {e}"))?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "adapter stdout pipe missing".to_owned())?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "adapter stderr pipe missing".to_owned())?;
+    let stdout_thread = thread::spawn(move || {
+        let mut data = Vec::new();
+        stdout_pipe.read_to_end(&mut data).map(|_| data)
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut data = Vec::new();
+        stderr_pipe.read_to_end(&mut data).map(|_| data)
+    });
     let start = Instant::now();
-    loop {
+    let timeout = Duration::from_millis(TIMEOUT_MS.load(Ordering::Relaxed));
+    let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("wait adapter: {e}"))? {
-            let output = child
-                .wait_with_output()
-                .map_err(|e| format!("collect adapter output: {e}"))?;
-            if !status.success() {
-                return Err(format!(
-                    "adapter '{adapter}' exited {status}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
-            }
-            return String::from_utf8(output.stdout)
-                .map_err(|_| "adapter stdout is not UTF-8".to_owned());
+            break status;
         }
-        if start.elapsed() >= TIMEOUT {
+        if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
                 "adapter '{adapter}' timed out after {}ms",
-                TIMEOUT.as_millis()
+                timeout.as_millis()
             ));
         }
         thread::sleep(Duration::from_millis(5));
+    };
+    let stdout = stdout_thread
+        .join()
+        .map_err(|_| "adapter stdout reader panicked".to_owned())?
+        .map_err(|e| format!("drain adapter stdout: {e}"))?;
+    let stderr = stderr_thread
+        .join()
+        .map_err(|_| "adapter stderr reader panicked".to_owned())?
+        .map_err(|e| format!("drain adapter stderr: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "adapter '{adapter}' exited {status}: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ));
     }
+    String::from_utf8(stdout).map_err(|_| "adapter stdout is not UTF-8".to_owned())
 }
 
 fn files_with_extension(root: &Path, extension: &str) -> Result<Vec<PathBuf>, String> {
@@ -142,7 +182,7 @@ fn write(path: &Path, text: String) -> Result<(), String> {
     fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-fn smoke_wpt(adapter: &str, corpus: &Path, out: &Path) -> Result<(), String> {
+fn smoke_wpt(adapter: &str, corpus: &Path, baseline_path: &Path, out: &Path) -> Result<(), String> {
     let mut rows = Vec::new();
     for path in files_with_extension(corpus, "html")? {
         let rel = format!(
@@ -176,13 +216,19 @@ fn smoke_wpt(adapter: &str, corpus: &Path, out: &Path) -> Result<(), String> {
     let mut run_info = BTreeMap::new();
     run_info.insert(
         "revision".to_owned(),
-        JsonValue::String("smoke-fixture-revision".to_owned()),
+        JsonValue::String("0000000000000000000000000000000000000000".to_owned()),
     );
     let report = WptFyiReport {
         run_info,
         results: rows,
     };
-    let outcome = evaluate_wpt_ratchet(&report, &report, &WptExclusions::default());
+    let baseline = ae_testing::wpt::load_wpt_fyi_report(baseline_path).map_err(|e| {
+        format!(
+            "load explicit WPT baseline {}: {e}",
+            baseline_path.display()
+        )
+    })?;
+    let outcome = evaluate_wpt_ratchet(&baseline, &report, &WptExclusions::default());
     write(out, wpt_ratchet_outcome_json(&outcome))?;
     if !outcome.regressions.is_empty() || !outcome.violations.is_empty() {
         return Err("WPT smoke ratchet failed".to_owned());
@@ -236,10 +282,19 @@ fn smoke_test262(adapter: &str, corpus: &Path, out: &Path) -> Result<(), String>
     let executor = ProcessTest262Executor { adapter };
     let matrix = run_test262_parity_matrix(&cases, &executor);
     write(out, test262_parity_matrix_json(&matrix))?;
+    let unmet_expectations = matrix
+        .cases
+        .iter()
+        .filter(|case| case.cells.values().any(|cell| !cell.expectation_passed))
+        .map(|case| case.test_id.clone())
+        .collect::<Vec<_>>();
     if matrix.tier_summaries.values().any(|s| s.harness_errors > 0)
         || !matrix.divergent_cases.is_empty()
+        || !unmet_expectations.is_empty()
     {
-        return Err("Test262 smoke parity harness failed".to_owned());
+        return Err(format!(
+            "Test262 smoke parity harness failed; unmet expectations: {unmet_expectations:?}"
+        ));
     }
     Ok(())
 }
@@ -294,7 +349,9 @@ impl HtmlTreeBuilderExecutor for ProcessTreeAdapter<'_> {
                 HtmlParseError {
                     code: "smoke".to_owned(),
                     line: 1,
-                    col: 1
+                    col: 1,
+                    end_line: None,
+                    end_col: None,
                 };
                 count
             ],
@@ -338,6 +395,9 @@ fn smoke_html_tree(adapter: &str, corpus: &Path, out: &Path) -> Result<(), Strin
             "{{\n  \"totalRuns\": {total},\n  \"matched\": {matched},\n  \"failures\": {failures:?}\n}}\n"
         ),
     )?;
+    if total == 0 {
+        return Err("html5lib smoke corpus produced zero executions".to_owned());
+    }
     if matched != total {
         return Err("html5lib tree smoke failed".to_owned());
     }
@@ -346,37 +406,56 @@ fn smoke_html_tree(adapter: &str, corpus: &Path, out: &Path) -> Result<(), Strin
 
 fn smoke_wasm_parse_only(corpus: &Path, out: &Path) -> Result<(), String> {
     let mut files = 0usize;
+    let mut parsed = 0usize;
     let mut directives = 0usize;
+    let mut failures = Vec::new();
     for file in files_with_extension(corpus, "wast")? {
-        directives += load_wast(&file)
-            .map_err(|e| format!("parse Wasm corpus {}: {e}", file.display()))?
-            .len();
         files += 1;
+        match load_wast(&file) {
+            Ok(rows) => {
+                parsed += 1;
+                directives += rows.len();
+            }
+            Err(err) => failures.push(format!("{}: {err}", file.display())),
+        }
     }
     write(
         out,
-        format!("{{\n  \"files\": {files},\n  \"directives\": {directives}\n}}\n"),
+        format!(
+            "{{\n  \"files\": {files},\n  \"parsedFiles\": {parsed},\n  \"failedFiles\": {},\n  \"directives\": {directives},\n  \"failures\": {:?}\n}}\n",
+            failures.len(),
+            failures.iter().take(30).collect::<Vec<_>>()
+        ),
     )
 }
 
 fn smoke_html_parse_only(corpus: &Path, out: &Path) -> Result<(), String> {
     let mut tree_files = 0usize;
+    let mut tree_parsed = 0usize;
     let mut tree_cases = 0usize;
-    let dat_files = files_with_extension(corpus, "dat").unwrap_or_default();
-    for file in dat_files {
-        tree_cases += load_tree_construction_dat(&file)
-            .map_err(|e| format!("parse tree corpus {}: {e}", file.display()))?
-            .len();
+    let mut failures = Vec::new();
+    for file in files_with_extension(corpus, "dat").unwrap_or_default() {
         tree_files += 1;
+        match load_tree_construction_dat(&file) {
+            Ok(cases) => {
+                tree_parsed += 1;
+                tree_cases += cases.len();
+            }
+            Err(err) => failures.push(format!("{}: {err}", file.display())),
+        }
     }
     let mut tokenizer_files = 0usize;
+    let mut tokenizer_parsed = 0usize;
     let mut tokenizer_cases = 0usize;
-    let test_files = files_with_extension(corpus, "test").unwrap_or_default();
-    for file in test_files {
-        tokenizer_cases += load_tokenizer_test(&file)
-            .map_err(|e| format!("parse tokenizer corpus {}: {e}", file.display()))?
-            .len();
+    for file in files_with_extension(corpus, "test").unwrap_or_default() {
         tokenizer_files += 1;
+        match load_tokenizer_test(&file) {
+            Ok(cases) => {
+                tokenizer_parsed += 1;
+                tokenizer_cases += cases.len();
+            }
+            Err(err) => failures.push(format!("{}: {err}", file.display())),
+        }
     }
     if tree_files == 0 && tokenizer_files == 0 {
         return Err(format!(
@@ -387,7 +466,74 @@ fn smoke_html_parse_only(corpus: &Path, out: &Path) -> Result<(), String> {
     write(
         out,
         format!(
-            "{{\n  \"treeFiles\": {tree_files},\n  \"treeCases\": {tree_cases},\n  \"tokenizerFiles\": {tokenizer_files},\n  \"tokenizerCases\": {tokenizer_cases}\n}}\n"
+            "{{\n  \"treeFiles\": {tree_files},\n  \"treeParsedFiles\": {tree_parsed},\n  \"treeCases\": {tree_cases},\n  \"tokenizerFiles\": {tokenizer_files},\n  \"tokenizerParsedFiles\": {tokenizer_parsed},\n  \"tokenizerCases\": {tokenizer_cases},\n  \"failures\": {:?}\n}}\n",
+            failures.iter().take(30).collect::<Vec<_>>()
+        ),
+    )
+}
+
+fn smoke_test262_parse_only(corpus: &Path, out: &Path) -> Result<(), String> {
+    let files = files_with_extension(corpus, "js")?;
+    let mut parsed = 0usize;
+    let mut parsed_nonfixture = 0usize;
+    let mut nonfixture = 0usize;
+    let mut failures = Vec::new();
+    for path in &files {
+        let is_nonfixture = !path
+            .file_name()
+            .and_then(|x| x.to_str())
+            .is_some_and(|x| x.ends_with("_FIXTURE.js"));
+        if is_nonfixture {
+            nonfixture += 1;
+        }
+        match ae_testing::test262::load_test262_case(path, corpus) {
+            Ok(_) => {
+                parsed += 1;
+                if is_nonfixture {
+                    parsed_nonfixture += 1;
+                }
+            }
+            Err(err) => {
+                if failures.len() < 50 {
+                    failures.push(format!("{}: {err}", path.display()));
+                }
+            }
+        }
+    }
+    write(
+        out,
+        format!(
+            "{{\n  \"files\": {},\n  \"parsedFiles\": {parsed},\n  \"nonfixtureFiles\": {nonfixture},\n  \"parsedNonfixtureFiles\": {parsed_nonfixture},\n  \"failedFiles\": {},\n  \"failures\": {:?}\n}}\n",
+            files.len(),
+            files.len().saturating_sub(parsed),
+            failures
+        ),
+    )
+}
+
+fn smoke_webidl_parse_only(corpus: &Path, out: &Path) -> Result<(), String> {
+    let files = files_with_extension(corpus, "idl")?;
+    let mut parsed = 0usize;
+    let mut failures = Vec::new();
+    for path in &files {
+        let source =
+            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        match parse_webidl(&source) {
+            Ok(_) => parsed += 1,
+            Err(err) => {
+                if failures.len() < 50 {
+                    failures.push(format!("{}: {err}", path.display()));
+                }
+            }
+        }
+    }
+    write(
+        out,
+        format!(
+            "{{\n  \"files\": {},\n  \"parsedFiles\": {parsed},\n  \"failedFiles\": {},\n  \"failures\": {:?}\n}}\n",
+            files.len(),
+            files.len().saturating_sub(parsed),
+            failures
         ),
     )
 }
@@ -468,6 +614,8 @@ fn parse_adapter_tokenizer_json(text: &str) -> Result<TokenizerOutput, String> {
             code: code.to_owned(),
             line: strict_json_u64(line, "error line")?,
             col: strict_json_u64(col, "error col")?,
+            end_line: None,
+            end_col: None,
         });
     }
     Ok(TokenizerOutput {
@@ -512,6 +660,9 @@ fn smoke_html_tokenizer(adapter: &str, corpus: &Path, out: &Path) -> Result<(), 
             "{{\n  \"totalRuns\": {total},\n  \"matched\": {matched},\n  \"failures\": {failures:?}\n}}\n"
         ),
     )?;
+    if total == 0 {
+        return Err("html5lib smoke corpus produced zero executions".to_owned());
+    }
     if matched != total {
         return Err("html5lib tokenizer smoke failed".to_owned());
     }

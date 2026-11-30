@@ -23,8 +23,8 @@ pub use json::{
 };
 pub use sha256::{Sha256, sha256, sha256_hex};
 pub use webidl::{
-    DomJitDescriptor, ExtendedAttribute, IdlArgument, IdlDictionary, IdlDictionaryMember,
-    IdlDocument, IdlEnum, IdlIncludes, IdlInterface, IdlInterfaceMember, IdlInterfaceMixin,
-    WebIdlError, domjit_descriptor, exposed_targets, has_ce_reactions, has_legacy_unforgeable,
-    has_same_object, parse_webidl,
+    DomJitDescriptor, ExtendedAttribute, IdlArgument, IdlCallback, IdlDictionary,
+    IdlDictionaryMember, IdlDocument, IdlEnum, IdlIncludes, IdlInterface, IdlInterfaceMember,
+    IdlInterfaceMixin, IdlTypedef, WebIdlError, domjit_descriptor, exposed_targets,
+    has_ce_reactions, has_legacy_unforgeable, has_same_object, parse_webidl,
 };

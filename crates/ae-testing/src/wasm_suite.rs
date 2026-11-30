@@ -13,7 +13,6 @@ use std::fs;
 use std::path::Path;
 
 const MAX_SEXP_DEPTH: usize = 1024;
-const MAX_NUMERIC_SIGNIFICANT_BITS: usize = 128;
 
 /// Lossless WAT S-expression node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +243,26 @@ pub enum WastDirective {
     },
 }
 
+/// One lane pattern in a nondeterministic SIMD result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V128LanePattern {
+    /// Exact little-endian lane bits.
+    Exact {
+        /// Lane width in bytes.
+        width: usize,
+        /// Little-endian lane bits.
+        bits: u64,
+    },
+    /// Canonical f32 NaN lane with nondeterministic sign.
+    F32CanonicalNan,
+    /// Arithmetic f32 NaN lane with nondeterministic sign and payload.
+    F32ArithmeticNan,
+    /// Canonical f64 NaN lane with nondeterministic sign.
+    F64CanonicalNan,
+    /// Arithmetic f64 NaN lane with nondeterministic sign and payload.
+    F64ArithmeticNan,
+}
+
 /// Constant/result pattern parsed from `.wast`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasmConst {
@@ -265,10 +284,16 @@ pub enum WasmConst {
     F64ArithmeticNan,
     /// Exact little-endian v128 bit pattern.
     V128([u8; 16]),
+    /// Lane-wise v128 result pattern used when official SIMD tests permit NaN nondeterminism.
+    V128Lanes(Vec<V128LanePattern>),
     /// Null reference for a heap type; `None` is the bare official `(ref.null)` result pattern.
     RefNull(Option<String>),
     /// Non-null function reference result pattern.
     RefFunc,
+    /// Non-null reference of an opaque heap-type pattern (`ref.array`, `ref.struct`, `ref.i31`).
+    RefNonNull(String),
+    /// Official nondeterministic `(either ...)` result pattern.
+    Either(Vec<WasmConst>),
     /// External host reference.
     RefExtern(u32),
     /// Host reference.
@@ -457,12 +482,24 @@ pub struct WastRunReport {
 /// invalid constants, or unsupported/invalid command shapes.
 pub fn parse_wast(input: &str) -> Result<Vec<WastDirective>, WastError> {
     let tokens = lex_wast(input)?;
-    let sexps = parse_sexpressions(&tokens)?;
+    let sexps: Vec<Sexp> = parse_sexpressions(&tokens)?
+        .iter()
+        .map(strip_wast_annotations)
+        .collect();
     if sexps.iter().any(|sexp| !is_wast_command(sexp)) {
         if !sexps.iter().all(is_module_field) {
-            return Err(WastError::structure(
-                "unsupported .wast directive or invalid bare module field",
-            ));
+            let offending = sexps.iter().find(|sexp| !is_wast_command(sexp)).map_or(
+                "<not-a-list>".to_owned(),
+                |sexp| {
+                    sexp.as_list()
+                        .and_then(|items| items.first())
+                        .and_then(Sexp::as_atom)
+                        .map_or_else(|| format!("{sexp:?}"), str::to_owned)
+                },
+            );
+            return Err(WastError::structure(format!(
+                "unsupported .wast directive or invalid bare module field '{offending}'"
+            )));
         }
         // Official inline-module.wast consists of bare top-level module fields. Preserve them as
         // one synthetic text module; validation of the fields remains the executor's responsibility.
@@ -660,10 +697,17 @@ pub fn result_matches(pattern: &WasmConst, value: &WasmValue) -> bool {
         (WasmConst::F64CanonicalNan, WasmValue::F64Bits(actual)) => is_canonical_nan64(*actual),
         (WasmConst::F64ArithmeticNan, WasmValue::F64Bits(actual)) => is_arithmetic_nan64(*actual),
         (WasmConst::V128(expected), WasmValue::V128(actual)) => expected == actual,
+        (WasmConst::V128Lanes(expected), WasmValue::V128(actual)) => {
+            v128_lane_patterns_match(expected, actual)
+        }
         (WasmConst::RefNull(expected), WasmValue::RefNull(actual)) => {
             expected.as_ref().is_none_or(|expected| expected == actual)
         }
         (WasmConst::RefFunc, WasmValue::RefFunc) => true,
+        (WasmConst::RefNonNull(_), WasmValue::RefFunc) => true,
+        (WasmConst::Either(alternatives), actual) => alternatives
+            .iter()
+            .any(|alternative| result_matches(alternative, actual)),
         (WasmConst::RefExtern(expected), WasmValue::RefExtern(actual)) => expected == actual,
         (WasmConst::RefHost(expected), WasmValue::RefHost(actual)) => expected == actual,
         _ => false,
@@ -1008,6 +1052,27 @@ fn append_sexp(roots: &mut Vec<Sexp>, stack: &mut [Vec<Sexp>], value: Sexp) {
     }
 }
 
+fn strip_wast_annotations(sexp: &Sexp) -> Sexp {
+    match sexp {
+        Sexp::Atom(atom) => Sexp::Atom(atom.clone()),
+        Sexp::String(bytes) => Sexp::String(bytes.clone()),
+        Sexp::List(items) => Sexp::List(
+            items
+                .iter()
+                .filter(|item| !is_wast_annotation(item))
+                .map(strip_wast_annotations)
+                .collect(),
+        ),
+    }
+}
+
+fn is_wast_annotation(sexp: &Sexp) -> bool {
+    sexp.as_list()
+        .and_then(|items| items.first())
+        .and_then(Sexp::as_atom)
+        .is_some_and(|head| head.starts_with('@'))
+}
+
 fn is_wast_command(sexp: &Sexp) -> bool {
     matches!(
         sexp.as_list()
@@ -1301,6 +1366,27 @@ fn parse_const(sexp: &Sexp, result_pattern: bool) -> Result<WasmConst, WastError
             parse_float_const(literal, kind == "f32.const", result_pattern)
         }
         "v128.const" => parse_v128_const(items),
+        "either" if result_pattern => {
+            if items.len() < 2 {
+                return Err(WastError::structure(
+                    "either expects at least one result pattern",
+                ));
+            }
+            let alternatives = items
+                .iter()
+                .skip(1)
+                .map(|item| parse_const(item, true))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(WasmConst::Either(alternatives))
+        }
+        kind @ ("ref.array" | "ref.struct" | "ref.i31" | "ref.eq") if result_pattern => {
+            if items.len() != 1 {
+                return Err(WastError::structure(format!(
+                    "bare {kind} reference pattern takes no operand"
+                )));
+            }
+            Ok(WasmConst::RefNonNull(kind.to_owned()))
+        }
         "ref.null" => {
             if items.len() == 1 && result_pattern {
                 return Ok(WasmConst::RefNull(None));
@@ -1322,6 +1408,9 @@ fn parse_const(sexp: &Sexp, result_pattern: bool) -> Result<WasmConst, WastError
             }
         }
         "ref.extern" | "ref.host" => {
+            if items.len() == 1 && result_pattern && kind == "ref.extern" {
+                return Ok(WasmConst::RefNonNull("extern".to_owned()));
+            }
             if items.len() != 2 {
                 return Err(WastError::structure(format!(
                     "{kind} expects one natural index"
@@ -1341,6 +1430,109 @@ fn parse_const(sexp: &Sexp, result_pattern: bool) -> Result<WasmConst, WastError
     }
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn fill_v128_lanes(
+    shape: &str,
+    lane_texts: &[&str],
+    bytes: &mut [u8; 16],
+    lane_patterns: &mut Vec<V128LanePattern>,
+) -> Result<(), WastError> {
+    match shape {
+        "i8x16" => {
+            if lane_texts.len() != 16 {
+                return Err(WastError::structure("i8x16 expects 16 lanes"));
+            }
+            for (index, text) in lane_texts.iter().enumerate() {
+                let value = parse_integer_literal(text, 8)?;
+                bytes[index] = value as u8;
+                lane_patterns.push(V128LanePattern::Exact {
+                    width: 1,
+                    bits: u64::from(value as u8),
+                });
+            }
+        }
+        "i16x8" => {
+            if lane_texts.len() != 8 {
+                return Err(WastError::structure("i16x8 expects 8 lanes"));
+            }
+            for (index, text) in lane_texts.iter().enumerate() {
+                let value = parse_integer_literal(text, 16)? as u16;
+                bytes[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+                lane_patterns.push(V128LanePattern::Exact {
+                    width: 2,
+                    bits: u64::from(value),
+                });
+            }
+        }
+        "i32x4" => {
+            if lane_texts.len() != 4 {
+                return Err(WastError::structure("i32x4 expects 4 lanes"));
+            }
+            for (index, text) in lane_texts.iter().enumerate() {
+                let value = parse_integer_literal(text, 32)? as u32;
+                bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                lane_patterns.push(V128LanePattern::Exact {
+                    width: 4,
+                    bits: u64::from(value),
+                });
+            }
+        }
+        "i64x2" => {
+            if lane_texts.len() != 2 {
+                return Err(WastError::structure("i64x2 expects 2 lanes"));
+            }
+            for (index, text) in lane_texts.iter().enumerate() {
+                let value = parse_integer_literal(text, 64)? as u64;
+                bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+                lane_patterns.push(V128LanePattern::Exact {
+                    width: 8,
+                    bits: value,
+                });
+            }
+        }
+        "f32x4" => {
+            if lane_texts.len() != 4 {
+                return Err(WastError::structure("f32x4 expects 4 lanes"));
+            }
+            for (index, text) in lane_texts.iter().enumerate() {
+                let unsigned = text.trim_start_matches(['+', '-']);
+                let (value, pattern) = if unsigned == "nan:canonical" {
+                    (0x7fc0_0000u32, V128LanePattern::F32CanonicalNan)
+                } else if unsigned == "nan:arithmetic" {
+                    (0x7fc0_0000u32, V128LanePattern::F32ArithmeticNan)
+                } else {
+                    let bits = parse_float_bits(text, true)? as u32;
+                    (
+                        bits,
+                        V128LanePattern::Exact {
+                            width: 4,
+                            bits: u64::from(bits),
+                        },
+                    )
+                };
+                bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                lane_patterns.push(pattern);
+            }
+        }
+        "f64x2" => {
+            if lane_texts.len() != 2 {
+                return Err(WastError::structure("f64x2 expects 2 lanes"));
+            }
+            for (index, text) in lane_texts.iter().enumerate() {
+                let (value, pattern) = parse_v128_float_lane(text, false)?;
+                bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+                lane_patterns.push(pattern);
+            }
+        }
+        other => {
+            return Err(WastError::structure(format!(
+                "unsupported v128 lane shape '{other}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 // SIMD lane text values are bit patterns modulo their lane width by specification.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn parse_v128_const(items: &[Sexp]) -> Result<WasmConst, WastError> {
@@ -1354,68 +1546,69 @@ fn parse_v128_const(items: &[Sexp]) -> Result<WasmConst, WastError> {
         .map(|item| atom_item(Some(item), "v128 lane"))
         .collect::<Result<Vec<_>, _>>()?;
     let mut bytes = [0u8; 16];
-    match shape {
-        "i8x16" => {
-            if lane_texts.len() != 16 {
-                return Err(WastError::structure("i8x16 expects 16 lanes"));
-            }
-            for (index, text) in lane_texts.iter().enumerate() {
-                let value = parse_integer_literal(text, 8)?;
-                bytes[index] = value as u8;
-            }
-        }
-        "i16x8" => {
-            if lane_texts.len() != 8 {
-                return Err(WastError::structure("i16x8 expects 8 lanes"));
-            }
-            for (index, text) in lane_texts.iter().enumerate() {
-                let value = parse_integer_literal(text, 16)? as u16;
-                bytes[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        "i32x4" => {
-            if lane_texts.len() != 4 {
-                return Err(WastError::structure("i32x4 expects 4 lanes"));
-            }
-            for (index, text) in lane_texts.iter().enumerate() {
-                let value = parse_integer_literal(text, 32)? as u32;
-                bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        "i64x2" => {
-            if lane_texts.len() != 2 {
-                return Err(WastError::structure("i64x2 expects 2 lanes"));
-            }
-            for (index, text) in lane_texts.iter().enumerate() {
-                let value = parse_integer_literal(text, 64)? as u64;
-                bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        "f32x4" => {
-            if lane_texts.len() != 4 {
-                return Err(WastError::structure("f32x4 expects 4 lanes"));
-            }
-            for (index, text) in lane_texts.iter().enumerate() {
-                let value = parse_float_bits(text, true)? as u32;
-                bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        "f64x2" => {
-            if lane_texts.len() != 2 {
-                return Err(WastError::structure("f64x2 expects 2 lanes"));
-            }
-            for (index, text) in lane_texts.iter().enumerate() {
-                let value = parse_float_bits(text, false)?;
-                bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        other => {
-            return Err(WastError::structure(format!(
-                "unsupported v128 lane shape '{other}'"
-            )));
-        }
+    let mut lane_patterns = Vec::new();
+    fill_v128_lanes(shape, &lane_texts, &mut bytes, &mut lane_patterns)?;
+    if lane_patterns
+        .iter()
+        .any(|pattern| !matches!(pattern, V128LanePattern::Exact { .. }))
+    {
+        Ok(WasmConst::V128Lanes(lane_patterns))
+    } else {
+        Ok(WasmConst::V128(bytes))
     }
-    Ok(WasmConst::V128(bytes))
+}
+
+fn parse_v128_float_lane(text: &str, is_f32: bool) -> Result<(u64, V128LanePattern), WastError> {
+    let unsigned = text.trim_start_matches(['+', '-']);
+    if unsigned == "nan:canonical" {
+        return Ok(if is_f32 {
+            (0x7fc0_0000, V128LanePattern::F32CanonicalNan)
+        } else {
+            (0x7ff8_0000_0000_0000, V128LanePattern::F64CanonicalNan)
+        });
+    }
+    if unsigned == "nan:arithmetic" {
+        return Ok(if is_f32 {
+            (0x7fc0_0000, V128LanePattern::F32ArithmeticNan)
+        } else {
+            (0x7ff8_0000_0000_0000, V128LanePattern::F64ArithmeticNan)
+        });
+    }
+    let bits = parse_float_bits(text, is_f32)?;
+    let width = if is_f32 { 4 } else { 8 };
+    Ok((bits, V128LanePattern::Exact { width, bits }))
+}
+
+fn v128_lane_patterns_match(expected: &[V128LanePattern], actual: &[u8; 16]) -> bool {
+    let mut offset = 0usize;
+    for pattern in expected {
+        let width = match pattern {
+            V128LanePattern::Exact { width, .. } => *width,
+            V128LanePattern::F32CanonicalNan | V128LanePattern::F32ArithmeticNan => 4,
+            V128LanePattern::F64CanonicalNan | V128LanePattern::F64ArithmeticNan => 8,
+        };
+        if offset + width > actual.len() {
+            return false;
+        }
+        let bits = actual[offset..offset + width]
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (index, byte)| {
+                acc | (u64::from(*byte) << (index * 8))
+            });
+        let matches = match pattern {
+            V128LanePattern::Exact { bits: expected, .. } => bits == *expected,
+            V128LanePattern::F32CanonicalNan => u32::try_from(bits).is_ok_and(is_canonical_nan32),
+            V128LanePattern::F32ArithmeticNan => u32::try_from(bits).is_ok_and(is_arithmetic_nan32),
+            V128LanePattern::F64CanonicalNan => is_canonical_nan64(bits),
+            V128LanePattern::F64ArithmeticNan => is_arithmetic_nan64(bits),
+        };
+        if !matches {
+            return false;
+        }
+        offset += width;
+    }
+    offset == actual.len()
 }
 
 // parse_float_bits returns exactly 32 payload bits when is_f32 is true.
@@ -1471,7 +1664,8 @@ fn parse_float_bits(literal: &str, is_f32: bool) -> Result<u64, WastError> {
         _ => {}
     }
     if let Some(payload_text) = magnitude.strip_prefix("nan:0x") {
-        let payload = parse_radix_digits(payload_text, 16)?;
+        let cleaned_payload = clean_numeric_literal(payload_text)?;
+        let payload = parse_radix_digits(&cleaned_payload, 16)?;
         let payload_limit = if is_f32 { 1u64 << 23 } else { 1u64 << 52 };
         if payload >= payload_limit {
             return Err(WastError::structure(
@@ -1573,11 +1767,6 @@ fn parse_hex_float(magnitude: &str, negative: bool, is_f32: bool) -> Result<u64,
         });
     };
     let significant: Vec<bool> = bits[first_one..].to_vec();
-    if significant.len() > MAX_NUMERIC_SIGNIFICANT_BITS {
-        return Err(WastError::structure(format!(
-            "hex float significand exceeds {MAX_NUMERIC_SIGNIFICANT_BITS} bits"
-        )));
-    }
     let exponent = exponent_adjust
         .checked_sub(4 * frac_digits)
         .ok_or_else(|| WastError::structure("hex float exponent overflow"))?;

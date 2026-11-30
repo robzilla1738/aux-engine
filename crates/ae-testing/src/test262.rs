@@ -482,40 +482,12 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
 }
 
-fn prefix_is_js_comments_or_whitespace(mut prefix: &str) -> bool {
-    loop {
-        prefix = prefix.trim_start();
-        if prefix.is_empty() {
-            return true;
-        }
-        if let Some(rest) = prefix.strip_prefix("//") {
-            match rest.find('\n') {
-                Some(index) => prefix = &rest[index + 1..],
-                None => return true,
-            }
-            continue;
-        }
-        if let Some(rest) = prefix.strip_prefix("/*") {
-            let Some(end) = rest.find("*/") else {
-                return false;
-            };
-            prefix = &rest[end + 2..];
-            continue;
-        }
-        return false;
-    }
-}
-
 fn extract_frontmatter(source: &str) -> Result<String, Test262Error> {
     let open = source
         .find("/*---")
         .ok_or_else(|| Test262Error::Frontmatter("missing opening /*--- delimiter".to_owned()))?;
-    if !prefix_is_js_comments_or_whitespace(&source[..open]) {
-        return Err(Test262Error::Frontmatter(
-            "frontmatter opening delimiter may be preceded only by comments or whitespace"
-                .to_owned(),
-        ));
-    }
+    // License comments are common. Valid raw lexer tests may also place hashbang or
+    // HTML-close source text before metadata; locate the first metadata block regardless.
     let body_start = open + "/*---".len();
     let close_offset = source[body_start..]
         .find("---*/")
@@ -636,7 +608,12 @@ fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Test262Err
         })?;
         if file_type.is_dir() {
             collect_js_files(&path, out)?;
-        } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("js")
+        } else if file_type.is_file()
+            && path.extension().and_then(|ext| ext.to_str()) == Some("js")
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !name.ends_with("_FIXTURE.js"))
         {
             out.push(path);
         }
@@ -709,7 +686,7 @@ impl YamlParser {
             } else if rest.starts_with('|') || rest.starts_with('>') {
                 YamlValue::Scalar(self.parse_block_scalar(indent, rest, line.number)?)
             } else {
-                parse_flow_value(rest, line.number)?
+                parse_block_context_value(rest, line.number)?
             };
             map.insert(key, value);
         }
@@ -765,7 +742,7 @@ impl YamlParser {
             if rest.is_empty() {
                 values.push(self.parse_nested_or_null(index, indent)?);
             } else {
-                values.push(parse_flow_value(rest, line.number)?);
+                values.push(parse_block_context_value(rest, line.number)?);
             }
         }
         Ok(YamlValue::Sequence(values))
@@ -777,18 +754,40 @@ impl YamlParser {
         header: &str,
         line_number: usize,
     ) -> Result<String, YamlError> {
-        let mut chars = header.chars();
+        let mut chars = header.chars().peekable();
         let style = chars.next().unwrap_or('|');
-        let chomping = match chars.next() {
-            Some('-') => BlockChomping::Strip,
-            Some('+') => BlockChomping::Keep,
-            _ => BlockChomping::Clip,
-        };
-        if chars.any(|ch| !ch.is_whitespace()) {
-            return Err(YamlError {
-                line: line_number,
-                message: "unsupported block scalar header modifiers".to_owned(),
-            });
+        let mut chomping = BlockChomping::Clip;
+        let mut saw_chomping = false;
+        let mut explicit_indent: Option<usize> = None;
+        while let Some(ch) = chars.next() {
+            if ch.is_whitespace() {
+                if chars.any(|rest| !rest.is_whitespace()) {
+                    return Err(YamlError {
+                        line: line_number,
+                        message: "unsupported block scalar header modifiers".to_owned(),
+                    });
+                }
+                break;
+            }
+            match ch {
+                '-' | '+' if !saw_chomping => {
+                    saw_chomping = true;
+                    chomping = if ch == '-' {
+                        BlockChomping::Strip
+                    } else {
+                        BlockChomping::Keep
+                    };
+                }
+                '1'..='9' if explicit_indent.is_none() => {
+                    explicit_indent = Some(usize::from(ch as u8 - b'0'));
+                }
+                _ => {
+                    return Err(YamlError {
+                        line: line_number,
+                        message: "unsupported block scalar header modifiers".to_owned(),
+                    });
+                }
+            }
         }
 
         let mut content_lines = Vec::new();
@@ -803,18 +802,25 @@ impl YamlParser {
             if line.indent <= parent_indent {
                 break;
             }
-            let indent = content_indent.get_or_insert(line.indent);
-            if line.indent < *indent {
+            let baseline = if let Some(indent_width) = explicit_indent {
+                parent_indent + indent_width
+            } else {
+                *content_indent.get_or_insert(line.indent)
+            };
+            if explicit_indent.is_some() {
+                content_indent.get_or_insert(baseline);
+            }
+            if line.indent < baseline {
                 return Err(YamlError {
                     line: line.number,
                     message: "block scalar content indentation decreased inconsistently".to_owned(),
                 });
             }
-            let raw_line = format!("{}{}", " ".repeat(line.indent - *indent), line.text);
+            let raw_line = format!("{}{}", " ".repeat(line.indent - baseline), line.text);
             content_lines.push(raw_line);
             self.pos += 1;
         }
-        if content_indent.is_none() {
+        if content_indent.is_none() && explicit_indent.is_none() {
             return Ok(String::new());
         }
 
@@ -852,6 +858,23 @@ fn parse_mapping_key(raw: &str, line: usize) -> Result<String, YamlError> {
     } else {
         Ok(raw.to_owned())
     }
+}
+
+fn parse_block_context_value(input: &str, line: usize) -> Result<YamlValue, YamlError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "~" {
+        return Ok(YamlValue::Null);
+    }
+    if trimmed.starts_with('[')
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+    {
+        return parse_flow_value(trimmed, line);
+    }
+    // In block context commas and brackets are ordinary characters in YAML plain scalars.
+    // Flow delimiters only apply after a flow collection opening token has been seen.
+    Ok(YamlValue::Scalar(trimmed.to_owned()))
 }
 
 fn parse_flow_value(input: &str, line: usize) -> Result<YamlValue, YamlError> {
@@ -1188,26 +1211,26 @@ fn join_literal_block(lines: &[String]) -> String {
 }
 
 fn join_folded_block(lines: &[String]) -> String {
-    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
-    let mut current = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            if !current.is_empty() {
-                paragraphs.push(current);
-                current = Vec::new();
+    let Some(first) = lines.first() else {
+        return String::new();
+    };
+    let mut out = first.clone();
+    for pair in lines.windows(2) {
+        let previous = &pair[0];
+        let current = &pair[1];
+        if previous.is_empty() {
+            if current.is_empty() {
+                out.push('\n');
             }
+        } else if current.is_empty() || previous.starts_with(' ') || current.starts_with(' ') {
+            out.push('\n');
         } else {
-            current.push(line.as_str());
+            out.push(' ');
         }
+        out.push_str(current);
     }
-    if !current.is_empty() {
-        paragraphs.push(current);
-    }
-    paragraphs
-        .iter()
-        .map(|paragraph| paragraph.join(" "))
-        .collect::<Vec<_>>()
-        .join("\n")
+    out.push('\n');
+    out
 }
 
 fn apply_chomping(value: String, chomping: BlockChomping) -> String {
@@ -1350,6 +1373,35 @@ throw new TypeError("x");
     }
 
     #[test]
+    fn upstream_plain_scalars_and_folded_modifiers_match_yaml() -> Result<(), Test262Error> {
+        let yaml = parse_test262_yaml(
+            "description: commas, brackets [like this], and colons: remain plain\ninfo: >+\n  folded\n  line\n\n\n",
+        )?;
+        let YamlValue::Mapping(root) = yaml else {
+            return Err(Test262Error::Metadata("root not mapping".to_owned()));
+        };
+        assert_eq!(
+            root.get("description"),
+            Some(&YamlValue::Scalar(
+                "commas, brackets [like this], and colons: remain plain".to_owned()
+            ))
+        );
+        assert_eq!(
+            root.get("info"),
+            Some(&YamlValue::Scalar("folded line\n\n\n".to_owned()))
+        );
+        let folded = parse_test262_yaml("info: >\n  first\n\n  next\n")?;
+        let YamlValue::Mapping(root) = folded else {
+            return Err(Test262Error::Metadata("root not mapping".to_owned()));
+        };
+        assert_eq!(
+            root.get("info"),
+            Some(&YamlValue::Scalar("first\nnext\n".to_owned()))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn accepts_test262_license_comments_before_frontmatter() -> Result<(), Test262Error> {
         let metadata = parse_test262_frontmatter(
             "// Copyright (C) Example. All rights reserved.\n// BSD license found in LICENSE.\n\n/*---\ndescription: >\n  Folded license-compatible\n  description text\nflags: [noStrict]\n---*/\n",
@@ -1358,7 +1410,12 @@ throw new TypeError("x");
             metadata.description.as_deref(),
             Some("Folded license-compatible description text\n")
         );
-        assert!(parse_test262_frontmatter("var x=1;\n/*---\ndescription: bad\n---*/").is_err());
+        assert!(
+            parse_test262_frontmatter(
+                "#! intentional-hashbang\n/*---\ndescription: hashbang raw test\n---*/"
+            )
+            .is_ok()
+        );
         Ok(())
     }
 

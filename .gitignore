@@ -4,6 +4,7 @@
 /coverage
 /fuzz/artifacts
 /fuzz/corpus
+/fuzz/target/
 **/*.profraw
 **/*.profdata
 .DS_Store

@@ -21,6 +21,10 @@ pub struct IdlDocument {
     pub enums: BTreeMap<String, IdlEnum>,
     /// Mixin inclusion statements (`target includes mixin;`), sorted deterministically.
     pub includes: Vec<IdlIncludes>,
+    /// Callback function types indexed by name.
+    pub callbacks: BTreeMap<String, IdlCallback>,
+    /// Typedefs indexed by name.
+    pub typedefs: BTreeMap<String, IdlTypedef>,
 }
 
 /// `WebIDL` `interface` definition.
@@ -111,6 +115,30 @@ pub struct IdlEnum {
     pub values: Vec<String>,
 }
 
+/// `WebIDL` callback function type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdlCallback {
+    /// Callback name.
+    pub name: String,
+    /// Return type.
+    pub return_type: String,
+    /// Arguments.
+    pub arguments: Vec<IdlArgument>,
+    /// Extended attributes.
+    pub ext_attrs: Vec<ExtendedAttribute>,
+}
+
+/// `WebIDL` typedef.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdlTypedef {
+    /// Typedef name.
+    pub name: String,
+    /// Aliased type expression.
+    pub idl_type: String,
+    /// Extended attributes.
+    pub ext_attrs: Vec<ExtendedAttribute>,
+}
+
 /// Special operation keyword.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IdlOperationSpecial {
@@ -161,7 +189,6 @@ pub enum IdlInterfaceMember {
         return_type: String,
         /// Parameter list.
         arguments: Vec<IdlArgument>,
-        /// Special operation keyword.
         special: IdlOperationSpecial,
         /// Whether marked `static`.
         is_static: bool,
@@ -618,6 +645,12 @@ impl Parser {
             } else if self.eat_keyword("enum") {
                 let en = self.parse_enum(ext_attrs)?;
                 doc.enums.insert(en.name.clone(), en);
+            } else if self.eat_keyword("callback") {
+                let callback = self.parse_callback(ext_attrs)?;
+                doc.callbacks.insert(callback.name.clone(), callback);
+            } else if self.eat_keyword("typedef") {
+                let typedef = self.parse_typedef(ext_attrs)?;
+                doc.typedefs.insert(typedef.name.clone(), typedef);
             } else if !is_partial && ext_attrs.is_empty() {
                 let target = self.expect_ident()?;
                 if self.eat_keyword("includes") {
@@ -679,6 +712,37 @@ impl Parser {
             return Ok("*".to_owned());
         }
         self.expect_ident()
+    }
+
+    fn parse_callback(
+        &mut self,
+        ext_attrs: Vec<ExtendedAttribute>,
+    ) -> Result<IdlCallback, WebIdlError> {
+        let name = self.expect_ident()?;
+        self.expect_symbol("=")?;
+        let return_type = self.parse_type()?;
+        let arguments = self.parse_argument_list()?;
+        self.expect_symbol(";")?;
+        Ok(IdlCallback {
+            name,
+            return_type,
+            arguments,
+            ext_attrs,
+        })
+    }
+
+    fn parse_typedef(
+        &mut self,
+        ext_attrs: Vec<ExtendedAttribute>,
+    ) -> Result<IdlTypedef, WebIdlError> {
+        let idl_type = self.parse_type()?;
+        let name = self.expect_ident()?;
+        self.expect_symbol(";")?;
+        Ok(IdlTypedef {
+            name,
+            idl_type,
+            ext_attrs,
+        })
     }
 
     fn parse_interface(

@@ -673,7 +673,21 @@ fn collect_members(
 fn operation_signature(arguments: &[crate::webidl::IdlArgument]) -> String {
     arguments
         .iter()
-        .map(|arg| arg.idl_type.as_str())
+        .map(|arg| {
+            format!(
+                "{}:{}:{}{}{}:{}",
+                arg.name,
+                arg.idl_type,
+                if arg.optional { "optional" } else { "required" },
+                if arg.variadic { ":variadic" } else { "" },
+                if arg.default_value.is_some() {
+                    ":default"
+                } else {
+                    ""
+                },
+                arg.default_value.as_deref().unwrap_or("")
+            )
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -841,7 +855,7 @@ mod tests {
         )?;
         assert!(file.source.contains("name: \"scan\""));
         assert!(file.source.contains("signature: \"\""));
-        assert!(file.source.contains("signature: \"unsigned long\""));
+        assert!(file.source.contains("limit:unsigned long:required"));
         assert!(file.source.contains("kind: \"iterable\""));
         Ok(())
     }

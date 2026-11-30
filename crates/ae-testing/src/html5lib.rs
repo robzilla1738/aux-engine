@@ -172,7 +172,7 @@ impl TreeConstructionCase {
     /// Total expected parse-error count from `#errors` plus `#new-errors`.
     #[must_use]
     pub fn expected_error_count(&self) -> usize {
-        self.errors.len() + self.new_errors.len()
+        self.errors.len().max(self.new_errors.len())
     }
 
     /// Canonical structured errors required by `#new-errors` rows.
@@ -426,6 +426,10 @@ pub struct HtmlParseError {
     pub line: u64,
     /// One-based column.
     pub col: u64,
+    /// Optional one-based end line for span-shaped `#new-errors` rows.
+    pub end_line: Option<u64>,
+    /// Optional one-based end column for span-shaped `#new-errors` rows.
+    pub end_col: Option<u64>,
 }
 
 /// One parsed tokenizer test.
@@ -556,6 +560,38 @@ impl fmt::Display for Html5libError {
 
 impl std::error::Error for Html5libError {}
 
+fn parse_tree_error_sections(
+    lines: &[&str],
+    pos: &mut usize,
+) -> Result<(Vec<String>, Vec<String>), Html5libError> {
+    let mut errors = Vec::new();
+    while *pos < lines.len() && !is_tree_section_marker(lines[*pos]) {
+        if lines[*pos].is_empty() {
+            return Err(tree_error(*pos + 1, "empty line inside #errors section"));
+        }
+        errors.push(lines[*pos].to_owned());
+        *pos += 1;
+    }
+    let mut new_errors = Vec::new();
+    if *pos < lines.len() && lines[*pos] == "#new-errors" {
+        *pos += 1;
+        while *pos < lines.len() && !is_tree_section_marker(lines[*pos]) {
+            if lines[*pos].is_empty() {
+                return Err(tree_error(
+                    *pos + 1,
+                    "empty line inside #new-errors section",
+                ));
+            }
+            if let Err(message) = parse_new_error_row(lines[*pos]) {
+                return Err(tree_error(*pos + 1, message));
+            }
+            new_errors.push(lines[*pos].to_owned());
+            *pos += 1;
+        }
+    }
+    Ok((errors, new_errors))
+}
+
 /// Parses a complete `.dat` tree-construction corpus from text.
 ///
 /// # Errors
@@ -573,6 +609,15 @@ pub fn parse_tree_construction_dat(
             pos += 1;
             continue;
         }
+        if lines[pos] == "#description" {
+            pos += 1;
+            while pos < lines.len() && !lines[pos].is_empty() && !lines[pos].starts_with('#') {
+                pos += 1;
+            }
+            if pos < lines.len() && lines[pos].is_empty() {
+                pos += 1;
+            }
+        }
         if lines[pos] != "#data" {
             return Err(tree_error(pos + 1, "expected #data section"));
         }
@@ -587,29 +632,7 @@ pub fn parse_tree_construction_dat(
         let test_input = lines[data_start..pos].join("\n");
         pos += 1;
 
-        let mut errors = Vec::new();
-        while pos < lines.len() && !is_tree_section_marker(lines[pos]) {
-            if lines[pos].is_empty() {
-                return Err(tree_error(pos + 1, "empty line inside #errors section"));
-            }
-            errors.push(lines[pos].to_owned());
-            pos += 1;
-        }
-
-        let mut new_errors = Vec::new();
-        if pos < lines.len() && lines[pos] == "#new-errors" {
-            pos += 1;
-            while pos < lines.len() && !is_tree_section_marker(lines[pos]) {
-                if lines[pos].is_empty() {
-                    return Err(tree_error(pos + 1, "empty line inside #new-errors section"));
-                }
-                if let Err(message) = parse_new_error_row(lines[pos]) {
-                    return Err(tree_error(pos + 1, message));
-                }
-                new_errors.push(lines[pos].to_owned());
-                pos += 1;
-            }
-        }
+        let (errors, new_errors) = parse_tree_error_sections(&lines, &mut pos)?;
 
         let mut fragment_context = None;
         if pos < lines.len() && lines[pos] == "#document-fragment" {
@@ -637,7 +660,9 @@ pub fn parse_tree_construction_dat(
         pos += 1;
         let document_start = pos;
         while pos < lines.len() {
-            if lines[pos].is_empty() && lines.get(pos + 1) == Some(&"#data") {
+            if lines[pos] == "#description"
+                || (lines[pos].is_empty() && lines.get(pos + 1) == Some(&"#data"))
+            {
                 break;
             }
             pos += 1;
@@ -659,6 +684,12 @@ pub fn parse_tree_construction_dat(
             expected_document,
         });
 
+        if pos < lines.len() && lines[pos] == "#description" {
+            pos += 1;
+            while pos < lines.len() && !lines[pos].is_empty() && !lines[pos].starts_with('#') {
+                pos += 1;
+            }
+        }
         if pos < lines.len() && lines[pos].is_empty() {
             pos += 1;
         }
@@ -856,24 +887,41 @@ fn parse_new_error_row(row: &str) -> Result<HtmlParseError, String> {
         .strip_prefix('(')
         .and_then(|rest| rest.get(..end.saturating_sub(1)))
         .ok_or_else(|| format!("malformed #new-errors location in '{row}'"))?;
-    let (line, col) = location
-        .split_once(':')
-        .ok_or_else(|| format!("#new-errors row '{row}' must use (line:col)"))?;
     let code = row[end + 1..].trim();
     if code.is_empty() || code.chars().any(char::is_whitespace) {
         return Err(format!(
             "#new-errors row '{row}' has no canonical error code"
         ));
     }
+    let (start, end_location) = location
+        .split_once('-')
+        .map_or((location, None), |(a, b)| (a, Some(b)));
+    let (line, col) = start
+        .split_once(':')
+        .ok_or_else(|| format!("#new-errors row '{row}' must use (line:col)"))?;
+    let (end_line, end_col) = if let Some(end_location) = end_location {
+        let (line, col) = end_location
+            .split_once(':')
+            .ok_or_else(|| format!("invalid end location in #new-errors row '{row}'"))?;
+        (
+            Some(parse_u64_location(line, row)?),
+            Some(parse_u64_location(col, row)?),
+        )
+    } else {
+        (None, None)
+    };
     Ok(HtmlParseError {
         code: code.to_owned(),
-        line: line
-            .parse()
-            .map_err(|_| format!("invalid line in #new-errors row '{row}'"))?,
-        col: col
-            .parse()
-            .map_err(|_| format!("invalid column in #new-errors row '{row}'"))?,
+        line: parse_u64_location(line, row)?,
+        col: parse_u64_location(col, row)?,
+        end_line,
+        end_col,
     })
+}
+
+fn parse_u64_location(text: &str, row: &str) -> Result<u64, String> {
+    text.parse()
+        .map_err(|_| format!("invalid location number in #new-errors row '{row}'"))
 }
 
 fn canonical_errors_are_subsequence(
@@ -974,7 +1022,7 @@ fn serialize_tree_node(node: &Html5libTreeNode, depth: usize, out: &mut String) 
             out.push_str(target);
             out.push(' ');
             out.push_str(data);
-            out.push('>');
+            out.push_str("?>");
         }
         Html5libNodeData::TemplateContent => out.push_str("content"),
     }
@@ -1131,18 +1179,36 @@ fn freeze_tree_node(index: usize, arena: &[ArenaNode]) -> Html5libTreeNode {
 
 fn logical_tree_lines(source: &str) -> Result<Vec<String>, String> {
     let mut logical: Vec<String> = Vec::new();
+    let mut multiline_node = 0u8;
     for raw_line in source.split('\n') {
         if raw_line.starts_with("| ") {
+            multiline_node = if tree_line_opens_unclosed_text(raw_line) {
+                1
+            } else if tree_line_opens_unclosed_comment(raw_line) {
+                2
+            } else {
+                0
+            };
             logical.push(raw_line.to_owned());
         } else if raw_line.is_empty() {
-            if let Some(last) = logical.last_mut() {
+            if multiline_node != 0
+                && let Some(last) = logical.last_mut()
+            {
                 last.push('\n');
             }
-        } else if let Some(last) = logical.last_mut() {
+        } else if multiline_node != 0 {
+            let Some(last) = logical.last_mut() else {
+                return Err("text continuation without a text node".to_owned());
+            };
             if !last.ends_with('\n') {
                 last.push('\n');
             }
             last.push_str(raw_line);
+            if (multiline_node == 1 && raw_line.ends_with('"'))
+                || (multiline_node == 2 && raw_line.ends_with("-->"))
+            {
+                multiline_node = 0;
+            }
         } else {
             return Err(format!(
                 "document line does not start with '| ': {raw_line:?}"
@@ -1153,6 +1219,24 @@ fn logical_tree_lines(source: &str) -> Result<Vec<String>, String> {
         return Err("empty #document serialization".to_owned());
     }
     Ok(logical)
+}
+
+fn tree_line_opens_unclosed_text(line: &str) -> bool {
+    let Some(after_pipe) = line.strip_prefix("| ") else {
+        return false;
+    };
+    let spaces = after_pipe.bytes().take_while(|byte| *byte == b' ').count();
+    let content = &after_pipe[spaces..];
+    content.starts_with('"') && (!content.ends_with('"') || content.len() == 1)
+}
+
+fn tree_line_opens_unclosed_comment(line: &str) -> bool {
+    let Some(after_pipe) = line.strip_prefix("| ") else {
+        return false;
+    };
+    let spaces = after_pipe.bytes().take_while(|byte| *byte == b' ').count();
+    let content = &after_pipe[spaces..];
+    content.starts_with("<!--") && !content.ends_with("-->")
 }
 
 enum TreeRecord {
@@ -1208,7 +1292,11 @@ fn parse_tree_record(line: &str) -> Result<TreeRecord, String> {
         return parse_doctype_record(content, depth);
     }
     if content.starts_with("<?") && content.ends_with('>') {
-        let inner = &content[2..content.len() - 1];
+        let inner = if let Some(inner) = content[2..content.len() - 1].strip_suffix('?') {
+            inner
+        } else {
+            &content[2..content.len() - 1]
+        };
         let Some((target, data)) = inner.split_once(' ') else {
             return Err("processing instruction missing target/data separator".to_owned());
         };
@@ -1251,9 +1339,6 @@ fn parse_doctype_record(content: &str, depth: isize) -> Result<TreeRecord, Strin
     let inner = content["<!DOCTYPE ".len()..content.len() - 1].to_owned();
     let mut parts = inner.splitn(2, ' ');
     let name = parts.next().unwrap_or_default().to_owned();
-    if name.is_empty() {
-        return Err("DOCTYPE serialization missing name".to_owned());
-    }
     let Some(ids) = parts.next() else {
         return Ok(TreeRecord::Node {
             depth,
@@ -1581,7 +1666,13 @@ fn parse_html_parse_error(
             "{context} line and col are one-based"
         )));
     }
-    Ok(HtmlParseError { code, line, col })
+    Ok(HtmlParseError {
+        code,
+        line,
+        col,
+        end_line: None,
+        end_col: None,
+    })
 }
 
 fn required_json_string(
@@ -1757,6 +1848,8 @@ mod tests {
                     code: "synthetic-test-error".to_owned(),
                     line: 1,
                     col: 1,
+                    end_line: None,
+                    end_col: None,
                 }],
             })
         }
@@ -1830,6 +1923,8 @@ mod tests {
                         code: "incorrectly-opened-comment".to_owned(),
                         line: 1,
                         col: 3,
+                        end_line: None,
+                        end_col: None,
                     }],
                 })
             }

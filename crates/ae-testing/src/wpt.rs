@@ -476,12 +476,19 @@ pub fn evaluate_wpt_ratchet(
     }
 }
 
+fn valid_wpt_revision(value: &str) -> bool {
+    (7..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
 fn wpt_revision(report: &WptFyiReport) -> Option<&str> {
     report
         .run_info
         .get("revision")
         .and_then(JsonValue::as_str)
-        .filter(|v| !v.is_empty())
+        .filter(|v| valid_wpt_revision(v))
 }
 
 fn stable_result_ids(
@@ -832,13 +839,18 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 fn parse_toml_basic_string(raw: &str) -> Result<String, String> {
-    let mut chars = raw.chars();
-    if chars.next() != Some('"') {
+    if !raw.starts_with('"') {
         return Err("value must be a basic quoted string".to_owned());
     }
     let mut out = String::new();
     let mut escaped = false;
-    for ch in chars {
+    let mut index = 1usize;
+    while index < raw.len() {
+        let ch = raw[index..]
+            .chars()
+            .next()
+            .ok_or_else(|| "truncated string".to_owned())?;
+        let width = ch.len_utf8();
         if escaped {
             match ch {
                 '"' => out.push('"'),
@@ -852,10 +864,15 @@ fn parse_toml_basic_string(raw: &str) -> Result<String, String> {
         } else if ch == '\\' {
             escaped = true;
         } else if ch == '"' {
-            return Ok(out);
+            let trailing = &raw[index + width..];
+            if trailing.trim().is_empty() {
+                return Ok(out);
+            }
+            return Err("trailing characters after closing quote".to_owned());
         } else {
             out.push(ch);
         }
+        index += width;
     }
     Err("unterminated basic string".to_owned())
 }
@@ -983,6 +1000,7 @@ mod tests {
                 .is_err()
         );
         assert!(parse_wpt_exclusions("schema_version = 2").is_err());
+        assert!(parse_wpt_exclusions("schema_version = 1\n[[exclusions]]\ndirectory = \"/vendor/\" trailing\nreason = \"long enough substantive reason\"").is_err());
         assert!(
             parse_wpt_exclusions(
                 "schema_version = 1\n[[exclusion]]\ndirectory = \"topics\"\nreason = \"short\""

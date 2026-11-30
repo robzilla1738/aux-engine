@@ -266,7 +266,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, high confidence.
 
 ### N09 — M2 WebIDL Codegen, WHATWG Event Loop & Dual-Region SoA DOM
-- **State**: `planned` (waits on `N03`, `N07`, `N08`)
+- **State**: `active` (Wave 3 on `lane/n09-dom`, based on `c7439bf`)
 - **Requirements covered**: §8 (WHATWG Event Loop, microtasks, rendering loop, `WindowProxy`), §9 (`ae-webidl` bindings + DOMJIT descriptors, `ae-dom` SoA `NodeSlot` tables, Shadow DOM, Custom Elements, Events, MutationObserver, Popover, `<dialog>`, `document.all`)
 - **Implementation prerequisites**: `N01` (`ae-specgen`), `N03` (`ae-html`), `N07` (`ae-gc`), `N08` (`ae-js-vm`)
 - **Scope**: `crates/ae-webidl`, `crates/ae-runtime`, `crates/ae-dom`.

@@ -177,7 +177,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 ## 4. Outcome Node Registry
 
 ### N00 — M0 Workspace, Core Primitives, IPC, Sandbox & CI Ratchets
-- **State**: `verified` (bootstrapped and verified via `cargo xtask verify` on 2026-11-29)
+- **State**: `accepted` (bootstrapped and verified via `cargo xtask verify` on 2026-11-29; commit `3eed331`)
 - **Requirements covered**: §4 (process skeleton, macOS/Linux sandbox, capability IPC), §5 (Tier 0/1/2 policy, unsafe ledger), §29 (anti-slop CI gates)
 - **Implementation prerequisites**: None
 - **Scope**: Workspace `Cargo.toml` with strict Rust 2024 lints, `crates/ae-base`, `crates/ae-ipc-schema`, `crates/ae-ipc`, `crates/ae-sandbox`, `crates/ae-kernel`, `crates/ae-renderer`, `crates/ae-testing`, `xtask`, `security/unsafe-ledger.toml`, `deny.toml`, `wpt-exclusions.toml`, `.github/workflows/ci.yml`, `oxlint` + `anti-slop` plugin.
@@ -187,7 +187,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Small, high confidence.
 
 ### N01 — M0 Specgen, WPT/Test262 Runners & Differential Oracles
-- **State**: `ready` (immediately after `N00`)
+- **State**: `active` (Wave 1 Worker 1 on `lane/n01-specgen-oracles`)
 - **Requirements covered**: §1 (test infrastructure), §7 (`ae-specgen`), §24 (WPT, Test262, html5lib, differential oracles, fuzz farm harnesses)
 - **Implementation prerequisites**: `N00` (`ae-base`, `ae-testing`, `xtask`)
 - **Scope**: `crates/ae-specgen` ingesting pinned `webref` + WHATWG HTML/URL/ARIA tables; `ae-testing` drivers for WPT (`wpt.fyi` output + per-directory ratchet), Test262, `html5lib-tests`, Wasm spec suite, Chromium/Gecko/V8 differential runner, Perf lab telemetry schema, and `cargo-fuzz` + Vest decoder verification harness.
@@ -197,7 +197,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Medium, high confidence.
 
 ### N02 — M1 Formally Verified URL, Encoding & Clean-Room Core Networking
-- **State**: `ready` (after `N00`)
+- **State**: `active` (Wave 1 Worker 3 on `lane/n02-url-encoding-net`)
 - **Requirements covered**: §5 (Verus URL proof), §6 (HTTP/1.1, clean-room `ae-h2`/`ae-h3`, QUIC, TLS/PQ, DNS, Fetch, ORB, cache, cookies, proxies, UA/Client Hints, optional OHTTP reputation hook)
 - **Implementation prerequisites**: `N00` (`ae-base`, `ae-ipc-schema`, `ae-ipc`)
 - **Acceptance prerequisites**: `N01` (WHATWG URL, Encoding, WPT `/fetch`, `/cors`, `/url` suites)
@@ -207,7 +207,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence.
 
 ### N03 — M1 HTML5, FastPath Parser, Quirks, XML & Pure-Rust XSLT 1.0
-- **State**: `ready` (after `N00`; consumes `ae-specgen` tables from `N01`)
+- **State**: `active` (Wave 1 Worker 5 on `lane/n03-html-xml-xslt`)
 - **Requirements covered**: §7 (HTML5 tokenizer/tree builder, SIMD scanner, speculative preload scanner, `HTMLFastPathParser`, Declarative Shadow DOM, Quirks Mode, XML/XHTML, pure-safe-Rust XSLT 1.0)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N01` (`ae-specgen` HTML tables)
 - **Acceptance prerequisites**: `N01` (`html5lib-tests`, WPT `/html/syntax`, `/quirks`, `/xslt`)
@@ -217,7 +217,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Medium-Large, high confidence.
 
 ### N04 — M1 CSS Syntax, Typed Values, Selectors 4 & Serial Cascade
-- **State**: `ready` (after `N00`; consumes `ae-specgen` CSS tables from `N01`)
+- **State**: `active` (Wave 1 Worker 6 on `lane/n04-css-style`)
 - **Requirements covered**: §7 (CSS Syntax 3, typed values, compiled Selectors 4), §10 (cascade, layers, `@scope`, nesting, custom properties, initial serial restyle)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N01` (`ae-specgen` CSS tables)
 - **Acceptance prerequisites**: `N01` (WPT `/css/css-syntax`, `/css/selectors`, `/css/css-cascade`)
@@ -237,7 +237,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, medium-high confidence.
 
 ### N06 — M1 Clean-Room Bare-Metal GPU HAL, Shader Compiler & Hybrid Rasterizer
-- **State**: `ready` (after `N00`)
+- **State**: `active` (Wave 1 Worker 4 on `lane/n06-shader-gpu-raster`)
 - **Requirements covered**: §13 (PaintNG display lists, clean-room hybrid `ae-raster` Tier A instanced + Tier B sparse-strip/compute + deterministic CPU raster, clean-room bare-metal Metal 3/4 & Vulkan 1.3 `ae-gpu`, clean-room `ae-shader` WGSL/GLSL → MSL/SPIR-V, `moxcms` HDR/P3)
 - **Implementation prerequisites**: `N00` (`ae-base`, `ae-ipc-schema`, `ae-ipc`)
 - **Acceptance prerequisites**: `N05` (`FragmentTree` display-list feeding), `N01` (pixel diff oracle)
@@ -247,7 +247,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium confidence (shader compiler + Metal/Vulkan HAL validation).
 
 ### N07 — M2 Dual-Region Unified GC & 32 GB Heap Sandbox
-- **State**: `ready` (after `N00` — **#1 critical-path priority!**)
+- **State**: `active` (Wave 1 Worker 2 on `lane/n07-gc-cage` — **#1 critical-path priority!**)
 - **Requirements covered**: §4 (32 GB shift-by-3 compressed cage, External Pointer Table, Trusted Space), §5 (Verus GC & cage safety proofs), §9 (`ae-gc`: nursery scavenger + Immix/LXR mark-region, concurrent SATB marking, compile-time `Gc<'gc, T>`, auto write barriers, ephemerons/WeakRef, snapshots)
 - **Implementation prerequisites**: `N00` (`ae-base`, `security/unsafe-ledger.toml`)
 - **Scope**: `crates/ae-gc` (Tier 2 runtime crate with Verus + Kani harnesses + Miri/HWASan stress suite).

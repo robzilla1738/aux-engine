@@ -302,7 +302,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium-high confidence.
 
 ### N13 — M6 Shared `ae-codegen` & 4-Tier JS Optimizing JIT
-- **State**: `active` for `ae-codegen` core on `lane/n13-codegen` (based on `eca5022`). Full JS JIT wiring still waits on `N08`/`N09`.
+- **State**: `verified` for the `ae-codegen` integer core, merged from `lane/n13-codegen` @ `1f67996`. Unsafe budget is 9, all in the W^X publisher. Later JIT tiers, DOMJIT, SMT ISLE, and Lean deopt proofs still wait on `N08`/`N09`.
 - **Requirements covered**: §4 (JIT W^X, constant blinding, Spectre bounds-check masking, optional OOP JIT), §5 (SMT ISLE verifier, Lean 4 deopt/OSR proof, SMT bounds-check elimination), §14 (Tier 1 baseline, Tier 2 fast SSA, Tier 3 `ae-codegen` e-graph + ISLE + SSA regalloc + DOMJIT inlining, bidirectional OSR/deopt)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N08` (`ae-js-vm`/`ae-jit-masm`); `N09` for DOMJIT intrinsics
 - **Scope**: `crates/ae-codegen`, `crates/ae-jit`, `proofs/isle-smt/`, `proofs/lean-deopt/`.

@@ -896,8 +896,9 @@ impl HeapCage {
         let raw = self.resolve_ptr(cell.ptr(), size_of::<T>())?;
         let mut typed = raw.cast::<T>();
         // SAFETY: `cell` was verified live with matching `TypeId`/`size`/`align` by Trusted Space,
-        // `&mut self` guarantees exclusive access (no concurrent marker runs while `&mut` is held),
-        // and `typed` is in-bounds, committed, and properly aligned for `T`.
+        // and `typed` is in-bounds, committed, and properly aligned for `T`. `&mut self` alone does
+        // not quiesce the independent marker mapping; every caller is required to establish that no
+        // concurrent trace/shared reference to this cell exists before requesting `&mut T`.
         #[allow(unsafe_code)]
         let reference = unsafe { typed.as_mut() };
         Ok(reference)
@@ -915,8 +916,9 @@ impl HeapCage {
         }
         let raw = self.resolve_ptr(cell.ptr(), size_of::<T>())?;
         let typed = raw.cast::<T>().as_ptr();
-        // SAFETY: `cell` was verified live of concrete type `T`, is exclusively owned during STW
-        // sweep, and Trusted Space marks it dead so `drop_in_place` executes at most once.
+        // SAFETY: `cell` was verified live of concrete type `T`. The caller must run at a quiescent
+        // sweep/teardown point with no shared or mutable references, and Trusted Space must already
+        // have retired the cell record so this `drop_in_place` path executes exactly once.
         #[allow(unsafe_code)]
         unsafe {
             ptr::drop_in_place(typed);
@@ -957,7 +959,8 @@ impl HeapCage {
         let src = self.resolve_ptr(src_cptr, len)?;
         let dst = self.resolve_ptr(dst_cptr, len)?;
         // SAFETY: Both `src` and `dst` are validated in-bounds, committed, and strictly
-        // non-overlapping for `len` bytes; `&mut self` guarantees exclusive STW ownership.
+        // non-overlapping for `len` bytes. Callers perform relocation only at quiescent collector
+        // safepoints, so no racing mutator/marker object access can coexist with the copy.
         #[allow(unsafe_code)]
         unsafe {
             ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr(), len);

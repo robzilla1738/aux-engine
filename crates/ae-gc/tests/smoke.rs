@@ -287,6 +287,55 @@ impl ae_gc::snapshot::SnapshotCodec for SnapshotGcFieldOwner {
 }
 
 #[derive(Debug)]
+struct SnapshotCycleNode {
+    next: GcField<SnapshotCycleNode>,
+    _padding: [u64; 520],
+}
+
+// SAFETY: cycle node traces and updates exactly its one recursive edge; padding is scalar.
+unsafe impl Trace for SnapshotCycleNode {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        tracer.mark_field(&self.next);
+    }
+
+    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+        updater.update_field(&mut self.next);
+    }
+}
+
+impl ae_gc::snapshot::SnapshotCodec for SnapshotCycleNode {
+    fn encode_snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
+        Ok(self.next.raw().raw().to_le_bytes().to_vec())
+    }
+
+    fn decode_snapshot(_bytes: &[u8]) -> Result<Self, SnapshotError> {
+        Err(SnapshotError::CodecError(
+            "SnapshotCycleNode requires snapshot edge decoding".to_owned(),
+        ))
+    }
+
+    fn decode_snapshot_with_edges(
+        bytes: &[u8],
+        edges: &ae_gc::SnapshotEdgeBuilder,
+    ) -> Result<Self, SnapshotError> {
+        if bytes.len() != 4 {
+            return Err(SnapshotError::CodecError(
+                "SnapshotCycleNode edge payload must be four bytes".to_owned(),
+            ));
+        }
+        let raw = u32::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| SnapshotError::CodecError("invalid cycle edge bytes".to_owned()))?,
+        );
+        Ok(Self {
+            next: edges.field(CompressedPtr::from_raw(raw)),
+            _padding: [0; 520],
+        })
+    }
+}
+
+#[derive(Debug)]
 struct InteriorMutexOwner {
     edge: Mutex<GcField<Node>>,
     _padding: [u64; 520],
@@ -443,7 +492,7 @@ fn old_to_young_write_barrier_keeps_remembered_child_alive() -> TestResult {
     assert_eq!(stats.survivors_copied, 1);
     assert!(stats.remembered_owners > 0);
     let child_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
-        Ok(scope.upgrade_weak(child_weak)?.is_some())
+        Ok(scope.upgrade_weak(&child_weak)?.is_some())
     })?;
     assert!(child_alive);
     drop(owner_root);
@@ -582,23 +631,23 @@ fn ephemeron_chains_survive_only_through_live_keys() -> TestResult {
 
     let _ = heap.collect_major()?;
     let middle_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
-        Ok(scope.upgrade_weak(weak_middle)?.is_some())
+        Ok(scope.upgrade_weak(&weak_middle)?.is_some())
     })?;
     let leaf_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
-        Ok(scope.upgrade_weak(weak_leaf)?.is_some())
+        Ok(scope.upgrade_weak(&weak_leaf)?.is_some())
     })?;
     let value_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
-        Ok(scope.upgrade_weak(weak_value)?.is_some())
+        Ok(scope.upgrade_weak(&weak_value)?.is_some())
     })?;
     assert!(middle_alive && leaf_alive && value_alive);
 
     drop(key_root);
     let _ = heap.collect_major()?;
     let middle_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
-        Ok(scope.upgrade_weak(weak_middle)?.is_some())
+        Ok(scope.upgrade_weak(&weak_middle)?.is_some())
     })?;
     let value_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
-        Ok(scope.upgrade_weak(weak_value)?.is_some())
+        Ok(scope.upgrade_weak(&weak_value)?.is_some())
     })?;
     assert!(!middle_alive && !value_alive);
     audit(&heap)?;
@@ -994,7 +1043,7 @@ fn whole_object_replacement_is_inside_ordered_write_barrier_transaction() -> Tes
     assert_eq!(stats.survivors_copied, 1);
     assert!(stats.remembered_owners > 0);
     let child_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
-        Ok(scope.upgrade_weak(child_weak)?.is_some())
+        Ok(scope.upgrade_weak(&child_weak)?.is_some())
     })?;
     assert!(child_alive);
     heap.mutate(|scope| -> Result<(), GcError> {
@@ -1031,7 +1080,7 @@ fn panicking_whole_object_replacement_still_completes_post_write_barrier() -> Te
     let stats = heap.collect_minor()?;
     assert_eq!(stats.survivors_copied, 1);
     let child_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
-        Ok(scope.upgrade_weak(child_weak)?.is_some())
+        Ok(scope.upgrade_weak(&child_weak)?.is_some())
     })?;
     assert!(child_alive);
     heap.mutate(|scope| -> Result<(), GcError> {
@@ -1211,11 +1260,77 @@ fn panicking_destructor_is_exactly_once_and_never_resurrects_dead_object() -> Te
     assert_eq!(drops.load(Ordering::Acquire), 1);
     assert_eq!(heap.stats().live_cells, 0);
     audit(&heap)?;
-    let upgrade = heap
-        .mutate(|mut scope| -> Result<bool, GcError> { Ok(scope.upgrade_weak(weak)?.is_some()) })?;
+    let upgrade = heap.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(&weak)?.is_some())
+    })?;
     assert!(!upgrade);
     let teardown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(heap)));
     assert!(teardown.is_ok());
     assert_eq!(drops.load(Ordering::Acquire), 1);
+    Ok(())
+}
+
+#[test]
+fn snapshot_direct_edges_round_trip_cyclic_object_graph() -> TestResult {
+    let mut registry = SnapshotTypeRegistry::new();
+    registry.register_sync::<SnapshotCycleNode>("aux.test.SnapshotCycleNode");
+
+    let mut heap = test_heap()?;
+    let a_root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let a = scope.alloc_with(|edges| SnapshotCycleNode {
+            next: edges.field_option(None),
+            _padding: [0; 520],
+        })?;
+        let b = scope.alloc_with(|edges| SnapshotCycleNode {
+            next: edges.field(a),
+            _padding: [0; 520],
+        })?;
+        scope.write_field(a, |object| &object.next, Some(b))?;
+        scope.root(a)
+    })?;
+    heap.register_named_root("cycle", &a_root)?;
+    let snapshot = heap.create_snapshot(&registry)?;
+    let bytes = snapshot.to_bytes();
+    let decoded = ae_gc::HeapSnapshot::from_bytes(&bytes)?;
+    let (mut restored, _) = GcHeap::restore_snapshot(&decoded, &registry)
+        .map_err(|_err| GcError::InvalidConfiguration("cyclic snapshot restore failed"))?;
+
+    restored.mutate(|scope| -> Result<(), GcError> {
+        let a = scope.handle_from_named_root::<SnapshotCycleNode>("cycle")?;
+        let b = scope
+            .read_field(a, |object| &object.next)?
+            .ok_or(GcError::InvalidConfiguration("missing cyclic edge a→b"))?;
+        let back = scope
+            .read_field(b, |object| &object.next)?
+            .ok_or(GcError::InvalidConfiguration("missing cyclic edge b→a"))?;
+        if back.compressed() != a.compressed() {
+            return Err(GcError::InvalidConfiguration(
+                "cyclic edge does not point back",
+            ));
+        }
+        Ok(())
+    })?;
+    audit(&restored)?;
+    Ok(())
+}
+
+#[test]
+fn dropped_weak_handles_reuse_slots_without_stale_resurrection() -> TestResult {
+    let mut heap = test_heap()?;
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        let target = scope.alloc(Node::new(77))?;
+        for _ in 0..512 {
+            let weak = scope.weak(target)?;
+            assert!(scope.upgrade_weak(&weak)?.is_some());
+            drop(weak);
+        }
+        Ok(())
+    })?;
+    assert!(
+        heap.stats().weak_slots <= 32,
+        "weak slots grew without bound: {}",
+        heap.stats().weak_slots
+    );
+    audit(&heap)?;
     Ok(())
 }

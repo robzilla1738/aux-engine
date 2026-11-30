@@ -155,6 +155,8 @@ pub struct GcHeapStats {
     pub satb_barrier_hits: u64,
     /// Remembered old-space owner objects.
     pub remembered_owners: usize,
+    /// Allocated weak-handle slots in Trusted Space, including reusable retired slots.
+    pub weak_slots: usize,
     /// Free Immix blocks available for reuse.
     pub free_immix_blocks: usize,
     /// Allocations reused from Immix line holes over the heap lifetime.
@@ -469,6 +471,7 @@ impl GcHeap {
             immix_blocks: self.immix.block_count(),
             recyclable_immix_blocks: self.immix.recyclable_block_count(),
             remembered_owners: self.nursery.remembered().owner_count(),
+            weak_slots: self.weak.allocated_slots(),
             free_immix_blocks: self.immix.free_block_count(),
             immix_recycled_line_allocations: self.immix.recycled_line_allocations(),
             immix_evacuated_blocks_total: self.immix.evacuated_blocks_total(),
@@ -2546,7 +2549,7 @@ impl<'gc> GcScope<'gc> {
     /// Returns type/pointer validation errors other than ordinary death of the referent.
     pub fn upgrade_weak<T: 'static>(
         &mut self,
-        weak: WeakRef<T>,
+        weak: &WeakRef<T>,
     ) -> Result<Option<Gc<'gc, T>>, GcError> {
         let Some(ptr) = self.heap.weak.deref(weak) else {
             return Ok(None);

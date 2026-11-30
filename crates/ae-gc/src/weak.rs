@@ -16,48 +16,63 @@ use std::any::{TypeId, type_name};
 use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::{Arc, Weak};
 
 use crate::cage::CompressedPtr;
 use crate::rooting::{PointerUpdater, Trace, Tracer};
 
 /// Weak handle to a GC-managed object of type `T`.
 ///
-/// Automatically clears when the referent becomes unreachable and is swept.
+/// Automatically clears when the referent becomes unreachable and is swept. Handles are not
+/// `Copy`: cloning shares the same logical weak reference, and destruction of the final clone
+/// retires/reuses the underlying trusted-space slot instead of leaking its identifier forever.
 pub struct WeakRef<T: 'static> {
     id: u32,
-    generation: u32,
+    generation: u64,
+    lease: Arc<WeakLease>,
     _marker: PhantomData<fn() -> T>,
 }
 
+#[derive(Debug)]
+pub(crate) struct WeakLease {
+    _private: (),
+}
+
 impl<T: 'static> WeakRef<T> {
-    pub(crate) const fn new(id: u32, generation: u32) -> Self {
+    pub(crate) fn new(id: u32, generation: u64, lease: Arc<WeakLease>) -> Self {
         Self {
             id,
             generation,
+            lease,
             _marker: PhantomData,
         }
     }
 
-    pub(crate) const fn id(self) -> u32 {
+    pub(crate) const fn id(&self) -> u32 {
         self.id
     }
 
-    pub(crate) const fn generation(self) -> u32 {
+    pub(crate) const fn generation(&self) -> u64 {
         self.generation
     }
 }
 
-impl<T: 'static> Copy for WeakRef<T> {}
-
 impl<T: 'static> Clone for WeakRef<T> {
     fn clone(&self) -> Self {
-        *self
+        Self {
+            id: self.id,
+            generation: self.generation,
+            lease: Arc::clone(&self.lease),
+            _marker: PhantomData,
+        }
     }
 }
 
 impl<T: 'static> PartialEq for WeakRef<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.generation == other.generation
+        self.id == other.id
+            && self.generation == other.generation
+            && Arc::ptr_eq(&self.lease, &other.lease)
     }
 }
 
@@ -76,6 +91,7 @@ impl<T: 'static> fmt::Debug for WeakRef<T> {
 }
 
 // SAFETY: WeakRef intentionally contributes no strong GC edges; relocation is performed by WeakTable.
+// The Arc lease is host-memory liveness metadata, not a reference to a cage object.
 unsafe impl<T: 'static> Trace for WeakRef<T> {
     // WeakRef does NOT keep its referent alive during strong tracing.
     fn trace(&self, _tracer: &mut Tracer<'_>) {}
@@ -86,26 +102,102 @@ unsafe impl<T: 'static> Trace for WeakRef<T> {
 
 #[derive(Debug)]
 struct WeakSlot {
-    generation: u32,
+    generation: u64,
     type_id: TypeId,
     target: Option<CompressedPtr>,
+    lease: Weak<WeakLease>,
+    active: bool,
 }
 
 /// Out-of-cage Trusted Space table managing all [`WeakRef<T>`] entries.
+///
+/// Slots are reused only after the final clone of their handle is dropped and the generation is
+/// advanced. This gives cheap amortized reclamation while preventing stale-handle ABA resurrection.
 #[derive(Debug, Default)]
 pub(crate) struct WeakTable {
     slots: Vec<WeakSlot>,
+    free_slots: Vec<u32>,
+    scan_cursor: usize,
 }
 
 impl WeakTable {
     pub(crate) const fn new() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            scan_cursor: 0,
+        }
+    }
+
+    fn retire_slot(&mut self, index: usize) {
+        let Some(slot) = self.slots.get_mut(index) else {
+            return;
+        };
+        if !slot.active || slot.lease.upgrade().is_some() {
+            return;
+        }
+        slot.active = false;
+        slot.target = None;
+        slot.lease = Weak::new();
+        if let Some(next_generation) = slot.generation.checked_add(1) {
+            slot.generation = next_generation;
+            if let Ok(id) = u32::try_from(index) {
+                self.free_slots.push(id);
+            }
+        }
+    }
+
+    /// Amortized dead-handle retirement. One newly created weak ref pays for at most a small
+    /// fixed scan slice, so create/drop loops cannot grow the slot table without bound.
+    fn retire_dead_handles_amortized(&mut self) {
+        if self.slots.is_empty() {
+            self.scan_cursor = 0;
+            return;
+        }
+        for _ in 0..16 {
+            if self.scan_cursor >= self.slots.len() {
+                self.scan_cursor = 0;
+            }
+            let index = self.scan_cursor;
+            self.scan_cursor += 1;
+            if self
+                .slots
+                .get(index)
+                .is_some_and(|slot| slot.active && slot.lease.upgrade().is_none())
+            {
+                self.retire_slot(index);
+            }
+        }
+    }
+
+    fn retire_all_dead_handles(&mut self) {
+        for index in 0..self.slots.len() {
+            if self
+                .slots
+                .get(index)
+                .is_some_and(|slot| slot.active && slot.lease.upgrade().is_none())
+            {
+                self.retire_slot(index);
+            }
+        }
     }
 
     pub(crate) fn create<T: 'static>(
         &mut self,
         target: CompressedPtr,
     ) -> Result<WeakRef<T>, crate::error::GcError> {
+        self.retire_dead_handles_amortized();
+        let lease = Arc::new(WeakLease { _private: () });
+        if let Some(id) = self.free_slots.pop() {
+            let slot = self.slots.get_mut(id as usize).ok_or(
+                crate::error::GcError::InvalidConfiguration("weak free-list slot out of range"),
+            )?;
+            slot.type_id = TypeId::of::<T>();
+            slot.target = Some(target);
+            slot.lease = Arc::downgrade(&lease);
+            slot.active = true;
+            return Ok(WeakRef::new(id, slot.generation, lease));
+        }
         let id = u32::try_from(self.slots.len()).map_err(|_| {
             crate::error::GcError::InvalidConfiguration("weak-reference table exhausted")
         })?;
@@ -113,13 +205,16 @@ impl WeakTable {
             generation: 1,
             type_id: TypeId::of::<T>(),
             target: Some(target),
+            lease: Arc::downgrade(&lease),
+            active: true,
         });
-        Ok(WeakRef::new(id, 1))
+        Ok(WeakRef::new(id, 1, lease))
     }
 
-    pub(crate) fn deref<T: 'static>(&self, weak: WeakRef<T>) -> Option<CompressedPtr> {
+    pub(crate) fn deref<T: 'static>(&self, weak: &WeakRef<T>) -> Option<CompressedPtr> {
         let slot = self.slots.get(weak.id() as usize)?;
-        if slot.generation != weak.generation() || slot.type_id != TypeId::of::<T>() {
+        if !slot.active || slot.generation != weak.generation() || slot.type_id != TypeId::of::<T>()
+        {
             return None;
         }
         slot.target
@@ -130,6 +225,7 @@ impl WeakTable {
         &mut self,
         mut is_alive: impl FnMut(CompressedPtr) -> bool,
     ) -> usize {
+        self.retire_all_dead_handles();
         let mut cleared = 0;
         for slot in &mut self.slots {
             if let Some(target) = slot.target
@@ -156,6 +252,10 @@ impl WeakTable {
     /// Iterates all currently non-cleared weak targets (for runtime invariant auditing).
     pub(crate) fn live_targets(&self) -> impl Iterator<Item = CompressedPtr> + '_ {
         self.slots.iter().filter_map(|s| s.target)
+    }
+
+    pub(crate) fn allocated_slots(&self) -> usize {
+        self.slots.len()
     }
 }
 

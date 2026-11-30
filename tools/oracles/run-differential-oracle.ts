@@ -130,8 +130,11 @@ function parseOracleOutput(text: string, context: string): OracleOutput {
   const width = widthValue === null || widthValue === undefined ? null : asNumber(widthValue, `${context}.width`);
   const height = heightValue === null || heightValue === undefined ? null : asNumber(heightValue, `${context}.height`);
   const base64 = asString(requiredField(root, "payloadBase64", context), `${context}.payloadBase64`);
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) {
+    throw new Error(`${context}.payloadBase64 is not canonical padded base64`);
+  }
   const bytes = Buffer.from(base64, "base64");
-  if (bytes.length === 0 && base64.length !== 0) throw new Error(`${context}.payloadBase64 is invalid`);
+  if (bytes.toString("base64") !== base64) throw new Error(`${context}.payloadBase64 is not canonical`);
   return {
     engine: asString(requiredField(root, "engine", context), `${context}.engine`),
     caseId: asString(requiredField(root, "caseId", context), `${context}.caseId`),
@@ -182,7 +185,7 @@ function parseCli(argv: string[]): CliConfig {
 
 function runAdapter(executable: string, inputPath: string, context: string): OracleOutput {
   // SAFETY: the buffer encoding overload of spawnSync returns stdout/stderr buffers for this call shape.
-  const result = spawnSync(executable, [inputPath], { encoding: "buffer" }) as CommandResult;
+  const result = spawnSync(executable, [inputPath], { encoding: "buffer", timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 }) as CommandResult;
   if (result.status !== 0) {
     const stderr = result.stderr.toString("utf8").trim();
     throw new Error(`${context} exited with status ${result.status}: ${stderr}`);
@@ -245,18 +248,19 @@ function main(): void {
   const inputBytes = readFileSync(config.inputPath);
   if (inputBytes.length === 0) throw new Error("oracle input file is empty");
   const aux = runAdapter(config.auxCommand, config.inputPath, "aux adapter");
-  validateIdentity(aux, config.caseId, config.kind, "aux adapter");
+  validateIdentity(aux, config.caseId, config.kind, "aux adapter", "aux");
   const rows: ComparisonRow[] = [];
   for (const reference of config.references) {
     const outcome = runAdapter(reference.executable, config.inputPath, `reference adapter '${reference.engine}'`);
-    validateIdentity(outcome, config.caseId, config.kind, `reference adapter '${reference.engine}'`);
+    validateIdentity(outcome, config.caseId, config.kind, `reference adapter '${reference.engine}'`, reference.engine);
     rows.push(config.kind === "pixel-rgba8" ? comparePixels(aux, outcome) : compareCanonical(aux, outcome));
   }
   writeReport(config, rows);
   if (rows.some((row) => !row.agreement)) process.exitCode = 2;
 }
 
-function validateIdentity(output: OracleOutput, caseId: string, kind: OracleKind, context: string): void {
+function validateIdentity(output: OracleOutput, caseId: string, kind: OracleKind, context: string, engine?: string): void {
+  if (engine !== undefined && output.engine !== engine) throw new Error(`${context} returned engine '${output.engine}' instead of '${engine}'`);
   if (output.caseId !== caseId) throw new Error(`${context} returned caseId '${output.caseId}' instead of '${caseId}'`);
   if (output.kind !== kind) throw new Error(`${context} returned kind '${output.kind}' instead of '${kind}'`);
 }

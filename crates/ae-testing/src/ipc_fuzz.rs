@@ -68,6 +68,7 @@ pub struct IpcFuzzReport {
     /// Inputs accepted with exact canonical round-trip.
     pub accepted_canonical: u64,
     /// Inputs accepted in non-canonical representation with exact semantic fixed-point.
+    /// These are canonicality failures because the wire contract is byte-exact round-trip.
     pub accepted_noncanonical: u64,
     /// Panic count (must be zero).
     pub panics: u64,
@@ -79,7 +80,10 @@ impl IpcFuzzReport {
     /// Whether the deterministic totality gate passes.
     #[must_use]
     pub const fn passes(&self) -> bool {
-        self.panics == 0 && self.noncanonical == 0 && self.cases_tested > 0
+        self.panics == 0
+            && self.noncanonical == 0
+            && self.accepted_noncanonical == 0
+            && self.cases_tested > 0
     }
 }
 
@@ -261,6 +265,95 @@ impl XorShift64Star {
     }
 }
 
+/// Deterministically mutates a valid schema frame using structure-aware field operations rather
+/// than treating the input as an opaque byte string. The first bytes select the seed frame, field,
+/// operation, and operand; trailing bytes may replace string bytes.
+///
+/// This is not yet generated from a future Vest schema. It is an explicit schema-model mutation
+/// layer over the currently hand-maintained wire format and is used by both the smoke suite and
+/// the libFuzzer target.
+#[must_use]
+pub fn mutate_valid_frame_structured(input: &[u8]) -> Vec<u8> {
+    let seeds = valid_seed_frames();
+    if seeds.is_empty() {
+        return input.to_vec();
+    }
+    let selector = input.first().copied().unwrap_or(0);
+    let mut frame = seeds
+        .get(usize::from(selector) % seeds.len())
+        .cloned()
+        .unwrap_or_default();
+    let field = input.get(1).copied().unwrap_or(0) % 5;
+    let operation = input.get(2).copied().unwrap_or(0) % 4;
+    let operand = input.get(3).copied().unwrap_or(0);
+    match field {
+        // Header version/tag.
+        0 => mutate_range(&mut frame, 0, 3, operation, operand),
+        // Fixed-width scalar tail fields.
+        1 => {
+            let end = frame.len();
+            mutate_range(&mut frame, 3, end, operation, operand);
+        }
+        // First string length field, when present.
+        2 => mutate_length_prefixed_string(&mut frame, 3, operation, operand),
+        // Second string length field, when present.
+        3 => mutate_second_length_prefixed_string(&mut frame, operation, operand),
+        // Controlled trailing-byte violation.
+        _ => match operation {
+            0 => {
+                frame.push(operand);
+            }
+            1 if !frame.is_empty() => {
+                frame.pop();
+            }
+            2 => frame.truncate(usize::from(operand) % (frame.len() + 1)),
+            _ => frame.clear(),
+        },
+    }
+    frame
+}
+
+fn mutate_range(frame: &mut [u8], start: usize, end: usize, operation: u8, operand: u8) {
+    let end = end.min(frame.len());
+    let Some(index) = (start..end).nth(usize::from(operand) % end.saturating_sub(start).max(1))
+    else {
+        return;
+    };
+    match operation {
+        0 => frame[index] ^= 1 << (operand % 8),
+        1 => frame[index] = operand,
+        2 => frame[index] = frame[index].wrapping_add(1),
+        _ => frame[index] = 0,
+    }
+}
+
+fn mutate_length_prefixed_string(frame: &mut [u8], offset: usize, operation: u8, operand: u8) {
+    if frame.len() < offset + 2 {
+        return;
+    }
+    match operation {
+        0 => frame[offset] ^= 1 << (operand % 8),
+        1 => frame[offset + 1] ^= 1 << (operand % 8),
+        2 => {
+            let len = usize::from(u16::from_le_bytes([frame[offset], frame[offset + 1]]));
+            let text_start = offset + 2;
+            if text_start + len <= frame.len() && len > 0 {
+                frame[text_start + usize::from(operand) % len] = operand;
+            }
+        }
+        _ => frame[offset] = operand,
+    }
+}
+
+fn mutate_second_length_prefixed_string(frame: &mut [u8], operation: u8, operand: u8) {
+    if frame.len() < 5 {
+        return;
+    }
+    let first_len = usize::from(u16::from_le_bytes([frame[3], frame[4]]));
+    let second_offset = 3 + 2 + first_len;
+    mutate_length_prefixed_string(frame, second_offset, operation, operand);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +395,29 @@ mod tests {
         for _ in 0..16 {
             assert_eq!(left.next(), right.next());
         }
+    }
+
+    #[test]
+    fn canonicality_failures_block_passing() {
+        let report = IpcFuzzReport {
+            seed_frames: 1,
+            cases_tested: 1,
+            rejected: 0,
+            accepted_canonical: 0,
+            accepted_noncanonical: 1,
+            panics: 0,
+            noncanonical: 0,
+        };
+        assert!(!report.passes());
+    }
+
+    #[test]
+    fn structured_mutator_is_deterministic_and_schema_seeded() {
+        let input = [0, 1, 0, 3, 99];
+        assert_eq!(
+            mutate_valid_frame_structured(&input),
+            mutate_valid_frame_structured(&input)
+        );
+        assert_ne!(mutate_valid_frame_structured(&input).len(), 0);
     }
 }

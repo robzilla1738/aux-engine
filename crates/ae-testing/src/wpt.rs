@@ -355,6 +355,29 @@ pub fn score_wpt_report(
     snapshot
 }
 
+/// Structural or score regression detected by the strict WPT ratchet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WptRatchetViolation {
+    /// Machine-stable violation kind.
+    pub kind: &'static str,
+    /// Directory or test identifier concerned.
+    pub subject: String,
+    /// Human-readable deterministic detail.
+    pub detail: String,
+}
+
+fn violation(
+    kind: &'static str,
+    subject: impl Into<String>,
+    detail: impl Into<String>,
+) -> WptRatchetViolation {
+    WptRatchetViolation {
+        kind,
+        subject: subject.into(),
+        detail: detail.into(),
+    }
+}
+
 /// Result of comparing a baseline and current WPT report under audited exclusions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WptRatchetOutcome {
@@ -366,6 +389,8 @@ pub struct WptRatchetOutcome {
     pub excluded_directories: Vec<String>,
     /// Blocking regressions.
     pub regressions: Vec<RatchetRegression>,
+    /// Structural, provenance, denominator, and completeness violations.
+    pub violations: Vec<WptRatchetViolation>,
 }
 
 /// Evaluates two WPT reports with the shared pass-count ratchet.
@@ -378,6 +403,66 @@ pub fn evaluate_wpt_ratchet(
     let baseline_score = score_wpt_report(baseline, Some(exclusions));
     let current_score = score_wpt_report(current, Some(exclusions));
     let regressions = evaluate_ratchet(&baseline_score, &current_score, &exclusions.directories);
+    let mut violations = Vec::new();
+
+    let baseline_revision = wpt_revision(baseline);
+    let current_revision = wpt_revision(current);
+    match (baseline_revision, current_revision) {
+        (Some(left), Some(right)) if left == right => {}
+        (Some(left), Some(right)) => violations.push(violation(
+            "revision-mismatch",
+            "run_info.revision",
+            format!("baseline revision '{left}' differs from current revision '{right}'"),
+        )),
+        _ => violations.push(violation(
+            "missing-revision-provenance",
+            "run_info.revision",
+            "both reports must carry identical nonempty run_info.revision values",
+        )),
+    }
+
+    let baseline_ids = stable_result_ids(baseline, exclusions, &mut violations, "baseline");
+    let current_ids = stable_result_ids(current, exclusions, &mut violations, "current");
+    for id in baseline_ids.difference(&current_ids) {
+        violations.push(violation(
+            "stable-test-id-loss",
+            id.clone(),
+            "baseline test/subtest identifier is absent from the current run",
+        ));
+    }
+
+    for (directory, base_score) in &baseline_score.directories {
+        if exclusions.directories.contains(directory) {
+            continue;
+        }
+        let Some(current_score_row) = current_score.directories.get(directory) else {
+            violations.push(violation(
+                "missing-directory",
+                directory.clone(),
+                format!(
+                    "baseline directory had {} denominator rows but is absent",
+                    base_score.total
+                ),
+            ));
+            continue;
+        };
+        if current_score_row.total < base_score.total {
+            violations.push(violation(
+                "denominator-shrink",
+                directory.clone(),
+                format!(
+                    "total denominator shrank from {} to {}",
+                    base_score.total, current_score_row.total
+                ),
+            ));
+        }
+    }
+
+    collect_incomplete_results(current, exclusions, &mut violations);
+    violations
+        .sort_by(|a, b| (a.kind, &a.subject, &a.detail).cmp(&(b.kind, &b.subject, &b.detail)));
+    violations.dedup_by(|a, b| (a.kind, &a.subject, &a.detail) == (b.kind, &b.subject, &b.detail));
+
     WptRatchetOutcome {
         baseline: baseline_score,
         current: current_score,
@@ -387,6 +472,97 @@ pub fn evaluate_wpt_ratchet(
             .map(|e| e.directory.clone())
             .collect(),
         regressions,
+        violations,
+    }
+}
+
+fn wpt_revision(report: &WptFyiReport) -> Option<&str> {
+    report
+        .run_info
+        .get("revision")
+        .and_then(JsonValue::as_str)
+        .filter(|v| !v.is_empty())
+}
+
+fn stable_result_ids(
+    report: &WptFyiReport,
+    exclusions: &WptExclusions,
+    violations: &mut Vec<WptRatchetViolation>,
+    label: &str,
+) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for test in &report.results {
+        let Some(directory) = wpt_top_level_directory(&test.test) else {
+            continue;
+        };
+        if exclusions.directories.contains(directory) {
+            continue;
+        }
+        if !ids.insert(test.test.clone()) {
+            violations.push(violation(
+                "duplicate-test-id",
+                test.test.clone(),
+                format!("{label} report duplicates a test path"),
+            ));
+        }
+        if test.subtests.is_empty() {
+            let id = format!("{}::<harness>", test.test);
+            if !ids.insert(id.clone()) {
+                violations.push(violation(
+                    "duplicate-stable-test-id",
+                    id,
+                    format!("{label} report duplicates harness result identity"),
+                ));
+            }
+        }
+        for subtest in &test.subtests {
+            let id = format!("{}::{}", test.test, subtest.name);
+            if !ids.insert(id.clone()) {
+                violations.push(violation(
+                    "duplicate-stable-test-id",
+                    id,
+                    format!("{label} report duplicates subtest identity"),
+                ));
+            }
+        }
+    }
+    ids
+}
+
+fn collect_incomplete_results(
+    report: &WptFyiReport,
+    exclusions: &WptExclusions,
+    violations: &mut Vec<WptRatchetViolation>,
+) {
+    for test in &report.results {
+        let Some(directory) = wpt_top_level_directory(&test.test) else {
+            continue;
+        };
+        if exclusions.directories.contains(directory) {
+            continue;
+        }
+        let harness_incomplete = matches!(
+            test.status,
+            WptStatus::Error | WptStatus::Timeout | WptStatus::Crash | WptStatus::NotRun
+        ) && test.expected != Some(test.status);
+        if harness_incomplete {
+            violations.push(violation(
+                "incomplete-run",
+                test.test.clone(),
+                format!("harness status is {}", test.status.as_str()),
+            ));
+        }
+        for subtest in &test.subtests {
+            if matches!(subtest.status, WptStatus::NotRun)
+                && subtest.expected != Some(WptStatus::NotRun)
+            {
+                violations.push(violation(
+                    "incomplete-run",
+                    format!("{}::{}", test.test, subtest.name),
+                    "subtest was NOTRUN",
+                ));
+            }
+        }
     }
 }
 
@@ -436,6 +612,26 @@ pub fn wpt_ratchet_outcome_json(outcome: &WptRatchetOutcome) -> String {
                 })
                 .collect(),
         ),
+    );
+    root.insert(
+        "violations".to_owned(),
+        JsonValue::Array(
+            outcome
+                .violations
+                .iter()
+                .map(|row| {
+                    let mut object = BTreeMap::new();
+                    object.insert("kind".to_owned(), JsonValue::String(row.kind.to_owned()));
+                    object.insert("subject".to_owned(), JsonValue::String(row.subject.clone()));
+                    object.insert("detail".to_owned(), JsonValue::String(row.detail.clone()));
+                    JsonValue::Object(object)
+                })
+                .collect(),
+        ),
+    );
+    root.insert(
+        "passed".to_owned(),
+        JsonValue::Bool(outcome.regressions.is_empty() && outcome.violations.is_empty()),
     );
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
 }
@@ -669,7 +865,7 @@ mod tests {
     use super::*;
 
     const REPORT: &str = r#"{
-      "run_info": {"product": "aux", "bits": 64},
+      "run_info": {"product": "aux", "bits": 64, "revision": "0123456789abcdef"},
       "results": [
         {
           "test": "/css/example.html",
@@ -729,6 +925,53 @@ mod tests {
         let json = wpt_ratchet_outcome_json(&outcome);
         assert!(json.contains("\"directory\": \"css\""));
         assert!(json.contains("\"baseline_passed\": 1"));
+        Ok(())
+    }
+
+    #[test]
+    fn ratchet_blocks_denominator_shrink_missing_ids_incomplete_and_revision_mismatch()
+    -> Result<(), WptError> {
+        let baseline = parse_wpt_fyi_report(REPORT)?;
+        let exclusions = parse_wpt_exclusions(EXCLUSIONS)?;
+        let shrunk = r#"{"run_info":{"revision":"0123456789abcdef"},"results":[{"test":"/css/example.html","status":"OK","subtests":[{"name":"layout","status":"PASS"}]}]}"#;
+        let current = parse_wpt_fyi_report(shrunk)?;
+        let outcome = evaluate_wpt_ratchet(&baseline, &current, &exclusions);
+        assert!(
+            outcome
+                .violations
+                .iter()
+                .any(|v| v.kind == "denominator-shrink")
+        );
+        assert!(
+            outcome
+                .violations
+                .iter()
+                .any(|v| v.kind == "stable-test-id-loss")
+        );
+        assert!(
+            outcome
+                .violations
+                .iter()
+                .any(|v| v.kind == "missing-directory")
+        );
+        let mismatched = shrunk.replace("0123456789abcdef", "fedcba9876543210");
+        let current = parse_wpt_fyi_report(&mismatched)?;
+        let outcome = evaluate_wpt_ratchet(&baseline, &current, &exclusions);
+        assert!(
+            outcome
+                .violations
+                .iter()
+                .any(|v| v.kind == "revision-mismatch")
+        );
+        let incomplete = shrunk.replace("\"PASS\"", "\"NOTRUN\"");
+        let current = parse_wpt_fyi_report(&incomplete)?;
+        let outcome = evaluate_wpt_ratchet(&baseline, &current, &exclusions);
+        assert!(
+            outcome
+                .violations
+                .iter()
+                .any(|v| v.kind == "incomplete-run")
+        );
         Ok(())
     }
 

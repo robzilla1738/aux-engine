@@ -7,10 +7,51 @@ name = "ae-base"
 version = "0.1.0"
 
 [[package]]
+name = "ae-ipc"
+version = "0.1.0"
+dependencies = [
+ "ae-ipc-schema",
+]
+
+[[package]]
 name = "ae-ipc-schema"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+]
+
+[[package]]
+name = "ae-kernel"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-ipc",
+ "ae-ipc-schema",
+ "ae-sandbox",
+]
+
+[[package]]
+name = "ae-sandbox"
+version = "0.1.0"
+dependencies = [
+ "ae-ipc",
+]
+
+[[package]]
+name = "ae-specgen"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+]
+
+[[package]]
+name = "ae-testing"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-ipc-schema",
+ "ae-kernel",
+ "ae-specgen",
 ]
 
 [[package]]
@@ -24,6 +65,7 @@ name = "aux-engine-fuzz"
 version = "0.1.0"
 dependencies = [
  "ae-ipc-schema",
+ "ae-testing",
  "libfuzzer-sys",
 ]
 

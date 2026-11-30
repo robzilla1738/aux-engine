@@ -265,8 +265,10 @@ pub enum WasmConst {
     F64ArithmeticNan,
     /// Exact little-endian v128 bit pattern.
     V128([u8; 16]),
-    /// Null reference for a heap type.
-    RefNull(String),
+    /// Null reference for a heap type; `None` is the bare official `(ref.null)` result pattern.
+    RefNull(Option<String>),
+    /// Non-null function reference result pattern.
+    RefFunc,
     /// External host reference.
     RefExtern(u32),
     /// Host reference.
@@ -288,6 +290,8 @@ pub enum WasmValue {
     V128([u8; 16]),
     /// Null reference heap type.
     RefNull(String),
+    /// Non-null function reference.
+    RefFunc,
     /// External host reference.
     RefExtern(u32),
     /// Host reference.
@@ -454,6 +458,20 @@ pub struct WastRunReport {
 pub fn parse_wast(input: &str) -> Result<Vec<WastDirective>, WastError> {
     let tokens = lex_wast(input)?;
     let sexps = parse_sexpressions(&tokens)?;
+    if sexps.iter().any(|sexp| !is_wast_command(sexp)) {
+        if !sexps.iter().all(is_module_field) {
+            return Err(WastError::structure(
+                "unsupported .wast directive or invalid bare module field",
+            ));
+        }
+        // Official inline-module.wast consists of bare top-level module fields. Preserve them as
+        // one synthetic text module; validation of the fields remains the executor's responsibility.
+        let mut module_items = vec![Sexp::Atom("module".to_owned())];
+        module_items.extend(sexps.iter().cloned());
+        return Ok(vec![WastDirective::Module(parse_module(&Sexp::List(
+            module_items,
+        ))?)]);
+    }
     let mut directives = Vec::with_capacity(sexps.len());
     for sexp in &sexps {
         directives.push(parse_directive(sexp)?);
@@ -642,7 +660,10 @@ pub fn result_matches(pattern: &WasmConst, value: &WasmValue) -> bool {
         (WasmConst::F64CanonicalNan, WasmValue::F64Bits(actual)) => is_canonical_nan64(*actual),
         (WasmConst::F64ArithmeticNan, WasmValue::F64Bits(actual)) => is_arithmetic_nan64(*actual),
         (WasmConst::V128(expected), WasmValue::V128(actual)) => expected == actual,
-        (WasmConst::RefNull(expected), WasmValue::RefNull(actual)) => expected == actual,
+        (WasmConst::RefNull(expected), WasmValue::RefNull(actual)) => {
+            expected.as_ref().is_none_or(|expected| expected == actual)
+        }
+        (WasmConst::RefFunc, WasmValue::RefFunc) => true,
         (WasmConst::RefExtern(expected), WasmValue::RefExtern(actual)) => expected == actual,
         (WasmConst::RefHost(expected), WasmValue::RefHost(actual)) => expected == actual,
         _ => false,
@@ -874,26 +895,26 @@ fn parse_string_escape(
         b'\\' => out.push(b'\\'),
         b'u' if bytes.get(*pos) == Some(&b'{') => {
             advance_position(bytes[*pos], pos, line, col);
-            let mut value = 0u32;
-            let mut digits = 0usize;
+            let mut raw = String::new();
             while let Some(byte) = bytes.get(*pos).copied() {
                 if byte == b'}' {
                     break;
                 }
-                let Some(digit) = char::from(byte).to_digit(16) else {
-                    return Err(WastError::lexical(*line, *col, "invalid \\u{} hex digit"));
-                };
-                value = value
-                    .checked_mul(16)
-                    .and_then(|v| v.checked_add(digit))
-                    .ok_or_else(|| WastError::lexical(*line, *col, "\\u{} escape overflow"))?;
-                digits += 1;
+                raw.push(char::from(byte));
                 advance_position(byte, pos, line, col);
             }
-            if bytes.get(*pos) != Some(&b'}') || digits == 0 {
+            if bytes.get(*pos) != Some(&b'}') || raw.is_empty() {
                 return Err(WastError::lexical(*line, *col, "malformed \\u{} escape"));
             }
             advance_position(bytes[*pos], pos, line, col);
+            let cleaned = clean_numeric_literal(&raw).map_err(|_| {
+                WastError::lexical(*line, *col, "bad underscore placement in \\u{} escape")
+            })?;
+            if !cleaned.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(WastError::lexical(*line, *col, "invalid \\u{} hex digit"));
+            }
+            let value = u32::from_str_radix(&cleaned, 16)
+                .map_err(|_| WastError::lexical(*line, *col, "\\u{} escape overflow"))?;
             let Some(ch) = char::from_u32(value) else {
                 return Err(WastError::lexical(
                     *line,
@@ -985,6 +1006,49 @@ fn append_sexp(roots: &mut Vec<Sexp>, stack: &mut [Vec<Sexp>], value: Sexp) {
     } else {
         roots.push(value);
     }
+}
+
+fn is_wast_command(sexp: &Sexp) -> bool {
+    matches!(
+        sexp.as_list()
+            .and_then(|items| items.first())
+            .and_then(Sexp::as_atom),
+        Some(
+            "module"
+                | "register"
+                | "invoke"
+                | "get"
+                | "assert_return"
+                | "assert_trap"
+                | "assert_exhaustion"
+                | "assert_malformed"
+                | "assert_invalid"
+                | "assert_unlinkable"
+                | "assert_exception"
+        )
+    )
+}
+
+fn is_module_field(sexp: &Sexp) -> bool {
+    matches!(
+        sexp.as_list()
+            .and_then(|items| items.first())
+            .and_then(Sexp::as_atom),
+        Some(
+            "type"
+                | "rec"
+                | "import"
+                | "func"
+                | "table"
+                | "memory"
+                | "global"
+                | "export"
+                | "start"
+                | "elem"
+                | "data"
+                | "tag"
+        )
+    )
 }
 
 fn parse_directive(sexp: &Sexp) -> Result<WastDirective, WastError> {
@@ -1238,12 +1302,24 @@ fn parse_const(sexp: &Sexp, result_pattern: bool) -> Result<WasmConst, WastError
         }
         "v128.const" => parse_v128_const(items),
         "ref.null" => {
+            if items.len() == 1 && result_pattern {
+                return Ok(WasmConst::RefNull(None));
+            }
             if items.len() != 2 {
                 return Err(WastError::structure("ref.null expects one heap type"));
             }
-            Ok(WasmConst::RefNull(
+            Ok(WasmConst::RefNull(Some(
                 atom_item(items.get(1), "ref.null heap type")?.to_owned(),
-            ))
+            )))
+        }
+        "ref.func" => {
+            if items.len() == 1 && result_pattern {
+                Ok(WasmConst::RefFunc)
+            } else {
+                Err(WastError::structure(
+                    "bare ref.func is supported only as an assert_return result pattern",
+                ))
+            }
         }
         "ref.extern" | "ref.host" => {
             if items.len() != 2 {
@@ -1798,10 +1874,28 @@ fn parse_signed_decimal(input: &str) -> Result<i32, WastError> {
 }
 
 fn clean_numeric_literal(input: &str) -> Result<String, WastError> {
-    if input.is_empty() || input.starts_with('_') || input.ends_with('_') || input.contains("__") {
-        return Err(WastError::structure(format!(
-            "malformed underscores in numeric literal '{input}'"
-        )));
+    if input.is_empty() {
+        return Err(WastError::structure("empty numeric literal"));
+    }
+    let chars: Vec<char> = input.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch != '_' {
+            continue;
+        }
+        let valid_neighbor = |offset: isize| -> bool {
+            let position = isize::try_from(index)
+                .ok()
+                .and_then(|v| v.checked_add(offset));
+            position
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|v| chars.get(v))
+                .is_some_and(char::is_ascii_hexdigit)
+        };
+        if !valid_neighbor(-1) || !valid_neighbor(1) {
+            return Err(WastError::structure(format!(
+                "malformed underscore placement in numeric literal '{input}'"
+            )));
+        }
     }
     Ok(input.chars().filter(|ch| *ch != '_').collect())
 }
@@ -1980,6 +2074,26 @@ mod tests {
         assert!(is_canonical_nan32(0xffc0_0000));
         assert!(is_arithmetic_nan32(0x7fc0_0001));
         assert!(!is_arithmetic_nan32(0x7f80_0001));
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_official_reference_patterns_inline_modules_and_unicode_names()
+    -> Result<(), WastError> {
+        let directives = parse_wast("(assert_return (invoke \"tab\") (ref.null) (ref.func))")?;
+        let WastDirective::AssertReturn { expected, .. } = &directives[0] else {
+            return Err(WastError::structure("expected assert_return"));
+        };
+        assert_eq!(expected[0], WasmConst::RefNull(None));
+        assert_eq!(expected[1], WasmConst::RefFunc);
+        let inline = parse_wast(r#"(func) (memory 0) (func (export "f"))"#)?;
+        assert!(matches!(inline[0], WastDirective::Module(_)));
+        let unicode = parse_wast("(module quote \"(func (export \\\"\\\\u{1_F600}\\\")\")")?;
+        assert_eq!(unicode.len(), 1);
+        assert!(parse_wast(r#"(assert_return (invoke "x") (i32.const 0x_1))"#).is_err());
+        assert!(parse_wast(r#"(module quote "\u{_1F600}")"#).is_err());
+        assert!(parse_wast(r#"(module quote "\u{1F600_}")"#).is_err());
+        assert!(parse_wast(r#"(module quote "\u{1__F600}")"#).is_err());
         Ok(())
     }
 

@@ -111,6 +111,21 @@ pub struct IdlEnum {
     pub values: Vec<String>,
 }
 
+/// Special operation keyword.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IdlOperationSpecial {
+    /// Regular operation.
+    None,
+    /// Indexed property getter.
+    Getter,
+    /// Indexed/named property setter.
+    Setter,
+    /// Property deleter.
+    Deleter,
+    /// String conversion behavior.
+    Stringifier,
+}
+
 /// Member inside an interface or interface mixin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdlInterfaceMember {
@@ -146,9 +161,20 @@ pub enum IdlInterfaceMember {
         return_type: String,
         /// Parameter list.
         arguments: Vec<IdlArgument>,
+        /// Special operation keyword.
+        special: IdlOperationSpecial,
         /// Whether marked `static`.
         is_static: bool,
         /// Extended attributes on the operation.
+        ext_attrs: Vec<ExtendedAttribute>,
+    },
+    /// `iterable<KeyType, ValueType>;` or `iterable<ValueType>;`
+    Iterable {
+        /// Optional key type for pair iterables.
+        key_type: Option<String>,
+        /// Value type.
+        value_type: String,
+        /// Extended attributes on the iterable declaration.
         ext_attrs: Vec<ExtendedAttribute>,
     },
     /// `constructor(<args>);`
@@ -567,7 +593,12 @@ impl Parser {
             if self.eat_keyword("interface") {
                 if self.eat_keyword("mixin") {
                     let mixin = self.parse_mixin(is_partial, ext_attrs)?;
-                    doc.mixins.insert(mixin.name.clone(), mixin);
+                    if let Some(existing) = doc.mixins.get_mut(&mixin.name) {
+                        existing.members.extend(mixin.members);
+                        existing.ext_attrs.extend(mixin.ext_attrs);
+                    } else {
+                        doc.mixins.insert(mixin.name.clone(), mixin);
+                    }
                 } else {
                     let iface = self.parse_interface(is_partial, ext_attrs)?;
                     if let Some(existing) = doc.interfaces.get_mut(&iface.name) {
@@ -701,6 +732,22 @@ impl Parser {
         &mut self,
         ext_attrs: Vec<ExtendedAttribute>,
     ) -> Result<IdlInterfaceMember, WebIdlError> {
+        if self.eat_keyword("iterable") {
+            self.expect_symbol("<")?;
+            let first = self.parse_type()?;
+            let (key_type, value_type) = if self.eat_symbol(",") {
+                (Some(first), self.parse_type()?)
+            } else {
+                (None, first)
+            };
+            self.expect_symbol(">")?;
+            self.expect_symbol(";")?;
+            return Ok(IdlInterfaceMember::Iterable {
+                key_type,
+                value_type,
+                ext_attrs,
+            });
+        }
         if self.eat_keyword("constructor") {
             let arguments = self.parse_argument_list()?;
             self.expect_symbol(";")?;
@@ -723,6 +770,27 @@ impl Parser {
             });
         }
 
+        let special = if self.eat_keyword("getter") {
+            IdlOperationSpecial::Getter
+        } else if self.eat_keyword("setter") {
+            IdlOperationSpecial::Setter
+        } else if self.eat_keyword("deleter") {
+            IdlOperationSpecial::Deleter
+        } else if self.eat_keyword("stringifier") {
+            IdlOperationSpecial::Stringifier
+        } else {
+            IdlOperationSpecial::None
+        };
+        if special == IdlOperationSpecial::Stringifier && self.eat_symbol(";") {
+            return Ok(IdlInterfaceMember::Operation {
+                name: String::new(),
+                return_type: "DOMString".to_owned(),
+                arguments: Vec::new(),
+                special,
+                is_static: false,
+                ext_attrs,
+            });
+        }
         let is_static = self.eat_keyword("static");
         let readonly = self.eat_keyword("readonly");
         let _inherit = self.eat_keyword("inherit");
@@ -758,6 +826,7 @@ impl Parser {
             name,
             return_type,
             arguments,
+            special,
             is_static,
             ext_attrs,
         })
@@ -990,6 +1059,34 @@ mod tests {
                 flags: vec!["Getter".to_owned(), "SoaAttr".to_owned()],
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_getter_iterable_merges_partial_mixins_and_preserves_overloads()
+    -> Result<(), WebIdlError> {
+        let src = r"
+            interface mixin Rows { getter DOMString? key(unsigned long index); };
+            partial interface mixin Rows { iterable<Node>; undefined scan(); undefined scan(unsigned long limit); };
+            interface Table { undefined plain(); };
+            Table includes Rows;
+        ";
+        let doc = parse_webidl(src)?;
+        let mixin = doc
+            .mixins
+            .get("Rows")
+            .ok_or_else(|| WebIdlError::new(1, "missing Rows"))?;
+        assert_eq!(mixin.members.len(), 4);
+        assert!(mixin.members.iter().any(|m| matches!(m, IdlInterfaceMember::Operation { special: IdlOperationSpecial::Getter, return_type, .. } if return_type == "DOMString?")));
+        assert!(mixin.members.iter().any(
+            |m| matches!(m, IdlInterfaceMember::Iterable { value_type, .. } if value_type == "Node")
+        ));
+        let overloads = mixin
+            .members
+            .iter()
+            .filter(|m| matches!(m, IdlInterfaceMember::Operation { name, .. } if name == "scan"))
+            .count();
+        assert_eq!(overloads, 2);
         Ok(())
     }
 }

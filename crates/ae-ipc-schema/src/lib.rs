@@ -55,6 +55,10 @@ pub enum RendererToKernel {
 }
 
 /// Total error taxonomy for wire encoding and decoding.
+///
+/// Wire inputs are canonical byte-for-byte serializations: a decoded message must re-encode to
+/// exactly the accepted input. Normalizable domain text such as uppercase site schemes/hosts is
+/// therefore rejected at the decoder boundary rather than silently rewritten.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireError {
     /// Frame exceeded `MAX_MESSAGE_BYTES`.
@@ -154,7 +158,7 @@ pub fn decode_kernel_message(bytes: &[u8]) -> Result<KernelToRenderer, WireError
             let partition_id = StoragePartitionId::new(reader.read_u64()?);
             let scheme = reader.read_str()?;
             let host = reader.read_str()?;
-            let site = SiteKey::new(scheme, host).map_err(|_| WireError::InvalidDomainValue)?;
+            let site = decode_canonical_site(scheme, host)?;
             let capability_token =
                 CapabilityToken::new(reader.read_u64()?).ok_or(WireError::InvalidDomainValue)?;
             KernelToRenderer::AssignSite {
@@ -228,7 +232,7 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
         2 => {
             let scheme = reader.read_str()?;
             let host = reader.read_str()?;
-            let site = SiteKey::new(scheme, host).map_err(|_| WireError::InvalidDomainValue)?;
+            let site = decode_canonical_site(scheme, host)?;
             RendererToKernel::SiteAssigned { site }
         }
         3 => RendererToKernel::Pong {
@@ -239,6 +243,14 @@ pub fn decode_renderer_message(bytes: &[u8]) -> Result<RendererToKernel, WireErr
     };
     reader.finish()?;
     Ok(msg)
+}
+
+fn decode_canonical_site(scheme: &str, host: &str) -> Result<SiteKey, WireError> {
+    let site = SiteKey::new(scheme, host).map_err(|_| WireError::InvalidDomainValue)?;
+    if site.scheme() != scheme || site.host() != host {
+        return Err(WireError::InvalidDomainValue);
+    }
+    Ok(site)
 }
 
 fn write_str(out: &mut Vec<u8>, value: &str) -> Result<(), WireError> {
@@ -401,5 +413,23 @@ mod tests {
             decode_renderer_message(&[1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 2]),
             Err(WireError::InvalidDomainValue)
         );
+    }
+
+    #[test]
+    fn rejects_noncanonical_site_wire_text() -> Result<(), Box<dyn std::error::Error>> {
+        let canonical = SiteKey::new("https", "example.org")?;
+        let msg = RendererToKernel::SiteAssigned { site: canonical };
+        let mut encoded = encode_renderer_message(&msg)?;
+        // Uppercase the leading host byte in the canonical frame. The domain type normalizes it,
+        // but the wire contract requires byte-exact canonical input.
+        let host_offset = 3 + 2 + 5 + 2;
+        if let Some(byte) = encoded.get_mut(host_offset) {
+            *byte = b'E';
+        }
+        assert_eq!(
+            decode_renderer_message(&encoded),
+            Err(WireError::InvalidDomainValue)
+        );
+        Ok(())
     }
 }

@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 ae-ipc-schema = { path = "../crates/ae-ipc-schema" }
+ae-testing = { path = "../crates/ae-testing" }
 libfuzzer-sys = "=0.4.10"
 
 [[bin]]

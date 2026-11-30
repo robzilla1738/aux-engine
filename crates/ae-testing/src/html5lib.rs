@@ -174,6 +174,17 @@ impl TreeConstructionCase {
     pub fn expected_error_count(&self) -> usize {
         self.errors.len() + self.new_errors.len()
     }
+
+    /// Canonical structured errors required by `#new-errors` rows.
+    ///
+    /// Rows are validated when the `.dat` file is loaded, so this conversion is infallible here.
+    #[must_use]
+    pub fn expected_new_parse_errors(&self) -> Vec<HtmlParseError> {
+        self.new_errors
+            .iter()
+            .filter_map(|row| parse_new_error_row(row).ok())
+            .collect()
+    }
 }
 
 /// Output produced by an engine tree-builder adapter.
@@ -181,8 +192,9 @@ impl TreeConstructionCase {
 pub struct TreeBuilderOutput {
     /// Constructed document or fragment tree in html5lib serialization semantics.
     pub document: Html5libTreeNode,
-    /// Parse errors with engine diagnostics. Only the count is compared by this harness.
-    pub parse_errors: Vec<String>,
+    /// Parse errors in canonical WHATWG code/line/column form. Legacy `#errors` rows are
+    /// counted exactly; every canonical `#new-errors` row must also appear in order.
+    pub parse_errors: Vec<HtmlParseError>,
 }
 
 /// Engine adapter infrastructure error.
@@ -231,6 +243,13 @@ pub enum TreeCaseStatus {
         expected: usize,
         /// Actual count.
         actual: usize,
+    },
+    /// Canonical `#new-errors` rows differ or are out of order.
+    ParseErrorMismatch {
+        /// Expected canonical rows.
+        expected: Vec<HtmlParseError>,
+        /// Actual canonical rows.
+        actual: Vec<HtmlParseError>,
     },
     /// Engine harness failed before producing a result.
     HarnessError(String),
@@ -302,6 +321,61 @@ impl TokenizerInitialState {
     }
 }
 
+/// Lossless HTML input/character text for html5lib tokenizer fixtures.
+///
+/// Rust `String` cannot represent the lone UTF-16 surrogates that upstream
+/// `unicodeCharsProblematic.test` intentionally places in the input stream. The harness therefore
+/// carries exact UTF-16 code units. Valid Unicode strings compare equal to their UTF-16 encoding;
+/// lone surrogate code units remain distinguishable and are never replaced or dropped.
+#[derive(Debug, Clone)]
+pub struct Html5libText {
+    units: Vec<u16>,
+}
+
+impl Html5libText {
+    /// Encodes a valid Unicode string as UTF-16 code units.
+    #[must_use]
+    pub fn from_unicode(input: &str) -> Self {
+        Self {
+            units: input.encode_utf16().collect(),
+        }
+    }
+
+    /// Constructs exact UTF-16 units, including intentionally unpaired surrogates.
+    #[must_use]
+    pub const fn from_units(units: Vec<u16>) -> Self {
+        Self { units }
+    }
+
+    /// Exact UTF-16 units.
+    #[must_use]
+    pub fn units(&self) -> &[u16] {
+        &self.units
+    }
+
+    /// Returns a Unicode string when no unpaired surrogates are present.
+    #[must_use]
+    pub fn as_unicode(&self) -> Option<String> {
+        String::from_utf16(&self.units).ok()
+    }
+
+    fn append(&mut self, other: &Self) {
+        self.units.extend_from_slice(&other.units);
+    }
+}
+
+impl PartialEq for Html5libText {
+    fn eq(&self, other: &Self) -> bool {
+        self.units == other.units
+    }
+}
+impl Eq for Html5libText {}
+impl PartialEq<&str> for Html5libText {
+    fn eq(&self, other: &&str) -> bool {
+        self.units == other.encode_utf16().collect::<Vec<_>>()
+    }
+}
+
 /// Canonical HTML tokenizer token shape used by html5lib tokenizer tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HtmlToken {
@@ -332,8 +406,15 @@ pub enum HtmlToken {
     },
     /// Comment token.
     Comment(String),
-    /// Coalesced character token data.
-    Character(String),
+    /// Coalesced character token data as exact UTF-16 units.
+    Character(Html5libText),
+    /// Processing-instruction token preserved by upstream tokenizer fixtures.
+    ProcessingInstruction {
+        /// Processing instruction target.
+        target: String,
+        /// Processing instruction data.
+        data: String,
+    },
 }
 
 /// Parse-error location/expectation shared by fixtures and executor output.
@@ -354,8 +435,8 @@ pub struct TokenizerCase {
     pub case_index: usize,
     /// Human description.
     pub description: String,
-    /// Input after required double-unescaping.
-    pub input: String,
+    /// Input after required double-unescaping, represented as exact UTF-16 code units.
+    pub input: Html5libText,
     /// Expected complete token list after required double-unescaping.
     pub output: Vec<HtmlToken>,
     /// Initial states to execute.
@@ -395,7 +476,7 @@ pub trait HtmlTokenizerExecutor {
     /// errors belong in [`TokenizerOutput::parse_errors`].
     fn tokenize(
         &self,
-        input: &str,
+        input: &Html5libText,
         config: &TokenizerRunConfig,
     ) -> Result<TokenizerOutput, Html5libExecutionError>;
 }
@@ -522,6 +603,9 @@ pub fn parse_tree_construction_dat(
                 if lines[pos].is_empty() {
                     return Err(tree_error(pos + 1, "empty line inside #new-errors section"));
                 }
+                if let Err(message) = parse_new_error_row(lines[pos]) {
+                    return Err(tree_error(pos + 1, message));
+                }
                 new_errors.push(lines[pos].to_owned());
                 pos += 1;
             }
@@ -626,6 +710,14 @@ pub fn run_tree_construction_cases(
                         TreeCaseStatus::ParseErrorCountMismatch {
                             expected: case.expected_error_count(),
                             actual: output.parse_errors.len(),
+                        }
+                    } else if !canonical_errors_are_subsequence(
+                        &case.expected_new_parse_errors(),
+                        &output.parse_errors,
+                    ) {
+                        TreeCaseStatus::ParseErrorMismatch {
+                            expected: case.expected_new_parse_errors(),
+                            actual: output.parse_errors,
                         }
                     } else if output.document == case.expected_document {
                         TreeCaseStatus::Match
@@ -756,6 +848,51 @@ pub fn run_tokenizer_cases(
     }
 }
 
+fn parse_new_error_row(row: &str) -> Result<HtmlParseError, String> {
+    let end = row
+        .find(')')
+        .ok_or_else(|| format!("malformed #new-errors row '{row}'"))?;
+    let location = row
+        .strip_prefix('(')
+        .and_then(|rest| rest.get(..end.saturating_sub(1)))
+        .ok_or_else(|| format!("malformed #new-errors location in '{row}'"))?;
+    let (line, col) = location
+        .split_once(':')
+        .ok_or_else(|| format!("#new-errors row '{row}' must use (line:col)"))?;
+    let code = row[end + 1..].trim();
+    if code.is_empty() || code.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "#new-errors row '{row}' has no canonical error code"
+        ));
+    }
+    Ok(HtmlParseError {
+        code: code.to_owned(),
+        line: line
+            .parse()
+            .map_err(|_| format!("invalid line in #new-errors row '{row}'"))?,
+        col: col
+            .parse()
+            .map_err(|_| format!("invalid column in #new-errors row '{row}'"))?,
+    })
+}
+
+fn canonical_errors_are_subsequence(
+    expected: &[HtmlParseError],
+    actual: &[HtmlParseError],
+) -> bool {
+    let mut position = 0usize;
+    for expected_error in expected {
+        let Some(found) = actual[position..]
+            .iter()
+            .position(|row| row == expected_error)
+        else {
+            return false;
+        };
+        position += found + 1;
+    }
+    true
+}
+
 /// Coalesces adjacent character tokens as required by the html5lib tokenizer fixture format.
 #[must_use]
 pub fn coalesce_character_tokens(tokens: &[HtmlToken]) -> Vec<HtmlToken> {
@@ -764,7 +901,7 @@ pub fn coalesce_character_tokens(tokens: &[HtmlToken]) -> Vec<HtmlToken> {
         if let (Some(HtmlToken::Character(previous)), HtmlToken::Character(next)) =
             (out.last_mut(), token)
         {
-            previous.push_str(next);
+            previous.append(next);
         } else {
             out.push(token.clone());
         }
@@ -912,7 +1049,11 @@ struct ArenaNode {
     children: Vec<usize>,
 }
 
-fn parse_expected_tree(source: &str, fragment: bool) -> Result<Html5libTreeNode, String> {
+/// Parses html5lib serialized tree text.
+///
+/// # Errors
+/// Returns an error for malformed indentation or node records.
+pub fn parse_expected_tree(source: &str, fragment: bool) -> Result<Html5libTreeNode, String> {
     let logical_lines = logical_tree_lines(source)?;
     let root_data = if fragment {
         Html5libNodeData::DocumentFragment
@@ -1191,12 +1332,8 @@ fn parse_tokenizer_case(value: &JsonValue, index: usize) -> Result<TokenizerCase
         .get("doubleEscaped")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
-    let input = if double_escaped {
-        decode_double_escaped_unicode(&input)
-            .map_err(|err| Html5libError::TokenizerFormat(format!("{context}.input: {err}")))?
-    } else {
-        input
-    };
+    let input = decode_html5lib_text(&input, double_escaped)
+        .map_err(|err| Html5libError::TokenizerFormat(format!("{context}.input: {err}")))?;
     let output_value = object
         .get("output")
         .and_then(JsonValue::as_array)
@@ -1268,7 +1405,11 @@ fn parse_tokenizer_case(value: &JsonValue, index: usize) -> Result<TokenizerCase
     })
 }
 
-fn parse_html_token(
+/// Parses one html5lib tokenizer token JSON row.
+///
+/// # Errors
+/// Returns an error for malformed token shape or unsupported token kind.
+pub fn parse_html_token(
     value: &JsonValue,
     double_escaped: bool,
     context: &str,
@@ -1279,13 +1420,22 @@ fn parse_html_token(
     let kind = row.first().and_then(JsonValue::as_str).ok_or_else(|| {
         Html5libError::TokenizerFormat(format!("{context} token missing string kind"))
     })?;
-    let unescape = |text: &str| -> Result<String, Html5libError> {
-        if double_escaped {
-            decode_double_escaped_unicode(text)
-                .map_err(|err| Html5libError::TokenizerFormat(format!("{context}: {err}")))
-        } else {
-            Ok(text.to_owned())
-        }
+    let unescape =
+        |text: &str| -> Result<String, Html5libError> {
+            if double_escaped {
+                decode_html5lib_text(text, true)
+                .map_err(|err| Html5libError::TokenizerFormat(format!("{context}: {err}")))?
+                .as_unicode()
+                .ok_or_else(|| Html5libError::TokenizerFormat(format!(
+                    "{context}: lone surrogate outside character data cannot be a Rust string"
+                )))
+            } else {
+                Ok(text.to_owned())
+            }
+        };
+    let unescape_character = |text: &str| -> Result<Html5libText, Html5libError> {
+        decode_html5lib_text(text, double_escaped)
+            .map_err(|err| Html5libError::TokenizerFormat(format!("{context}: {err}")))
     };
     match kind {
         "DOCTYPE" => parse_doctype_token(row, context, &unescape),
@@ -1311,8 +1461,28 @@ fn parse_html_token(
                 return Err(token_len_error(context, "Character", 2, row.len()));
             }
             Ok(HtmlToken::Character(
-                required_array_string(row, 1, context).and_then(|s| unescape(&s))?,
+                required_array_string(row, 1, context).and_then(|s| unescape_character(&s))?,
             ))
+        }
+        "ProcessingInstruction" => {
+            if row.len() != 2 && row.len() != 3 {
+                return Err(Html5libError::TokenizerFormat(format!(
+                    "{context} ProcessingInstruction must have 2 or 3 entries (got {})",
+                    row.len()
+                )));
+            }
+            let (target, data) = if row.len() == 3 {
+                (
+                    required_array_string(row, 1, context)?,
+                    required_array_string(row, 2, context)?,
+                )
+            } else {
+                (String::new(), required_array_string(row, 1, context)?)
+            };
+            Ok(HtmlToken::ProcessingInstruction {
+                target: unescape(&target)?,
+                data: unescape(&data)?,
+            })
         }
         other => Err(Html5libError::TokenizerFormat(format!(
             "{context} has unsupported token kind '{other}'"
@@ -1327,8 +1497,11 @@ fn parse_doctype_token(
     context: &str,
     unescape: &UnescapeFn<'_>,
 ) -> Result<HtmlToken, Html5libError> {
-    if row.len() != 5 {
-        return Err(token_len_error(context, "DOCTYPE", 5, row.len()));
+    if !(2..=5).contains(&row.len()) {
+        return Err(Html5libError::TokenizerFormat(format!(
+            "{context} DOCTYPE must have 2 through 5 entries (got {})",
+            row.len()
+        )));
     }
     Ok(HtmlToken::Doctype {
         name: nullable_json_string(row.get(1), context)?
@@ -1340,9 +1513,15 @@ fn parse_doctype_token(
         system_id: nullable_json_string(row.get(3), context)?
             .map(|s| unescape(&s))
             .transpose()?,
-        correct: row.get(4).and_then(JsonValue::as_bool).ok_or_else(|| {
-            Html5libError::TokenizerFormat(format!("{context} DOCTYPE correctness must be boolean"))
-        })?,
+        correct: if row.len() == 5 {
+            row.get(4).and_then(JsonValue::as_bool).ok_or_else(|| {
+                Html5libError::TokenizerFormat(format!(
+                    "{context} DOCTYPE correctness must be boolean"
+                ))
+            })?
+        } else {
+            true
+        },
     })
 }
 
@@ -1463,44 +1642,44 @@ fn token_len_error(context: &str, kind: &str, expected: usize, actual: usize) ->
     ))
 }
 
+/// Decodes html5lib `doubleEscaped` text into exact UTF-16 code units.
+///
+/// High/low surrogate pairs are combined semantically but remain exactly representable as their
+/// UTF-16 encoding. Intentionally unpaired surrogates are preserved rather than rejected because
+/// upstream `unicodeCharsProblematic.test` requires engines to expose them to the input-stream
+/// preprocessing layer. Malformed hex escapes remain hard fixture errors.
+///
+/// # Errors
+/// Returns an error for malformed hex sequences.
+pub fn decode_html5lib_text(input: &str, double_escaped: bool) -> Result<Html5libText, String> {
+    if !double_escaped {
+        return Ok(Html5libText::from_unicode(input));
+    }
+    let mut units = Vec::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' || chars.peek() != Some(&'u') {
+            let mut buf = [0u16; 2];
+            units.extend_from_slice(ch.encode_utf16(&mut buf));
+            continue;
+        }
+        let _ = chars.next();
+        units.push(read_hex4(&mut chars)?);
+    }
+    Ok(Html5libText::from_units(units))
+}
+
 /// Decodes the second round of `\uHHHH` escaping required by html5lib `doubleEscaped` tests.
+///
+/// This compatibility wrapper rejects lone surrogates because a Rust `String` cannot represent
+/// them. New harness code should use [`decode_html5lib_text`], which is lossless.
 ///
 /// # Errors
 /// Returns an error for malformed hex sequences or unpaired UTF-16 surrogates.
 pub fn decode_double_escaped_unicode(input: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' || chars.peek() != Some(&'u') {
-            out.push(ch);
-            continue;
-        }
-        let _ = chars.next();
-        let unit = read_hex4(&mut chars)?;
-        if (0xD800..=0xDBFF).contains(&unit) {
-            if chars.next() != Some('\\') || chars.next() != Some('u') {
-                return Err("unpaired high surrogate in double-escaped input".to_owned());
-            }
-            let trail = read_hex4(&mut chars)?;
-            if !(0xDC00..=0xDFFF).contains(&trail) {
-                return Err("high surrogate not followed by low surrogate".to_owned());
-            }
-            let scalar =
-                0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(trail) - 0xDC00);
-            let Some(ch) = char::from_u32(scalar) else {
-                return Err("surrogate pair does not form a Unicode scalar".to_owned());
-            };
-            out.push(ch);
-        } else if (0xDC00..=0xDFFF).contains(&unit) {
-            return Err("unpaired low surrogate in double-escaped input".to_owned());
-        } else {
-            let Some(ch) = char::from_u32(u32::from(unit)) else {
-                return Err("invalid Unicode scalar in double-escaped input".to_owned());
-            };
-            out.push(ch);
-        }
-    }
-    Ok(out)
+    decode_html5lib_text(input, true)?
+        .as_unicode()
+        .ok_or_else(|| "unpaired surrogate cannot be represented as a Rust String".to_owned())
 }
 
 fn read_hex4(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<u16, String> {
@@ -1574,7 +1753,11 @@ mod tests {
         ) -> Result<TreeBuilderOutput, Html5libExecutionError> {
             Ok(TreeBuilderOutput {
                 document: Html5libTreeNode::new(Html5libNodeData::Document),
-                parse_errors: vec!["synthetic-test-error".to_owned()],
+                parse_errors: vec![HtmlParseError {
+                    code: "synthetic-test-error".to_owned(),
+                    line: 1,
+                    col: 1,
+                }],
             })
         }
     }
@@ -1623,10 +1806,10 @@ mod tests {
     impl HtmlTokenizerExecutor for EchoTokenizerExecutor {
         fn tokenize(
             &self,
-            input: &str,
+            input: &Html5libText,
             _config: &TokenizerRunConfig,
         ) -> Result<TokenizerOutput, Html5libExecutionError> {
-            if input == "<h></h>" {
+            if input.units() == "<h></h>".encode_utf16().collect::<Vec<_>>() {
                 Ok(TokenizerOutput {
                     tokens: vec![
                         HtmlToken::StartTag {
@@ -1667,6 +1850,7 @@ mod tests {
     fn double_escaped_unicode_decodes_pairs_and_rejects_lone_surrogates() -> Result<(), String> {
         assert_eq!(decode_double_escaped_unicode(r"\u0041\uD83D\uDE00")?, "A😀");
         assert!(decode_double_escaped_unicode(r"\uD800").is_err());
+        assert_eq!(decode_html5lib_text(r"\uD800", true)?.units(), &[0xD800]);
         assert!(decode_double_escaped_unicode(r"\u12zz").is_err());
         Ok(())
     }

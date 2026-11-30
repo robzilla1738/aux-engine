@@ -275,7 +275,7 @@ pub fn emit_webidl_bindings(idl_source: &str) -> Result<GeneratedFile, SpecGenEr
         mixins.dedup();
     }
 
-    let mut flat_members: BTreeMap<(String, String), MemberRow> = BTreeMap::new();
+    let mut flat_members: BTreeMap<(String, String, String), MemberRow> = BTreeMap::new();
     for (iface_name, iface) in &doc.interfaces {
         collect_members(iface_name, &iface.members, &mut flat_members);
         if let Some(mixins) = mixin_by_target.get(iface_name) {
@@ -318,6 +318,7 @@ pub struct WebIdlMemberSpec {
     pub name: &'static str,
     pub kind: &'static str,
     pub idl_type: &'static str,
+    pub signature: &'static str,
     pub readonly: bool,
     pub ce_reactions: bool,
     pub same_object: bool,
@@ -352,7 +353,7 @@ pub fn lookup_webidl_interface(name: &str) -> Option<&'static WebIdlInterfaceSpe
 /// Binary-searches [`WEBIDL_MEMBERS`] by `(interface, member_name)`.
 #[must_use]
 pub fn lookup_webidl_member(interface: &str, name: &str) -> Option<&'static WebIdlMemberSpec> {
-    WEBIDL_MEMBERS.binary_search_by_key(&(interface, name), |m| (m.interface, m.name)).ok().map(|idx| &WEBIDL_MEMBERS[idx])
+    WEBIDL_MEMBERS.iter().find(|m| m.interface == interface && m.name == name)
 }
 ";
 
@@ -360,7 +361,7 @@ fn write_webidl_tables(
     src: &mut String,
     doc: &crate::webidl::IdlDocument,
     mixin_by_target: &BTreeMap<String, Vec<String>>,
-    flat_members: &BTreeMap<(String, String), MemberRow>,
+    flat_members: &BTreeMap<(String, String, String), MemberRow>,
 ) {
     src.push_str(
         "/// Deterministically sorted `WebIDL` interface registry.\n\
@@ -380,10 +381,10 @@ fn write_webidl_tables(
         "];\n\n/// Deterministically sorted `WebIDL` member & `DOMJIT` table.\n\
          pub const WEBIDL_MEMBERS: &[WebIdlMemberSpec] = &[\n",
     );
-    for ((iface, member_name), row) in flat_members {
+    for ((iface, member_name, signature), row) in flat_members {
         let _ = writeln!(
             src,
-            "    WebIdlMemberSpec {{ interface: {iface:?}, name: {member_name:?}, kind: {:?}, idl_type: {:?}, readonly: {}, ce_reactions: {}, same_object: {}, legacy_unforgeable: {}, domjit_flags: &{:?} }},",
+            "    WebIdlMemberSpec {{ interface: {iface:?}, name: {member_name:?}, kind: {:?}, idl_type: {:?}, signature: {signature:?}, readonly: {}, ce_reactions: {}, same_object: {}, legacy_unforgeable: {}, domjit_flags: &{:?} }},",
             row.kind,
             row.idl_type,
             row.has_flag(MEMBER_READONLY),
@@ -588,7 +589,7 @@ impl MemberRow {
 fn collect_members(
     iface_name: &str,
     members: &[IdlInterfaceMember],
-    out: &mut BTreeMap<(String, String), MemberRow>,
+    out: &mut BTreeMap<(String, String, String), MemberRow>,
 ) {
     for member in members {
         match member {
@@ -599,7 +600,7 @@ fn collect_members(
                 ..
             } => {
                 out.insert(
-                    (iface_name.to_owned(), name.clone()),
+                    (iface_name.to_owned(), name.clone(), String::new()),
                     build_member_row("const", idl_type, true, ext_attrs),
                 );
             }
@@ -611,30 +612,70 @@ fn collect_members(
                 ..
             } => {
                 out.insert(
-                    (iface_name.to_owned(), name.clone()),
+                    (iface_name.to_owned(), name.clone(), String::new()),
                     build_member_row("attribute", idl_type, *readonly, ext_attrs),
                 );
             }
             IdlInterfaceMember::Operation {
                 name,
                 return_type,
+                arguments,
                 ext_attrs,
                 ..
             } if !name.is_empty() => {
                 out.insert(
-                    (iface_name.to_owned(), name.clone()),
+                    (
+                        iface_name.to_owned(),
+                        name.clone(),
+                        operation_signature(arguments),
+                    ),
                     build_member_row("operation", return_type, false, ext_attrs),
                 );
             }
-            IdlInterfaceMember::Constructor { ext_attrs, .. } => {
+            IdlInterfaceMember::Constructor {
+                arguments,
+                ext_attrs,
+                ..
+            } => {
                 out.insert(
-                    (iface_name.to_owned(), "constructor".to_owned()),
+                    (
+                        iface_name.to_owned(),
+                        "constructor".to_owned(),
+                        operation_signature(arguments),
+                    ),
                     build_member_row("constructor", iface_name, false, ext_attrs),
+                );
+            }
+            IdlInterfaceMember::Iterable {
+                key_type,
+                value_type,
+                ext_attrs,
+            } => {
+                let name = if key_type.is_some() {
+                    "pair-iterable"
+                } else {
+                    "iterable"
+                }
+                .to_owned();
+                let idl_type = key_type
+                    .as_ref()
+                    .map_or_else(|| value_type.clone(), |key| format!("{key}, {value_type}"));
+                out.insert(
+                    (iface_name.to_owned(), name, idl_type.clone()),
+                    build_member_row("iterable", &idl_type, false, ext_attrs),
                 );
             }
             IdlInterfaceMember::Operation { .. } => {}
         }
     }
+}
+
+fn operation_signature(arguments: &[crate::webidl::IdlArgument]) -> String {
+    arguments
+        .iter()
+        .map(|arg| arg.idl_type.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn build_member_row(
@@ -790,6 +831,18 @@ mod tests {
         let manifest_a = emit_manifest_json(&first);
         let manifest_b = emit_manifest_json(&second);
         assert_eq!(manifest_a, manifest_b);
+        Ok(())
+    }
+
+    #[test]
+    fn emitter_preserves_overload_member_identity() -> Result<(), SpecGenError> {
+        let file = emit_webidl_bindings(
+            "interface X { undefined scan(); undefined scan(unsigned long limit); getter DOMString? key(unsigned long index); iterable<Node>; };",
+        )?;
+        assert!(file.source.contains("name: \"scan\""));
+        assert!(file.source.contains("signature: \"\""));
+        assert!(file.source.contains("signature: \"unsigned long\""));
+        assert!(file.source.contains("kind: \"iterable\""));
         Ok(())
     }
 }

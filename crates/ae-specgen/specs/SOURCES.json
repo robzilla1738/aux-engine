@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Provenance for pinned spec inputs consumed by ae-specgen.",
+  "representation": {
+    "kind": "curated-specification-snapshot",
+    "byteForByteUpstream": false,
+    "completeness": "structured extraction subset; no claim of exhaustive upstream coverage",
+    "pinningRule": "upstream repository HEADs and snapshot dates are pinned here; any extraction update must update both content and this file atomically"
+  },
+  "inputs": {
+    "html-elements.json": {
+      "standard": "WHATWG HTML Living Standard",
+      "sections": ["4", "13.1.2", "13.2.4.2", "13.5"],
+      "upstream": "https://github.com/whatwg/html",
+      "pinnedRevision": "30f7046075a1c19999caef3a52388f64d96acad7",
+      "snapshotDate": "2026-11-29"
+    },
+    "css-properties.json": {
+      "standard": "W3C webref CSS property index",
+      "upstream": "https://github.com/w3c/webref",
+      "pinnedRevision": "01876ad858a64bc531000c1f62f0045e4842a94e",
+      "snapshotDate": "2026-11-29"
+    },
+    "core-dom.webidl": {
+      "standard": "WHATWG DOM and Web IDL controlled DOMJIT extraction",
+      "upstream": ["https://github.com/whatwg/dom", "https://github.com/whatwg/webidl"],
+      "pinnedRevision": {
+        "webidl": "54a5f2de6a34e27a517a49370bc07d8943b0be11"
+      },
+      "snapshotDate": "2026-11-29"
+    },
+    "aam-mappings.json": {
+      "standard": "W3C HTML-AAM/Core-AAM mappings",
+      "upstream": "https://github.com/w3c/html-aam",
+      "pinnedRevision": "ab05186409fc4c399828d4348a80ab919096ef8e",
+      "snapshotDate": "2026-11-29"
+    }
+  }
+}

@@ -80,6 +80,10 @@ fn run_verify(root: &Path) -> Result<(), String> {
         ],
     )?;
     run_step(root, &cargo, &["test", "--workspace"])?;
+    run_specgen_check(root, &cargo)?;
+    run_corpus_smokes(root, &cargo)?;
+    run_oracle_smoke(root)?;
+    run_fuzz_compile_check(root, &cargo)?;
 
     run_cargo_deny(root)?;
     run_ledger(root)?;
@@ -87,6 +91,119 @@ fn run_verify(root: &Path) -> Result<(), String> {
 
     println!("All Aux Engine verification gates passed.");
     Ok(())
+}
+
+fn run_specgen_check(root: &Path, cargo: &str) -> Result<(), String> {
+    let out = root.join("target/specgen-verify");
+    let out_arg = out.display().to_string();
+    run_step(
+        root,
+        cargo,
+        &[
+            "run",
+            "--quiet",
+            "-p",
+            "ae-specgen",
+            "--",
+            "--emit",
+            &out_arg,
+        ],
+    )?;
+    run_step(
+        root,
+        cargo,
+        &[
+            "run",
+            "--quiet",
+            "-p",
+            "ae-specgen",
+            "--",
+            "--check",
+            &out_arg,
+        ],
+    )
+}
+
+fn run_corpus_smokes(root: &Path, cargo: &str) -> Result<(), String> {
+    let rows = [
+        (
+            "wpt",
+            "tools/testing/fixtures/wpt/adapter.py",
+            "tools/testing/fixtures/wpt/cases",
+            "target/smoke/wpt.json",
+        ),
+        (
+            "test262",
+            "tools/testing/fixtures/test262/adapter.py",
+            "tools/testing/fixtures/test262/cases",
+            "target/smoke/test262.json",
+        ),
+        (
+            "html5lib-tree",
+            "tools/testing/fixtures/html5lib/tree/adapter.py",
+            "tools/testing/fixtures/html5lib/tree",
+            "target/smoke/html-tree.json",
+        ),
+        (
+            "html5lib-tokenizer",
+            "tools/testing/fixtures/html5lib/tokenizer/adapter.py",
+            "tools/testing/fixtures/html5lib/tokenizer",
+            "target/smoke/html-tokenizer.json",
+        ),
+    ];
+    for (mode, adapter, tests, out) in rows {
+        run_step(
+            root,
+            cargo,
+            &[
+                "run",
+                "--quiet",
+                "-p",
+                "ae-testing",
+                "--bin",
+                "corpus_smoke",
+                "--",
+                mode,
+                "--adapter",
+                adapter,
+                "--tests",
+                tests,
+                "--out",
+                out,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn run_oracle_smoke(root: &Path) -> Result<(), String> {
+    run_step(
+        root,
+        "node",
+        &[
+            "tools/oracles/run-differential-oracle.ts",
+            "--case-id",
+            "pixel-smoke",
+            "--kind",
+            "pixel-rgba8",
+            "--input",
+            "tools/testing/fixtures/oracle/input.json",
+            "--output",
+            "target/smoke/oracle.json",
+            "--aux",
+            "tools/testing/fixtures/oracle/aux_adapter.py",
+            "--reference",
+            "reference=tools/testing/fixtures/oracle/ref_adapter.py",
+        ],
+    )
+}
+
+fn run_fuzz_compile_check(root: &Path, cargo: &str) -> Result<(), String> {
+    run_step(
+        root,
+        cargo,
+        &["check", "--manifest-path", "fuzz/Cargo.toml", "--bins"],
+    )
 }
 
 fn run_cargo_deny(root: &Path) -> Result<(), String> {

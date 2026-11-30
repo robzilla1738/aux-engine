@@ -25,3 +25,8 @@ fuzzers should be added beside it as `ae-ipc-schema` codegen lands.
 Crash artifacts must be minimized and added to regression tests with their input bytes, decoder
 direction, `ae-ipc-schema` revision, and sanitizer/backtrace evidence. Do not delete or edit corpus
 inputs to make failures disappear.
+
+
+## IPC schema decode target
+
+`ipc_schema_decode` fuzzes both kernel-to-renderer and renderer-to-kernel decode directions. In addition to raw byte coverage, it routes input through `ae_testing::ipc_fuzz::mutate_valid_frame_structured`, a deterministic structure-aware mutation layer seeded from valid wire frames and targeting header, length, string, scalar, and trailing-frame fields. This layer is explicit and schema-model based; it is not yet generated from a future Vest schema. The decoder contract is canonical byte-exact round-trip: normalization of uppercase or otherwise noncanonical wire domain text is a hard decode error.

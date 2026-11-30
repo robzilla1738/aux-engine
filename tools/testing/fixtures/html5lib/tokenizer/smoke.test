@@ -1,0 +1,1 @@
+{"tests":[{"description":"smoke tags","input":"<h></h>","output":[["StartTag","h",{}],["EndTag","h"]],"errors":[]}]}

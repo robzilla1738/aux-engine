@@ -482,13 +482,38 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
 }
 
+fn prefix_is_js_comments_or_whitespace(mut prefix: &str) -> bool {
+    loop {
+        prefix = prefix.trim_start();
+        if prefix.is_empty() {
+            return true;
+        }
+        if let Some(rest) = prefix.strip_prefix("//") {
+            match rest.find('\n') {
+                Some(index) => prefix = &rest[index + 1..],
+                None => return true,
+            }
+            continue;
+        }
+        if let Some(rest) = prefix.strip_prefix("/*") {
+            let Some(end) = rest.find("*/") else {
+                return false;
+            };
+            prefix = &rest[end + 2..];
+            continue;
+        }
+        return false;
+    }
+}
+
 fn extract_frontmatter(source: &str) -> Result<String, Test262Error> {
     let open = source
         .find("/*---")
         .ok_or_else(|| Test262Error::Frontmatter("missing opening /*--- delimiter".to_owned()))?;
-    if !source[..open].trim().is_empty() {
+    if !prefix_is_js_comments_or_whitespace(&source[..open]) {
         return Err(Test262Error::Frontmatter(
-            "frontmatter opening delimiter must precede all source content".to_owned(),
+            "frontmatter opening delimiter may be preceded only by comments or whitespace"
+                .to_owned(),
         ));
     }
     let body_start = open + "/*---".len();
@@ -921,6 +946,35 @@ impl FlowCursor<'_> {
         }
     }
 
+    fn parse_flow_mapping_key(&mut self) -> Result<String, YamlError> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            return self.parse_double_quoted();
+        }
+        if self.peek() == Some(b'\'') {
+            return self.parse_single_quoted();
+        }
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if matches!(byte, b':' | b',' | b'}') {
+                break;
+            }
+            self.pos += 1;
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| YamlError {
+            line: self.line,
+            message: "flow mapping key is not valid UTF-8".to_owned(),
+        })?;
+        let key = raw.trim();
+        if key.is_empty() {
+            return Err(YamlError {
+                line: self.line,
+                message: "flow mapping key may not be empty".to_owned(),
+            });
+        }
+        Ok(key.to_owned())
+    }
+
     fn parse_flow_mapping(&mut self) -> Result<YamlValue, YamlError> {
         self.pos += 1;
         let mut map = BTreeMap::new();
@@ -930,13 +984,7 @@ impl FlowCursor<'_> {
                 self.pos += 1;
                 return Ok(YamlValue::Mapping(map));
             }
-            let key_value = self.parse_value()?;
-            let YamlValue::Scalar(key) = key_value else {
-                return Err(YamlError {
-                    line: self.line,
-                    message: "flow mapping key must be a scalar".to_owned(),
-                });
-            };
+            let key = self.parse_flow_mapping_key()?;
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(YamlError {
@@ -1012,33 +1060,29 @@ impl FlowCursor<'_> {
 
     fn parse_single_quoted(&mut self) -> Result<String, YamlError> {
         self.pos += 1;
-        let start = self.pos;
+        let mut segment_start = self.pos;
         let mut out = String::new();
-        let mut index = start;
-        while index < self.bytes.len() {
-            if self.bytes[index] == b'\'' {
-                if self.bytes.get(index + 1) == Some(&b'\'') {
-                    out.push_str(std::str::from_utf8(&self.bytes[start..index]).map_err(|_| {
-                        YamlError {
-                            line: self.line,
-                            message: "invalid UTF-8 in single-quoted scalar".to_owned(),
-                        }
-                    })?);
-                    out.push('\'');
-                    index += 2;
-                    self.pos = index;
-                    continue;
-                }
-                out.push_str(std::str::from_utf8(&self.bytes[start..index]).map_err(|_| {
+        while self.pos < self.bytes.len() {
+            if self.bytes[self.pos] != b'\'' {
+                self.pos += 1;
+                continue;
+            }
+            let segment =
+                std::str::from_utf8(&self.bytes[segment_start..self.pos]).map_err(|_| {
                     YamlError {
                         line: self.line,
                         message: "invalid UTF-8 in single-quoted scalar".to_owned(),
                     }
-                })?);
-                self.pos = index + 1;
-                return Ok(out);
+                })?;
+            out.push_str(segment);
+            if self.bytes.get(self.pos + 1) == Some(&b'\'') {
+                out.push('\'');
+                self.pos += 2;
+                segment_start = self.pos;
+                continue;
             }
-            index += 1;
+            self.pos += 1;
+            return Ok(out);
         }
         Err(YamlError {
             line: self.line,
@@ -1136,12 +1180,9 @@ fn strip_yaml_comment(text: &str) -> &str {
 }
 
 fn join_literal_block(lines: &[String]) -> String {
-    let mut out = String::new();
-    for (index, line) in lines.iter().enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        out.push_str(line);
+    let mut out = lines.join("\n");
+    if !lines.is_empty() {
+        out.push('\n');
     }
     out
 }
@@ -1169,21 +1210,16 @@ fn join_folded_block(lines: &[String]) -> String {
         .join("\n")
 }
 
-fn apply_chomping(mut value: String, chomping: BlockChomping) -> String {
-    while value.ends_with('\n') {
-        value.pop();
-    }
+fn apply_chomping(value: String, chomping: BlockChomping) -> String {
     match chomping {
-        BlockChomping::Strip => value,
+        BlockChomping::Keep => value,
+        BlockChomping::Strip => value.trim_end_matches('\n').to_owned(),
         BlockChomping::Clip => {
-            if !value.is_empty() {
-                value.push('\n');
+            let mut clipped = value.trim_end_matches('\n').to_owned();
+            if !clipped.is_empty() {
+                clipped.push('\n');
             }
-            value
-        }
-        BlockChomping::Keep => {
-            value.push('\n');
-            value
+            clipped
         }
     }
 }
@@ -1281,6 +1317,48 @@ throw new TypeError("x");
         );
         let json = test262_parity_matrix_json(&matrix);
         assert!(json.contains("tier0-interpreter"));
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_yaml_flow_mapping_quotes_and_keep_chomping() -> Result<(), Test262Error> {
+        let negative = parse_test262_yaml("negative: {phase: runtime, type: TypeError}")?;
+        let YamlValue::Mapping(root) = negative else {
+            return Err(Test262Error::Metadata("root not mapping".to_owned()));
+        };
+        assert!(matches!(root.get("negative"), Some(YamlValue::Mapping(_))));
+        let metadata = parse_test262_frontmatter(
+            "/*---\ndescription: 'don''t break'\nnegative: {phase: runtime, type: TypeError}\n---*/\n",
+        )?;
+        assert_eq!(metadata.description.as_deref(), Some("don't break"));
+        assert_eq!(
+            metadata.negative,
+            Some(NegativeExpectation {
+                phase: "runtime".to_owned(),
+                error_type: "TypeError".to_owned(),
+            })
+        );
+        let yaml = parse_test262_yaml("info: |+\n  first\n\n\nnext: x")?;
+        let YamlValue::Mapping(root) = yaml else {
+            return Err(Test262Error::Metadata("root not mapping".to_owned()));
+        };
+        assert_eq!(
+            root.get("info"),
+            Some(&YamlValue::Scalar("first\n\n\n".to_owned()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_test262_license_comments_before_frontmatter() -> Result<(), Test262Error> {
+        let metadata = parse_test262_frontmatter(
+            "// Copyright (C) Example. All rights reserved.\n// BSD license found in LICENSE.\n\n/*---\ndescription: >\n  Folded license-compatible\n  description text\nflags: [noStrict]\n---*/\n",
+        )?;
+        assert_eq!(
+            metadata.description.as_deref(),
+            Some("Folded license-compatible description text\n")
+        );
+        assert!(parse_test262_frontmatter("var x=1;\n/*---\ndescription: bad\n---*/").is_err());
         Ok(())
     }
 

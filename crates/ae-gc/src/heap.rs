@@ -23,8 +23,8 @@ use std::time::Instant;
 use ae_base::SlotAllocator;
 
 use crate::cage::{
-    CAGE_ALIGNMENT, CAGE_CHUNK_SIZE, CAGE_SIZE, CompressedPtr, GUARD_PREFIX_SIZE, HeapCage,
-    MAX_OBJECT_ALIGN,
+    CAGE_ALIGNMENT, CAGE_CHUNK_SIZE, CAGE_SIZE, CageRegionKind, CompressedPtr, GUARD_PREFIX_SIZE,
+    HeapCage, MAX_OBJECT_ALIGN,
 };
 use crate::error::{GcError, InvariantViolation, SnapshotError};
 use crate::external_table::{ExternalHandle, ExternalPointerTable, ExternalTypeTag};
@@ -33,7 +33,7 @@ use crate::nursery::NurserySpace;
 use crate::rooting::{DomNodeCell, Gc, GcField, PointerUpdater, Root, RootRegistry, Trace, Tracer};
 use crate::satb::{PauseStats, SatbCoordinator};
 use crate::snapshot::{
-    HeapSnapshot, RestoredRoots, SnapshotCell, SnapshotRegion, SnapshotRootEntry,
+    HeapSnapshot, RestoredRoots, SnapshotCell, SnapshotInitFn, SnapshotRegion, SnapshotRootEntry,
     SnapshotTypeEntry, SnapshotTypeRegistry,
 };
 use crate::trusted_space::{CellRecord, CellRegion, MarkColor, TrustedSpace};
@@ -150,8 +150,6 @@ pub struct GcHeapStats {
     pub concurrent_marked: u64,
     /// SATB pre-write barrier captures over the heap lifetime.
     pub satb_barrier_hits: u64,
-    /// Remembered-set dirty 512-byte cards.
-    pub nursery_dirty_cards: usize,
     /// Remembered old-space owner objects.
     pub remembered_owners: usize,
     /// Free Immix blocks available for reuse.
@@ -260,7 +258,8 @@ impl GcHeap {
             ));
         }
 
-        let cage = HeapCage::with_size(config.reserved_bytes)?;
+        let mut cage = HeapCage::with_size(config.reserved_bytes)?;
+        cage.reserve_region(GUARD_PREFIX_SIZE, nursery_len, CageRegionKind::Nursery)?;
         let nursery = NurserySpace::new(
             GUARD_PREFIX_SIZE,
             config.nursery_semi_space_bytes,
@@ -272,7 +271,7 @@ impl GcHeap {
             cage.shared_mapping(),
             trusted.shared_mark_slab(),
             trusted.shared_directory(),
-        );
+        )?;
 
         Ok(Self {
             cage,
@@ -464,7 +463,6 @@ impl GcHeap {
             nursery_used_bytes: self.nursery.used_in_from_space(),
             immix_blocks: self.immix.block_count(),
             recyclable_immix_blocks: self.immix.recyclable_block_count(),
-            nursery_dirty_cards: self.nursery.remembered().dirty_card_count(),
             remembered_owners: self.nursery.remembered().owner_count(),
             free_immix_blocks: self.immix.free_block_count(),
             immix_recycled_line_allocations: self.immix.recycled_line_allocations(),
@@ -487,7 +485,7 @@ impl GcHeap {
     ///
     /// # Errors
     /// Propagates allocation/type-registration errors.
-    pub fn alloc_dom_node<'gc, T: Trace + Sync>(
+    pub fn alloc_dom_node<'gc, T: Trace + Sync + Send>(
         scope: &mut GcScope<'gc>,
         slot: ae_base::NodeSlot,
         payload: T,
@@ -631,6 +629,7 @@ impl GcHeap {
             .map(|record| record.ptr)
             .collect();
 
+        self.trusted.mark_pending_death(dead_ptrs.iter().copied());
         let is_live = |ptr: CompressedPtr| {
             self.trusted.get_cell(ptr).is_some()
                 && self.trusted.color_of(ptr, epoch) != MarkColor::White
@@ -887,13 +886,8 @@ impl GcHeap {
             };
             self.cage
                 .relocate_bytes(plan.old_ptr, destination.ptr, plan.record.size)?;
-            if self
-                .trusted
-                .relocate_cell(plan.old_ptr, destination.ptr, destination.region)
-                .is_none()
-            {
-                return Err(GcError::InvalidPointer(plan.old_ptr));
-            }
+            self.trusted
+                .relocate_cell(plan.old_ptr, destination.ptr, destination.region)?;
             forwarding.insert(plan.old_ptr, destination.ptr);
             if matches!(destination.region, CellRegion::Immix { .. }) {
                 promoted.push(destination.ptr);
@@ -972,7 +966,14 @@ impl GcHeap {
     fn restore_snapshot_cells(
         heap: &mut Self,
         snapshot: &HeapSnapshot,
-        type_map: &HashMap<u32, (crate::trusted_space::TypeDescriptorId, TypeId)>,
+        type_map: &HashMap<
+            u32,
+            (
+                crate::trusted_space::TypeDescriptorId,
+                TypeId,
+                SnapshotInitFn,
+            ),
+        >,
     ) -> Result<(), SnapshotError> {
         Self::validate_snapshot_cell_layout(snapshot, type_map)?;
         let mut nursery_cells = Vec::new();
@@ -1009,7 +1010,14 @@ impl GcHeap {
 
     fn validate_snapshot_cell_layout(
         snapshot: &HeapSnapshot,
-        type_map: &HashMap<u32, (crate::trusted_space::TypeDescriptorId, TypeId)>,
+        type_map: &HashMap<
+            u32,
+            (
+                crate::trusted_space::TypeDescriptorId,
+                TypeId,
+                SnapshotInitFn,
+            ),
+        >,
     ) -> Result<(), SnapshotError> {
         let cage_limit = usize::try_from(snapshot.cage_size).map_err(|_| {
             SnapshotError::HeapError("snapshot cage size overflows usize".to_owned())
@@ -1032,6 +1040,11 @@ impl GcHeap {
                     "null cell pointer in snapshot".to_owned(),
                 ));
             };
+            if !start.is_multiple_of(descriptor.align) {
+                return Err(SnapshotError::HeapError(
+                    "snapshot cell pointer violates type alignment".to_owned(),
+                ));
+            }
             let byte_len = match cell.region {
                 SnapshotRegion::LargeObject { committed_len } => {
                     let committed = usize::try_from(committed_len).map_err(|_| {
@@ -1119,25 +1132,23 @@ impl GcHeap {
     fn restore_snapshot_cell(
         heap: &mut Self,
         cell: &SnapshotCell,
-        type_map: &HashMap<u32, (crate::trusted_space::TypeDescriptorId, TypeId)>,
+        type_map: &HashMap<
+            u32,
+            (
+                crate::trusted_space::TypeDescriptorId,
+                TypeId,
+                SnapshotInitFn,
+            ),
+        >,
     ) -> Result<(), SnapshotError> {
-        let &(descriptor_id, _type_id) = type_map.get(&cell.type_id).ok_or_else(|| {
+        let &(descriptor_id, _type_id, init_fn) = type_map.get(&cell.type_id).ok_or_else(|| {
             SnapshotError::HeapError("cell references unknown snapshot type".to_owned())
         })?;
         let descriptor = heap.trusted.descriptor(descriptor_id).ok_or_else(|| {
             SnapshotError::HeapError("restored type descriptor missing".to_owned())
         })?;
-        if cell.bytes.len() != descriptor.size {
-            return Err(SnapshotError::LayoutMismatch {
-                type_name: descriptor.type_name.to_owned(),
-                expected_size: descriptor.size,
-                actual_size: cell.bytes.len(),
-            });
-        }
         let region = Self::restore_snapshot_cell_region(heap, cell, descriptor.size)?;
-        heap.cage
-            .write_bytes(cell.ptr, &cell.bytes)
-            .map_err(|err| SnapshotError::HeapError(err.to_string()))?;
+        init_fn(&mut heap.cage, cell.ptr, &cell.bytes)?;
         heap.trusted
             .insert_cell(cell.ptr, descriptor_id, region, cell.dom_slot, None)
             .map_err(|err| SnapshotError::HeapError(err.to_string()))?;
@@ -1195,11 +1206,18 @@ impl GcHeap {
     fn restore_snapshot_roots(
         heap: &mut Self,
         snapshot: &HeapSnapshot,
-        type_map: &HashMap<u32, (crate::trusted_space::TypeDescriptorId, TypeId)>,
+        type_map: &HashMap<
+            u32,
+            (
+                crate::trusted_space::TypeDescriptorId,
+                TypeId,
+                SnapshotInitFn,
+            ),
+        >,
     ) -> Result<RestoredRoots, SnapshotError> {
         let mut restored = RestoredRoots::new();
         for root in &snapshot.roots {
-            let Some(&(descriptor_id, type_id)) = type_map.get(&root.type_id) else {
+            let Some(&(descriptor_id, type_id, _init_fn)) = type_map.get(&root.type_id) else {
                 return Err(SnapshotError::HeapError(
                     "root references unknown snapshot type".to_owned(),
                 ));
@@ -1214,14 +1232,31 @@ impl GcHeap {
                     "root type does not match snapshot cell type".to_owned(),
                 ));
             }
-            {
+            let (root_id, root_generation) = {
                 let mut registry_guard = heap
                     .roots
                     .lock()
                     .map_err(|_| SnapshotError::HeapError("root registry poisoned".to_owned()))?;
                 registry_guard
                     .register_type_erased(root.ptr, type_id)
-                    .map_err(|err| SnapshotError::HeapError(err.to_string()))?;
+                    .map_err(|err| SnapshotError::HeapError(err.to_string()))?
+            };
+            if heap
+                .named_roots
+                .insert(
+                    root.name.clone(),
+                    NamedRootEntry {
+                        ptr: root.ptr,
+                        type_id,
+                        root_id,
+                        root_generation,
+                    },
+                )
+                .is_some()
+            {
+                return Err(SnapshotError::HeapError(
+                    "duplicate snapshot root name".to_owned(),
+                ));
             }
             if restored
                 .insert_unique(root.name.clone(), root.ptr, type_id)
@@ -1251,6 +1286,7 @@ impl GcHeap {
         for record in records {
             self.audit_cell_invariants(record, &mut violations);
         }
+        self.audit_region_ownership_and_cell_overlap(&mut violations);
         self.audit_immix_block_metadata(&mut violations);
         self.audit_root_weak_and_ephemeron_references(&mut violations);
 
@@ -1380,6 +1416,69 @@ impl GcHeap {
         }
     }
 
+    fn audit_region_ownership_and_cell_overlap(&self, violations: &mut Vec<InvariantViolation>) {
+        let mut previous_reservation_end = 0usize;
+        for (start, end, kind) in self.cage.reservations_iter() {
+            if start >= end {
+                violations.push(InvariantViolation::new(
+                    "cage ownership reservation has an empty or inverted extent",
+                ));
+            }
+            if start < previous_reservation_end {
+                violations.push(InvariantViolation::new(format!(
+                    "cage ownership reservation [{start:#x}, {end:#x}) overlaps a prior reservation"
+                )));
+            }
+            previous_reservation_end = previous_reservation_end.max(end);
+            let _ = kind;
+        }
+
+        let mut extents = Vec::new();
+        for record in self.trusted.cells_iter() {
+            let Some(start) = record.ptr.offset() else {
+                continue;
+            };
+            let Some(end) = start.checked_add(record.size.max(CAGE_ALIGNMENT)) else {
+                violations.push(InvariantViolation::new(format!(
+                    "cell {:?} extent overflows usize",
+                    record.ptr
+                )));
+                continue;
+            };
+            let owner = self.cage.region_kind_at(start);
+            let owner_valid = match record.region {
+                CellRegion::Nursery { .. } => owner == Some(crate::cage::CageRegionKind::Nursery),
+                CellRegion::Immix { .. } => owner == Some(crate::cage::CageRegionKind::ImmixBlock),
+                CellRegion::LargeObject {
+                    start_offset,
+                    committed_len,
+                } => {
+                    owner == Some(crate::cage::CageRegionKind::LargeObject)
+                        && start_offset == start
+                        && end <= start_offset + committed_len
+                }
+            };
+            if !owner_valid {
+                violations.push(InvariantViolation::new(format!(
+                    "cell {:?} is not covered by the authoritative owner for its region",
+                    record.ptr
+                )));
+            }
+            extents.push((start, end, record.ptr));
+        }
+        extents.sort_by_key(|(start, _, _)| *start);
+        for pair in extents.windows(2) {
+            let [(_, previous_end, previous_ptr), (start, end, ptr)] = pair else {
+                continue;
+            };
+            if *start < *previous_end {
+                violations.push(InvariantViolation::new(format!(
+                    "live cell {ptr:?} at {start:#x}..{end:#x} overlaps live cell {previous_ptr:?}"
+                )));
+            }
+        }
+    }
+
     fn audit_immix_block_metadata(&self, violations: &mut Vec<InvariantViolation>) {
         for block in self.immix.blocks_iter() {
             if !block
@@ -1487,10 +1586,7 @@ impl GcHeap {
                     committed_len: committed_len as u64,
                 },
             };
-            let bytes = self
-                .cage
-                .read_bytes(record.ptr, descriptor.size)
-                .map_err(|err| SnapshotError::HeapError(err.to_string()))?;
+            let bytes = registry.encode_cell(descriptor.type_id, &self.cage, record.ptr)?;
             cells.push(SnapshotCell {
                 ptr: record.ptr,
                 type_id: snapshot_type_id,
@@ -1543,7 +1639,7 @@ impl GcHeap {
         Ok(snapshot)
     }
 
-    fn allocate_sync<T: Trace + Sync + 'static>(
+    fn allocate_sync<T: Trace + Sync + Send + 'static>(
         &mut self,
         value: T,
         sparse_block_offset: Option<usize>,
@@ -1558,7 +1654,10 @@ impl GcHeap {
         self.allocate_with_descriptor::<T>(value, descriptor_id, sparse_block_offset)
     }
 
-    fn allocate_local<T: Trace + 'static>(&mut self, value: T) -> Result<CompressedPtr, GcError> {
+    fn allocate_local<T: Trace + Send + 'static>(
+        &mut self,
+        value: T,
+    ) -> Result<CompressedPtr, GcError> {
         if align_of::<T>() > MAX_OBJECT_ALIGN {
             return Err(GcError::UnsupportedAlignment {
                 align: align_of::<T>(),
@@ -1666,10 +1765,13 @@ impl GcHeap {
         }
     }
 
-    fn record_write(&mut self, owner: CompressedPtr, old: CompressedPtr, new: CompressedPtr) {
+    fn record_satb_pre_write(&mut self, old: CompressedPtr) {
         if self.satb.is_active() {
             self.satb.record_pre_write(old);
         }
+    }
+
+    fn record_generational_post_write(&mut self, owner: CompressedPtr, new: CompressedPtr) {
         let owner_is_old = self
             .trusted
             .get_cell(owner)
@@ -1779,6 +1881,7 @@ impl GcHeap {
         drop_fn(&mut self.cage, ptr);
         self.nursery.remembered_mut().remove(ptr);
         let _removed = self.trusted.remove_cell(ptr);
+        self.trusted.clear_pending_death(ptr);
         if let CellRegion::LargeObject {
             start_offset,
             committed_len,
@@ -1900,13 +2003,7 @@ impl GcHeap {
                 start_line: alloc.start_line,
                 line_count: alloc.line_count,
             };
-            if self
-                .trusted
-                .relocate_cell(record.ptr, alloc.ptr, region)
-                .is_none()
-            {
-                return Err(GcError::InvalidPointer(record.ptr));
-            }
+            self.trusted.relocate_cell(record.ptr, alloc.ptr, region)?;
             forwarding.insert(record.ptr, alloc.ptr);
         }
         let count = forwarding.len();
@@ -1971,22 +2068,25 @@ impl MinorDiscovery {
         }
     }
 
-    fn scan_young(&mut self, ptr: CompressedPtr, heap: &GcHeap) {
-        if ptr.is_null() || !self.visited_young.insert(ptr) {
-            return;
-        }
-        let Some(record) = heap.trusted.get_cell(ptr).copied() else {
-            return;
-        };
-        if !heap.nursery.in_from_space(ptr) {
-            return;
-        }
-        if let CellRegion::Nursery { age } = record.region {
-            self.live_young.insert(ptr, age);
-        }
-        for child in heap.trace_children(ptr) {
-            if heap.nursery.in_from_space(child) {
-                self.scan_young(child, heap);
+    fn scan_young(&mut self, seed: CompressedPtr, heap: &GcHeap) {
+        let mut stack = vec![seed];
+        while let Some(ptr) = stack.pop() {
+            if ptr.is_null() || !self.visited_young.insert(ptr) {
+                continue;
+            }
+            let Some(record) = heap.trusted.get_cell(ptr).copied() else {
+                continue;
+            };
+            if !heap.nursery.in_from_space(ptr) {
+                continue;
+            }
+            if let CellRegion::Nursery { age } = record.region {
+                self.live_young.insert(ptr, age);
+            }
+            for child in heap.trace_children(ptr) {
+                if heap.nursery.in_from_space(child) && !self.visited_young.contains(&child) {
+                    stack.push(child);
+                }
             }
         }
     }
@@ -2009,7 +2109,10 @@ impl<'gc> GcScope<'gc> {
     ///
     /// # Errors
     /// Propagates cage commitment, alignment, and memory-exhaustion errors.
-    pub fn alloc<T: Trace + Sync + 'static>(&mut self, value: T) -> Result<Gc<'gc, T>, GcError> {
+    pub fn alloc<T: Trace + Sync + Send + 'static>(
+        &mut self,
+        value: T,
+    ) -> Result<Gc<'gc, T>, GcError> {
         let ptr = self.heap.allocate_sync(value, None)?;
         Ok(Gc::from_compressed_verified(ptr))
     }
@@ -2021,7 +2124,10 @@ impl<'gc> GcScope<'gc> {
     ///
     /// # Errors
     /// Propagates cage commitment, alignment, and memory-exhaustion errors.
-    pub fn alloc_local<T: Trace + 'static>(&mut self, value: T) -> Result<Gc<'gc, T>, GcError> {
+    pub fn alloc_local<T: Trace + Send + 'static>(
+        &mut self,
+        value: T,
+    ) -> Result<Gc<'gc, T>, GcError> {
         let ptr = self.heap.allocate_local(value)?;
         Ok(Gc::from_compressed_verified(ptr))
     }
@@ -2032,7 +2138,7 @@ impl<'gc> GcScope<'gc> {
     /// # Errors
     /// Returns an error if the sparse block is misaligned, out of range, unavailable, or the
     /// object exceeds Immix's medium-object threshold.
-    pub fn alloc_at_sparse_offset<T: Trace + Sync + 'static>(
+    pub fn alloc_at_sparse_offset<T: Trace + Sync + Send + 'static>(
         &mut self,
         block_cage_offset: usize,
         value: T,
@@ -2053,21 +2159,11 @@ impl<'gc> GcScope<'gc> {
         self.heap.cage.cell_ref(&verified).map_err(GcError::Cage)
     }
 
-    /// Mutably accesses a live typed object for engine-generated field mutators.
+    /// Mutates object payload data inside a GC barrier transaction.
     ///
-    /// The concurrent marker is quiesced before the exclusive borrow is minted, preserving Rust
-    /// aliasing rules. Generated DOM/VM mutators must route every `GcField` write through
-    /// [`GcScope::write_field`]; direct mutation is for non-GC scalar payload fields only.
-    ///
-    /// # Errors
-    /// Returns [`GcError::InvalidPointer`] or [`GcError::TypeMismatch`] for invalid handles.
-    pub fn get_mut<T: 'static>(&mut self, handle: Gc<'gc, T>) -> Result<&mut T, GcError> {
-        self.heap.satb.pause_worker();
-        let verified = self.heap.trusted.verify_live::<T>(handle.compressed())?;
-        self.heap.cage.cell_mut(&verified).map_err(GcError::Cage)
-    }
-
-    /// Mutates scalar payload data with the concurrent marker quiesced.
+    /// All outgoing edges are captured before the closure receives `&mut T` (SATB pre-write),
+    /// and the mutated edge set is scanned before the transaction returns (generational post-write).
+    /// Unlike a bare `&mut T` escape, whole-object replacement cannot bypass either barrier.
     ///
     /// # Errors
     /// Propagates pointer/type validation errors.
@@ -2076,8 +2172,45 @@ impl<'gc> GcScope<'gc> {
         handle: Gc<'gc, T>,
         f: impl FnOnce(&mut T) -> R,
     ) -> Result<R, GcError> {
-        let cell = self.get_mut(handle)?;
-        Ok(f(cell))
+        self.heap.satb.pause_worker();
+        let owner_ptr = handle.compressed();
+        let old_edges = self.heap.trace_children(owner_ptr);
+        for old in old_edges {
+            self.heap.record_satb_pre_write(old);
+        }
+        let verified = self.heap.trusted.verify_live::<T>(owner_ptr)?;
+        let result = {
+            let cell = self.heap.cage.cell_mut(&verified).map_err(GcError::Cage)?;
+            f(cell)
+        };
+        for new_edge in self.heap.trace_children(owner_ptr) {
+            self.heap
+                .record_generational_post_write(owner_ptr, new_edge);
+        }
+        Ok(result)
+    }
+
+    /// Reads a GC reference field as a capability bounded to the current mutation epoch.
+    ///
+    /// Unlike raw compressed addresses, this validates the field target against Trusted Space
+    /// and can only mint a handle while the owner object itself is live and well-typed.
+    ///
+    /// # Errors
+    /// Returns owner/target pointer or type validation errors.
+    pub fn read_field<O: 'static, V: 'static>(
+        &self,
+        owner: Gc<'gc, O>,
+        selector: impl for<'a> Fn(&'a O) -> &'a GcField<V>,
+    ) -> Result<Option<Gc<'gc, V>>, GcError> {
+        let ptr = {
+            let object = self.get(owner)?;
+            selector(object).raw()
+        };
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        self.heap.trusted.verify_live::<V>(ptr)?;
+        Ok(Some(Gc::from_compressed_verified(ptr)))
     }
 
     /// Writes a GC field through the automatic SATB pre-write and generational barrier.
@@ -2090,15 +2223,23 @@ impl<'gc> GcScope<'gc> {
     pub fn write_field<O: 'static, V: ?Sized + 'static>(
         &mut self,
         owner: Gc<'gc, O>,
-        selector: impl for<'a> FnOnce(&'a O) -> &'a GcField<V>,
+        selector: impl for<'a> Fn(&'a O) -> &'a GcField<V>,
         new_val: Option<Gc<'gc, V>>,
     ) -> Result<(), GcError> {
         let new_ptr = new_val.map_or(CompressedPtr::NULL, Gc::compressed);
         let old_ptr = {
             let object = self.get(owner)?;
+            selector(object).raw()
+        };
+        // Capture the SATB snapshot edge before making the new value visible.
+        self.heap.record_satb_pre_write(old_ptr);
+        let overwritten = {
+            let object = self.get(owner)?;
             selector(object).swap_with_barrier(new_ptr)
         };
-        self.heap.record_write(owner.compressed(), old_ptr, new_ptr);
+        debug_assert_eq!(overwritten, old_ptr);
+        self.heap
+            .record_generational_post_write(owner.compressed(), new_ptr);
         Ok(())
     }
 
@@ -2126,19 +2267,28 @@ impl<'gc> GcScope<'gc> {
         Ok(Gc::from_compressed_verified(ptr))
     }
 
-    /// Validates a compressed pointer and re-enters it as a typed handle in this epoch.
-    ///
-    /// This does not forge liveness: Trusted Space validates concrete type and live-cell metadata.
-    /// It is primarily used for offset-preserving snapshot restoration.
+    /// Re-enters a named persistent root without ever accepting a compressed address as a capability.
     ///
     /// # Errors
-    /// Returns [`GcError::InvalidPointer`] or [`GcError::TypeMismatch`].
-    pub fn handle_from_compressed<T: 'static>(
-        &self,
-        ptr: CompressedPtr,
-    ) -> Result<Gc<'gc, T>, GcError> {
-        self.heap.trusted.verify_live::<T>(ptr)?;
-        Ok(Gc::from_compressed_verified(ptr))
+    /// Returns [`GcError::InvalidRoot`] for unknown/stale names or type/pointer errors.
+    pub fn handle_from_named_root<T: 'static>(&self, name: &str) -> Result<Gc<'gc, T>, GcError> {
+        let entry = self
+            .heap
+            .named_roots
+            .get(name)
+            .copied()
+            .ok_or(GcError::InvalidRoot)?;
+        {
+            let registry = self.heap.roots.lock().map_err(|_| GcError::LockPoisoned)?;
+            let current = registry
+                .lookup_raw(entry.root_id, entry.root_generation)
+                .ok_or(GcError::InvalidRoot)?;
+            if current != entry.ptr {
+                return Err(GcError::InvalidRoot);
+            }
+        }
+        self.heap.trusted.verify_live::<T>(entry.ptr)?;
+        Ok(Gc::from_compressed_verified(entry.ptr))
     }
 
     /// Creates a weak reference that does not keep its target alive.

@@ -50,6 +50,29 @@ pub enum CageError {
         /// Underlying OS error.
         source: io::Error,
     },
+    /// Requested reservation overlaps a range already owned by another cage region.
+    RegionOverlap {
+        /// Requested range start.
+        start: usize,
+        /// Requested range end (exclusive).
+        end: usize,
+        /// Existing overlapping range start.
+        existing_start: usize,
+        /// Existing overlapping range end (exclusive).
+        existing_end: usize,
+        /// Existing region owner diagnostic.
+        owner: &'static str,
+    },
+    /// Requested range is not covered by the authoritative cage-region ownership map or
+    /// has the wrong ownership state for the requested operation.
+    RegionOwnership {
+        /// Range start.
+        start: usize,
+        /// Range length in bytes.
+        len: usize,
+        /// Operation being validated.
+        operation: &'static str,
+    },
 }
 
 impl fmt::Display for CageError {
@@ -78,6 +101,24 @@ impl fmt::Display for CageError {
                 )
             }
             Self::OsError { op, source } => write!(f, "virtual memory {op} failed: {source}"),
+            Self::RegionOverlap {
+                start,
+                end,
+                existing_start,
+                existing_end,
+                owner,
+            } => write!(
+                f,
+                "cage region [{start:#x}, {end:#x}) overlaps {owner} reservation [{existing_start:#x}, {existing_end:#x})"
+            ),
+            Self::RegionOwnership {
+                start,
+                len,
+                operation,
+            } => write!(
+                f,
+                "cage region [{start:#x}, {start:#x}+{len}) is not authoritatively owned for {operation}"
+            ),
         }
     }
 }
@@ -228,8 +269,10 @@ pub enum GcError {
         /// Requested allocation size in bytes.
         requested_bytes: usize,
     },
-    /// Pointer is null, freed, or does not address a live object in Trusted Space.
+    /// Pointer is null, freed, pending sweep death, or does not address a live object in Trusted Space.
     InvalidPointer(CompressedPtr),
+    /// Attempted to publish a second live cell at an already-owned compressed object address.
+    DuplicateCell(CompressedPtr),
     /// Live object at `ptr` has a different Rust type than requested.
     TypeMismatch {
         /// Pointer whose Trusted Space descriptor did not match.
@@ -245,6 +288,8 @@ pub enum GcError {
     InvalidRoot,
     /// Internal synchronization lock was poisoned.
     LockPoisoned,
+    /// Concurrent marker thread could not be spawned.
+    WorkerSpawn(io::Error),
     /// Allocation exceeded the maximum supported object size.
     ObjectTooLarge {
         /// Requested byte size.
@@ -268,7 +313,12 @@ impl fmt::Display for GcError {
                     "GC heap out of memory requesting {requested_bytes} bytes"
                 )
             }
-            Self::InvalidPointer(ptr) => write!(f, "invalid or freed GC pointer {ptr:?}"),
+            Self::InvalidPointer(ptr) => {
+                write!(f, "invalid, freed, or pending-sweep GC pointer {ptr:?}")
+            }
+            Self::DuplicateCell(ptr) => {
+                write!(f, "duplicate live GC cell insertion at {ptr:?}")
+            }
             Self::TypeMismatch {
                 ptr,
                 expected,
@@ -280,6 +330,7 @@ impl fmt::Display for GcError {
             Self::ForeignRoot => f.write_str("root handle belongs to a different GcHeap"),
             Self::InvalidRoot => f.write_str("root handle is no longer registered"),
             Self::LockPoisoned => f.write_str("GC internal synchronization lock poisoned"),
+            Self::WorkerSpawn(err) => write!(f, "GC marker thread spawn failed: {err}"),
             Self::ObjectTooLarge { size } => {
                 write!(f, "GC allocation size {size} exceeds supported bounds")
             }

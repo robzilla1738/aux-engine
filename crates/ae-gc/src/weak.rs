@@ -10,6 +10,8 @@
 //! - [`EphemeronTable`] runs an iterative fixpoint loop during Final Remark: a value is marked
 //!   iff its key is marked, accurately breaking key-value cycles while preserving multi-hop chains.
 
+#![allow(unsafe_code)]
+
 use std::any::{TypeId, type_name};
 use std::collections::HashMap;
 use std::fmt;
@@ -73,7 +75,8 @@ impl<T: 'static> fmt::Debug for WeakRef<T> {
     }
 }
 
-impl<T: 'static> Trace for WeakRef<T> {
+// SAFETY: WeakRef intentionally contributes no strong GC edges; relocation is performed by WeakTable.
+unsafe impl<T: 'static> Trace for WeakRef<T> {
     // WeakRef does NOT keep its referent alive during strong tracing.
     fn trace(&self, _tracer: &mut Tracer<'_>) {}
 

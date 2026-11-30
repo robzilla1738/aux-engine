@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
@@ -9,7 +11,7 @@ use ae_base::SlotAllocator;
 use ae_gc::cage::{CAGE_CHUNK_SIZE, CAGE_SIZE};
 use ae_gc::{
     DomNodeCell, ExternalTypeTag, Gc, GcConfig, GcError, GcField, GcHeap, InvariantViolation,
-    PointerUpdater, SnapshotTypeRegistry, Trace, Tracer,
+    PointerUpdater, SnapshotError, SnapshotTypeRegistry, Trace, Tracer,
 };
 
 const EIGHT_GIB: usize = 8 * 1024 * 1024 * 1024;
@@ -39,7 +41,8 @@ impl Node {
     }
 }
 
-impl Trace for Node {
+// SAFETY: test type traces exactly its only GcField edge.
+unsafe impl Trace for Node {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         tracer.mark_field(&self.child);
     }
@@ -64,7 +67,8 @@ impl LocalNode {
     }
 }
 
-impl Trace for LocalNode {
+// SAFETY: test type traces exactly its only GcField edge.
+unsafe impl Trace for LocalNode {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         tracer.mark_field(&self.child);
     }
@@ -87,9 +91,17 @@ impl MediumNode {
             child: GcField::null(),
         }
     }
+
+    fn with_child(fill: u64, child: Gc<'_, Node>) -> Self {
+        Self {
+            padding: [fill; 639],
+            child: GcField::new(child),
+        }
+    }
 }
 
-impl Trace for MediumNode {
+// SAFETY: test type traces exactly its only GcField edge; padding has no references.
+unsafe impl Trace for MediumNode {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         tracer.mark_field(&self.child);
     }
@@ -110,7 +122,27 @@ impl LargeObject {
     }
 }
 
-impl Trace for LargeObject {
+// SAFETY: test type has no GC references.
+unsafe impl Trace for LargeObject {
+    fn trace(&self, _tracer: &mut Tracer<'_>) {}
+
+    fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+}
+
+#[derive(Debug)]
+struct HugeObject {
+    data: [u64; 6144],
+}
+
+impl HugeObject {
+    #[allow(clippy::large_stack_arrays)]
+    fn new(fill: u64) -> Self {
+        Self { data: [fill; 6144] }
+    }
+}
+
+// SAFETY: test type has no GC references.
+unsafe impl Trace for HugeObject {
     fn trace(&self, _tracer: &mut Tracer<'_>) {}
 
     fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
@@ -124,10 +156,45 @@ struct SnapshotPod {
     gamma: u32,
 }
 
-impl Trace for SnapshotPod {
+// SAFETY: test type has no GC references.
+unsafe impl Trace for SnapshotPod {
     fn trace(&self, _tracer: &mut Tracer<'_>) {}
 
     fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+}
+
+impl ae_gc::snapshot::SnapshotCodec for SnapshotPod {
+    fn encode_snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&self.alpha.to_le_bytes());
+        out.extend_from_slice(&self.beta.to_le_bytes());
+        out.extend_from_slice(&self.gamma.to_le_bytes());
+        Ok(out)
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        if bytes.len() != 16 {
+            return Err(SnapshotError::CodecError(
+                "SnapshotPod payload must be exactly 16 bytes".to_owned(),
+            ));
+        }
+        let alpha = u64::from_le_bytes(
+            bytes[0..8]
+                .try_into()
+                .map_err(|_| SnapshotError::CodecError("invalid alpha".to_owned()))?,
+        );
+        let beta = u32::from_le_bytes(
+            bytes[8..12]
+                .try_into()
+                .map_err(|_| SnapshotError::CodecError("invalid beta".to_owned()))?,
+        );
+        let gamma = u32::from_le_bytes(
+            bytes[12..16]
+                .try_into()
+                .map_err(|_| SnapshotError::CodecError("invalid gamma".to_owned()))?,
+        );
+        Ok(Self { alpha, beta, gamma })
+    }
 }
 
 fn test_heap() -> Result<GcHeap, GcError> {
@@ -194,8 +261,9 @@ fn generational_scavenge_copies_then_promotes_live_graph() -> TestResult {
 
     heap.mutate(|scope| -> Result<(), GcError> {
         let parent = scope.handle_from_root(&root)?;
-        let child_ptr = scope.get(parent)?.child.raw();
-        let child = scope.handle_from_compressed::<Node>(child_ptr)?;
+        let child = scope
+            .read_field(parent, |node| &node.child)?
+            .ok_or(GcError::InvalidPointer(parent.compressed()))?;
         assert_eq!(scope.get(parent)?.value.load(Ordering::Acquire), 1);
         assert_eq!(scope.get(child)?.value.load(Ordering::Acquire), 2);
         Ok(())
@@ -299,9 +367,7 @@ fn concurrent_satb_p99_stw_pause_is_below_half_millisecond() -> TestResult {
         heap.begin_major_collection()?;
         heap.mutate(|mut scope| -> Result<(), GcError> {
             let chain_head = scope.handle_from_root(&root)?;
-            let child_ptr = scope.get(chain_head)?.child.raw();
-            if !child_ptr.is_null() {
-                let child = scope.handle_from_compressed::<Node>(child_ptr)?;
+            if let Some(child) = scope.read_field(chain_head, |node| &node.child)? {
                 scope.write_field(chain_head, |node| &node.child, None)?;
                 scope.write_field(chain_head, |node| &node.child, Some(child))?;
             }
@@ -465,7 +531,7 @@ fn snapshot_round_trip_restores_exact_compressed_offsets_and_payload() -> TestRe
         .ok_or(GcError::InvalidConfiguration("missing restored root"))?;
     assert_eq!(restored_ptr, original_ptr);
     restored_heap.mutate(|scope| -> Result<(), GcError> {
-        let object = scope.handle_from_compressed::<SnapshotPod>(restored_ptr)?;
+        let object = scope.handle_from_named_root::<SnapshotPod>("snapshotPod")?;
         assert_eq!(scope.get(object)?.alpha, 0x1122_3344_5566_7788);
         assert_eq!(scope.get(object)?.beta, 0x99aa);
         assert_eq!(scope.get(object)?.gamma, 0xbbcc);
@@ -702,6 +768,100 @@ fn minor_scavenge_during_active_satb_preserves_moving_mark_closure() -> TestResu
             scope.get(interleaved_head)?.value.load(Ordering::Acquire),
             59
         );
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn sparse_immix_cannot_overlap_live_or_free_los_extents() -> TestResult {
+    let mut heap = test_heap()?;
+    let (root, los_offset) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let object = scope.alloc(HugeObject::new(0xA5))?;
+        let offset = object
+            .compressed()
+            .offset()
+            .ok_or(GcError::InvalidConfiguration("null LOS object"))?;
+        assert_eq!(offset % CAGE_CHUNK_SIZE, 0);
+        let root = scope.root(object)?;
+        Ok((root, offset))
+    })?;
+
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        assert!(
+            scope
+                .alloc_at_sparse_offset(los_offset, MediumNode::new(1))
+                .is_err(),
+            "sparse Immix allocation at live LOS start must be rejected"
+        );
+        assert!(
+            scope
+                .alloc_at_sparse_offset(los_offset + CAGE_CHUNK_SIZE, MediumNode::new(2))
+                .is_err(),
+            "sparse Immix allocation inside live LOS extent must be rejected"
+        );
+        let object = scope.handle_from_root(&root)?;
+        assert_eq!(scope.get(object)?.data[0], 0xA5);
+        Ok(())
+    })?;
+    audit(&heap)?;
+
+    drop(root);
+    let (_remark, sweep) = heap.collect_major()?;
+    assert!(sweep.large_object_bytes_released >= CAGE_CHUNK_SIZE);
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        assert!(
+            scope
+                .alloc_at_sparse_offset(los_offset, MediumNode::new(3))
+                .is_err(),
+            "sparse Immix allocation must not claim an explicitly owned free LOS range"
+        );
+        assert!(
+            scope
+                .alloc_at_sparse_offset(los_offset + CAGE_CHUNK_SIZE, MediumNode::new(4))
+                .is_err(),
+            "sparse Immix allocation must not claim the interior of a free LOS range"
+        );
+        assert!(
+            scope
+                .alloc_at_sparse_offset(los_offset + 8, MediumNode::new(5))
+                .is_err(),
+            "malformed unaligned sparse block offsets are rejected"
+        );
+        Ok(())
+    })?;
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn whole_object_replacement_is_inside_ordered_write_barrier_transaction() -> TestResult {
+    let mut heap = test_heap()?;
+    let (owner_root, child_weak) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let child = scope.alloc(Node::new(1234))?;
+        let owner = scope.alloc(MediumNode::new(8))?;
+        let weak = scope.weak(child)?;
+        scope.mutate_cell(owner, |cell| {
+            *cell = MediumNode::with_child(9, child);
+        })?;
+        let root = scope.root(owner)?;
+        Ok((root, weak))
+    })?;
+
+    let stats = heap.collect_minor()?;
+    assert_eq!(stats.survivors_copied, 1);
+    assert!(stats.remembered_owners > 0);
+    let child_alive = heap.mutate(|mut scope| -> Result<bool, GcError> {
+        Ok(scope.upgrade_weak(child_weak)?.is_some())
+    })?;
+    assert!(child_alive);
+    heap.mutate(|scope| -> Result<(), GcError> {
+        let owner = scope.handle_from_root(&owner_root)?;
+        let child = scope
+            .read_field(owner, |node| &node.child)?
+            .ok_or(GcError::InvalidConfiguration("replacement edge missing"))?;
+        assert_eq!(scope.get(child)?.value.load(Ordering::Acquire), 1234);
         Ok(())
     })?;
     audit(&heap)?;

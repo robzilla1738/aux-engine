@@ -12,7 +12,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::cage::{CAGE_ALIGNMENT, CAGE_CHUNK_SIZE, CompressedPtr, HeapCage, align_up};
+use crate::cage::{
+    CAGE_ALIGNMENT, CAGE_CHUNK_SIZE, CageRegionKind, CompressedPtr, HeapCage, align_up,
+};
 use crate::error::GcError;
 
 /// Immix block size: 32 KiB (matches [`CAGE_CHUNK_SIZE`] for 1:1 OS `mprotect`/`madvise`).
@@ -352,7 +354,19 @@ impl ImmixSpace {
             cage.commit_range(block_cage_offset, IMMIX_BLOCK_SIZE)?;
             existing_id
         } else {
-            cage.commit_range(block_cage_offset, IMMIX_BLOCK_SIZE)?;
+            cage.reserve_region(
+                block_cage_offset,
+                IMMIX_BLOCK_SIZE,
+                CageRegionKind::ImmixBlock,
+            )?;
+            if let Err(err) = cage.commit_range(block_cage_offset, IMMIX_BLOCK_SIZE) {
+                let _rollback = cage.release_region_exact(
+                    block_cage_offset,
+                    IMMIX_BLOCK_SIZE,
+                    CageRegionKind::ImmixBlock,
+                );
+                return Err(err.into());
+            }
             let id = self.next_block_id;
             self.next_block_id = self
                 .next_block_id
@@ -394,27 +408,11 @@ impl ImmixSpace {
         size: usize,
     ) -> Result<(u32, u16, u16), GcError> {
         let block_offset = (obj_offset / IMMIX_BLOCK_SIZE) * IMMIX_BLOCK_SIZE;
-        cage.commit_range(block_offset, IMMIX_BLOCK_SIZE)?;
-        let block_id = if let Some(&id) = self.offset_to_block.get(&block_offset) {
-            id
-        } else {
-            let id = self.next_block_id;
-            self.next_block_id = self
-                .next_block_id
-                .checked_add(1)
-                .ok_or(GcError::OutOfMemory {
-                    requested_bytes: IMMIX_BLOCK_SIZE,
-                })?;
-            self.blocks.insert(id, BlockMeta::new(id, block_offset));
-            self.offset_to_block.insert(block_offset, id);
-            if block_offset >= self.next_fresh_offset
-                && block_offset + IMMIX_BLOCK_SIZE <= self.los_cursor_from_top
-            {
-                self.next_fresh_offset = block_offset + IMMIX_BLOCK_SIZE;
-            }
-            id
-        };
-
+        if obj_offset < self.base_offset || obj_offset >= self.limit_offset {
+            return Err(GcError::InvalidConfiguration(
+                "snapshot Immix object escapes old-space bounds",
+            ));
+        }
         if obj_offset < block_offset || obj_offset >= block_offset + IMMIX_BLOCK_SIZE {
             return Err(GcError::InvalidConfiguration(
                 "snapshot object offset escapes its Immix block",
@@ -438,6 +436,37 @@ impl ImmixSpace {
                 GcError::InvalidConfiguration("snapshot object end line exceeds Immix metadata")
             })?;
         let line_count = end_line.saturating_sub(start_line).max(1);
+
+        let block_id = if let Some(&id) = self.offset_to_block.get(&block_offset) {
+            cage.commit_range(block_offset, IMMIX_BLOCK_SIZE)?;
+            id
+        } else {
+            cage.reserve_region(block_offset, IMMIX_BLOCK_SIZE, CageRegionKind::ImmixBlock)?;
+            if let Err(err) = cage.commit_range(block_offset, IMMIX_BLOCK_SIZE) {
+                let _rollback = cage.release_region_exact(
+                    block_offset,
+                    IMMIX_BLOCK_SIZE,
+                    CageRegionKind::ImmixBlock,
+                );
+                return Err(err.into());
+            }
+            let id = self.next_block_id;
+            self.next_block_id = self
+                .next_block_id
+                .checked_add(1)
+                .ok_or(GcError::OutOfMemory {
+                    requested_bytes: IMMIX_BLOCK_SIZE,
+                })?;
+            self.blocks.insert(id, BlockMeta::new(id, block_offset));
+            self.offset_to_block.insert(block_offset, id);
+            if block_offset >= self.next_fresh_offset
+                && block_offset + IMMIX_BLOCK_SIZE <= self.los_cursor_from_top
+            {
+                self.next_fresh_offset = block_offset + IMMIX_BLOCK_SIZE;
+            }
+            id
+        };
+
         if let Some(meta) = self.blocks.get_mut(&block_id) {
             BlockMeta::set_lines(&mut meta.line_occupied, start_line, line_count);
             BlockMeta::set_lines(&mut meta.line_marks, start_line, line_count);
@@ -475,7 +504,16 @@ impl ImmixSpace {
                 self.large_free_blocks
                     .insert(prefix_start, remaining_prefix);
             }
+            let free_start = start_offset - remaining_prefix;
+            let free_len = remaining_prefix + committed_len;
+            if let Err(err) =
+                cage.allocate_large_from_free(free_start, free_len, start_offset, committed_len)
+            {
+                self.insert_coalesced_large_free_range(start_offset, committed_len);
+                return Err(err.into());
+            }
             if let Err(err) = cage.commit_range(start_offset, committed_len) {
+                let _rollback = cage.release_large_live(start_offset, committed_len);
                 self.insert_coalesced_large_free_range(start_offset, committed_len);
                 return Err(err.into());
             }
@@ -484,7 +522,12 @@ impl ImmixSpace {
         }
 
         let start_offset = self.find_downward_large_range(committed_len)?;
-        cage.commit_range(start_offset, committed_len)?;
+        cage.reserve_region(start_offset, committed_len, CageRegionKind::LargeObject)?;
+        if let Err(err) = cage.commit_range(start_offset, committed_len) {
+            let _rollback =
+                cage.release_region_exact(start_offset, committed_len, CageRegionKind::LargeObject);
+            return Err(err.into());
+        }
         self.los_cursor_from_top = start_offset;
         let ptr = CompressedPtr::from_offset(start_offset)?;
         Ok((ptr, start_offset, committed_len))
@@ -498,6 +541,7 @@ impl ImmixSpace {
         committed_len: usize,
     ) -> Result<(), GcError> {
         cage.decommit_range(start_offset, committed_len)?;
+        cage.release_large_live(start_offset, committed_len)?;
         self.insert_coalesced_large_free_range(start_offset, committed_len);
         Ok(())
     }
@@ -591,6 +635,7 @@ impl ImmixSpace {
                 requested_bytes: committed_len,
             });
         }
+        cage.reserve_region(start_offset, committed_len, CageRegionKind::LargeObject)?;
         cage.commit_range(start_offset, committed_len)?;
         if start_offset < self.los_cursor_from_top {
             self.los_cursor_from_top = start_offset;
@@ -873,7 +918,12 @@ impl ImmixSpace {
         }
 
         let offset = self.next_fresh_offset;
-        cage.commit_range(offset, IMMIX_BLOCK_SIZE)?;
+        cage.reserve_region(offset, IMMIX_BLOCK_SIZE, CageRegionKind::ImmixBlock)?;
+        if let Err(err) = cage.commit_range(offset, IMMIX_BLOCK_SIZE) {
+            let _rollback =
+                cage.release_region_exact(offset, IMMIX_BLOCK_SIZE, CageRegionKind::ImmixBlock);
+            return Err(err.into());
+        }
         self.next_fresh_offset = end;
 
         let id = self.next_block_id;

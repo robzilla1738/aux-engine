@@ -7,7 +7,7 @@
 //! pointer operations live here behind verified bounds, alignment, commit, and
 //! Trusted Space type-identity checks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt;
 use std::io;
@@ -62,6 +62,44 @@ const MAP_ANON: i32 = 0x0020; // MAP_ANONYMOUS
 const MAP_NORESERVE: i32 = 0x4000;
 #[cfg(target_os = "linux")]
 const MADV_RELEASE: i32 = 0x0004; // MADV_DONTNEED
+
+/// Authoritative ownership state for every reserved cage range.
+///
+/// This metadata is deliberately outside object memory. Nursery semi-spaces, Immix blocks,
+/// live large-object extents, and reusable large-object free extents are mutually exclusive
+/// ownership claims; unrepresented space is unallocated but can be claimed exactly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CageRegionKind {
+    /// Permanent low-memory null guard.
+    Guard,
+    /// Statically reserved copying nursery semi-space pair.
+    Nursery,
+    /// A 32 KiB Immix block allocation unit, including blocks whose physical pages are
+    /// currently decommitted but whose virtual allocation unit remains owned by Old Space.
+    ImmixBlock,
+    /// Live large-object extent.
+    LargeObject,
+    /// Reusable free large-object extent retained in the authoritative ownership map.
+    LargeObjectFree,
+}
+
+impl CageRegionKind {
+    pub(crate) const fn diagnostic_name(self) -> &'static str {
+        match self {
+            Self::Guard => "guard",
+            Self::Nursery => "nursery",
+            Self::ImmixBlock => "Immix block",
+            Self::LargeObject => "large object",
+            Self::LargeObjectFree => "free large-object range",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CageRegionReservation {
+    pub(crate) end: usize,
+    pub(crate) kind: CageRegionKind,
+}
 
 // SAFETY: Standard POSIX virtual-memory syscalls provided by libc/libSystem on Unix targets.
 #[allow(unsafe_code)]
@@ -305,6 +343,7 @@ impl fmt::Debug for CageMapping {
 pub struct HeapCage {
     mapping: Arc<CageMapping>,
     committed_chunks: BTreeSet<u32>,
+    reservations: BTreeMap<usize, CageRegionReservation>,
     pages_released_bytes: u64,
 }
 
@@ -337,9 +376,18 @@ impl HeapCage {
         }
 
         let mapping = Arc::new(CageMapping::reserve(reserved_size)?);
+        let mut reservations = BTreeMap::new();
+        reservations.insert(
+            0,
+            CageRegionReservation {
+                end: GUARD_PREFIX_SIZE,
+                kind: CageRegionKind::Guard,
+            },
+        );
         Ok(Self {
             mapping,
             committed_chunks: BTreeSet::new(),
+            reservations,
             pages_released_bytes: 0,
         })
     }
@@ -402,6 +450,231 @@ impl HeapCage {
         true
     }
 
+    /// Reserves `[start, start + len)` for exactly one cage-region owner, rejecting all overlap.
+    pub(crate) fn reserve_region(
+        &mut self,
+        start: usize,
+        len: usize,
+        kind: CageRegionKind,
+    ) -> Result<(), CageError> {
+        let end = self.validate_reservation_bounds(start, len)?;
+        if let Some((existing_start, existing_end, existing_kind)) =
+            self.overlapping_reservation(start, end)
+        {
+            return Err(CageError::RegionOverlap {
+                start,
+                end,
+                existing_start,
+                existing_end,
+                owner: existing_kind.diagnostic_name(),
+            });
+        }
+        self.reservations
+            .insert(start, CageRegionReservation { end, kind });
+        Ok(())
+    }
+
+    /// Removes an exactly matching reservation. Used only when a failed allocation transaction
+    /// rolls back a newly claimed range before any object bytes were published.
+    pub(crate) fn release_region_exact(
+        &mut self,
+        start: usize,
+        len: usize,
+        kind: CageRegionKind,
+    ) -> Result<(), CageError> {
+        let end = self.validate_reservation_bounds(start, len)?;
+        let matches = self
+            .reservations
+            .get(&start)
+            .is_some_and(|reservation| reservation.end == end && reservation.kind == kind);
+        if !matches {
+            return Err(CageError::RegionOwnership {
+                start,
+                len,
+                operation: "exact reservation release",
+            });
+        }
+        self.reservations.remove(&start);
+        Ok(())
+    }
+
+    /// Converts a suffix (or interior suffix-aligned portion) of a free LOS range into a live
+    /// large-object reservation, preserving any unused prefix/suffix as explicitly owned free space.
+    pub(crate) fn allocate_large_from_free(
+        &mut self,
+        free_start: usize,
+        free_len: usize,
+        object_start: usize,
+        object_len: usize,
+    ) -> Result<(), CageError> {
+        let free_end = self.validate_reservation_bounds(free_start, free_len)?;
+        let object_end = self.validate_reservation_bounds(object_start, object_len)?;
+        let exact_free = self
+            .reservations
+            .get(&free_start)
+            .is_some_and(|reservation| {
+                reservation.end == free_end && reservation.kind == CageRegionKind::LargeObjectFree
+            });
+        if !exact_free || object_start < free_start || object_end > free_end {
+            return Err(CageError::RegionOwnership {
+                start: object_start,
+                len: object_len,
+                operation: "large-object free-range allocation",
+            });
+        }
+        self.reservations.remove(&free_start);
+        if object_start > free_start {
+            self.reservations.insert(
+                free_start,
+                CageRegionReservation {
+                    end: object_start,
+                    kind: CageRegionKind::LargeObjectFree,
+                },
+            );
+        }
+        if object_end < free_end {
+            self.reservations.insert(
+                object_end,
+                CageRegionReservation {
+                    end: free_end,
+                    kind: CageRegionKind::LargeObjectFree,
+                },
+            );
+        }
+        self.reservations.insert(
+            object_start,
+            CageRegionReservation {
+                end: object_end,
+                kind: CageRegionKind::LargeObject,
+            },
+        );
+        Ok(())
+    }
+
+    /// Converts an exactly matching live large-object extent into explicitly owned free LOS space,
+    /// coalescing adjacent free extents so future sparse/LOS collisions remain impossible.
+    pub(crate) fn release_large_live(&mut self, start: usize, len: usize) -> Result<(), CageError> {
+        let end = self.validate_reservation_bounds(start, len)?;
+        let exact_live = self.reservations.get(&start).is_some_and(|reservation| {
+            reservation.end == end && reservation.kind == CageRegionKind::LargeObject
+        });
+        if !exact_live {
+            return Err(CageError::RegionOwnership {
+                start,
+                len,
+                operation: "large-object release",
+            });
+        }
+        self.reservations.remove(&start);
+        self.insert_large_free_coalesced(start, end);
+        Ok(())
+    }
+
+    /// Returns the ownership kind covering `offset`, if that byte is reserved.
+    pub(crate) fn region_kind_at(&self, offset: usize) -> Option<CageRegionKind> {
+        let (_, reservation) = self.reservations.range(..=offset).next_back()?;
+        (offset < reservation.end).then_some(reservation.kind)
+    }
+
+    /// Iterates all authoritative reservations in ascending cage-offset order.
+    pub(crate) fn reservations_iter(
+        &self,
+    ) -> impl Iterator<Item = (usize, usize, CageRegionKind)> + '_ {
+        self.reservations
+            .iter()
+            .map(|(&start, reservation)| (start, reservation.end, reservation.kind))
+    }
+
+    /// Returns the first reservation overlapping `[start, end)`.
+    pub(crate) fn overlapping_reservation(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, usize, CageRegionKind)> {
+        if start >= end {
+            return None;
+        }
+        if let Some((&existing_start, reservation)) = self.reservations.range(..end).next_back()
+            && existing_start < end
+            && reservation.end > start
+        {
+            return Some((existing_start, reservation.end, reservation.kind));
+        }
+        self.reservations
+            .range(start..end)
+            .next()
+            .map(|(&existing_start, reservation)| {
+                (existing_start, reservation.end, reservation.kind)
+            })
+    }
+
+    /// Returns true when `[start, start + len)` is contiguously covered by authoritative
+    /// reservations. Committing memory without an owning region is a type-system-level bug.
+    pub(crate) fn range_is_owned(&self, start: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        let mut cursor = start;
+        while cursor < end {
+            let Some((_, reservation)) = self.reservations.range(..=cursor).next_back() else {
+                return false;
+            };
+            if reservation.end <= cursor {
+                return false;
+            }
+            cursor = reservation.end;
+        }
+        true
+    }
+
+    fn validate_reservation_bounds(&self, start: usize, len: usize) -> Result<usize, CageError> {
+        let end = start.checked_add(len).ok_or(CageError::OutOfBounds {
+            offset: start,
+            len,
+            limit: self.mapping.reserved_len(),
+        })?;
+        if len == 0 || start < GUARD_PREFIX_SIZE && start != 0 || end > self.mapping.reserved_len()
+        {
+            return Err(CageError::OutOfBounds {
+                offset: start,
+                len,
+                limit: self.mapping.reserved_len(),
+            });
+        }
+        Ok(end)
+    }
+
+    fn insert_large_free_coalesced(&mut self, mut start: usize, mut end: usize) {
+        if let Some((&prev_start, prev)) = self.reservations.range(..start).next_back()
+            && prev.kind == CageRegionKind::LargeObjectFree
+            && prev.end == start
+        {
+            self.reservations.remove(&prev_start);
+            start = prev_start;
+        }
+        if let Some((next_start, next)) = self
+            .reservations
+            .range(end..)
+            .next()
+            .map(|(&next_start, next)| (next_start, *next))
+            && next.kind == CageRegionKind::LargeObjectFree
+            && next_start == end
+        {
+            self.reservations.remove(&next_start);
+            end = next.end;
+        }
+        self.reservations.insert(
+            start,
+            CageRegionReservation {
+                end,
+                kind: CageRegionKind::LargeObjectFree,
+            },
+        );
+    }
+
     /// Commits all 32 KiB chunks overlapping `[offset, offset + len)` via `mprotect(PROT_READ | PROT_WRITE)`.
     ///
     /// Supports sparse commits at arbitrary offsets up to 32 GiB (e.g., 8 GiB or 16 GiB) without
@@ -424,6 +697,13 @@ impl HeapCage {
         }
         if len == 0 {
             return Ok(());
+        }
+        if !self.range_is_owned(offset, len) {
+            return Err(CageError::RegionOwnership {
+                start: offset,
+                len,
+                operation: "commit",
+            });
         }
 
         let first_chunk = offset / CAGE_CHUNK_SIZE;
@@ -480,6 +760,13 @@ impl HeapCage {
         }
         if len == 0 {
             return Ok(());
+        }
+        if !self.range_is_owned(offset, len) {
+            return Err(CageError::RegionOwnership {
+                start: offset,
+                len,
+                operation: "decommit",
+            });
         }
 
         let first_chunk = offset / CAGE_CHUNK_SIZE;

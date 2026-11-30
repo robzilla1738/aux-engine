@@ -357,7 +357,7 @@ impl SatbCoordinator {
         mapping: Arc<CageMapping>,
         mark_slab: Arc<MarkSlab>,
         directory: Arc<ConcurrentCellDirectory>,
-    ) -> Self {
+    ) -> Result<Self, crate::error::GcError> {
         let shared = Arc::new(SatbShared {
             active: AtomicBool::new(false),
             pause_requested: AtomicBool::new(false),
@@ -382,9 +382,12 @@ impl SatbCoordinator {
         let worker = thread::Builder::new()
             .name("ae-gc-satb-marker".to_owned())
             .spawn(move || SatbShared::run_worker_loop(&thread_shared))
-            .ok();
+            .map_err(crate::error::GcError::WorkerSpawn)?;
 
-        Self { shared, worker }
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
     }
 
     /// Returns `true` if a concurrent SATB marking cycle is currently active.

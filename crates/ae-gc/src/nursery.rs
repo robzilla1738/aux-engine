@@ -13,9 +13,6 @@ use std::collections::BTreeSet;
 use crate::cage::{CAGE_ALIGNMENT, CAGE_CHUNK_SIZE, CompressedPtr, HeapCage, align_up};
 use crate::error::GcError;
 
-/// Granularity of the generational card table (512 bytes per card).
-pub(crate) const CARD_SHIFT: u32 = 9;
-/// Byte size covered by one generational card table entry.
 /// One semi-space inside the nursery region of the 32 GiB cage.
 #[derive(Debug, Clone)]
 pub(crate) struct SemiSpace {
@@ -102,25 +99,22 @@ impl SemiSpace {
     }
 }
 
-/// Generational card table + precise remembered object set tracking old-to-young references.
+/// Precise remembered object set tracking old-to-young references.
 #[derive(Debug, Default)]
 pub(crate) struct RememberedSet {
-    dirty_cards: BTreeSet<usize>,
     old_owners: BTreeSet<CompressedPtr>,
 }
 
 impl RememberedSet {
     pub(crate) const fn new() -> Self {
         Self {
-            dirty_cards: BTreeSet::new(),
             old_owners: BTreeSet::new(),
         }
     }
 
     /// Records an old-space object whose `GcField` was updated to point into the nursery.
     pub(crate) fn record_old_to_young(&mut self, owner: CompressedPtr) {
-        if let Some(off) = owner.offset() {
-            self.dirty_cards.insert(off >> CARD_SHIFT);
+        if owner.offset().is_some() {
             self.old_owners.insert(owner);
         }
     }
@@ -128,11 +122,6 @@ impl RememberedSet {
     /// Returns all currently remembered old-space owners.
     pub(crate) fn owners(&self) -> impl Iterator<Item = CompressedPtr> + '_ {
         self.old_owners.iter().copied()
-    }
-
-    /// Number of dirty 512-byte cards currently marked.
-    pub(crate) fn dirty_card_count(&self) -> usize {
-        self.dirty_cards.len()
     }
 
     /// Number of remembered old-space owner objects.
@@ -147,12 +136,6 @@ impl RememberedSet {
 
     /// Replaces the remembered set with a freshly rebuilt set of old owners.
     pub(crate) fn replace_owners(&mut self, new_owners: BTreeSet<CompressedPtr>) {
-        self.dirty_cards.clear();
-        for &owner in &new_owners {
-            if let Some(off) = owner.offset() {
-                self.dirty_cards.insert(off >> CARD_SHIFT);
-            }
-        }
         self.old_owners = new_owners;
     }
 }

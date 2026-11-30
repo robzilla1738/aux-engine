@@ -1,5 +1,5 @@
 //! Compile-time precise rooting (`Gc<'gc, T>`, `GcScope<'gc>`, `Root<T>`),
-//! safe [`Trace`] traversal, atomic [`GcField<T>`], and [`WriteBarrier`].
+//! safe [`Trace`] traversal and atomic [`GcField<T>`].
 //!
 //! Spec: SPEC.md §9 (Compile-Time Precise Rooting & Automatic Write Barriers).
 //!
@@ -7,6 +7,8 @@
 //! [`crate::GcHeap::mutate`] binds `'gc` universally (`for<'gc>`), so returning or holding
 //! any `Gc<'gc, T>` across a safepoint or collection is rejected by the Rust borrow checker
 //! at compile time.
+
+#![allow(unsafe_code)]
 
 use std::any::{TypeId, type_name};
 use std::collections::HashMap;
@@ -99,9 +101,17 @@ impl<'a> PointerUpdater<'a> {
 
 /// Implemented by every GC-managed object allocated inside [`crate::GcHeap`].
 ///
-/// This trait is **100% safe** so Tier 0 (`#![forbid(unsafe_code)]`) crates such as
-/// `ae-dom`, `ae-webidl`, and `ae-js-vm` can implement it directly with zero `unsafe`.
-pub trait Trace: 'static {
+/// # Safety
+///
+/// Implementations must visit **exactly every** GC-reference-bearing field in `trace` and update
+/// the same complete set in `update_pointers`. No reference may be hidden in padding, raw integer
+/// copies, side tables, or custom logic. Implementations must not mutate object state while tracing,
+/// must be deterministic for an unchanged object, and must not panic. Incorrect implementations can
+/// make reachable objects collectable or leave stale compressed forwarding addresses, so manual
+/// implementations are an explicit memory-safety proof obligation. Engine types should prefer
+/// generated/derived implementations when the binding generator exists.
+// SAFETY: implementors accept the complete-edge proof obligation documented above.
+pub unsafe trait Trace: 'static {
     /// Visits every outgoing GC reference held by `self`.
     fn trace(&self, tracer: &mut Tracer<'_>);
 
@@ -183,7 +193,7 @@ impl<T: ?Sized> fmt::Debug for Gc<'_, T> {
 ///
 /// Uses an atomic 32-bit [`CompressedPtr`] slot (`AtomicU32`) so concurrent SATB marking
 /// threads can inspect outgoing object references without data races while mutators update
-/// fields through [`WriteBarrier`] or [`crate::GcScope::write_field`].
+/// fields through [`crate::GcScope::write_field`] or transactional [`crate::GcScope::mutate_cell`].
 #[repr(transparent)]
 pub struct GcField<T: ?Sized = ()> {
     raw: AtomicU32,
@@ -252,50 +262,14 @@ impl<T: ?Sized> fmt::Debug for GcField<T> {
     }
 }
 
-impl<T: ?Sized + 'static> Trace for GcField<T> {
+// SAFETY: This implementation mirrors the complete structural GC-edge set of the type; leaf types have no edges.
+unsafe impl<T: ?Sized + 'static> Trace for GcField<T> {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         tracer.mark_field(self);
     }
 
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
         updater.update_field(self);
-    }
-}
-
-/// Write-barrier guard that automatically enforces both the SATB pre-write barrier and
-/// generational remembered-set tracking whenever an in-heap [`GcField`] is mutated.
-pub struct WriteBarrier<'a, 'gc> {
-    record_write: &'a mut dyn FnMut(CompressedPtr, CompressedPtr, CompressedPtr),
-    _brand: PhantomData<fn(&'gc ()) -> &'gc ()>,
-}
-
-impl<'a, 'gc> WriteBarrier<'a, 'gc> {
-    pub fn new(
-        record_write: &'a mut dyn FnMut(CompressedPtr, CompressedPtr, CompressedPtr),
-    ) -> Self {
-        Self {
-            record_write,
-            _brand: PhantomData,
-        }
-    }
-
-    /// Mutates `field` on `owner` to `new_val`, firing both the SATB pre-write barrier (capturing
-    /// the overwritten pointer if marking is active) and generational old-to-young barrier.
-    pub fn write<O: ?Sized, V: ?Sized>(
-        &mut self,
-        owner: Gc<'gc, O>,
-        field: &GcField<V>,
-        new_val: Option<Gc<'gc, V>>,
-    ) {
-        let new_ptr = new_val.map_or(CompressedPtr::NULL, Gc::compressed);
-        let old_ptr = field.swap_with_barrier(new_ptr);
-        (self.record_write)(owner.compressed(), old_ptr, new_ptr);
-    }
-}
-
-impl fmt::Debug for WriteBarrier<'_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WriteBarrier").finish_non_exhaustive()
     }
 }
 
@@ -491,7 +465,8 @@ impl<T: 'static> fmt::Debug for Root<T> {
 macro_rules! impl_leaf_trace {
     ($($ty:ty),* $(,)?) => {
         $(
-            impl Trace for $ty {
+            // SAFETY: This implementation mirrors the complete structural GC-edge set of the type; leaf types have no edges.
+            unsafe impl Trace for $ty {
                 fn trace(&self, _tracer: &mut Tracer<'_>) {}
                 fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
             }
@@ -520,19 +495,11 @@ impl_leaf_trace!(
     String,
     Atom,
     ExternalHandle,
+    NodeSlot,
 );
 
-impl Trace for NodeSlot {
-    fn trace(&self, _tracer: &mut Tracer<'_>) {}
-
-    fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
-
-    fn dom_node_slot(&self) -> Option<NodeSlot> {
-        Some(*self)
-    }
-}
-
-impl Trace for CompressedPtr {
+// SAFETY: A CompressedPtr edge contributes exactly itself and no other object edges.
+unsafe impl Trace for CompressedPtr {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         tracer.mark_compressed(*self);
     }
@@ -542,99 +509,35 @@ impl Trace for CompressedPtr {
     }
 }
 
-impl<T: Trace> Trace for Option<T> {
-    fn trace(&self, tracer: &mut Tracer<'_>) {
-        if let Some(inner) = self {
-            inner.trace(tracer);
-        }
-    }
-
-    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
-        if let Some(inner) = self {
-            inner.update_pointers(updater);
-        }
-    }
-
-    fn dom_node_slot(&self) -> Option<NodeSlot> {
-        self.as_ref().and_then(Trace::dom_node_slot)
-    }
-}
-
-impl<T: Trace> Trace for Vec<T> {
-    fn trace(&self, tracer: &mut Tracer<'_>) {
-        for item in self {
-            item.trace(tracer);
-        }
-    }
-
-    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
-        for item in self {
-            item.update_pointers(updater);
-        }
-    }
-}
-
-impl<T: Trace> Trace for Box<T> {
-    fn trace(&self, tracer: &mut Tracer<'_>) {
-        (**self).trace(tracer);
-    }
-
-    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
-        (**self).update_pointers(updater);
-    }
-
-    fn dom_node_slot(&self) -> Option<NodeSlot> {
-        (**self).dom_node_slot()
-    }
-}
-
-impl<T: Trace, const N: usize> Trace for [T; N] {
-    fn trace(&self, tracer: &mut Tracer<'_>) {
-        for item in self {
-            item.trace(tracer);
-        }
-    }
-
-    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
-        for item in self {
-            item.update_pointers(updater);
-        }
-    }
-}
-
-impl<A: Trace, B: Trace> Trace for (A, B) {
-    fn trace(&self, tracer: &mut Tracer<'_>) {
-        self.0.trace(tracer);
-        self.1.trace(tracer);
-    }
-
-    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
-        self.0.update_pointers(updater);
-        self.1.update_pointers(updater);
-    }
-}
-
-/// Built-in Dual-Region DOM node GC cell pairing an inline [`NodeSlot`] with GC-traced JS/DOM payload.
-///
-/// When swept by [`crate::GcHeap`], `slot` is automatically returned to the registered
-/// [`ae_base::SlotAllocator`] reclamation hook.
+/// GC cell wrapper that binds one typed DOM payload to a reusable `ae-dom` node slot.
 #[derive(Debug)]
-pub struct DomNodeCell<T: Trace> {
-    /// Generational index into pinned Struct-of-Arrays DOM structural/style/layout tables.
-    pub slot: NodeSlot,
-    /// JS-visible properties, expandos, or child GC references stored in the unified heap.
-    pub payload: T,
+pub struct DomNodeCell<T> {
+    slot: NodeSlot,
+    payload: T,
 }
 
-impl<T: Trace> DomNodeCell<T> {
-    /// Constructs a new DOM node GC cell bound to `slot`.
+impl<T> DomNodeCell<T> {
+    /// Creates a DOM cell for an allocated node slot and payload.
     #[must_use]
     pub const fn new(slot: NodeSlot, payload: T) -> Self {
         Self { slot, payload }
     }
+
+    /// Returns the reusable DOM node slot.
+    #[must_use]
+    pub const fn slot(&self) -> NodeSlot {
+        self.slot
+    }
+
+    /// Returns the typed payload.
+    #[must_use]
+    pub const fn payload(&self) -> &T {
+        &self.payload
+    }
 }
 
-impl<T: Trace> Trace for DomNodeCell<T> {
+// SAFETY: DomNodeCell contributes exactly the complete edge set of its payload; its integer slot is not a GC edge.
+unsafe impl<T: Trace> Trace for DomNodeCell<T> {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         self.payload.trace(tracer);
     }

@@ -10,7 +10,7 @@
 //! - Out-of-cage hidden-class / shape descriptor slots (`ShapeDescriptor`)
 
 use std::any::{TypeId, type_name};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -324,6 +324,7 @@ pub struct TrustedSpace {
     descriptors: Vec<TypeDescriptor>,
     type_id_to_desc: HashMap<TypeId, TypeDescriptorId>,
     cells: HashMap<CompressedPtr, CellRecord>,
+    pending_death: HashSet<CompressedPtr>,
     next_mark_slot: u32,
     free_mark_slots: Vec<u32>,
     mark_slab: Arc<MarkSlab>,
@@ -339,6 +340,7 @@ impl TrustedSpace {
             descriptors: Vec::new(),
             type_id_to_desc: HashMap::new(),
             cells: HashMap::new(),
+            pending_death: HashSet::new(),
             next_mark_slot: 0,
             free_mark_slots: Vec::new(),
             mark_slab: Arc::new(MarkSlab::new()),
@@ -486,6 +488,12 @@ impl TrustedSpace {
         dom_slot: Option<NodeSlot>,
         allocate_black_epoch: Option<u32>,
     ) -> Result<u32, GcError> {
+        if self.cells.contains_key(&ptr) {
+            return Err(GcError::DuplicateCell(ptr));
+        }
+        if self.pending_death.contains(&ptr) {
+            return Err(GcError::InvalidPointer(ptr));
+        }
         let desc = self
             .descriptors
             .get(descriptor_id.0 as usize)
@@ -532,8 +540,17 @@ impl TrustedSpace {
         old_ptr: CompressedPtr,
         new_ptr: CompressedPtr,
         new_region: CellRegion,
-    ) -> Option<CellRecord> {
-        let mut record = self.cells.remove(&old_ptr)?;
+    ) -> Result<CellRecord, GcError> {
+        if old_ptr != new_ptr && self.cells.contains_key(&new_ptr) {
+            return Err(GcError::DuplicateCell(new_ptr));
+        }
+        if self.pending_death.contains(&new_ptr) {
+            return Err(GcError::InvalidPointer(new_ptr));
+        }
+        let mut record = self
+            .cells
+            .remove(&old_ptr)
+            .ok_or(GcError::InvalidPointer(old_ptr))?;
         self.directory.remove(old_ptr);
         record.ptr = new_ptr;
         record.region = new_region;
@@ -551,7 +568,7 @@ impl TrustedSpace {
                 trace_sync,
             },
         );
-        Some(record)
+        Ok(record)
     }
 
     pub(crate) fn get_cell(&self, ptr: CompressedPtr) -> Option<&CellRecord> {
@@ -583,11 +600,25 @@ impl TrustedSpace {
         }
     }
 
+    /// Marks Final-Remark-white objects as irrevocably pending death. Even if their metadata
+    /// briefly remains visible for lazy sweep, they must never validate as capabilities again.
+    pub(crate) fn mark_pending_death(&mut self, ptrs: impl IntoIterator<Item = CompressedPtr>) {
+        self.pending_death.extend(ptrs);
+    }
+
+    /// Clears one pending-death tombstone after sweep removes its cell metadata.
+    pub(crate) fn clear_pending_death(&mut self, ptr: CompressedPtr) {
+        self.pending_death.remove(&ptr);
+    }
+
     /// Validates that `ptr` is a live cell of concrete Rust type `T`, minting a [`VerifiedCell<T>`].
     pub(crate) fn verify_live<T: 'static>(
         &self,
         ptr: CompressedPtr,
     ) -> Result<VerifiedCell<T>, GcError> {
+        if self.pending_death.contains(&ptr) {
+            return Err(GcError::InvalidPointer(ptr));
+        }
         let record = self.cells.get(&ptr).ok_or(GcError::InvalidPointer(ptr))?;
         let desc = self
             .descriptors
@@ -612,6 +643,9 @@ impl TrustedSpace {
 
     /// Validates that `ptr` is any live cell (for type-erased `Gc<'gc, ()>`).
     pub(crate) fn verify_any_live(&self, ptr: CompressedPtr) -> Result<(), GcError> {
+        if self.pending_death.contains(&ptr) {
+            return Err(GcError::InvalidPointer(ptr));
+        }
         if self.cells.contains_key(&ptr) {
             Ok(())
         } else {

@@ -14,13 +14,58 @@ use std::fmt;
 
 use ae_base::NodeSlot;
 
-use crate::cage::CompressedPtr;
+use crate::cage::{CompressedPtr, HeapCage, VerifiedCell};
 use crate::error::SnapshotError;
 use crate::rooting::Trace;
 use crate::trusted_space::{TrustedSpace, TypeDescriptorId};
 
 const SNAPSHOT_MAGIC: [u8; 8] = *b"AEGCSNAP";
 const SNAPSHOT_VERSION: u32 = 3;
+
+/// Explicit portable serialization contract for snapshot-capable GC objects.
+///
+/// Raw `repr(Rust)` object bytes are never snapshot payloads. Implementations encode only stable,
+/// self-contained logical fields and decode them into freshly owned Rust values. `GcField` payloads
+/// may be represented as their exact compressed offsets because restoration preserves the object
+/// graph's cage offsets.
+pub trait SnapshotCodec: Trace + Sized {
+    /// Encodes this object's stable logical payload.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotError::CodecError`] when the object cannot be represented in the format.
+    fn encode_snapshot(&self) -> Result<Vec<u8>, SnapshotError>;
+
+    /// Decodes a fresh, independently owned object from stable logical payload bytes.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotError::CodecError`] for malformed bytes, invalid lengths, or invalid values.
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError>;
+}
+
+pub(crate) type SnapshotEncodeFn = fn(&HeapCage, CompressedPtr) -> Result<Vec<u8>, SnapshotError>;
+pub(crate) type SnapshotInitFn =
+    fn(&mut HeapCage, CompressedPtr, &[u8]) -> Result<(), SnapshotError>;
+
+fn encode_trampoline<T: SnapshotCodec>(
+    cage: &HeapCage,
+    ptr: CompressedPtr,
+) -> Result<Vec<u8>, SnapshotError> {
+    let verified = VerifiedCell::<T>::new_verified(ptr);
+    let object = cage
+        .cell_ref(&verified)
+        .map_err(|err| SnapshotError::HeapError(err.to_string()))?;
+    object.encode_snapshot()
+}
+
+fn decode_init_trampoline<T: SnapshotCodec>(
+    cage: &mut HeapCage,
+    ptr: CompressedPtr,
+    bytes: &[u8],
+) -> Result<(), SnapshotError> {
+    let value = T::decode_snapshot(bytes)?;
+    cage.init_cell(ptr, value)
+        .map_err(|err| SnapshotError::HeapError(err.to_string()))
+}
 
 /// Collector region metadata required to reconstruct an object at its exact compressed offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +334,8 @@ struct RegisteredSnapshotType {
     size: usize,
     align: usize,
     register_fn: RegisterFn,
+    encode_fn: SnapshotEncodeFn,
+    init_fn: SnapshotInitFn,
 }
 
 impl fmt::Debug for SnapshotTypeRegistry {
@@ -320,7 +367,10 @@ impl SnapshotTypeRegistry {
     /// Note: Snapshotted types must be self-contained inside the 32 GiB cage (only POD fields,
     /// `GcField`, `NodeSlot`, `ExternalHandle`, etc. — no heap-owned Rust `String`/`Vec` pointers
     /// into process memory).
-    pub fn register_sync<T: Trace + Sync + 'static>(&mut self, stable_name: impl Into<String>) {
+    pub fn register_sync<T: SnapshotCodec + Sync + Send + 'static>(
+        &mut self,
+        stable_name: impl Into<String>,
+    ) {
         let name = stable_name.into();
         let tid = TypeId::of::<T>();
         self.by_type_id.insert(tid, name.clone());
@@ -331,12 +381,17 @@ impl SnapshotTypeRegistry {
                 size: size_of::<T>(),
                 align: align_of::<T>(),
                 register_fn: |trusted| trusted.register_sync_type::<T>(),
+                encode_fn: encode_trampoline::<T>,
+                init_fn: decode_init_trampoline::<T>,
             },
         );
     }
 
     /// Registers a thread-local (`!Sync`) self-contained GC cell type for snapshot restore.
-    pub fn register_local<T: Trace + 'static>(&mut self, stable_name: impl Into<String>) {
+    pub fn register_local<T: SnapshotCodec + Send + 'static>(
+        &mut self,
+        stable_name: impl Into<String>,
+    ) {
         let name = stable_name.into();
         let tid = TypeId::of::<T>();
         self.by_type_id.insert(tid, name.clone());
@@ -347,6 +402,8 @@ impl SnapshotTypeRegistry {
                 size: size_of::<T>(),
                 align: align_of::<T>(),
                 register_fn: |trusted| trusted.register_local_type::<T>(),
+                encode_fn: encode_trampoline::<T>,
+                init_fn: decode_init_trampoline::<T>,
             },
         );
     }
@@ -359,7 +416,7 @@ impl SnapshotTypeRegistry {
         &self,
         entry: &SnapshotTypeEntry,
         trusted: &mut TrustedSpace,
-    ) -> Result<(TypeDescriptorId, TypeId), SnapshotError> {
+    ) -> Result<(TypeDescriptorId, TypeId, SnapshotInitFn), SnapshotError> {
         let reg = self
             .by_name
             .get(&entry.name)
@@ -373,7 +430,28 @@ impl SnapshotTypeRegistry {
         }
         let desc_id =
             (reg.register_fn)(trusted).map_err(|err| SnapshotError::HeapError(err.to_string()))?;
-        Ok((desc_id, reg.type_id))
+        Ok((desc_id, reg.type_id, reg.init_fn))
+    }
+}
+
+impl SnapshotTypeRegistry {
+    pub(crate) fn encode_cell(
+        &self,
+        type_id: TypeId,
+        cage: &HeapCage,
+        ptr: CompressedPtr,
+    ) -> Result<Vec<u8>, SnapshotError> {
+        let name = self
+            .by_type_id
+            .get(&type_id)
+            .ok_or(SnapshotError::UnknownType(
+                "unregistered snapshot type".to_owned(),
+            ))?;
+        let reg = self
+            .by_name
+            .get(name)
+            .ok_or(SnapshotError::UnknownType(name.clone()))?;
+        (reg.encode_fn)(cage, ptr)
     }
 }
 

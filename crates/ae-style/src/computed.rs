@@ -1,0 +1,785 @@
+//! Computed-style representation, custom properties, `var()` substitution, and inheritance.
+//!
+//! Spec: CSS Custom Properties Level 1 §2–§3 (var substitution, cycles, guaranteed-invalid),
+//! CSS Cascade Level 4 §5–§6 (inherited/initial values), CSS Color Level 4 §5.
+
+// Typed-value computation mirrors per-property spec definition tables; dense keyword
+// matches and single-letter color channels follow spec notation directly.
+#![allow(
+    clippy::match_same_arms,
+    clippy::wildcard_enum_match_arm,
+    clippy::implicit_hasher,
+    clippy::single_char_pattern
+)]
+
+use std::collections::{HashMap, HashSet};
+
+use ae_css::color::{Rgba, parse_color_from_values};
+use ae_css::parser::{ComponentValue, trim_whitespace_slice};
+use ae_css::tokenizer::Token;
+use ae_css::values::LengthPercentage;
+
+/// Typed computed value for one property.
+///
+/// Complex values that require layout-time information (percentages in non-percentage-capable
+/// contexts, `calc()` with mixed units, attr()-driven content) remain as canonical token
+/// streams after full `var()` substitution — they are *computed* in the spec sense only when
+/// the grammar allows; otherwise they are the fully-substituted specified form the layout
+/// engine (N05) reduces during used-value computation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropertyValue {
+    /// Single keyword ident, ASCII lowercased.
+    Keyword(String),
+    /// Resolved color.
+    Color(Rgba),
+    /// Parsed `<length>`/`<length-percentage>` (calc expressions preserved inside).
+    LengthPercentage(LengthPercentage),
+    /// Single number.
+    Number(f64),
+    /// Single percentage.
+    Percentage(f64),
+    /// Fully `var()`-substituted canonical token stream for complex values.
+    Tokens(Vec<ComponentValue>),
+}
+
+impl PropertyValue {
+    /// Serializes the value back to a canonical-ish CSS string (debugging/CSSOM glue).
+    #[must_use]
+    pub fn serialize(&self) -> String {
+        match self {
+            Self::Keyword(k) => k.clone(),
+            Self::Color(c) => {
+                let [red, green, blue, alpha] = c.to_u8_rgba();
+                if alpha == 255 {
+                    format!("rgb({red}, {green}, {blue})")
+                } else {
+                    format!("rgba({red}, {green}, {blue}, {alpha})")
+                }
+            }
+            Self::Number(n) => format!("{n}"),
+            Self::Percentage(p) => format!("{p}%"),
+            Self::LengthPercentage(lp) => format!("{lp:?}"),
+            Self::Tokens(values) => ae_css::parser::serialize_component_values(values),
+        }
+    }
+}
+
+/// Whether a property inherits by default.
+///
+/// Spec: individual property definition tables (CSS Text 3/4, Fonts 4, Color 4, Lists 3,
+/// Writing Modes 4, UI 4). This is the union of all inheritable property definitions.
+#[must_use]
+pub fn is_inherited_property(name: &str) -> bool {
+    matches!(
+        name,
+        "azimuth"
+            | "border-collapse"
+            | "border-spacing"
+            | "caption-side"
+            | "caret-color"
+            | "color"
+            | "color-scheme"
+            | "cursor"
+            | "direction"
+            | "elevation"
+            | "empty-cells"
+            | "font-family"
+            | "font-size"
+            | "font-style"
+            | "font-variant"
+            | "font-weight"
+            | "font-stretch"
+            | "font-kerning"
+            | "font-feature-settings"
+            | "font-synthesis"
+            | "letter-spacing"
+            | "line-height"
+            | "list-style-image"
+            | "list-style-position"
+            | "list-style-type"
+            | "orphans"
+            | "overflow-wrap"
+            | "pitch"
+            | "pitch-range"
+            | "quotes"
+            | "richness"
+            | "speak"
+            | "speak-header"
+            | "speak-numeral"
+            | "speak-punctuation"
+            | "speech-rate"
+            | "stress"
+            | "tab-size"
+            | "text-align"
+            | "text-align-last"
+            | "text-decoration-color"
+            | "text-decoration-line"
+            | "text-decoration-style"
+            | "text-decoration-thickness"
+            | "text-emphasis-color"
+            | "text-indent"
+            | "text-justify"
+            | "text-shadow"
+            | "text-transform"
+            | "text-underline-offset"
+            | "text-underline-position"
+            | "visibility"
+            | "voice-family"
+            | "volume"
+            | "white-space"
+            | "widows"
+            | "word-break"
+            | "word-spacing"
+            | "word-wrap"
+            | "writing-mode"
+            | "fill"
+            | "stroke"
+            | "stroke-width"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "stroke-miterlimit"
+            | "stroke-dasharray"
+            | "stroke-dashoffset"
+            | "text-rendering"
+            | "hyphens"
+            | "hyphenate-character"
+            | "line-break"
+            | "ruby-align"
+            | "ruby-position"
+            | "text-combine-upright"
+            | "text-orientation"
+    ) || name.starts_with("--")
+}
+
+/// Small initial-value table for the most layout-critical properties; all others use the
+/// universal defaults documented per spec (non-inherited properties have no universal
+/// initial token, so they are simply absent and layout applies its own definitions).
+///
+/// Spec: CSS Cascade Level 4 §6.2.
+#[must_use]
+pub fn initial_value(name: &str) -> Option<PropertyValue> {
+    let keyword = match name {
+        "display" => "inline",
+        "position" => "static",
+        "float" => "none",
+        "clear" => "none",
+        "overflow-x" | "overflow-y" => "visible",
+        "visibility" => "visible",
+        "vertical-align" => "baseline",
+        "z-index" => "auto",
+        "font-style" | "font-variant" | "font-stretch" => "normal",
+        "font-weight" => "normal",
+        "line-height" => "normal",
+        "text-align" => "start",
+        "text-transform" => "none",
+        "white-space" => "normal",
+        "word-spacing" | "letter-spacing" => "normal",
+        "list-style-position" => "outside",
+        "list-style-type" => "disc",
+        "box-sizing" => "content-box",
+        "flex-direction" => "row",
+        "flex-wrap" => "nowrap",
+        "justify-content" | "align-content" | "align-items" | "justify-items" | "align-self"
+        | "justify-self" => "normal",
+        "background-color" => return Some(PropertyValue::Color(Rgba::from_u8(0, 0, 0, 0))),
+        "color" => return Some(PropertyValue::Color(Rgba::from_u8(0, 0, 0, 255))),
+        // Border/outline/text-emphasis colors have `currentcolor` as their initial value
+        // (CSS Backgrounds 3 §3.2, CSS UI 4 §4.1). The keyword is resolved against the
+        // element's computed color after the cascade pass.
+        "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "outline-color"
+        | "text-emphasis-color"
+        | "caret-color"
+        | "column-rule-color" => {
+            return Some(PropertyValue::Keyword("currentcolor".to_owned()));
+        }
+        "direction" => "ltr",
+        "unicode-bidi" => "normal",
+        "table-layout" => "auto",
+        "border-collapse" => "separate",
+        "empty-cells" => "show",
+        "caption-side" => "top",
+        "pointer-events" => "auto",
+        "resize" => "none",
+        "user-select" => "auto",
+        "transform" => "none",
+        "content" => "normal",
+        "cursor" => "auto",
+        "top" | "right" | "bottom" | "left" => "auto",
+        "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" => "auto",
+        "opacity" => return Some(PropertyValue::Number(1.0)),
+        "font-size" => return Some(PropertyValue::Keyword("medium".to_owned())),
+        _ => return None,
+    };
+    Some(PropertyValue::Keyword(keyword.to_owned()))
+}
+
+/// Computed style for one element (or pseudo-element).
+///
+/// Spec: CSS Cascade Level 4 §5 — computed values are absolute-keyword/length reduced as far
+/// as possible without layout. Custom properties compute to their substituted token stream.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ComputedStyle {
+    /// Longhand properties keyed by lowercase property name.
+    pub properties: HashMap<String, PropertyValue>,
+    /// Custom properties after substitution (inherited or registered-initial values included).
+    pub custom_properties: HashMap<String, Vec<ComponentValue>>,
+    /// Whether any `var()` reference was invalid at computed-value time for at least one
+    /// property. Exposed for diagnostics; the affected properties already fell back per spec.
+    pub had_invalid_var: bool,
+}
+
+impl ComputedStyle {
+    /// Looks up a computed longhand value.
+    #[must_use]
+    pub fn get(&self, property: &str) -> Option<&PropertyValue> {
+        self.properties.get(property)
+    }
+
+    /// Looks up a custom property's substituted token stream.
+    #[must_use]
+    pub fn custom(&self, name: &str) -> Option<&Vec<ComponentValue>> {
+        self.custom_properties.get(name)
+    }
+
+    /// Computed `color` as RGBA (used for `currentcolor` resolution).
+    #[must_use]
+    pub fn current_color(&self) -> Rgba {
+        match self.properties.get("color") {
+            Some(PropertyValue::Color(c)) => *c,
+            _ => Rgba::from_u8(0, 0, 0, 255),
+        }
+    }
+}
+
+/// Error during `var()` substitution.
+///
+/// Spec: CSS Custom Properties Level 1 §3.1 — cyclic dependencies and unresolved references
+/// without fallback make the property "invalid at computed-value time".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarError {
+    /// A custom property reference cycle was detected.
+    Cyclic,
+    /// A referenced custom property does not exist and no fallback was provided.
+    Invalid,
+}
+
+impl std::fmt::Display for VarError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cyclic => f.write_str("cyclic custom property dependency"),
+            Self::Invalid => f.write_str("invalid at computed-value time"),
+        }
+    }
+}
+
+impl std::error::Error for VarError {}
+
+/// Maximum `var()` nesting. Each [`substitute_inner`] frame counts once, so a plain chain
+/// of a few hundred custom properties still resolves. CSS Custom Properties Level 1 §3.3.
+const MAX_SUBSTITUTION_DEPTH: u32 = 512;
+
+/// Maximum substituted component values for one `var()` walk. Stops exponential expansion
+/// without rejecting ordinary declarations. CSS Custom Properties Level 1 §3.3.
+const MAX_SUBSTITUTION_TOKENS: u32 = 65_536;
+
+struct SubstState<'a> {
+    custom: &'a HashMap<String, Vec<ComponentValue>>,
+    visiting: HashSet<String>,
+    memo: HashMap<String, Vec<ComponentValue>>,
+    depth: u32,
+    tokens: u32,
+}
+
+/// Custom properties that participate in a dependency cycle, including cycles that exist
+/// only through a fallback.
+///
+/// Spec: CSS Custom Properties Level 1 §2.3 — every well-formed `var()` reference is an
+/// edge. A back edge marks only the properties on the cycle, not properties that merely
+/// depend on a cyclic one. Those cyclic properties stay invalid for the whole substitution.
+#[must_use]
+pub fn cyclic_custom_properties(own: &HashMap<String, Vec<ComponentValue>>) -> HashSet<String> {
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, tokens) in own {
+        let mut refs = Vec::new();
+        collect_var_edges(tokens, own, &mut refs);
+        edges.insert(name.as_str(), refs);
+    }
+    let mut color: HashMap<&str, u8> = HashMap::new();
+    let mut stack = Vec::new();
+    let mut cyclic = HashSet::new();
+    for name in own.keys() {
+        if color.get(name.as_str()).copied().unwrap_or(0) == 0 {
+            walk_custom_cycles(name.as_str(), &edges, &mut color, &mut stack, &mut cyclic);
+        }
+    }
+    cyclic
+}
+
+fn collect_var_edges<'a>(
+    values: &'a [ComponentValue],
+    own: &'a HashMap<String, Vec<ComponentValue>>,
+    edges: &mut Vec<&'a str>,
+) {
+    for value in values {
+        match value {
+            ComponentValue::Function { name, value: args } if name.eq_ignore_ascii_case("var") => {
+                if let Ok((prop, _)) = split_var_invocation(args)
+                    && own.contains_key(prop)
+                {
+                    edges.push(prop);
+                }
+                collect_var_edges(args, own, edges);
+            }
+            ComponentValue::Function { value: args, .. }
+            | ComponentValue::SimpleBlock { value: args, .. } => {
+                collect_var_edges(args, own, edges);
+            }
+            ComponentValue::PreservedToken(_) => {}
+        }
+    }
+}
+
+fn walk_custom_cycles<'a>(
+    name: &'a str,
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+    color: &mut HashMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+    cyclic: &mut HashSet<String>,
+) {
+    color.insert(name, 1);
+    stack.push(name);
+    if let Some(nexts) = edges.get(name) {
+        for next in nexts {
+            match color.get(next).copied().unwrap_or(0) {
+                1 => mark_cycle_from(next, stack, cyclic),
+                0 => walk_custom_cycles(next, edges, color, stack, cyclic),
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    color.insert(name, 2);
+}
+
+fn mark_cycle_from(target: &str, stack: &[&str], cyclic: &mut HashSet<String>) {
+    let Some(start) = stack.iter().position(|item| *item == target) else {
+        return;
+    };
+    for item in &stack[start..] {
+        cyclic.insert((*item).to_owned());
+    }
+}
+
+/// Whether every `var()` in `values` has a single custom-property name and an optional
+/// fallback. An ill-formed `var()` does not resolve its name.
+///
+/// Spec: CSS Custom Properties Level 1 §3.
+#[must_use]
+pub fn var_functions_are_well_formed(values: &[ComponentValue]) -> bool {
+    values.iter().all(value_vars_well_formed)
+}
+
+fn value_vars_well_formed(value: &ComponentValue) -> bool {
+    match value {
+        ComponentValue::Function { name, value: args } if name.eq_ignore_ascii_case("var") => {
+            split_var_invocation(args).is_ok() && args.iter().all(value_vars_well_formed)
+        }
+        ComponentValue::Function { value: args, .. }
+        | ComponentValue::SimpleBlock { value: args, .. } => {
+            args.iter().all(value_vars_well_formed)
+        }
+        ComponentValue::PreservedToken(_) => true,
+    }
+}
+
+/// Splits `var()` arguments into the custom name and the fallback after the first comma.
+///
+/// The first argument must be exactly one `<custom-property-name>`. Whitespace is allowed.
+/// The fallback may be an empty token stream (`var(--missing,)`).
+fn split_var_invocation(
+    args: &[ComponentValue],
+) -> Result<(&str, Option<&[ComponentValue]>), VarError> {
+    let mut name: Option<&str> = None;
+    for (index, value) in args.iter().enumerate() {
+        match value {
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            ComponentValue::PreservedToken(Token::Comma) => {
+                let name = name.ok_or(VarError::Invalid)?;
+                if !name.starts_with("--") {
+                    return Err(VarError::Invalid);
+                }
+                return Ok((name, Some(&args[index + 1..])));
+            }
+            ComponentValue::PreservedToken(Token::Ident(ident)) if name.is_none() => {
+                name = Some(ident.as_str());
+            }
+            _ => return Err(VarError::Invalid),
+        }
+    }
+    let name = name.ok_or(VarError::Invalid)?;
+    if name.starts_with("--") {
+        Ok((name, None))
+    } else {
+        Err(VarError::Invalid)
+    }
+}
+
+/// Substitutes `var()` references in a token stream against the element's computed custom
+/// properties, detecting cycles.
+///
+/// Spec: CSS Custom Properties Level 1 §3.1 — substitution is recursive; fallback is used
+/// when the referenced property is invalid or missing; any cycle invalidates every
+/// participating property. Each existing custom property is substituted once. Output longer
+/// than [`MAX_SUBSTITUTION_TOKENS`] or deeper than [`MAX_SUBSTITUTION_DEPTH`] is invalid at
+/// computed-value time (§3.3) so fallbacks apply.
+///
+/// # Errors
+/// Returns [`VarError::Cyclic`] for dependency cycles and [`VarError::Invalid`] when a
+/// referenced property is absent with no fallback, or when the walk exceeds its bounds.
+pub fn substitute_var(
+    values: &[ComponentValue],
+    custom_properties: &HashMap<String, Vec<ComponentValue>>,
+) -> Result<Vec<ComponentValue>, VarError> {
+    let mut state = SubstState {
+        custom: custom_properties,
+        visiting: HashSet::new(),
+        memo: HashMap::new(),
+        depth: 0,
+        tokens: 0,
+    };
+    let (out, _) = substitute_inner(values, &mut state)?;
+    Ok(out)
+}
+
+fn substitute_inner(
+    values: &[ComponentValue],
+    state: &mut SubstState<'_>,
+) -> Result<(Vec<ComponentValue>, bool), VarError> {
+    if state.depth >= MAX_SUBSTITUTION_DEPTH {
+        return Err(VarError::Invalid);
+    }
+    state.depth += 1;
+    let result = substitute_walk(values, state);
+    state.depth -= 1;
+    result
+}
+
+fn substitute_walk(
+    values: &[ComponentValue],
+    state: &mut SubstState<'_>,
+) -> Result<(Vec<ComponentValue>, bool), VarError> {
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        match value {
+            ComponentValue::Function { name, value: args } if name.eq_ignore_ascii_case("var") => {
+                let (substituted, already_counted) = resolve_var(args, state)?;
+                if !already_counted {
+                    charge(state, component_count(&substituted))?;
+                }
+                out.extend(substituted);
+            }
+            ComponentValue::Function { name, value: inner } => {
+                let (inner, already_counted) = substitute_inner(inner, state)?;
+                if !already_counted {
+                    charge(state, component_count(&inner))?;
+                }
+                charge(state, 1)?;
+                out.push(ComponentValue::Function {
+                    name: name.clone(),
+                    value: inner,
+                });
+            }
+            ComponentValue::SimpleBlock { kind, value: inner } => {
+                let (inner, already_counted) = substitute_inner(inner, state)?;
+                if !already_counted {
+                    charge(state, component_count(&inner))?;
+                }
+                charge(state, 1)?;
+                out.push(ComponentValue::SimpleBlock {
+                    kind: *kind,
+                    value: inner,
+                });
+            }
+            ComponentValue::PreservedToken(_) => {
+                charge(state, 1)?;
+                out.push(value.clone());
+            }
+        }
+    }
+    Ok((out, true))
+}
+
+fn charge(state: &mut SubstState<'_>, count: u32) -> Result<(), VarError> {
+    state.tokens = state.tokens.saturating_add(count);
+    if state.tokens > MAX_SUBSTITUTION_TOKENS {
+        Err(VarError::Invalid)
+    } else {
+        Ok(())
+    }
+}
+
+fn component_count(values: &[ComponentValue]) -> u32 {
+    let mut count = 0_u32;
+    for value in values {
+        count = count.saturating_add(1);
+        if let ComponentValue::Function { value: inner, .. }
+        | ComponentValue::SimpleBlock { value: inner, .. } = value
+        {
+            count = count.saturating_add(component_count(inner));
+        }
+    }
+    count
+}
+
+fn resolve_var(
+    args: &[ComponentValue],
+    state: &mut SubstState<'_>,
+) -> Result<(Vec<ComponentValue>, bool), VarError> {
+    let (name, fallback) = split_var_invocation(args)?;
+    if let Some(cached) = state.memo.get(name) {
+        return Ok((cached.clone(), false));
+    }
+    let Some(tokens) = state.custom.get(name).cloned() else {
+        return substitute_fallback(fallback, state);
+    };
+    if !state.visiting.insert(name.to_owned()) {
+        return Err(VarError::Cyclic);
+    }
+    let saved_tokens = state.tokens;
+    let expanded = substitute_inner(&tokens, state);
+    state.visiting.remove(name);
+    match expanded {
+        Ok((value, _)) => {
+            state.memo.insert(name.to_owned(), value.clone());
+            Ok((value, true))
+        }
+        Err(VarError::Invalid) => {
+            state.tokens = saved_tokens;
+            substitute_fallback(fallback, state)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn substitute_fallback(
+    fallback: Option<&[ComponentValue]>,
+    state: &mut SubstState<'_>,
+) -> Result<(Vec<ComponentValue>, bool), VarError> {
+    let Some(fallback) = fallback else {
+        return Err(VarError::Invalid);
+    };
+    let (value, _) = substitute_inner(fallback, state)?;
+    Ok((value, true))
+}
+
+/// Resolves a single post-substitution token stream into a typed computed value.
+///
+/// Spec: CSS Cascade Level 4 §5 and individual property grammars.
+#[must_use]
+pub fn compute_value(name: &str, values: &[ComponentValue]) -> PropertyValue {
+    let trimmed = trim_whitespace_slice(values);
+    if trimmed.len() == 1 {
+        match &trimmed[0] {
+            ComponentValue::PreservedToken(Token::Ident(ident)) => {
+                // Spec: CSS Color Level 4 §4.4 — preserve `currentcolor` so the resolver
+                // treats `color: currentcolor` as `inherit` and resolves other properties
+                // against the element's final computed `color` in Pass 4.
+                if ident.eq_ignore_ascii_case("currentcolor") {
+                    return PropertyValue::Keyword("currentcolor".to_owned());
+                }
+                if is_color_property(name)
+                    && let Ok(color) = parse_color_from_values(trimmed)
+                {
+                    return PropertyValue::Color(color.resolve(Rgba::from_u8(0, 0, 0, 255), false));
+                }
+                return PropertyValue::Keyword(ident.to_ascii_lowercase());
+            }
+            ComponentValue::PreservedToken(Token::Number { value, .. }) => {
+                return PropertyValue::Number(*value);
+            }
+            ComponentValue::PreservedToken(Token::Percentage { value, .. }) => {
+                return PropertyValue::Percentage(*value);
+            }
+            _ => {}
+        }
+    }
+    if is_color_property(name)
+        && let Ok(color) = parse_color_from_values(trimmed)
+    {
+        return PropertyValue::Color(color.resolve(Rgba::from_u8(0, 0, 0, 255), false));
+    }
+    if is_length_property(name)
+        && let Ok(lp) = LengthPercentage::parse(trimmed)
+    {
+        return PropertyValue::LengthPercentage(lp);
+    }
+    PropertyValue::Tokens(trimmed.to_vec())
+}
+
+fn is_color_property(name: &str) -> bool {
+    matches!(
+        name,
+        "color"
+            | "background-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "outline-color"
+            | "text-decoration-color"
+            | "text-emphasis-color"
+            | "caret-color"
+            | "fill"
+            | "stroke"
+            | "column-rule-color"
+            | "flood-color"
+            | "lighting-color"
+            | "stop-color"
+    )
+}
+
+fn is_length_property(name: &str) -> bool {
+    matches!(
+        name,
+        "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "font-size"
+            | "line-height"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-indent"
+            | "row-gap"
+            | "column-gap"
+            | "perspective"
+            | "outline-width"
+            | "border-spacing"
+            | "flex-basis"
+            | "stroke-width"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ae_css::parser::parse_component_values_str;
+
+    #[test]
+    fn var_substitution_is_recursive_with_fallback() {
+        let mut props = HashMap::new();
+        props.insert("--a".to_owned(), parse_component_values_str("var(--b)"));
+        props.insert("--b".to_owned(), parse_component_values_str("red"));
+        let out = substitute_var(&parse_component_values_str("var(--a)"), &props);
+        assert!(out.is_ok());
+        if let Ok(out) = out {
+            assert!(out.iter().any(
+                |v| matches!(v, ComponentValue::PreservedToken(Token::Ident(i)) if i == "red")
+            ));
+        }
+        let missing = substitute_var(&parse_component_values_str("var(--missing, 12px)"), &props);
+        assert!(missing.is_ok());
+        let invalid = substitute_var(&parse_component_values_str("var(--missing)"), &props);
+        assert_eq!(invalid, Err(VarError::Invalid));
+    }
+
+    #[test]
+    fn var_cycles_are_detected() {
+        let mut props = HashMap::new();
+        props.insert("--x".to_owned(), parse_component_values_str("var(--y)"));
+        props.insert("--y".to_owned(), parse_component_values_str("var(--x)"));
+        assert_eq!(
+            substitute_var(&parse_component_values_str("var(--x)"), &props),
+            Err(VarError::Cyclic)
+        );
+    }
+
+    #[test]
+    fn substitution_bounds_stop_exponential_expansion() {
+        // CSS Custom Properties §3.3: each dependency is expanded once, and the output
+        // budget rejects a doubling chain without rejecting an ordinary reference.
+        let mut props = HashMap::new();
+        props.insert("--0".to_owned(), parse_component_values_str("x"));
+        for index in 1..=20 {
+            let previous = index - 1;
+            props.insert(
+                format!("--{index}"),
+                parse_component_values_str(&format!("var(--{previous}) var(--{previous})")),
+            );
+        }
+        assert_eq!(
+            substitute_var(&parse_component_values_str("var(--20)"), &props),
+            Err(VarError::Invalid)
+        );
+        assert!(substitute_var(&parse_component_values_str("var(--0)"), &props).is_ok());
+
+        let mut chain = HashMap::new();
+        chain.insert("--0".to_owned(), parse_component_values_str("ok"));
+        for index in 1..=20 {
+            let previous = index - 1;
+            chain.insert(
+                format!("--{index}"),
+                parse_component_values_str(&format!("var(--{previous})")),
+            );
+        }
+        assert!(substitute_var(&parse_component_values_str("var(--20)"), &chain).is_ok());
+    }
+
+    #[test]
+    fn empty_var_fallback_is_valid_and_junk_does_not_resolve() {
+        let mut props = HashMap::new();
+        props.insert("--x".to_owned(), parse_component_values_str("red"));
+        assert_eq!(
+            substitute_var(&parse_component_values_str("var(--missing,)"), &props),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            substitute_var(&parse_component_values_str("var(--x junk)"), &props),
+            Err(VarError::Invalid)
+        );
+        let mut own = HashMap::new();
+        own.insert(
+            "--a".to_owned(),
+            parse_component_values_str("var(--a, red)"),
+        );
+        own.insert(
+            "--c".to_owned(),
+            parse_component_values_str("var(--a, green)"),
+        );
+        let cyclic = cyclic_custom_properties(&own);
+        assert!(cyclic.contains("--a"));
+        assert!(!cyclic.contains("--c"));
+    }
+
+    #[test]
+    fn color_and_length_properties_typed() {
+        let color = compute_value("color", &parse_component_values_str("oklch(0.5 0.1 200)"));
+        assert!(matches!(color, PropertyValue::Color(_)));
+        let len = compute_value("margin-top", &parse_component_values_str("12px"));
+        assert!(matches!(len, PropertyValue::LengthPercentage(_)));
+        let kw = compute_value("display", &parse_component_values_str("GRID"));
+        assert_eq!(kw, PropertyValue::Keyword("grid".to_owned()));
+    }
+}

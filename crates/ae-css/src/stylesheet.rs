@@ -1,0 +1,1659 @@
+//! Immutable stylesheet object model: at-rules, cascade layers, conditional groups,
+//! `@scope`, CSS Nesting flattening, keyframes, font faces, registered properties, and
+//! content-addressed sharing.
+//!
+//! Spec: CSS Syntax Level 3 §5, CSS Cascade Level 5 §2 and §6.4, CSS Cascade Level 6 §3.5,
+//! CSS Conditional Rules Level 3/5, CSS Containment Level 3 §4.4, CSS Nesting Level 1 §3–§5,
+//! CSS Animations Level 1 §4, CSS Fonts Level 4 §4, and CSS Properties and Values API §2.
+
+// At-rule building is one long dispatch over spec-defined rule kinds; the spec
+// traceability is clearer in a single table than scattered helper functions.
+#![allow(clippy::too_many_lines, clippy::assigning_clones)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::conditional::{
+    ContainerQuery, SupportsCondition, parse_container_query, parse_supports_condition,
+};
+use crate::media::{MediaQueryList, parse_media_query_list};
+use crate::parser::{
+    ComponentValue, RawAtRule, RawDeclaration, RawQualifiedRule, RawRule, StyleBlockItem,
+    parse_declaration_list_from_values, parse_rules_from_values, parse_style_block_contents,
+    serialize_component_values, split_top_level_commas, trim_whitespace_slice,
+};
+use crate::selector::{
+    Combinator, SelectorList, SelectorParseOptions, nest_selector_implicitly,
+    parse_complex_selector, parse_selector_list, substitute_nesting_selector,
+};
+use crate::tokenizer::Token;
+
+/// Stable SHA-256 content address for an immutable stylesheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StylesheetHash(pub [u8; 32]);
+
+/// Diagnostic preserved instead of silently dropping a CSS construct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StylesheetDiagnostic {
+    /// Human-readable spec-oriented diagnostic.
+    pub message: String,
+    /// At-rule or selector context when known.
+    pub context: String,
+}
+
+/// Dotted cascade-layer name (`base.theme`).
+pub type LayerName = Vec<String>;
+
+/// One segment of a cascade-layer path. Dotted names (`a.b`) and nested `@layer` blocks both
+/// decompose into multiple segments; tree ordering semantics are defined over these segments.
+///
+/// Spec: CSS Cascade Level 5 §6.4.2 (layer naming and nesting).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LayerSegment {
+    /// One name component of a named layer.
+    Named(String),
+    /// Anonymous layer identity, unique per block/import within one stylesheet.
+    Anonymous(u32),
+}
+
+/// Full path of nested layer segments from the outermost layer inward.
+pub type LayerPath = Vec<LayerSegment>;
+
+/// Layer ordering entry recording the first declaration of one layer path within this
+/// stylesheet. The resolver merges entries across document stylesheets in order to build the
+/// global layer tree ordering required by CSS Cascade Level 5 §6.4.3.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerOrderEntry {
+    /// Full nested path of the declared layer.
+    pub path: LayerPath,
+    /// Monotonic order of first appearance within this stylesheet.
+    pub order: u32,
+    /// Conditions (`@media`/`@supports`/etc.) wrapping the first declaration of this layer.
+    /// CSS Cascade 5 §11.3: a layer order position is only established when its first
+    /// declaring rule is in a conditionally-active context; a globally-false `@media` does
+    /// not claim the early position for the layer.
+    pub conditions: Vec<RuleCondition>,
+}
+
+/// Conditional wrapper attached to a flattened style rule.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuleCondition {
+    /// `@media`.
+    Media(MediaQueryList),
+    /// `@supports`.
+    Supports(SupportsCondition),
+    /// `@container`.
+    Container(ContainerQuery),
+    /// `@starting-style`.
+    StartingStyle,
+}
+
+/// `@scope` boundary selectors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeSpec {
+    /// Optional scoping-root selector list (`None` means owner-node parent/root per Cascade 6 §3.5.4).
+    pub root: Option<SelectorList>,
+    /// Optional scoping-limit selector list.
+    pub limit: Option<SelectorList>,
+}
+
+/// Flattened immutable style rule consumed by the matcher/cascade.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledStyleRule {
+    /// Selector list after CSS Nesting desugaring.
+    pub selectors: SelectorList,
+    /// Original selector prelude serialization for diagnostics/CSSOM text.
+    pub selector_text: String,
+    /// Declarations in this declaration run.
+    pub declarations: Vec<RawDeclaration>,
+    /// Nested layer path enclosing this rule; empty means unlayered (the implicit final
+    /// outer layer of Cascade 5 §6.4.3). Tree positional ordering is computed by the resolver
+    /// because layer ordering is global across all document stylesheets.
+    pub layer_path: LayerPath,
+    /// Nested scopes, outermost first.
+    pub scopes: Vec<ScopeSpec>,
+    /// Conditional group wrappers, outermost first.
+    pub conditions: Vec<RuleCondition>,
+    /// Document order after nested-rule expansion.
+    pub source_order: u32,
+}
+
+/// Parsed style rule retaining nested structure for inspection/CSSOM.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleRule {
+    /// Parsed selectors.
+    pub selectors: SelectorList,
+    /// Original selector text.
+    pub selector_text: String,
+    /// Mixed declarations and nested rules in source order.
+    pub contents: Vec<StyleRuleContent>,
+}
+
+/// Nested style-rule content.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StyleRuleContent {
+    /// One declaration.
+    Declaration(RawDeclaration),
+    /// Nested rule.
+    Rule(CssRule),
+}
+
+/// `@import` descriptor. Network loading is deliberately external to this immutable parse tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportRule {
+    /// Import URL string.
+    pub url: String,
+    /// Optional named layer.
+    pub layer: Option<LayerName>,
+    /// Whether the anonymous `layer` keyword was used.
+    pub anonymous_layer: bool,
+    /// Raw complete prelude preserved exactly as component values.
+    pub prelude: Vec<ComponentValue>,
+    /// Best-effort media query list parsed from trailing media conditions.
+    pub media: MediaQueryList,
+}
+
+/// `@namespace` rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceRule {
+    /// Optional prefix (`None` is default namespace).
+    pub prefix: Option<String>,
+    /// Namespace URL.
+    pub url: String,
+}
+
+/// `@font-face` rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFaceRule {
+    /// Raw descriptors.
+    pub descriptors: Vec<RawDeclaration>,
+}
+
+/// Registered custom property (`@property`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyRule {
+    /// Custom property name including `--`.
+    pub name: String,
+    /// Syntax descriptor string (`*` when omitted).
+    pub syntax: String,
+    /// Whether the property inherits.
+    pub inherits: bool,
+    /// Optional initial value token stream.
+    pub initial_value: Option<Vec<ComponentValue>>,
+    /// Conditional group wrappers (`@media`/`@supports`/etc.) gating this registration.
+    pub conditions: Vec<RuleCondition>,
+}
+
+/// One keyframe selector block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframeBlock {
+    /// Offsets in the range `0.0..=1.0` after `from`/`to` conversion.
+    pub offsets: Vec<f64>,
+    /// Declarations.
+    pub declarations: Vec<RawDeclaration>,
+}
+
+/// `@keyframes` rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframesRule {
+    /// Keyframes name.
+    pub name: String,
+    /// Keyframe blocks.
+    pub keyframes: Vec<KeyframeBlock>,
+}
+
+/// Explicitly preserved unknown/unsupported at-rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownAtRule {
+    /// At-rule name.
+    pub name: String,
+    /// Prelude.
+    pub prelude: Vec<ComponentValue>,
+    /// Optional block.
+    pub block: Option<Vec<ComponentValue>>,
+}
+
+/// CSSOM-like hierarchical rule representation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CssRule {
+    /// Style rule.
+    Style(StyleRule),
+    /// Declarations implicitly wrapped by CSS Nesting §5.
+    NestedDeclarations(Vec<RawDeclaration>),
+    /// `@import`.
+    Import(ImportRule),
+    /// `@namespace`.
+    Namespace(NamespaceRule),
+    /// `@layer` statement.
+    LayerStatement(Vec<LayerName>),
+    /// `@layer` block.
+    LayerBlock {
+        /// `None` means anonymous layer.
+        name: Option<LayerName>,
+        /// Child rules.
+        rules: Vec<CssRule>,
+    },
+    /// `@media`.
+    Media {
+        /// Media query list.
+        query: MediaQueryList,
+        /// Children.
+        rules: Vec<CssRule>,
+    },
+    /// `@supports`.
+    Supports {
+        /// Supports condition.
+        condition: SupportsCondition,
+        /// Children.
+        rules: Vec<CssRule>,
+    },
+    /// `@container`.
+    Container {
+        /// Container query.
+        query: ContainerQuery,
+        /// Children.
+        rules: Vec<CssRule>,
+    },
+    /// `@scope`.
+    Scope {
+        /// Scope boundaries.
+        scope: ScopeSpec,
+        /// Children.
+        rules: Vec<CssRule>,
+    },
+    /// `@starting-style`.
+    StartingStyle(Vec<CssRule>),
+    /// `@font-face`.
+    FontFace(FontFaceRule),
+    /// `@property`.
+    Property(PropertyRule),
+    /// `@keyframes` including standard vendor aliases.
+    Keyframes(KeyframesRule),
+    /// Unknown at-rule, retained rather than silently discarded.
+    Unknown(UnknownAtRule),
+}
+
+/// Immutable parsed stylesheet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stylesheet {
+    /// Hierarchical rule representation.
+    pub rules: Vec<CssRule>,
+    /// Flattened nested style rules in exact cascade document order.
+    pub style_rules: Vec<CompiledStyleRule>,
+    /// Imports in source order.
+    pub imports: Vec<ImportRule>,
+    /// Namespace prefix mappings; empty prefix key is default.
+    pub namespaces: HashMap<String, String>,
+    /// Font faces.
+    pub font_faces: Vec<FontFaceRule>,
+    /// Registered properties by exact `--name` (last parsed declaration per name).
+    pub properties: HashMap<String, PropertyRule>,
+    /// All `@property` rules in source order, retaining conditional gating for dynamic evaluation.
+    pub property_rules: Vec<PropertyRule>,
+    /// Keyframes by lowercase name.
+    pub keyframes: HashMap<String, KeyframesRule>,
+    /// Explicit layer order entries.
+    pub layer_order: Vec<LayerOrderEntry>,
+    /// Non-fatal parse/semantic diagnostics.
+    pub diagnostics: Vec<StylesheetDiagnostic>,
+    /// SHA-256 content address over original source text.
+    pub hash: StylesheetHash,
+    /// Source byte length.
+    pub source_len: usize,
+}
+
+impl Stylesheet {
+    /// Parses an immutable stylesheet.
+    ///
+    /// Spec: CSS Syntax Level 3 §5.3.3 and CSS Nesting Level 1 §3–§5.
+    #[must_use]
+    pub fn parse(input: &str) -> Arc<Self> {
+        let hash = crate::sha256::digest(input.as_bytes());
+        let (raw_rules, depth_capped) = crate::parser::parse_stylesheet_rules_with_meta(input);
+        let mut builder = StylesheetBuilder::default();
+        if depth_capped {
+            builder.diagnostic(
+                "component-value nesting exceeded the deterministic depth budget; deep subtrees recovered as flat tokens",
+                format!("budget {}", crate::parser::MAX_NESTING_DEPTH),
+            );
+        }
+        let rules = builder.build_rule_list(&raw_rules, None, &BuildContext::default());
+        // CSS Namespaces Level 1 §2.1: a selector using a namespace prefix never declared
+        // through `@namespace` is invalid, and the entire style rule must be dropped — the
+        // same error recovery a conforming parser applies at parse time.
+        validate_namespace_prefixes(&mut builder);
+        Arc::new(Self {
+            rules,
+            style_rules: builder.style_rules,
+            imports: builder.imports,
+            namespaces: builder.namespaces,
+            font_faces: builder.font_faces,
+            properties: builder.properties,
+            property_rules: builder.property_rules,
+            keyframes: builder.keyframes,
+            layer_order: builder.layer_entries,
+            diagnostics: builder.diagnostics,
+            hash: StylesheetHash(hash),
+            source_len: input.len(),
+        })
+    }
+}
+
+/// Content-addressed stylesheet cache sharing immutable arcs across documents/processes.
+#[derive(Debug, Default)]
+pub struct StylesheetCache {
+    by_hash: HashMap<StylesheetHash, Arc<Stylesheet>>,
+}
+
+impl StylesheetCache {
+    /// Returns a shared stylesheet, parsing it if this exact byte content has not been seen.
+    #[must_use]
+    pub fn get_or_parse(&mut self, input: &str) -> Arc<Stylesheet> {
+        let key = StylesheetHash(crate::sha256::digest(input.as_bytes()));
+        if let Some(existing) = self.by_hash.get(&key) {
+            return Arc::clone(existing);
+        }
+        let sheet = Stylesheet::parse(input);
+        self.by_hash.insert(key, Arc::clone(&sheet));
+        sheet
+    }
+
+    /// Number of cached unique stylesheets.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_hash.len()
+    }
+
+    /// Whether the cache is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_hash.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct BuildContext {
+    layer_path: LayerPath,
+    conditions: Vec<RuleCondition>,
+    scopes: Vec<ScopeSpec>,
+    depth: u32,
+}
+
+#[derive(Debug, Default)]
+struct StylesheetBuilder {
+    style_rules: Vec<CompiledStyleRule>,
+    imports: Vec<ImportRule>,
+    namespaces: HashMap<String, String>,
+    font_faces: Vec<FontFaceRule>,
+    properties: HashMap<String, PropertyRule>,
+    property_rules: Vec<PropertyRule>,
+    keyframes: HashMap<String, KeyframesRule>,
+    layer_entries: Vec<LayerOrderEntry>,
+    diagnostics: Vec<StylesheetDiagnostic>,
+    next_order: u32,
+    next_anonymous_layer: u32,
+}
+
+impl StylesheetBuilder {
+    fn diagnostic(&mut self, message: impl Into<String>, context: impl Into<String>) {
+        self.diagnostics.push(StylesheetDiagnostic {
+            message: message.into(),
+            context: context.into(),
+        });
+    }
+
+    fn order(&mut self) -> u32 {
+        let out = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        out
+    }
+
+    /// Records a layer path and every implicit parent prefix in outermost-first source order,
+    /// attaching the active conditional wrapper chain.
+    ///
+    /// Spec: CSS Cascade Level 5 §6.4.2 & §11.3 — a layer's position is established by its
+    /// first *active* declaration. Earlier conditional declarations must NOT deduplicate later
+    /// unconditional or differently-conditioned occurrences because the earlier condition may
+    /// evaluate false at style resolution time; only an earlier unconditional entry is
+    /// guaranteed active.
+    fn intern_layer_path(&mut self, path: &LayerPath, conditions: &[RuleCondition]) {
+        for depth in 1..=path.len() {
+            let prefix: LayerPath = path[..depth].to_vec();
+            if self
+                .layer_entries
+                .iter()
+                .any(|entry| entry.path == prefix && entry.conditions.is_empty())
+            {
+                continue;
+            }
+            let order = u32::try_from(self.layer_entries.len()).unwrap_or(u32::MAX);
+            self.layer_entries.push(LayerOrderEntry {
+                path: prefix,
+                order,
+                conditions: conditions.to_vec(),
+            });
+        }
+    }
+
+    fn build_rule_list(
+        &mut self,
+        raw_rules: &[RawRule],
+        parent: Option<&SelectorList>,
+        context: &BuildContext,
+    ) -> Vec<CssRule> {
+        let mut out = Vec::new();
+        for raw in raw_rules {
+            if let Some(rule) = self.build_rule(raw, parent, context) {
+                out.push(rule);
+            }
+        }
+        out
+    }
+
+    fn build_nested_block(
+        &mut self,
+        values: &[ComponentValue],
+        parent: Option<&SelectorList>,
+        context: &BuildContext,
+    ) -> Vec<CssRule> {
+        if context.depth >= crate::parser::MAX_NESTING_DEPTH {
+            self.diagnostic(
+                "rule nesting exceeds the deterministic depth budget; subtree dropped",
+                format!("depth {}", context.depth),
+            );
+            return Vec::new();
+        }
+        let mut elevated = context.clone();
+        elevated.depth = elevated.depth.saturating_add(1);
+        let context = &elevated;
+        if parent.is_none() {
+            let raw = parse_rules_from_values(values);
+            return self.build_rule_list(&raw, None, context);
+        }
+        let mut out = Vec::new();
+        for item in parse_style_block_contents(values) {
+            match item {
+                StyleBlockItem::Declaration(decl) => {
+                    self.emit_declarations(parent, std::slice::from_ref(&decl), context, "");
+                    out.push(CssRule::NestedDeclarations(vec![decl]));
+                }
+                StyleBlockItem::Rule(raw) => {
+                    if let Some(rule) = self.build_rule(&raw, parent, context) {
+                        out.push(rule);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn build_rule(
+        &mut self,
+        raw: &RawRule,
+        parent: Option<&SelectorList>,
+        context: &BuildContext,
+    ) -> Option<CssRule> {
+        match raw {
+            RawRule::Qualified(q) => self
+                .build_style_rule(q, parent, context)
+                .map(CssRule::Style),
+            RawRule::At(at) => self.build_at_rule(at, parent, context),
+        }
+    }
+
+    fn build_style_rule(
+        &mut self,
+        raw: &RawQualifiedRule,
+        parent: Option<&SelectorList>,
+        context: &BuildContext,
+    ) -> Option<StyleRule> {
+        if context.depth >= crate::parser::MAX_NESTING_DEPTH {
+            self.diagnostic(
+                "style rule nesting exceeds the deterministic depth budget; rule dropped",
+                serialize_component_values(&raw.prelude),
+            );
+            return None;
+        }
+        let mut elevated;
+        let context = if parent.is_some() {
+            elevated = context.clone();
+            elevated.depth = elevated.depth.saturating_add(1);
+            &elevated
+        } else {
+            context
+        };
+        let selector_text = serialize_component_values(&raw.prelude);
+        // CSS Cascade 6 §3.5.2: style rules directly inside `@scope` may use relative
+        // selectors with a leading combinator, implicitly anchored at the scoping root —
+        // absolutize each comma-separated relative selector with `:scope`.
+        let scope_absolutized;
+        let prelude: &[ComponentValue] = if parent.is_none() && !context.scopes.is_empty() {
+            scope_absolutized = absolutize_scope_selector_list(&raw.prelude);
+            &scope_absolutized
+        } else {
+            &raw.prelude
+        };
+        let selectors = if let Some(parent) = parent {
+            parse_nested_selector_list(prelude, parent).ok()
+        } else {
+            parse_selector_list(prelude, SelectorParseOptions::default()).ok()
+        };
+        let Some(selectors) = selectors else {
+            self.diagnostic(
+                "invalid selector list; style rule dropped",
+                selector_text.clone(),
+            );
+            return None;
+        };
+
+        let items = parse_style_block_contents(&raw.block);
+        let mut contents = Vec::new();
+        let mut declaration_run: Vec<RawDeclaration> = Vec::new();
+        for item in items {
+            match item {
+                StyleBlockItem::Declaration(decl) => {
+                    declaration_run.push(decl.clone());
+                    contents.push(StyleRuleContent::Declaration(decl));
+                }
+                StyleBlockItem::Rule(raw_rule) => {
+                    if !declaration_run.is_empty() {
+                        self.emit_declarations(
+                            Some(&selectors),
+                            &declaration_run,
+                            context,
+                            &selector_text,
+                        );
+                        declaration_run.clear();
+                    }
+                    if let Some(rule) = self.build_rule(&raw_rule, Some(&selectors), context) {
+                        contents.push(StyleRuleContent::Rule(rule));
+                    }
+                }
+            }
+        }
+        if !declaration_run.is_empty() {
+            self.emit_declarations(Some(&selectors), &declaration_run, context, &selector_text);
+        }
+        Some(StyleRule {
+            selectors,
+            selector_text,
+            contents,
+        })
+    }
+
+    fn emit_declarations(
+        &mut self,
+        selectors: Option<&SelectorList>,
+        declarations: &[RawDeclaration],
+        context: &BuildContext,
+        selector_text: &str,
+    ) {
+        let Some(selectors) = selectors else {
+            self.diagnostic(
+                "declaration outside a style rule in nested conditional block",
+                selector_text,
+            );
+            return;
+        };
+        if declarations.is_empty() {
+            return;
+        }
+        let source_order = self.order();
+        self.style_rules.push(CompiledStyleRule {
+            selectors: selectors.clone(),
+            selector_text: selector_text.to_owned(),
+            declarations: declarations.to_vec(),
+            layer_path: context.layer_path.clone(),
+            scopes: context.scopes.clone(),
+            conditions: context.conditions.clone(),
+            source_order,
+        });
+    }
+
+    fn build_at_rule(
+        &mut self,
+        at: &RawAtRule,
+        parent: Option<&SelectorList>,
+        context: &BuildContext,
+    ) -> Option<CssRule> {
+        let name = at.name.to_ascii_lowercase();
+        match name.as_str() {
+            "layer" => self.build_layer(at, parent, context),
+            "media" => {
+                let query = parse_media_query_list(&at.prelude);
+                let mut nested_context = context.clone();
+                nested_context
+                    .conditions
+                    .push(RuleCondition::Media(query.clone()));
+                let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
+                    self.build_nested_block(block, parent, &nested_context)
+                });
+                Some(CssRule::Media { query, rules })
+            }
+            "supports" => {
+                let Ok(condition) = parse_supports_condition(&at.prelude) else {
+                    self.diagnostic(
+                        "invalid @supports condition; rule dropped",
+                        serialize_component_values(&at.prelude),
+                    );
+                    return None;
+                };
+                let mut nested_context = context.clone();
+                nested_context
+                    .conditions
+                    .push(RuleCondition::Supports(condition.clone()));
+                let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
+                    self.build_nested_block(block, parent, &nested_context)
+                });
+                Some(CssRule::Supports { condition, rules })
+            }
+            "container" => {
+                let Ok(query) = parse_container_query(&at.prelude) else {
+                    self.diagnostic(
+                        "invalid @container query; rule dropped",
+                        serialize_component_values(&at.prelude),
+                    );
+                    return None;
+                };
+                let mut nested_context = context.clone();
+                nested_context
+                    .conditions
+                    .push(RuleCondition::Container(query.clone()));
+                let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
+                    self.build_nested_block(block, parent, &nested_context)
+                });
+                Some(CssRule::Container { query, rules })
+            }
+            "scope" => {
+                let Some(scope) = parse_scope_prelude(&at.prelude, parent) else {
+                    self.diagnostic(
+                        "invalid @scope prelude; rule dropped",
+                        serialize_component_values(&at.prelude),
+                    );
+                    return None;
+                };
+                let mut nested_context = context.clone();
+                nested_context.scopes.push(scope.clone());
+                let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
+                    self.build_nested_block(block, parent, &nested_context)
+                });
+                Some(CssRule::Scope { scope, rules })
+            }
+            "starting-style" => {
+                let mut nested_context = context.clone();
+                nested_context.conditions.push(RuleCondition::StartingStyle);
+                let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
+                    self.build_nested_block(block, parent, &nested_context)
+                });
+                Some(CssRule::StartingStyle(rules))
+            }
+            "font-face" => {
+                let descriptors = at
+                    .block
+                    .as_ref()
+                    .map_or_else(Vec::new, |block| parse_declaration_list_from_values(block));
+                let rule = FontFaceRule { descriptors };
+                self.font_faces.push(rule.clone());
+                Some(CssRule::FontFace(rule))
+            }
+            "property" => self.build_property_rule(at, context),
+            "keyframes" | "-webkit-keyframes" | "-moz-keyframes" | "-o-keyframes" => {
+                Some(self.build_keyframes(at))
+            }
+            "import" => {
+                let rule = parse_import(at);
+                if let Some(layer) = &rule.layer {
+                    let path: LayerPath = layer
+                        .iter()
+                        .map(|seg| LayerSegment::Named(seg.clone()))
+                        .collect();
+                    self.intern_layer_path(&path, &context.conditions);
+                } else if rule.anonymous_layer {
+                    self.next_anonymous_layer = self.next_anonymous_layer.saturating_add(1);
+                    self.intern_layer_path(
+                        &vec![LayerSegment::Anonymous(self.next_anonymous_layer)],
+                        &context.conditions,
+                    );
+                }
+                self.imports.push(rule.clone());
+                Some(CssRule::Import(rule))
+            }
+            "namespace" => {
+                let rule = parse_namespace(at)?;
+                self.namespaces
+                    .insert(rule.prefix.clone().unwrap_or_default(), rule.url.clone());
+                Some(CssRule::Namespace(rule))
+            }
+            "charset" => {
+                self.diagnostic(
+                    "@charset is only meaningful at byte-stream decoding time",
+                    "@charset",
+                );
+                Some(CssRule::Unknown(UnknownAtRule {
+                    name,
+                    prelude: at.prelude.clone(),
+                    block: at.block.clone(),
+                }))
+            }
+            _ => {
+                self.diagnostic(
+                    "at-rule preserved but semantic processing is not implemented in N04",
+                    format!("@{name}"),
+                );
+                Some(CssRule::Unknown(UnknownAtRule {
+                    name,
+                    prelude: at.prelude.clone(),
+                    block: at.block.clone(),
+                }))
+            }
+        }
+    }
+
+    fn build_layer(
+        &mut self,
+        at: &RawAtRule,
+        parent: Option<&SelectorList>,
+        context: &BuildContext,
+    ) -> Option<CssRule> {
+        let trimmed = trim_whitespace_slice(&at.prelude);
+        if at.block.is_none() {
+            if trimmed.is_empty() {
+                self.diagnostic("empty @layer statement; rule dropped", "@layer");
+                return None;
+            }
+            let Some(names) = parse_layer_names_strict(trimmed) else {
+                self.diagnostic(
+                    "invalid @layer statement prelude; rule dropped",
+                    serialize_component_values(&at.prelude),
+                );
+                return None;
+            };
+            for name in &names {
+                let path = qualify_layer_path(&context.layer_path, name);
+                self.intern_layer_path(&path, &context.conditions);
+            }
+            return Some(CssRule::LayerStatement(names));
+        }
+        // Spec: CSS Cascade Level 5 §6.4.1 — a `@layer` block rule takes either an empty
+        // prelude (anonymous layer) or a single `<layer-name>`. Comma-separated lists like
+        // `@layer a, b { ... }` are invalid and MUST be discarded.
+        let (name, path) = if trimmed.is_empty() {
+            self.next_anonymous_layer = self.next_anonymous_layer.saturating_add(1);
+            let mut path = context.layer_path.clone();
+            path.push(LayerSegment::Anonymous(self.next_anonymous_layer));
+            (None, path)
+        } else {
+            let Some(mut names) = parse_layer_names_strict(trimmed) else {
+                self.diagnostic(
+                    "invalid @layer block prelude; rule dropped",
+                    serialize_component_values(&at.prelude),
+                );
+                return None;
+            };
+            if names.len() != 1 {
+                self.diagnostic(
+                    "invalid @layer block with multiple layer names; rule dropped",
+                    serialize_component_values(&at.prelude),
+                );
+                return None;
+            }
+            let single = names.pop()?;
+            let path = qualify_layer_path(&context.layer_path, &single);
+            (Some(single), path)
+        };
+        self.intern_layer_path(&path, &context.conditions);
+        let mut nested_context = context.clone();
+        nested_context.layer_path = path;
+        let rules = at.block.as_ref().map_or_else(Vec::new, |block| {
+            self.build_nested_block(block, parent, &nested_context)
+        });
+        Some(CssRule::LayerBlock { name, rules })
+    }
+
+    fn build_property_rule(&mut self, at: &RawAtRule, context: &BuildContext) -> Option<CssRule> {
+        let trimmed = trim_whitespace_slice(&at.prelude);
+        let Some(ComponentValue::PreservedToken(Token::Ident(name))) = trimmed.first() else {
+            self.diagnostic(
+                "@property missing custom property name",
+                serialize_component_values(&at.prelude),
+            );
+            return None;
+        };
+        if !name.starts_with("--") || trimmed.len() != 1 {
+            self.diagnostic(
+                "invalid @property prelude",
+                serialize_component_values(&at.prelude),
+            );
+            return None;
+        }
+        let declarations = at
+            .block
+            .as_ref()
+            .map_or_else(Vec::new, |block| parse_declaration_list_from_values(block));
+        let mut syntax = "*".to_owned();
+        let mut inherits = false;
+        let mut initial_value = None;
+        for declaration in declarations {
+            match declaration.name.to_ascii_lowercase().as_str() {
+                "syntax" => syntax = token_stream_text(&declaration.value),
+                "inherits" => {
+                    inherits = token_stream_text(&declaration.value).eq_ignore_ascii_case("true");
+                }
+                "initial-value" => initial_value = Some(declaration.value),
+                other => {
+                    self.diagnostic("unknown @property descriptor preserved", other.to_owned());
+                }
+            }
+        }
+        let rule = PropertyRule {
+            name: name.clone(),
+            syntax: unquote_simple_string(&syntax),
+            inherits,
+            initial_value,
+            conditions: context.conditions.clone(),
+        };
+        self.property_rules.push(rule.clone());
+        self.properties.insert(name.clone(), rule.clone());
+        Some(CssRule::Property(rule))
+    }
+
+    fn build_keyframes(&mut self, at: &RawAtRule) -> CssRule {
+        let name = trim_whitespace_slice(&at.prelude)
+            .first()
+            .and_then(|value| match value {
+                ComponentValue::PreservedToken(Token::Ident(name) | Token::String(name)) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut keyframes = Vec::new();
+        if let Some(block) = &at.block {
+            for raw in parse_rules_from_values(block) {
+                if let RawRule::Qualified(q) = raw {
+                    let offsets = parse_keyframe_offsets(&q.prelude);
+                    let declarations = parse_declaration_list_from_values(&q.block);
+                    if offsets.is_empty() {
+                        self.diagnostic(
+                            "invalid keyframe selector",
+                            serialize_component_values(&q.prelude),
+                        );
+                    } else {
+                        keyframes.push(KeyframeBlock {
+                            offsets,
+                            declarations,
+                        });
+                    }
+                }
+            }
+        }
+        let rule = KeyframesRule {
+            name: name.clone(),
+            keyframes,
+        };
+        if !name.is_empty() {
+            self.keyframes
+                .insert(name.to_ascii_lowercase(), rule.clone());
+        }
+        CssRule::Keyframes(rule)
+    }
+}
+
+/// Appends a dotted layer name to the enclosing layer path, one segment per dot component.
+///
+/// Spec: CSS Cascade Level 5 §6.4.2 — a layer declared inside `@layer a` as `b` or `a.b`
+/// nesting semantics produce path segments in order.
+fn qualify_layer_path(parent: &LayerPath, name: &LayerName) -> LayerPath {
+    let mut path = parent.clone();
+    path.extend(name.iter().map(|seg| LayerSegment::Named(seg.clone())));
+    path
+}
+
+fn parse_single_layer_name(values: &[ComponentValue]) -> Option<LayerName> {
+    let mut name = Vec::new();
+    let mut expect_ident = true;
+    for value in trim_whitespace_slice(values) {
+        match value {
+            ComponentValue::PreservedToken(Token::Ident(part)) if expect_ident => {
+                name.push(part.clone());
+                expect_ident = false;
+            }
+            ComponentValue::PreservedToken(Token::Delim('.')) if !expect_ident => {
+                expect_ident = true;
+            }
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            _ => return None,
+        }
+    }
+    (!name.is_empty() && !expect_ident).then_some(name)
+}
+
+fn parse_layer_names_strict(values: &[ComponentValue]) -> Option<Vec<LayerName>> {
+    let parts = split_top_level_commas(values);
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        out.push(parse_single_layer_name(part)?);
+    }
+    Some(out)
+}
+
+fn parse_layer_names(values: &[ComponentValue]) -> Vec<LayerName> {
+    parse_layer_names_strict(values).unwrap_or_default()
+}
+
+fn parse_nested_selector_list(
+    prelude: &[ComponentValue],
+    parent: &SelectorList,
+) -> Result<SelectorList, ()> {
+    let mut selectors = Vec::new();
+    for part in split_top_level_commas(prelude) {
+        let trimmed = trim_whitespace_slice(part);
+        if trimmed.is_empty() {
+            return Err(());
+        }
+        let mut start = 0;
+        let mut leading = None;
+        match trimmed.first() {
+            Some(ComponentValue::PreservedToken(Token::Delim('>'))) => {
+                leading = Some(Combinator::Child);
+                start = 1;
+            }
+            Some(ComponentValue::PreservedToken(Token::Delim('+'))) => {
+                leading = Some(Combinator::NextSibling);
+                start = 1;
+            }
+            Some(ComponentValue::PreservedToken(Token::Delim('~'))) => {
+                leading = Some(Combinator::SubsequentSibling);
+                start = 1;
+            }
+            Some(ComponentValue::PreservedToken(Token::Delim('|')))
+                if matches!(
+                    trimmed.get(1),
+                    Some(ComponentValue::PreservedToken(Token::Delim('|')))
+                ) =>
+            {
+                leading = Some(Combinator::Column);
+                start = 2;
+            }
+            _ => {}
+        }
+        while matches!(
+            trimmed.get(start),
+            Some(ComponentValue::PreservedToken(Token::Whitespace))
+        ) {
+            start += 1;
+        }
+        let complex = parse_complex_selector(&trimmed[start..], SelectorParseOptions::default())
+            .map_err(|_| ())?;
+        let substituted = substitute_nesting_selector(&complex, parent);
+        let flattened = if let Some(combinator) = leading {
+            nest_selector_implicitly(&substituted, parent, combinator)
+        } else if complex.contains_nesting_selector() {
+            substituted
+        } else {
+            nest_selector_implicitly(&substituted, parent, Combinator::Descendant)
+        };
+        selectors.push(flattened);
+    }
+    if selectors.is_empty() {
+        return Err(());
+    }
+    Ok(SelectorList { selectors })
+}
+
+fn parse_scope_prelude(
+    values: &[ComponentValue],
+    parent: Option<&SelectorList>,
+) -> Option<ScopeSpec> {
+    // CSS Cascade Level 6 §3.5.2: `@scope [ (<scope-start>) ]? [ to (<scope-end>) ]?`.
+    // An explicit root or limit that fails to parse invalidates the whole rule. It must
+    // not become an implicit root or an unlimited scope. The limit-only form
+    // `@scope to (<scope-end>)` is valid.
+    let trimmed = trim_whitespace_slice(values);
+    if trimmed.is_empty() {
+        return Some(ScopeSpec {
+            root: None,
+            limit: None,
+        });
+    }
+    let mut pos = 0_usize;
+    let root = if let ComponentValue::SimpleBlock {
+        kind: crate::parser::BlockKind::Paren,
+        value: root_values,
+    } = &trimmed[0]
+    {
+        pos = 1;
+        Some(parse_scope_selector(root_values, parent, false)?)
+    } else {
+        None
+    };
+    pos = skip_scope_whitespace(trimmed, pos);
+    let limit = if pos < trimmed.len() {
+        let ComponentValue::PreservedToken(Token::Ident(to)) = &trimmed[pos] else {
+            return None;
+        };
+        if !to.eq_ignore_ascii_case("to") {
+            return None;
+        }
+        pos += 1;
+        pos = skip_scope_whitespace(trimmed, pos);
+        let ComponentValue::SimpleBlock {
+            kind: crate::parser::BlockKind::Paren,
+            value: limit_values,
+        } = trimmed.get(pos)?
+        else {
+            return None;
+        };
+        pos += 1;
+        Some(parse_scope_selector(limit_values, parent, true)?)
+    } else if root.is_none() {
+        return None;
+    } else {
+        None
+    };
+    pos = skip_scope_whitespace(trimmed, pos);
+    if pos != trimmed.len() {
+        return None;
+    }
+    Some(ScopeSpec { root, limit })
+}
+
+fn skip_scope_whitespace(values: &[ComponentValue], mut pos: usize) -> usize {
+    while matches!(
+        values.get(pos),
+        Some(ComponentValue::PreservedToken(Token::Whitespace))
+    ) {
+        pos += 1;
+    }
+    pos
+}
+
+fn parse_scope_selector(
+    values: &[ComponentValue],
+    parent: Option<&SelectorList>,
+    is_limit: bool,
+) -> Option<SelectorList> {
+    // `<scope-end>` is a relative selector list. Leading combinators anchor to `:scope`
+    // (CSS Cascade 6 §3.5.2), never to `<scope-start>`.
+    let source = if is_limit {
+        absolutize_scope_selector_list(values)
+    } else {
+        values.to_vec()
+    };
+    let parsed = parse_selector_list(&source, SelectorParseOptions::default()).ok()?;
+    if parsed.selectors.is_empty() {
+        return None;
+    }
+    let Some(parent) = parent else {
+        return Some(parsed);
+    };
+    Some(SelectorList {
+        selectors: parsed
+            .selectors
+            .iter()
+            .map(|selector| substitute_nesting_selector(selector, parent))
+            .collect(),
+    })
+}
+
+fn parse_import(at: &RawAtRule) -> ImportRule {
+    let trimmed = trim_whitespace_slice(&at.prelude);
+    let mut url = String::new();
+    let mut rest_start = 0;
+    if let Some(first) = trimmed.first() {
+        match first {
+            ComponentValue::PreservedToken(Token::String(value) | Token::Url(value)) => {
+                url = value.clone();
+                rest_start = 1;
+            }
+            ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("url") => {
+                if let Some(ComponentValue::PreservedToken(Token::String(value))) =
+                    trim_whitespace_slice(value).first()
+                {
+                    url = value.clone();
+                }
+                rest_start = 1;
+            }
+            _ => {}
+        }
+    }
+    let rest = &trimmed[rest_start.min(trimmed.len())..];
+    let mut layer = None;
+    let mut anonymous_layer = false;
+    for (idx, value) in rest.iter().enumerate() {
+        match value {
+            ComponentValue::PreservedToken(Token::Ident(ident))
+                if ident.eq_ignore_ascii_case("layer") =>
+            {
+                anonymous_layer = true;
+            }
+            ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("layer") => {
+                layer = parse_layer_names(value).into_iter().next();
+            }
+            _ => {
+                let _ = idx;
+            }
+        }
+    }
+    let is_anonymous = anonymous_layer && layer.is_none();
+    ImportRule {
+        url,
+        layer,
+        anonymous_layer: is_anonymous,
+        prelude: at.prelude.clone(),
+        media: parse_media_query_list(rest),
+    }
+}
+
+fn parse_namespace(at: &RawAtRule) -> Option<NamespaceRule> {
+    let trimmed = trim_whitespace_slice(&at.prelude);
+    let mut prefix = None;
+    let mut url = None;
+    for value in trimmed {
+        match value {
+            ComponentValue::PreservedToken(Token::Ident(ident)) if url.is_none() => {
+                prefix = Some(ident.clone());
+            }
+            ComponentValue::PreservedToken(Token::String(value) | Token::Url(value)) => {
+                url = Some(value.clone());
+            }
+            ComponentValue::Function { name, value } if name.eq_ignore_ascii_case("url") => {
+                if let Some(ComponentValue::PreservedToken(Token::String(value))) =
+                    trim_whitespace_slice(value).first()
+                {
+                    url = Some(value.clone());
+                }
+            }
+            ComponentValue::PreservedToken(Token::Whitespace) => {}
+            _ => return None,
+        }
+    }
+    url.map(|url| NamespaceRule { prefix, url })
+}
+
+fn parse_keyframe_offsets(values: &[ComponentValue]) -> Vec<f64> {
+    split_top_level_commas(values)
+        .iter()
+        .filter_map(|part| {
+            let trimmed = trim_whitespace_slice(part);
+            match trimmed {
+                [ComponentValue::PreservedToken(Token::Ident(ident))] => {
+                    if ident.eq_ignore_ascii_case("from") {
+                        Some(0.0)
+                    } else if ident.eq_ignore_ascii_case("to") {
+                        Some(1.0)
+                    } else {
+                        None
+                    }
+                }
+                [ComponentValue::PreservedToken(Token::Percentage { value, .. })] => {
+                    // CSS Animations 1 §4: keyframe offsets outside 0%-100% are invalid and
+                    // the keyframe selector must be ignored, never clamped.
+                    (0.0..=100.0).contains(value).then_some(value / 100.0)
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn token_stream_text(values: &[ComponentValue]) -> String {
+    serialize_component_values(values).trim().to_owned()
+}
+
+fn unquote_simple_string(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Whether a rule prelude begins with a combinator (`>`, `+`, `~`), making it a relative
+/// selector in the `@scope` grammar (CSS Cascade 6 §3.5.2).
+fn starts_with_combinator(prelude: &[ComponentValue]) -> bool {
+    trim_whitespace_slice(prelude).first().is_some_and(|first| {
+        matches!(
+            first,
+            ComponentValue::PreservedToken(Token::Delim('>' | '+' | '~'))
+        )
+    })
+}
+
+/// Absolutizes each comma-separated selector in a `@scope` selector list that begins with
+/// a leading combinator (`>`, `+`, `~`) by prepending `:scope` per CSS Cascade 6 §3.5.2.
+fn absolutize_scope_selector_list(prelude: &[ComponentValue]) -> Vec<ComponentValue> {
+    let parts = split_top_level_commas(prelude);
+    let mut out = Vec::with_capacity(prelude.len() + parts.len() * 2);
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push(ComponentValue::PreservedToken(Token::Comma));
+        }
+        if starts_with_combinator(part) {
+            out.push(ComponentValue::PreservedToken(Token::Colon));
+            out.push(ComponentValue::PreservedToken(Token::Ident(
+                "scope".to_owned(),
+            )));
+        }
+        out.extend(part.iter().cloned());
+    }
+    out
+}
+
+/// Drops compiled rules whose selectors reference undeclared namespace prefixes.
+///
+/// Spec: CSS Namespaces Level 1 §2.1 and Selectors Level 4 §4.2 — `:is()` and `:where()`
+/// are forgiving, so an undeclared prefix drops that arm and keeps the rest. `:not()`,
+/// `:has()`, and `of` lists are strict. A style rule's own selector list is not forgiving:
+/// one invalid complex selector drops the whole rule.
+fn validate_namespace_prefixes(builder: &mut StylesheetBuilder) {
+    let namespaces = builder.namespaces.clone();
+    let mut valid_rules = Vec::new();
+    for mut rule in std::mem::take(&mut builder.style_rules) {
+        let mut selectors = Vec::with_capacity(rule.selectors.selectors.len());
+        for selector in &rule.selectors.selectors {
+            let Some(sanitized) = sanitize_complex(selector, &namespaces) else {
+                selectors.clear();
+                break;
+            };
+            selectors.push(sanitized);
+        }
+        if selectors.is_empty() {
+            builder.diagnostic(
+                "style rule dropped: selector uses an undeclared namespace prefix",
+                rule.selector_text.clone(),
+            );
+            continue;
+        }
+        rule.selectors = SelectorList { selectors };
+        valid_rules.push(rule);
+    }
+    builder.style_rules = valid_rules;
+}
+
+fn constraint_declared(
+    constraint: Option<&crate::selector::NamespaceConstraint>,
+    namespaces: &HashMap<String, String>,
+) -> bool {
+    !matches!(
+        constraint,
+        Some(crate::selector::NamespaceConstraint::Prefix(prefix))
+            if !namespaces.contains_key(prefix)
+    )
+}
+
+fn sanitize_complex(
+    selector: &crate::selector::ComplexSelector,
+    namespaces: &HashMap<String, String>,
+) -> Option<crate::selector::ComplexSelector> {
+    use crate::selector::{ComplexSelector, CompoundSelector};
+    let mut compounds = Vec::with_capacity(selector.compounds.len());
+    for compound in &selector.compounds {
+        let mut simples = Vec::with_capacity(compound.simples.len());
+        for simple in &compound.simples {
+            simples.push(sanitize_simple(simple, namespaces)?);
+        }
+        compounds.push(CompoundSelector { simples });
+    }
+    ComplexSelector::new(compounds, selector.combinators.clone())
+}
+
+fn sanitize_simple(
+    simple: &crate::selector::SimpleSelector,
+    namespaces: &HashMap<String, String>,
+) -> Option<crate::selector::SimpleSelector> {
+    use crate::selector::SimpleSelector;
+    match simple {
+        SimpleSelector::Universal(namespace) => {
+            constraint_declared(namespace.as_ref(), namespaces).then(|| simple.clone())
+        }
+        SimpleSelector::Type { namespace, .. } => {
+            constraint_declared(namespace.as_ref(), namespaces).then(|| simple.clone())
+        }
+        SimpleSelector::Attribute(attr) => {
+            constraint_declared(attr.namespace.as_ref(), namespaces).then(|| simple.clone())
+        }
+        SimpleSelector::PseudoClass(pseudo) => Some(SimpleSelector::PseudoClass(sanitize_pseudo(
+            pseudo, namespaces,
+        )?)),
+        SimpleSelector::Class(_)
+        | SimpleSelector::Id(_)
+        | SimpleSelector::PseudoElement(_)
+        | SimpleSelector::Nesting => Some(simple.clone()),
+    }
+}
+
+fn sanitize_pseudo(
+    pseudo: &crate::selector::PseudoClass,
+    namespaces: &HashMap<String, String>,
+) -> Option<crate::selector::PseudoClass> {
+    use crate::selector::{PseudoClass, RelativeSelector};
+    match pseudo {
+        PseudoClass::Is(list) => Some(PseudoClass::Is(forgiving_selector_list(list, namespaces))),
+        PseudoClass::Where(list) => Some(PseudoClass::Where(forgiving_selector_list(
+            list, namespaces,
+        ))),
+        PseudoClass::Not(list) => Some(PseudoClass::Not(strict_selector_list(list, namespaces)?)),
+        PseudoClass::Has(relatives) => {
+            let mut kept = Vec::with_capacity(relatives.len());
+            for relative in relatives {
+                kept.push(RelativeSelector {
+                    combinator: relative.combinator,
+                    selector: sanitize_complex(&relative.selector, namespaces)?,
+                });
+            }
+            Some(PseudoClass::Has(kept))
+        }
+        PseudoClass::NthChild(nth) => Some(PseudoClass::NthChild(Box::new(sanitize_nth(
+            nth, namespaces,
+        )?))),
+        PseudoClass::NthLastChild(nth) => Some(PseudoClass::NthLastChild(Box::new(sanitize_nth(
+            nth, namespaces,
+        )?))),
+        _ => Some(pseudo.clone()),
+    }
+}
+
+fn sanitize_nth(
+    nth: &crate::selector::NthSelector,
+    namespaces: &HashMap<String, String>,
+) -> Option<crate::selector::NthSelector> {
+    use crate::selector::NthSelector;
+    let of = match &nth.of {
+        Some(list) => Some(strict_selector_list(list, namespaces)?),
+        None => None,
+    };
+    Some(NthSelector {
+        an_plus_b: nth.an_plus_b,
+        of,
+    })
+}
+
+fn forgiving_selector_list(
+    list: &SelectorList,
+    namespaces: &HashMap<String, String>,
+) -> SelectorList {
+    SelectorList {
+        selectors: list
+            .selectors
+            .iter()
+            .filter_map(|selector| sanitize_complex(selector, namespaces))
+            .collect(),
+    }
+}
+
+fn strict_selector_list(
+    list: &SelectorList,
+    namespaces: &HashMap<String, String>,
+) -> Option<SelectorList> {
+    let mut selectors = Vec::with_capacity(list.selectors.len());
+    for selector in &list.selectors {
+        selectors.push(sanitize_complex(selector, namespaces)?);
+    }
+    Some(SelectorList { selectors })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flattens_nested_rules_with_is_parent_and_order() {
+        let sheet = Stylesheet::parse(
+            ".foo, .bar { color: red; &:hover { color: blue; } + .baz, &.qux { color: green; } color: white; }",
+        );
+        assert_eq!(sheet.style_rules.len(), 4);
+        let hover = &sheet.style_rules[1];
+        assert_eq!(hover.selectors.selectors.len(), 1);
+        assert_eq!(hover.declarations.len(), 1);
+        let nested = &sheet.style_rules[2];
+        assert_eq!(nested.selectors.selectors.len(), 2);
+        assert_eq!(sheet.diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn parses_layers_nested_conditions_scope_and_keyframes() {
+        let sheet = Stylesheet::parse(
+            "@layer base, theme; @layer base { @media (width > 10px) { @scope (.card) to (.content) { .x { color: red; } } } } @keyframes spin { from { opacity: 0; } to { opacity: 1; } }",
+        );
+        assert!(sheet.layer_order.len() >= 2);
+        assert_eq!(sheet.style_rules.len(), 1);
+        let rule = &sheet.style_rules[0];
+        assert_eq!(rule.layer_path.len(), 1);
+        assert_eq!(rule.conditions.len(), 1);
+        assert_eq!(rule.scopes.len(), 1);
+        assert!(sheet.keyframes.contains_key("spin"));
+    }
+
+    #[test]
+    fn parses_font_face_property_import_namespace_and_preserves_unknown() {
+        let sheet = Stylesheet::parse(
+            "@import url(x.css) layer(base) screen; @namespace svg url(http://www.w3.org/2000/svg); @font-face { font-family: X; src: url(x.woff2); } @property --len { syntax: '<length>'; inherits: false; initial-value: 0px; } @future-rule nonsense { x: y; }",
+        );
+        assert_eq!(sheet.imports.len(), 1);
+        assert_eq!(
+            sheet.namespaces.get("svg").map(String::as_str),
+            Some("http://www.w3.org/2000/svg")
+        );
+        assert_eq!(sheet.font_faces.len(), 1);
+        assert!(sheet.properties.contains_key("--len"));
+        assert!(
+            sheet
+                .rules
+                .iter()
+                .any(|rule| matches!(rule, CssRule::Unknown(_)))
+        );
+        assert_ne!(sheet.diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn content_addressed_cache_shares_identical_sources() {
+        let mut cache = StylesheetCache::default();
+        let a = cache.get_or_parse(".x { color: red; }");
+        let b = cache.get_or_parse(".x { color: red; }");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn invalid_selector_is_diagnostic_not_panic() {
+        let sheet = Stylesheet::parse(".valid, :unknown { color: red; } .ok { color: blue; }");
+        assert_eq!(sheet.style_rules.len(), 1);
+        assert_ne!(sheet.diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn conditional_layer_does_not_dedupe_later_unconditional_layer() {
+        let sheet = Stylesheet::parse(
+            "@media (width: 1px) { @layer a {} } @layer b {} @layer a { div { color: red; } }",
+        );
+        let a_entries: Vec<_> = sheet
+            .layer_order
+            .iter()
+            .filter(|e| e.path == vec![LayerSegment::Named("a".to_owned())])
+            .collect();
+        assert_eq!(a_entries.len(), 2);
+        assert_ne!(a_entries[0].conditions.as_slice(), &[] as &[RuleCondition]);
+        assert_eq!(a_entries[1].conditions.as_slice(), &[] as &[RuleCondition]);
+    }
+
+    #[test]
+    fn invalid_comma_separated_layer_block_is_dropped() {
+        let sheet = Stylesheet::parse("@layer a, b { div { color: rgb(1, 1, 1); } }");
+        assert_eq!(sheet.style_rules.as_slice(), &[] as &[CompiledStyleRule]);
+        assert_ne!(sheet.diagnostics.as_slice(), &[] as &[StylesheetDiagnostic]);
+    }
+
+    #[test]
+    fn scope_comma_separated_leading_combinators_and_scope_limit() {
+        let sheet = Stylesheet::parse(
+            "@scope (.card) to (:scope > .limit) { > div, > span { color: red; } }",
+        );
+        assert_eq!(sheet.style_rules.len(), 1);
+        let rule = &sheet.style_rules[0];
+        assert_eq!(rule.selectors.selectors.len(), 2);
+        assert_eq!(rule.scopes.len(), 1);
+        assert!(rule.scopes[0].limit.is_some());
+    }
+
+    #[test]
+    fn property_rules_preserve_source_order_and_conditions() {
+        let sheet = Stylesheet::parse(
+            "@property --p { syntax: '<color>'; inherits: false; initial-value: red; }
+             @media (width: 1px) { @property --p { syntax: '<color>'; inherits: false; initial-value: blue; } }",
+        );
+        assert_eq!(sheet.property_rules.len(), 2);
+        assert_eq!(
+            sheet.property_rules[0].conditions.as_slice(),
+            &[] as &[RuleCondition]
+        );
+        assert_eq!(sheet.property_rules[1].conditions.len(), 1);
+    }
+
+    #[test]
+    fn invalid_explicit_scope_boundaries_reject_the_rule() {
+        let invalid =
+            Stylesheet::parse("@scope (.card) to (:unknown-pseudo) { p { color: red; } }");
+        assert_eq!(invalid.style_rules.as_slice(), &[] as &[CompiledStyleRule]);
+        let bad_root = Stylesheet::parse("@scope (:unknown-pseudo) { p { color: red; } }");
+        assert_eq!(bad_root.style_rules.as_slice(), &[] as &[CompiledStyleRule]);
+        let junk = Stylesheet::parse("@scope (.card) trailing { p { color: red; } }");
+        assert_eq!(junk.style_rules.as_slice(), &[] as &[CompiledStyleRule]);
+
+        let limit_only = Stylesheet::parse("@scope to (.stop) { p { color: red; } }");
+        assert_eq!(limit_only.style_rules.len(), 1);
+        assert!(limit_only.style_rules[0].scopes[0].root.is_none());
+        assert!(limit_only.style_rules[0].scopes[0].limit.is_some());
+
+        let implicit = Stylesheet::parse("@scope { p { color: red; } }");
+        assert_eq!(implicit.style_rules.len(), 1);
+        assert!(implicit.style_rules[0].scopes[0].root.is_none());
+        assert!(implicit.style_rules[0].scopes[0].limit.is_none());
+    }
+
+    #[test]
+    fn forgiving_namespace_lists_drop_invalid_arms_only() {
+        let kept = Stylesheet::parse(":is(.card, undeclared|p) { color: red; }");
+        assert_eq!(forgiving_arm_count(&kept), Some(1));
+        assert_eq!(forgiving_class(&kept).as_deref(), Some("card"));
+
+        let where_kept = Stylesheet::parse(":where(.card, undeclared|p) { color: red; }");
+        assert_eq!(forgiving_arm_count(&where_kept), Some(1));
+
+        let empty_is = Stylesheet::parse(":is(undeclared|p) { color: red; }");
+        assert_eq!(empty_is.style_rules.len(), 1);
+        assert_eq!(forgiving_arm_count(&empty_is), Some(0));
+
+        for css in [
+            ":not(.card, undeclared|p) { color: red; }",
+            ":has(undeclared|p) { color: red; }",
+            ":nth-child(1 of undeclared|p) { color: red; }",
+            "div, undeclared|p { color: red; }",
+        ] {
+            let sheet = Stylesheet::parse(css);
+            assert_eq!(
+                sheet.style_rules.as_slice(),
+                &[] as &[CompiledStyleRule],
+                "{css}"
+            );
+        }
+    }
+
+    fn forgiving_arm_count(sheet: &Stylesheet) -> Option<usize> {
+        forgiving_list(sheet).map(|list| list.selectors.len())
+    }
+
+    fn forgiving_class(sheet: &Stylesheet) -> Option<String> {
+        use crate::selector::SimpleSelector;
+        let list = forgiving_list(sheet)?;
+        let inner = list.selectors.first()?;
+        for compound in &inner.compounds {
+            for simple in &compound.simples {
+                if let SimpleSelector::Class(class) = simple {
+                    return Some(class.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn forgiving_list(sheet: &Stylesheet) -> Option<&crate::selector::SelectorList> {
+        use crate::selector::{PseudoClass, SimpleSelector};
+        let rule = sheet.style_rules.first()?;
+        for selector in &rule.selectors.selectors {
+            for compound in &selector.compounds {
+                for simple in &compound.simples {
+                    if let SimpleSelector::PseudoClass(
+                        PseudoClass::Is(list) | PseudoClass::Where(list),
+                    ) = simple
+                    {
+                        return Some(list);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn hostile_nesting_depth_is_bounded_without_crash() {
+        // Probe regression: deeply nested input must not overflow the stack. 4000 levels of
+        // nested blocks far exceeds the deterministic budget; parsing completes with
+        // degraded content instead of a process abort.
+        let mut input = String::new();
+        for _ in 0..4000 {
+            input.push_str("div { ");
+        }
+        input.push_str("color: red;");
+        for _ in 0..4000 {
+            input.push_str(" }");
+        }
+        let sheet = Stylesheet::parse(&input);
+        // The parse completes without crash AND reports meaningful diagnostics — silent
+        // degradation of hostile input is not acceptable error recovery.
+        assert!(
+            !sheet.diagnostics.is_empty(),
+            "depth-capped parse must surface diagnostics"
+        );
+    }
+
+    #[test]
+    fn hostile_media_nesting_is_bounded() {
+        let mut input = String::from("@media screen {");
+        for _ in 0..3000 {
+            input.push_str("@media screen {");
+        }
+        input.push_str("div { color: red; }");
+        for _ in 0..3001 {
+            input.push('}');
+        }
+        let sheet = Stylesheet::parse(&input);
+        let _ = sheet.style_rules.len();
+    }
+
+    #[test]
+    fn legitimate_nesting_within_budget_works() {
+        let mut input = String::new();
+        for _ in 0..20 {
+            input.push_str("div { ");
+        }
+        input.push_str("color: red;");
+        for _ in 0..20 {
+            input.push_str(" }");
+        }
+        let sheet = Stylesheet::parse(&input);
+        assert_eq!(sheet.style_rules.len(), 1);
+    }
+}

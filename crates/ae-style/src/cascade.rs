@@ -1,0 +1,793 @@
+//! CSS cascade sorting and shorthand expansion.
+//!
+//! Spec: CSS Cascading and Inheritance Level 5 §6 (cascade sorting), §6.4.3 (layers),
+//! §6.4.1 (origins), CSS Cascade Level 6 §3.5.5 (scope proximity), and §4 (shorthands).
+
+use ae_css::color::parse_color_from_values;
+use ae_css::parser::{ComponentValue, RawDeclaration, parse_component_values_str};
+use ae_css::selector::Specificity;
+use ae_css::tokenizer::Token;
+
+/// Cascade origin of a declaration.
+///
+/// Spec: CSS Cascade Level 5 §6.4.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CascadeOrigin {
+    /// User-agent stylesheet.
+    UserAgent,
+    /// User stylesheet.
+    User,
+    /// Author stylesheet.
+    Author,
+}
+
+/// Declaration importance (`!important`).
+///
+/// Spec: CSS Cascade Level 5 §6.4.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Importance {
+    /// Normal declaration.
+    Normal,
+    /// `!important` declaration.
+    Important,
+}
+
+/// One declaration input to the cascade with full precedence metadata.
+///
+/// Spec: CSS Cascading and Inheritance Level 5 §6.1 — the criteria in descending order of
+/// precedence are: origin/importance, context, element-attached styles, layers, specificity,
+/// (Cascade 6: weak scope proximity), order of appearance.
+#[derive(Debug, Clone)]
+pub struct CascadeInput {
+    /// Parsed declaration. Custom property names preserve case; standard property names are
+    /// ASCII case-insensitive and normalized lowercase by the resolver.
+    pub declaration: RawDeclaration,
+    /// Cascade origin.
+    pub origin: CascadeOrigin,
+    /// Whether the declaration is element-attached (style attribute) rather than mapped
+    /// through a style rule. Element-attached declarations beat rule-mapped declarations of
+    /// the same origin and importance before layers are even consulted (§6.1 criterion 3).
+    pub element_attached: bool,
+    /// Positional layer segments including the trailing implicit-sub-layer marker
+    /// ([`LAYER_IMPLICIT`]). Empty positions are impossible; unlayered declarations use
+    /// `vec![LAYER_IMPLICIT]` (the implicit outer layer). Compared lexicographically:
+    /// later positions win for normal declarations, earlier positions win for important
+    /// ones (§6.4.3 reversal).
+    pub layer_position: Vec<u32>,
+    /// Selector specificity of the winning selector; zero for element-attached declarations
+    /// because they win or lose on the element-attached criterion, never on specificity.
+    pub specificity: Specificity,
+    /// `@scope` proximity: number of element hops from the *innermost* scoping root to the
+    /// element (CSS Cascade 6 §3.5.5). `None` for unscoped declarations, which compare as
+    /// infinite proximity — a scoped declaration therefore wins specificity ties against
+    /// unscoped ones regardless of source order.
+    pub proximity: Option<u32>,
+    /// Document order of appearance. Composite: sheet ordinal in the high 32 bits, order
+    /// within the sheet in the low 32 bits, so independent sheets concatenate rather than
+    /// compare per-sheet ordinals in isolation.
+    pub order: u64,
+    /// Longhand expanded from the `all` shorthand. After `var()` substitution the value
+    /// must be a CSS-wide keyword; anything else invalidates the longhand at computed-value
+    /// time instead of being re-parsed against that longhand's grammar.
+    ///
+    /// Spec: CSS Cascade Level 5 §3.3.
+    pub css_wide_only: bool,
+    /// Shorthand whose shape depends on substituted `var()` tokens. The cascade keeps the
+    /// original declaration and expands it only after custom properties are known.
+    ///
+    /// Spec: CSS Custom Properties Level 1 §3.2.
+    pub deferred_shorthand: Option<DeferredShorthand>,
+}
+
+/// Shorthand held until `var()` substitution can see the real value.
+///
+/// Spec: CSS Custom Properties Level 1 §3.2 — a shorthand is substituted and validated as
+/// one value, then split into longhands. Splitting first copies an unresolved `var()` onto
+/// every longhand and rejects values whose shape needs more than one component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredShorthand {
+    /// Four-edge box (`margin`, `padding`, `inset`, border longhand groups).
+    Edges([&'static str; 4]),
+    /// Two-value shorthand (`gap`, `overflow`, `place-*`, logical insets).
+    Pair([&'static str; 2]),
+    /// `background`, expanded into every background longhand after substitution.
+    Background,
+}
+
+/// Longhands written by a supported `background` expansion, in reset order.
+pub const BACKGROUND_LONGHANDS: [&str; 8] = [
+    "background-image",
+    "background-position",
+    "background-size",
+    "background-repeat",
+    "background-attachment",
+    "background-origin",
+    "background-clip",
+    "background-color",
+];
+
+const BACKGROUND_INITIAL: [&str; 8] = [
+    "none",
+    "0% 0%",
+    "auto",
+    "repeat",
+    "scroll",
+    "padding-box",
+    "border-box",
+    "transparent",
+];
+
+/// Shorthand form for `name`, when this engine expands it.
+///
+/// Names that are not pending-substitution shorthands return `None` (`all` is expanded
+/// immediately because its grammar does not depend on the substituted shape).
+#[must_use]
+pub fn deferred_shorthand(name: &str) -> Option<DeferredShorthand> {
+    match name {
+        "margin" => Some(DeferredShorthand::Edges([
+            "margin-top",
+            "margin-right",
+            "margin-bottom",
+            "margin-left",
+        ])),
+        "padding" => Some(DeferredShorthand::Edges([
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ])),
+        "inset" => Some(DeferredShorthand::Edges(["top", "right", "bottom", "left"])),
+        "border-width" => Some(DeferredShorthand::Edges([
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+        ])),
+        "border-style" => Some(DeferredShorthand::Edges([
+            "border-top-style",
+            "border-right-style",
+            "border-bottom-style",
+            "border-left-style",
+        ])),
+        "border-color" => Some(DeferredShorthand::Edges([
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ])),
+        "overflow" => Some(DeferredShorthand::Pair(["overflow-x", "overflow-y"])),
+        "overscroll-behavior" => Some(DeferredShorthand::Pair([
+            "overscroll-behavior-x",
+            "overscroll-behavior-y",
+        ])),
+        "gap" => Some(DeferredShorthand::Pair(["row-gap", "column-gap"])),
+        "inset-inline" => Some(DeferredShorthand::Pair([
+            "inset-inline-start",
+            "inset-inline-end",
+        ])),
+        "inset-block" => Some(DeferredShorthand::Pair([
+            "inset-block-start",
+            "inset-block-end",
+        ])),
+        "place-content" => Some(DeferredShorthand::Pair([
+            "align-content",
+            "justify-content",
+        ])),
+        "place-items" => Some(DeferredShorthand::Pair(["align-items", "justify-items"])),
+        "place-self" => Some(DeferredShorthand::Pair(["align-self", "justify-self"])),
+        "background" => Some(DeferredShorthand::Background),
+        _ => None,
+    }
+}
+
+impl DeferredShorthand {
+    /// Longhands this shorthand writes, including resets for omitted components.
+    #[must_use]
+    pub fn longhands(self) -> Vec<&'static str> {
+        match self {
+            Self::Edges(names) => names.to_vec(),
+            Self::Pair(names) => names.to_vec(),
+            Self::Background => BACKGROUND_LONGHANDS.to_vec(),
+        }
+    }
+}
+
+/// Layer-position sentinel sorting after every explicit nested layer at its level.
+///
+/// Spec: CSS Cascade Level 5 §6.4.3 — within each layer, nested layers sort in appearance
+/// order and the layer's own unlayered rules form an implicit sub-layer *after* them; the
+/// implicit outer layer sorts after all explicit outer layers.
+pub const LAYER_IMPLICIT: u32 = u32::MAX;
+
+impl CascadeInput {
+    fn importance(&self) -> Importance {
+        if self.declaration.important {
+            Importance::Important
+        } else {
+            Importance::Normal
+        }
+    }
+
+    /// Origin/importance rank: higher wins. Animations and transitions are not yet part of
+    /// the cascade (they belong to the animation milestone), so the static ranks are:
+    /// UA normal 0 < user normal 1 < author normal 2 < author important 3
+    /// < user important 4 < UA important 5.
+    ///
+    /// Spec: CSS Cascade Level 5 §6.1 criterion 1.
+    fn origin_rank(&self) -> u8 {
+        match (self.origin, self.importance()) {
+            (CascadeOrigin::UserAgent, Importance::Normal) => 0,
+            (CascadeOrigin::User, Importance::Normal) => 1,
+            (CascadeOrigin::Author, Importance::Normal) => 2,
+            (CascadeOrigin::Author, Importance::Important) => 3,
+            (CascadeOrigin::User, Importance::Important) => 4,
+            (CascadeOrigin::UserAgent, Importance::Important) => 5,
+        }
+    }
+
+    /// Compares cascade precedence exactly per CSS Cascade Level 5 §6.1 and Level 6 §3.5.5.
+    /// Returns [`std::cmp::Ordering::Greater`] when `self` wins over `other`.
+    ///
+    /// Criteria in order: origin/importance, element-attached, layer position (important
+    /// reversed), specificity, weak scope proximity, order of appearance. Encapsulation
+    /// context is not yet a criterion because shadow DOM trees do not exist before the DOM
+    /// milestone; when they land, the context comparison slots in at position two.
+    #[must_use]
+    pub fn compare_precedence(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        // 1. Origin and importance.
+        let ordering = self.origin_rank().cmp(&other.origin_rank());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        // 2. (Encapsulation context — no shadow trees exist yet in this engine.)
+        // 3. Element-attached styles beat rule-mapped declarations of the same importance.
+        let ordering = self.element_attached.cmp(&other.element_attached);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        // 4. Layer positions: later wins for normal, earlier wins for important.
+        let ordering = compare_layer_positions(&self.layer_position, &other.layer_position);
+        if ordering != Ordering::Equal {
+            return if self.importance() == Importance::Important {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+        }
+        // 5. Specificity.
+        let ordering = self.specificity.cmp(&other.specificity);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        // 6. Weak scope proximity (CSS Cascade 6 §3.5.5): fewer hops from the innermost
+        // scoping root wins. Unscoped declarations have infinite proximity, so any scoped
+        // declaration wins a specificity tie against an unscoped one even when the unscoped
+        // rule is later in source order.
+        let mine = self.proximity.unwrap_or(u32::MAX);
+        let theirs = other.proximity.unwrap_or(u32::MAX);
+        let ordering = theirs.cmp(&mine);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        // 7. Order of appearance: later wins.
+        self.order.cmp(&other.order)
+    }
+
+    /// Origin, importance, element-attached, and layer position. Stops before specificity.
+    ///
+    /// Spec: CSS Cascade Level 5 §7.3.5 — important `revert-layer` filters the open interval
+    /// between a layer's important slot and the same layer's normal slot.
+    #[must_use]
+    pub fn compare_layer_slot(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let ordering = self.origin_rank().cmp(&other.origin_rank());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        let ordering = self.element_attached.cmp(&other.element_attached);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        let ordering = compare_layer_positions(&self.layer_position, &other.layer_position);
+        if self.importance() == Importance::Important {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    }
+}
+
+/// Lexicographic comparison of layer positions, treating missing trailing segments as
+/// implicitly smaller (a parent layer's own content always sits in its implicit sub-layer,
+/// which sorts after nested layers — so positions are always fully terminated with
+/// [`LAYER_IMPLICIT`] by construction and plain lexicographic order is exactly the flat
+/// order of CSS Cascade 5 §6.4.3).
+fn compare_layer_positions(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+    a.cmp(b)
+}
+
+/// Result of cascading one property: the winning input.
+#[derive(Debug, Clone)]
+pub struct CascadedProperty {
+    /// Winning declaration.
+    pub input: CascadeInput,
+}
+
+/// Runs the cascade: for each property, selects the highest-precedence declaration.
+///
+/// Spec: CSS Cascade Level 5 §6.1 — "the cascade takes an unordered list of declared values
+/// and outputs a single cascaded value per property."
+///
+/// Standard property names are matched ASCII case-insensitively; custom property names are
+/// case-sensitive per CSS Custom Properties Level 1 §2.1 and are never folded.
+#[must_use]
+pub fn cascade_declarations(inputs: &[CascadeInput]) -> Vec<CascadedProperty> {
+    let mut winners: Vec<(String, usize)> = Vec::new();
+    for (idx, input) in inputs.iter().enumerate() {
+        let name = cascade_property_key(&input.declaration.name);
+        match winners.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, best_idx)) => {
+                let best = &inputs[*best_idx];
+                // `>=` semantics are encoded inside compare_precedence through order of
+                // appearance: strictly winning candidates replace the incumbent, exact ties
+                // are impossible because order is unique per declaration run.
+                if input.compare_precedence(best) != std::cmp::Ordering::Less {
+                    *best_idx = idx;
+                }
+            }
+            None => winners.push((name, idx)),
+        }
+    }
+    winners.sort_by_key(|(_, idx)| inputs[*idx].order);
+    winners
+        .into_iter()
+        .map(|(_, idx)| CascadedProperty {
+            input: inputs[idx].clone(),
+        })
+        .collect()
+}
+
+/// Cascade map key for a property name: custom properties are case-sensitive, everything
+/// else is ASCII-insensitive.
+///
+/// Spec: CSS Custom Properties Level 1 §2.1 — "custom property names are case-sensitive".
+#[must_use]
+pub fn cascade_property_key(name: &str) -> String {
+    if name.starts_with("--") {
+        name.to_owned()
+    } else {
+        name.to_ascii_lowercase()
+    }
+}
+
+/// Expands the well-defined multi-longhand shorthands in a declaration list.
+///
+/// Spec: CSS Cascade Level 5 §4 — a shorthand is expanded to its longhands before the
+/// cascade. If any component is unparseable, or a CSS-wide keyword is mixed with other
+/// components, the whole declaration is dropped and never half-applied.
+///
+/// A shorthand whose value contains `var()` is left intact ([`deferred_shorthand`]). Its
+/// shape is known only after substitution (CSS Custom Properties Level 1 §3.2). `all` is
+/// still expanded immediately: its grammar is a CSS-wide keyword regardless of `var()`.
+/// `background` expands when the value is a CSS-wide keyword, `none`, or a single color,
+/// and resets every background longhand the value omits.
+#[must_use]
+pub fn expand_shorthands(declarations: &[RawDeclaration]) -> Vec<RawDeclaration> {
+    let mut out = Vec::new();
+    for declaration in declarations {
+        let name = declaration.name.to_ascii_lowercase();
+        if name == "all" {
+            expand_all(declaration, &mut out);
+            continue;
+        }
+        if let Some(kind) = deferred_shorthand(&name) {
+            if crate::properties::contains_var_reference_pub(&declaration.value) {
+                out.push(declaration.clone());
+            } else {
+                expand_resolved_shorthand(kind, declaration, &mut out);
+            }
+            continue;
+        }
+        out.push(declaration.clone());
+    }
+    out
+}
+
+fn expand_all(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    // CSS Cascade 5 §3.3: `all` resets every longhand except `direction`/`unicode-bidi`
+    // and custom properties. Anything other than a CSS-wide keyword (or `var()`) drops.
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    let keyword_ok = crate::properties::is_cascade_wide_keyword(trimmed)
+        || crate::properties::contains_var_reference_pub(trimmed);
+    if !keyword_ok {
+        return;
+    }
+    for longhand in crate::properties::all_longhand_names() {
+        out.push(RawDeclaration {
+            name: (*longhand).to_owned(),
+            value: trimmed.to_vec(),
+            important: declaration.important,
+        });
+    }
+}
+
+fn expand_resolved_shorthand(
+    kind: DeferredShorthand,
+    declaration: &RawDeclaration,
+    out: &mut Vec<RawDeclaration>,
+) {
+    match kind {
+        DeferredShorthand::Edges(longhands) => expand_box4(declaration, &longhands, out),
+        DeferredShorthand::Pair(longhands) => expand_two(declaration, &longhands, out),
+        DeferredShorthand::Background => expand_background(declaration, out),
+    }
+}
+
+fn expand_background(declaration: &RawDeclaration, out: &mut Vec<RawDeclaration>) {
+    let trimmed = ae_css::parser::trim_whitespace_slice(&declaration.value);
+    if crate::properties::is_cascade_wide_keyword(trimmed) {
+        emit_background(declaration, &BackgroundPaint::Wide(trimmed), out);
+        return;
+    }
+    if is_ident(trimmed, "none") {
+        emit_background(declaration, &BackgroundPaint::Reset, out);
+        return;
+    }
+    if parse_color_from_values(trimmed).is_ok() {
+        emit_background(declaration, &BackgroundPaint::Color(trimmed), out);
+        return;
+    }
+    // Unparsed backgrounds stay a single shorthand. Dropping them would erase a value
+    // this engine does not fully parse yet.
+    out.push(declaration.clone());
+}
+
+enum BackgroundPaint<'a> {
+    Wide(&'a [ComponentValue]),
+    Reset,
+    Color(&'a [ComponentValue]),
+}
+
+fn emit_background(
+    declaration: &RawDeclaration,
+    paint: &BackgroundPaint<'_>,
+    out: &mut Vec<RawDeclaration>,
+) {
+    let mut expanded = Vec::with_capacity(BACKGROUND_LONGHANDS.len());
+    for (index, name) in BACKGROUND_LONGHANDS.iter().enumerate() {
+        let value = background_value(paint, name, BACKGROUND_INITIAL[index]);
+        expanded.push(RawDeclaration {
+            name: (*name).to_owned(),
+            value,
+            important: declaration.important,
+        });
+    }
+    if expanded
+        .iter()
+        .all(|decl| crate::properties::validate_declaration_value(&decl.name, &decl.value))
+    {
+        out.extend(expanded);
+    }
+}
+
+fn background_value(paint: &BackgroundPaint<'_>, name: &str, initial: &str) -> Vec<ComponentValue> {
+    match paint {
+        BackgroundPaint::Wide(tokens) => tokens.to_vec(),
+        BackgroundPaint::Color(tokens) if name == "background-color" => tokens.to_vec(),
+        BackgroundPaint::Reset | BackgroundPaint::Color(_) => parse_component_values_str(initial),
+    }
+}
+
+fn is_ident(values: &[ComponentValue], expected: &str) -> bool {
+    matches!(
+        values,
+        [ComponentValue::PreservedToken(Token::Ident(ident))]
+            if ident.eq_ignore_ascii_case(expected)
+    )
+}
+
+/// Splits a declaration value into 1–4 top-level whitespace-separated component groups and
+/// applies the CSS box replication rules.
+///
+/// Spec: CSS Box Model Level 3 §4.1 — one value: all sides; two: vertical/horizontal;
+/// three: top/horizontal/bottom; four: top/right/bottom/left.
+fn expand_box4(declaration: &RawDeclaration, longhands: &[&str; 4], out: &mut Vec<RawDeclaration>) {
+    let groups = whitespace_groups(&declaration.value);
+    // CSS Values 4 §1.4.2/CSS Cascade 4 §4.1: shorthand grammars accept at most four
+    // components; anything longer — or any component invalid for its target longhand —
+    // invalidates the *entire* shorthand declaration atomically. The shorthand never
+    // cascades as itself.
+    if groups.is_empty() || groups.len() > 4 {
+        return;
+    }
+    if groups.len() > 1
+        && groups
+            .iter()
+            .any(|g| crate::properties::is_cascade_wide_keyword(g))
+    {
+        return;
+    }
+    // var()-deferred values cannot be validated yet; everything else must satisfy the
+    // longhand grammar of every position it replicates into.
+    let replicated: Vec<&[ComponentValue]> = match groups.len() {
+        1 => vec![groups[0], groups[0], groups[0], groups[0]],
+        2 => vec![groups[0], groups[1], groups[0], groups[1]],
+        3 => vec![groups[0], groups[1], groups[2], groups[1]],
+        _ => vec![groups[0], groups[1], groups[2], groups[3]],
+    };
+    for (idx, longhand) in longhands.iter().enumerate() {
+        let group = replicated[idx];
+        if !crate::properties::contains_var_reference_pub(group)
+            && !crate::properties::validate_declaration_value(longhand, group)
+        {
+            return;
+        }
+    }
+    for (idx, longhand) in longhands.iter().enumerate() {
+        out.push(RawDeclaration {
+            name: (*longhand).to_owned(),
+            value: replicated[idx].to_vec(),
+            important: declaration.important,
+        });
+    }
+}
+
+/// Expands a two-component shorthand (`first second`); a single value replicates.
+///
+/// Spec: CSS Cascade Level 4 §4.1 — shorthand expansion is strictly atomic: if there are
+/// more than 2 components, CSS-wide keywords are mixed with other tokens, or any target
+/// longhand rejects its component, the entire shorthand declaration is discarded.
+fn expand_two(declaration: &RawDeclaration, longhands: &[&str; 2], out: &mut Vec<RawDeclaration>) {
+    let groups = whitespace_groups(&declaration.value);
+    if groups.is_empty() || groups.len() > 2 {
+        return;
+    }
+    if groups.len() > 1
+        && groups
+            .iter()
+            .any(|g| crate::properties::is_cascade_wide_keyword(g))
+    {
+        return;
+    }
+    let pair = [
+        groups[0],
+        if groups.len() == 2 {
+            groups[1]
+        } else {
+            groups[0]
+        },
+    ];
+    for (idx, longhand) in longhands.iter().enumerate() {
+        let group = pair[idx];
+        if !crate::properties::contains_var_reference_pub(group)
+            && !crate::properties::validate_declaration_value(longhand, group)
+        {
+            return;
+        }
+    }
+    for (idx, longhand) in longhands.iter().enumerate() {
+        out.push(RawDeclaration {
+            name: (*longhand).to_owned(),
+            value: pair[idx].to_vec(),
+            important: declaration.important,
+        });
+    }
+}
+
+/// Splits component values into top-level whitespace-separated groups.
+pub(crate) fn whitespace_groups(values: &[ComponentValue]) -> Vec<&[ComponentValue]> {
+    let mut groups = Vec::new();
+    let mut start = 0_usize;
+    let mut in_group = false;
+    for (idx, value) in values.iter().enumerate() {
+        if matches!(value, ComponentValue::PreservedToken(Token::Whitespace)) {
+            if in_group {
+                groups.push(&values[start..idx]);
+                in_group = false;
+            }
+        } else if !in_group {
+            start = idx;
+            in_group = true;
+        }
+    }
+    if in_group {
+        groups.push(&values[start..]);
+    }
+    groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ae_css::parser::parse_component_values_str;
+
+    fn decl(name: &str, value: &str, important: bool) -> RawDeclaration {
+        RawDeclaration {
+            name: name.to_owned(),
+            value: parse_component_values_str(value),
+            important,
+        }
+    }
+
+    fn input(
+        name: &str,
+        value: &str,
+        important: bool,
+        origin: CascadeOrigin,
+        order: u64,
+    ) -> CascadeInput {
+        CascadeInput {
+            declaration: decl(name, value, important),
+            origin,
+            element_attached: false,
+            layer_position: vec![LAYER_IMPLICIT],
+            specificity: Specificity::ZERO,
+            proximity: None,
+            order,
+            css_wide_only: false,
+            deferred_shorthand: None,
+        }
+    }
+
+    fn winner_value<'a>(out: &'a [CascadedProperty], property: &str) -> &'a [ComponentValue] {
+        out.iter()
+            .find(|c| cascade_property_key(&c.input.declaration.name) == property)
+            .map_or(&[][..], |c| c.input.declaration.value.as_slice())
+    }
+
+    fn has_ident(values: &[ComponentValue], needle: &str) -> bool {
+        values
+            .iter()
+            .any(|v| matches!(v, ComponentValue::PreservedToken(Token::Ident(i)) if i == needle))
+    }
+
+    #[test]
+    fn importance_beats_normal_and_ua_important_beats_author_important() {
+        let inputs = vec![
+            input("color", "red", true, CascadeOrigin::Author, 0),
+            input("color", "blue", false, CascadeOrigin::Author, 1),
+            input("color", "green", true, CascadeOrigin::UserAgent, 0),
+        ];
+        let out = cascade_declarations(&inputs);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].input.origin, CascadeOrigin::UserAgent);
+    }
+
+    #[test]
+    fn element_attached_beats_rule_mapped_before_layers() {
+        // Probe regression: inline important must beat layered author important.
+        let mut layered_important = input("color", "red", true, CascadeOrigin::Author, 0);
+        layered_important.layer_position = vec![0, LAYER_IMPLICIT];
+        let mut inline_important = input("color", "blue", true, CascadeOrigin::Author, 1);
+        inline_important.element_attached = true;
+        let out = cascade_declarations(&[layered_important, inline_important]);
+        assert!(has_ident(winner_value(&out, "color"), "blue"));
+
+        // Normal element-attached beats layered normal as well.
+        let mut layered = input("color", "red", false, CascadeOrigin::Author, 0);
+        layered.layer_position = vec![0, LAYER_IMPLICIT];
+        let mut inline_normal = input("color", "blue", false, CascadeOrigin::Author, 1);
+        inline_normal.element_attached = true;
+        let out = cascade_declarations(&[layered, inline_normal]);
+        assert!(has_ident(winner_value(&out, "color"), "blue"));
+
+        // But element-attached normal still loses to rule-mapped important (importance first).
+        let rule_important = input("color", "red", true, CascadeOrigin::Author, 0);
+        let mut inline_normal = input("color", "blue", false, CascadeOrigin::Author, 1);
+        inline_normal.element_attached = true;
+        let out = cascade_declarations(&[rule_important, inline_normal]);
+        assert!(has_ident(winner_value(&out, "color"), "red"));
+    }
+
+    #[test]
+    fn specificity_precedes_weak_scope_proximity() {
+        // Probe regression: unscoped high-specificity must beat scoped lower-specificity.
+        // #x (1,0,0) unscoped vs scoped div (0,0,1) with proximity 0.
+        let mut unscoped = input("color", "red", false, CascadeOrigin::Author, 0);
+        unscoped.specificity = Specificity::new(1, 0, 0);
+        let mut scoped = input("color", "blue", false, CascadeOrigin::Author, 1);
+        scoped.specificity = Specificity::new(0, 0, 1);
+        scoped.proximity = Some(0);
+        let out = cascade_declarations(&[scoped, unscoped]);
+        assert!(has_ident(winner_value(&out, "color"), "red"));
+    }
+
+    #[test]
+    fn proximity_breaks_specificity_ties_with_finite_beating_infinite() {
+        let mut near = input("color", "red", false, CascadeOrigin::Author, 0);
+        near.proximity = Some(0);
+        let mut far = input("color", "blue", false, CascadeOrigin::Author, 1);
+        far.proximity = Some(2);
+        // Equal specificity: nearer scope wins even though it is earlier in source order.
+        let out = cascade_declarations(&[near.clone(), far]);
+        assert!(has_ident(winner_value(&out, "color"), "red"));
+
+        // CSS Cascade 6 §3.5.5: unscoped declarations have infinite proximity, so the
+        // scoped declaration wins the tie even though the unscoped one is later.
+        let unscoped = input("color", "green", false, CascadeOrigin::Author, 2);
+        let out = cascade_declarations(&[near.clone(), unscoped]);
+        assert!(has_ident(winner_value(&out, "color"), "red"));
+    }
+
+    #[test]
+    fn nested_layer_tree_positions_compare_correctly() {
+        // Spec example ordering: direct rules in @layer a sort AFTER nested a.b rules
+        // (implicit sub-layer after nested layers), so for normal declarations direct-in-a wins.
+        let mut in_nested = input("color", "red", false, CascadeOrigin::Author, 0);
+        in_nested.layer_position = vec![0, 0, LAYER_IMPLICIT]; // a.b implicit sublayer
+        let mut direct_in_a = input("color", "blue", false, CascadeOrigin::Author, 1);
+        direct_in_a.layer_position = vec![0, LAYER_IMPLICIT]; // a implicit sublayer
+        let out = cascade_declarations(&[in_nested, direct_in_a]);
+        assert!(has_ident(winner_value(&out, "color"), "blue"));
+
+        // Important reverses: nested a.b important beats direct-in-a important.
+        let mut in_nested = input("color", "red", true, CascadeOrigin::Author, 0);
+        in_nested.layer_position = vec![0, 0, LAYER_IMPLICIT];
+        let mut direct_in_a = input("color", "blue", true, CascadeOrigin::Author, 1);
+        direct_in_a.layer_position = vec![0, LAYER_IMPLICIT];
+        let out = cascade_declarations(&[in_nested, direct_in_a]);
+        assert!(has_ident(winner_value(&out, "color"), "red"));
+
+        // Unlayered beats all layered normal.
+        let unlayered = input("color", "green", false, CascadeOrigin::Author, 2);
+        let mut in_nested = input("color", "red", false, CascadeOrigin::Author, 0);
+        in_nested.layer_position = vec![0, 0, LAYER_IMPLICIT];
+        let out = cascade_declarations(&[in_nested, unlayered]);
+        assert!(has_ident(winner_value(&out, "color"), "green"));
+    }
+
+    #[test]
+    fn custom_property_names_are_case_sensitive() {
+        let upper = input("--A", "red", false, CascadeOrigin::Author, 0);
+        let lower = input("--a", "blue", false, CascadeOrigin::Author, 1);
+        let out = cascade_declarations(&[upper, lower]);
+        // Both survive as distinct properties.
+        assert_eq!(out.len(), 2);
+        // Standard properties fold case.
+        let upper = input("COLOR", "red", false, CascadeOrigin::Author, 0);
+        let lower = input("color", "blue", false, CascadeOrigin::Author, 1);
+        let out = cascade_declarations(&[upper, lower]);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn margin_expands_with_box_replication() {
+        let expanded = expand_shorthands(&[decl("margin", "1px 2px 3px", false)]);
+        assert_eq!(expanded.len(), 4);
+        assert_eq!(expanded[0].name, "margin-top");
+        assert_eq!(expanded[3].name, "margin-left");
+        assert!(expanded[3].value.iter().any(|v| {
+            matches!(v, ComponentValue::PreservedToken(Token::Dimension { unit, .. }) if unit == "px")
+        }));
+    }
+
+    #[test]
+    fn two_component_and_all_shorthands_are_strictly_atomic() {
+        // Invalid `all: red` drops completely.
+        assert_eq!(expand_shorthands(&[decl("all", "red", false)]).len(), 0);
+        assert_ne!(expand_shorthands(&[decl("all", "initial", false)]).len(), 0);
+
+        // Invalid second component drops entire shorthand atomically.
+        assert_eq!(
+            expand_shorthands(&[decl("overflow", "hidden bogus", false)]).len(),
+            0
+        );
+        // Overlong two-component shorthand drops completely (never pushed raw).
+        assert_eq!(
+            expand_shorthands(&[decl("overflow", "hidden auto scroll", false)]).len(),
+            0
+        );
+
+        // Valid `gap` and `overscroll-behavior` expand cleanly.
+        let gap = expand_shorthands(&[decl("gap", "10px 20px", false)]);
+        assert_eq!(gap.len(), 2);
+        assert_eq!(gap[0].name, "row-gap");
+        assert_eq!(gap[1].name, "column-gap");
+
+        let overscroll = expand_shorthands(&[decl("overscroll-behavior", "contain", false)]);
+        assert_eq!(overscroll.len(), 2);
+        assert_eq!(overscroll[0].name, "overscroll-behavior-x");
+        assert_eq!(overscroll[1].name, "overscroll-behavior-y");
+    }
+}

@@ -1,0 +1,381 @@
+//! DOM-agnostic element abstraction used by the selector matcher and resolver.
+//!
+//! Spec: W3C Selectors Level 4 §18. The style engine never depends on a concrete DOM crate;
+//! any embedder implements [`Element`] for its node handles. String accessors return owned
+//! values so interior-mutability DOM implementations are not forced into borrow-unsafe designs;
+//! hot paths are expected to atomize/intern in a later optimization pass.
+
+// ElementState mirrors the independent boolean pseudo-classes of Selectors 4 §9-§12 one
+// flag per state; bit-packing would obscure the spec mapping for zero benefit at this size.
+#![allow(clippy::struct_excessive_bools)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Maximum element-tree recursion depth for style resolution. Hostile or corrupt trees
+/// deeper than this budget resolve with default styles rather than overflowing the stack.
+pub const MAX_TREE_DEPTH: u32 = 512;
+
+/// Dynamic element state consumed by state pseudo-classes.
+///
+/// Spec: W3C Selectors Level 4 §9–§12.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ElementState {
+    /// `:hover`.
+    pub hover: bool,
+    /// `:active`.
+    pub active: bool,
+    /// `:focus`.
+    pub focus: bool,
+    /// `:focus-visible`.
+    pub focus_visible: bool,
+    /// `:focus-within`.
+    pub focus_within: bool,
+    /// `:enabled`.
+    pub enabled: bool,
+    /// `:disabled`.
+    pub disabled: bool,
+    /// `:checked`.
+    pub checked: bool,
+    /// `:indeterminate`.
+    pub indeterminate: bool,
+    /// `:read-only`.
+    pub read_only: bool,
+    /// `:read-write`.
+    pub read_write: bool,
+    /// `:required`.
+    pub required: bool,
+    /// `:optional`.
+    pub optional: bool,
+    /// `:valid`.
+    pub valid: bool,
+    /// `:invalid`.
+    pub invalid: bool,
+    /// `:link`/`:any-link` (element is a hyperlink).
+    pub link: bool,
+    /// `:visited`.
+    pub visited: bool,
+    /// `:target`.
+    pub target: bool,
+    /// `:open`.
+    pub open: bool,
+    /// `:fullscreen`.
+    pub fullscreen: bool,
+    /// `:modal`.
+    pub modal: bool,
+    /// `:placeholder-shown`.
+    pub placeholder_shown: bool,
+    /// `:autofill`.
+    pub autofill: bool,
+    /// `:default`.
+    pub default: bool,
+    /// `:playing`.
+    pub playing: bool,
+    /// `:paused`.
+    pub paused: bool,
+    /// `:blank` input.
+    pub blank: bool,
+    /// `:popover-open`.
+    pub popover_open: bool,
+    /// `:in-range`.
+    pub in_range: bool,
+    /// `:out-of-range`.
+    pub out_of_range: bool,
+    /// `:user-valid`.
+    pub user_valid: bool,
+    /// `:user-invalid`.
+    pub user_invalid: bool,
+}
+
+/// A DOM element handle. Implementations must be cheaply cloneable and reference stable nodes.
+pub trait Element: Clone + PartialEq {
+    /// Element local name (ASCII lowercase for HTML elements in HTML documents).
+    fn tag_name(&self) -> String;
+    /// Namespace URI; empty string means no namespace. HTML elements use the HTML namespace.
+    fn namespace(&self) -> String;
+    /// `id` attribute value, if any.
+    fn id(&self) -> Option<String>;
+    /// Whether the `class` attribute contains `class` as a whitespace-separated token.
+    fn has_class(&self, class: &str) -> bool;
+    /// Space-separated class attribute value, if present (used for hashing/share keys).
+    fn class_attr(&self) -> Option<String>;
+    /// Attribute lookup by local name. HTML documents lowercase names before lookup.
+    fn attribute(&self, name: &str) -> Option<String>;
+    /// Parent element, skipping non-element nodes.
+    fn parent_element(&self) -> Option<Self>;
+    /// Previous element sibling.
+    fn prev_sibling_element(&self) -> Option<Self>;
+    /// Next element sibling.
+    fn next_sibling_element(&self) -> Option<Self>;
+    /// First child element.
+    fn first_child_element(&self) -> Option<Self>;
+    /// Whether this element has no child nodes at all (including text), for `:empty`.
+    fn is_empty_element(&self) -> bool;
+    /// Whether this element is the document root element.
+    fn is_root(&self) -> bool;
+    /// Dynamic state flags.
+    fn state(&self) -> ElementState;
+    /// Content language for `:lang()`.
+    fn lang(&self) -> Option<String> {
+        None
+    }
+    /// Directionality for `:dir()`: `ltr` or `rtl`.
+    fn directionality(&self) -> String {
+        "ltr".to_owned()
+    }
+    /// Whether the element is the shadow host for `:host` matching.
+    fn is_shadow_host(&self) -> bool {
+        false
+    }
+
+    /// Raw `style` attribute text, if present. Inline declarations are element-attached
+    /// cascade participants (CSS Cascade 5 §6.1 criterion 3), so the resolver must see them
+    /// on every element — including ancestors, whose inline custom properties inherit.
+    fn style_attribute(&self) -> Option<String> {
+        None
+    }
+
+    /// Namespace URI of the named attribute, empty string for no-namespace attributes
+    /// (the overwhelmingly common case; HTML parser-produced attributes are always
+    /// no-namespace except for a fixed set like `xml:lang`).
+    fn attribute_namespace(&self, _name: &str) -> String {
+        String::new()
+    }
+
+    /// Whether this element is a registered (defined) custom element. Without a custom
+    /// element registry — which belongs to the DOM milestone — every custom-form element
+    /// is undefined, so the default is false.
+    fn is_defined_custom(&self) -> bool {
+        false
+    }
+}
+
+/// In-memory tree used by tests, the resolver harness, and embedders prototyping DOM backends.
+#[derive(Debug)]
+pub struct TestTree {
+    nodes: RefCell<Vec<TestNode>>,
+}
+
+#[derive(Debug)]
+struct TestNode {
+    tag: String,
+    namespace: String,
+    id: Option<String>,
+    classes: Vec<String>,
+    attrs: HashMap<String, String>,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    has_text_children: bool,
+    state: ElementState,
+    lang: Option<String>,
+    dir: String,
+}
+
+impl Default for TestTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestTree {
+    /// Creates an empty test tree.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            nodes: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Adds an element; returns its node index.
+    pub fn add(self: &Rc<Self>, tag: &str, parent: Option<usize>) -> usize {
+        let mut nodes = self.nodes.borrow_mut();
+        let idx = nodes.len();
+        nodes.push(TestNode {
+            tag: tag.to_ascii_lowercase(),
+            namespace: "http://www.w3.org/1999/xhtml".to_owned(),
+            id: None,
+            classes: Vec::new(),
+            attrs: HashMap::new(),
+            parent,
+            children: Vec::new(),
+            has_text_children: false,
+            state: ElementState::default(),
+            lang: None,
+            dir: "ltr".to_owned(),
+        });
+        if let Some(p) = parent
+            && let Some(pnode) = nodes.get_mut(p)
+        {
+            pnode.children.push(idx);
+        }
+        idx
+    }
+
+    /// Element handle by index.
+    #[must_use]
+    pub fn element(self: &Rc<Self>, idx: usize) -> TestElement {
+        TestElement {
+            tree: Rc::clone(self),
+            idx,
+        }
+    }
+}
+
+/// Handle to an element inside a [`TestTree`].
+#[derive(Debug, Clone)]
+pub struct TestElement {
+    tree: Rc<TestTree>,
+    idx: usize,
+}
+
+impl PartialEq for TestElement {
+    fn eq(&self, other: &Self) -> bool {
+        self.idx == other.idx && Rc::ptr_eq(&self.tree, &other.tree)
+    }
+}
+
+impl TestElement {
+    /// Node index within the tree.
+    #[must_use]
+    pub const fn index(&self) -> usize {
+        self.idx
+    }
+
+    /// Sets the id attribute.
+    pub fn set_id(&self, id: &str) {
+        self.tree.nodes.borrow_mut()[self.idx].id = Some(id.to_owned());
+    }
+
+    /// Adds a class token.
+    pub fn add_class(&self, class: &str) {
+        self.tree.nodes.borrow_mut()[self.idx]
+            .classes
+            .push(class.to_owned());
+    }
+
+    /// Sets an attribute.
+    pub fn set_attr(&self, name: &str, value: &str) {
+        self.tree.nodes.borrow_mut()[self.idx]
+            .attrs
+            .insert(name.to_ascii_lowercase(), value.to_owned());
+    }
+
+    /// Marks the element as containing text (so `:empty` fails).
+    pub fn set_has_text(&self, has_text: bool) {
+        self.tree.nodes.borrow_mut()[self.idx].has_text_children = has_text;
+    }
+
+    /// Mutates state flags.
+    pub fn set_state(&self, f: impl FnOnce(&mut ElementState)) {
+        f(&mut self.tree.nodes.borrow_mut()[self.idx].state);
+    }
+
+    /// Sets content language.
+    pub fn set_lang(&self, lang: &str) {
+        self.tree.nodes.borrow_mut()[self.idx].lang = Some(lang.to_owned());
+    }
+}
+
+impl Element for TestElement {
+    fn tag_name(&self) -> String {
+        self.tree.nodes.borrow()[self.idx].tag.clone()
+    }
+
+    fn namespace(&self) -> String {
+        self.tree.nodes.borrow()[self.idx].namespace.clone()
+    }
+
+    fn id(&self) -> Option<String> {
+        self.tree.nodes.borrow()[self.idx].id.clone()
+    }
+
+    fn has_class(&self, class: &str) -> bool {
+        self.tree.nodes.borrow()[self.idx]
+            .classes
+            .iter()
+            .any(|c| c == class)
+    }
+
+    fn class_attr(&self) -> Option<String> {
+        let nodes = self.tree.nodes.borrow();
+        let classes = &nodes[self.idx].classes;
+        if classes.is_empty() {
+            None
+        } else {
+            Some(classes.join(" "))
+        }
+    }
+
+    fn attribute(&self, name: &str) -> Option<String> {
+        self.tree.nodes.borrow()[self.idx]
+            .attrs
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+    }
+
+    fn parent_element(&self) -> Option<Self> {
+        let parent = self.tree.nodes.borrow()[self.idx].parent?;
+        Some(Self {
+            tree: Rc::clone(&self.tree),
+            idx: parent,
+        })
+    }
+
+    fn prev_sibling_element(&self) -> Option<Self> {
+        let nodes = self.tree.nodes.borrow();
+        let parent = nodes[self.idx].parent?;
+        let siblings = &nodes[parent].children;
+        let pos = siblings.iter().position(|c| *c == self.idx)?;
+        let prev = pos.checked_sub(1).map(|p| siblings[p])?;
+        Some(Self {
+            tree: Rc::clone(&self.tree),
+            idx: prev,
+        })
+    }
+
+    fn next_sibling_element(&self) -> Option<Self> {
+        let nodes = self.tree.nodes.borrow();
+        let parent = nodes[self.idx].parent?;
+        let siblings = &nodes[parent].children;
+        let pos = siblings.iter().position(|c| *c == self.idx)?;
+        let next = siblings.get(pos + 1)?;
+        Some(Self {
+            tree: Rc::clone(&self.tree),
+            idx: *next,
+        })
+    }
+
+    fn first_child_element(&self) -> Option<Self> {
+        let child = *self.tree.nodes.borrow()[self.idx].children.first()?;
+        Some(Self {
+            tree: Rc::clone(&self.tree),
+            idx: child,
+        })
+    }
+
+    fn is_empty_element(&self) -> bool {
+        let nodes = self.tree.nodes.borrow();
+        nodes[self.idx].children.is_empty() && !nodes[self.idx].has_text_children
+    }
+
+    fn is_root(&self) -> bool {
+        self.tree.nodes.borrow()[self.idx].parent.is_none()
+    }
+
+    fn state(&self) -> ElementState {
+        self.tree.nodes.borrow()[self.idx].state
+    }
+
+    fn lang(&self) -> Option<String> {
+        self.tree.nodes.borrow()[self.idx].lang.clone()
+    }
+
+    fn directionality(&self) -> String {
+        self.tree.nodes.borrow()[self.idx].dir.clone()
+    }
+
+    fn style_attribute(&self) -> Option<String> {
+        self.attribute("style")
+    }
+}

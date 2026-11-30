@@ -217,7 +217,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Medium-Large, high confidence.
 
 ### N04 — M1 CSS Syntax, Typed Values, Selectors 4 & Serial Cascade
-- **State**: `active` (Wave 1 Worker 6 on `lane/n04-css-style`)
+- **State**: `verified` (checkpoint merged from `lane/n04-css-style` @ `0ed864a`. The 12 cascade findings are fixed on the lane and its verify passed. Container, style, and scroll queries still need a layout engine. Full WPT CSS suites were not run.)
 - **Requirements covered**: §7 (CSS Syntax 3, typed values, compiled Selectors 4), §10 (cascade, layers, `@scope`, nesting, custom properties, initial serial restyle)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N01` (`ae-specgen` CSS tables)
 - **Acceptance prerequisites**: `N01` (WPT `/css/css-syntax`, `/css/selectors`, `/css/css-cascade`)

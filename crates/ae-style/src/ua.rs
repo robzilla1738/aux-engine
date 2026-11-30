@@ -1,0 +1,109 @@
+//! User-agent stylesheet implementing the HTML rendering section defaults.
+//!
+//! Spec: WHATWG HTML §15 (Rendering) — the rules below cover the flow-layout-relevant
+//! parts of §15.3.1–§15.3.7 (display types, margins, phrasing content) that the engine can
+//! express in CSS. Table/form/media sections are included where they are plain CSS.
+
+use std::sync::Arc;
+
+use ae_css::stylesheet::Stylesheet;
+
+/// UA stylesheet source text. Deliberately a string constant so it can be audited against
+/// WHATWG HTML §15 line by line.
+pub const UA_STYLESHEET_TEXT: &str = r"
+/* WHATWG HTML §15.3.1: hidden elements */
+[hidden], template, script, style, head, title, meta, link, base, param, source, track {
+    display: none;
+}
+
+/* WHATWG HTML §15.3.2: the page */
+html, body { display: block; }
+body { margin: 8px; }
+
+/* WHATWG HTML §15.3.3: flow content */
+article, aside, details, div, dt, figcaption, footer, form, header, hgroup, hr, main, nav,
+section, summary { display: block; }
+address { display: block; font-style: italic; }
+h1 { display: block; font-size: 2em; margin-block: 0.67em; font-weight: bold; }
+h2 { display: block; font-size: 1.5em; margin-block: 0.83em; font-weight: bold; }
+h3 { display: block; font-size: 1.17em; margin-block: 1em; font-weight: bold; }
+h4 { display: block; font-size: 1em; margin-block: 1.33em; font-weight: bold; }
+h5 { display: block; font-size: 0.83em; margin-block: 1.67em; font-weight: bold; }
+h6 { display: block; font-size: 0.67em; margin-block: 2.33em; font-weight: bold; }
+p { display: block; margin-block: 1em; }
+blockquote, figure { display: block; margin-block: 1em; margin-inline: 40px; }
+pre { display: block; font-family: monospace; white-space: pre; margin-block: 1em; }
+
+/* WHATWG HTML §15.3.4: phrasing content */
+cite, dfn, em, i, var { font-style: italic; }
+b, strong { font-weight: bold; }
+code, kbd, samp, tt { font-family: monospace; }
+u, ins { text-decoration-line: underline; }
+s, strike, del { text-decoration-line: line-through; }
+big { font-size: larger; }
+small { font-size: smaller; }
+sub { vertical-align: sub; font-size: smaller; }
+sup { vertical-align: super; font-size: smaller; }
+mark { background-color: rgb(255, 255, 0); color: rgb(0, 0, 0); }
+abbr[title], acronym[title] { text-decoration-line: underline; }
+br { display: inline; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+
+/* WHATWG HTML §15.3.5: lists */
+ul, menu, dir { display: block; list-style-type: disc; margin-block: 1em; padding-inline-start: 40px; }
+ol { display: block; list-style-type: decimal; margin-block: 1em; padding-inline-start: 40px; }
+li { display: list-item; }
+ol ul, ul ul, ol ol, ul ol { margin-block: 0px; }
+dd { display: block; margin-inline-start: 40px; }
+dl { display: block; margin-block: 1em; }
+
+/* WHATWG HTML §15.3.6: tables */
+table { display: table; border-collapse: separate; border-spacing: 2px; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; }
+th { font-weight: bold; text-align: center; }
+caption { display: table-caption; }
+colgroup { display: table-column-group; }
+col { display: table-column; }
+
+/* links and forms */
+a:any-link { color: rgb(0, 0, 238); text-decoration-line: underline; cursor: pointer; }
+a:any-link:visited { color: rgb(85, 26, 139); }
+a:active { color: rgb(255, 0, 0); }
+input, textarea, select, button { display: inline-block; font-family: inherit; }
+fieldset { display: block; margin-inline: 2px; padding-block: 0.35em; padding-inline: 0.75em; }
+legend { display: block; padding-inline: 2px; }
+button { cursor: default; }
+img { display: inline; }
+noscript { display: inline; }
+";
+
+/// Parses and returns the immutable UA stylesheet.
+///
+/// Spec: WHATWG HTML §15. The parse is deterministic; the stylesheet is content-addressed
+/// and therefore trivially shareable across documents.
+#[must_use]
+pub fn ua_stylesheet() -> Arc<Stylesheet> {
+    Stylesheet::parse(UA_STYLESHEET_TEXT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ua_sheet_parses_with_style_rules() {
+        let sheet = ua_stylesheet();
+        assert_ne!(sheet.style_rules.len(), 0);
+        assert!(
+            sheet
+                .style_rules
+                .iter()
+                .any(|rule| rule.selector_text.contains("body"))
+        );
+    }
+}

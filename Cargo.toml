@@ -7,6 +7,8 @@ members = [
     "crates/ae-url",
     "crates/ae-encoding",
     "crates/ae-net",
+    "crates/ae-css",
+    "crates/ae-style",
     "crates/ae-ipc-schema",
     "crates/ae-ipc",
     "crates/ae-sandbox",
@@ -34,6 +36,8 @@ ae-gc = { path = "crates/ae-gc" }
 ae-url = { path = "crates/ae-url" }
 ae-encoding = { path = "crates/ae-encoding" }
 ae-net = { path = "crates/ae-net" }
+ae-css = { path = "crates/ae-css" }
+ae-style = { path = "crates/ae-style" }
 ae-ipc-schema = { path = "crates/ae-ipc-schema" }
 ae-ipc = { path = "crates/ae-ipc" }
 ae-sandbox = { path = "crates/ae-sandbox" }

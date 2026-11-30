@@ -62,6 +62,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-jit-masm"
+version = "0.1.0"
+
+[[package]]
+name = "ae-js-bytecode"
+version = "0.1.0"
+dependencies = [
+ "ae-js-syntax",
+]
+
+[[package]]
+name = "ae-js-syntax"
+version = "0.1.0"
+dependencies = [
+ "unicode-ident",
+]
+
+[[package]]
+name = "ae-js-vm"
+version = "0.1.0"
+dependencies = [
+ "ae-gc",
+ "ae-jit-masm",
+ "ae-js-bytecode",
+ "ae-js-syntax",
+ "ae-regex",
+]
+
+[[package]]
 name = "ae-kernel"
 version = "0.1.0"
 dependencies = [
@@ -110,6 +139,13 @@ version = "0.1.0"
 dependencies = [
  "ae-gpu",
  "ae-shader",
+]
+
+[[package]]
+name = "ae-regex"
+version = "0.1.0"
+dependencies = [
+ "unicode-ident",
 ]
 
 [[package]]

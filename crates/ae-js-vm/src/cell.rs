@@ -1,0 +1,560 @@
+//! One garbage-collected JavaScript cell.
+//!
+//! Spec: ECMA-262 §6.1.7 (objects), §9.1 (environment records), §10.2 (function objects).
+//! Every strong edge is a [`GcField`]. The NaN-box bits stored beside an edge are a cache;
+//! after a moving collection the VM rebuilds them from the field.
+
+use std::collections::BTreeMap;
+
+use ae_gc::cage::CompressedPtr;
+use ae_gc::snapshot::{SnapshotCodec, SnapshotEdgeBuilder};
+use ae_gc::{GcField, PointerUpdater, SnapshotError, Trace, Tracer};
+
+use crate::value;
+
+/// Ordinary object.
+pub(crate) const KIND_ORDINARY: u8 = 1;
+/// Array exotic object.
+pub(crate) const KIND_ARRAY: u8 = 2;
+/// Function, method, or native.
+pub(crate) const KIND_FUNCTION: u8 = 3;
+/// Declarative or `with` environment.
+pub(crate) const KIND_ENV: u8 = 4;
+/// String exotic / boxed string.
+pub(crate) const KIND_STRING: u8 = 5;
+/// RegExp instance.
+pub(crate) const KIND_REGEXP: u8 = 6;
+/// Boxed number.
+pub(crate) const KIND_NUMBER: u8 = 7;
+/// Boxed boolean.
+pub(crate) const KIND_BOOL: u8 = 8;
+/// Error instance.
+pub(crate) const KIND_ERROR: u8 = 9;
+/// Unmapped arguments object. Sloppy mapped arguments are absent.
+pub(crate) const KIND_ARGUMENTS: u8 = 10;
+/// Array or for-in iterator.
+pub(crate) const KIND_ITER: u8 = 11;
+
+/// `var`
+pub(crate) const BIND_VAR: u8 = 0;
+/// `let`
+pub(crate) const BIND_LET: u8 = 1;
+/// `const`
+pub(crate) const BIND_CONST: u8 = 2;
+
+/// Property or binding key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Key {
+    /// String key. Lone surrogates are not represented.
+    Str(String),
+    /// Symbol id.
+    Sym(u32),
+}
+
+/// Immediate bits plus the only real object edge.
+#[derive(Debug)]
+pub(crate) struct Slot {
+    /// NaN-box bits. Ignored for the pointer when `edge` is non-null.
+    pub imm: u64,
+    /// Object capability. Null when the value is an immediate.
+    pub edge: GcField<JsCell>,
+}
+
+impl Slot {
+    /// `undefined`, with no edge.
+    #[must_use]
+    pub(crate) fn undef() -> Self {
+        Self {
+            imm: value::undef(),
+            edge: GcField::null(),
+        }
+    }
+
+    /// Immediate with a null edge.
+    #[must_use]
+    pub(crate) fn imm(bits: u64) -> Self {
+        Self {
+            imm: bits,
+            edge: GcField::null(),
+        }
+    }
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self::undef()
+    }
+}
+
+/// Data or accessor property (ECMA-262 §6.1.7.1).
+#[derive(Debug)]
+pub(crate) struct Prop {
+    /// Key.
+    pub key: Key,
+    /// Data value.
+    pub value: Slot,
+    /// Getter function, or null.
+    pub getter: GcField<JsCell>,
+    /// Setter function, or null.
+    pub setter: GcField<JsCell>,
+    /// `[[Writable]]` for data properties.
+    pub writable: bool,
+    /// `[[Enumerable]]`.
+    pub enumerable: bool,
+    /// `[[Configurable]]`.
+    pub configurable: bool,
+    /// Accessor when true.
+    pub accessor: bool,
+}
+
+impl Prop {
+    /// Writable, enumerable, configurable data property.
+    #[must_use]
+    pub(crate) fn data(key: Key, imm: u64) -> Self {
+        Self {
+            key,
+            value: Slot::imm(imm),
+            getter: GcField::null(),
+            setter: GcField::null(),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+            accessor: false,
+        }
+    }
+}
+
+/// Environment binding.
+#[derive(Debug)]
+pub(crate) struct Binding {
+    /// Name.
+    pub name: String,
+    /// [`BIND_VAR`], [`BIND_LET`], or [`BIND_CONST`].
+    pub kind: u8,
+    /// `const` is not mutable.
+    pub mutable: bool,
+    /// False while a `let` or `const` is in the temporal dead zone.
+    pub initialized: bool,
+    /// Value.
+    pub slot: Slot,
+}
+
+/// JavaScript object, environment, or primitive box allocated in the cage.
+#[derive(Debug)]
+pub(crate) struct JsCell {
+    /// [`KIND_ORDINARY`] and the other kind tags.
+    pub kind: u8,
+    /// `[[Extensible]]`.
+    pub extensible: bool,
+    /// Strict function.
+    pub strict: bool,
+    /// Arrow function.
+    pub arrow: bool,
+    /// `[[Construct]]` is present.
+    pub constructable: bool,
+    /// Derived constructor.
+    pub derived: bool,
+    /// `with` environment.
+    pub with_obj: bool,
+    /// Iterator exhausted.
+    pub iter_done: bool,
+    /// Native function id. Zero is a bytecode function.
+    pub native_id: u32,
+    /// Bytecode function index.
+    pub func_id: u32,
+    /// Symbol id for a boxed symbol, or a well-known symbol stored as data.
+    pub symbol_id: u32,
+    /// Iterator cursor.
+    pub iter_index: u32,
+    /// Array length, or `Function.length`.
+    pub length: f64,
+    /// Boxed number, or `RegExp` `lastIndex`.
+    pub number: f64,
+    /// Function name, error name, or binding name cache.
+    pub name: String,
+    /// String contents, error message, or regexp source.
+    pub text: String,
+    /// RegExp flags source.
+    pub flags: String,
+    /// Enumerated keys for `for-in`, or iterator state.
+    pub keys: Vec<String>,
+    /// `[[Prototype]]`.
+    pub proto: GcField<JsCell>,
+    /// Own string and symbol properties, in insertion order.
+    pub props: Vec<Prop>,
+    /// Array-index elements.
+    pub elements: BTreeMap<u32, Slot>,
+    /// Captured environment for a closure.
+    pub env: GcField<JsCell>,
+    /// `[[HomeObject]]`.
+    pub home: GcField<JsCell>,
+    /// Outer environment.
+    pub parent: GcField<JsCell>,
+    /// `with` object, iterator target, or related object.
+    pub target: GcField<JsCell>,
+    /// Environment bindings.
+    pub bindings: Vec<Binding>,
+    /// Arrow-captured `this` bits.
+    pub captured_this_imm: u64,
+    /// Arrow-captured `this` object.
+    pub captured_this: GcField<JsCell>,
+    /// Arrow-captured `new.target` bits.
+    pub captured_target_imm: u64,
+    /// Arrow-captured `new.target` object.
+    pub captured_target: GcField<JsCell>,
+}
+
+impl JsCell {
+    /// Extensible ordinary object with a null prototype.
+    #[must_use]
+    pub(crate) fn ordinary() -> Self {
+        Self::blank(KIND_ORDINARY)
+    }
+
+    /// Blank cell of `kind`.
+    #[must_use]
+    pub(crate) fn blank(kind: u8) -> Self {
+        Self {
+            kind,
+            extensible: true,
+            strict: false,
+            arrow: false,
+            constructable: false,
+            derived: false,
+            with_obj: false,
+            iter_done: false,
+            native_id: 0,
+            func_id: 0,
+            symbol_id: 0,
+            iter_index: 0,
+            length: 0.0,
+            number: 0.0,
+            name: String::new(),
+            text: String::new(),
+            flags: String::new(),
+            keys: Vec::new(),
+            proto: GcField::null(),
+            props: Vec::new(),
+            elements: BTreeMap::new(),
+            env: GcField::null(),
+            home: GcField::null(),
+            parent: GcField::null(),
+            target: GcField::null(),
+            bindings: Vec::new(),
+            captured_this_imm: value::undef(),
+            captured_this: GcField::null(),
+            captured_target_imm: value::undef(),
+            captured_target: GcField::null(),
+        }
+    }
+}
+
+fn mark_slot(slot: &Slot, tracer: &mut Tracer<'_>) {
+    tracer.mark_field(&slot.edge);
+}
+
+fn update_slot(slot: &mut Slot, updater: &mut PointerUpdater<'_>) {
+    updater.update_field(&mut slot.edge);
+}
+
+// SAFETY: every GcField in JsCell is visited here and in update_pointers:
+// proto, each property value/getter/setter, each element slot, env, home, parent,
+// target, captured this, captured new.target, and each binding slot.
+// String, Vec, and BTreeMap payloads own their bytes; they are not compressed pointers.
+#[allow(unsafe_code)]
+unsafe impl Trace for JsCell {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        tracer.mark_field(&self.proto);
+        for prop in &self.props {
+            mark_slot(&prop.value, tracer);
+            tracer.mark_field(&prop.getter);
+            tracer.mark_field(&prop.setter);
+        }
+        for slot in self.elements.values() {
+            mark_slot(slot, tracer);
+        }
+        tracer.mark_field(&self.env);
+        tracer.mark_field(&self.home);
+        tracer.mark_field(&self.parent);
+        tracer.mark_field(&self.target);
+        for binding in &self.bindings {
+            mark_slot(&binding.slot, tracer);
+        }
+        tracer.mark_field(&self.captured_this);
+        tracer.mark_field(&self.captured_target);
+    }
+
+    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+        updater.update_field(&mut self.proto);
+        for prop in &mut self.props {
+            update_slot(&mut prop.value, updater);
+            updater.update_field(&mut prop.getter);
+            updater.update_field(&mut prop.setter);
+        }
+        for slot in self.elements.values_mut() {
+            update_slot(slot, updater);
+        }
+        updater.update_field(&mut self.env);
+        updater.update_field(&mut self.home);
+        updater.update_field(&mut self.parent);
+        updater.update_field(&mut self.target);
+        for binding in &mut self.bindings {
+            update_slot(&mut binding.slot, updater);
+        }
+        updater.update_field(&mut self.captured_this);
+        updater.update_field(&mut self.captured_target);
+    }
+}
+
+impl SnapshotCodec for JsCell {
+    fn encode_snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"AEJSCEL1");
+        out.push(self.kind);
+        out.push(u8::from(self.extensible));
+        out.push(u8::from(self.strict));
+        out.push(u8::from(self.arrow));
+        out.push(u8::from(self.constructable));
+        out.push(u8::from(self.derived));
+        out.push(u8::from(self.with_obj));
+        out.push(u8::from(self.iter_done));
+        push_u32(&mut out, self.native_id);
+        push_u32(&mut out, self.func_id);
+        push_u32(&mut out, self.symbol_id);
+        push_u32(&mut out, self.iter_index);
+        push_f64(&mut out, self.length);
+        push_f64(&mut out, self.number);
+        push_str(&mut out, &self.name);
+        push_str(&mut out, &self.text);
+        push_str(&mut out, &self.flags);
+        push_u32(&mut out, u32_len(self.keys.len())?);
+        for key in &self.keys {
+            push_str(&mut out, key);
+        }
+        push_u32(&mut out, u32_len(self.props.len())?);
+        for prop in &self.props {
+            encode_key(&mut out, &prop.key);
+            push_u64(&mut out, prop.value.imm);
+            push_u32(&mut out, prop.value.edge.raw().raw());
+            push_u32(&mut out, prop.getter.raw().raw());
+            push_u32(&mut out, prop.setter.raw().raw());
+            out.push(u8::from(prop.writable));
+            out.push(u8::from(prop.enumerable));
+            out.push(u8::from(prop.configurable));
+            out.push(u8::from(prop.accessor));
+        }
+        push_u32(&mut out, u32_len(self.elements.len())?);
+        for (index, slot) in &self.elements {
+            push_u32(&mut out, *index);
+            push_u64(&mut out, slot.imm);
+            push_u32(&mut out, slot.edge.raw().raw());
+        }
+        push_u32(&mut out, u32_len(self.bindings.len())?);
+        for binding in &self.bindings {
+            push_str(&mut out, &binding.name);
+            out.push(binding.kind);
+            out.push(u8::from(binding.mutable));
+            out.push(u8::from(binding.initialized));
+            push_u64(&mut out, binding.slot.imm);
+            push_u32(&mut out, binding.slot.edge.raw().raw());
+        }
+        push_u32(&mut out, self.proto.raw().raw());
+        push_u32(&mut out, self.env.raw().raw());
+        push_u32(&mut out, self.home.raw().raw());
+        push_u32(&mut out, self.parent.raw().raw());
+        push_u32(&mut out, self.target.raw().raw());
+        push_u64(&mut out, self.captured_this_imm);
+        push_u32(&mut out, self.captured_this.raw().raw());
+        push_u64(&mut out, self.captured_target_imm);
+        push_u32(&mut out, self.captured_target.raw().raw());
+        Ok(out)
+    }
+
+    fn decode_snapshot(_bytes: &[u8]) -> Result<Self, SnapshotError> {
+        Err(SnapshotError::CodecError(
+            "JsCell edges require the snapshot edge builder".to_owned(),
+        ))
+    }
+
+    fn decode_snapshot_with_edges(
+        bytes: &[u8],
+        edges: &SnapshotEdgeBuilder,
+    ) -> Result<Self, SnapshotError> {
+        let mut cur = Cursor { bytes, i: 0 };
+        let magic = cur.take(8)?;
+        if magic != b"AEJSCEL1" {
+            return Err(SnapshotError::CodecError("bad JsCell magic".to_owned()));
+        }
+        let mut cell = Self::blank(cur.u8()?);
+        cell.extensible = cur.u8()? == 1;
+        cell.strict = cur.u8()? == 1;
+        cell.arrow = cur.u8()? == 1;
+        cell.constructable = cur.u8()? == 1;
+        cell.derived = cur.u8()? == 1;
+        cell.with_obj = cur.u8()? == 1;
+        cell.iter_done = cur.u8()? == 1;
+        cell.native_id = cur.u32()?;
+        cell.func_id = cur.u32()?;
+        cell.symbol_id = cur.u32()?;
+        cell.iter_index = cur.u32()?;
+        cell.length = cur.f64()?;
+        cell.number = cur.f64()?;
+        cell.name = cur.str()?;
+        cell.text = cur.str()?;
+        cell.flags = cur.str()?;
+        let key_len = cur.u32()?;
+        for _ in 0..key_len {
+            cell.keys.push(cur.str()?);
+        }
+        let prop_len = cur.u32()?;
+        for _ in 0..prop_len {
+            let key = decode_key(&mut cur)?;
+            let imm = cur.u64()?;
+            let edge = cur.u32()?;
+            let getter = cur.u32()?;
+            let setter = cur.u32()?;
+            cell.props.push(Prop {
+                key,
+                value: Slot {
+                    imm,
+                    edge: edges.field(CompressedPtr::from_raw(edge)),
+                },
+                getter: edges.field(CompressedPtr::from_raw(getter)),
+                setter: edges.field(CompressedPtr::from_raw(setter)),
+                writable: cur.u8()? == 1,
+                enumerable: cur.u8()? == 1,
+                configurable: cur.u8()? == 1,
+                accessor: cur.u8()? == 1,
+            });
+        }
+        let elem_len = cur.u32()?;
+        for _ in 0..elem_len {
+            let index = cur.u32()?;
+            let imm = cur.u64()?;
+            let edge = cur.u32()?;
+            cell.elements.insert(
+                index,
+                Slot {
+                    imm,
+                    edge: edges.field(CompressedPtr::from_raw(edge)),
+                },
+            );
+        }
+        let bind_len = cur.u32()?;
+        for _ in 0..bind_len {
+            cell.bindings.push(Binding {
+                name: cur.str()?,
+                kind: cur.u8()?,
+                mutable: cur.u8()? == 1,
+                initialized: cur.u8()? == 1,
+                slot: Slot {
+                    imm: cur.u64()?,
+                    edge: edges.field(CompressedPtr::from_raw(cur.u32()?)),
+                },
+            });
+        }
+        cell.proto = edges.field(CompressedPtr::from_raw(cur.u32()?));
+        cell.env = edges.field(CompressedPtr::from_raw(cur.u32()?));
+        cell.home = edges.field(CompressedPtr::from_raw(cur.u32()?));
+        cell.parent = edges.field(CompressedPtr::from_raw(cur.u32()?));
+        cell.target = edges.field(CompressedPtr::from_raw(cur.u32()?));
+        cell.captured_this_imm = cur.u64()?;
+        cell.captured_this = edges.field(CompressedPtr::from_raw(cur.u32()?));
+        cell.captured_target_imm = cur.u64()?;
+        cell.captured_target = edges.field(CompressedPtr::from_raw(cur.u32()?));
+        Ok(cell)
+    }
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], SnapshotError> {
+        let end = self.i.checked_add(n).ok_or_else(truncated)?;
+        let slice = self.bytes.get(self.i..end).ok_or_else(truncated)?;
+        self.i = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, SnapshotError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, SnapshotError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, SnapshotError> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn f64(&mut self) -> Result<f64, SnapshotError> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+
+    fn str(&mut self) -> Result<String, SnapshotError> {
+        let len = usize::try_from(self.u32()?)
+            .map_err(|_| SnapshotError::CodecError("string length overflows".to_owned()))?;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| SnapshotError::CodecError("string is not utf-8".to_owned()))
+    }
+}
+
+fn truncated() -> SnapshotError {
+    SnapshotError::CodecError("truncated JsCell snapshot".to_owned())
+}
+
+fn u32_len(len: usize) -> Result<u32, SnapshotError> {
+    u32::try_from(len).map_err(|_| SnapshotError::CodecError("collection exceeds u32".to_owned()))
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_f64(out: &mut Vec<u8>, value: f64) {
+    push_u64(out, value.to_bits());
+}
+
+fn push_str(out: &mut Vec<u8>, text: &str) {
+    let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    push_u32(out, len);
+    let bytes = text.as_bytes();
+    let end = usize::try_from(len).unwrap_or(0).min(bytes.len());
+    if let Some(slice) = bytes.get(..end) {
+        out.extend_from_slice(slice);
+    }
+}
+
+fn encode_key(out: &mut Vec<u8>, key: &Key) {
+    match key {
+        Key::Str(text) => {
+            out.push(1);
+            push_str(out, text);
+        }
+        Key::Sym(id) => {
+            out.push(2);
+            push_u32(out, *id);
+        }
+    }
+}
+
+fn decode_key(cur: &mut Cursor<'_>) -> Result<Key, SnapshotError> {
+    match cur.u8()? {
+        1 => Ok(Key::Str(cur.str()?)),
+        2 => Ok(Key::Sym(cur.u32()?)),
+        _ => Err(SnapshotError::CodecError("bad property key".to_owned())),
+    }
+}

@@ -1,0 +1,628 @@
+//! Tier 0 bytecode interpreter.
+//!
+//! Spec: ECMA-262 §6.1 (types), §7.1 (ToPrimitive, ToNumber, ToString, ToBoolean),
+//! §7.2.15–§7.2.16 (equality), §9.1 (environment records), §10.2 (function objects),
+//! §13–§15 (evaluation), §19–§22 and §25.4 (builtins used by the host), Annex B.2.
+//! One script runs inside one [`ae_gc::GcHeap::mutate`] epoch. Object edges are
+//! [`ae_gc::GcField`]s; NaN-box bits are rebuilt from those edges after a move.
+
+use std::fmt;
+
+use ae_gc::snapshot::SnapshotTypeRegistry;
+use ae_gc::{Gc, GcConfig, GcError, GcHeap, GcScope, HeapSnapshot};
+use ae_jit_masm::thread_dispatch;
+use ae_js_bytecode::{Program, compile_script, rebase};
+use ae_js_syntax::parse_script;
+
+use crate::cell::JsCell;
+use crate::native;
+use crate::value;
+
+const NO_DST: u32 = u32::MAX;
+const ABSENT: u32 = u32::MAX;
+const TYPE_NAME: &str = "aux.engine.JsCell";
+const SIDE_MAGIC: &[u8; 8] = b"AEJSREAL";
+
+/// Result of a script. `value` is the completion's JavaScript display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalOutcome {
+    /// Display text. Strings are their contents; numbers use ordinary JS spelling.
+    pub value: String,
+    /// `typeof` of the completion (ECMA-262 §13.5.3).
+    pub type_of: String,
+}
+
+/// Script or host failure. Exceptions are caught values, not panics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmError {
+    /// Parser rejected the source.
+    Syntax(String),
+    /// Bytecode compiler rejected the source.
+    Compile(String),
+    /// The host or the heap failed.
+    Host(String),
+    /// A JavaScript exception escaped the script.
+    Exception {
+        /// `name`
+        name: String,
+        /// `message`
+        message: String,
+    },
+}
+
+impl fmt::Display for VmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(message) => write!(f, "syntax error: {message}"),
+            Self::Compile(message) => write!(f, "compile error: {message}"),
+            Self::Host(message) => write!(f, "host error: {message}"),
+            Self::Exception { name, message } => {
+                if message.is_empty() {
+                    write!(f, "{name}")
+                } else {
+                    write!(f, "{name}: {message}")
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for VmError {}
+
+/// Cold heap image plus the realm side state that is not a `JsCell`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealmSnapshot {
+    bytes: Vec<u8>,
+}
+
+/// One JavaScript realm. Objects live in `heap`; symbols and bytecode live beside it.
+pub struct Realm {
+    heap: GcHeap,
+    registry: SnapshotTypeRegistry,
+    program: Program,
+    symbols: Vec<Option<String>>,
+    symbol_registry: Vec<(String, u32)>,
+    regexp_statics: [String; 9],
+    prng: u64,
+    dispatch: Vec<u8>,
+    dispatch_offsets: Vec<u32>,
+}
+
+impl fmt::Debug for Realm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Realm")
+            .field("functions", &self.program.functions.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Realm {
+    /// Production cage. The arm64 dispatch image is retained and snapshotted; it is not executed.
+    ///
+    /// # Errors
+    /// The heap, the type registry, or bootstrap failed.
+    pub fn new() -> Result<Self, VmError> {
+        Self::with_config(GcConfig::default())
+    }
+
+    /// Same as [`Realm::new`] with an explicit cage.
+    ///
+    /// # Errors
+    /// The heap, the type registry, or bootstrap failed.
+    pub fn with_config(config: GcConfig) -> Result<Self, VmError> {
+        let mut heap = GcHeap::with_config(config).map_err(host_gc)?;
+        let mut registry = SnapshotTypeRegistry::new();
+        registry.register_sync::<JsCell>(TYPE_NAME);
+        let image = thread_dispatch(61).map_err(|err| VmError::Host(err.to_string()))?;
+        let boot = heap.mutate(|mut scope| native::bootstrap(&mut scope).map_err(host_gc))?;
+        register_roots(&mut heap, &boot)?;
+        Ok(Self {
+            heap,
+            registry,
+            program: Program {
+                constants: Vec::new(),
+                functions: Vec::new(),
+                main: 0,
+            },
+            symbols: vec![
+                None,
+                Some("Symbol.iterator".to_owned()),
+                Some("Symbol.unscopables".to_owned()),
+                Some("Symbol.toPrimitive".to_owned()),
+                Some("Symbol.toStringTag".to_owned()),
+            ],
+            symbol_registry: Vec::new(),
+            regexp_statics: std::array::from_fn(|_| String::new()),
+            prng: 0xA5A5_5A5A_0123_4567,
+            dispatch: image.code,
+            dispatch_offsets: image.handler_offsets,
+        })
+    }
+
+    /// Parse, compile, link, and run `source`.
+    ///
+    /// Linking is append-only and is kept when the script throws. A compile error links nothing.
+    ///
+    /// # Errors
+    /// Syntax, compile, exception, or host failure.
+    pub fn eval(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
+        let script = parse_script(source).map_err(|err| VmError::Syntax(err.to_string()))?;
+        let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
+        let main = link(&mut self.program, compiled)?;
+        let symbols = std::mem::take(&mut self.symbols);
+        let symbol_registry = std::mem::take(&mut self.symbol_registry);
+        let regexp_statics = std::mem::take(&mut self.regexp_statics);
+        let prng = self.prng;
+        let program = self.program.clone();
+        let packed = self.heap.mutate(|scope| {
+            let mut vm = match Interp::boot(
+                scope,
+                program,
+                symbols,
+                symbol_registry,
+                regexp_statics,
+                prng,
+            ) {
+                Ok(vm) => vm,
+                Err(err) => return Err(err),
+            };
+            let result = vm.run(main);
+            Ok((
+                result,
+                vm.symbols,
+                vm.symbol_registry,
+                vm.regexp_statics,
+                vm.prng,
+            ))
+        });
+        let (result, symbols, symbol_registry, regexp_statics, prng) = packed?;
+        self.symbols = symbols;
+        self.symbol_registry = symbol_registry;
+        self.regexp_statics = regexp_statics;
+        self.prng = prng;
+        result
+    }
+
+    /// Serialize the live cells and the side state that eval actually uses.
+    ///
+    /// # Errors
+    /// A live cell type is unregistered, or the side blob cannot be encoded.
+    pub fn snapshot(&self) -> Result<RealmSnapshot, VmError> {
+        let heap = self
+            .heap
+            .create_snapshot(&self.registry)
+            .map_err(|err| VmError::Host(err.to_string()))?;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SIDE_MAGIC);
+        push_u32(&mut bytes, 1);
+        let heap_bytes = heap.to_bytes();
+        push_bytes(&mut bytes, &heap_bytes)?;
+        push_u64(&mut bytes, self.prng);
+        push_u32(&mut bytes, u32_len(self.symbols.len())?);
+        for symbol in &self.symbols {
+            match symbol {
+                None => bytes.push(0),
+                Some(text) => {
+                    bytes.push(1);
+                    push_bytes(&mut bytes, text.as_bytes())?;
+                }
+            }
+        }
+        push_u32(&mut bytes, u32_len(self.symbol_registry.len())?);
+        for (key, id) in &self.symbol_registry {
+            push_bytes(&mut bytes, key.as_bytes())?;
+            push_u32(&mut bytes, *id);
+        }
+        for text in &self.regexp_statics {
+            push_bytes(&mut bytes, text.as_bytes())?;
+        }
+        push_bytes(&mut bytes, &self.dispatch)?;
+        push_u32(&mut bytes, u32_len(self.dispatch_offsets.len())?);
+        for offset in &self.dispatch_offsets {
+            push_u32(&mut bytes, *offset);
+        }
+        push_bytes(&mut bytes, &self.program.to_bytes())?;
+        Ok(RealmSnapshot { bytes })
+    }
+
+    /// Replace this realm with a snapshot from the same cell type.
+    ///
+    /// # Errors
+    /// The image is truncated, the heap restore failed, or the bytecode image is corrupt.
+    pub fn restore(&mut self, snapshot: &RealmSnapshot) -> Result<(), VmError> {
+        let mut cur = Cursor {
+            bytes: &snapshot.bytes,
+            index: 0,
+        };
+        let magic = cur.take(8)?;
+        if magic != SIDE_MAGIC {
+            return Err(VmError::Host("bad realm snapshot magic".to_owned()));
+        }
+        let version = cur.u32()?;
+        if version != 1 {
+            return Err(VmError::Host(format!(
+                "unsupported realm snapshot version {version}"
+            )));
+        }
+        let heap_bytes = cur.bytes_owned()?;
+        let heap_image =
+            HeapSnapshot::from_bytes(&heap_bytes).map_err(|err| VmError::Host(err.to_string()))?;
+        let (heap, _roots) = GcHeap::restore_snapshot(&heap_image, &self.registry)
+            .map_err(|err| VmError::Host(err.to_string()))?;
+        let prng = cur.u64()?;
+        let symbol_len = cur.u32()?;
+        let mut symbols = Vec::new();
+        for _ in 0..symbol_len {
+            let tag = cur.u8()?;
+            if tag == 0 {
+                symbols.push(None);
+            } else {
+                let bytes = cur.bytes_owned()?;
+                let text =
+                    String::from_utf8(bytes).map_err(|err| VmError::Host(err.to_string()))?;
+                symbols.push(Some(text));
+            }
+        }
+        let reg_len = cur.u32()?;
+        let mut symbol_registry = Vec::new();
+        for _ in 0..reg_len {
+            let key_bytes = cur.bytes_owned()?;
+            let key = String::from_utf8(key_bytes).map_err(|err| VmError::Host(err.to_string()))?;
+            symbol_registry.push((key, cur.u32()?));
+        }
+        let mut regexp_statics: [String; 9] = std::array::from_fn(|_| String::new());
+        for slot in &mut regexp_statics {
+            let bytes = cur.bytes_owned()?;
+            *slot = String::from_utf8(bytes).map_err(|err| VmError::Host(err.to_string()))?;
+        }
+        let dispatch = cur.bytes_owned()?;
+        let offset_len = cur.u32()?;
+        let mut dispatch_offsets = Vec::new();
+        for _ in 0..offset_len {
+            dispatch_offsets.push(cur.u32()?);
+        }
+        let program_bytes = cur.bytes_owned()?;
+        let program =
+            Program::from_bytes(&program_bytes).map_err(|err| VmError::Host(err.to_string()))?;
+        if cur.index != cur.bytes.len() {
+            return Err(VmError::Host("trailing realm snapshot bytes".to_owned()));
+        }
+        self.heap = heap;
+        self.program = program;
+        self.symbols = symbols;
+        self.symbol_registry = symbol_registry;
+        self.regexp_statics = regexp_statics;
+        self.prng = prng;
+        self.dispatch = dispatch;
+        self.dispatch_offsets = dispatch_offsets;
+        Ok(())
+    }
+
+    /// Nursery collection. The next eval rebuilds object values from updated edges.
+    ///
+    /// # Errors
+    /// The collector rejected the safepoint.
+    pub fn collect_minor(&mut self) -> Result<(), VmError> {
+        self.heap.collect_minor().map_err(host_gc)?;
+        Ok(())
+    }
+}
+
+fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError> {
+    let pairs = [
+        ("global", &boot.global),
+        ("lexical", &boot.lexical),
+        ("object.proto", &boot.object_proto),
+        ("function.proto", &boot.function_proto),
+        ("array.proto", &boot.array_proto),
+        ("string.proto", &boot.string_proto),
+        ("number.proto", &boot.number_proto),
+        ("boolean.proto", &boot.boolean_proto),
+        ("error.proto", &boot.error_proto),
+        ("type_error.proto", &boot.type_error_proto),
+        ("reference_error.proto", &boot.reference_error_proto),
+        ("syntax_error.proto", &boot.syntax_error_proto),
+        ("range_error.proto", &boot.range_error_proto),
+        ("eval_error.proto", &boot.eval_error_proto),
+        ("uri_error.proto", &boot.uri_error_proto),
+        ("regexp.proto", &boot.regexp_proto),
+        ("iter.proto", &boot.iter_proto),
+    ];
+    for (name, root) in pairs {
+        heap.register_named_root(name, root).map_err(host_gc)?;
+    }
+    Ok(())
+}
+
+fn link(into: &mut Program, extra: Program) -> Result<u32, VmError> {
+    let const_base = u32_len(into.constants.len())?;
+    let func_base = u32_len(into.functions.len())?;
+    into.constants.extend(extra.constants);
+    for mut func in extra.functions {
+        rebase(&mut func, const_base, func_base).map_err(|err| VmError::Host(err.to_string()))?;
+        into.functions.push(func);
+    }
+    func_base
+        .checked_add(extra.main)
+        .ok_or_else(|| VmError::Host("function index overflow".to_owned()))
+}
+
+fn host_gc(err: GcError) -> VmError {
+    VmError::Host(err.to_string())
+}
+
+fn u32_len(len: usize) -> Result<u32, VmError> {
+    u32::try_from(len).map_err(|_| VmError::Host("length exceeds u32".to_owned()))
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), VmError> {
+    push_u32(out, u32_len(bytes.len())?);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    index: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], VmError> {
+        let end = self
+            .index
+            .checked_add(len)
+            .ok_or_else(|| VmError::Host("snapshot overflow".to_owned()))?;
+        let slice = self
+            .bytes
+            .get(self.index..end)
+            .ok_or_else(|| VmError::Host("truncated realm snapshot".to_owned()))?;
+        self.index = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, VmError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, VmError> {
+        let bytes = self.take(4)?;
+        let array = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        Ok(u32::from_le_bytes(array))
+    }
+
+    fn u64(&mut self) -> Result<u64, VmError> {
+        let bytes = self.take(8)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(array))
+    }
+
+    fn bytes_owned(&mut self) -> Result<Vec<u8>, VmError> {
+        let len = value::u32_as_usize(self.u32()?);
+        Ok(self.take(len)?.to_vec())
+    }
+}
+
+/// NaN-box bits plus the only object capability.
+#[derive(Clone, Copy)]
+pub(crate) struct Val<'gc> {
+    bits: u64,
+    cell: Option<Gc<'gc, JsCell>>,
+}
+
+impl<'gc> Val<'gc> {
+    pub(crate) fn undef() -> Self {
+        Self {
+            bits: value::undef(),
+            cell: None,
+        }
+    }
+
+    pub(crate) fn null() -> Self {
+        Self {
+            bits: value::null(),
+            cell: None,
+        }
+    }
+
+    pub(crate) fn bool(bit: bool) -> Self {
+        Self {
+            bits: value::bool_bits(bit),
+            cell: None,
+        }
+    }
+
+    pub(crate) fn number(number: f64) -> Self {
+        Self {
+            bits: number_bits(number),
+            cell: None,
+        }
+    }
+
+    fn symbol(id: u32) -> Self {
+        Self {
+            bits: value::symbol_bits(id),
+            cell: None,
+        }
+    }
+
+    fn from_cell(cell: Gc<'gc, JsCell>) -> Self {
+        Self {
+            bits: value::heap_bits(cell.compressed().raw()),
+            cell: Some(cell),
+        }
+    }
+
+    fn bits(bits: u64) -> Self {
+        Self { bits, cell: None }
+    }
+}
+
+fn number_bits(number: f64) -> u64 {
+    if let Some(integer) = exact_i32(number) {
+        value::int_bits(integer)
+    } else {
+        value::float_bits(number)
+    }
+}
+
+fn exact_i32(number: f64) -> Option<i32> {
+    if !number.is_finite() || number == 0.0 || number.fract() != 0.0 {
+        return None;
+    }
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number) {
+        return None;
+    }
+    let integer = value::to_int32(number);
+    if f64::from(integer) == number {
+        Some(integer)
+    } else {
+        None
+    }
+}
+
+/// Thrown value or a host failure. Script text never panics.
+pub(crate) enum Fail<'gc> {
+    Throw(Val<'gc>),
+    Host(String),
+}
+
+pub(crate) fn host<'gc>(message: impl Into<String>) -> Fail<'gc> {
+    Fail::Host(message.into())
+}
+
+/// Ordinary call. Method and `new` are opcode modes, not this enum.
+pub(crate) enum CallMode {
+    Call,
+}
+
+/// One regexp match. `groups` are captures after the full match.
+pub(crate) struct ReMatch {
+    pub start: usize,
+    pub end: usize,
+    pub groups: Vec<Option<String>>,
+}
+
+enum Hint {
+    Default,
+    Number,
+    String,
+}
+
+enum PKey {
+    Index(u32),
+    Str(String),
+    Sym(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Trying,
+    InCatch,
+    InFinally,
+}
+
+enum Pending<'gc> {
+    None,
+    Normal,
+    Throw(Val<'gc>),
+    Return(Val<'gc>),
+    Unwind { depth: u32, pc: u32 },
+}
+
+struct TryRec {
+    catch_pc: u32,
+    finally_pc: u32,
+    end_pc: u32,
+    env_len: usize,
+    phase: Phase,
+}
+
+struct TryView {
+    catch_pc: u32,
+    finally_pc: u32,
+    end_pc: u32,
+    env_len: usize,
+    phase: Phase,
+}
+
+struct Frame<'gc> {
+    func: u32,
+    pc: usize,
+    regs: Vec<Val<'gc>>,
+    env_base: usize,
+    entry_envs: usize,
+    this_bits: u64,
+    this_cell: Option<Gc<'gc, JsCell>>,
+    this_uninit: bool,
+    new_target: Val<'gc>,
+    callee: Val<'gc>,
+    captured_env: Option<Gc<'gc, JsCell>>,
+    first_env_done: bool,
+    return_dst: u32,
+    tries: Vec<TryRec>,
+    pending: Pending<'gc>,
+    completion: Val<'gc>,
+    strict: bool,
+    derived: bool,
+    constructing: bool,
+    args: Vec<Val<'gc>>,
+}
+
+struct Meta {
+    name: String,
+    length: u32,
+    registers: u32,
+    strict: bool,
+    arrow: bool,
+    derived: bool,
+    construct: bool,
+    field_inits: Vec<u32>,
+}
+
+/// Mutable interpreter state for one mutation epoch.
+pub(crate) struct Interp<'gc> {
+    scope: GcScope<'gc>,
+    program: Program,
+    symbols: Vec<Option<String>>,
+    symbol_registry: Vec<(String, u32)>,
+    regexp_statics: [String; 9],
+    prng: u64,
+    pub(crate) global: Gc<'gc, JsCell>,
+    lexical: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    array_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    number_proto: Gc<'gc, JsCell>,
+    boolean_proto: Gc<'gc, JsCell>,
+    pub(crate) error_proto: Gc<'gc, JsCell>,
+    pub(crate) type_error_proto: Gc<'gc, JsCell>,
+    pub(crate) reference_error_proto: Gc<'gc, JsCell>,
+    pub(crate) syntax_error_proto: Gc<'gc, JsCell>,
+    pub(crate) range_error_proto: Gc<'gc, JsCell>,
+    pub(crate) eval_error_proto: Gc<'gc, JsCell>,
+    pub(crate) uri_error_proto: Gc<'gc, JsCell>,
+    regexp_proto: Gc<'gc, JsCell>,
+    iter_proto: Gc<'gc, JsCell>,
+    frames: Vec<Frame<'gc>>,
+    envs: Vec<Gc<'gc, JsCell>>,
+    arg_stack: Vec<Val<'gc>>,
+    marks: Vec<usize>,
+    exception: Option<Val<'gc>>,
+    returned: Option<Val<'gc>>,
+    throw_floor: usize,
+    closed_iters: Vec<u32>,
+    debugger_hits: u32,
+}
+
+mod exec_eval;
+mod exec_run;

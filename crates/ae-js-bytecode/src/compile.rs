@@ -1,0 +1,2747 @@
+//! Lowers a script AST to register bytecode.
+//!
+//! Spec: ECMA-262 §8.1 (environment records), §13.1–§13.15 (statements and
+//! expressions), §14 (functions), §15 (classes), Annex B.3.3 (sloppy block functions).
+
+use std::fmt;
+
+use ae_js_syntax::{
+    AssignOp, BinOp, Binding, BindingElement, Class, ClassElement, Expr, ForInit, ForLeft, Func,
+    MethodKind, NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase, UnaryOp, UpdateOp,
+    VarDecl, VarKind,
+};
+
+use crate::op::{
+    BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
+    BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
+    BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_METHOD,
+    CALL_NEW, Constant, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, Op, Program, UN_BITNOT,
+    UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH,
+    WHEN_TRUTHY,
+};
+
+/// The script cannot be lowered. The message names the construct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileError {
+    /// Human-readable reason.
+    pub message: String,
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "compile error: {}", self.message)
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+fn err(message: impl Into<String>) -> CompileError {
+    CompileError {
+        message: message.into(),
+    }
+}
+
+/// Compiles `script` to a register program. Index 0 is the script body.
+///
+/// # Errors
+/// Returns [`CompileError`] for a statement or expression that cannot be lowered.
+/// The compiler does not skip statements.
+pub fn compile_script(script: &Script) -> Result<Program, CompileError> {
+    let mut compiler = Compiler::default();
+    compiler.push_func(FuncMeta {
+        name: None,
+        length: 0,
+        strict: script.strict,
+        arrow: false,
+        derived: false,
+        construct: false,
+        script: true,
+    });
+    compiler.current = 0;
+    compiler.env_depth = 1;
+    compiler.completing = true;
+    compiler.compile_scope(&script.body, ScopeKind::Script)?;
+    let dst = compiler.reg()?;
+    compiler.emit(Op::LoadCompletion { dst });
+    compiler.emit(Op::Return { src: dst });
+    Ok(Program {
+        constants: compiler.constants,
+        functions: compiler.functions,
+        main: 0,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Script,
+    Function,
+    Block,
+}
+
+#[derive(Clone, Copy)]
+enum Role {
+    Function,
+    Arrow,
+    Method,
+    Constructor { derived: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dest {
+    Var,
+    Let,
+    Const,
+    Assign,
+}
+
+#[derive(Clone)]
+struct Loop {
+    labels: Vec<String>,
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+    can_continue: bool,
+    iter: Option<u32>,
+    break_depth: u32,
+    continue_depth: u32,
+}
+
+struct FuncMeta {
+    name: Option<String>,
+    length: u32,
+    strict: bool,
+    arrow: bool,
+    derived: bool,
+    construct: bool,
+    script: bool,
+}
+
+#[derive(Default)]
+struct Compiler {
+    constants: Vec<Constant>,
+    functions: Vec<ByteFunc>,
+    current: usize,
+    env_depth: u32,
+    loops: Vec<Loop>,
+    completing: bool,
+    allows_super: bool,
+    /// Function names already initialized for the active body.
+    skip_fn: Vec<String>,
+    /// Receiver of the member access that produced the current callee.
+    pending_receiver: Option<u32>,
+}
+
+impl Compiler {
+    fn push_func(&mut self, meta: FuncMeta) -> usize {
+        self.functions.push(ByteFunc {
+            name: meta.name,
+            length: meta.length,
+            ops: Vec::new(),
+            registers: 0,
+            strict: meta.strict,
+            arrow: meta.arrow,
+            derived: meta.derived,
+            construct: meta.construct,
+            script: meta.script,
+            field_inits: Vec::new(),
+        });
+        self.functions.len() - 1
+    }
+
+    fn emit(&mut self, op: Op) -> usize {
+        let ops = &mut self.functions[self.current].ops;
+        let index = ops.len();
+        ops.push(op);
+        index
+    }
+
+    fn here(&self) -> Result<u32, CompileError> {
+        u32::try_from(self.functions[self.current].ops.len())
+            .map_err(|_| err("bytecode exceeds u32"))
+    }
+
+    fn reg(&mut self) -> Result<u32, CompileError> {
+        let func = &mut self.functions[self.current];
+        let register = func.registers;
+        func.registers = register
+            .checked_add(1)
+            .ok_or_else(|| err("register index overflow"))?;
+        Ok(register)
+    }
+
+    fn patch(&mut self, index: usize, pc: u32) -> Result<(), CompileError> {
+        let op = self.functions[self.current]
+            .ops
+            .get_mut(index)
+            .ok_or_else(|| err("bad jump patch"))?;
+        match op {
+            Op::Jump { pc: slot }
+            | Op::JumpIf { pc: slot, .. }
+            | Op::Unwind { pc: slot, .. }
+            | Op::ForInNext { done_pc: slot, .. }
+            | Op::IterStep { done_pc: slot, .. } => {
+                *slot = pc;
+                Ok(())
+            }
+            _ => Err(err("patched instruction has no jump target")),
+        }
+    }
+
+    fn intern_string(&mut self, text: &str) -> Result<u32, CompileError> {
+        if let Some(index) = self
+            .constants
+            .iter()
+            .position(|constant| matches!(constant, Constant::String(found) if found == text))
+        {
+            return u32::try_from(index).map_err(|_| err("constant pool overflow"));
+        }
+        self.constants.push(Constant::String(text.to_owned()));
+        u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
+    }
+
+    fn intern_number(&mut self, value: f64) -> Result<u32, CompileError> {
+        self.constants.push(Constant::Number(value));
+        u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
+    }
+
+    fn load_string(&mut self, text: &str) -> Result<u32, CompileError> {
+        let idx = self.intern_string(text)?;
+        let dst = self.reg()?;
+        self.emit(Op::LoadConst { dst, idx });
+        Ok(dst)
+    }
+
+    fn name_id(&mut self, text: &str) -> Result<u32, CompileError> {
+        self.intern_string(text)
+    }
+
+    fn declare(&mut self, name: &str, kind: u8) -> Result<(), CompileError> {
+        let name = self.name_id(name)?;
+        self.emit(Op::Declare { name, kind });
+        Ok(())
+    }
+
+    fn init_name(&mut self, name: &str, src: u32) -> Result<(), CompileError> {
+        let name = self.name_id(name)?;
+        self.emit(Op::InitName { name, src });
+        Ok(())
+    }
+
+    fn set_name(&mut self, name: &str, src: u32) -> Result<(), CompileError> {
+        let name = self.name_id(name)?;
+        self.emit(Op::SetName { name, src });
+        Ok(())
+    }
+
+    fn enter(&mut self) {
+        self.emit(Op::EnterEnv);
+        self.env_depth += 1;
+    }
+
+    fn leave(&mut self) {
+        self.emit(Op::LeaveEnv);
+        self.env_depth -= 1;
+    }
+
+    fn jump(&mut self, pc: u32) -> usize {
+        self.emit(Op::Jump { pc })
+    }
+
+    fn jump_if(&mut self, src: u32, when: u8) -> usize {
+        self.emit(Op::JumpIf { pc: 0, src, when })
+    }
+
+    fn unwind(&mut self, depth: u32, pc: u32) -> usize {
+        self.emit(Op::Unwind { depth, pc })
+    }
+
+    fn compile_scope(&mut self, stmts: &[Stmt], kind: ScopeKind) -> Result<(), CompileError> {
+        let strict = self.functions[self.current].strict;
+        check_scope(stmts, &[], strict)?;
+        let saved_skip = self.skip_fn.clone();
+        self.skip_fn.clear();
+        if kind != ScopeKind::Block {
+            let mut vars = Vec::new();
+            collect_vars(stmts, &mut vars, strict);
+            let mut seen = Vec::new();
+            for name in vars {
+                if seen.iter().any(|found| found == &name) {
+                    continue;
+                }
+                seen.push(name.clone());
+                let decl_kind = if kind == ScopeKind::Script {
+                    DECL_GLOBAL
+                } else {
+                    DECL_VAR
+                };
+                self.declare(&name, decl_kind)?;
+            }
+            let mut hoisted = Vec::new();
+            for stmt in stmts {
+                if let Stmt::Function { func, .. } = stmt {
+                    if let Some(name) = &func.name {
+                        hoisted.push((name.clone(), func));
+                    }
+                }
+            }
+            for (name, func) in hoisted {
+                let role = Role::Function;
+                let value = self.compile_func(func, role)?;
+                self.init_name(&name, value)?;
+                self.skip_fn.push(name);
+            }
+        }
+        self.declare_lexicals(stmts, strict)?;
+        for stmt in stmts {
+            self.compile_stmt(stmt)?;
+        }
+        self.skip_fn = saved_skip;
+        Ok(())
+    }
+
+    fn declare_lexicals(&mut self, stmts: &[Stmt], strict: bool) -> Result<(), CompileError> {
+        let mut names = Vec::new();
+        for stmt in stmts {
+            lexical_names(stmt, strict, &mut names);
+        }
+        for name in &names {
+            self.declare(name, DECL_LET)?;
+        }
+        if strict {
+            for stmt in stmts {
+                if let Stmt::Function {
+                    func,
+                    annex_b: true,
+                } = stmt
+                {
+                    if let Some(name) = &func.name {
+                        let value = self.compile_func(func, Role::Function)?;
+                        self.init_name(name, value)?;
+                        self.skip_fn.push(name.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), CompileError> {
+        match stmt {
+            Stmt::Empty | Stmt::Debugger => {
+                if matches!(stmt, Stmt::Debugger) {
+                    self.emit(Op::Debugger);
+                }
+                Ok(())
+            }
+            Stmt::Block(body) => {
+                self.enter();
+                self.compile_scope(body, ScopeKind::Block)?;
+                self.leave();
+                Ok(())
+            }
+            Stmt::Expr(expr) => {
+                let value = self.compile_expr(expr)?;
+                if self.completing {
+                    self.emit(Op::SetCompletion { src: value });
+                }
+                Ok(())
+            }
+            Stmt::Var { kind, decls } => self.compile_var(*kind, decls),
+            Stmt::If {
+                test,
+                consequent,
+                alternate,
+            } => self.compile_if(test, consequent, alternate.as_deref()),
+            Stmt::While { test, body } => self.compile_while(test, body, Vec::new()),
+            Stmt::Do { body, test } => self.compile_do(body, test, Vec::new()),
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => self.compile_for(
+                init.as_ref(),
+                test.as_ref(),
+                update.as_ref(),
+                body,
+                Vec::new(),
+            ),
+            Stmt::ForIn { left, right, body } => self.compile_for_in(left, right, body, Vec::new()),
+            Stmt::ForOf { left, right, body } => self.compile_for_of(left, right, body, Vec::new()),
+            Stmt::Continue(label) => self.jump_loop(label.as_deref(), true),
+            Stmt::Break(label) => self.jump_loop(label.as_deref(), false),
+            Stmt::Return(expr) => {
+                if self.functions[self.current].script {
+                    return Err(err("'return' is not allowed at script level"));
+                }
+                let src = if let Some(expr) = expr {
+                    self.compile_expr(expr)?
+                } else {
+                    let dst = self.reg()?;
+                    self.emit(Op::LoadUndef { dst });
+                    dst
+                };
+                self.emit(Op::Return { src });
+                Ok(())
+            }
+            Stmt::Throw(expr) => {
+                let src = self.compile_expr(expr)?;
+                self.emit(Op::Throw { src });
+                Ok(())
+            }
+            Stmt::Try {
+                block,
+                handler,
+                finalizer,
+            } => self.compile_try(block, handler.as_ref(), finalizer.as_ref()),
+            Stmt::Function { func, annex_b } => {
+                let Some(name) = &func.name else {
+                    return Err(err("function declaration requires a name"));
+                };
+                if self.skip_fn.iter().any(|found| found == name) {
+                    return Ok(());
+                }
+                // ECMA-262 §14.1.1 / Annex B.3.3. A strict `if (test) function f` is an early error.
+                // Sloppy statement-position functions are vars, initialized when the statement runs.
+                if self.functions[self.current].strict && !annex_b {
+                    return Err(err(
+                        "function declarations in strict mode must be at the top level or inside a block",
+                    ));
+                }
+                let value = self.compile_func(func, Role::Function)?;
+                self.set_name(name, value)
+            }
+            Stmt::Class(class) => self.compile_class_stmt(class),
+            Stmt::Switch {
+                discriminant,
+                cases,
+            } => self.compile_switch(discriminant, cases),
+            Stmt::Label { name, body } => self.compile_label(name, body),
+            Stmt::With { object, body } => {
+                if self.functions[self.current].strict {
+                    return Err(err("'with' is not allowed in strict mode"));
+                }
+                let obj = self.compile_expr(object)?;
+                self.emit(Op::EnterWith { obj });
+                self.env_depth += 1;
+                self.compile_stmt(body)?;
+                self.leave();
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_var(&mut self, kind: VarKind, decls: &[VarDecl]) -> Result<(), CompileError> {
+        for decl in decls {
+            let dest = match kind {
+                VarKind::Var => Dest::Var,
+                VarKind::Let => Dest::Let,
+                VarKind::Const => Dest::Const,
+            };
+            if let Some(init) = &decl.init {
+                let value = self.compile_expr(init)?;
+                self.bind(&decl.binding, value, dest)?;
+            } else if kind != VarKind::Var {
+                return Err(err("missing initializer in lexical declaration"));
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_if(
+        &mut self,
+        test: &Expr,
+        consequent: &Stmt,
+        alternate: Option<&Stmt>,
+    ) -> Result<(), CompileError> {
+        reject_bare_lexical(consequent)?;
+        if let Some(alt) = alternate {
+            reject_bare_lexical(alt)?;
+        }
+        let test = self.compile_expr(test)?;
+        let else_jump = self.jump_if(test, WHEN_FALSY);
+        self.compile_stmt(consequent)?;
+        if let Some(alt) = alternate {
+            let end_jump = self.jump(0);
+            let else_pc = self.here()?;
+            self.patch(else_jump, else_pc)?;
+            self.compile_stmt(alt)?;
+            let end_pc = self.here()?;
+            self.patch(end_jump, end_pc)?;
+        } else {
+            let end_pc = self.here()?;
+            self.patch(else_jump, end_pc)?;
+        }
+        Ok(())
+    }
+
+    fn compile_while(
+        &mut self,
+        test: &Expr,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        reject_bare_lexical(body)?;
+        let loop_pc = self.here()?;
+        let test = self.compile_expr(test)?;
+        let end_jump = self.jump_if(test, WHEN_FALSY);
+        self.push_loop(labels, self.env_depth, self.env_depth, true, None);
+        self.compile_stmt(body)?;
+        let _ = self.jump(loop_pc);
+        let end_pc = self.here()?;
+        self.patch(end_jump, end_pc)?;
+        self.finish_loop(loop_pc, end_pc)
+    }
+
+    fn compile_do(
+        &mut self,
+        body: &Stmt,
+        test: &Expr,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        reject_bare_lexical(body)?;
+        let loop_pc = self.here()?;
+        self.push_loop(labels, self.env_depth, self.env_depth, true, None);
+        self.compile_stmt(body)?;
+        let continue_pc = self.here()?;
+        let test = self.compile_expr(test)?;
+        let again = self.jump_if(test, WHEN_TRUTHY);
+        self.patch(again, loop_pc)?;
+        let end_pc = self.here()?;
+        self.patch_continues_to(continue_pc)?;
+        self.finish_breaks(end_pc)
+    }
+
+    fn compile_for(
+        &mut self,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        reject_bare_lexical(body)?;
+        let lexical = matches!(
+            init,
+            Some(ForInit::Decl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            })
+        );
+        if let Some(ForInit::Decl {
+            kind: VarKind::Var,
+            decls,
+        }) = init
+        {
+            self.compile_var(VarKind::Var, decls)?;
+        } else if let Some(ForInit::Expr(expr)) = init {
+            let _ = self.compile_expr(expr)?;
+        }
+        if lexical {
+            let ForInit::Decl { kind, decls } =
+                init.ok_or_else(|| err("missing for initializer"))?
+            else {
+                return Err(err("missing for lexical initializer"));
+            };
+            self.compile_for_lexical(*kind, decls, test, update, body, labels)
+        } else {
+            self.compile_for_plain(test, update, body, labels)
+        }
+    }
+
+    fn compile_for_plain(
+        &mut self,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        let loop_pc = self.here()?;
+        let end_jump = if let Some(test) = test {
+            let value = self.compile_expr(test)?;
+            Some(self.jump_if(value, WHEN_FALSY))
+        } else {
+            None
+        };
+        let continue_depth = self.env_depth;
+        self.push_loop(labels, self.env_depth, continue_depth, true, None);
+        self.compile_stmt(body)?;
+        let continue_pc = self.here()?;
+        if let Some(update) = update {
+            let _ = self.compile_expr(update)?;
+        }
+        let _ = self.jump(loop_pc);
+        let end_pc = self.here()?;
+        if let Some(index) = end_jump {
+            self.patch(index, end_pc)?;
+        }
+        self.patch_continues_to(continue_pc)?;
+        self.finish_breaks(end_pc)
+    }
+
+    /// Per-iteration environment for `for (let/const ...)`.
+    ///
+    /// ECMA-262 §14.7.4.3. The body closes over the environment from before the
+    /// update; the update runs in a fresh environment whose result feeds the next copy.
+    fn compile_for_lexical(
+        &mut self,
+        kind: VarKind,
+        decls: &[VarDecl],
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        let mut carried = Vec::new();
+        for decl in decls {
+            let mut names = Vec::new();
+            bound_names(&decl.binding, &mut names);
+            let mut slots = Vec::new();
+            if let Some(init) = &decl.init {
+                let value = self.compile_expr(init)?;
+                if names.len() == 1 {
+                    slots.push(value);
+                } else {
+                    // One source value destructured later; carry it in a single register.
+                    slots.push(value);
+                }
+            } else {
+                return Err(err("missing initializer in for-loop lexical declaration"));
+            }
+            carried.push((decl.binding.clone(), slots));
+        }
+        let loop_pc = self.here()?;
+        let body_depth = self.env_depth + 1;
+        self.enter();
+        for (binding, slots) in &carried {
+            let src = *slots.first().ok_or_else(|| err("missing for-loop value"))?;
+            self.declare_binding(binding, kind)?;
+            self.bind(binding, src, dest_kind(kind))?;
+        }
+        let end_jump = if let Some(test) = test {
+            let value = self.compile_expr(test)?;
+            Some(self.jump_if(value, WHEN_FALSY))
+        } else {
+            None
+        };
+        let mut loop_names = Vec::new();
+        for (binding, _) in &carried {
+            bound_names(binding, &mut loop_names);
+        }
+        let mut body_vars = Vec::new();
+        let strict = self.functions[self.current].strict;
+        collect_vars_stmt(body, &mut body_vars, strict, true);
+        for name in &loop_names {
+            if body_vars.iter().any(|found| found == name) {
+                return Err(err(format!(
+                    "identifier '{name}' has already been declared"
+                )));
+            }
+        }
+        self.push_loop(labels, self.env_depth - 1, body_depth, true, None);
+        self.compile_stmt(body)?;
+        let continue_pc = self.here()?;
+        let mut temps = Vec::new();
+        for (binding, _) in &carried {
+            let mut names = Vec::new();
+            bound_names(binding, &mut names);
+            let mut regs = Vec::new();
+            for name in names {
+                let dst = self.reg()?;
+                let name_id = self.name_id(&name)?;
+                self.emit(Op::GetName { dst, name: name_id });
+                regs.push((name, dst));
+            }
+            temps.push(regs);
+        }
+        self.leave();
+        self.enter();
+        for (index, (binding, _)) in carried.iter().enumerate() {
+            self.declare_binding(binding, kind)?;
+            let Some(regs) = temps.get(index) else {
+                return Err(err("missing carried for-loop binding"));
+            };
+            for (name, reg) in regs {
+                self.init_name(name, *reg)?;
+            }
+        }
+        if let Some(update) = update {
+            let _ = self.compile_expr(update)?;
+        }
+        let mut next = Vec::new();
+        for (binding, _) in &carried {
+            let mut names = Vec::new();
+            bound_names(binding, &mut names);
+            if names.len() == 1 {
+                let dst = self.reg()?;
+                let name = self.name_id(&names[0])?;
+                self.emit(Op::GetName { dst, name });
+                next.push(dst);
+            } else {
+                return Err(err(
+                    "destructuring for-loop update is not supported in this form",
+                ));
+            }
+        }
+        self.leave();
+        // The next iteration reads `carried` registers. Reload them by writing back
+        // into the original registers via Move before looping.
+        for (index, (_, slots)) in carried.iter().enumerate() {
+            if let (Some(dst), Some(src)) = (slots.first(), next.get(index)) {
+                self.emit(Op::Move {
+                    dst: *dst,
+                    src: *src,
+                });
+            }
+        }
+        let _ = self.jump(loop_pc);
+        if let Some(index) = end_jump {
+            // The test-false path is still inside the body environment. The compiler
+            // depth is already balanced by the normal-path LeaveEnv.
+            let cleanup = self.here()?;
+            self.emit(Op::LeaveEnv);
+            self.patch(index, cleanup)?;
+        }
+        self.patch_continues_to(continue_pc)?;
+        self.finish_breaks(self.here()?)
+    }
+
+    fn compile_for_in(
+        &mut self,
+        left: &ForLeft,
+        right: &Expr,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        reject_bare_lexical(body)?;
+        let obj = self.compile_expr(right)?;
+        let iter = self.reg()?;
+        self.emit(Op::ForIn { dst: iter, obj });
+        let loop_pc = self.here()?;
+        let key = self.reg()?;
+        let done = self.emit(Op::ForInNext {
+            dst: key,
+            iter,
+            done_pc: 0,
+        });
+        let lexical = matches!(
+            left,
+            ForLeft::Decl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            }
+        );
+        let outer = self.env_depth;
+        if lexical {
+            self.enter();
+        }
+        self.bind_for_left(left, key)?;
+        self.push_loop(labels, outer, outer, true, None);
+        self.compile_stmt(body)?;
+        if lexical {
+            self.leave();
+        }
+        let _ = self.jump(loop_pc);
+        let end_pc = self.here()?;
+        self.patch(done, end_pc)?;
+        self.finish_loop(loop_pc, end_pc)
+    }
+
+    fn compile_for_of(
+        &mut self,
+        left: &ForLeft,
+        right: &Expr,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        reject_bare_lexical(body)?;
+        let iterable = self.compile_expr(right)?;
+        let iter = self.reg()?;
+        self.emit(Op::GetIterator {
+            dst: iter,
+            src: iterable,
+        });
+        let loop_pc = self.here()?;
+        let value = self.reg()?;
+        let done = self.emit(Op::IterStep {
+            dst: value,
+            iter,
+            done_pc: 0,
+        });
+        let lexical = matches!(
+            left,
+            ForLeft::Decl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            }
+        );
+        let outer = self.env_depth;
+        if lexical {
+            self.enter();
+        }
+        self.bind_for_left(left, value)?;
+        self.push_loop(labels, outer, outer, true, Some(iter));
+        self.compile_stmt(body)?;
+        if lexical {
+            self.leave();
+        }
+        let _ = self.jump(loop_pc);
+        let close_pc = self.here()?;
+        self.patch(done, close_pc)?;
+        self.emit(Op::IterClose { iter });
+        let end_pc = self.here()?;
+        self.finish_loop(loop_pc, end_pc)
+    }
+
+    fn bind_for_left(&mut self, left: &ForLeft, src: u32) -> Result<(), CompileError> {
+        match left {
+            ForLeft::Decl { kind, binding } => {
+                if matches!(kind, VarKind::Let | VarKind::Const) {
+                    self.declare_binding(binding, *kind)?;
+                }
+                self.bind(binding, src, dest_kind(*kind))
+            }
+            ForLeft::Expr(expr) => self.assign_to(expr, src),
+        }
+    }
+
+    fn declare_binding(&mut self, binding: &Binding, kind: VarKind) -> Result<(), CompileError> {
+        let mut names = Vec::new();
+        bound_names(binding, &mut names);
+        let decl = match kind {
+            VarKind::Var => DECL_VAR,
+            VarKind::Let => DECL_LET,
+            VarKind::Const => DECL_CONST,
+        };
+        for name in names {
+            self.declare(&name, decl)?;
+        }
+        Ok(())
+    }
+
+    fn push_loop(
+        &mut self,
+        labels: Vec<String>,
+        break_depth: u32,
+        continue_depth: u32,
+        can_continue: bool,
+        iter: Option<u32>,
+    ) {
+        self.loops.push(Loop {
+            labels,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+            can_continue,
+            iter,
+            break_depth,
+            continue_depth,
+        });
+    }
+
+    fn finish_loop(&mut self, continue_pc: u32, break_pc: u32) -> Result<(), CompileError> {
+        self.patch_continues_to(continue_pc)?;
+        self.finish_breaks(break_pc)
+    }
+
+    fn patch_continues_to(&mut self, pc: u32) -> Result<(), CompileError> {
+        let continues = self
+            .loops
+            .last()
+            .map(|frame| frame.continues.clone())
+            .ok_or_else(|| err("continue target missing"))?;
+        for index in continues {
+            self.patch(index, pc)?;
+        }
+        Ok(())
+    }
+
+    fn finish_breaks(&mut self, pc: u32) -> Result<(), CompileError> {
+        let frame = self
+            .loops
+            .pop()
+            .ok_or_else(|| err("break target missing"))?;
+        for index in frame.breaks {
+            self.patch(index, pc)?;
+        }
+        Ok(())
+    }
+
+    fn jump_loop(&mut self, label: Option<&str>, is_continue: bool) -> Result<(), CompileError> {
+        let frame = self
+            .loops
+            .iter()
+            .rev()
+            .find(|frame| match label {
+                Some(name) => frame.labels.iter().any(|found| found == name),
+                None => true,
+            })
+            .ok_or_else(|| {
+                if is_continue {
+                    err("'continue' outside of a loop")
+                } else {
+                    err("'break' has no target")
+                }
+            })?;
+        if is_continue && !frame.can_continue {
+            return Err(err("'continue' has no loop target"));
+        }
+        let depth = if is_continue {
+            frame.continue_depth
+        } else {
+            frame.break_depth
+        };
+        let iter = if is_continue { None } else { frame.iter };
+        if let Some(iter) = iter {
+            self.emit(Op::IterClose { iter });
+        }
+        let index = self.unwind(depth, 0);
+        if is_continue {
+            self.loops
+                .iter_mut()
+                .rev()
+                .find(|frame| match label {
+                    Some(name) => frame.labels.iter().any(|found| found == name),
+                    None => true,
+                })
+                .ok_or_else(|| err("'continue' outside of a loop"))?
+                .continues
+                .push(index);
+        } else {
+            self.loops
+                .iter_mut()
+                .rev()
+                .find(|frame| match label {
+                    Some(name) => frame.labels.iter().any(|found| found == name),
+                    None => true,
+                })
+                .ok_or_else(|| err("'break' has no target"))?
+                .breaks
+                .push(index);
+        }
+        Ok(())
+    }
+
+    fn compile_label(&mut self, name: &str, body: &Stmt) -> Result<(), CompileError> {
+        let mut labels = vec![name.to_owned()];
+        let mut current = body;
+        while let Stmt::Label { name, body } = current {
+            labels.push(name.clone());
+            current = body;
+        }
+        match current {
+            Stmt::While { test, body } => self.compile_while(test, body, labels),
+            Stmt::Do { body, test } => self.compile_do(body, test, labels),
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => self.compile_for(init.as_ref(), test.as_ref(), update.as_ref(), body, labels),
+            Stmt::ForIn { left, right, body } => self.compile_for_in(left, right, body, labels),
+            Stmt::ForOf { left, right, body } => self.compile_for_of(left, right, body, labels),
+            other => {
+                self.push_loop(labels, self.env_depth, self.env_depth, false, None);
+                self.compile_stmt(other)?;
+                let end_pc = self.here()?;
+                self.finish_breaks(end_pc)
+            }
+        }
+    }
+
+    fn compile_try(
+        &mut self,
+        block: &[Stmt],
+        handler: Option<&ae_js_syntax::Catch>,
+        finalizer: Option<&Vec<Stmt>>,
+    ) -> Result<(), CompileError> {
+        if handler.is_none() && finalizer.is_none() {
+            return Err(err("'try' requires 'catch' or 'finally'"));
+        }
+        let try_at = self.emit(Op::Try {
+            catch_pc: u32::MAX,
+            finally_pc: u32::MAX,
+            end_pc: 0,
+        });
+        self.enter();
+        self.compile_scope(block, ScopeKind::Block)?;
+        self.leave();
+        self.emit(Op::TryEnd);
+        let catch_pc = if let Some(catch) = handler {
+            let pc = self.here()?;
+            self.enter();
+            if let Some(param) = &catch.param {
+                self.declare_binding(param, VarKind::Let)?;
+                let exc = self.reg()?;
+                self.emit(Op::LoadException { dst: exc });
+                self.bind(param, exc, Dest::Let)?;
+            }
+            self.compile_scope(&catch.body, ScopeKind::Block)?;
+            self.leave();
+            pc
+        } else {
+            u32::MAX
+        };
+        let finally_pc = if finalizer.is_some() {
+            self.here()?
+        } else {
+            u32::MAX
+        };
+        if let Some(finalizer) = finalizer {
+            self.enter();
+            self.compile_scope(finalizer, ScopeKind::Block)?;
+            self.leave();
+            self.emit(Op::FinallyEnd);
+        }
+        let end_pc = self.here()?;
+        let op = self.functions[self.current]
+            .ops
+            .get_mut(try_at)
+            .ok_or_else(|| err("missing try"))?;
+        if let Op::Try {
+            catch_pc: catch_slot,
+            finally_pc: finally_slot,
+            end_pc: end_slot,
+        } = op
+        {
+            *catch_slot = catch_pc;
+            *finally_slot = finally_pc;
+            *end_slot = end_pc;
+        }
+        Ok(())
+    }
+
+    fn compile_switch(
+        &mut self,
+        discriminant: &Expr,
+        cases: &[SwitchCase],
+    ) -> Result<(), CompileError> {
+        let value = self.compile_expr(discriminant)?;
+        self.enter();
+        let mut flat = Vec::new();
+        for case in cases {
+            flat.extend(case.body.iter().cloned());
+        }
+        let strict = self.functions[self.current].strict;
+        check_scope(&flat, &[], strict)?;
+        self.declare_lexicals(&flat, strict)?;
+        let mut jumps = Vec::new();
+        let mut default_jump = None;
+        for (case_index, case) in cases.iter().enumerate() {
+            if let Some(test) = &case.test {
+                let test = self.compile_expr(test)?;
+                let cmp = self.reg()?;
+                self.emit(Op::Bin {
+                    dst: cmp,
+                    op: BIN_SEQ,
+                    left: value,
+                    right: test,
+                });
+                jumps.push((case_index, self.jump_if(cmp, WHEN_TRUTHY)));
+            } else {
+                default_jump = Some(self.jump(0));
+            }
+        }
+        let fallthrough_end = self.jump(0);
+        let mut body_starts = Vec::new();
+        for case in cases {
+            body_starts.push(self.here()?);
+            for stmt in &case.body {
+                self.compile_stmt(stmt)?;
+            }
+        }
+        let end_pc = self.here()?;
+        for (case_index, jump) in jumps {
+            let Some(pc) = body_starts.get(case_index).copied() else {
+                return Err(err("missing switch case"));
+            };
+            self.patch(jump, pc)?;
+        }
+        if let Some(jump) = default_jump {
+            let default_index = cases.iter().position(|case| case.test.is_none());
+            let pc = default_index
+                .and_then(|index| body_starts.get(index).copied())
+                .unwrap_or(end_pc);
+            self.patch(jump, pc)?;
+        }
+        self.patch(fallthrough_end, end_pc)?;
+        self.leave();
+        Ok(())
+    }
+
+    fn compile_class_stmt(&mut self, class: &Class) -> Result<(), CompileError> {
+        let value = self.compile_class(class)?;
+        if let Some(name) = &class.name {
+            self.init_name(name, value)?;
+        }
+        Ok(())
+    }
+
+    fn compile_class(&mut self, class: &Class) -> Result<u32, CompileError> {
+        self.enter();
+        if let Some(name) = &class.name {
+            self.declare(name, DECL_CONST)?;
+        }
+        let super_reg = if let Some(super_class) = &class.super_class {
+            Some(self.compile_expr(super_class)?)
+        } else {
+            None
+        };
+        let derived = super_reg.is_some();
+        let mut ctor_func = None;
+        let mut elements = Vec::new();
+        for element in &class.elements {
+            match element {
+                ClassElement::Method {
+                    key,
+                    func,
+                    kind,
+                    is_static,
+                } if is_constructor(key, *kind, *is_static) => {
+                    ctor_func = Some(func);
+                }
+                other => elements.push(other),
+            }
+        }
+        let ctor_idx = if let Some(func) = ctor_func {
+            self.prepare_func(func, Role::Constructor { derived })?
+        } else {
+            self.synthetic_constructor(derived)?
+        };
+        let ctor = self.reg()?;
+        let ctor_id = u32::try_from(ctor_idx).map_err(|_| err("function index overflow"))?;
+        self.emit(Op::Closure {
+            dst: ctor,
+            func: ctor_id,
+        });
+        if let Some(name) = &class.name {
+            self.init_name(name, ctor)?;
+        }
+        let proto = self.reg()?;
+        self.emit(Op::Object { dst: proto });
+        if let Some(super_reg) = super_reg {
+            // ECMA-262 §15.7.14. `extends null` sets the instance prototype to null and
+            // the constructor's [[Prototype]] to Function.prototype.
+            let null_reg = self.reg()?;
+            self.emit(Op::LoadNull { dst: null_reg });
+            let is_null = self.reg()?;
+            self.emit(Op::Bin {
+                dst: is_null,
+                op: BIN_SEQ,
+                left: super_reg,
+                right: null_reg,
+            });
+            let null_jump = self.jump_if(is_null, WHEN_TRUTHY);
+            let key = self.load_string("prototype")?;
+            let super_proto = self.reg()?;
+            self.emit(Op::GetProp {
+                dst: super_proto,
+                obj: super_reg,
+                key,
+            });
+            self.emit(Op::SetProto {
+                obj: proto,
+                proto: super_proto,
+            });
+            self.emit(Op::SetProto {
+                obj: ctor,
+                proto: super_reg,
+            });
+            let end_jump = self.jump(0);
+            let null_pc = self.here()?;
+            self.patch(null_jump, null_pc)?;
+            self.emit(Op::SetProto {
+                obj: proto,
+                proto: null_reg,
+            });
+            let function_name = self.name_id("Function")?;
+            let function = self.reg()?;
+            self.emit(Op::GetName {
+                dst: function,
+                name: function_name,
+            });
+            let proto_key = self.load_string("prototype")?;
+            let function_proto = self.reg()?;
+            self.emit(Op::GetProp {
+                dst: function_proto,
+                obj: function,
+                key: proto_key,
+            });
+            self.emit(Op::SetProto {
+                obj: ctor,
+                proto: function_proto,
+            });
+            let end_pc = self.here()?;
+            self.patch(end_jump, end_pc)?;
+        }
+        let key = self.load_string("prototype")?;
+        self.emit(Op::SetProp {
+            obj: ctor,
+            key,
+            src: proto,
+        });
+        let key = self.load_string("constructor")?;
+        self.emit(Op::SetProp {
+            obj: proto,
+            key,
+            src: ctor,
+        });
+        let mut field_inits = Vec::new();
+        for element in elements {
+            match element {
+                ClassElement::Method {
+                    key,
+                    func,
+                    kind,
+                    is_static,
+                } => {
+                    let home = if *is_static { ctor } else { proto };
+                    let method = self.compile_method(func, *kind)?;
+                    self.emit(Op::SetHome { func: method, home });
+                    let key = self.compile_key(key)?;
+                    match kind {
+                        MethodKind::Getter => {
+                            self.emit(Op::DefGetter {
+                                obj: home,
+                                key,
+                                src: method,
+                            });
+                        }
+                        MethodKind::Setter => {
+                            self.emit(Op::DefSetter {
+                                obj: home,
+                                key,
+                                src: method,
+                            });
+                        }
+                        MethodKind::Method => {
+                            self.emit(Op::SetProp {
+                                obj: home,
+                                key,
+                                src: method,
+                            });
+                        }
+                    }
+                }
+                ClassElement::Field {
+                    key,
+                    init,
+                    is_static,
+                } => {
+                    let init_idx = self.compile_field_fn(key, init.as_ref())?;
+                    if *is_static {
+                        self.emit(Op::ArgMark);
+                        let call = self.reg()?;
+                        let func = self.reg()?;
+                        let id =
+                            u32::try_from(init_idx).map_err(|_| err("function index overflow"))?;
+                        self.emit(Op::Closure {
+                            dst: func,
+                            func: id,
+                        });
+                        self.emit(Op::Call {
+                            dst: call,
+                            callee: func,
+                            this_reg: ctor,
+                            mode: CALL_METHOD,
+                        });
+                    } else {
+                        field_inits.push(
+                            u32::try_from(init_idx).map_err(|_| err("function index overflow"))?,
+                        );
+                    }
+                }
+            }
+        }
+        self.functions[ctor_idx].field_inits = field_inits;
+        self.leave();
+        Ok(ctor)
+    }
+
+    fn compile_method(&mut self, func: &Func, kind: MethodKind) -> Result<u32, CompileError> {
+        let _ = kind;
+        self.compile_func(func, Role::Method)
+    }
+
+    fn compile_field_fn(
+        &mut self,
+        key: &PropKey,
+        init: Option<&Expr>,
+    ) -> Result<usize, CompileError> {
+        let idx = self.push_func(FuncMeta {
+            name: None,
+            length: 0,
+            strict: true,
+            arrow: false,
+            derived: false,
+            construct: false,
+            script: false,
+        });
+        let saved = self.snapshot();
+        self.current = idx;
+        self.env_depth = 0;
+        self.loops.clear();
+        self.completing = false;
+        self.allows_super = true;
+        self.enter();
+        let value = if let Some(init) = init {
+            self.compile_expr(init)?
+        } else {
+            let dst = self.reg()?;
+            self.emit(Op::LoadUndef { dst });
+            dst
+        };
+        let this_reg = self.reg()?;
+        self.emit(Op::LoadThis { dst: this_reg });
+        let key_reg = self.compile_key(key)?;
+        self.emit(Op::SetProp {
+            obj: this_reg,
+            key: key_reg,
+            src: value,
+        });
+        let ret = self.reg()?;
+        self.emit(Op::LoadUndef { dst: ret });
+        self.emit(Op::Return { src: ret });
+        self.restore(saved);
+        Ok(idx)
+    }
+
+    fn synthetic_constructor(&mut self, derived: bool) -> Result<usize, CompileError> {
+        let idx = self.push_func(FuncMeta {
+            name: Some("constructor".to_owned()),
+            length: 0,
+            strict: true,
+            arrow: false,
+            derived,
+            construct: true,
+            script: false,
+        });
+        let saved = self.snapshot();
+        self.current = idx;
+        self.env_depth = 0;
+        self.completing = false;
+        self.allows_super = derived;
+        self.enter();
+        if derived {
+            self.emit(Op::ArgMark);
+            let rest = self.reg()?;
+            self.emit(Op::ArgsRest { dst: rest, skip: 0 });
+            self.emit(Op::SpreadArg { src: rest });
+            let dst = self.reg()?;
+            self.emit(Op::SuperCall { dst });
+        }
+        let ret = self.reg()?;
+        self.emit(Op::LoadUndef { dst: ret });
+        self.emit(Op::Return { src: ret });
+        self.restore(saved);
+        Ok(idx)
+    }
+
+    fn prepare_func(&mut self, func: &Func, role: Role) -> Result<usize, CompileError> {
+        let idx = self.function_index(func, role)?;
+        Ok(idx)
+    }
+
+    fn compile_func(&mut self, func: &Func, role: Role) -> Result<u32, CompileError> {
+        let idx = self.function_index(func, role)?;
+        let dst = self.reg()?;
+        let func_id = u32::try_from(idx).map_err(|_| err("function index overflow"))?;
+        self.emit(Op::Closure { dst, func: func_id });
+        Ok(dst)
+    }
+
+    fn function_index(&mut self, func: &Func, role: Role) -> Result<usize, CompileError> {
+        let (arrow, derived, construct) = match role {
+            Role::Function => (false, false, true),
+            Role::Arrow => (true, false, false),
+            Role::Method => (false, false, false),
+            Role::Constructor { derived } => (false, derived, true),
+        };
+        let length =
+            u32::try_from(func.params.len()).map_err(|_| err("parameter count overflow"))?;
+        let idx = self.push_func(FuncMeta {
+            name: func.name.clone(),
+            length,
+            strict: func.strict || matches!(role, Role::Method | Role::Constructor { .. }),
+            arrow,
+            derived,
+            construct,
+            script: false,
+        });
+        let saved = self.snapshot();
+        self.current = idx;
+        self.env_depth = 0;
+        self.loops.clear();
+        self.completing = false;
+        self.allows_super = matches!(role, Role::Method | Role::Constructor { derived: true })
+            || (arrow && saved.allows_super);
+        self.enter();
+        self.bind_params(func)?;
+        if !arrow {
+            let shadowed = func.params.iter().any(|param| is_arguments(&param.binding))
+                || func.rest.as_deref().is_some_and(is_arguments);
+            if !shadowed {
+                let args = self.reg()?;
+                self.emit(Op::ArgsRest { dst: args, skip: 0 });
+                self.declare("arguments", DECL_VAR)?;
+                self.init_name("arguments", args)?;
+            }
+        }
+        self.compile_scope(&func.body, ScopeKind::Function)?;
+        if let Some(expr) = &func.expression {
+            let value = self.compile_expr(expr)?;
+            self.emit(Op::Return { src: value });
+        } else {
+            let value = self.reg()?;
+            self.emit(Op::LoadUndef { dst: value });
+            self.emit(Op::Return { src: value });
+        }
+        self.restore(saved);
+        Ok(idx)
+    }
+
+    fn bind_params(&mut self, func: &Func) -> Result<(), CompileError> {
+        for (index, param) in func.params.iter().enumerate() {
+            let src = self.reg()?;
+            let arg_index = u32::try_from(index).map_err(|_| err("parameter index overflow"))?;
+            self.emit(Op::LoadArg {
+                dst: src,
+                index: arg_index,
+            });
+            let src = self.apply_default(param.default.as_ref(), src)?;
+            let dest = Dest::Var;
+            if let Binding::Ident(name) = &param.binding {
+                self.declare(name, DECL_VAR)?;
+                self.init_name(name, src)?;
+            } else {
+                self.bind(&param.binding, src, dest)?;
+            }
+        }
+        if let Some(rest) = &func.rest {
+            let src = self.reg()?;
+            let skip =
+                u32::try_from(func.params.len()).map_err(|_| err("parameter count overflow"))?;
+            self.emit(Op::ArgsRest { dst: src, skip });
+            self.bind(rest, src, Dest::Var)?;
+        }
+        Ok(())
+    }
+
+    fn apply_default(&mut self, default: Option<&Expr>, src: u32) -> Result<u32, CompileError> {
+        let Some(default) = default else {
+            return Ok(src);
+        };
+        let jump = self.jump_if(src, WHEN_DEF);
+        let value = self.compile_expr(default)?;
+        self.emit(Op::Move {
+            dst: src,
+            src: value,
+        });
+        let pc = self.here()?;
+        self.patch(jump, pc)?;
+        Ok(src)
+    }
+
+    fn compile_expr(&mut self, expr: &Expr) -> Result<u32, CompileError> {
+        match expr {
+            Expr::Paren(inner) => self.compile_expr(inner),
+            Expr::Ident(name) => {
+                let dst = self.reg()?;
+                let name = self.name_id(name)?;
+                self.emit(Op::GetName { dst, name });
+                Ok(dst)
+            }
+            Expr::This => {
+                let dst = self.reg()?;
+                self.emit(Op::LoadThis { dst });
+                Ok(dst)
+            }
+            Expr::Super => Err(err("'super' is only valid in a call or member expression")),
+            Expr::NewTarget => {
+                let dst = self.reg()?;
+                self.emit(Op::LoadNewTarget { dst });
+                Ok(dst)
+            }
+            Expr::Null => {
+                let dst = self.reg()?;
+                self.emit(Op::LoadNull { dst });
+                Ok(dst)
+            }
+            Expr::Bool(value) => {
+                let dst = self.reg()?;
+                self.emit(Op::LoadBool { dst, value: *value });
+                Ok(dst)
+            }
+            Expr::Number { value, legacy } => {
+                if *legacy != NumericLegacy::None && self.functions[self.current].strict {
+                    return Err(err("legacy octal is not allowed in strict mode"));
+                }
+                let idx = self.intern_number(*value)?;
+                let dst = self.reg()?;
+                self.emit(Op::LoadConst { dst, idx });
+                Ok(dst)
+            }
+            Expr::String {
+                value,
+                legacy_octal_escape,
+            } => {
+                if *legacy_octal_escape && self.functions[self.current].strict {
+                    return Err(err("legacy octal escape is not allowed in strict mode"));
+                }
+                self.load_string(value)
+            }
+            Expr::Regex { pattern, flags } => {
+                let pattern = self.intern_string(pattern)?;
+                let flags = self.intern_string(flags)?;
+                let dst = self.reg()?;
+                self.emit(Op::RegExp {
+                    dst,
+                    pattern,
+                    flags,
+                });
+                Ok(dst)
+            }
+            Expr::Array(items) => self.compile_array(items),
+            Expr::Object(props) => self.compile_object(props),
+            Expr::Function(func) => self.compile_func(func, Role::Function),
+            Expr::Arrow(func) => self.compile_func(func, Role::Arrow),
+            Expr::Class(class) => self.compile_class(class),
+            Expr::Unary { op, argument } => self.compile_unary(*op, argument),
+            Expr::Update {
+                op,
+                prefix,
+                argument,
+            } => self.compile_update(*op, *prefix, argument),
+            Expr::Binary { op, left, right } => self.compile_binary(*op, left, right),
+            Expr::Assign { op, left, right } => self.compile_assign(*op, left, right),
+            Expr::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                let test = self.compile_expr(test)?;
+                let dst = self.reg()?;
+                let else_jump = self.jump_if(test, WHEN_FALSY);
+                let yes = self.compile_expr(consequent)?;
+                self.emit(Op::Move { dst, src: yes });
+                let end_jump = self.jump(0);
+                let else_pc = self.here()?;
+                self.patch(else_jump, else_pc)?;
+                let no = self.compile_expr(alternate)?;
+                self.emit(Op::Move { dst, src: no });
+                let end_pc = self.here()?;
+                self.patch(end_jump, end_pc)?;
+                Ok(dst)
+            }
+            Expr::Sequence(items) => {
+                let mut last = self.reg()?;
+                self.emit(Op::LoadUndef { dst: last });
+                for item in items {
+                    last = self.compile_expr(item)?;
+                }
+                Ok(last)
+            }
+            Expr::Template(parts) => self.compile_template(parts),
+            Expr::Spread(_) => Err(err("spread is only valid in a call, array, or object")),
+            Expr::Call { .. } | Expr::Member { .. } | Expr::New { .. } => self.compile_chain(expr),
+        }
+    }
+
+    fn compile_chain(&mut self, expr: &Expr) -> Result<u32, CompileError> {
+        self.pending_receiver = None;
+        if let Expr::New { callee, arguments } = expr {
+            if matches!(peel(callee), Expr::Super) {
+                return Err(err("'new super' is not valid"));
+            }
+            let callee = self.compile_expr(callee)?;
+            self.emit_args(arguments)?;
+            let dst = self.reg()?;
+            self.emit(Op::Call {
+                dst,
+                callee,
+                this_reg: 0,
+                mode: CALL_NEW,
+            });
+            return Ok(dst);
+        }
+        let (base, links) = explode(expr);
+        if matches!(base, Expr::Super) {
+            return self.compile_super(&links);
+        }
+        let mut current = self.compile_expr(base)?;
+        let result = self.reg()?;
+        self.emit(Op::Move {
+            dst: result,
+            src: current,
+        });
+        let mut end_jumps = Vec::new();
+        for link in links {
+            match link {
+                Link::Call { args, optional } => {
+                    if optional {
+                        let skip = self.jump_if(result, WHEN_NOT_NULLISH);
+                        self.emit(Op::LoadUndef { dst: result });
+                        end_jumps.push(self.jump(0));
+                        let pc = self.here()?;
+                        self.patch(skip, pc)?;
+                    }
+                    let (mode, this_reg) = if let Some(receiver) = self.pending_receiver.take() {
+                        (CALL_METHOD, receiver)
+                    } else {
+                        (CALL, result)
+                    };
+                    self.emit_args(args)?;
+                    let dst = self.reg()?;
+                    self.emit(Op::Call {
+                        dst,
+                        callee: result,
+                        this_reg,
+                        mode,
+                    });
+                    current = dst;
+                    self.emit(Op::Move {
+                        dst: result,
+                        src: dst,
+                    });
+                }
+                Link::Prop { key, optional } => {
+                    if optional {
+                        let skip = self.jump_if(result, WHEN_NOT_NULLISH);
+                        self.emit(Op::LoadUndef { dst: result });
+                        end_jumps.push(self.jump(0));
+                        let pc = self.here()?;
+                        self.patch(skip, pc)?;
+                    }
+                    let key = self.compile_expr(key)?;
+                    let dst = self.reg()?;
+                    self.emit(Op::GetProp {
+                        dst,
+                        obj: result,
+                        key,
+                    });
+                    self.note_receiver(result)?;
+                    current = dst;
+                    self.emit(Op::Move {
+                        dst: result,
+                        src: dst,
+                    });
+                }
+            }
+        }
+        let end_pc = self.here()?;
+        for jump in end_jumps {
+            self.patch(jump, end_pc)?;
+        }
+        let _ = current;
+        self.pending_receiver = None;
+        Ok(result)
+    }
+
+    fn compile_super(&mut self, links: &[Link<'_>]) -> Result<u32, CompileError> {
+        if !self.allows_super {
+            return Err(err(
+                "'super' is only valid inside a method or derived constructor",
+            ));
+        }
+        if let [
+            Link::Call {
+                args,
+                optional: false,
+            },
+        ] = links
+        {
+            self.emit_args(args)?;
+            let dst = self.reg()?;
+            self.emit(Op::SuperCall { dst });
+            return Ok(dst);
+        }
+        let result = self.reg()?;
+        self.emit(Op::LoadUndef { dst: result });
+        let mut saw_prop = false;
+        let mut end_jumps = Vec::new();
+        for link in links {
+            match link {
+                Link::Prop { key, optional, .. } => {
+                    if *optional && !saw_prop {
+                        return Err(err("optional 'super' is not valid"));
+                    }
+                    if *optional {
+                        let skip = self.jump_if(result, WHEN_NOT_NULLISH);
+                        self.emit(Op::LoadUndef { dst: result });
+                        end_jumps.push(self.jump(0));
+                        let pc = self.here()?;
+                        self.patch(skip, pc)?;
+                    }
+                    let key = self.compile_expr(key)?;
+                    let dst = self.reg()?;
+                    if saw_prop {
+                        self.emit(Op::GetProp {
+                            dst,
+                            obj: result,
+                            key,
+                        });
+                        self.note_receiver(result)?;
+                    } else {
+                        self.emit(Op::GetSuper { dst, key });
+                        let this_reg = self.reg()?;
+                        self.emit(Op::LoadThis { dst: this_reg });
+                        self.note_receiver(this_reg)?;
+                        saw_prop = true;
+                    }
+                    self.emit(Op::Move {
+                        dst: result,
+                        src: dst,
+                    });
+                }
+                Link::Call { args, optional } => {
+                    if *optional {
+                        let skip = self.jump_if(result, WHEN_NOT_NULLISH);
+                        self.emit(Op::LoadUndef { dst: result });
+                        end_jumps.push(self.jump(0));
+                        let pc = self.here()?;
+                        self.patch(skip, pc)?;
+                    }
+                    let (mode, this_reg) = if let Some(receiver) = self.pending_receiver.take() {
+                        (CALL_METHOD, receiver)
+                    } else {
+                        (CALL, result)
+                    };
+                    self.emit_args(args)?;
+                    let dst = self.reg()?;
+                    self.emit(Op::Call {
+                        dst,
+                        callee: result,
+                        this_reg,
+                        mode,
+                    });
+                    self.emit(Op::Move {
+                        dst: result,
+                        src: dst,
+                    });
+                }
+            }
+        }
+        if !saw_prop {
+            return Err(err("'super' must be a call or a member expression"));
+        }
+        let end_pc = self.here()?;
+        for jump in end_jumps {
+            self.patch(jump, end_pc)?;
+        }
+        self.pending_receiver = None;
+        Ok(result)
+    }
+
+    fn note_receiver(&mut self, receiver: u32) -> Result<(), CompileError> {
+        // The chain reuses `result`, so keep the receiver in its own register.
+        let saved = self.reg()?;
+        self.emit(Op::Move {
+            dst: saved,
+            src: receiver,
+        });
+        self.pending_receiver = Some(saved);
+        Ok(())
+    }
+
+    fn emit_args(&mut self, args: &[ae_js_syntax::Arg]) -> Result<(), CompileError> {
+        self.emit(Op::ArgMark);
+        for arg in args {
+            match arg {
+                ae_js_syntax::Arg::Expr(expr) => {
+                    let src = self.compile_expr(expr)?;
+                    self.emit(Op::Arg { src });
+                }
+                ae_js_syntax::Arg::Spread(expr) => {
+                    let src = self.compile_expr(expr)?;
+                    self.emit(Op::SpreadArg { src });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// The chain helper above referenced fields that need to live on Compiler.
+// They are added in the impl continuation below via the struct update.
+
+fn explode(expr: &Expr) -> (&Expr, Vec<Link<'_>>) {
+    fn walk<'a>(expr: &'a Expr, links: &mut Vec<Link<'a>>) -> &'a Expr {
+        match expr {
+            Expr::Call {
+                callee,
+                arguments,
+                optional,
+            } => {
+                let base = walk(callee, links);
+                links.push(Link::Call {
+                    args: arguments,
+                    optional: *optional,
+                });
+                base
+            }
+            Expr::Member {
+                object,
+                property,
+                computed: _,
+                optional,
+            } => {
+                let base = walk(object, links);
+                links.push(Link::Prop {
+                    key: property,
+                    optional: *optional,
+                });
+                base
+            }
+            Expr::Paren(inner) => walk(inner, links),
+            other => other,
+        }
+    }
+    let mut links = Vec::new();
+    let base = walk(expr, &mut links);
+    (base, links)
+}
+
+enum Link<'a> {
+    Prop {
+        key: &'a Expr,
+        optional: bool,
+    },
+    Call {
+        args: &'a [ae_js_syntax::Arg],
+        optional: bool,
+    },
+}
+
+fn peel(expr: &Expr) -> &Expr {
+    let mut current = expr;
+    while let Expr::Paren(inner) = current {
+        current = inner;
+    }
+    current
+}
+
+impl Compiler {
+    fn snapshot(&self) -> Snap {
+        Snap {
+            current: self.current,
+            env_depth: self.env_depth,
+            loops: self.loops.clone(),
+            completing: self.completing,
+            allows_super: self.allows_super,
+            skip_len: self.skip_fn.len(),
+            pending_receiver: self.pending_receiver,
+        }
+    }
+
+    fn restore(&mut self, snap: Snap) {
+        self.current = snap.current;
+        self.env_depth = snap.env_depth;
+        self.loops = snap.loops;
+        self.completing = snap.completing;
+        self.allows_super = snap.allows_super;
+        self.skip_fn.truncate(snap.skip_len);
+        self.pending_receiver = snap.pending_receiver;
+    }
+
+    fn compile_array(&mut self, items: &[Option<Expr>]) -> Result<u32, CompileError> {
+        let dst = self.reg()?;
+        self.emit(Op::Array { dst });
+        for item in items {
+            match item {
+                None => {
+                    self.emit(Op::ArrayHole { arr: dst });
+                }
+                Some(Expr::Spread(inner)) => {
+                    let src = self.compile_expr(inner)?;
+                    self.emit(Op::SpreadArr { arr: dst, src });
+                }
+                Some(expr) => {
+                    let src = self.compile_expr(expr)?;
+                    self.emit(Op::ArrayElem { arr: dst, src });
+                }
+            }
+        }
+        Ok(dst)
+    }
+
+    fn compile_object(&mut self, props: &[ObjProp]) -> Result<u32, CompileError> {
+        let dst = self.reg()?;
+        self.emit(Op::Object { dst });
+        for prop in props {
+            match prop {
+                ObjProp::Spread(expr) => {
+                    let src = self.compile_expr(expr)?;
+                    self.emit(Op::SpreadObj { obj: dst, src });
+                }
+                ObjProp::Value {
+                    key,
+                    value,
+                    shorthand,
+                } if is_proto_init(key, *shorthand) => {
+                    let proto = self.compile_expr(value)?;
+                    self.emit(Op::SetProto { obj: dst, proto });
+                }
+                ObjProp::Value { key, value, .. } => {
+                    let src = self.compile_expr(value)?;
+                    let key = self.compile_key(key)?;
+                    self.emit(Op::SetProp { obj: dst, key, src });
+                }
+                ObjProp::Method { key, func, kind } => {
+                    let method = self.compile_method(func, *kind)?;
+                    self.emit(Op::SetHome {
+                        func: method,
+                        home: dst,
+                    });
+                    let key = self.compile_key(key)?;
+                    match kind {
+                        MethodKind::Getter => {
+                            self.emit(Op::DefGetter {
+                                obj: dst,
+                                key,
+                                src: method,
+                            });
+                        }
+                        MethodKind::Setter => {
+                            self.emit(Op::DefSetter {
+                                obj: dst,
+                                key,
+                                src: method,
+                            });
+                        }
+                        MethodKind::Method => {
+                            self.emit(Op::SetProp {
+                                obj: dst,
+                                key,
+                                src: method,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(dst)
+    }
+
+    fn compile_key(&mut self, key: &PropKey) -> Result<u32, CompileError> {
+        match key {
+            PropKey::Ident(name) | PropKey::String(name) => self.load_string(name),
+            PropKey::Number(value) => {
+                let idx = self.intern_number(*value)?;
+                let dst = self.reg()?;
+                self.emit(Op::LoadConst { dst, idx });
+                Ok(dst)
+            }
+            PropKey::Computed(expr) => self.compile_expr(expr),
+        }
+    }
+
+    fn compile_template(
+        &mut self,
+        parts: &[ae_js_syntax::TemplatePart],
+    ) -> Result<u32, CompileError> {
+        let mut acc = self.load_string("")?;
+        for part in parts {
+            let piece = match part {
+                ae_js_syntax::TemplatePart::Text(text) => self.load_string(text)?,
+                ae_js_syntax::TemplatePart::Expr(expr) => self.compile_expr(expr)?,
+            };
+            let dst = self.reg()?;
+            self.emit(Op::Bin {
+                dst,
+                op: BIN_ADD,
+                left: acc,
+                right: piece,
+            });
+            acc = dst;
+        }
+        Ok(acc)
+    }
+
+    fn compile_unary(&mut self, op: UnaryOp, argument: &Expr) -> Result<u32, CompileError> {
+        let argument = peel(argument);
+        match op {
+            UnaryOp::Typeof => {
+                if let Expr::Ident(name) = argument {
+                    let dst = self.reg()?;
+                    let name = self.name_id(name)?;
+                    self.emit(Op::TypeofName { dst, name });
+                    return Ok(dst);
+                }
+            }
+            UnaryOp::Delete => {
+                return self.compile_delete(argument);
+            }
+            UnaryOp::Void | UnaryOp::Plus | UnaryOp::Minus | UnaryOp::Not | UnaryOp::BitNot => {}
+        }
+        let src = self.compile_expr(argument)?;
+        let dst = self.reg()?;
+        let code = match op {
+            UnaryOp::Plus => UN_PLUS,
+            UnaryOp::Minus => UN_MINUS,
+            UnaryOp::Not => UN_NOT,
+            UnaryOp::BitNot => UN_BITNOT,
+            UnaryOp::Typeof => UN_TYPEOF,
+            UnaryOp::Void => UN_VOID,
+            UnaryOp::Delete => return Ok(dst),
+        };
+        self.emit(Op::Un { dst, op: code, src });
+        Ok(dst)
+    }
+
+    fn compile_delete(&mut self, argument: &Expr) -> Result<u32, CompileError> {
+        match peel(argument) {
+            Expr::Ident(name) => {
+                if self.functions[self.current].strict {
+                    return Err(err(
+                        "cannot delete an unqualified identifier in strict mode",
+                    ));
+                }
+                let dst = self.reg()?;
+                let name = self.name_id(name)?;
+                self.emit(Op::DeleteName { dst, name });
+                Ok(dst)
+            }
+            Expr::Member {
+                object, property, ..
+            } => {
+                let obj = self.compile_expr(object)?;
+                let key = self.compile_expr(property)?;
+                let dst = self.reg()?;
+                self.emit(Op::DelProp { dst, obj, key });
+                Ok(dst)
+            }
+            other => {
+                let _ = self.compile_expr(other)?;
+                let dst = self.reg()?;
+                self.emit(Op::LoadBool { dst, value: true });
+                Ok(dst)
+            }
+        }
+    }
+
+    fn compile_update(
+        &mut self,
+        op: UpdateOp,
+        prefix: bool,
+        argument: &Expr,
+    ) -> Result<u32, CompileError> {
+        let place = self.place(peel(argument))?;
+        let current = self.read_place(&place)?;
+        let one = self.intern_number(1.0)?;
+        let one_reg = self.reg()?;
+        self.emit(Op::LoadConst {
+            dst: one_reg,
+            idx: one,
+        });
+        let updated = self.reg()?;
+        self.emit(Op::Bin {
+            dst: updated,
+            op: if op == UpdateOp::Inc {
+                BIN_ADD
+            } else {
+                BIN_SUB
+            },
+            left: current,
+            right: one_reg,
+        });
+        self.write_place(&place, updated)?;
+        if prefix { Ok(updated) } else { Ok(current) }
+    }
+
+    fn compile_binary(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<u32, CompileError> {
+        if matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) {
+            let dst = self.compile_expr(left)?;
+            let when = match op {
+                BinOp::And => WHEN_FALSY,
+                BinOp::Or => WHEN_TRUTHY,
+                BinOp::Nullish => WHEN_NOT_NULLISH,
+                _ => WHEN_FALSY,
+            };
+            let skip = self.jump_if(dst, when);
+            let rhs = self.compile_expr(right)?;
+            self.emit(Op::Move { dst, src: rhs });
+            let pc = self.here()?;
+            self.patch(skip, pc)?;
+            return Ok(dst);
+        }
+        let left = self.compile_expr(left)?;
+        let right = self.compile_expr(right)?;
+        let dst = self.reg()?;
+        self.emit(Op::Bin {
+            dst,
+            op: bin_code(op),
+            left,
+            right,
+        });
+        Ok(dst)
+    }
+
+    fn compile_assign(
+        &mut self,
+        op: AssignOp,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<u32, CompileError> {
+        if op == AssignOp::Assign {
+            let value = self.compile_expr(right)?;
+            self.assign_to(peel(left), value)?;
+            return Ok(value);
+        }
+        let place = self.place(peel(left))?;
+        let current = self.read_place(&place)?;
+        let rhs = self.compile_expr(right)?;
+        let dst = self.reg()?;
+        self.emit(Op::Bin {
+            dst,
+            op: assign_bin(op)?,
+            left: current,
+            right: rhs,
+        });
+        self.write_place(&place, dst)?;
+        Ok(dst)
+    }
+
+    fn assign_to(&mut self, left: &Expr, src: u32) -> Result<(), CompileError> {
+        match peel(left) {
+            Expr::Ident(name) => self.set_name(name, src),
+            Expr::Member {
+                object,
+                property,
+                optional,
+                ..
+            } => {
+                if *optional {
+                    return Err(err("cannot assign to an optional chain"));
+                }
+                if matches!(peel(object), Expr::Super) {
+                    if !self.allows_super {
+                        return Err(err(
+                            "'super' is only valid inside a method or derived constructor",
+                        ));
+                    }
+                    let key = self.compile_expr(property)?;
+                    self.emit(Op::SetSuper { key, src });
+                    return Ok(());
+                }
+                let obj = self.compile_expr(object)?;
+                let key = self.compile_expr(property)?;
+                self.emit(Op::SetProp { obj, key, src });
+                Ok(())
+            }
+            Expr::Array(_) | Expr::Object(_) => self.bind_expr(left, src),
+            Expr::Super => Err(err("cannot assign to 'super'")),
+            _ => Err(err("invalid assignment target")),
+        }
+    }
+
+    fn place(&mut self, expr: &Expr) -> Result<Place, CompileError> {
+        match peel(expr) {
+            Expr::Ident(name) => Ok(Place::Name(name.clone())),
+            Expr::Member {
+                object,
+                property,
+                optional,
+                ..
+            } => {
+                if *optional {
+                    return Err(err("cannot update an optional chain"));
+                }
+                if matches!(peel(object), Expr::Super) {
+                    if !self.allows_super {
+                        return Err(err(
+                            "'super' is only valid inside a method or derived constructor",
+                        ));
+                    }
+                    let key = self.compile_expr(property)?;
+                    return Ok(Place::Super { key });
+                }
+                let object = self.compile_expr(object)?;
+                let key = self.compile_expr(property)?;
+                Ok(Place::Prop { object, key })
+            }
+            _ => Err(err("invalid update target")),
+        }
+    }
+
+    fn read_place(&mut self, place: &Place) -> Result<u32, CompileError> {
+        match place {
+            Place::Name(name) => {
+                let dst = self.reg()?;
+                let name = self.name_id(name)?;
+                self.emit(Op::GetName { dst, name });
+                Ok(dst)
+            }
+            Place::Prop { object, key } => {
+                let dst = self.reg()?;
+                self.emit(Op::GetProp {
+                    dst,
+                    obj: *object,
+                    key: *key,
+                });
+                Ok(dst)
+            }
+            Place::Super { key } => {
+                let dst = self.reg()?;
+                self.emit(Op::GetSuper { dst, key: *key });
+                Ok(dst)
+            }
+        }
+    }
+
+    fn write_place(&mut self, place: &Place, src: u32) -> Result<(), CompileError> {
+        match place {
+            Place::Name(name) => self.set_name(name, src),
+            Place::Prop { object, key } => {
+                self.emit(Op::SetProp {
+                    obj: *object,
+                    key: *key,
+                    src,
+                });
+                Ok(())
+            }
+            Place::Super { key } => {
+                self.emit(Op::SetSuper { key: *key, src });
+                Ok(())
+            }
+        }
+    }
+
+    fn bind_expr(&mut self, expr: &Expr, src: u32) -> Result<(), CompileError> {
+        match peel(expr) {
+            Expr::Ident(name) => self.set_name(name, src),
+            Expr::Array(items) => {
+                let mut elements = Vec::new();
+                let mut rest = None;
+                for item in items {
+                    match item {
+                        None => elements.push(None),
+                        Some(Expr::Spread(inner)) => {
+                            rest = Some(Box::new(pattern_from_expr(inner)?));
+                        }
+                        Some(other) => elements.push(Some(element_from_expr(other)?)),
+                    }
+                }
+                self.bind(&Binding::Array { elements, rest }, src, Dest::Assign)
+            }
+            Expr::Object(props) => {
+                let mut out = Vec::new();
+                let mut rest = None;
+                let mut excluded = Vec::new();
+                for prop in props {
+                    match prop {
+                        ObjProp::Spread(expr) => rest = Some(Box::new(pattern_from_expr(expr)?)),
+                        ObjProp::Value { key, value, .. } => {
+                            if let Some(name) = key_string(key) {
+                                excluded.push(name);
+                            }
+                            let element = element_from_expr(value)?;
+                            out.push(ae_js_syntax::BindingProp {
+                                key: key.clone(),
+                                binding: element.binding,
+                                default: element.default,
+                            });
+                        }
+                        ObjProp::Method { .. } => {
+                            return Err(err("method is not a binding pattern"));
+                        }
+                    }
+                }
+                let _ = excluded;
+                self.bind(&Binding::Object { props: out, rest }, src, Dest::Assign)
+            }
+            _ => Err(err("invalid binding pattern")),
+        }
+    }
+
+    fn bind(&mut self, binding: &Binding, src: u32, dest: Dest) -> Result<(), CompileError> {
+        match binding {
+            Binding::Ident(name) => match dest {
+                Dest::Assign | Dest::Var => {
+                    if dest == Dest::Var {
+                        self.declare(name, DECL_VAR)?;
+                    }
+                    if dest == Dest::Var {
+                        self.init_name(name, src)
+                    } else {
+                        self.set_name(name, src)
+                    }
+                }
+                Dest::Let | Dest::Const => self.init_name(name, src),
+            },
+            Binding::Array { elements, rest } => {
+                let iter = self.reg()?;
+                self.emit(Op::GetIterator { dst: iter, src });
+                for element in elements {
+                    let value = self.reg()?;
+                    let done = self.emit(Op::IterStep {
+                        dst: value,
+                        iter,
+                        done_pc: 0,
+                    });
+                    let use_value = self.here()?;
+                    if let Some(element) = element {
+                        let value = self.apply_default(element.default.as_ref(), value)?;
+                        self.bind(&element.binding, value, dest)?;
+                    }
+                    let next = self.jump(0);
+                    let hole_pc = self.here()?;
+                    self.patch(done, hole_pc)?;
+                    if let Some(element) = element {
+                        if element.default.is_some() {
+                            let undef = self.reg()?;
+                            self.emit(Op::LoadUndef { dst: undef });
+                            let value = self.apply_default(element.default.as_ref(), undef)?;
+                            self.bind(&element.binding, value, dest)?;
+                        }
+                    }
+                    let join = self.here()?;
+                    self.patch(next, join)?;
+                    let _ = use_value;
+                }
+                if let Some(rest) = rest {
+                    let arr = self.reg()?;
+                    self.emit(Op::Array { dst: arr });
+                    let loop_pc = self.here()?;
+                    let value = self.reg()?;
+                    let done = self.emit(Op::IterStep {
+                        dst: value,
+                        iter,
+                        done_pc: 0,
+                    });
+                    self.emit(Op::ArrayElem { arr, src: value });
+                    let _ = self.jump(loop_pc);
+                    let end_pc = self.here()?;
+                    self.patch(done, end_pc)?;
+                    self.bind(rest, arr, dest)?;
+                }
+                self.emit(Op::IterClose { iter });
+                Ok(())
+            }
+            Binding::Object { props, rest } => {
+                let mut excluded = Vec::new();
+                for prop in props {
+                    if let Some(name) = key_string(&prop.key) {
+                        excluded.push(name);
+                    }
+                    let key = self.compile_key(&prop.key)?;
+                    let value = self.reg()?;
+                    self.emit(Op::GetProp {
+                        dst: value,
+                        obj: src,
+                        key,
+                    });
+                    let value = self.apply_default(prop.default.as_ref(), value)?;
+                    self.bind(&prop.binding, value, dest)?;
+                }
+                if let Some(rest) = rest {
+                    let names = self.intern_string(&excluded.join("\0"))?;
+                    let dst = self.reg()?;
+                    self.emit(Op::RestObj { dst, src, names });
+                    self.bind(rest, dst, dest)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+enum Place {
+    Name(String),
+    Prop { object: u32, key: u32 },
+    Super { key: u32 },
+}
+
+fn dest_kind(kind: VarKind) -> Dest {
+    match kind {
+        VarKind::Var => Dest::Var,
+        VarKind::Let => Dest::Let,
+        VarKind::Const => Dest::Const,
+    }
+}
+
+fn bin_code(op: BinOp) -> u8 {
+    match op {
+        BinOp::Add => BIN_ADD,
+        BinOp::Sub => BIN_SUB,
+        BinOp::Mul => BIN_MUL,
+        BinOp::Div => BIN_DIV,
+        BinOp::Rem => BIN_REM,
+        BinOp::Pow => BIN_POW,
+        BinOp::Shl => BIN_SHL,
+        BinOp::Shr => BIN_SHR,
+        BinOp::UShr => BIN_USHR,
+        BinOp::BitAnd => BIN_BIT_AND,
+        BinOp::BitOr => BIN_BIT_OR,
+        BinOp::BitXor => BIN_BIT_XOR,
+        BinOp::Eq => BIN_EQ,
+        BinOp::Ne => BIN_NE,
+        BinOp::Seq => BIN_SEQ,
+        BinOp::Sne => BIN_SNE,
+        BinOp::Lt => BIN_LT,
+        BinOp::Lte => BIN_LTE,
+        BinOp::Gt => BIN_GT,
+        BinOp::Gte => BIN_GTE,
+        BinOp::In => BIN_IN,
+        BinOp::Instanceof => BIN_INSTANCEOF,
+        BinOp::And => BIN_AND,
+        BinOp::Or => BIN_OR,
+        BinOp::Nullish => BIN_NULLISH,
+    }
+}
+
+fn assign_bin(op: AssignOp) -> Result<u8, CompileError> {
+    Ok(match op {
+        AssignOp::Assign => return Err(err("plain assignment is not a binary operator")),
+        AssignOp::Add => BIN_ADD,
+        AssignOp::Sub => BIN_SUB,
+        AssignOp::Mul => BIN_MUL,
+        AssignOp::Div => BIN_DIV,
+        AssignOp::Rem => BIN_REM,
+        AssignOp::Pow => BIN_POW,
+        AssignOp::Shl => BIN_SHL,
+        AssignOp::Shr => BIN_SHR,
+        AssignOp::UShr => BIN_USHR,
+        AssignOp::BitAnd => BIN_BIT_AND,
+        AssignOp::BitOr => BIN_BIT_OR,
+        AssignOp::BitXor => BIN_BIT_XOR,
+    })
+}
+
+fn is_proto_init(key: &PropKey, shorthand: bool) -> bool {
+    if shorthand {
+        return false;
+    }
+    matches!(key, PropKey::Ident(name) | PropKey::String(name) if name == "__proto__")
+}
+
+fn is_constructor(key: &PropKey, kind: MethodKind, is_static: bool) -> bool {
+    !is_static
+        && kind == MethodKind::Method
+        && matches!(key, PropKey::Ident(name) | PropKey::String(name) if name == "constructor")
+}
+
+fn is_arguments(binding: &Binding) -> bool {
+    matches!(binding, Binding::Ident(name) if name == "arguments")
+}
+
+fn key_string(key: &PropKey) -> Option<String> {
+    match key {
+        PropKey::Ident(name) | PropKey::String(name) => Some(name.clone()),
+        PropKey::Number(value) => Some(value.to_string()),
+        PropKey::Computed(_) => None,
+    }
+}
+
+fn pattern_from_expr(expr: &Expr) -> Result<Binding, CompileError> {
+    Ok(element_from_expr(expr)?.binding)
+}
+
+fn element_from_expr(expr: &Expr) -> Result<BindingElement, CompileError> {
+    if let Expr::Assign {
+        op: AssignOp::Assign,
+        left,
+        right,
+    } = peel(expr)
+    {
+        return Ok(BindingElement {
+            binding: pattern_from_expr(left)?,
+            default: Some((**right).clone()),
+        });
+    }
+    let binding = match peel(expr) {
+        Expr::Ident(name) => Binding::Ident(name.clone()),
+        Expr::Array(items) => {
+            let mut elements = Vec::new();
+            let mut rest = None;
+            for item in items {
+                match item {
+                    None => elements.push(None),
+                    Some(Expr::Spread(inner)) => rest = Some(Box::new(pattern_from_expr(inner)?)),
+                    Some(other) => elements.push(Some(element_from_expr(other)?)),
+                }
+            }
+            Binding::Array { elements, rest }
+        }
+        Expr::Object(props) => {
+            let mut out = Vec::new();
+            let mut rest = None;
+            for prop in props {
+                match prop {
+                    ObjProp::Spread(expr) => rest = Some(Box::new(pattern_from_expr(expr)?)),
+                    ObjProp::Value { key, value, .. } => {
+                        let element = element_from_expr(value)?;
+                        out.push(ae_js_syntax::BindingProp {
+                            key: key.clone(),
+                            binding: element.binding,
+                            default: element.default,
+                        });
+                    }
+                    ObjProp::Method { .. } => return Err(err("method is not a binding pattern")),
+                }
+            }
+            Binding::Object { props: out, rest }
+        }
+        _ => return Err(err("invalid binding pattern")),
+    };
+    Ok(BindingElement {
+        binding,
+        default: None,
+    })
+}
+
+fn bound_names(binding: &Binding, out: &mut Vec<String>) {
+    match binding {
+        Binding::Ident(name) => out.push(name.clone()),
+        Binding::Array { elements, rest } => {
+            for element in elements.iter().flatten() {
+                bound_names(&element.binding, out);
+            }
+            if let Some(rest) = rest {
+                bound_names(rest, out);
+            }
+        }
+        Binding::Object { props, rest } => {
+            for prop in props {
+                bound_names(&prop.binding, out);
+            }
+            if let Some(rest) = rest {
+                bound_names(rest, out);
+            }
+        }
+    }
+}
+
+fn reject_bare_lexical(stmt: &Stmt) -> Result<(), CompileError> {
+    match stmt {
+        Stmt::Var {
+            kind: VarKind::Let | VarKind::Const,
+            ..
+        }
+        | Stmt::Class(_) => Err(err(
+            "lexical declaration is not allowed in a single-statement context",
+        )),
+        Stmt::Function { .. } => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::Var {
+            kind: VarKind::Let | VarKind::Const,
+            decls,
+        } => {
+            for decl in decls {
+                bound_names(&decl.binding, out);
+            }
+        }
+        Stmt::Class(class) => {
+            if let Some(name) = &class.name {
+                out.push(name.clone());
+            }
+        }
+        Stmt::Function {
+            func,
+            annex_b: true,
+        } if strict => {
+            if let Some(name) = &func.name {
+                out.push(name.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_vars(stmts: &[Stmt], out: &mut Vec<String>, strict: bool) {
+    for stmt in stmts {
+        collect_vars_stmt(stmt, out, strict, false);
+    }
+}
+
+fn push_fn_var(
+    func: &Func,
+    annex_b: bool,
+    strict: bool,
+    in_statement: bool,
+    out: &mut Vec<String>,
+) {
+    // Direct source-element functions are vars in both modes (ECMA-262 §14.1.1).
+    // Annex B.3.3 hoists sloppy block functions and statement-position functions as vars.
+    // Strict block functions are lexicals, handled by `lexical_names`, not here.
+    let hoist = if annex_b || in_statement {
+        !strict
+    } else {
+        true
+    };
+    if hoist {
+        if let Some(name) = &func.name {
+            out.push(name.clone());
+        }
+    }
+}
+
+fn collect_vars_stmt(stmt: &Stmt, out: &mut Vec<String>, strict: bool, in_statement: bool) {
+    match stmt {
+        Stmt::Var {
+            kind: VarKind::Var,
+            decls,
+        } => {
+            for decl in decls {
+                bound_names(&decl.binding, out);
+            }
+        }
+        Stmt::Function { func, annex_b } => {
+            push_fn_var(func, *annex_b, strict, in_statement, out);
+        }
+        Stmt::Block(body) => collect_vars(body, out, strict),
+        Stmt::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_vars_stmt(consequent, out, strict, true);
+            if let Some(alt) = alternate {
+                collect_vars_stmt(alt, out, strict, true);
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::Do { body, .. }
+        | Stmt::Label { body, .. }
+        | Stmt::With { body, .. } => {
+            collect_vars_stmt(body, out, strict, true);
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(ForInit::Decl {
+                kind: VarKind::Var,
+                decls,
+            }) = init
+            {
+                for decl in decls {
+                    bound_names(&decl.binding, out);
+                }
+            }
+            collect_vars_stmt(body, out, strict, true);
+        }
+        Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
+            if let ForLeft::Decl {
+                kind: VarKind::Var,
+                binding,
+            } = left
+            {
+                bound_names(binding, out);
+            }
+            collect_vars_stmt(body, out, strict, true);
+        }
+        Stmt::Switch { cases, .. } => {
+            for case in cases {
+                collect_vars(&case.body, out, strict);
+            }
+        }
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            collect_vars(block, out, strict);
+            if let Some(catch) = handler {
+                collect_vars(&catch.body, out, strict);
+            }
+            if let Some(fin) = finalizer {
+                collect_vars(fin, out, strict);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), CompileError> {
+    let mut lexicals = extra.to_vec();
+    for stmt in stmts {
+        lexical_names(stmt, strict, &mut lexicals);
+    }
+    let mut dup = Vec::new();
+    for name in &lexicals {
+        if dup.iter().any(|found| found == name) {
+            return Err(err(format!(
+                "identifier '{name}' has already been declared"
+            )));
+        }
+        dup.push(name.clone());
+    }
+    let mut vars = Vec::new();
+    collect_vars(stmts, &mut vars, strict);
+    for name in &lexicals {
+        if vars.iter().any(|found| found == name) {
+            return Err(err(format!(
+                "identifier '{name}' has already been declared"
+            )));
+        }
+    }
+    for stmt in stmts {
+        check_nested(stmt, strict)?;
+    }
+    Ok(())
+}
+
+fn check_nested(stmt: &Stmt, strict: bool) -> Result<(), CompileError> {
+    match stmt {
+        Stmt::Block(body) => check_scope(body, &[], strict),
+        Stmt::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            check_nested(consequent, strict)?;
+            if let Some(alt) = alternate {
+                check_nested(alt, strict)?;
+            }
+            Ok(())
+        }
+        Stmt::While { body, .. }
+        | Stmt::Do { body, .. }
+        | Stmt::Label { body, .. }
+        | Stmt::With { body, .. } => check_nested(body, strict),
+        Stmt::For { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForOf { body, .. } => {
+            check_nested(body, strict)
+        }
+        Stmt::Switch { cases, .. } => {
+            let mut flat = Vec::new();
+            for case in cases {
+                flat.extend(case.body.iter().cloned());
+            }
+            check_scope(&flat, &[], strict)
+        }
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            check_scope(block, &[], strict)?;
+            if let Some(catch) = handler {
+                let mut extra = Vec::new();
+                if let Some(param) = &catch.param {
+                    bound_names(param, &mut extra);
+                }
+                check_scope(&catch.body, &extra, strict)?;
+            }
+            if let Some(fin) = finalizer {
+                check_scope(fin, &[], strict)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+struct Snap {
+    current: usize,
+    env_depth: u32,
+    loops: Vec<Loop>,
+    completing: bool,
+    allows_super: bool,
+    skip_len: usize,
+    pending_receiver: Option<u32>,
+}

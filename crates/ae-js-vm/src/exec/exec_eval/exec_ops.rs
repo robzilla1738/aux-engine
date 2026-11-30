@@ -1,0 +1,3025 @@
+//! Property, environment, call, and iteration operations.
+//!
+//! Spec: ECMA-262 §7.1 (conversion), §7.2.14 (`instanceof`), §7.3 (Get, Set, Has),
+//! §9.1 (environment records), §10.2 (function objects), §10.3 (`this`),
+//! §13.11–§13.15 (operators), §14.7 (iteration), §14.15 (`try`), §22.2 (RegExp),
+//! §25.5 (JSON).
+
+use ae_gc::Gc;
+use ae_js_bytecode::{
+    BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
+    BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
+    BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, CALL_METHOD, CALL_NEW,
+    DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF,
+    UN_VOID,
+};
+use ae_regex::RegExp;
+
+use crate::cell::{
+    BIND_CONST, BIND_LET, BIND_VAR, Binding, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV,
+    KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_REGEXP, KIND_STRING, Key, Prop,
+};
+use crate::native::{self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES};
+use crate::value::{self, TAG_UNINIT};
+
+use super::super::exec_run::{
+    array_length, fail_gc, json_escape, parse_key, prop_matches, slice_units, stored_key,
+    utf16_units, write_slot,
+};
+use super::super::{
+    ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, PKey, Pending, Phase, ReMatch, TryRec,
+    Val, host,
+};
+
+struct PropView {
+    index: usize,
+    accessor: bool,
+    writable: bool,
+    configurable: bool,
+    imm: u64,
+    edge: u32,
+    getter: u32,
+    setter: u32,
+}
+
+struct EnvSnap<'gc> {
+    derived: bool,
+    with_obj: bool,
+    parent: Option<Gc<'gc, JsCell>>,
+    target: Option<Gc<'gc, JsCell>>,
+}
+
+struct BindingView {
+    index: usize,
+    mutable: bool,
+    initialized: bool,
+    imm: u64,
+    edge: u32,
+}
+
+enum Found<'gc> {
+    Binding { env: Gc<'gc, JsCell>, index: usize },
+    Object(Val<'gc>),
+}
+
+struct FuncSnap<'gc> {
+    native_id: u32,
+    func_id: u32,
+    strict: bool,
+    arrow: bool,
+    constructable: bool,
+    derived: bool,
+    length: f64,
+    name: String,
+    env: Option<Gc<'gc, JsCell>>,
+    this_val: Val<'gc>,
+    target_val: Val<'gc>,
+}
+
+enum Invoke<'gc> {
+    Done(Val<'gc>),
+    Pushed,
+}
+
+impl<'gc> Interp<'gc> {
+    pub(in super::super) fn get(
+        &mut self,
+        obj: Val<'gc>,
+        key: PKey,
+        receiver: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(obj) {
+            return Err(self.type_error("Cannot read properties of null or undefined"));
+        }
+        if let Some(text) = self.primitive_string(obj)? {
+            if let Some(ch) = index_char(&text, &key) {
+                return self.new_string(&ch);
+            }
+            return self.walk_get(Some(self.string_proto), &key, receiver);
+        }
+        if !self.is_object(obj)? {
+            let boxed = self.to_object(obj)?;
+            return self.get(boxed, key, receiver);
+        }
+        let Some(cell) = obj.cell else {
+            return Ok(Val::undef());
+        };
+        self.walk_get(Some(cell), &key, receiver)
+    }
+
+    pub(crate) fn get_str(&mut self, obj: Val<'gc>, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        let key = parse_key(name);
+        self.get(obj, key, obj)
+    }
+
+    pub(in super::super) fn set(
+        &mut self,
+        obj: Val<'gc>,
+        key: PKey,
+        value: Val<'gc>,
+        receiver: Val<'gc>,
+        strict: bool,
+    ) -> Result<(), Fail<'gc>> {
+        if self.is_nullish(obj) {
+            return Err(self.type_error("Cannot set properties of null or undefined"));
+        }
+        if !self.is_object(obj)? {
+            return self.strict_fail(strict, "Cannot assign to a primitive");
+        }
+        let Some(cell) = obj.cell else {
+            return self.strict_fail(strict, "Cannot assign to a primitive");
+        };
+        self.walk_set(cell, &key, value, receiver, strict)
+    }
+
+    pub(crate) fn set_str(
+        &mut self,
+        obj: Val<'gc>,
+        name: &str,
+        value: Val<'gc>,
+        strict: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let key = parse_key(name);
+        self.set(obj, key, value, obj, strict)
+    }
+
+    pub(in super::super) fn val_key(&mut self, val: Val<'gc>) -> Result<PKey, Fail<'gc>> {
+        if let Some(id) = self.symbol_id(val) {
+            return Ok(PKey::Sym(id));
+        }
+        Ok(parse_key(&self.to_property_key(val)?))
+    }
+
+    pub(super) fn def_val(
+        &mut self,
+        obj: Gc<'gc, JsCell>,
+        key: &PKey,
+        value: Val<'gc>,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
+    ) -> Result<(), Fail<'gc>> {
+        if let Some(view) = self.prop_at(obj, key)? {
+            self.scope
+                .mutate_cell(obj, |cell, token| {
+                    let Some(prop) = cell.props.get_mut(view.index) else {
+                        return;
+                    };
+                    prop.accessor = false;
+                    prop.writable = writable;
+                    prop.enumerable = enumerable;
+                    prop.configurable = configurable;
+                    prop.getter = token.field_option(None);
+                    prop.setter = token.field_option(None);
+                    write_slot(token, &mut prop.value, value);
+                })
+                .map_err(fail_gc)?;
+            return Ok(());
+        }
+        self.push_data(obj, key, value, writable, enumerable, configurable)
+    }
+
+    pub(in super::super) fn def_accessor(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+        getter: Option<Val<'gc>>,
+        setter: Option<Val<'gc>>,
+        enumerable: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Err(self.type_error("Cannot define a property on a primitive"));
+        };
+        if let Some(view) = self.prop_at(cell, key)? {
+            if view.accessor {
+                self.scope
+                    .mutate_cell(cell, |object, token| {
+                        let Some(prop) = object.props.get_mut(view.index) else {
+                            return;
+                        };
+                        prop.enumerable = enumerable;
+                        if let Some(getter) = getter {
+                            prop.getter = token.field_option(getter.cell);
+                        }
+                        if let Some(setter) = setter {
+                            prop.setter = token.field_option(setter.cell);
+                        }
+                    })
+                    .map_err(fail_gc)?;
+                return Ok(());
+            }
+        }
+        let stored = stored_key(key);
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                if let Some(pos) = object
+                    .props
+                    .iter()
+                    .position(|prop| prop_matches(&prop.key, key))
+                {
+                    object.props.remove(pos);
+                }
+                let mut prop = Prop::data(stored, value::undef());
+                prop.accessor = true;
+                prop.writable = false;
+                prop.enumerable = enumerable;
+                prop.configurable = true;
+                prop.value = crate::cell::Slot::undef();
+                if let Some(getter) = getter {
+                    prop.getter = token.field_option(getter.cell);
+                }
+                if let Some(setter) = setter {
+                    prop.setter = token.field_option(setter.cell);
+                }
+                object.props.push(prop);
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    pub(in super::super) fn delete(
+        &mut self,
+        obj: Val<'gc>,
+        key: PKey,
+        strict: bool,
+    ) -> Result<bool, Fail<'gc>> {
+        if self.is_nullish(obj) {
+            return Err(self.type_error("Cannot delete properties of null or undefined"));
+        }
+        if !self.is_object(obj)? {
+            return Ok(true);
+        }
+        let Some(cell) = obj.cell else {
+            return Ok(true);
+        };
+        let kind = self.kind(cell)?;
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(&key) {
+            return self.reject_delete(strict);
+        }
+        if kind == KIND_REGEXP
+            && (is_named(&key, "source") || is_named(&key, "flags") || is_named(&key, "lastIndex"))
+        {
+            return self.reject_delete(strict);
+        }
+        if let Some(view) = self.prop_at(cell, &key)? {
+            if !view.configurable {
+                return self.reject_delete(strict);
+            }
+            self.remove_prop(cell, view.index)?;
+            return Ok(true);
+        }
+        if let PKey::Index(index) = key {
+            if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+                && self.element_at(cell, index)?.is_some()
+            {
+                self.scope
+                    .mutate_cell(cell, |object, _| {
+                        object.elements.remove(&index);
+                    })
+                    .map_err(fail_gc)?;
+                return Ok(true);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn get_index(&mut self, obj: Val<'gc>, index: u32) -> Result<Val<'gc>, Fail<'gc>> {
+        self.get(obj, PKey::Index(index), obj)
+    }
+
+    pub(crate) fn set_index(
+        &mut self,
+        obj: Val<'gc>,
+        index: u32,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.set(obj, PKey::Index(index), value, obj, true)
+    }
+
+    pub(crate) fn has_index(&mut self, obj: Val<'gc>, index: u32) -> Result<bool, Fail<'gc>> {
+        self.has(obj, &PKey::Index(index))
+    }
+
+    pub(crate) fn delete_index(&mut self, obj: Val<'gc>, index: u32) -> Result<(), Fail<'gc>> {
+        let _removed = self.delete(obj, PKey::Index(index), true)?;
+        Ok(())
+    }
+
+    pub(crate) fn length_of(&mut self, obj: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        if let Some(cell) = obj.cell {
+            let kind = self.kind(cell)?;
+            if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+                return Ok(self.scope.get(cell).map_err(fail_gc)?.length);
+            }
+        }
+        let length = self.get_str(obj, "length")?;
+        self.to_number(length)
+    }
+
+    pub(crate) fn set_length(&mut self, obj: Val<'gc>, len: f64) -> Result<(), Fail<'gc>> {
+        if let Some(cell) = obj.cell {
+            let kind = self.kind(cell)?;
+            if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+                return self.assign_length(cell, Val::number(len));
+            }
+        }
+        self.set_str(obj, "length", Val::number(len), true)
+    }
+
+    pub(crate) fn own_keys(
+        &mut self,
+        obj: Val<'gc>,
+        enumerable_only: bool,
+    ) -> Result<Vec<String>, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(Vec::new());
+        };
+        self.string_keys(cell, enumerable_only)
+    }
+
+    pub(crate) fn get_prototype(&mut self, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(Val::null());
+        };
+        Ok(match self.proto_of(cell)? {
+            Some(proto) => Val::from_cell(proto),
+            None => Val::null(),
+        })
+    }
+
+    pub(crate) fn set_prototype(
+        &mut self,
+        obj: Val<'gc>,
+        proto: Val<'gc>,
+        strict: bool,
+    ) -> Result<(), Fail<'gc>> {
+        if self.is_nullish(obj) {
+            return Err(self.type_error("Object.setPrototypeOf called on null or undefined"));
+        }
+        if !self.is_null(proto) && !self.is_object(proto)? {
+            return Err(self.type_error("Object prototype may only be an Object or null"));
+        }
+        if !self.is_object(obj)? {
+            return self.strict_fail(strict, "Cannot set prototype of a primitive");
+        }
+        let Some(cell) = obj.cell else { return Ok(()) };
+        let (_, extensible) = self.flags(cell)?;
+        let next = proto.cell;
+        let current = self.proto_of(cell)?;
+        if same_opt(current, next) {
+            return Ok(());
+        }
+        if !extensible {
+            return self.strict_fail(strict, "Cannot set prototype of a non-extensible object");
+        }
+        if let Some(next_cell) = next {
+            if self.proto_cycle(cell, next_cell)? {
+                return Err(self.type_error("Cyclic __proto__ value"));
+            }
+        }
+        self.scope
+            .write_field(cell, |object| &object.proto, next)
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    pub(crate) fn define_property(
+        &mut self,
+        obj: Val<'gc>,
+        key: Val<'gc>,
+        desc: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(obj)? || !self.is_object(desc)? {
+            return Err(self.type_error("Object.defineProperty expects objects"));
+        }
+        let Some(cell) = obj.cell else { return Ok(obj) };
+        let key = self.val_key(key)?;
+        let has_get = self.own_has(desc, &PKey::Str("get".to_owned()))?;
+        let has_set = self.own_has(desc, &PKey::Str("set".to_owned()))?;
+        let has_value = self.own_has(desc, &PKey::Str("value".to_owned()))?;
+        let has_writable = self.own_has(desc, &PKey::Str("writable".to_owned()))?;
+        if (has_get || has_set) && (has_value || has_writable) {
+            return Err(self.type_error("Invalid property descriptor"));
+        }
+        let enumerable = self.desc_bool(desc, "enumerable", false)?;
+        let configurable = self.desc_bool(desc, "configurable", false)?;
+        if let Some(view) = self.prop_at(cell, &key)? {
+            if !view.configurable {
+                return Err(self.type_error("Cannot redefine property"));
+            }
+        }
+        if has_get || has_set {
+            let getter = if has_get {
+                Some(self.get_str(desc, "get")?)
+            } else {
+                None
+            };
+            let setter = if has_set {
+                Some(self.get_str(desc, "set")?)
+            } else {
+                None
+            };
+            if let Some(getter) = getter {
+                if !self.is_undefined(getter) && !self.is_callable(getter)? {
+                    return Err(self.type_error("Getter must be a function"));
+                }
+            }
+            if let Some(setter) = setter {
+                if !self.is_undefined(setter) && !self.is_callable(setter)? {
+                    return Err(self.type_error("Setter must be a function"));
+                }
+            }
+            self.def_accessor(obj, &key, getter, setter, enumerable)?;
+            if let Some(view) = self.prop_at(cell, &key)? {
+                self.scope
+                    .mutate_cell(cell, |object, _| {
+                        if let Some(prop) = object.props.get_mut(view.index) {
+                            prop.configurable = configurable;
+                            prop.enumerable = enumerable;
+                        }
+                    })
+                    .map_err(fail_gc)?;
+            }
+            return Ok(obj);
+        }
+        let value = if has_value {
+            self.get_str(desc, "value")?
+        } else {
+            Val::undef()
+        };
+        let writable = if has_writable {
+            let bit = self.get_str(desc, "writable")?;
+            self.to_boolean(bit)?
+        } else {
+            false
+        };
+        if let PKey::Index(index) = key {
+            let kind = self.kind(cell)?;
+            if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+                self.write_element(cell, index, value)?;
+                self.set_array_length_min(cell, index.saturating_add(1))?;
+                return Ok(obj);
+            }
+        }
+        self.def_val(cell, &key, value, writable, enumerable, configurable)?;
+        Ok(obj)
+    }
+
+    pub(crate) fn prevent_extensions(&mut self, obj: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let Some(cell) = obj.cell else { return Ok(()) };
+        self.scope
+            .mutate_cell(cell, |object, _| object.extensible = false)
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    pub(crate) fn extensible(&mut self, obj: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if !self.is_object(obj)? {
+            return Ok(false);
+        }
+        let Some(cell) = obj.cell else {
+            return Ok(false);
+        };
+        Ok(self.flags(cell)?.1)
+    }
+
+    pub(crate) fn has_own_key(&mut self, obj: Val<'gc>, key: &str) -> Result<bool, Fail<'gc>> {
+        self.own_has(obj, &parse_key(key))
+    }
+
+    pub(crate) fn brand(&mut self, obj: Val<'gc>) -> Result<String, Fail<'gc>> {
+        let tag = self.get(obj, PKey::Sym(SYM_TO_STRING_TAG), obj)?;
+        if let Some(text) = self.primitive_string(tag)? {
+            return Ok(text);
+        }
+        let Some(cell) = obj.cell else {
+            return Ok("Object".to_owned());
+        };
+        let kind = self.kind(cell)?;
+        if kind == KIND_ERROR {
+            let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+            return Ok(if name.is_empty() {
+                "Error".to_owned()
+            } else {
+                name
+            });
+        }
+        Ok(match kind {
+            KIND_ARRAY | KIND_ARGUMENTS => "Array",
+            KIND_FUNCTION => "Function",
+            KIND_STRING => "String",
+            KIND_REGEXP => "RegExp",
+            crate::cell::KIND_NUMBER => "Number",
+            crate::cell::KIND_BOOL => "Boolean",
+            _ => "Object",
+        }
+        .to_owned())
+    }
+
+    pub(crate) fn array_push_value(
+        &mut self,
+        arr: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let len = value::to_uint32(self.length_of(arr)?);
+        self.set_index(arr, len, value)
+    }
+
+    pub(crate) fn array_hole(&mut self, arr: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let len = value::to_uint32(self.length_of(arr)?);
+        let Some(cell) = arr.cell else {
+            return Err(host("array hole on a primitive"));
+        };
+        self.set_array_length_min(cell, len.saturating_add(1))
+    }
+
+    pub(crate) fn spread_array(&mut self, arr: Val<'gc>, src: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let iter = self.get_iterator(src)?;
+        loop {
+            let next = self.get_str(iter, "next")?;
+            let result = self.call_value(next, iter, &[], CallMode::Call)?;
+            let done_val = self.get_str(result, "done")?;
+            let done = self.to_boolean(done_val)?;
+            if done {
+                self.mark_closed(iter)?;
+                return Ok(());
+            }
+            let value = self.get_str(result, "value")?;
+            self.array_push_value(arr, value)?;
+        }
+    }
+
+    pub(crate) fn spread_object(&mut self, obj: Val<'gc>, src: Val<'gc>) -> Result<(), Fail<'gc>> {
+        self.copy_data(src, obj, &[])
+    }
+
+    pub(crate) fn spread_args(&mut self, src: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let iter = self.get_iterator(src)?;
+        loop {
+            let next = self.get_str(iter, "next")?;
+            let result = self.call_value(next, iter, &[], CallMode::Call)?;
+            let done_val = self.get_str(result, "done")?;
+            if self.to_boolean(done_val)? {
+                self.mark_closed(iter)?;
+                return Ok(());
+            }
+            let value = self.get_str(result, "value")?;
+            self.arg_stack.push(value);
+        }
+    }
+
+    pub(crate) fn rest_object(
+        &mut self,
+        src: Val<'gc>,
+        names: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let obj = self.new_object()?;
+        let skip: Vec<String> = names
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self.copy_data(src, obj, &skip)?;
+        Ok(obj)
+    }
+
+    pub(crate) fn enter_env(
+        &mut self,
+        with_obj: bool,
+        target: Option<Gc<'gc, JsCell>>,
+    ) -> Result<(), Fail<'gc>> {
+        let (parent, derived) = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            if frame.first_env_done {
+                (self.envs.last().copied(), false)
+            } else {
+                (frame.captured_env, !with_obj)
+            }
+        };
+        let env = self.alloc_env(parent, derived, with_obj, target)?;
+        self.envs.push(env);
+        self.frames
+            .last_mut()
+            .ok_or_else(|| host("no frame"))?
+            .first_env_done = true;
+        Ok(())
+    }
+
+    pub(crate) fn leave_env(&mut self) -> Result<(), Fail<'gc>> {
+        let floor = self
+            .frames
+            .last()
+            .map(|frame| frame.entry_envs)
+            .unwrap_or(0);
+        if self.envs.len() <= floor {
+            return Err(host("LeaveEnv below the frame entry environment"));
+        }
+        self.envs.pop();
+        Ok(())
+    }
+
+    pub(crate) fn declare(&mut self, name: &str, kind: u8) -> Result<(), Fail<'gc>> {
+        if kind == DECL_LET || kind == DECL_CONST {
+            let env = self
+                .envs
+                .last()
+                .copied()
+                .ok_or_else(|| host("no environment"))?;
+            if self.find_binding(env, name)?.is_some() {
+                return Err(
+                    self.syntax_error(&format!("Identifier '{name}' has already been declared"))
+                );
+            }
+            if self.env_parent_null(env)?
+                && self.own_has(self.global_val(), &PKey::Str(name.to_owned()))?
+            {
+                return Err(
+                    self.syntax_error(&format!("Identifier '{name}' has already been declared"))
+                );
+            }
+            let bind_kind = if kind == DECL_CONST {
+                BIND_CONST
+            } else {
+                BIND_LET
+            };
+            return self.add_binding(env, name, bind_kind, kind != DECL_CONST, false);
+        }
+        if kind == DECL_VAR || kind == DECL_GLOBAL {
+            if let Some(env) = self.var_env()? {
+                if self.find_binding(env, name)?.is_none() {
+                    self.add_binding(env, name, BIND_VAR, true, true)?;
+                }
+                return Ok(());
+            }
+        }
+        let global = self.global;
+        let key = PKey::Str(name.to_owned());
+        if self.prop_at(global, &key)?.is_none() {
+            self.def_val(global, &key, Val::undef(), true, true, true)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn init_name(&mut self, name: &str, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if let Some(Found::Binding { env, index }) = self.lookup(name)? {
+            return self.write_binding(env, index, value, true);
+        }
+        self.set(
+            self.global_val(),
+            parse_key(name),
+            value,
+            self.global_val(),
+            false,
+        )
+    }
+
+    pub(crate) fn get_name(&mut self, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        match self.lookup(name)? {
+            Some(Found::Binding { env, index }) => self.read_binding(env, index, true),
+            Some(Found::Object(obj)) => self.get_str(obj, name),
+            None => {
+                let global = self.global_val();
+                let key = parse_key(name);
+                if self.has(global, &key)? {
+                    self.get(global, key, global)
+                } else {
+                    Err(self.reference_error(&format!("{name} is not defined")))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_name(&mut self, name: &str, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        match self.lookup(name)? {
+            Some(Found::Binding { env, index }) => {
+                let view = self.binding_view(env, index)?;
+                if !view.initialized {
+                    return Err(self.reference_error(&format!(
+                        "Cannot access '{name}' before initialization"
+                    )));
+                }
+                if !view.mutable {
+                    return Err(
+                        self.type_error(&format!("Assignment to constant variable '{name}'"))
+                    );
+                }
+                self.write_binding(env, index, value, true)
+            }
+            Some(Found::Object(obj)) => self.set_str(obj, name, value, self.frame_strict()),
+            None => {
+                let global = self.global_val();
+                let key = parse_key(name);
+                if self.frame_strict() && !self.has(global, &key)? {
+                    return Err(self.reference_error(&format!("{name} is not defined")));
+                }
+                self.set(global, key, value, global, self.frame_strict())
+            }
+        }
+    }
+
+    pub(crate) fn typeof_name(&mut self, name: &str) -> Result<String, Fail<'gc>> {
+        match self.lookup(name)? {
+            Some(Found::Binding { env, index }) => {
+                let value = self.read_binding(env, index, true)?;
+                self.type_name(value)
+            }
+            Some(Found::Object(obj)) => {
+                let value = self.get_str(obj, name)?;
+                self.type_name(value)
+            }
+            None => {
+                let global = self.global_val();
+                let key = parse_key(name);
+                if self.has(global, &key)? {
+                    let value = self.get(global, key, global)?;
+                    self.type_name(value)
+                } else {
+                    Ok("undefined".to_owned())
+                }
+            }
+        }
+    }
+
+    pub(crate) fn delete_name(&mut self, name: &str) -> Result<bool, Fail<'gc>> {
+        match self.lookup(name)? {
+            Some(Found::Binding { .. }) => {
+                if self.frame_strict() {
+                    Err(self.syntax_error("Delete of an unqualified identifier in strict mode"))
+                } else {
+                    Ok(false)
+                }
+            }
+            Some(Found::Object(obj)) => self.delete(obj, parse_key(name), self.frame_strict()),
+            None => {
+                let global = self.global_val();
+                let key = parse_key(name);
+                if self.has(global, &key)? {
+                    self.delete(global, key, self.frame_strict())
+                } else {
+                    Ok(true)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn args_rest(&mut self, skip: u32) -> Result<Val<'gc>, Fail<'gc>> {
+        let args = self.frame_args()?;
+        let array = self.new_array()?;
+        let start = value::u32_as_usize(skip);
+        let mut index = 0u32;
+        if let Some(tail) = args.get(start..) {
+            for arg in tail {
+                self.set_index(array, index, *arg)?;
+                index = index.saturating_add(1);
+            }
+        }
+        Ok(array)
+    }
+
+    pub(crate) fn op_call(
+        &mut self,
+        dst: u32,
+        callee: u32,
+        this_reg: u32,
+        mode: u8,
+    ) -> Result<(), Fail<'gc>> {
+        let callee_val = self.read_reg(callee)?;
+        let this = if mode == CALL_METHOD {
+            self.read_reg(this_reg)?
+        } else {
+            Val::undef()
+        };
+        let args = self.take_args()?;
+        let construct = mode == CALL_NEW;
+        let new_target = if construct { callee_val } else { Val::undef() };
+        let _invoked = self.launch(callee_val, this, args, new_target, construct, dst)?;
+        Ok(())
+    }
+
+    pub(crate) fn call_value(
+        &mut self,
+        callee: Val<'gc>,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+        _mode: CallMode,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.invoke(callee, this, copied(args), Val::undef(), false)
+    }
+
+    pub(crate) fn super_call(&mut self, dst: u32) -> Result<(), Fail<'gc>> {
+        let (callee, new_target, uninit, func, env) = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            (
+                frame.callee,
+                frame.new_target,
+                frame.this_uninit,
+                frame.func,
+                frame.captured_env,
+            )
+        };
+        if !uninit {
+            return Err(self.reference_error("Super constructor may only be called once"));
+        }
+        let Some(ctor) = callee.cell else {
+            return Err(self.type_error("super() called outside a class constructor"));
+        };
+        let super_ctor = self
+            .proto_of(ctor)?
+            .ok_or_else(|| self.type_error("Super constructor is null"))?;
+        let args = self.take_args()?;
+        let result = self.invoke(
+            Val::from_cell(super_ctor),
+            Val::undef(),
+            args,
+            new_target,
+            true,
+        )?;
+        if !self.is_object(result)? {
+            return Err(self.reference_error("super() did not initialize this"));
+        }
+        self.set_frame_this(result)?;
+        self.write_reg(dst, result)?;
+        let inits = self.meta(func)?.field_inits;
+        self.run_inits(&inits, result, env)
+    }
+
+    pub(crate) fn do_return(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if let Some(index) = self.open_finally()? {
+            self.set_phase(index, Phase::InFinally)?;
+            self.set_pending(Pending::Return(value))?;
+            let info = self.try_info(index)?;
+            self.restore_env(info.env_len)?;
+            return self.jump(info.finally_pc);
+        }
+        self.finish_return(value)
+    }
+
+    pub(crate) fn make_closure(&mut self, func: u32) -> Result<Val<'gc>, Fail<'gc>> {
+        let meta = self.meta(func)?;
+        let env = self.envs.last().copied();
+        let proto = self.function_proto;
+        let (this_bits, this_cell, this_uninit, target) = if meta.arrow {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            if frame.this_uninit {
+                (value::uninit(), None, true, frame.new_target)
+            } else {
+                (frame.this_bits, frame.this_cell, false, frame.new_target)
+            }
+        } else {
+            (value::undef(), None, false, Val::undef())
+        };
+        let target_cell = target.cell;
+        let target_bits = target.bits;
+        let name = meta.name.clone();
+        let length = f64::from(meta.length);
+        let strict = meta.strict;
+        let arrow = meta.arrow;
+        let constructable = meta.construct && !meta.arrow;
+        let derived = meta.derived;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_FUNCTION);
+            cell.proto = token.field(proto);
+            cell.env = token.field_option(env);
+            cell.func_id = func;
+            cell.name = name;
+            cell.length = length;
+            cell.strict = strict;
+            cell.arrow = arrow;
+            cell.constructable = constructable;
+            cell.derived = derived;
+            cell.captured_this_imm = if this_uninit {
+                value::uninit()
+            } else {
+                this_bits
+            };
+            cell.captured_this = token.field_option(this_cell);
+            cell.captured_target_imm = target_bits;
+            cell.captured_target = token.field_option(target_cell);
+            cell
+        })?;
+        let function = Val::from_cell(cell);
+        self.def_val(
+            cell,
+            &PKey::Str("length".to_owned()),
+            Val::number(length),
+            false,
+            false,
+            true,
+        )?;
+        let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name_val = self.new_string(&name)?;
+        self.def_val(
+            cell,
+            &PKey::Str("name".to_owned()),
+            name_val,
+            false,
+            false,
+            true,
+        )?;
+        if constructable {
+            let prototype = self.alloc_ordinary(self.object_proto)?;
+            let Some(proto_cell) = prototype.cell else {
+                return Err(host("prototype allocation"));
+            };
+            self.def_val(
+                proto_cell,
+                &PKey::Str("constructor".to_owned()),
+                function,
+                true,
+                false,
+                true,
+            )?;
+            self.def_val(
+                cell,
+                &PKey::Str("prototype".to_owned()),
+                prototype,
+                true,
+                false,
+                false,
+            )?;
+        }
+        Ok(function)
+    }
+
+    pub(crate) fn set_home(&mut self, func: Val<'gc>, home: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let Some(cell) = func.cell else {
+            return Err(self.type_error("Cannot set home on a primitive"));
+        };
+        self.scope
+            .write_field(cell, |object| &object.home, home.cell)
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    pub(in super::super) fn get_super(&mut self, key: PKey) -> Result<Val<'gc>, Fail<'gc>> {
+        let (proto, receiver) = self.super_base()?;
+        self.walk_get(Some(proto), &key, receiver)
+    }
+
+    pub(in super::super) fn set_super(
+        &mut self,
+        key: PKey,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let (proto, receiver) = self.super_base()?;
+        self.walk_set(proto, &key, value, receiver, true)
+    }
+
+    pub(crate) fn op_try(
+        &mut self,
+        catch_pc: u32,
+        finally_pc: u32,
+        end_pc: u32,
+    ) -> Result<(), Fail<'gc>> {
+        let env_len = self.envs.len();
+        self.frames
+            .last_mut()
+            .ok_or_else(|| host("no frame"))?
+            .tries
+            .push(TryRec {
+                catch_pc,
+                finally_pc,
+                end_pc,
+                env_len,
+                phase: Phase::Trying,
+            });
+        Ok(())
+    }
+
+    pub(crate) fn op_try_end(&mut self) -> Result<(), Fail<'gc>> {
+        let (finally_pc, phase, end_pc, index) = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            let rec = frame
+                .tries
+                .last()
+                .ok_or_else(|| host("TryEnd without try"))?;
+            (rec.finally_pc, rec.phase, rec.end_pc, frame.tries.len() - 1)
+        };
+        if finally_pc != ABSENT && phase != Phase::InFinally {
+            self.set_pending(Pending::Normal)?;
+            self.set_phase(index, Phase::InFinally)?;
+            return self.jump(finally_pc);
+        }
+        self.pop_try()?;
+        self.jump(end_pc)
+    }
+
+    pub(crate) fn op_finally_end(&mut self) -> Result<(), Fail<'gc>> {
+        let end_pc = self.try_info(self.try_len()?.saturating_sub(1))?.end_pc;
+        let pending = self.take_pending()?;
+        self.pop_try()?;
+        match pending {
+            Pending::None | Pending::Normal => self.jump(end_pc),
+            Pending::Throw(value) => {
+                self.exception = Some(value);
+                Err(Fail::Throw(value))
+            }
+            Pending::Return(value) => self.do_return(value),
+            Pending::Unwind { depth, pc } => self.unwind(depth, pc),
+        }
+    }
+
+    pub(crate) fn unwind(&mut self, depth: u32, pc: u32) -> Result<(), Fail<'gc>> {
+        let (env_base, entry) = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            (frame.env_base, frame.entry_envs)
+        };
+        let target = env_base
+            .saturating_add(value::u32_as_usize(depth))
+            .max(entry);
+        if let Some(index) = self.finally_outside(target)? {
+            self.set_phase(index, Phase::InFinally)?;
+            self.set_pending(Pending::Unwind { depth, pc })?;
+            let info = self.try_info(index)?;
+            self.restore_env(info.env_len)?;
+            return self.jump(info.finally_pc);
+        }
+        self.restore_env(target)?;
+        self.jump(pc)
+    }
+
+    pub(crate) fn for_in(&mut self, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(obj) {
+            return Err(self.type_error("Cannot convert undefined or null to object"));
+        }
+        let keys = self.collect_for_in(obj)?;
+        let proto = self.iter_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ITER);
+            cell.proto = token.field(proto);
+            cell.keys = keys;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn for_in_next(
+        &mut self,
+        dst: u32,
+        iter: u32,
+        done_pc: u32,
+    ) -> Result<(), Fail<'gc>> {
+        let iter = self.read_reg(iter)?;
+        let Some(cell) = iter.cell else {
+            return self.jump(done_pc);
+        };
+        let key = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            object
+                .keys
+                .get(value::u32_as_usize(object.iter_index))
+                .cloned()
+        };
+        let Some(key) = key else {
+            return self.jump(done_pc);
+        };
+        self.bump_iter(cell)?;
+        let value = self.new_string(&key)?;
+        self.write_reg(dst, value)
+    }
+
+    pub(crate) fn get_iterator(&mut self, src: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let method = self.get(src, PKey::Sym(SYM_ITERATOR), src)?;
+        if !self.is_callable(method)? {
+            return Err(self.type_error("Value is not iterable"));
+        }
+        let iter = self.call_value(method, src, &[], CallMode::Call)?;
+        if !self.is_object(iter)? {
+            return Err(self.type_error("Iterator is not an object"));
+        }
+        Ok(iter)
+    }
+
+    pub(crate) fn iter_step_op(
+        &mut self,
+        dst: u32,
+        iter: u32,
+        done_pc: u32,
+    ) -> Result<(), Fail<'gc>> {
+        let iter = self.read_reg(iter)?;
+        let next = self.get_str(iter, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        let result = self.call_value(next, iter, &[], CallMode::Call)?;
+        if !self.is_object(result)? {
+            return Err(self.type_error("Iterator result is not an object"));
+        }
+        let done_val = self.get_str(result, "done")?;
+        if self.to_boolean(done_val)? {
+            self.mark_closed(iter)?;
+            return self.jump(done_pc);
+        }
+        let value = self.get_str(result, "value")?;
+        self.write_reg(dst, value)
+    }
+
+    pub(crate) fn iter_close(&mut self, iter: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if self.iter_exhausted(iter)? {
+            return Ok(());
+        }
+        self.mark_closed(iter)?;
+        let ret = self.get_str(iter, "return")?;
+        if !self.is_callable(ret)? {
+            return Ok(());
+        }
+        let result = self.call_value(ret, iter, &[], CallMode::Call)?;
+        if !self.is_object(result)? {
+            return Err(self.type_error("Iterator close returned a non-object"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn make_iterator(&mut self, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(target) = obj.cell else {
+            return Err(self.type_error("Cannot iterate a primitive"));
+        };
+        let proto = self.iter_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ITER);
+            cell.proto = token.field(proto);
+            cell.target = token.field(target);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn iterator_next(&mut self, iter: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = iter.cell else {
+            return Err(self.type_error("Iterator is not an object"));
+        };
+        if self.kind(cell)? != KIND_ITER {
+            return Err(self.type_error("Iterator is not an object"));
+        }
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+            return self.iter_result(Val::undef(), true);
+        }
+        let index = self.scope.get(cell).map_err(fail_gc)?.iter_index;
+        let Some(target) = self
+            .scope
+            .read_field(cell, |object| &object.target)
+            .map_err(fail_gc)?
+        else {
+            self.finish_iter(cell)?;
+            return self.iter_result(Val::undef(), true);
+        };
+        let target_val = Val::from_cell(target);
+        if self.kind(target)? == KIND_STRING {
+            let text = self.string_text(target_val)?;
+            let units = utf16_units(&text);
+            let Some(unit) = units.get(value::u32_as_usize(index)).copied() else {
+                self.finish_iter(cell)?;
+                return self.iter_result(Val::undef(), true);
+            };
+            self.bump_iter(cell)?;
+            let text = String::from_utf16_lossy(&[unit]);
+            let value = self.new_string(&text)?;
+            return self.iter_result(value, false);
+        }
+        let len = value::to_uint32(self.length_of(target_val)?);
+        if index >= len {
+            self.finish_iter(cell)?;
+            return self.iter_result(Val::undef(), true);
+        }
+        let value = self.get_index(target_val, index)?;
+        self.bump_iter(cell)?;
+        self.iter_result(value, false)
+    }
+
+    pub(crate) fn regexp_test(
+        &mut self,
+        re: Val<'gc>,
+        text: &str,
+    ) -> Result<Option<ReMatch>, Fail<'gc>> {
+        let (source, flags, last) = self.regexp_parts(re)?;
+        let compiled =
+            RegExp::compile(&source, &flags).map_err(|err| self.syntax_error(&err.to_string()))?;
+        let flag = compiled.flags();
+        let units = utf16_units(text);
+        let from = if flag.global || flag.sticky {
+            cursor_from(last, units.len())
+        } else {
+            0
+        };
+        match compiled
+            .exec_units(&units, from, false)
+            .map_err(|err| host(err.to_string()))?
+        {
+            Some(item) => {
+                let matched = to_rematch(&item);
+                if flag.global || flag.sticky {
+                    let end = u32::try_from(item.end).unwrap_or(u32::MAX);
+                    self.set_last_index(re, f64::from(end))?;
+                }
+                self.note_match(&matched.groups)?;
+                Ok(Some(matched))
+            }
+            None => {
+                if flag.global || flag.sticky {
+                    self.set_last_index(re, 0.0)?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    pub(crate) fn regexp_exec_at(
+        &mut self,
+        re: Val<'gc>,
+        units: &[u16],
+        from: usize,
+        _force_sticky: bool,
+    ) -> Result<Option<ReMatch>, Fail<'gc>> {
+        let (source, flags, _) = self.regexp_parts(re)?;
+        let compiled =
+            RegExp::compile(&source, &flags).map_err(|err| self.syntax_error(&err.to_string()))?;
+        let found = compiled
+            .exec_units(units, from, false)
+            .map_err(|err| host(err.to_string()))?;
+        Ok(found.as_ref().map(to_rematch))
+    }
+
+    pub(crate) fn regexp_source(&mut self, re: Val<'gc>) -> Result<(String, String), Fail<'gc>> {
+        let (source, flags, _) = self.regexp_parts(re)?;
+        Ok((source, flags))
+    }
+
+    pub(crate) fn regexp_flags(&mut self, re: Val<'gc>) -> Result<String, Fail<'gc>> {
+        Ok(self.regexp_parts(re)?.1)
+    }
+
+    pub(crate) fn regexp_result(
+        &mut self,
+        text: &str,
+        found: &ReMatch,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let units = utf16_units(text);
+        let array = self.new_array()?;
+        let full = slice_units(&units, found.start, found.end);
+        let full = self.new_string(&full)?;
+        self.set_index(array, 0, full)?;
+        for (offset, group) in found.groups.iter().enumerate() {
+            let value = match group {
+                Some(text) => self.new_string(text)?,
+                None => Val::undef(),
+            };
+            let index = u32::try_from(offset.saturating_add(1)).unwrap_or(u32::MAX);
+            self.set_index(array, index, value)?;
+        }
+        let start = u32::try_from(found.start).unwrap_or(u32::MAX);
+        self.set_str(array, "index", Val::number(f64::from(start)), true)?;
+        let input = self.new_string(text)?;
+        self.set_str(array, "input", input, true)?;
+        Ok(array)
+    }
+
+    pub(crate) fn json_stringify(
+        &mut self,
+        value: Val<'gc>,
+        gap: &str,
+    ) -> Result<Option<String>, Fail<'gc>> {
+        let mut seen = Vec::new();
+        self.json_str(value, gap, 0, &mut seen)
+    }
+
+    pub(crate) fn bind_function(
+        &mut self,
+        target: Val<'gc>,
+        bound_this: Val<'gc>,
+        partial: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_callable(target)? {
+            return Err(self.type_error("Bind target is not callable"));
+        }
+        let snap = self.func_snap(target)?;
+        let proto = self.function_proto;
+        let count = u32::try_from(partial.len()).unwrap_or(u32::MAX);
+        let mut length = snap.length - f64::from(count);
+        if !length.is_finite() || length < 0.0 {
+            length = 0.0;
+        }
+        let name = format!("bound {}", snap.name);
+        let constructable = snap.constructable;
+        let this_bits = bound_this.bits;
+        let this_cell = bound_this.cell;
+        let target_cell = target.cell.ok_or_else(|| host("callable without a cell"))?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_FUNCTION);
+            cell.proto = token.field(proto);
+            cell.native_id = N_BOUND;
+            cell.constructable = constructable;
+            cell.length = length;
+            cell.name = name;
+            cell.target = token.field(target_cell);
+            cell.captured_this_imm = this_bits;
+            cell.captured_this = token.field_option(this_cell);
+            cell
+        })?;
+        let owned = copied(partial);
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                for (index, value) in owned.iter().enumerate() {
+                    let Ok(index) = u32::try_from(index) else {
+                        continue;
+                    };
+                    let slot = object.elements.entry(index).or_default();
+                    write_slot(token, slot, *value);
+                }
+            })
+            .map_err(fail_gc)?;
+        let function = Val::from_cell(cell);
+        self.def_val(
+            cell,
+            &PKey::Str("length".to_owned()),
+            Val::number(length),
+            false,
+            false,
+            true,
+        )?;
+        let label = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        let name_val = self.new_string(&label)?;
+        self.def_val(
+            cell,
+            &PKey::Str("name".to_owned()),
+            name_val,
+            false,
+            false,
+            true,
+        )?;
+        Ok(function)
+    }
+
+    pub(crate) fn call_bound(
+        &mut self,
+        callee: Val<'gc>,
+        args: &[Val<'gc>],
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = callee.cell else {
+            return Err(host("bound function missing"));
+        };
+        let target = self
+            .scope
+            .read_field(cell, |object| &object.target)
+            .map_err(fail_gc)?;
+        let Some(target) = target else {
+            return Err(host("bound target missing"));
+        };
+        if target.compressed().raw() == cell.compressed().raw() {
+            return Err(host("bound function cycle"));
+        }
+        let this_imm = self.scope.get(cell).map_err(fail_gc)?.captured_this_imm;
+        let this_raw = self
+            .scope
+            .get(cell)
+            .map_err(fail_gc)?
+            .captured_this
+            .raw()
+            .raw();
+        let bound_this =
+            self.read_edge(cell, this_imm, this_raw, |object| &object.captured_this)?;
+        let mut full = self.read_partial(cell)?;
+        full.extend_from_slice(args);
+        let target_val = Val::from_cell(target);
+        if construct {
+            let nt = if same_val(new_target, callee) {
+                target_val
+            } else {
+                new_target
+            };
+            self.invoke(target_val, Val::undef(), full, nt, true)
+        } else {
+            self.invoke(target_val, bound_this, full, Val::undef(), false)
+        }
+    }
+
+    pub(crate) fn function_name(&self, func: Val<'gc>) -> Result<String, Fail<'gc>> {
+        let Some(cell) = func.cell else {
+            return Ok(String::new());
+        };
+        Ok(self.scope.get(cell).map_err(fail_gc)?.name.clone())
+    }
+
+    pub(crate) fn binary(
+        &mut self,
+        op: u8,
+        left: Val<'gc>,
+        right: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        match op {
+            BIN_ADD => self.add(left, right),
+            BIN_SUB => Ok(Val::number(self.to_number(left)? - self.to_number(right)?)),
+            BIN_MUL => Ok(Val::number(self.to_number(left)? * self.to_number(right)?)),
+            BIN_DIV => Ok(Val::number(self.to_number(left)? / self.to_number(right)?)),
+            BIN_REM => Ok(Val::number(self.to_number(left)? % self.to_number(right)?)),
+            BIN_POW => Ok(Val::number(
+                self.to_number(left)?.powf(self.to_number(right)?),
+            )),
+            BIN_SHL => Ok(Val::number(f64::from(self.shift_left(left, right)?))),
+            BIN_SHR => Ok(Val::number(f64::from(self.shift_right(left, right)?))),
+            BIN_USHR => Ok(Val::number(f64::from(self.shift_ushr(left, right)?))),
+            BIN_BIT_AND => Ok(Val::number(f64::from(
+                self.to_i32(left)? & self.to_i32(right)?,
+            ))),
+            BIN_BIT_OR => Ok(Val::number(f64::from(
+                self.to_i32(left)? | self.to_i32(right)?,
+            ))),
+            BIN_BIT_XOR => Ok(Val::number(f64::from(
+                self.to_i32(left)? ^ self.to_i32(right)?,
+            ))),
+            BIN_EQ => Ok(Val::bool(self.loose_eq(left, right)?)),
+            BIN_NE => Ok(Val::bool(!self.loose_eq(left, right)?)),
+            BIN_SEQ => Ok(Val::bool(self.strict_eq(left, right)?)),
+            BIN_SNE => Ok(Val::bool(!self.strict_eq(left, right)?)),
+            BIN_LT => Ok(Val::bool(self.compare(left, right)?.unwrap_or(false))),
+            BIN_GT => Ok(Val::bool(self.compare(right, left)?.unwrap_or(false))),
+            BIN_LTE => Ok(Val::bool(!self.compare(right, left)?.unwrap_or(true))),
+            BIN_GTE => Ok(Val::bool(!self.compare(left, right)?.unwrap_or(true))),
+            BIN_IN => {
+                if !self.is_object(right)? {
+                    return Err(self.type_error("Right-hand side of 'in' is not an object"));
+                }
+                let key = self.val_key(left)?;
+                Ok(Val::bool(self.has(right, &key)?))
+            }
+            BIN_INSTANCEOF => Ok(Val::bool(self.instance_of(left, right)?)),
+            BIN_AND => Ok(if self.to_boolean(left)? { right } else { left }),
+            BIN_OR => Ok(if self.to_boolean(left)? { left } else { right }),
+            BIN_NULLISH => Ok(if self.is_nullish(left) { right } else { left }),
+            _ => Err(host("bad binary operator")),
+        }
+    }
+
+    pub(crate) fn unary(&mut self, op: u8, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        match op {
+            UN_PLUS => Ok(Val::number(self.to_number(value)?)),
+            UN_MINUS => Ok(Val::number(-self.to_number(value)?)),
+            UN_NOT => Ok(Val::bool(!self.to_boolean(value)?)),
+            UN_BITNOT => Ok(Val::number(f64::from(!self.to_i32(value)?))),
+            UN_TYPEOF => {
+                let text = self.type_name(value)?;
+                Ok(self.new_string(&text)?)
+            }
+            UN_VOID => Ok(Val::undef()),
+            _ => Err(host("bad unary operator")),
+        }
+    }
+
+    fn walk_get(
+        &mut self,
+        mut current: Option<Gc<'gc, JsCell>>,
+        key: &PKey,
+        receiver: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let mut seen = Vec::new();
+        while let Some(cell) = current {
+            let raw = cell.compressed().raw();
+            if seen.contains(&raw) {
+                return Ok(Val::undef());
+            }
+            seen.push(raw);
+            if let Some(value) = self.own_get(cell, key, receiver)? {
+                return Ok(value);
+            }
+            current = self.proto_of(cell)?;
+        }
+        Ok(Val::undef())
+    }
+
+    fn own_get(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+        receiver: Val<'gc>,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let kind = self.kind(cell)?;
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+            return Ok(Some(Val::number(
+                self.scope.get(cell).map_err(fail_gc)?.length,
+            )));
+        }
+        if kind == KIND_REGEXP {
+            if is_named(key, "lastIndex") {
+                return Ok(Some(Val::number(
+                    self.scope.get(cell).map_err(fail_gc)?.number,
+                )));
+            }
+            if is_named(key, "source") {
+                let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+                return Ok(Some(self.new_string(&text)?));
+            }
+            if is_named(key, "flags") {
+                let text = self.scope.get(cell).map_err(fail_gc)?.flags.clone();
+                return Ok(Some(self.new_string(&text)?));
+            }
+        }
+        if kind == KIND_STRING {
+            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if let Some(ch) = index_char(&text, key) {
+                return Ok(Some(self.new_string(&ch)?));
+            }
+        }
+        if let Some(view) = self.prop_at(cell, key)? {
+            if view.accessor {
+                let getter = self.read_edge(cell, value::undef(), view.getter, move |object| {
+                    object
+                        .props
+                        .get(view.index)
+                        .map(|prop| &prop.getter)
+                        .unwrap_or(&object.proto)
+                })?;
+                if !self.is_callable(getter)? {
+                    return Ok(Some(Val::undef()));
+                }
+                return Ok(Some(self.call_value(
+                    getter,
+                    receiver,
+                    &[],
+                    CallMode::Call,
+                )?));
+            }
+        }
+        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+            if let PKey::Index(index) = key {
+                if let Some((imm, raw)) = self.element_at(cell, *index)? {
+                    let value = self.read_edge(cell, imm, raw, move |object| {
+                        object
+                            .elements
+                            .get(index)
+                            .map(|slot| &slot.edge)
+                            .unwrap_or(&object.proto)
+                    })?;
+                    return Ok(Some(value));
+                }
+            }
+        }
+        if let Some(view) = self.prop_at(cell, key)? {
+            let value = self.read_edge(cell, view.imm, view.edge, move |object| {
+                object
+                    .props
+                    .get(view.index)
+                    .map(|prop| &prop.value.edge)
+                    .unwrap_or(&object.proto)
+            })?;
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    fn walk_set(
+        &mut self,
+        start: Gc<'gc, JsCell>,
+        key: &PKey,
+        value: Val<'gc>,
+        receiver: Val<'gc>,
+        strict: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let mut current = Some(start);
+        let mut seen = Vec::new();
+        while let Some(cell) = current {
+            let raw = cell.compressed().raw();
+            if seen.contains(&raw) {
+                return self.strict_fail(strict, "Prototype cycle");
+            }
+            seen.push(raw);
+            if self.apply_own_set(cell, key, value, receiver, strict)? {
+                return Ok(());
+            }
+            current = self.proto_of(cell)?;
+        }
+        self.write_receiver(receiver, key, value, strict)
+    }
+
+    fn apply_own_set(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+        value: Val<'gc>,
+        receiver: Val<'gc>,
+        strict: bool,
+    ) -> Result<bool, Fail<'gc>> {
+        let kind = self.kind(cell)?;
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+            self.assign_length(cell, value)?;
+            return Ok(true);
+        }
+        if kind == KIND_REGEXP && is_named(key, "lastIndex") {
+            let number = self.to_number(value)?;
+            self.scope
+                .mutate_cell(cell, |object, _| object.number = number)
+                .map_err(fail_gc)?;
+            return Ok(true);
+        }
+        if kind == KIND_REGEXP && (is_named(key, "source") || is_named(key, "flags")) {
+            self.strict_fail(strict, "Cannot assign to read-only property")?;
+            return Ok(true);
+        }
+        if kind == KIND_STRING {
+            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if index_char(&text, key).is_some() {
+                self.strict_fail(strict, "Cannot assign to read-only property")?;
+                return Ok(true);
+            }
+        }
+        if let Some(view) = self.prop_at(cell, key)? {
+            if view.accessor {
+                let setter = self.read_edge(cell, value::undef(), view.setter, move |object| {
+                    object
+                        .props
+                        .get(view.index)
+                        .map(|prop| &prop.setter)
+                        .unwrap_or(&object.proto)
+                })?;
+                if !self.is_callable(setter)? {
+                    self.strict_fail(strict, "Cannot set a property that has only a getter")?;
+                    return Ok(true);
+                }
+                let _called = self.call_value(setter, receiver, &[value], CallMode::Call)?;
+                return Ok(true);
+            }
+            if !view.writable {
+                self.strict_fail(strict, "Cannot assign to read-only property")?;
+                return Ok(true);
+            }
+            self.write_receiver(receiver, key, value, strict)?;
+            return Ok(true);
+        }
+        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+            if let PKey::Index(index) = key {
+                if self.element_at(cell, *index)?.is_some() {
+                    self.write_receiver(receiver, key, value, strict)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn write_receiver(
+        &mut self,
+        receiver: Val<'gc>,
+        key: &PKey,
+        value: Val<'gc>,
+        strict: bool,
+    ) -> Result<(), Fail<'gc>> {
+        if !self.is_object(receiver)? {
+            return self.strict_fail(strict, "Cannot assign to a primitive");
+        }
+        let Some(cell) = receiver.cell else {
+            return self.strict_fail(strict, "Cannot assign to a primitive");
+        };
+        let kind = self.kind(cell)?;
+        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+            if let PKey::Index(index) = key {
+                self.write_element(cell, *index, value)?;
+                return self.set_array_length_min(cell, index.saturating_add(1));
+            }
+        }
+        if let Some(view) = self.prop_at(cell, key)? {
+            if view.accessor || !view.writable {
+                return self.strict_fail(strict, "Cannot assign to read-only property");
+            }
+            return self.write_prop_value(cell, view.index, value);
+        }
+        if !self.flags(cell)?.1 {
+            return self.strict_fail(strict, "Cannot add property to a non-extensible object");
+        }
+        self.push_data(cell, key, value, true, true, true)
+    }
+
+    fn has(&mut self, obj: Val<'gc>, key: &PKey) -> Result<bool, Fail<'gc>> {
+        if self.is_nullish(obj) {
+            return Err(self.type_error("Cannot convert undefined or null to object"));
+        }
+        if let Some(text) = self.primitive_string(obj)? {
+            if index_char(&text, key).is_some() {
+                return Ok(true);
+            }
+            return self.walk_has(Some(self.string_proto), key);
+        }
+        if !self.is_object(obj)? {
+            let boxed = self.to_object(obj)?;
+            return self.has(boxed, key);
+        }
+        let Some(cell) = obj.cell else {
+            return Ok(false);
+        };
+        self.walk_has(Some(cell), key)
+    }
+
+    fn walk_has(
+        &self,
+        mut current: Option<Gc<'gc, JsCell>>,
+        key: &PKey,
+    ) -> Result<bool, Fail<'gc>> {
+        let mut seen = Vec::new();
+        while let Some(cell) = current {
+            let raw = cell.compressed().raw();
+            if seen.contains(&raw) {
+                return Ok(false);
+            }
+            seen.push(raw);
+            if self.cell_has(cell, key)? {
+                return Ok(true);
+            }
+            current = self.proto_of(cell)?;
+        }
+        Ok(false)
+    }
+
+    fn own_has(&self, obj: Val<'gc>, key: &PKey) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(false);
+        };
+        self.cell_has(cell, key)
+    }
+
+    fn cell_has(&self, cell: Gc<'gc, JsCell>, key: &PKey) -> Result<bool, Fail<'gc>> {
+        let kind = self.kind(cell)?;
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+            return Ok(true);
+        }
+        if kind == KIND_REGEXP
+            && (is_named(key, "lastIndex") || is_named(key, "source") || is_named(key, "flags"))
+        {
+            return Ok(true);
+        }
+        if kind == KIND_STRING {
+            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if index_char(&text, key).is_some() {
+                return Ok(true);
+            }
+        }
+        if self.prop_at(cell, key)?.is_some() {
+            return Ok(true);
+        }
+        if let PKey::Index(index) = key {
+            if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+                && self.element_at(cell, *index)?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn prop_at(&self, cell: Gc<'gc, JsCell>, key: &PKey) -> Result<Option<PropView>, Fail<'gc>> {
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        let Some(index) = object
+            .props
+            .iter()
+            .position(|prop| prop_matches(&prop.key, key))
+        else {
+            return Ok(None);
+        };
+        let Some(prop) = object.props.get(index) else {
+            return Ok(None);
+        };
+        Ok(Some(PropView {
+            index,
+            accessor: prop.accessor,
+            writable: prop.writable,
+            configurable: prop.configurable,
+            imm: prop.value.imm,
+            edge: prop.value.edge.raw().raw(),
+            getter: prop.getter.raw().raw(),
+            setter: prop.setter.raw().raw(),
+        }))
+    }
+
+    fn element_at(
+        &self,
+        cell: Gc<'gc, JsCell>,
+        index: u32,
+    ) -> Result<Option<(u64, u32)>, Fail<'gc>> {
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        Ok(object
+            .elements
+            .get(&index)
+            .map(|slot| (slot.imm, slot.edge.raw().raw())))
+    }
+
+    fn push_data(
+        &mut self,
+        obj: Gc<'gc, JsCell>,
+        key: &PKey,
+        value: Val<'gc>,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let stored = stored_key(key);
+        self.scope
+            .mutate_cell(obj, |cell, token| {
+                let mut prop = Prop::data(stored, value::undef());
+                write_slot(token, &mut prop.value, value);
+                prop.writable = writable;
+                prop.enumerable = enumerable;
+                prop.configurable = configurable;
+                cell.props.push(prop);
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    fn write_prop_value(
+        &mut self,
+        obj: Gc<'gc, JsCell>,
+        index: usize,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let ok = self
+            .scope
+            .mutate_cell(obj, |cell, token| {
+                let Some(prop) = cell.props.get_mut(index) else {
+                    return false;
+                };
+                write_slot(token, &mut prop.value, value);
+                true
+            })
+            .map_err(fail_gc)?;
+        if ok {
+            Ok(())
+        } else {
+            Err(host("bad property"))
+        }
+    }
+
+    fn write_element(
+        &mut self,
+        obj: Gc<'gc, JsCell>,
+        index: u32,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(obj, |cell, token| {
+                let slot = cell.elements.entry(index).or_default();
+                write_slot(token, slot, value);
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    fn remove_prop(&mut self, obj: Gc<'gc, JsCell>, index: usize) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(obj, |cell, _| {
+                if index < cell.props.len() {
+                    cell.props.remove(index);
+                }
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    fn assign_length(&mut self, cell: Gc<'gc, JsCell>, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let number = self.to_number(value)?;
+        let Some(len) = array_length(number) else {
+            return Err(self.range_error("Invalid array length"));
+        };
+        self.scope
+            .mutate_cell(cell, |object, _| {
+                object.length = f64::from(len);
+                object.elements.retain(|index, _| *index < len);
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    fn set_array_length_min(&mut self, cell: Gc<'gc, JsCell>, min: u32) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(cell, |object, _| {
+                if object.length < f64::from(min) {
+                    object.length = f64::from(min);
+                }
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    fn string_keys(
+        &self,
+        cell: Gc<'gc, JsCell>,
+        enumerable_only: bool,
+    ) -> Result<Vec<String>, Fail<'gc>> {
+        let kind = self.kind(cell)?;
+        let mut keys = Vec::new();
+        if kind == KIND_STRING {
+            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            let units = utf16_units(&text);
+            for index in 0..units.len() {
+                let Ok(index) = u32::try_from(index) else {
+                    break;
+                };
+                keys.push(index.to_string());
+            }
+        }
+        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+            let indexes: Vec<u32> = self
+                .scope
+                .get(cell)
+                .map_err(fail_gc)?
+                .elements
+                .keys()
+                .copied()
+                .collect();
+            for index in indexes {
+                let text = index.to_string();
+                if !keys.iter().any(|key| key == &text) {
+                    keys.push(text);
+                }
+            }
+        }
+        let props: Vec<(String, bool)> = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            let mut found = Vec::new();
+            for prop in &object.props {
+                if let Key::Str(text) = &prop.key {
+                    found.push((text.clone(), prop.enumerable));
+                }
+            }
+            found
+        };
+        for (text, enumerable) in props {
+            if enumerable_only && !enumerable {
+                continue;
+            }
+            if keys.iter().any(|key| key == &text) {
+                continue;
+            }
+            keys.push(text);
+        }
+        Ok(keys)
+    }
+
+    fn desc_bool(&mut self, desc: Val<'gc>, name: &str, default: bool) -> Result<bool, Fail<'gc>> {
+        if !self.own_has(desc, &PKey::Str(name.to_owned()))? {
+            return Ok(default);
+        }
+        let bit = self.get_str(desc, name)?;
+        self.to_boolean(bit)
+    }
+
+    fn reject_delete(&mut self, strict: bool) -> Result<bool, Fail<'gc>> {
+        if strict {
+            Err(self.type_error("Cannot delete property"))
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn proto_cycle(
+        &self,
+        cell: Gc<'gc, JsCell>,
+        start: Gc<'gc, JsCell>,
+    ) -> Result<bool, Fail<'gc>> {
+        let target = cell.compressed().raw();
+        let mut current = Some(start);
+        let mut seen = Vec::new();
+        while let Some(item) = current {
+            let raw = item.compressed().raw();
+            if raw == target {
+                return Ok(true);
+            }
+            if seen.contains(&raw) {
+                return Ok(false);
+            }
+            seen.push(raw);
+            current = self.proto_of(item)?;
+        }
+        Ok(false)
+    }
+
+    fn copy_data(
+        &mut self,
+        src: Val<'gc>,
+        dst: Val<'gc>,
+        skip: &[String],
+    ) -> Result<(), Fail<'gc>> {
+        if self.is_nullish(src) {
+            return Ok(());
+        }
+        let src = if self.is_object(src)? {
+            src
+        } else {
+            self.to_object(src)?
+        };
+        let keys = self.own_keys(src, true)?;
+        for key in keys {
+            if skip.iter().any(|name| name == &key) {
+                continue;
+            }
+            let value = self.get_str(src, &key)?;
+            self.set_str(dst, &key, value, true)?;
+        }
+        if let Some(cell) = src.cell {
+            let symbols = self.own_symbols(cell)?;
+            for id in symbols {
+                let value = self.get(src, PKey::Sym(id), src)?;
+                self.set(dst, PKey::Sym(id), value, dst, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn own_symbols(&self, cell: Gc<'gc, JsCell>) -> Result<Vec<u32>, Fail<'gc>> {
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        let mut ids = Vec::new();
+        for prop in &object.props {
+            if prop.enumerable {
+                if let Key::Sym(id) = prop.key {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    fn alloc_env(
+        &mut self,
+        parent: Option<Gc<'gc, JsCell>>,
+        derived: bool,
+        with_obj: bool,
+        target: Option<Gc<'gc, JsCell>>,
+    ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ENV);
+            cell.derived = derived;
+            cell.with_obj = with_obj;
+            cell.parent = token.field_option(parent);
+            cell.target = token.field_option(target);
+            cell
+        })
+    }
+
+    fn env_snap(&self, env: Gc<'gc, JsCell>) -> Result<EnvSnap<'gc>, Fail<'gc>> {
+        let (derived, with_obj) = {
+            let object = self.scope.get(env).map_err(fail_gc)?;
+            (object.derived, object.with_obj)
+        };
+        Ok(EnvSnap {
+            derived,
+            with_obj,
+            parent: self
+                .scope
+                .read_field(env, |cell| &cell.parent)
+                .map_err(fail_gc)?,
+            target: self
+                .scope
+                .read_field(env, |cell| &cell.target)
+                .map_err(fail_gc)?,
+        })
+    }
+
+    fn env_parent_null(&self, env: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        Ok(self.scope.get(env).map_err(fail_gc)?.parent.is_null())
+    }
+
+    fn var_env(&self) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let mut current = self.envs.last().copied();
+        let mut seen = Vec::new();
+        while let Some(env) = current {
+            let raw = env.compressed().raw();
+            if seen.contains(&raw) {
+                break;
+            }
+            seen.push(raw);
+            let snap = self.env_snap(env)?;
+            if self.kind(env)? == KIND_ENV && snap.derived {
+                return Ok(Some(env));
+            }
+            current = snap.parent;
+        }
+        Ok(None)
+    }
+
+    fn lookup(&mut self, name: &str) -> Result<Option<Found<'gc>>, Fail<'gc>> {
+        let mut current = self.envs.last().copied();
+        let mut seen = Vec::new();
+        let key = parse_key(name);
+        while let Some(env) = current {
+            let raw = env.compressed().raw();
+            if seen.contains(&raw) {
+                break;
+            }
+            seen.push(raw);
+            let snap = self.env_snap(env)?;
+            if snap.with_obj {
+                if let Some(target) = snap.target {
+                    let target_val = Val::from_cell(target);
+                    if !self.unscopable(target_val, name)? && self.has(target_val, &key)? {
+                        return Ok(Some(Found::Object(target_val)));
+                    }
+                }
+            }
+            if let Some(index) = self.find_binding(env, name)? {
+                return Ok(Some(Found::Binding { env, index }));
+            }
+            current = snap.parent;
+        }
+        Ok(None)
+    }
+
+    fn unscopable(&mut self, obj: Val<'gc>, name: &str) -> Result<bool, Fail<'gc>> {
+        let mark = self.get(obj, PKey::Sym(SYM_UNSCOPABLES), obj)?;
+        if !self.is_object(mark)? {
+            return Ok(false);
+        }
+        let bit = self.get_str(mark, name)?;
+        self.to_boolean(bit)
+    }
+
+    fn find_binding(&self, env: Gc<'gc, JsCell>, name: &str) -> Result<Option<usize>, Fail<'gc>> {
+        let object = self.scope.get(env).map_err(fail_gc)?;
+        Ok(object
+            .bindings
+            .iter()
+            .position(|binding| binding.name == name))
+    }
+
+    fn add_binding(
+        &mut self,
+        env: Gc<'gc, JsCell>,
+        name: &str,
+        kind: u8,
+        mutable: bool,
+        initialized: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let owned = name.to_owned();
+        self.scope
+            .mutate_cell(env, |cell, _| {
+                cell.bindings.push(Binding {
+                    name: owned,
+                    kind,
+                    mutable,
+                    initialized,
+                    slot: crate::cell::Slot::undef(),
+                });
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    fn binding_view(&self, env: Gc<'gc, JsCell>, index: usize) -> Result<BindingView, Fail<'gc>> {
+        let object = self.scope.get(env).map_err(fail_gc)?;
+        let Some(binding) = object.bindings.get(index) else {
+            return Err(host("bad binding"));
+        };
+        Ok(BindingView {
+            index,
+            mutable: binding.mutable,
+            initialized: binding.initialized,
+            imm: binding.slot.imm,
+            edge: binding.slot.edge.raw().raw(),
+        })
+    }
+
+    fn read_binding(
+        &self,
+        env: Gc<'gc, JsCell>,
+        index: usize,
+        check_tdz: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let view = self.binding_view(env, index)?;
+        if check_tdz && !view.initialized {
+            return Err(host("temporal dead zone"));
+        }
+        self.read_edge(env, view.imm, view.edge, move |object| {
+            object
+                .bindings
+                .get(view.index)
+                .map(|binding| &binding.slot.edge)
+                .unwrap_or(&object.proto)
+        })
+    }
+
+    fn write_binding(
+        &mut self,
+        env: Gc<'gc, JsCell>,
+        index: usize,
+        value: Val<'gc>,
+        init: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let ok = self
+            .scope
+            .mutate_cell(env, |cell, token| {
+                let Some(binding) = cell.bindings.get_mut(index) else {
+                    return false;
+                };
+                write_slot(token, &mut binding.slot, value);
+                if init {
+                    binding.initialized = true;
+                }
+                true
+            })
+            .map_err(fail_gc)?;
+        if ok { Ok(()) } else { Err(host("bad binding")) }
+    }
+
+    fn global_val(&self) -> Val<'gc> {
+        Val::from_cell(self.global)
+    }
+
+    fn take_args(&mut self) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+        let Some(mark) = self.marks.pop() else {
+            return Err(host("missing ArgMark"));
+        };
+        if mark > self.arg_stack.len() {
+            return Err(host("bad argument mark"));
+        }
+        Ok(self.arg_stack.split_off(mark))
+    }
+
+    fn launch(
+        &mut self,
+        callee: Val<'gc>,
+        this: Val<'gc>,
+        args: Vec<Val<'gc>>,
+        new_target: Val<'gc>,
+        construct: bool,
+        dst: u32,
+    ) -> Result<Invoke<'gc>, Fail<'gc>> {
+        if !self.is_callable(callee)? {
+            return Err(self.type_error("Value is not a function"));
+        }
+        let snap = self.func_snap(callee)?;
+        if snap.native_id != 0 {
+            let receiver = if construct {
+                Val::undef()
+            } else {
+                self.coerce_this(this, true)?
+            };
+            let nt = if construct { new_target } else { Val::undef() };
+            let result =
+                native::call(self, snap.native_id, callee, receiver, &args, nt, construct)?;
+            self.store_result(dst, result)?;
+            return Ok(Invoke::Done(result));
+        }
+        if construct {
+            if snap.arrow || !snap.constructable {
+                return Err(self.type_error("Value is not a constructor"));
+            }
+            return self.launch_construct(callee, snap, args, new_target, dst);
+        }
+        if snap.derived {
+            return Err(self.type_error("Class constructor cannot be invoked without 'new'"));
+        }
+        let (receiver, nt, uninit) = if snap.arrow {
+            let uninit = snap.this_val.cell.is_none()
+                && value::tag_of(snap.this_val.bits) == Some(TAG_UNINIT);
+            (snap.this_val, snap.target_val, uninit)
+        } else {
+            (self.coerce_this(this, snap.strict)?, Val::undef(), false)
+        };
+        self.push_frame(
+            snap.func_id,
+            receiver,
+            uninit,
+            nt,
+            args,
+            snap.env,
+            false,
+            dst,
+            callee,
+        )?;
+        Ok(Invoke::Pushed)
+    }
+
+    fn launch_construct(
+        &mut self,
+        callee: Val<'gc>,
+        snap: FuncSnap<'gc>,
+        args: Vec<Val<'gc>>,
+        new_target: Val<'gc>,
+        dst: u32,
+    ) -> Result<Invoke<'gc>, Fail<'gc>> {
+        if snap.derived {
+            self.push_frame(
+                snap.func_id,
+                Val::undef(),
+                true,
+                new_target,
+                args,
+                snap.env,
+                true,
+                dst,
+                callee,
+            )?;
+            return Ok(Invoke::Pushed);
+        }
+        let instance = self.make_instance(new_target)?;
+        let inits = self.meta(snap.func_id)?.field_inits;
+        self.run_inits(&inits, instance, snap.env)?;
+        self.push_frame(
+            snap.func_id,
+            instance,
+            false,
+            new_target,
+            args,
+            snap.env,
+            true,
+            dst,
+            callee,
+        )?;
+        Ok(Invoke::Pushed)
+    }
+
+    fn invoke(
+        &mut self,
+        callee: Val<'gc>,
+        this: Val<'gc>,
+        args: Vec<Val<'gc>>,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let depth = self.frames.len();
+        match self.launch(callee, this, args, new_target, construct, NO_DST)? {
+            Invoke::Done(value) => Ok(value),
+            Invoke::Pushed => {
+                self.run_until(depth)?;
+                Ok(self.returned.take().unwrap_or_else(Val::undef))
+            }
+        }
+    }
+
+    fn coerce_this(&mut self, this: Val<'gc>, strict: bool) -> Result<Val<'gc>, Fail<'gc>> {
+        if strict || self.is_object(this)? {
+            return Ok(this);
+        }
+        if self.is_nullish(this) {
+            return Ok(self.global_val());
+        }
+        self.to_object(this)
+    }
+
+    fn make_instance(&mut self, new_target: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto_val = self.get_str(new_target, "prototype")?;
+        let proto = if self.is_object(proto_val)? {
+            proto_val.cell.unwrap_or(self.object_proto)
+        } else {
+            self.object_proto
+        };
+        self.alloc_ordinary(proto)
+    }
+
+    fn run_inits(
+        &mut self,
+        ids: &[u32],
+        this: Val<'gc>,
+        env: Option<Gc<'gc, JsCell>>,
+    ) -> Result<(), Fail<'gc>> {
+        for id in ids {
+            let depth = self.frames.len();
+            self.push_frame(
+                *id,
+                this,
+                false,
+                Val::undef(),
+                Vec::new(),
+                env,
+                false,
+                NO_DST,
+                Val::undef(),
+            )?;
+            self.run_until(depth)?;
+        }
+        Ok(())
+    }
+
+    fn push_frame(
+        &mut self,
+        func: u32,
+        this: Val<'gc>,
+        this_uninit: bool,
+        new_target: Val<'gc>,
+        args: Vec<Val<'gc>>,
+        captured: Option<Gc<'gc, JsCell>>,
+        constructing: bool,
+        dst: u32,
+        callee: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let meta = self.meta(func)?;
+        let env_base = self.envs.len();
+        self.frames.push(Frame {
+            func,
+            pc: 0,
+            regs: vec![Val::undef(); value::u32_as_usize(meta.registers)],
+            env_base,
+            entry_envs: env_base,
+            this_bits: this.bits,
+            this_cell: this.cell,
+            this_uninit,
+            new_target,
+            callee,
+            captured_env: captured,
+            first_env_done: false,
+            return_dst: dst,
+            tries: Vec::new(),
+            pending: Pending::None,
+            completion: Val::undef(),
+            strict: meta.strict,
+            derived: meta.derived,
+            constructing,
+            args,
+        });
+        Ok(())
+    }
+
+    fn func_snap(&self, callee: Val<'gc>) -> Result<FuncSnap<'gc>, Fail<'gc>> {
+        let Some(cell) = callee.cell else {
+            return Err(host("callable without a cell"));
+        };
+        let (
+            native_id,
+            func_id,
+            strict,
+            arrow,
+            constructable,
+            derived,
+            length,
+            name,
+            this_imm,
+            this_raw,
+            target_imm,
+            target_raw,
+        ) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (
+                object.native_id,
+                object.func_id,
+                object.strict,
+                object.arrow,
+                object.constructable,
+                object.derived,
+                object.length,
+                object.name.clone(),
+                object.captured_this_imm,
+                object.captured_this.raw().raw(),
+                object.captured_target_imm,
+                object.captured_target.raw().raw(),
+            )
+        };
+        let env = self
+            .scope
+            .read_field(cell, |object| &object.env)
+            .map_err(fail_gc)?;
+        let this_val = self.read_edge(cell, this_imm, this_raw, |object| &object.captured_this)?;
+        let target_val = self.read_edge(cell, target_imm, target_raw, |object| {
+            &object.captured_target
+        })?;
+        Ok(FuncSnap {
+            native_id,
+            func_id,
+            strict,
+            arrow,
+            constructable,
+            derived,
+            length,
+            name,
+            env,
+            this_val,
+            target_val,
+        })
+    }
+
+    fn set_frame_this(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        frame.this_bits = value.bits;
+        frame.this_cell = value.cell;
+        frame.this_uninit = false;
+        Ok(())
+    }
+
+    fn store_result(&mut self, dst: u32, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if dst == NO_DST || self.frames.is_empty() {
+            self.returned = Some(value);
+            return Ok(());
+        }
+        self.write_reg(dst, value)
+    }
+
+    fn finish_return(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let (constructing, derived, this_uninit, this, entry, dst) = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            (
+                frame.constructing,
+                frame.derived,
+                frame.this_uninit,
+                Val {
+                    bits: frame.this_bits,
+                    cell: frame.this_cell,
+                },
+                frame.entry_envs,
+                frame.return_dst,
+            )
+        };
+        let result = if constructing {
+            if self.is_object(value)? {
+                value
+            } else if derived && this_uninit {
+                return Err(self.reference_error(
+                    "Must call super constructor in derived class before returning",
+                ));
+            } else {
+                this
+            }
+        } else {
+            value
+        };
+        self.envs.truncate(entry);
+        self.frames.pop();
+        self.store_result(dst, result)
+    }
+
+    fn super_base(&mut self) -> Result<(Gc<'gc, JsCell>, Val<'gc>), Fail<'gc>> {
+        let (callee, receiver) = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            (frame.callee, self.current_this_copied(frame))
+        };
+        let Some(cell) = callee.cell else {
+            return Err(self.type_error("super is not available"));
+        };
+        let home = self
+            .scope
+            .read_field(cell, |object| &object.home)
+            .map_err(fail_gc)?;
+        let Some(home) = home else {
+            return Err(self.type_error("super is not available"));
+        };
+        let proto = self
+            .proto_of(home)?
+            .ok_or_else(|| self.type_error("super prototype is null"))?;
+        Ok((proto, receiver))
+    }
+
+    fn current_this_copied(&self, frame: &Frame<'gc>) -> Val<'gc> {
+        Val {
+            bits: frame.this_bits,
+            cell: frame.this_cell,
+        }
+    }
+
+    fn try_len(&self) -> Result<usize, Fail<'gc>> {
+        Ok(self
+            .frames
+            .last()
+            .ok_or_else(|| host("no frame"))?
+            .tries
+            .len())
+    }
+
+    fn pop_try(&mut self) -> Result<(), Fail<'gc>> {
+        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        if frame.tries.pop().is_none() {
+            return Err(host("pop empty try"));
+        }
+        Ok(())
+    }
+
+    fn take_pending(&mut self) -> Result<Pending<'gc>, Fail<'gc>> {
+        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        Ok(std::mem::replace(&mut frame.pending, Pending::None))
+    }
+
+    fn open_finally(&self) -> Result<Option<usize>, Fail<'gc>> {
+        let len = self.try_len()?;
+        for index in (0..len).rev() {
+            let info = self.try_info(index)?;
+            if info.finally_pc != ABSENT && info.phase != Phase::InFinally {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    fn finally_outside(&self, target: usize) -> Result<Option<usize>, Fail<'gc>> {
+        let len = self.try_len()?;
+        for index in (0..len).rev() {
+            let info = self.try_info(index)?;
+            if info.finally_pc != ABSENT && info.phase != Phase::InFinally && info.env_len > target
+            {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    fn collect_for_in(&mut self, obj: Val<'gc>) -> Result<Vec<String>, Fail<'gc>> {
+        let mut keys = Vec::new();
+        let mut seen = Vec::new();
+        let start = if self.is_object(obj)? {
+            obj.cell
+        } else {
+            self.to_object(obj)?.cell
+        };
+        let mut current = start;
+        while let Some(cell) = current {
+            let raw = cell.compressed().raw();
+            if seen.contains(&raw) {
+                break;
+            }
+            seen.push(raw);
+            for key in self.string_keys(cell, true)? {
+                if !keys.iter().any(|found| found == &key) {
+                    keys.push(key);
+                }
+            }
+            current = self.proto_of(cell)?;
+        }
+        Ok(keys)
+    }
+
+    fn iter_result(&mut self, value: Val<'gc>, done: bool) -> Result<Val<'gc>, Fail<'gc>> {
+        let obj = self.new_object()?;
+        self.set_str(obj, "value", value, true)?;
+        self.set_str(obj, "done", Val::bool(done), true)?;
+        Ok(obj)
+    }
+
+    fn bump_iter(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(cell, |object, _| {
+                object.iter_index = object.iter_index.saturating_add(1)
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    fn finish_iter(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        let raw = cell.compressed().raw();
+        if !self.closed_iters.contains(&raw) {
+            self.closed_iters.push(raw);
+        }
+        self.scope
+            .mutate_cell(cell, |object, _| object.iter_done = true)
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    fn mark_closed(&mut self, iter: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let Some(cell) = iter.cell else { return Ok(()) };
+        self.finish_iter(cell)
+    }
+
+    fn iter_exhausted(&self, iter: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = iter.cell else {
+            return Ok(true);
+        };
+        if self.closed_iters.contains(&cell.compressed().raw()) {
+            return Ok(true);
+        }
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        Ok(object.kind == KIND_ITER && object.iter_done)
+    }
+
+    fn regexp_parts(&mut self, re: Val<'gc>) -> Result<(String, String, f64), Fail<'gc>> {
+        if !self.is_regexp(re)? {
+            return Err(self.type_error("Not a RegExp"));
+        }
+        let Some(cell) = re.cell else {
+            return Err(host("regexp missing"));
+        };
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        Ok((object.text.clone(), object.flags.clone(), object.number))
+    }
+
+    fn set_last_index(&mut self, re: Val<'gc>, number: f64) -> Result<(), Fail<'gc>> {
+        let Some(cell) = re.cell else {
+            return Err(host("regexp missing"));
+        };
+        self.scope
+            .mutate_cell(cell, |object, _| object.number = number)
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    fn note_match(&mut self, groups: &[Option<String>]) -> Result<(), Fail<'gc>> {
+        let global = self.global_val();
+        let ctor = self.get_str(global, "RegExp")?;
+        for index in 0..9 {
+            let text = groups.get(index).cloned().flatten().unwrap_or_default();
+            self.regexp_statics[index].clone_from(&text);
+            if self.is_object(ctor)? {
+                let n = index + 1;
+                let key = format!("${n}");
+                let value = self.new_string(&text)?;
+                // A non-writable `$n` on the constructor does not fail the match.
+                let _ = self.set_str(ctor, &key, value, false);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_partial(&self, cell: Gc<'gc, JsCell>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+        let slots: Vec<(u32, u64, u32)> = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            object
+                .elements
+                .iter()
+                .map(|(index, slot)| (*index, slot.imm, slot.edge.raw().raw()))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (index, imm, raw) in slots {
+            let value = self.read_edge(cell, imm, raw, move |object| {
+                object
+                    .elements
+                    .get(&index)
+                    .map(|slot| &slot.edge)
+                    .unwrap_or(&object.proto)
+            })?;
+            out.push(value);
+        }
+        Ok(out)
+    }
+
+    fn json_str(
+        &mut self,
+        value: Val<'gc>,
+        gap: &str,
+        depth: usize,
+        seen: &mut Vec<u32>,
+    ) -> Result<Option<String>, Fail<'gc>> {
+        if let Some(cell) = value.cell {
+            let kind = self.kind(cell)?;
+            let derived = self.flags(cell)?.0;
+            if kind == KIND_STRING && derived {
+                return Ok(Some(json_escape(&self.string_text(value)?)));
+            }
+            if kind == crate::cell::KIND_NUMBER && derived {
+                let number = self.number_of(value)?;
+                return self.json_str(Val::number(number), gap, depth, seen);
+            }
+            if kind == crate::cell::KIND_BOOL && derived {
+                let bit = self.bool_of(value)?;
+                return self.json_str(Val::bool(bit), gap, depth, seen);
+            }
+        }
+        if self.is_callable(value)? || self.is_undefined(value) || self.symbol_id(value).is_some() {
+            return Ok(None);
+        }
+        if self.is_null(value) {
+            return Ok(Some("null".to_owned()));
+        }
+        if let Some(number) = self.as_number(value) {
+            if !number.is_finite() {
+                return Ok(Some("null".to_owned()));
+            }
+            return Ok(Some(self.to_string(value)?));
+        }
+        if let Some(text) = self.primitive_string(value)? {
+            return Ok(Some(json_escape(&text)));
+        }
+        if let Some(bit) = self.as_bool(value) {
+            return Ok(Some(if bit {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            }));
+        }
+        if !self.is_object(value)? {
+            return Ok(Some("null".to_owned()));
+        }
+        let Some(cell) = value.cell else {
+            return Ok(Some("null".to_owned()));
+        };
+        let raw = cell.compressed().raw();
+        if seen.contains(&raw) {
+            return Err(self.type_error("Converting circular structure to JSON"));
+        }
+        seen.push(raw);
+        let result = if self.is_array(value)? {
+            self.json_array(value, gap, depth, seen)
+        } else {
+            self.json_object(value, gap, depth, seen)
+        };
+        seen.pop();
+        result.map(Some)
+    }
+
+    fn json_array(
+        &mut self,
+        value: Val<'gc>,
+        gap: &str,
+        depth: usize,
+        seen: &mut Vec<u32>,
+    ) -> Result<String, Fail<'gc>> {
+        let len = value::to_uint32(self.length_of(value)?);
+        if len == 0 {
+            return Ok("[]".to_owned());
+        }
+        let mut parts = Vec::new();
+        for index in 0..len {
+            let item = self.get_index(value, index)?;
+            let text = self
+                .json_str(item, gap, depth + 1, seen)?
+                .unwrap_or_else(|| "null".to_owned());
+            parts.push(text);
+        }
+        Ok(join_json('[', ']', gap, depth, &parts, false))
+    }
+
+    fn json_object(
+        &mut self,
+        value: Val<'gc>,
+        gap: &str,
+        depth: usize,
+        seen: &mut Vec<u32>,
+    ) -> Result<String, Fail<'gc>> {
+        let keys = self.own_keys(value, true)?;
+        let mut parts = Vec::new();
+        for key in keys {
+            let item = self.get_str(value, &key)?;
+            let Some(text) = self.json_str(item, gap, depth + 1, seen)? else {
+                continue;
+            };
+            parts.push(format!(
+                "{}:{}{text}",
+                json_escape(&key),
+                if gap.is_empty() { "" } else { " " }
+            ));
+        }
+        if parts.is_empty() {
+            return Ok("{}".to_owned());
+        }
+        Ok(join_json('{', '}', gap, depth, &parts, true))
+    }
+
+    fn add(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let left = self.to_primitive(left, Hint::Default)?;
+        let right = self.to_primitive(right, Hint::Default)?;
+        if self.primitive_string(left)?.is_some() || self.primitive_string(right)?.is_some() {
+            let text = format!("{}{}", self.to_string(left)?, self.to_string(right)?);
+            return self.new_string(&text);
+        }
+        Ok(Val::number(self.to_number(left)? + self.to_number(right)?))
+    }
+
+    fn compare(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<Option<bool>, Fail<'gc>> {
+        let left = self.to_primitive(left, Hint::Number)?;
+        let right = self.to_primitive(right, Hint::Number)?;
+        if let (Some(l), Some(r)) = (self.primitive_string(left)?, self.primitive_string(right)?) {
+            return Ok(Some(l < r));
+        }
+        let left = self.to_number(left)?;
+        let right = self.to_number(right)?;
+        if left.is_nan() || right.is_nan() {
+            return Ok(None);
+        }
+        Ok(Some(left < right))
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn to_i32(&mut self, value: Val<'gc>) -> Result<i32, Fail<'gc>> {
+        Ok(value::to_int32(self.to_number(value)?))
+    }
+
+    fn shift_left(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<i32, Fail<'gc>> {
+        let amount = self.shift_amount(right)?;
+        Ok(self.to_i32(left)?.wrapping_shl(amount))
+    }
+
+    fn shift_right(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<i32, Fail<'gc>> {
+        let amount = self.shift_amount(right)?;
+        Ok(self.to_i32(left)?.wrapping_shr(amount))
+    }
+
+    fn shift_ushr(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<u32, Fail<'gc>> {
+        let amount = self.shift_amount(right)?;
+        Ok(value::to_uint32(self.to_number(left)?).wrapping_shr(amount))
+    }
+
+    fn shift_amount(&mut self, value: Val<'gc>) -> Result<u32, Fail<'gc>> {
+        Ok(value::to_uint32(self.to_number(value)?) & 31)
+    }
+
+    fn instance_of(&mut self, value: Val<'gc>, ctor: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if !self.is_callable(ctor)? {
+            return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
+        }
+        if !self.is_object(value)? {
+            return Ok(false);
+        }
+        let proto = self.get_str(ctor, "prototype")?;
+        if !self.is_object(proto)? {
+            return Err(self.type_error("'instanceof' prototype is not an object"));
+        }
+        let Some(proto_cell) = proto.cell else {
+            return Ok(false);
+        };
+        let proto_raw = proto_cell.compressed().raw();
+        let mut current = value.cell;
+        let mut seen = Vec::new();
+        while let Some(cell) = current {
+            let raw = cell.compressed().raw();
+            if seen.contains(&raw) {
+                return Ok(false);
+            }
+            seen.push(raw);
+            let Some(parent) = self.proto_of(cell)? else {
+                return Ok(false);
+            };
+            if parent.compressed().raw() == proto_raw {
+                return Ok(true);
+            }
+            current = Some(parent);
+        }
+        Ok(false)
+    }
+}
+
+fn index_char(text: &str, key: &PKey) -> Option<String> {
+    let PKey::Index(index) = key else { return None };
+    let units = utf16_units(text);
+    let unit = units.get(value::u32_as_usize(*index)).copied()?;
+    Some(String::from_utf16_lossy(&[unit]))
+}
+
+fn is_length(key: &PKey) -> bool {
+    matches!(key, PKey::Str(text) if text == "length")
+}
+
+fn is_named(key: &PKey, name: &str) -> bool {
+    matches!(key, PKey::Str(text) if text == name)
+}
+
+fn same_opt(left: Option<Gc<'_, JsCell>>, right: Option<Gc<'_, JsCell>>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left.compressed().raw() == right.compressed().raw(),
+        _ => false,
+    }
+}
+
+fn same_val(left: Val<'_>, right: Val<'_>) -> bool {
+    match (left.cell, right.cell) {
+        (Some(left), Some(right)) => left.compressed().raw() == right.compressed().raw(),
+        (None, None) => left.bits == right.bits,
+        _ => false,
+    }
+}
+
+fn copied<'gc>(args: &[Val<'gc>]) -> Vec<Val<'gc>> {
+    let mut out = Vec::with_capacity(args.len());
+    out.extend_from_slice(args);
+    out
+}
+
+fn cursor_from(last: f64, len: usize) -> usize {
+    if !last.is_finite() || last <= 0.0 {
+        return 0;
+    }
+    value::u32_as_usize(value::to_uint32(last)).min(len.saturating_add(1))
+}
+
+fn to_rematch(item: &ae_regex::Match) -> ReMatch {
+    let groups = item
+        .groups
+        .iter()
+        .skip(1)
+        .map(|group| group.as_ref().map(|units| String::from_utf16_lossy(units)))
+        .collect();
+    ReMatch {
+        start: item.start,
+        end: item.end,
+        groups,
+    }
+}
+
+fn join_json(
+    open: char,
+    close: char,
+    gap: &str,
+    depth: usize,
+    parts: &[String],
+    _object: bool,
+) -> String {
+    if gap.is_empty() {
+        let mut out = String::new();
+        out.push(open);
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(part);
+        }
+        out.push(close);
+        return out;
+    }
+    let indent = gap.repeat(depth + 1);
+    let end = gap.repeat(depth);
+    let mut out = String::new();
+    out.push(open);
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('\n');
+        out.push_str(&indent);
+        out.push_str(part);
+    }
+    out.push('\n');
+    out.push_str(&end);
+    out.push(close);
+    out
+}

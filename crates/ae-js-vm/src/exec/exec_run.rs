@@ -1,0 +1,681 @@
+use std::fmt::Write as _;
+
+use crate::cell::{JsCell, Key, Slot};
+use crate::value;
+use ae_gc::{GcBarrierToken, GcError, GcScope};
+use ae_js_bytecode::{Constant, Op, Program};
+
+use super::{
+    ABSENT, EvalOutcome, Fail, Frame, Interp, NO_DST, PKey, Pending, Phase, Val, VmError, host,
+    host_gc,
+};
+
+pub(crate) fn fail_gc<'gc>(err: GcError) -> Fail<'gc> {
+    host(err.to_string())
+}
+
+pub(crate) fn write_slot<'a>(token: &GcBarrierToken<'a>, slot: &mut Slot, val: Val<'a>) {
+    if let Some(cell) = val.cell {
+        slot.edge = token.field(cell);
+        slot.imm = value::heap_bits(cell.compressed().raw());
+    } else {
+        slot.edge = token.field_option(None);
+        slot.imm = val.bits;
+    }
+}
+
+fn canonical_index(text: &str) -> Option<u32> {
+    if text.is_empty() || (text.len() > 1 && text.starts_with('0')) {
+        return None;
+    }
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: u64 = text.parse().ok()?;
+    if number >= 0xFFFF_FFFF {
+        return None;
+    }
+    u32::try_from(number).ok()
+}
+
+pub(crate) fn parse_key(text: &str) -> PKey {
+    if let Some(rest) = text.strip_prefix('\0') {
+        if let Ok(id) = rest.parse::<u32>() {
+            return PKey::Sym(id);
+        }
+    }
+    if let Some(index) = canonical_index(text) {
+        return PKey::Index(index);
+    }
+    PKey::Str(text.to_owned())
+}
+
+pub(crate) fn prop_matches(key: &Key, want: &PKey) -> bool {
+    match (key, want) {
+        (Key::Str(text), PKey::Str(want)) => text == want,
+        (Key::Str(text), PKey::Index(index)) => text == &index.to_string(),
+        (Key::Sym(id), PKey::Sym(want)) => id == want,
+        _ => false,
+    }
+}
+
+pub(crate) fn stored_key(key: &PKey) -> Key {
+    match key {
+        PKey::Sym(id) => Key::Sym(*id),
+        PKey::Str(text) => Key::Str(text.clone()),
+        PKey::Index(index) => Key::Str(index.to_string()),
+    }
+}
+
+pub(crate) fn array_length(number: f64) -> Option<u32> {
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let len = value::to_uint32(number);
+    if f64::from(len) == number {
+        Some(len)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn utf16_units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+pub(crate) fn slice_units(units: &[u16], start: usize, end: usize) -> String {
+    let start = start.min(units.len());
+    let end = end.min(units.len()).max(start);
+    match units.get(start..end) {
+        Some(slice) => String::from_utf16_lossy(slice),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn numeric_text(text: &str) -> f64 {
+    let text = text.trim_matches(char::is_whitespace);
+    if text.is_empty() {
+        return 0.0;
+    }
+    if text == "Infinity" || text == "+Infinity" {
+        return f64::INFINITY;
+    }
+    if text == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    let (sign, rest) = if let Some(rest) = text.strip_prefix('+') {
+        (1.0, rest)
+    } else if let Some(rest) = text.strip_prefix('-') {
+        (-1.0, rest)
+    } else {
+        (1.0, text)
+    };
+    if rest.len() >= 2 {
+        let bytes = rest.as_bytes();
+        let prefix = (bytes[0], bytes[1]);
+        if prefix == (b'0', b'x') || prefix == (b'0', b'X') {
+            return sign * parse_radix(&rest[2..], 16);
+        }
+        if prefix == (b'0', b'b') || prefix == (b'0', b'B') {
+            return sign * parse_radix(&rest[2..], 2);
+        }
+        if prefix == (b'0', b'o') || prefix == (b'0', b'O') {
+            return sign * parse_radix(&rest[2..], 8);
+        }
+    }
+    if !rest.chars().any(|ch| ch.is_ascii_digit()) {
+        return f64::NAN;
+    }
+    match rest.parse::<f64>() {
+        Ok(number)
+            if rest.bytes().all(|byte| {
+                byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E' | b'+' | b'-')
+            }) =>
+        {
+            sign * number
+        }
+        _ => f64::NAN,
+    }
+}
+
+fn parse_radix(text: &str, radix: u32) -> f64 {
+    if text.is_empty() {
+        return f64::NAN;
+    }
+    let mut value = 0.0_f64;
+    for ch in text.chars() {
+        let Some(digit) = ch.to_digit(radix) else {
+            return f64::NAN;
+        };
+        value = value.mul_add(f64::from(radix), f64::from(digit));
+    }
+    value
+}
+
+pub(crate) fn json_escape(text: &str) -> String {
+    let mut out = String::from('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if u32::from(ch) < 0x20 => {
+                let _ = write!(out, "\\u{code:04x}", code = u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+impl<'gc> Interp<'gc> {
+    pub(crate) fn boot(
+        scope: GcScope<'gc>,
+        program: Program,
+        symbols: Vec<Option<String>>,
+        symbol_registry: Vec<(String, u32)>,
+        regexp_statics: [String; 9],
+        prng: u64,
+    ) -> Result<Self, VmError> {
+        let global = scope
+            .handle_from_named_root::<JsCell>("global")
+            .map_err(host_gc)?;
+        let lexical = scope
+            .handle_from_named_root::<JsCell>("lexical")
+            .map_err(host_gc)?;
+        let object_proto = scope
+            .handle_from_named_root::<JsCell>("object.proto")
+            .map_err(host_gc)?;
+        let function_proto = scope
+            .handle_from_named_root::<JsCell>("function.proto")
+            .map_err(host_gc)?;
+        let array_proto = scope
+            .handle_from_named_root::<JsCell>("array.proto")
+            .map_err(host_gc)?;
+        let string_proto = scope
+            .handle_from_named_root::<JsCell>("string.proto")
+            .map_err(host_gc)?;
+        let number_proto = scope
+            .handle_from_named_root::<JsCell>("number.proto")
+            .map_err(host_gc)?;
+        let boolean_proto = scope
+            .handle_from_named_root::<JsCell>("boolean.proto")
+            .map_err(host_gc)?;
+        let error_proto = scope
+            .handle_from_named_root::<JsCell>("error.proto")
+            .map_err(host_gc)?;
+        let type_error_proto = scope
+            .handle_from_named_root::<JsCell>("type_error.proto")
+            .map_err(host_gc)?;
+        let reference_error_proto = scope
+            .handle_from_named_root::<JsCell>("reference_error.proto")
+            .map_err(host_gc)?;
+        let syntax_error_proto = scope
+            .handle_from_named_root::<JsCell>("syntax_error.proto")
+            .map_err(host_gc)?;
+        let range_error_proto = scope
+            .handle_from_named_root::<JsCell>("range_error.proto")
+            .map_err(host_gc)?;
+        let eval_error_proto = scope
+            .handle_from_named_root::<JsCell>("eval_error.proto")
+            .map_err(host_gc)?;
+        let uri_error_proto = scope
+            .handle_from_named_root::<JsCell>("uri_error.proto")
+            .map_err(host_gc)?;
+        let regexp_proto = scope
+            .handle_from_named_root::<JsCell>("regexp.proto")
+            .map_err(host_gc)?;
+        let iter_proto = scope
+            .handle_from_named_root::<JsCell>("iter.proto")
+            .map_err(host_gc)?;
+        Ok(Self {
+            scope,
+            program,
+            symbols,
+            symbol_registry,
+            regexp_statics,
+            prng,
+            global,
+            lexical,
+            object_proto,
+            function_proto,
+            array_proto,
+            string_proto,
+            number_proto,
+            boolean_proto,
+            error_proto,
+            type_error_proto,
+            reference_error_proto,
+            syntax_error_proto,
+            range_error_proto,
+            eval_error_proto,
+            uri_error_proto,
+            regexp_proto,
+            iter_proto,
+            frames: Vec::new(),
+            envs: Vec::new(),
+            arg_stack: Vec::new(),
+            marks: Vec::new(),
+            exception: None,
+            returned: None,
+            throw_floor: 0,
+            closed_iters: Vec::new(),
+            debugger_hits: 0,
+        })
+    }
+
+    pub(crate) fn run(&mut self, main: u32) -> Result<EvalOutcome, VmError> {
+        if let Err(fail) = self.push_script(main) {
+            return Err(self.fail_to_vm(fail));
+        }
+        if let Err(fail) = self.run_loop() {
+            return Err(self.fail_to_vm(fail));
+        }
+        let value = self.returned.unwrap_or_else(Val::undef);
+        let type_of = self
+            .type_name(value)
+            .map_err(|fail| self.fail_to_vm(fail))?;
+        let text = self.display(value).map_err(|fail| self.fail_to_vm(fail))?;
+        Ok(EvalOutcome {
+            value: text,
+            type_of,
+        })
+    }
+
+    fn push_script(&mut self, main: u32) -> Result<(), Fail<'gc>> {
+        let meta = self.meta(main)?;
+        self.envs.clear();
+        self.envs.push(self.lexical);
+        self.arg_stack.clear();
+        self.marks.clear();
+        self.frames.push(Frame {
+            func: main,
+            pc: 0,
+            regs: vec![Val::undef(); value::u32_as_usize(meta.registers)],
+            env_base: 0,
+            entry_envs: 1,
+            this_bits: value::heap_bits(self.global.compressed().raw()),
+            this_cell: Some(self.global),
+            this_uninit: false,
+            new_target: Val::undef(),
+            callee: Val::undef(),
+            captured_env: None,
+            first_env_done: true,
+            return_dst: NO_DST,
+            tries: Vec::new(),
+            pending: Pending::None,
+            completion: Val::undef(),
+            strict: meta.strict,
+            derived: false,
+            constructing: false,
+            args: Vec::new(),
+        });
+        self.returned = None;
+        self.throw_floor = 0;
+        Ok(())
+    }
+
+    fn run_loop(&mut self) -> Result<(), Fail<'gc>> {
+        self.run_until(0)
+    }
+
+    pub(super) fn run_until(&mut self, depth: usize) -> Result<(), Fail<'gc>> {
+        let saved = self.throw_floor;
+        self.throw_floor = depth;
+        let result = self.drive(depth);
+        self.throw_floor = saved;
+        result
+    }
+
+    fn drive(&mut self, depth: usize) -> Result<(), Fail<'gc>> {
+        loop {
+            if self.frames.len() <= depth {
+                return Ok(());
+            }
+            match self.step() {
+                Ok(()) => {}
+                Err(Fail::Throw(value)) => {
+                    self.exception = Some(value);
+                    self.raise()?;
+                }
+                Err(fail) => return Err(fail),
+            }
+        }
+    }
+
+    fn raise(&mut self) -> Result<(), Fail<'gc>> {
+        let value = self
+            .exception
+            .ok_or_else(|| host("raise without an exception"))?;
+        loop {
+            if self.frames.len() <= self.throw_floor {
+                return Err(Fail::Throw(value));
+            }
+            if self.arm_throw(value)? {
+                return Ok(());
+            }
+            let entry = self
+                .frames
+                .last()
+                .map(|frame| frame.entry_envs)
+                .unwrap_or(0);
+            self.envs.truncate(entry);
+            self.frames.pop();
+        }
+    }
+
+    fn arm_throw(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let len = self
+            .frames
+            .last()
+            .map(|frame| frame.tries.len())
+            .unwrap_or(0);
+        for index in (0..len).rev() {
+            let info = self.try_info(index)?;
+            if info.phase == Phase::Trying && info.catch_pc != ABSENT {
+                self.set_phase(index, Phase::InCatch)?;
+                self.exception = Some(value);
+                self.restore_env(info.env_len)?;
+                self.jump(info.catch_pc)?;
+                return Ok(true);
+            }
+            if info.phase != Phase::InFinally && info.finally_pc != ABSENT {
+                self.set_phase(index, Phase::InFinally)?;
+                self.set_pending(Pending::Throw(value))?;
+                self.restore_env(info.env_len)?;
+                self.jump(info.finally_pc)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn step(&mut self) -> Result<(), Fail<'gc>> {
+        let Some(op) = self.fetch()? else {
+            return self.do_return(Val::undef());
+        };
+        match op {
+            Op::Nop => Ok(()),
+            Op::LoadConst { dst, idx } => {
+                let constant = self
+                    .program
+                    .constants
+                    .get(value::u32_as_usize(idx))
+                    .cloned()
+                    .ok_or_else(|| host("bad constant"))?;
+                let value = match constant {
+                    Constant::Number(number) => Val::number(number),
+                    Constant::String(text) => self.new_string(&text)?,
+                };
+                self.write_reg(dst, value)
+            }
+            Op::LoadUndef { dst } => self.write_reg(dst, Val::undef()),
+            Op::LoadNull { dst } => self.write_reg(dst, Val::null()),
+            Op::LoadBool { dst, value } => self.write_reg(dst, Val::bool(value)),
+            Op::LoadThis { dst } => {
+                let value = self.current_this()?;
+                self.write_reg(dst, value)
+            }
+            Op::LoadNewTarget { dst } => {
+                let value = self.frame_new_target()?;
+                self.write_reg(dst, value)
+            }
+            Op::LoadArg { dst, index } => {
+                let args = self.frame_args()?;
+                let value = args
+                    .get(value::u32_as_usize(index))
+                    .copied()
+                    .unwrap_or_else(Val::undef);
+                self.write_reg(dst, value)
+            }
+            Op::ArgsRest { dst, skip } => {
+                let value = self.args_rest(skip)?;
+                self.write_reg(dst, value)
+            }
+            Op::LoadException { dst } => {
+                let value = self.exception.unwrap_or_else(Val::undef);
+                self.write_reg(dst, value)
+            }
+            Op::LoadCompletion { dst } => {
+                let value = self
+                    .frames
+                    .last()
+                    .map(|frame| frame.completion)
+                    .unwrap_or_else(Val::undef);
+                self.write_reg(dst, value)
+            }
+            Op::SetCompletion { src } => {
+                let value = self.read_reg(src)?;
+                self.frames
+                    .last_mut()
+                    .ok_or_else(|| host("no frame"))?
+                    .completion = value;
+                Ok(())
+            }
+            Op::Move { dst, src } => {
+                let value = self.read_reg(src)?;
+                self.write_reg(dst, value)
+            }
+            Op::GetName { dst, name } => {
+                let name = self.const_str(name)?;
+                let value = self.get_name(&name)?;
+                self.write_reg(dst, value)
+            }
+            Op::SetName { name, src } => {
+                let name = self.const_str(name)?;
+                let value = self.read_reg(src)?;
+                self.set_name(&name, value)
+            }
+            Op::TypeofName { dst, name } => {
+                let name = self.const_str(name)?;
+                let text = self.typeof_name(&name)?;
+                let value = self.new_string(&text)?;
+                self.write_reg(dst, value)
+            }
+            Op::DeleteName { dst, name } => {
+                let name = self.const_str(name)?;
+                let bit = self.delete_name(&name)?;
+                self.write_reg(dst, Val::bool(bit))
+            }
+            Op::Declare { name, kind } => {
+                let name = self.const_str(name)?;
+                self.declare(&name, kind)
+            }
+            Op::InitName { name, src } => {
+                let name = self.const_str(name)?;
+                let value = self.read_reg(src)?;
+                self.init_name(&name, value)
+            }
+            Op::Bin {
+                dst,
+                op,
+                left,
+                right,
+            } => {
+                let left = self.read_reg(left)?;
+                let right = self.read_reg(right)?;
+                let value = self.binary(op, left, right)?;
+                self.write_reg(dst, value)
+            }
+            Op::Un { dst, op, src } => {
+                let src = self.read_reg(src)?;
+                let value = self.unary(op, src)?;
+                self.write_reg(dst, value)
+            }
+            Op::Jump { pc } => self.jump(pc),
+            Op::JumpIf { pc, src, when } => {
+                let value = self.read_reg(src)?;
+                if self.when(value, when)? {
+                    self.jump(pc)
+                } else {
+                    Ok(())
+                }
+            }
+            Op::Unwind { depth, pc } => self.unwind(depth, pc),
+            Op::Object { dst } => {
+                let value = self.new_object()?;
+                self.write_reg(dst, value)
+            }
+            Op::Array { dst } => {
+                let value = self.new_array()?;
+                self.write_reg(dst, value)
+            }
+            Op::SetProto { obj, proto } => {
+                let obj = self.read_reg(obj)?;
+                let proto = self.read_reg(proto)?;
+                self.set_prototype(obj, proto, self.frame_strict())
+            }
+            Op::GetProp { dst, obj, key } => {
+                let obj = self.read_reg(obj)?;
+                let key = self.val_key(self.read_reg(key)?)?;
+                let value = self.get(obj, key, obj)?;
+                self.write_reg(dst, value)
+            }
+            Op::SetProp { obj, key, src } => {
+                let obj = self.read_reg(obj)?;
+                let key = self.val_key(self.read_reg(key)?)?;
+                let value = self.read_reg(src)?;
+                self.set(obj, key, value, obj, self.frame_strict())
+            }
+            Op::DelProp { dst, obj, key } => {
+                let obj = self.read_reg(obj)?;
+                let key = self.val_key(self.read_reg(key)?)?;
+                let bit = self.delete(obj, key, self.frame_strict())?;
+                self.write_reg(dst, Val::bool(bit))
+            }
+            Op::ArrayElem { arr, src } => {
+                let arr = self.read_reg(arr)?;
+                let value = self.read_reg(src)?;
+                self.array_push_value(arr, value)
+            }
+            Op::ArrayHole { arr } => {
+                let arr = self.read_reg(arr)?;
+                self.array_hole(arr)
+            }
+            Op::SpreadArr { arr, src } => {
+                let arr = self.read_reg(arr)?;
+                let src = self.read_reg(src)?;
+                self.spread_array(arr, src)
+            }
+            Op::SpreadObj { obj, src } => {
+                let obj = self.read_reg(obj)?;
+                let src = self.read_reg(src)?;
+                self.spread_object(obj, src)
+            }
+            Op::Arg { src } => {
+                let value = self.read_reg(src)?;
+                self.arg_stack.push(value);
+                Ok(())
+            }
+            Op::SpreadArg { src } => {
+                let src = self.read_reg(src)?;
+                self.spread_args(src)
+            }
+            Op::ArgMark => {
+                self.marks.push(self.arg_stack.len());
+                Ok(())
+            }
+            Op::Call {
+                dst,
+                callee,
+                this_reg,
+                mode,
+            } => self.op_call(dst, callee, this_reg, mode),
+            Op::Return { src } => {
+                let value = self.read_reg(src)?;
+                self.do_return(value)
+            }
+            Op::Throw { src } => {
+                let value = self.read_reg(src)?;
+                self.exception = Some(value);
+                Err(Fail::Throw(value))
+            }
+            Op::Closure { dst, func } => {
+                let value = self.make_closure(func)?;
+                self.write_reg(dst, value)
+            }
+            Op::SetHome { func, home } => {
+                let func = self.read_reg(func)?;
+                let home = self.read_reg(home)?;
+                self.set_home(func, home)
+            }
+            Op::DefGetter { obj, key, src } => {
+                let obj = self.read_reg(obj)?;
+                let key = self.val_key(self.read_reg(key)?)?;
+                let src = self.read_reg(src)?;
+                self.def_accessor(obj, &key, Some(src), None, true)
+            }
+            Op::DefSetter { obj, key, src } => {
+                let obj = self.read_reg(obj)?;
+                let key = self.val_key(self.read_reg(key)?)?;
+                let src = self.read_reg(src)?;
+                self.def_accessor(obj, &key, None, Some(src), true)
+            }
+            Op::Try {
+                catch_pc,
+                finally_pc,
+                end_pc,
+            } => self.op_try(catch_pc, finally_pc, end_pc),
+            Op::TryEnd => self.op_try_end(),
+            Op::FinallyEnd => self.op_finally_end(),
+            Op::ForIn { dst, obj } => {
+                let obj = self.read_reg(obj)?;
+                let iter = self.for_in(obj)?;
+                self.write_reg(dst, iter)
+            }
+            Op::ForInNext { dst, iter, done_pc } => self.for_in_next(dst, iter, done_pc),
+            Op::GetIterator { dst, src } => {
+                let src = self.read_reg(src)?;
+                let iter = self.get_iterator(src)?;
+                self.write_reg(dst, iter)
+            }
+            Op::IterStep { dst, iter, done_pc } => self.iter_step_op(dst, iter, done_pc),
+            Op::IterClose { iter } => {
+                let iter = self.read_reg(iter)?;
+                self.iter_close(iter)
+            }
+            Op::SuperCall { dst } => self.super_call(dst),
+            Op::GetSuper { dst, key } => {
+                let key = self.val_key(self.read_reg(key)?)?;
+                let value = self.get_super(key)?;
+                self.write_reg(dst, value)
+            }
+            Op::SetSuper { key, src } => {
+                let key = self.val_key(self.read_reg(key)?)?;
+                let value = self.read_reg(src)?;
+                self.set_super(key, value)
+            }
+            Op::EnterEnv => self.enter_env(false, None),
+            Op::LeaveEnv => self.leave_env(),
+            Op::EnterWith { obj } => {
+                let obj = self.read_reg(obj)?;
+                self.enter_env(true, obj.cell)
+            }
+            Op::RegExp {
+                dst,
+                pattern,
+                flags,
+            } => {
+                let pattern = self.const_str(pattern)?;
+                let flags = self.const_str(flags)?;
+                let value = self.new_regexp(&pattern, &flags)?;
+                self.write_reg(dst, value)
+            }
+            Op::RestObj { dst, src, names } => {
+                let src = self.read_reg(src)?;
+                let names = self.const_str(names)?;
+                let value = self.rest_object(src, &names)?;
+                self.write_reg(dst, value)
+            }
+            Op::Debugger => {
+                self.debugger_hits = self.debugger_hits.saturating_add(1);
+                Ok(())
+            }
+        }
+    }
+}

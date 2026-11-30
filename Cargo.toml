@@ -25,6 +25,11 @@ members = [
     "crates/ae-html",
     "crates/ae-xml",
     "crates/ae-xslt",
+    "crates/ae-js-syntax",
+    "crates/ae-js-bytecode",
+    "crates/ae-jit-masm",
+    "crates/ae-regex",
+    "crates/ae-js-vm",
     "xtask",
 ]
 
@@ -60,6 +65,12 @@ ae-testing = { path = "crates/ae-testing" }
 ae-html = { path = "crates/ae-html" }
 ae-xml = { path = "crates/ae-xml" }
 ae-xslt = { path = "crates/ae-xslt" }
+ae-js-syntax = { path = "crates/ae-js-syntax" }
+ae-js-bytecode = { path = "crates/ae-js-bytecode" }
+ae-jit-masm = { path = "crates/ae-jit-masm" }
+ae-regex = { path = "crates/ae-regex" }
+ae-js-vm = { path = "crates/ae-js-vm" }
+unicode-ident = "=1.0.27"
 encoding_rs = "0.8.44"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = "1.16.0"

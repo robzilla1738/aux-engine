@@ -1,0 +1,892 @@
+//! Evaluation of names, objects, calls, and the abstract operations the opcodes use.
+//!
+//! Spec: ECMA-262 §7.1 (ToPrimitive, ToBoolean, ToNumber, ToString, ToObject),
+//! §7.2.15–§7.2.16 (equality), §7.3 (object operations), §9.1 (environments),
+//! §10.2 (function objects), §13.5–§13.15 (expressions), §14.7 (iteration),
+//! §22.2 (RegExp), §25.5 (JSON).
+
+use ae_gc::Gc;
+use ae_js_bytecode::{
+    WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_NULLISH, WHEN_TRUTHY, WHEN_UNDEF,
+};
+use ae_regex::RegExp;
+
+use crate::cell::{
+    JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_BOOL, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER,
+    KIND_ORDINARY, KIND_REGEXP, KIND_STRING,
+};
+use crate::native::SYM_TO_PRIMITIVE;
+use crate::value::{self, TAG_FALSE, TAG_NULL, TAG_SYMBOL, TAG_TRUE, TAG_UNDEF, TAG_UNINIT};
+
+use super::exec_run::{fail_gc, numeric_text};
+use super::{
+    CallMode, Fail, Hint, Interp, Meta, PKey, Pending, Phase, TryView, Val, VmError, host,
+};
+
+mod exec_ops;
+
+impl<'gc> Interp<'gc> {
+    pub(crate) fn fail_to_vm(&mut self, fail: Fail<'gc>) -> VmError {
+        match fail {
+            Fail::Host(message) => VmError::Host(message),
+            Fail::Throw(value) => match self.exception_parts(value) {
+                Ok((name, message)) => VmError::Exception { name, message },
+                Err(Fail::Host(message)) => VmError::Host(message),
+                Err(Fail::Throw(_)) => {
+                    VmError::Host("exception while reading an exception".to_owned())
+                }
+            },
+        }
+    }
+
+    fn exception_parts(&mut self, value: Val<'gc>) -> Result<(String, String), Fail<'gc>> {
+        if !self.is_object(value)? {
+            return Ok(("Error".to_owned(), self.display(value)?));
+        }
+        let name = self.get_str(value, "name")?;
+        let name = if self.is_undefined(name) {
+            "Error".to_owned()
+        } else {
+            self.to_string(name)?
+        };
+        let message = self.get_str(value, "message")?;
+        let message = if self.is_undefined(message) {
+            String::new()
+        } else {
+            self.to_string(message)?
+        };
+        Ok((name, message))
+    }
+
+    pub(crate) fn type_name(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
+        if self.is_callable(val)? {
+            return Ok("function".to_owned());
+        }
+        if self.primitive_string(val)?.is_some() {
+            return Ok("string".to_owned());
+        }
+        if self.is_null(val) || self.is_object(val)? {
+            return Ok("object".to_owned());
+        }
+        Ok(value::immediate_typeof(val.bits).to_owned())
+    }
+
+    pub(crate) fn display(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
+        if self.symbol_id(val).is_some() {
+            let id = value::payload(val.bits);
+            let desc = self
+                .symbols
+                .get(value::u32_as_usize(id))
+                .and_then(|slot| slot.clone());
+            return Ok(match desc {
+                Some(text) => format!("Symbol({text})"),
+                None => format!("Symbol({id})"),
+            });
+        }
+        if let Some(text) = self.primitive_string(val)? {
+            return Ok(text);
+        }
+        if val.cell.is_none() {
+            return Ok(value::display_immediate(val.bits).unwrap_or_else(|| "undefined".to_owned()));
+        }
+        self.to_string(val)
+    }
+
+    pub(crate) fn type_error(&mut self, message: &str) -> Fail<'gc> {
+        self.error_fail(self.type_error_proto, "TypeError", message)
+    }
+
+    pub(crate) fn reference_error(&mut self, message: &str) -> Fail<'gc> {
+        self.error_fail(self.reference_error_proto, "ReferenceError", message)
+    }
+
+    pub(crate) fn syntax_error(&mut self, message: &str) -> Fail<'gc> {
+        self.error_fail(self.syntax_error_proto, "SyntaxError", message)
+    }
+
+    pub(crate) fn range_error(&mut self, message: &str) -> Fail<'gc> {
+        self.error_fail(self.range_error_proto, "RangeError", message)
+    }
+
+    pub(crate) fn uri_error(&mut self, message: &str) -> Fail<'gc> {
+        self.error_fail(self.uri_error_proto, "URIError", message)
+    }
+
+    fn error_fail(&mut self, proto: Gc<'gc, JsCell>, name: &str, message: &str) -> Fail<'gc> {
+        match self.make_error(proto, name, message) {
+            Ok(value) => Fail::Throw(value),
+            Err(fail) => fail,
+        }
+    }
+
+    pub(crate) fn make_error(
+        &mut self,
+        proto: Gc<'gc, JsCell>,
+        name: &str,
+        message: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let err = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ERROR);
+            cell.proto = token.field(proto);
+            name.clone_into(&mut cell.name);
+            message.clone_into(&mut cell.text);
+            cell
+        })?;
+        let name_val = self.new_string(name)?;
+        let message_val = self.new_string(message)?;
+        self.def_val(
+            err,
+            &PKey::Str("name".to_owned()),
+            name_val,
+            true,
+            false,
+            true,
+        )?;
+        self.def_val(
+            err,
+            &PKey::Str("message".to_owned()),
+            message_val,
+            true,
+            false,
+            true,
+        )?;
+        Ok(Val::from_cell(err))
+    }
+
+    fn strict_fail(&mut self, strict: bool, message: &str) -> Result<(), Fail<'gc>> {
+        if strict {
+            Err(self.type_error(message))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn is_nullish(&self, val: Val<'gc>) -> bool {
+        self.is_undefined(val) || self.is_null(val)
+    }
+
+    pub(crate) fn is_undefined(&self, val: Val<'gc>) -> bool {
+        val.cell.is_none() && matches!(value::tag_of(val.bits), Some(TAG_UNDEF | TAG_UNINIT))
+    }
+
+    pub(crate) fn is_null(&self, val: Val<'gc>) -> bool {
+        val.cell.is_none() && value::tag_of(val.bits) == Some(TAG_NULL)
+    }
+
+    pub(crate) fn as_number(&self, val: Val<'gc>) -> Option<f64> {
+        if val.cell.is_some() {
+            None
+        } else {
+            value::as_f64(val.bits)
+        }
+    }
+
+    fn as_bool(&self, val: Val<'gc>) -> Option<bool> {
+        if val.cell.is_some() {
+            return None;
+        }
+        match value::tag_of(val.bits) {
+            Some(TAG_TRUE) => Some(true),
+            Some(TAG_FALSE) => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn symbol_id(&self, val: Val<'gc>) -> Option<u32> {
+        if val.cell.is_some() || value::tag_of(val.bits) != Some(TAG_SYMBOL) {
+            None
+        } else {
+            Some(value::payload(val.bits))
+        }
+    }
+
+    pub(crate) fn symbol_key(&self, id: u32) -> Option<String> {
+        self.symbol_registry
+            .iter()
+            .find(|(_, sym)| *sym == id)
+            .map(|(key, _)| key.clone())
+    }
+
+    pub(crate) fn new_symbol(&mut self, desc: Option<String>) -> Val<'gc> {
+        let Ok(id) = u32::try_from(self.symbols.len()) else {
+            return Val::symbol(u32::MAX);
+        };
+        self.symbols.push(desc);
+        Val::symbol(id)
+    }
+
+    pub(crate) fn symbol_for(&mut self, key: &str) -> Val<'gc> {
+        if let Some((_, id)) = self.symbol_registry.iter().find(|(name, _)| name == key) {
+            return Val::symbol(*id);
+        }
+        let value = self.new_symbol(Some(key.to_owned()));
+        if let Some(id) = self.symbol_id(value) {
+            self.symbol_registry.push((key.to_owned(), id));
+        }
+        value
+    }
+
+    pub(crate) fn random(&mut self) -> f64 {
+        let mut state = self.prng;
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        if state == 0 {
+            state = 0xA5A5_5A5A_0123_4567;
+        }
+        self.prng = state;
+        let bits = 0x3ff0_0000_0000_0000 | (state >> 12) & 0x000f_ffff_ffff_ffff;
+        f64::from_bits(bits) - 1.0
+    }
+
+    pub(crate) fn is_object(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(false);
+        };
+        let kind = self.kind(cell)?;
+        let (derived, extensible) = self.flags(cell)?;
+        Ok(!matches!(
+            (kind, derived, extensible),
+            (KIND_STRING, false, false)
+        ))
+    }
+
+    pub(crate) fn is_callable(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(false);
+        };
+        Ok(self.kind(cell)? == KIND_FUNCTION)
+    }
+
+    pub(crate) fn is_array(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(false);
+        };
+        let kind = self.kind(cell)?;
+        Ok(kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+    }
+
+    pub(crate) fn is_regexp(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(false);
+        };
+        Ok(self.kind(cell)? == KIND_REGEXP)
+    }
+
+    pub(crate) fn is_string(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(false);
+        };
+        let (kind, derived) = {
+            let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+            (cell_ref.kind, cell_ref.derived)
+        };
+        Ok(kind == KIND_STRING && !derived)
+    }
+
+    fn primitive_string(&self, val: Val<'gc>) -> Result<Option<String>, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(None);
+        };
+        let snap = {
+            let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+            if cell_ref.kind == KIND_STRING && !cell_ref.derived && !cell_ref.extensible {
+                Some(cell_ref.text.clone())
+            } else {
+                None
+            }
+        };
+        Ok(snap)
+    }
+
+    pub(crate) fn string_text(&self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Err(host("not a string"));
+        };
+        let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+        if cell_ref.kind == KIND_STRING {
+            Ok(cell_ref.text.clone())
+        } else {
+            Err(host("not a string"))
+        }
+    }
+
+    pub(crate) fn string_of(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
+        if val
+            .cell
+            .is_some_and(|cell| self.kind(cell).is_ok_and(|kind| kind == KIND_STRING))
+        {
+            return self.string_text(val);
+        }
+        self.to_string(val)
+    }
+
+    pub(crate) fn number_of(&mut self, val: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        if let Some(number) = self.as_number(val) {
+            return Ok(number);
+        }
+        if let Some(cell) = val.cell {
+            let snap = {
+                let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+                (cell_ref.kind == KIND_NUMBER).then_some(cell_ref.number)
+            };
+            if let Some(number) = snap {
+                return Ok(number);
+            }
+        }
+        Err(self.type_error("Number method called on an incompatible receiver"))
+    }
+
+    pub(crate) fn bool_of(&mut self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if let Some(bit) = self.as_bool(val) {
+            return Ok(bit);
+        }
+        if let Some(cell) = val.cell {
+            let snap = {
+                let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+                (cell_ref.kind == KIND_BOOL).then_some(cell_ref.number != 0.0)
+            };
+            if let Some(bit) = snap {
+                return Ok(bit);
+            }
+        }
+        Err(self.type_error("Boolean method called on an incompatible receiver"))
+    }
+
+    // These `To*` operations allocate and throw, so the receiver is `&mut`.
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_boolean(&mut self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if self.is_object(val)? {
+            return Ok(true);
+        }
+        if let Some(text) = self.primitive_string(val)? {
+            return Ok(!text.is_empty());
+        }
+        Ok(value::immediate_truthy(val.bits))
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_number(&mut self, val: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        if let Some(number) = self.as_number(val) {
+            return Ok(number);
+        }
+        if self.is_undefined(val) {
+            return Ok(f64::NAN);
+        }
+        if self.is_null(val) {
+            return Ok(0.0);
+        }
+        if let Some(bit) = self.as_bool(val) {
+            return Ok(if bit { 1.0 } else { 0.0 });
+        }
+        if self.symbol_id(val).is_some() {
+            return Err(self.type_error("Cannot convert a Symbol value to a number"));
+        }
+        if let Some(text) = self.primitive_string(val)? {
+            return Ok(numeric_text(&text));
+        }
+        if self.is_object(val)? {
+            let prim = self.to_primitive(val, Hint::Number)?;
+            return self.to_number(prim);
+        }
+        Ok(f64::NAN)
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_integer(&mut self, val: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        let number = self.to_number(val)?;
+        if number.is_nan() {
+            Ok(0.0)
+        } else if number == 0.0 || !number.is_finite() {
+            Ok(number)
+        } else {
+            Ok(number.trunc())
+        }
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_string(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
+        if self.symbol_id(val).is_some() {
+            return Err(self.type_error("Cannot convert a Symbol value to a string"));
+        }
+        if let Some(text) = self.primitive_string(val)? {
+            return Ok(text);
+        }
+        if let Some(number) = self.as_number(val) {
+            return Ok(value::display_number(number));
+        }
+        if self.is_undefined(val) {
+            return Ok("undefined".to_owned());
+        }
+        if self.is_null(val) {
+            return Ok("null".to_owned());
+        }
+        if let Some(bit) = self.as_bool(val) {
+            return Ok(if bit {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            });
+        }
+        if self.is_object(val)? {
+            let prim = self.to_primitive(val, Hint::String)?;
+            if self.is_object(prim)? {
+                return Err(self.type_error("Cannot convert object to primitive"));
+            }
+            return self.to_string(prim);
+        }
+        Ok("undefined".to_owned())
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_object(&mut self, val: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(val) {
+            return Err(self.type_error("Cannot convert undefined or null to object"));
+        }
+        if self.is_object(val)? {
+            return Ok(val);
+        }
+        if let Some(text) = self.primitive_string(val)? {
+            return self.new_string_box(&text);
+        }
+        if let Some(number) = self.as_number(val) {
+            return self.new_number_box(number);
+        }
+        if let Some(bit) = self.as_bool(val) {
+            return self.new_bool_box(bit);
+        }
+        Err(self.type_error("Cannot convert value to object"))
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_property_key(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
+        if let Some(id) = self.symbol_id(val) {
+            return Ok(format!("\0{id}"));
+        }
+        let prim = if self.is_object(val)? {
+            self.to_primitive(val, Hint::String)?
+        } else {
+            val
+        };
+        self.to_string(prim)
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn to_primitive(&mut self, val: Val<'gc>, hint: Hint) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(val)? {
+            return Ok(val);
+        }
+        let exotic = self.get(val, PKey::Sym(SYM_TO_PRIMITIVE), val)?;
+        if !self.is_undefined(exotic) {
+            if !self.is_callable(exotic)? {
+                return Err(self.type_error("@@toPrimitive is not a function"));
+            }
+            let hint_text = match hint {
+                Hint::String => "string",
+                Hint::Number => "number",
+                Hint::Default => "default",
+            };
+            let hint_val = self.new_string(hint_text)?;
+            let result = self.call_value(exotic, val, &[hint_val], CallMode::Call)?;
+            if self.is_object(result)? {
+                return Err(self.type_error("@@toPrimitive returned an object"));
+            }
+            return Ok(result);
+        }
+        let order: [&str; 2] = match hint {
+            Hint::String => ["toString", "valueOf"],
+            Hint::Number | Hint::Default => ["valueOf", "toString"],
+        };
+        for name in order {
+            let method = self.get_str(val, name)?;
+            if !self.is_callable(method)? {
+                continue;
+            }
+            let result = self.call_value(method, val, &[], CallMode::Call)?;
+            if !self.is_object(result)? {
+                return Ok(result);
+            }
+        }
+        Err(self.type_error("Cannot convert object to primitive"))
+    }
+
+    pub(crate) fn strict_eq(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if let (Some(a), Some(b)) = (self.as_number(left), self.as_number(right)) {
+            return Ok(value::number_strict_eq(a, b));
+        }
+        if let (Some(a), Some(b)) = (self.primitive_string(left)?, self.primitive_string(right)?) {
+            return Ok(a == b);
+        }
+        if let (Some(a), Some(b)) = (self.symbol_id(left), self.symbol_id(right)) {
+            return Ok(a == b);
+        }
+        if let (Some(a), Some(b)) = (self.as_bool(left), self.as_bool(right)) {
+            return Ok(a == b);
+        }
+        if self.is_undefined(left) && self.is_undefined(right)
+            || self.is_null(left) && self.is_null(right)
+        {
+            return Ok(true);
+        }
+        if let (Some(a), Some(b)) = (left.cell, right.cell) {
+            if self.is_object(left)? && self.is_object(right)? {
+                return Ok(a.compressed().raw() == b.compressed().raw());
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn same_value_zero(
+        &mut self,
+        left: Val<'gc>,
+        right: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        if let (Some(a), Some(b)) = (self.as_number(left), self.as_number(right)) {
+            return Ok(a.is_nan() && b.is_nan() || value::number_strict_eq(a, b));
+        }
+        self.strict_eq(left, right)
+    }
+
+    fn loose_eq(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if self.strict_eq(left, right)? {
+            return Ok(true);
+        }
+        if self.is_nullish(left) && self.is_nullish(right) {
+            return Ok(true);
+        }
+        if let Some(number) = self.as_number(left) {
+            if self.primitive_string(right)?.is_some() {
+                let other = self.to_number(right)?;
+                return Ok(value::number_strict_eq(number, other));
+            }
+            if self.as_bool(right).is_some() {
+                let other = self.to_number(right)?;
+                return self.loose_eq(left, Val::number(other));
+            }
+            if self.is_object(right)? {
+                let prim = self.to_primitive(right, Hint::Default)?;
+                return self.loose_eq(left, prim);
+            }
+        }
+        if let Some(number) = self.as_number(right) {
+            if self.primitive_string(left)?.is_some() {
+                let other = self.to_number(left)?;
+                return Ok(value::number_strict_eq(other, number));
+            }
+            if self.as_bool(left).is_some() {
+                let other = self.to_number(left)?;
+                return self.loose_eq(Val::number(other), right);
+            }
+            if self.is_object(left)? {
+                let prim = self.to_primitive(left, Hint::Default)?;
+                return self.loose_eq(prim, right);
+            }
+        }
+        if self.as_bool(left).is_some() {
+            let other = self.to_number(left)?;
+            return self.loose_eq(Val::number(other), right);
+        }
+        if self.as_bool(right).is_some() {
+            let other = self.to_number(right)?;
+            return self.loose_eq(left, Val::number(other));
+        }
+        let left_object = self.is_object(left)?;
+        let right_string = self.primitive_string(right)?.is_some();
+        let right_symbol = self.symbol_id(right).is_some();
+        if left_object && (right_string || right_symbol) {
+            let prim = self.to_primitive(left, Hint::Default)?;
+            return self.loose_eq(prim, right);
+        }
+        let right_object = self.is_object(right)?;
+        let left_string = self.primitive_string(left)?.is_some();
+        let left_symbol = self.symbol_id(left).is_some();
+        if right_object && (left_string || left_symbol) {
+            let prim = self.to_primitive(right, Hint::Default)?;
+            return self.loose_eq(left, prim);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn new_object(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        self.alloc_ordinary(self.object_proto)
+    }
+
+    pub(crate) fn new_array(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self.array_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ARRAY);
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn new_string(&mut self, text: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self.string_proto;
+        let owned = text.to_owned();
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_STRING);
+            cell.extensible = false;
+            cell.text = owned;
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn new_string_box(&mut self, text: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self.string_proto;
+        let owned = text.to_owned();
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_STRING);
+            cell.derived = true;
+            cell.text = owned;
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn new_number_box(&mut self, number: f64) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self.number_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_NUMBER);
+            cell.derived = true;
+            cell.number = number;
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn new_bool_box(&mut self, bit: bool) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self.boolean_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_BOOL);
+            cell.derived = true;
+            cell.number = if bit { 1.0 } else { 0.0 };
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    pub(crate) fn new_regexp(&mut self, pattern: &str, flags: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Err(err) = RegExp::compile(pattern, flags) {
+            return Err(self.syntax_error(&err.to_string()));
+        }
+        let proto = self.regexp_proto;
+        let pattern = pattern.to_owned();
+        let flags = flags.to_owned();
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_REGEXP);
+            cell.proto = token.field(proto);
+            cell.text = pattern;
+            cell.flags = flags;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    fn alloc_ordinary(&mut self, proto: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ORDINARY);
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    fn alloc_with(
+        &mut self,
+        construct: impl FnOnce(&ae_gc::GcBarrierToken<'gc>) -> JsCell,
+    ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        self.scope.alloc_with(construct).map_err(fail_gc)
+    }
+
+    fn kind(&self, cell: Gc<'gc, JsCell>) -> Result<u8, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.kind)
+    }
+
+    fn flags(&self, cell: Gc<'gc, JsCell>) -> Result<(bool, bool), Fail<'gc>> {
+        let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+        Ok((cell_ref.derived, cell_ref.extensible))
+    }
+
+    fn proto_of(&self, cell: Gc<'gc, JsCell>) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        self.scope
+            .read_field(cell, |object| &object.proto)
+            .map_err(fail_gc)
+    }
+
+    fn read_edge(
+        &self,
+        owner: Gc<'gc, JsCell>,
+        imm: u64,
+        raw: u32,
+        selector: impl for<'a> Fn(&'a JsCell) -> &'a ae_gc::GcField<JsCell>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if raw == 0 {
+            return Ok(Val::bits(imm));
+        }
+        match self.scope.read_field(owner, selector).map_err(fail_gc)? {
+            Some(cell) => Ok(Val::from_cell(cell)),
+            None => Ok(Val::bits(imm)),
+        }
+    }
+
+    pub(super) fn meta(&self, id: u32) -> Result<Meta, Fail<'gc>> {
+        let func = self
+            .program
+            .functions
+            .get(value::u32_as_usize(id))
+            .ok_or_else(|| host("bad function"))?;
+        Ok(Meta {
+            name: func.name.clone().unwrap_or_default(),
+            length: func.length,
+            registers: func.registers,
+            strict: func.strict,
+            arrow: func.arrow,
+            derived: func.derived,
+            construct: func.construct,
+            field_inits: func.field_inits.clone(),
+        })
+    }
+
+    pub(crate) fn fetch(&mut self) -> Result<Option<ae_js_bytecode::Op>, Fail<'gc>> {
+        let (func, pc) = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            (frame.func, frame.pc)
+        };
+        let op = self
+            .program
+            .functions
+            .get(value::u32_as_usize(func))
+            .and_then(|item| item.ops.get(pc))
+            .cloned();
+        if op.is_some() {
+            self.frames.last_mut().ok_or_else(|| host("no frame"))?.pc = pc.saturating_add(1);
+        }
+        Ok(op)
+    }
+
+    pub(crate) fn read_reg(&self, reg: u32) -> Result<Val<'gc>, Fail<'gc>> {
+        let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+        frame
+            .regs
+            .get(value::u32_as_usize(reg))
+            .copied()
+            .ok_or_else(|| host("bad register"))
+    }
+
+    pub(crate) fn write_reg(&mut self, reg: u32, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        let slot = frame
+            .regs
+            .get_mut(value::u32_as_usize(reg))
+            .ok_or_else(|| host("bad register"))?;
+        *slot = value;
+        Ok(())
+    }
+
+    pub(crate) fn const_str(&self, idx: u32) -> Result<String, Fail<'gc>> {
+        match self.program.constants.get(value::u32_as_usize(idx)) {
+            Some(ae_js_bytecode::Constant::String(text)) => Ok(text.clone()),
+            _ => Err(host("bad string constant")),
+        }
+    }
+
+    pub(crate) fn frame_strict(&self) -> bool {
+        self.frames.last().is_some_and(|frame| frame.strict)
+    }
+
+    pub(crate) fn current_this(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+        if frame.this_uninit {
+            return Err(self.reference_error("Must call super constructor before accessing 'this'"));
+        }
+        Ok(Val {
+            bits: frame.this_bits,
+            cell: frame.this_cell,
+        })
+    }
+
+    pub(crate) fn frame_new_target(&self) -> Result<Val<'gc>, Fail<'gc>> {
+        Ok(self
+            .frames
+            .last()
+            .ok_or_else(|| host("no frame"))?
+            .new_target)
+    }
+
+    pub(crate) fn frame_args(&self) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+        Ok(self
+            .frames
+            .last()
+            .ok_or_else(|| host("no frame"))?
+            .args
+            .clone())
+    }
+
+    pub(crate) fn jump(&mut self, pc: u32) -> Result<(), Fail<'gc>> {
+        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        frame.pc = usize::try_from(pc).unwrap_or(usize::MAX);
+        Ok(())
+    }
+
+    pub(super) fn try_info(&self, index: usize) -> Result<TryView, Fail<'gc>> {
+        let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+        let rec = frame.tries.get(index).ok_or_else(|| host("bad try"))?;
+        Ok(TryView {
+            catch_pc: rec.catch_pc,
+            finally_pc: rec.finally_pc,
+            end_pc: rec.end_pc,
+            env_len: rec.env_len,
+            phase: rec.phase,
+        })
+    }
+
+    pub(super) fn set_phase(&mut self, index: usize, phase: Phase) -> Result<(), Fail<'gc>> {
+        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        frame
+            .tries
+            .get_mut(index)
+            .ok_or_else(|| host("bad try"))?
+            .phase = phase;
+        Ok(())
+    }
+
+    pub(super) fn set_pending(&mut self, pending: Pending<'gc>) -> Result<(), Fail<'gc>> {
+        self.frames
+            .last_mut()
+            .ok_or_else(|| host("no frame"))?
+            .pending = pending;
+        Ok(())
+    }
+
+    pub(crate) fn restore_env(&mut self, len: usize) -> Result<(), Fail<'gc>> {
+        let floor = self
+            .frames
+            .last()
+            .map(|frame| frame.entry_envs)
+            .unwrap_or(0);
+        let len = len.max(floor);
+        if len > self.envs.len() {
+            return Err(host("environment length is ahead of the stack"));
+        }
+        self.envs.truncate(len);
+        Ok(())
+    }
+
+    pub(crate) fn when(&mut self, value: Val<'gc>, when: u8) -> Result<bool, Fail<'gc>> {
+        Ok(match when {
+            WHEN_FALSY => !self.to_boolean(value)?,
+            WHEN_TRUTHY => self.to_boolean(value)?,
+            WHEN_NULLISH => self.is_nullish(value),
+            WHEN_NOT_NULLISH => !self.is_nullish(value),
+            WHEN_UNDEF => self.is_undefined(value),
+            WHEN_DEF => !self.is_undefined(value),
+            _ => false,
+        })
+    }
+}

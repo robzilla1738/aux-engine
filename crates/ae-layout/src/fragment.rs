@@ -1,0 +1,114 @@
+#![forbid(unsafe_code)]
+
+//! Immutable fragments in the root border-box coordinate space.
+//!
+//! Spec: CSS Display 3 §2 (box tree) and CSS 2.2 §9.4 (normal flow).
+
+use crate::exclusion::FloatSide;
+
+/// A border box in CSS pixels. `y` grows downward.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicalRect {
+    /// Left edge.
+    pub x: f64,
+    /// Top edge.
+    pub y: f64,
+    /// Border-box width.
+    pub width: f64,
+    /// Border-box height.
+    pub height: f64,
+}
+
+impl PhysicalRect {
+    pub(crate) fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// One shaped glyph in the same coordinate space as its fragment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionedGlyph {
+    /// Font glyph id, or `u32::MAX` when the font had no cmap entry.
+    pub glyph_id: u32,
+    /// UTF-8 byte index in the shaped string.
+    pub cluster: u32,
+    /// Ink origin on the baseline.
+    pub x: f64,
+    /// Baseline, `y` down.
+    pub y: f64,
+    /// Horizontal advance in CSS pixels.
+    pub advance: f64,
+    /// The cluster was kept even though the font does not cover it.
+    pub missing: bool,
+}
+
+/// What a fragment generated.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FragmentKind {
+    /// A block container's border box.
+    Block,
+    /// Anonymous block wrapped around inline content (CSS 2.2 §9.2.1.1).
+    AnonymousBlock,
+    /// A float's border box. The exclusion uses the unshifted margin box.
+    Float {
+        /// Which side the float was placed on.
+        side: FloatSide,
+    },
+    /// A line box, shortened by floats.
+    Line,
+    /// Glyphs for one text run on a line.
+    Text,
+    /// An atomic inline-block.
+    InlineBlock,
+}
+
+/// One box, line, or text run. Children are in the same coordinate space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fragment {
+    /// Box kind.
+    pub kind: FragmentKind,
+    /// Border box, or the line/text ink box.
+    pub rect: PhysicalRect,
+    /// Descendants.
+    pub children: Vec<Fragment>,
+    /// Glyphs for [`FragmentKind::Text`]. Empty otherwise.
+    pub glyphs: Vec<PositionedGlyph>,
+}
+
+impl Fragment {
+    pub(crate) fn new(kind: FragmentKind, rect: PhysicalRect) -> Self {
+        Self {
+            kind,
+            rect,
+            children: Vec::new(),
+            glyphs: Vec::new(),
+        }
+    }
+}
+
+/// The root fragment of one layout fragment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FragmentTree {
+    /// Root border box. Its origin is `(0, 0)` before relative offsets.
+    pub root: Fragment,
+}
+
+pub(crate) fn translate(fragment: &mut Fragment, dx: f64, dy: f64) {
+    if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
+        return;
+    }
+    fragment.rect.x += dx;
+    fragment.rect.y += dy;
+    for glyph in &mut fragment.glyphs {
+        glyph.x += dx;
+        glyph.y += dy;
+    }
+    for child in &mut fragment.children {
+        translate(child, dx, dy);
+    }
+}

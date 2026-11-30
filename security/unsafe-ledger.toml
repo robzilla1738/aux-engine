@@ -34,6 +34,13 @@ justification = "Core runtime 32 GiB heap cage OS virtual-memory syscalls and st
 evidence = ["Kani compressed-pointer harnesses", "Verus SATB/cage invariant model", "comprehensive collector stress tests", "concurrent SATB pause tests", "adversarial overlapping-region and whole-object write-barrier regression tests"]
 
 [[crate]]
+name = "ae-text"
+tier = 1
+max_unsafe_blocks = 26
+justification = "Core Text and Core Foundation C ABI for macOS font enumeration only. Shaping, itemization, fallback, and line breaking stay in safe Rust. Every unsafe occurrence is a single FFI call or one of the two extern blocks, with a SAFETY proof."
+evidence = ["Core Text enumeration test on Apple", "builtin-font shaping test on every target", "SAFETY review"]
+
+[[crate]]
 name = "ae-gpu"
 tier = 1
 max_unsafe_blocks = 85

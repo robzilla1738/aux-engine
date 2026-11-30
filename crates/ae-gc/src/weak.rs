@@ -161,7 +161,7 @@ impl WeakTable {
 
 /// Identifier of a registered `FinalizationRegistry` instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FinalizationRegistryId(pub u32);
+pub struct FinalizationRegistryId(pub u64);
 
 /// Queued finalization notification ready to be delivered to the host event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +186,7 @@ struct FinalizationEntry {
 /// Out-of-cage `FinalizationRegistry` engine queuing held values when targets die.
 #[derive(Debug, Default)]
 pub(crate) struct FinalizationTable {
-    next_registry_id: u32,
+    next_registry_id: u64,
     entries: Vec<FinalizationEntry>,
     pending: Vec<FinalizationRecord>,
 }
@@ -202,7 +202,7 @@ impl FinalizationTable {
 
     pub(crate) fn create_registry(&mut self) -> FinalizationRegistryId {
         let id = FinalizationRegistryId(self.next_registry_id);
-        self.next_registry_id = self.next_registry_id.wrapping_add(1).max(1);
+        self.next_registry_id = self.next_registry_id.checked_add(1).unwrap_or(1);
         id
     }
 
@@ -308,7 +308,7 @@ impl FinalizationTable {
 
 /// Identifier of an ephemeron `WeakMap` table registered with [`crate::GcHeap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct EphemeronMapId(pub u32);
+pub struct EphemeronMapId(pub u64);
 
 #[derive(Debug, Clone, Copy)]
 struct EphemeronEntry {
@@ -320,7 +320,7 @@ struct EphemeronEntry {
 /// Out-of-cage Ephemeron `WeakMap` table solved via iterative fixpoint during Final Remark.
 #[derive(Debug, Default)]
 pub(crate) struct EphemeronTable {
-    next_map_id: u32,
+    next_map_id: u64,
     entries: Vec<EphemeronEntry>,
 }
 
@@ -334,7 +334,7 @@ impl EphemeronTable {
 
     pub(crate) fn create_map(&mut self) -> EphemeronMapId {
         let id = EphemeronMapId(self.next_map_id);
-        self.next_map_id = self.next_map_id.wrapping_add(1).max(1);
+        self.next_map_id = self.next_map_id.checked_add(1).unwrap_or(1);
         id
     }
 

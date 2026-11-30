@@ -36,12 +36,16 @@ impl<'a> Tracer<'a> {
         Self { out }
     }
 
-    /// Marks a raw [`CompressedPtr`] if non-null.
-    pub fn mark_compressed(&mut self, ptr: CompressedPtr) {
-        if !ptr.is_null() {
-            self.out.push(ptr);
-        }
-    }
+    /// Legacy compatibility hook for compressed integers. Raw compressed integers are **not**
+    /// object-reference capabilities and therefore intentionally contribute no edge.
+    ///
+    /// A 32-bit compressed address is forgeable and cannot prove provenance. Only inline
+    /// [`GcField<T>`] slots may create strong object edges; type-erased VM slots must use
+    /// `GcField<()>` rather than duplicating raw compressed integers.
+    #[deprecated(
+        note = "raw compressed integers are forgeable non-capabilities; use GcField<()> for type-erased edges"
+    )]
+    pub fn mark_compressed(&mut self, _ptr: CompressedPtr) {}
 
     /// Marks the target of an inline [`GcField<T>`] atomically.
     pub fn mark_field<T: ?Sized>(&mut self, field: &GcField<T>) {
@@ -79,10 +83,12 @@ impl<'a> PointerUpdater<'a> {
         self.forwarding.get(&ptr).copied().unwrap_or(ptr)
     }
 
-    /// Updates a mutable [`CompressedPtr`] in place if its target moved.
-    pub fn update_compressed(&self, ptr: &mut CompressedPtr) {
-        *ptr = self.forward(*ptr);
-    }
+    /// Legacy compatibility hook for compressed integers. Raw compressed integers are not
+    /// GC-reference capabilities, so moving collection intentionally does not rewrite them.
+    #[deprecated(
+        note = "raw compressed integers are forgeable non-capabilities; use GcField<()> for type-erased edges"
+    )]
+    pub fn update_compressed(&self, _ptr: &mut CompressedPtr) {}
 
     /// Updates an inline [`GcField<T>`] in place if its target moved.
     pub fn update_field<T: ?Sized>(&self, field: &mut GcField<T>) {
@@ -104,12 +110,16 @@ impl<'a> PointerUpdater<'a> {
 /// # Safety
 ///
 /// Implementations must visit **exactly every** GC-reference-bearing field in `trace` and update
-/// the same complete set in `update_pointers`. No reference may be hidden in padding, raw integer
-/// copies, side tables, or custom logic. Implementations must not mutate object state while tracing,
-/// must be deterministic for an unchanged object, and must not panic. Incorrect implementations can
-/// make reachable objects collectable or leave stale compressed forwarding addresses, so manual
-/// implementations are an explicit memory-safety proof obligation. Engine types should prefer
-/// generated/derived implementations when the binding generator exists.
+/// the same complete set in `update_pointers`. Every strong object edge must be represented by an
+/// inline [`GcField<T>`] (or `GcField<()>` for type-erased VM slots) constructed only through an
+/// unforgeable [`GcBarrierToken`]. Raw `CompressedPtr` integers, integer copies, side tables,
+/// padding, and atomic integer encodings are scalar data, never edge capabilities. Implementations
+/// must not move, replace, mutate, or bitwise-copy `GcField` slots outside collector-mediated
+/// barrier transactions; interior mutability does not grant an exception. They must not mutate
+/// object state while tracing, must be deterministic for an unchanged object, and must not panic.
+/// Incorrect implementations can make reachable objects collectable or leave stale forwarding
+/// addresses, so manual implementations are an explicit memory-safety proof obligation. The
+/// collector additionally rescans authoritative edge sets at safepoints as defense in depth.
 // SAFETY: implementors accept the complete-edge proof obligation documented above.
 pub unsafe trait Trace: 'static {
     /// Visits every outgoing GC reference held by `self`.
@@ -189,6 +199,37 @@ impl<T: ?Sized> fmt::Debug for Gc<'_, T> {
     }
 }
 
+/// Unforgeable lifetime-branded capability permitting construction of a GC-reference edge.
+///
+/// Tokens exist only inside collector-mediated allocation/mutation transactions. They cannot be
+/// constructed publicly or carried across a safepoint because `'gc` is invariant. This is what
+/// makes direct edge initialization and whole-object replacement part of an explicit barrier
+/// transaction rather than an uncontrolled interior-memory write.
+#[derive(Debug)]
+pub struct GcBarrierToken<'gc> {
+    _brand: PhantomData<fn(&'gc ()) -> &'gc ()>,
+}
+
+impl GcBarrierToken<'_> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            _brand: PhantomData,
+        }
+    }
+
+    /// Creates a direct typed edge to a live handle inside this transaction.
+    #[must_use]
+    pub fn field<T: ?Sized>(&self, gc: Gc<'_, T>) -> GcField<T> {
+        GcField::new(gc)
+    }
+
+    /// Creates a direct optional typed edge inside this transaction.
+    #[must_use]
+    pub fn field_option<T: ?Sized>(&self, gc: Option<Gc<'_, T>>) -> GcField<T> {
+        GcField::from_option(gc)
+    }
+}
+
 /// Inline GC pointer field stored inside heap objects.
 ///
 /// Uses an atomic 32-bit [`CompressedPtr`] slot (`AtomicU32`) so concurrent SATB marking
@@ -210,9 +251,16 @@ impl<T: ?Sized> GcField<T> {
         }
     }
 
+    pub(crate) const fn from_snapshot_compressed(ptr: CompressedPtr) -> Self {
+        Self {
+            raw: AtomicU32::new(ptr.raw()),
+            _marker: PhantomData,
+        }
+    }
+
     /// Creates a GC field initialized with a live [`Gc`] handle (for newly constructed objects).
     #[must_use]
-    pub const fn new(gc: Gc<'_, T>) -> Self {
+    pub(crate) const fn new(gc: Gc<'_, T>) -> Self {
         Self {
             raw: AtomicU32::new(gc.compressed().raw()),
             _marker: PhantomData,
@@ -221,7 +269,7 @@ impl<T: ?Sized> GcField<T> {
 
     /// Creates a GC field from an optional [`Gc`] handle.
     #[must_use]
-    pub const fn from_option(gc: Option<Gc<'_, T>>) -> Self {
+    pub(crate) const fn from_option(gc: Option<Gc<'_, T>>) -> Self {
         match gc {
             Some(handle) => Self::new(handle),
             None => Self::null(),
@@ -497,17 +545,6 @@ impl_leaf_trace!(
     ExternalHandle,
     NodeSlot,
 );
-
-// SAFETY: A CompressedPtr edge contributes exactly itself and no other object edges.
-unsafe impl Trace for CompressedPtr {
-    fn trace(&self, tracer: &mut Tracer<'_>) {
-        tracer.mark_compressed(*self);
-    }
-
-    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
-        updater.update_compressed(self);
-    }
-}
 
 /// GC cell wrapper that binds one typed DOM payload to a reusable `ae-dom` node slot.
 #[derive(Debug)]

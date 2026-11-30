@@ -16,11 +16,40 @@ use ae_base::NodeSlot;
 
 use crate::cage::{CompressedPtr, HeapCage, VerifiedCell};
 use crate::error::SnapshotError;
-use crate::rooting::Trace;
+use crate::rooting::{GcField, Trace};
 use crate::trusted_space::{TrustedSpace, TypeDescriptorId};
 
 const SNAPSHOT_MAGIC: [u8; 8] = *b"AEGCSNAP";
 const SNAPSHOT_VERSION: u32 = 3;
+
+/// Unforgeable decode-time edge constructor available only while restoring a snapshot cell.
+///
+/// Codecs use this type to reconstruct direct [`GcField<T>`] edges from the snapshot's stable
+/// compressed-offset edge encoding. It cannot be constructed outside snapshot restore, so ordinary
+/// mutator code cannot mint an edge from a guessed compressed integer. Restored object graphs are
+/// additionally validated for closure over live snapshot cells before the heap is returned.
+#[derive(Debug)]
+pub struct SnapshotEdgeBuilder {
+    _private: (),
+}
+
+impl SnapshotEdgeBuilder {
+    pub(crate) const fn new() -> Self {
+        Self { _private: () }
+    }
+
+    /// Reconstructs a direct typed GC field edge for this snapshot object.
+    #[must_use]
+    pub fn field<T: ?Sized>(&self, ptr: CompressedPtr) -> GcField<T> {
+        GcField::from_snapshot_compressed(ptr)
+    }
+
+    /// Reconstructs a direct optional typed GC field edge.
+    #[must_use]
+    pub fn field_option<T: ?Sized>(&self, ptr: CompressedPtr) -> GcField<T> {
+        self.field(ptr)
+    }
+}
 
 /// Explicit portable serialization contract for snapshot-capable GC objects.
 ///
@@ -40,6 +69,20 @@ pub trait SnapshotCodec: Trace + Sized {
     /// # Errors
     /// Returns [`SnapshotError::CodecError`] for malformed bytes, invalid lengths, or invalid values.
     fn decode_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError>;
+
+    /// Decodes with access to the unforgeable snapshot edge builder.
+    ///
+    /// Implementations containing direct `GcField` edges should override this method. The default
+    /// preserves compatibility for leaf/self-contained codecs.
+    ///
+    /// # Errors
+    /// Same contract as [`SnapshotCodec::decode_snapshot`].
+    fn decode_snapshot_with_edges(
+        bytes: &[u8],
+        _edges: &SnapshotEdgeBuilder,
+    ) -> Result<Self, SnapshotError> {
+        Self::decode_snapshot(bytes)
+    }
 }
 
 pub(crate) type SnapshotEncodeFn = fn(&HeapCage, CompressedPtr) -> Result<Vec<u8>, SnapshotError>;
@@ -62,7 +105,8 @@ fn decode_init_trampoline<T: SnapshotCodec>(
     ptr: CompressedPtr,
     bytes: &[u8],
 ) -> Result<(), SnapshotError> {
-    let value = T::decode_snapshot(bytes)?;
+    let edges = SnapshotEdgeBuilder::new();
+    let value = T::decode_snapshot_with_edges(bytes, &edges)?;
     cage.init_cell(ptr, value)
         .map_err(|err| SnapshotError::HeapError(err.to_string()))
 }

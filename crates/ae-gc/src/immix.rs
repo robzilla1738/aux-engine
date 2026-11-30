@@ -407,9 +407,14 @@ impl ImmixSpace {
         size: usize,
         align: usize,
     ) -> Result<ImmixAlloc, GcError> {
+        let Some(block_end) = block_cage_offset.checked_add(IMMIX_BLOCK_SIZE) else {
+            return Err(GcError::OutOfMemory {
+                requested_bytes: size,
+            });
+        };
         if !block_cage_offset.is_multiple_of(IMMIX_BLOCK_SIZE)
             || block_cage_offset < self.base_offset
-            || block_cage_offset + IMMIX_BLOCK_SIZE > self.limit_offset
+            || block_end > self.limit_offset
         {
             return Err(GcError::OutOfMemory {
                 requested_bytes: size,

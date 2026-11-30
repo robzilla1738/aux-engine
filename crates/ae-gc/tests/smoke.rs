@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ae_base::SlotAllocator;
-use ae_gc::cage::{CAGE_CHUNK_SIZE, CAGE_SIZE};
+use ae_gc::cage::{CAGE_CHUNK_SIZE, CAGE_SIZE, CompressedPtr};
 use ae_gc::{
-    DomNodeCell, ExternalTypeTag, Gc, GcConfig, GcError, GcField, GcHeap, InvariantViolation,
-    PointerUpdater, SnapshotError, SnapshotTypeRegistry, Trace, Tracer,
+    DomNodeCell, ExternalTypeTag, Gc, GcBarrierToken, GcConfig, GcError, GcField, GcHeap,
+    InvariantViolation, PointerUpdater, SnapshotError, SnapshotTypeRegistry, Trace, Tracer,
 };
 
 const EIGHT_GIB: usize = 8 * 1024 * 1024 * 1024;
@@ -33,9 +33,9 @@ impl Node {
         }
     }
 
-    fn with_child(value: u64, child: Option<Gc<'_, Node>>) -> Self {
+    fn with_child(value: u64, child: Option<Gc<'_, Node>>, edges: &GcBarrierToken<'_>) -> Self {
         Self {
-            child: GcField::from_option(child),
+            child: edges.field_option(child),
             value: AtomicU64::new(value),
         }
     }
@@ -59,9 +59,13 @@ struct LocalNode {
 }
 
 impl LocalNode {
-    fn with_child(value: u64, child: Option<Gc<'_, LocalNode>>) -> Self {
+    fn with_child(
+        value: u64,
+        child: Option<Gc<'_, LocalNode>>,
+        edges: &GcBarrierToken<'_>,
+    ) -> Self {
         Self {
-            child: GcField::from_option(child),
+            child: edges.field_option(child),
             value: RefCell::new(value),
         }
     }
@@ -92,10 +96,10 @@ impl MediumNode {
         }
     }
 
-    fn with_child(fill: u64, child: Gc<'_, Node>) -> Self {
+    fn with_child(fill: u64, child: Gc<'_, Node>, edges: &GcBarrierToken<'_>) -> Self {
         Self {
             padding: [fill; 639],
-            child: GcField::new(child),
+            child: edges.field(child),
         }
     }
 }
@@ -141,6 +145,25 @@ impl Drop for DropCounter {
 
 // SAFETY: host-owned Arc counter is not a GC object edge.
 unsafe impl Trace for DropCounter {
+    fn trace(&self, _tracer: &mut Tracer<'_>) {}
+
+    fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
+}
+
+struct PanicDropCounter {
+    drops: Arc<AtomicU64>,
+}
+
+#[allow(clippy::panic)]
+impl Drop for PanicDropCounter {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::AcqRel);
+        panic!("intentional destructor panic for exactly-once regression");
+    }
+}
+
+// SAFETY: host-owned Arc counter is not a GC object edge.
+unsafe impl Trace for PanicDropCounter {
     fn trace(&self, _tracer: &mut Tracer<'_>) {}
 
     fn update_pointers(&mut self, _updater: &mut PointerUpdater<'_>) {}
@@ -211,6 +234,106 @@ impl ae_gc::snapshot::SnapshotCodec for SnapshotPod {
                 .map_err(|_| SnapshotError::CodecError("invalid gamma".to_owned()))?,
         );
         Ok(Self { alpha, beta, gamma })
+    }
+}
+
+#[derive(Debug)]
+struct SnapshotGcFieldOwner {
+    child: GcField<SnapshotPod>,
+    _padding: [u64; 520],
+}
+
+// SAFETY: owner traces and updates exactly its one inline GcField edge; padding is scalar.
+unsafe impl Trace for SnapshotGcFieldOwner {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        tracer.mark_field(&self.child);
+    }
+
+    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+        updater.update_field(&mut self.child);
+    }
+}
+
+impl ae_gc::snapshot::SnapshotCodec for SnapshotGcFieldOwner {
+    fn encode_snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
+        Ok(self.child.raw().raw().to_le_bytes().to_vec())
+    }
+
+    fn decode_snapshot(_bytes: &[u8]) -> Result<Self, SnapshotError> {
+        Err(SnapshotError::CodecError(
+            "SnapshotGcFieldOwner requires snapshot edge decoding".to_owned(),
+        ))
+    }
+
+    fn decode_snapshot_with_edges(
+        bytes: &[u8],
+        edges: &ae_gc::SnapshotEdgeBuilder,
+    ) -> Result<Self, SnapshotError> {
+        if bytes.len() != 4 {
+            return Err(SnapshotError::CodecError(
+                "SnapshotGcFieldOwner edge payload must be four bytes".to_owned(),
+            ));
+        }
+        let raw = u32::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| SnapshotError::CodecError("invalid edge bytes".to_owned()))?,
+        );
+        Ok(Self {
+            child: edges.field(CompressedPtr::from_raw(raw)),
+            _padding: [0; 520],
+        })
+    }
+}
+
+#[derive(Debug)]
+struct InteriorMutexOwner {
+    edge: Mutex<GcField<Node>>,
+    _padding: [u64; 520],
+}
+
+fn lock_test_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+impl InteriorMutexOwner {
+    fn new() -> Self {
+        Self {
+            edge: Mutex::new(GcField::null()),
+            _padding: [0; 520],
+        }
+    }
+
+    fn with_child(child: Gc<'_, Node>, edges: &GcBarrierToken<'_>) -> Self {
+        Self {
+            edge: Mutex::new(edges.field(child)),
+            _padding: [0; 520],
+        }
+    }
+
+    fn take_edge_without_barrier(&self) -> GcField<Node> {
+        std::mem::replace(&mut *lock_test_mutex(&self.edge), GcField::null())
+    }
+
+    fn install_existing_edge_without_barrier(&self, edge: GcField<Node>) {
+        *lock_test_mutex(&self.edge) = edge;
+    }
+}
+
+// SAFETY: traces/updates exactly the single inline GcField inside the Mutex. The GC additionally
+// revalidates all old-owner edges at safepoints, so interior mutation cannot bypass reachability.
+unsafe impl Trace for InteriorMutexOwner {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        let guard = lock_test_mutex(&self.edge);
+        tracer.mark_field(&guard);
+    }
+
+    fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+        let mut guard = lock_test_mutex(&self.edge);
+        updater.update_field(&mut guard);
     }
 }
 
@@ -373,7 +496,7 @@ fn concurrent_satb_p99_stw_pause_is_below_half_millisecond() -> TestResult {
     let root = heap.mutate(|mut scope| -> Result<_, GcError> {
         let mut previous = None;
         for index in 0..400 {
-            let node = scope.alloc(Node::with_child(index, previous))?;
+            let node = scope.alloc_with(|edges| Node::with_child(index, previous, edges))?;
             previous = Some(node);
         }
         let chain_head = previous.ok_or(GcError::InvalidConfiguration("empty mark chain"))?;
@@ -728,7 +851,8 @@ fn non_sync_objects_are_traced_on_owner_thread_during_satb() -> TestResult {
     let root = heap.mutate(|mut scope| -> Result<_, GcError> {
         let mut previous = None;
         for index in 0..80 {
-            let node = scope.alloc_local(LocalNode::with_child(index, previous))?;
+            let node =
+                scope.alloc_local_with(|edges| LocalNode::with_child(index, previous, edges))?;
             previous = Some(node);
         }
         let local_head = previous.ok_or(GcError::InvalidConfiguration("empty local chain"))?;
@@ -757,7 +881,7 @@ fn minor_scavenge_during_active_satb_preserves_moving_mark_closure() -> TestResu
     let root = heap.mutate(|mut scope| -> Result<_, GcError> {
         let mut previous = None;
         for index in 0..60 {
-            let node = scope.alloc(Node::with_child(index, previous))?;
+            let node = scope.alloc_with(|edges| Node::with_child(index, previous, edges))?;
             previous = Some(node);
         }
         let interleaved_head =
@@ -859,8 +983,8 @@ fn whole_object_replacement_is_inside_ordered_write_barrier_transaction() -> Tes
         let child = scope.alloc(Node::new(1234))?;
         let owner = scope.alloc(MediumNode::new(8))?;
         let weak = scope.weak(child)?;
-        scope.mutate_cell(owner, |cell| {
-            *cell = MediumNode::with_child(9, child);
+        scope.mutate_cell(owner, |cell, edges| {
+            *cell = MediumNode::with_child(9, child, edges);
         })?;
         let root = scope.root(owner)?;
         Ok((root, weak))
@@ -894,8 +1018,8 @@ fn panicking_whole_object_replacement_still_completes_post_write_barrier() -> Te
         let owner = scope.alloc(MediumNode::new(11))?;
         let weak = scope.weak(child)?;
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = scope.mutate_cell(owner, |cell| {
-                *cell = MediumNode::with_child(12, child);
+            let _ = scope.mutate_cell(owner, |cell, edges| {
+                *cell = MediumNode::with_child(12, child, edges);
                 panic!("intentional mutation panic for barrier regression test");
             });
         }));
@@ -945,5 +1069,153 @@ fn sweep_and_heap_teardown_run_exactly_one_type_destructor_per_object() -> TestR
     drop(live_root);
     drop(heap);
     assert_eq!(drops.load(Ordering::Acquire), 2);
+    Ok(())
+}
+
+#[test]
+fn interior_mutated_gcfield_edge_cannot_bypass_generational_reachability() -> TestResult {
+    let mut heap = test_heap()?;
+    let owner_root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let child = scope.alloc(Node::new(0xBAAA_AAAD))?;
+        let source = scope.alloc_with(|edges| InteriorMutexOwner::with_child(child, edges))?;
+        let destination = scope.alloc(InteriorMutexOwner::new())?;
+        // Move the already-minted edge between interior-mutable slots outside any write barrier.
+        // This is a contract violation for user types, but must still not make the moving-collector
+        // reachability result incorrect; safepoints reconstruct old-owner edges authoritatively.
+        let stolen = scope.get(source)?.take_edge_without_barrier();
+        scope
+            .get(destination)?
+            .install_existing_edge_without_barrier(stolen);
+        scope.root(destination)
+    })?;
+
+    let before = heap.stats().live_cells;
+    let stats = heap.collect_minor()?;
+    assert_eq!(stats.dead_objects_swept, 0);
+    assert_eq!(heap.stats().live_cells, before);
+    assert!(owner_root.compressed().is_some());
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn guessed_raw_compressed_integer_is_not_a_strong_object_capability() -> TestResult {
+    struct GuessingOwner {
+        guessed: CompressedPtr,
+        _padding: [u64; 520],
+    }
+
+    // SAFETY: intentionally traces the legacy raw integer. Under the capability contract this
+    // contributes no edge; the regression proves guessed integers cannot retain objects.
+    unsafe impl Trace for GuessingOwner {
+        #[allow(deprecated)]
+        fn trace(&self, tracer: &mut Tracer<'_>) {
+            tracer.mark_compressed(self.guessed);
+        }
+
+        #[allow(deprecated)]
+        fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
+            updater.update_compressed(&mut self.guessed);
+        }
+    }
+
+    let mut heap = test_heap()?;
+    let owner_root = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let _victim = scope.alloc(Node::new(0xF06))?;
+        let guessed = CompressedPtr::from_offset(0x10000)
+            .map_err(|_| GcError::InvalidConfiguration("bad guessed offset"))?;
+        let owner = scope.alloc(GuessingOwner {
+            guessed,
+            _padding: [0; 520],
+        })?;
+        scope.root(owner)
+    })?;
+
+    let before = heap.stats().live_cells;
+    let stats = heap.collect_minor()?;
+    assert_eq!(stats.dead_objects_swept, 1);
+    assert_eq!(heap.stats().live_cells, before - 1);
+    assert!(owner_root.compressed().is_some());
+    audit(&heap)?;
+    Ok(())
+}
+
+#[test]
+fn snapshot_direct_gcfield_edges_restore_remembered_old_to_young_references() -> TestResult {
+    let mut registry = SnapshotTypeRegistry::new();
+    registry.register_sync::<SnapshotPod>("aux.test.SnapshotPod");
+    registry.register_sync::<SnapshotGcFieldOwner>("aux.test.SnapshotGcFieldOwner");
+
+    let mut heap = test_heap()?;
+    let (owner_root, child_root) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let child = scope.alloc(SnapshotPod {
+            alpha: 0x00C0_FFEE,
+            beta: 1,
+            gamma: 2,
+        })?;
+        let owner = scope.alloc_with(|edges| SnapshotGcFieldOwner {
+            child: edges.field(child),
+            _padding: [0; 520],
+        })?;
+        Ok((scope.root(owner)?, scope.root(child)?))
+    })?;
+    heap.register_named_root("owner", &owner_root)?;
+    heap.register_named_root("child", &child_root)?;
+    let snapshot = heap.create_snapshot(&registry)?;
+    let bytes = snapshot.to_bytes();
+    let decoded = ae_gc::HeapSnapshot::from_bytes(&bytes)?;
+    let (mut restored, _) = GcHeap::restore_snapshot(&decoded, &registry)
+        .map_err(|_err| GcError::InvalidConfiguration("snapshot restore failed"))?;
+
+    assert!(restored.unregister_named_root("child"));
+    assert!(restored.stats().remembered_owners > 0);
+    let stats = restored.collect_minor()?;
+    assert_eq!(stats.dead_objects_swept, 0);
+    restored.mutate(|scope| -> Result<(), GcError> {
+        let owner = scope.handle_from_named_root::<SnapshotGcFieldOwner>("owner")?;
+        let child = scope
+            .read_field(owner, |object| &object.child)?
+            .ok_or(GcError::InvalidConfiguration("restored child edge missing"))?;
+        assert_eq!(scope.get(child)?.alpha, 0x00C0_FFEE);
+        Ok(())
+    })?;
+    audit(&restored)?;
+    Ok(())
+}
+
+#[test]
+fn sparse_offset_overflow_returns_error_instead_of_panicking() -> TestResult {
+    let mut heap = test_heap()?;
+    let evil = usize::MAX - (CAGE_CHUNK_SIZE - 1);
+    heap.mutate(|mut scope| -> Result<(), GcError> {
+        assert!(scope.alloc_at_sparse_offset(evil, Node::new(1)).is_err());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic)]
+fn panicking_destructor_is_exactly_once_and_never_resurrects_dead_object() -> TestResult {
+    let drops = Arc::new(AtomicU64::new(0));
+    let mut heap = test_heap()?;
+    let weak = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let object = scope.alloc(PanicDropCounter {
+            drops: Arc::clone(&drops),
+        })?;
+        scope.weak(object)
+    })?;
+
+    let collect = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| heap.collect_major()));
+    assert!(collect.is_err());
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    assert_eq!(heap.stats().live_cells, 0);
+    audit(&heap)?;
+    let upgrade = heap
+        .mutate(|mut scope| -> Result<bool, GcError> { Ok(scope.upgrade_weak(weak)?.is_some()) })?;
+    assert!(!upgrade);
+    let teardown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(heap)));
+    assert!(teardown.is_ok());
+    assert_eq!(drops.load(Ordering::Acquire), 1);
     Ok(())
 }

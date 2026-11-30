@@ -247,6 +247,18 @@ impl MarkSlab {
             atom.store(0, Ordering::Release);
         }
     }
+
+    /// Clears every allocated mark word. This is intentionally O(slots) and is used only on the
+    /// exceedingly rare u32 epoch wrap so a stale epoch-1 word can never be mistaken for a new cycle.
+    pub(crate) fn clear_all(&self) {
+        for segment in &self.segments {
+            if let Some(words) = segment.get() {
+                for word in words {
+                    word.store(0, Ordering::Release);
+                }
+            }
+        }
+    }
 }
 
 const fn pack_mark(epoch: u32, color: MarkColor) -> u64 {
@@ -517,14 +529,26 @@ impl TrustedSpace {
             dom_slot,
         };
         self.cells.insert(ptr, record);
-        self.directory.insert(
-            ptr,
-            ConcurrentCellInfo {
-                mark_slot,
-                trace_sync,
-            },
-        );
+        // Concurrent publication is deliberately a separate second phase. The heap first finishes
+        // object initialization, metadata registration, and allocation-edge capture; only then may
+        // the background marker observe this cell in the lock-free directory.
+        let _ = trace_sync;
         Ok(mark_slot)
+    }
+
+    /// Publishes a fully initialized/registered cell to the concurrent marker directory.
+    pub(crate) fn publish_cell(&mut self, ptr: CompressedPtr) {
+        if let Some(record) = self.cells.get(&ptr)
+            && let Some(descriptor) = self.descriptor(record.descriptor_id)
+        {
+            self.directory.insert(
+                ptr,
+                ConcurrentCellInfo {
+                    mark_slot: record.mark_slot,
+                    trace_sync: descriptor.trace_sync_fn,
+                },
+            );
+        }
     }
 
     pub(crate) fn remove_cell(&mut self, ptr: CompressedPtr) -> Option<CellRecord> {

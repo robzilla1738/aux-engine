@@ -41,6 +41,16 @@
 //! registry.register_sync::<HostOwned>("aux.test.HostOwned");
 //! ```
 //!
+
+//! Direct edge construction requires an unforgeable barrier token; there is no public constructor
+//! from a copied or guessed compressed integer:
+//!
+//! ```compile_fail
+//! use ae_gc::GcField;
+//!
+//! let _forbidden = GcField::from_option(None);
+//! ```
+
 //! `!Send` payloads cannot migrate with the heap to another thread:
 //!
 //! ```compile_fail
@@ -78,7 +88,7 @@ pub use heap::{
     GcConfig, GcHeap, GcHeapStats, GcScope, MajorRemarkStats, MajorSweepStats, MinorGcStats,
 };
 pub use immix::ImmixSweepStats;
-pub use rooting::{DomNodeCell, Gc, GcField, PointerUpdater, Root, Trace, Tracer};
+pub use rooting::{DomNodeCell, Gc, GcBarrierToken, GcField, PointerUpdater, Root, Trace, Tracer};
 pub use satb::PauseStats;
-pub use snapshot::{HeapSnapshot, RestoredRoots, SnapshotTypeRegistry};
+pub use snapshot::{HeapSnapshot, RestoredRoots, SnapshotEdgeBuilder, SnapshotTypeRegistry};
 pub use weak::{EphemeronMapId, FinalizationRecord, FinalizationRegistryId, WeakRef};

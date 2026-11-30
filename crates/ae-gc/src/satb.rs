@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -41,6 +42,7 @@ pub(crate) struct SatbShared {
     mutator_gray_queue: Mutex<VecDeque<CompressedPtr>>,
     marked_concurrently: AtomicU64,
     satb_barrier_hits: AtomicU64,
+    trace_panics: AtomicU64,
     control: Mutex<WorkerControl>,
     wake_worker: Condvar,
     worker_quiescent: Condvar,
@@ -206,8 +208,18 @@ impl SatbShared {
             };
 
             scratch_children.clear();
-            let mut tracer = Tracer::new(scratch_children);
-            trace_sync(&shared.mapping, ptr, &mut tracer);
+            let trace_result = catch_unwind(AssertUnwindSafe(|| {
+                let mut tracer = Tracer::new(scratch_children);
+                trace_sync(&shared.mapping, ptr, &mut tracer);
+            }));
+            if trace_result.is_err() {
+                // Unsafe Trace implementations contractually must not panic. If one does, do not
+                // kill the persistent worker or loop forever on the same gray object. Discard the
+                // partial edge vector, poison telemetry/audit, and conservatively blacken this
+                // object; Final Remark's authoritative all-owner rescan repairs missed children.
+                scratch_children.clear();
+                shared.trace_panics.fetch_add(1, Ordering::Relaxed);
+            }
             for &child in scratch_children.iter() {
                 if let Some(child_info) = shared.directory.get(child)
                     && shared.mark_slab.try_mark_gray(child_info.mark_slot, epoch)
@@ -367,6 +379,7 @@ impl SatbCoordinator {
             mutator_gray_queue: Mutex::new(VecDeque::new()),
             marked_concurrently: AtomicU64::new(0),
             satb_barrier_hits: AtomicU64::new(0),
+            trace_panics: AtomicU64::new(0),
             control: Mutex::new(WorkerControl {
                 state: WorkerState::Idle,
                 in_flight: false,
@@ -405,6 +418,7 @@ impl SatbCoordinator {
         let prev = self.shared.epoch.fetch_add(1, Ordering::AcqRel);
         let next = prev.wrapping_add(1);
         if next == 0 {
+            self.shared.mark_slab.clear_all();
             self.shared.epoch.store(1, Ordering::Release);
             1
         } else {
@@ -577,6 +591,12 @@ impl SatbCoordinator {
         {
             ctrl.state = WorkerState::Idle;
         }
+    }
+
+    /// Total worker-contained trace panics. Any nonzero value means the unsafe Trace proof
+    /// contract was violated and invariant audit must fail closed.
+    pub(crate) fn trace_panic_count(&self) -> u64 {
+        self.shared.trace_panics.load(Ordering::Relaxed)
     }
 
     /// Total objects traced concurrently on the background worker thread across the heap's lifetime.

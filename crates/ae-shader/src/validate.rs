@@ -109,6 +109,80 @@ impl<'a> Validator<'a> {
                 self.check_type_defined(&field.ty, None);
             }
         }
+        // Third pass rejects direct and indirect cyclic struct graphs
+        // (including through fixed-size and runtime-sized arrays).
+        // Spec: W3C WGSL §6.2.7 (Structure types cannot contain themselves).
+        self.check_struct_cycles();
+    }
+
+    fn check_struct_cycles(&mut self) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum VisitState {
+            Visiting,
+            Visited,
+        }
+
+        fn collect_referenced_structs<'b>(ty: &'b Type, out: &mut Vec<&'b str>) {
+            match ty {
+                Type::Struct(name) => out.push(name.as_str()),
+                Type::Array { elem, .. } => collect_referenced_structs(elem, out),
+                _ => {}
+            }
+        }
+
+        fn dfs<'b>(
+            name: &'b str,
+            structs: &HashMap<&'b str, &'b StructDef>,
+            states: &mut HashMap<&'b str, VisitState>,
+            reported: &mut HashSet<&'b str>,
+            diagnostics: &mut Vec<ShaderDiagnostic>,
+        ) {
+            if states.get(name) == Some(&VisitState::Visited) {
+                return;
+            }
+            states.insert(name, VisitState::Visiting);
+            if let Some(sdef) = structs.get(name) {
+                let mut deps = Vec::new();
+                for field in &sdef.fields {
+                    collect_referenced_structs(&field.ty, &mut deps);
+                }
+                for dep in deps {
+                    match states.get(dep) {
+                        Some(VisitState::Visiting) => {
+                            if reported.insert(dep) {
+                                diagnostics.push(ShaderDiagnostic::new(
+                                    DiagnosticKind::Validation,
+                                    format!(
+                                        "cyclic struct dependency detected: '{name}' transitively contains '{dep}'"
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(VisitState::Visited) => {}
+                        None => {
+                            if structs.contains_key(dep) {
+                                dfs(dep, structs, states, reported, diagnostics);
+                            }
+                        }
+                    }
+                }
+            }
+            states.insert(name, VisitState::Visited);
+        }
+
+        let mut states: HashMap<&'a str, VisitState> = HashMap::new();
+        let mut reported: HashSet<&'a str> = HashSet::new();
+        for s in &self.module.structs {
+            if !states.contains_key(s.name.as_str()) {
+                dfs(
+                    s.name.as_str(),
+                    &self.structs,
+                    &mut states,
+                    &mut reported,
+                    &mut self.diagnostics,
+                );
+            }
+        }
     }
 
     fn collect_consts(&mut self) {

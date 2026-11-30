@@ -15,7 +15,7 @@
 
 use std::ffi::{CString, c_char, c_void};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
 
 use crate::{
     BufferUsage, ComputeDispatch, Extent3d, GpuError, PixelFormat, RenderEntryPoints,
@@ -74,6 +74,7 @@ const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 const VK_COMMAND_POOL_CREATE_TRANSIENT_BIT: u32 = 1;
 const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
+const VK_WHOLE_SIZE: u64 = u64::MAX;
 
 // SAFETY: POSIX dynamic loader symbols are stable libc/libdl interfaces on Linux.
 #[allow(unsafe_code)]
@@ -580,26 +581,13 @@ struct SharedDevice {
     queue: VkQueue,
     queue_family_index: u32,
     memory_properties: VkPhysicalDeviceMemoryProperties,
-    queue_mutex: Mutex<()>,
 }
-
-// SAFETY: Vulkan instance/device/queue handles are immutable after construction;
-// device-level creation/destruction entry points are independent Vulkan objects,
-// and the single shared queue is externally synchronized through `queue_mutex`.
-// `dlopen` handles are process-wide immutable symbol sources while owned by `api`.
-#[allow(unsafe_code)]
-unsafe impl Send for SharedDevice {}
-// SAFETY: The same immutable-handle ownership and queue-synchronization proof
-// permits shared references across threads; mutable state is confined to mutexes
-// or uniquely owned child resources.
-#[allow(unsafe_code)]
-unsafe impl Sync for SharedDevice {}
 
 impl Drop for SharedDevice {
     fn drop(&mut self) {
         if !self.device.is_null() {
             // SAFETY: `device` is a live logical device owned here and all child
-            // resources hold `Arc<SharedDevice>`, so they are dropped before this.
+            // resources hold `Rc<SharedDevice>`, so they are dropped before this.
             #[allow(unsafe_code)]
             unsafe {
                 (self.api.destroy_device)(self.device, ptr::null());
@@ -616,16 +604,17 @@ impl Drop for SharedDevice {
     }
 }
 
-/// Linux Vulkan logical device.
+/// Linux Vulkan logical device (`!Send + !Sync`, matching Metal's thread-local
+/// ownership model and Vulkan external-synchronization rules).
 #[derive(Debug)]
 pub(crate) struct VulkanDevice {
-    shared: Arc<SharedDevice>,
+    shared: Rc<SharedDevice>,
 }
 
 /// Vulkan SPIR-V shader module.
 #[derive(Debug)]
 pub(crate) struct VulkanShaderModule {
-    shared: Arc<SharedDevice>,
+    shared: Rc<SharedDevice>,
     module: VkShaderModule,
 }
 
@@ -643,7 +632,7 @@ impl Drop for VulkanShaderModule {
 /// Vulkan compute pipeline and descriptor layout.
 #[derive(Debug)]
 pub(crate) struct VulkanComputePipeline {
-    shared: Arc<SharedDevice>,
+    shared: Rc<SharedDevice>,
     pipeline: VkPipeline,
     layout: VkPipelineLayout,
     descriptor_layout: VkDescriptorSetLayout,
@@ -682,7 +671,7 @@ pub(crate) struct VulkanRenderPipeline;
 /// Host-visible Vulkan buffer and backing allocation.
 #[derive(Debug)]
 pub(crate) struct VulkanBuffer {
-    shared: Arc<SharedDevice>,
+    shared: Rc<SharedDevice>,
     buffer: VkBuffer,
     memory: VkDeviceMemory,
     len: usize,
@@ -875,14 +864,13 @@ impl VulkanDevice {
             (api.memory_properties)(physical, &raw mut memory_properties);
         }
         Ok(Self {
-            shared: Arc::new(SharedDevice {
+            shared: Rc::new(SharedDevice {
                 api,
                 instance,
                 device,
                 queue,
                 queue_family_index,
                 memory_properties,
-                queue_mutex: Mutex::new(()),
             }),
         })
     }
@@ -917,7 +905,7 @@ impl VulkanDevice {
         };
         check_vk(result, "vkCreateShaderModule")?;
         Ok(VulkanShaderModule {
-            shared: Arc::clone(&self.shared),
+            shared: Rc::clone(&self.shared),
             module,
         })
     }
@@ -1013,7 +1001,7 @@ impl VulkanDevice {
         };
         check_vk(result, "vkCreateComputePipelines")?;
         Ok(VulkanComputePipeline {
-            shared: Arc::clone(&self.shared),
+            shared: Rc::clone(&self.shared),
             pipeline,
             layout,
             descriptor_layout,
@@ -1124,7 +1112,7 @@ impl VulkanDevice {
             unsafe { (self.shared.api.bind_buffer_memory)(self.shared.device, buffer, memory, 0) };
         check_vk(result, "vkBindBufferMemory")?;
         let mut object = VulkanBuffer {
-            shared: Arc::clone(&self.shared),
+            shared: Rc::clone(&self.shared),
             buffer,
             memory,
             len,
@@ -1342,23 +1330,18 @@ impl VulkanDevice {
             signal_semaphore_count: 0,
             p_signal_semaphores: ptr::null(),
         };
-        let queue_guard = self
-            .shared
-            .queue_mutex
-            .lock()
-            .map_err(|_| GpuError::Command("Vulkan queue mutex is poisoned".into()))?;
-        // SAFETY: Submit info references the live command buffer for this call,
-        // and the shared queue is externally synchronized by `queue_mutex`.
+        // SAFETY: Submit info references the live command buffer for this call;
+        // `VulkanDevice` is `!Send + !Sync` so queue submission is single-threaded
+        // and non-reentrant.
         #[allow(unsafe_code)]
         let result =
             unsafe { (self.shared.api.queue_submit)(self.shared.queue, 1, &raw const submit, 0) };
         check_vk(result, "vkQueueSubmit")?;
         // SAFETY: Waiting on the live queue is safe, externally synchronized by
-        // `queue_mutex`, and synchronizes host access before resource destruction.
+        // `!Send + !Sync` device ownership, and completes before resource destruction.
         #[allow(unsafe_code)]
         let result = unsafe { (self.shared.api.queue_wait_idle)(self.shared.queue) };
         check_vk(result, "vkQueueWaitIdle")?;
-        drop(queue_guard);
         // SAFETY: Submission completed, so the command buffer is no longer in use.
         #[allow(unsafe_code)]
         unsafe {
@@ -1402,104 +1385,127 @@ impl VulkanDevice {
 
 impl VulkanBuffer {
     pub(crate) fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), GpuError> {
-        if offset
+        let end = offset
             .checked_add(data.len())
-            .is_none_or(|end| end > self.len)
-        {
-            return Err(GpuError::Validation(
-                "Vulkan buffer write range exceeds allocation".into(),
-            ));
+            .filter(|&end| end <= self.len)
+            .ok_or_else(|| {
+                GpuError::Validation("Vulkan buffer write range exceeds allocation".into())
+            })?;
+        // Spec: Vulkan 1.3 VUID-vkMapMemory-size-00680 requires `size` to be non-zero.
+        if data.is_empty() {
+            return Ok(());
         }
         let mut mapped = ptr::null_mut();
-        // SAFETY: Memory is a live host-visible allocation owned by this buffer.
+        // SAFETY: Memory is a live host-visible allocation owned by this buffer,
+        // and mapping `[0, VK_WHOLE_SIZE)` guarantees non-zero size and satisfies
+        // `nonCoherentAtomSize` alignment for whole-allocation flushes.
         #[allow(unsafe_code)]
         let result = unsafe {
             (self.shared.api.map_memory)(
                 self.shared.device,
                 self.memory,
-                offset as u64,
-                data.len() as u64,
+                0,
+                VK_WHOLE_SIZE,
                 0,
                 &raw mut mapped,
             )
         };
         check_vk(result, "vkMapMemory")?;
-        // SAFETY: `mapped` points to at least `data.len()` writable bytes of the
-        // mapped allocation; the source CPU slice is independent and same length.
+        // SAFETY: `mapped` points to the full live host-visible allocation of at
+        // least `self.len` writable bytes; `VulkanBuffer` is `!Sync` and uniquely
+        // borrowed via `&mut self`.
         #[allow(unsafe_code)]
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), mapped.cast::<u8>(), data.len());
-        }
-        if !self.coherent {
+        let dst = unsafe { std::slice::from_raw_parts_mut(mapped.cast::<u8>(), self.len) };
+        dst[offset..end].copy_from_slice(data);
+        let flush_result = if self.coherent {
+            Ok(())
+        } else {
             let range = VkMappedMemoryRange {
                 s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                 p_next: ptr::null(),
                 memory: self.memory,
-                offset: offset as u64,
-                size: data.len() as u64,
+                offset: 0,
+                size: VK_WHOLE_SIZE,
             };
-            // SAFETY: Range references the same live allocation and written bytes.
+            // SAFETY: `self.memory` is currently mapped across `[0, VK_WHOLE_SIZE)`,
+            // satisfying Vulkan 1.3 §11.2.1 `nonCoherentAtomSize` alignment rules.
             #[allow(unsafe_code)]
             let result =
                 unsafe { (self.shared.api.flush_memory)(self.shared.device, 1, &raw const range) };
-            check_vk(result, "vkFlushMappedMemoryRanges")?;
-        }
-        // SAFETY: The mapping being unmapped is the one created above.
+            check_vk(result, "vkFlushMappedMemoryRanges")
+        };
+        // SAFETY: Always unmap the live mapping created above, even if flush failed.
         #[allow(unsafe_code)]
         unsafe {
             (self.shared.api.unmap_memory)(self.shared.device, self.memory);
         }
-        Ok(())
+        flush_result
     }
 
     pub(crate) fn read(&self, offset: usize, len: usize) -> Result<Vec<u8>, GpuError> {
-        if offset.checked_add(len).is_none_or(|end| end > self.len) {
-            return Err(GpuError::Validation(
-                "Vulkan buffer read range exceeds allocation".into(),
-            ));
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| end <= self.len)
+            .ok_or_else(|| {
+                GpuError::Validation("Vulkan buffer read range exceeds allocation".into())
+            })?;
+        // Spec: Vulkan 1.3 VUID-vkMapMemory-size-00680 requires `size` to be non-zero.
+        if len == 0 {
+            return Ok(Vec::new());
         }
-        if !self.coherent {
+        let mut mapped = ptr::null_mut();
+        // SAFETY: Memory is a live host-visible allocation owned by this buffer,
+        // and mapping `[0, VK_WHOLE_SIZE)` guarantees non-zero size and satisfies
+        // `nonCoherentAtomSize` alignment for whole-allocation invalidation.
+        #[allow(unsafe_code)]
+        let result = unsafe {
+            (self.shared.api.map_memory)(
+                self.shared.device,
+                self.memory,
+                0,
+                VK_WHOLE_SIZE,
+                0,
+                &raw mut mapped,
+            )
+        };
+        check_vk(result, "vkMapMemory")?;
+        // Spec: Vulkan 1.3 VUID-VkMappedMemoryRange-memory-00684 requires memory
+        // to be host-mapped BEFORE calling `vkInvalidateMappedMemoryRanges`.
+        let invalidate_result = if self.coherent {
+            Ok(())
+        } else {
             let range = VkMappedMemoryRange {
                 s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                 p_next: ptr::null(),
                 memory: self.memory,
-                offset: offset as u64,
-                size: len as u64,
+                offset: 0,
+                size: VK_WHOLE_SIZE,
             };
-            // SAFETY: Range references the live allocation and exact read bytes.
+            // SAFETY: `self.memory` is currently mapped across `[0, VK_WHOLE_SIZE)`,
+            // satisfying Vulkan 1.3 §11.2.1 `nonCoherentAtomSize` alignment rules.
             #[allow(unsafe_code)]
             let result = unsafe {
                 (self.shared.api.invalidate_memory)(self.shared.device, 1, &raw const range)
             };
-            check_vk(result, "vkInvalidateMappedMemoryRanges")?;
-        }
-        let mut mapped = ptr::null_mut();
-        // SAFETY: Memory is a live host-visible allocation owned by this buffer.
-        #[allow(unsafe_code)]
-        let result = unsafe {
-            (self.shared.api.map_memory)(
-                self.shared.device,
-                self.memory,
-                offset as u64,
-                len as u64,
-                0,
-                &raw mut mapped,
-            )
+            check_vk(result, "vkInvalidateMappedMemoryRanges")
         };
-        check_vk(result, "vkMapMemory")?;
-        let mut out = vec![0_u8; len];
-        // SAFETY: `mapped` points to at least `len` readable bytes and `out` is
-        // independent writable CPU memory of exactly the same length.
-        #[allow(unsafe_code)]
-        unsafe {
-            ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), len);
-        }
-        // SAFETY: The mapping being unmapped is the one created above.
+        let out = if invalidate_result.is_ok() {
+            let mut out = vec![0_u8; len];
+            // SAFETY: `mapped` points to the full live host-visible allocation of at
+            // least `self.len` readable bytes, synchronized by invalidation above.
+            #[allow(unsafe_code)]
+            let src = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), self.len) };
+            out.copy_from_slice(&src[offset..end]);
+            out
+        } else {
+            Vec::new()
+        };
+        // SAFETY: Always unmap the live mapping created above, even if invalidation failed.
         #[allow(unsafe_code)]
         unsafe {
             (self.shared.api.unmap_memory)(self.shared.device, self.memory);
         }
-        Ok(out)
+        invalidate_result.map(|()| out)
     }
 }
 

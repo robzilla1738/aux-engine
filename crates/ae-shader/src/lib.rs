@@ -619,4 +619,224 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn validator_rejects_cyclic_struct_graphs() {
+        let cases = [
+            (
+                "direct_self_recursion",
+                "struct A { next: A }; @compute @workgroup_size(1) fn cs_main() {}",
+            ),
+            (
+                "mutual_recursion",
+                "struct A { b: B }; struct B { a: A }; @compute @workgroup_size(1) fn cs_main() {}",
+            ),
+            (
+                "fixed_array_recursion",
+                "struct A { items: array<A, 2> }; @compute @workgroup_size(1) fn cs_main() {}",
+            ),
+            (
+                "runtime_array_mutual_recursion",
+                "struct A { items: array<B> }; struct B { a: A }; @compute @workgroup_size(1) fn cs_main() {}",
+            ),
+        ];
+        for (name, source) in cases {
+            let msl_err = compile_wgsl_to_msl(source)
+                .err()
+                .map_or_else(String::new, |err| err.to_string());
+            let spv_err = compile_wgsl_to_spirv(source)
+                .err()
+                .map_or_else(String::new, |err| err.to_string());
+            assert!(
+                msl_err.contains("cyclic struct dependency"),
+                "{name}: expected cyclic struct diagnostic in MSL, got '{msl_err}'"
+            );
+            assert!(
+                spv_err.contains("cyclic struct dependency"),
+                "{name}: expected cyclic struct diagnostic in SPIR-V, got '{spv_err}'"
+            );
+        }
+    }
+
+    fn find_spirv_named_id(insts: &[(u16, &[u32])], prefix: [u8; 4]) -> u32 {
+        insts
+            .iter()
+            .find_map(|&(op, ops)| {
+                if op == 5 && ops.len() >= 2 && ops[1] == u32::from_le_bytes(prefix) {
+                    Some(ops[0])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    }
+
+    fn spirv_member_offsets(insts: &[(u16, &[u32])], struct_id: u32) -> Vec<(u32, u32)> {
+        insts
+            .iter()
+            .filter_map(|&(op, ops)| {
+                if op == 72 && ops.len() >= 4 && ops[0] == struct_id && ops[2] == 35 {
+                    Some((ops[1], ops[3]))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spirv_decorates_nested_and_array_element_struct_offsets() -> Result<(), ShaderError> {
+        let array_of_struct = r"
+            struct Item {
+                tag: u32,
+                pos: vec3<f32>,
+                tail: u32,
+            };
+            @group(0) @binding(0) var<storage, read> items_a: array<Item>;
+            @group(0) @binding(1) var<storage, read> items_b: array<Item>;
+            @group(0) @binding(2) var<storage, read_write> out: array<f32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                out[0] = items_a[1].pos.z + items_b[0].pos.x;
+            }
+        ";
+        let words = compile_wgsl_to_spirv(array_of_struct)?;
+        validate_spirv(&words).map_err(|e| {
+            ShaderError::single(ShaderDiagnostic::new(
+                DiagnosticKind::Codegen,
+                e.to_string(),
+            ))
+        })?;
+        let insts = spirv_instructions(&words);
+        let item_id = find_spirv_named_id(&insts, *b"Item");
+        assert_ne!(item_id, 0, "Item struct type ID must be present");
+        assert_eq!(
+            spirv_member_offsets(&insts, item_id),
+            vec![(0, 0), (1, 16), (2, 28)],
+            "Item element struct must have deduplicated std430 OpMemberDecorate Offsets"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ops)| op == 71 && ops.len() >= 3 && ops[1] == 6 && ops[2] == 32),
+            "array<Item> must carry ArrayStride 32"
+        );
+
+        let nested_struct = r"
+            struct Inner {
+                flag: u32,
+                vec_val: vec3<f32>,
+            };
+            struct Outer {
+                head: u32,
+                inner: Inner,
+                arr: array<Inner, 2>,
+            };
+            @group(0) @binding(0) var<storage, read> buf: Outer;
+            @group(0) @binding(1) var<storage, read_write> out: array<f32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                out[0] = buf.inner.vec_val.x + buf.arr[1].vec_val.y;
+            }
+        ";
+        let nested_words = compile_wgsl_to_spirv(nested_struct)?;
+        validate_spirv(&nested_words).map_err(|e| {
+            ShaderError::single(ShaderDiagnostic::new(
+                DiagnosticKind::Codegen,
+                e.to_string(),
+            ))
+        })?;
+        let nested_insts = spirv_instructions(&nested_words);
+        let inner_id = find_spirv_named_id(&nested_insts, *b"Inne");
+        let outer_id = find_spirv_named_id(&nested_insts, *b"Oute");
+        assert_ne!(inner_id, 0);
+        assert_ne!(outer_id, 0);
+        assert_eq!(
+            spirv_member_offsets(&nested_insts, inner_id),
+            vec![(0, 0), (1, 16)]
+        );
+        assert_eq!(
+            spirv_member_offsets(&nested_insts, outer_id),
+            vec![(0, 0), (1, 16), (2, 48)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn msl_handles_float_mod_assign_untyped_consts_and_private_globals() -> Result<(), ShaderError>
+    {
+        let mod_assign = r"
+            @group(0) @binding(0) var<storage, read_write> out: array<f32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                var a: f32 = 5.5;
+                a %= 2.0;
+                var v = vec2<f32>(5.5, 7.25);
+                v %= vec2<f32>(2.0, 3.0);
+                var n: u32 = 5u;
+                n %= 2u;
+                out[0] = a + v.x + f32(n);
+            }
+        ";
+        let msl = compile_wgsl_to_msl(mod_assign)?;
+        assert!(msl.contains("a = fmod(a, 2.0f);"), "MSL was:\n{msl}");
+        assert!(
+            msl.contains("v = fmod(v, float2(2.0f, 3.0f));"),
+            "MSL was:\n{msl}"
+        );
+        assert!(msl.contains("n %= 2u;"), "MSL was:\n{msl}");
+
+        let untyped_consts = r"
+            const A = 1u;
+            const B = A + 2u;
+            const V = vec2<f32>(1.0, 2.0) + vec2<f32>(3.0, 4.0);
+            @group(0) @binding(0) var<storage, read_write> out: array<f32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                out[0] = f32(B) + V.x + V.y;
+            }
+        ";
+        let msl = compile_wgsl_to_msl(untyped_consts)?;
+        assert!(msl.contains("constant uint A = 1u;"), "MSL was:\n{msl}");
+        assert!(
+            msl.contains("constant uint B = (A + 2u);"),
+            "MSL was:\n{msl}"
+        );
+        assert!(
+            msl.contains("constant float2 V = (float2(1.0f, 2.0f) + float2(3.0f, 4.0f));"),
+            "MSL was:\n{msl}"
+        );
+
+        let private_globals = r"
+            var<private> acc: u32;
+            var<private> seed: u32 = 10u;
+            fn bump(delta: u32) {
+                acc += delta + seed;
+            }
+            @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                bump(32u);
+                out[0] = acc;
+            }
+        ";
+        let msl = compile_wgsl_to_msl(private_globals)?;
+        assert!(
+            msl.contains("void bump(uint delta, thread uint& acc, thread uint& seed)"),
+            "helper must accept var<private> by thread reference:\n{msl}"
+        );
+        assert!(
+            msl.contains("kernel void cs_main(device uint* out [[buffer(0)]])"),
+            "entry point must not have thread address-space params:\n{msl}"
+        );
+        assert!(
+            msl.contains("thread uint acc = {};"),
+            "entry point must declare uninitialized var<private> locally:\n{msl}"
+        );
+        assert!(
+            msl.contains("thread uint seed = 10u;"),
+            "entry point must declare initialized var<private> locally:\n{msl}"
+        );
+        Ok(())
+    }
 }

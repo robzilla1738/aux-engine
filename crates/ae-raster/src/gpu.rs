@@ -338,11 +338,11 @@ impl HybridRasterizer {
         for command in &scene.commands {
             match command {
                 DisplayCommand::SolidRect { rect, color, clip } => {
-                    batch.push(QuadInstanceData::solid(
-                        *rect,
-                        *color,
-                        effective_clip(*clip, scene),
-                    ));
+                    if let Some(clip) = effective_clip(*clip, scene)
+                        && rect.intersection(clip).is_some()
+                    {
+                        batch.push(QuadInstanceData::solid(*rect, *color, clip));
+                    }
                 }
                 DisplayCommand::LinearGradientRect {
                     rect,
@@ -350,11 +350,11 @@ impl HybridRasterizer {
                     clip,
                 } => {
                     gradient.validate()?;
-                    batch.push(QuadInstanceData::gradient(
-                        *rect,
-                        *gradient,
-                        effective_clip(*clip, scene),
-                    ));
+                    if let Some(clip) = effective_clip(*clip, scene)
+                        && rect.intersection(clip).is_some()
+                    {
+                        batch.push(QuadInstanceData::gradient(*rect, *gradient, clip));
+                    }
                 }
                 DisplayCommand::FillPath {
                     path,
@@ -362,8 +362,10 @@ impl HybridRasterizer {
                     color,
                     clip,
                 } => {
-                    self.flush_tier_a(scene, &mut target, &mut batch)?;
-                    self.execute_tier_b(scene, &mut target, path, *fill_rule, *color, *clip)?;
+                    if effective_clip(*clip, scene).is_some() {
+                        self.flush_tier_a(scene, &mut target, &mut batch)?;
+                        self.execute_tier_b(scene, &mut target, path, *fill_rule, *color, *clip)?;
+                    }
                 }
             }
         }
@@ -454,6 +456,9 @@ impl HybridRasterizer {
         color: LinearColor,
         clip: Option<Rect>,
     ) -> Result<(), RasterError> {
+        let Some(clip) = effective_clip(clip, scene) else {
+            return Ok(());
+        };
         let segments = path.flatten(REFERENCE_FLATTEN_TOLERANCE)?;
         if segments.is_empty() {
             return Ok(());
@@ -493,7 +498,6 @@ impl HybridRasterizer {
         for value in [color.r, color.g, color.b, color.a] {
             push_f32(&mut params, value);
         }
-        let clip = effective_clip(clip, scene);
         for value in [clip.x0, clip.y0, clip.x1, clip.y1] {
             push_f32(&mut params, value);
         }
@@ -691,9 +695,15 @@ fn prepare_strip_jobs(
     })
 }
 
-fn effective_clip(clip: Option<Rect>, scene: &DisplayScene) -> Rect {
-    clip.and_then(|clip| clip.intersection(scene.bounds()))
-        .unwrap_or_else(|| scene.bounds())
+fn effective_clip(clip: Option<Rect>, scene: &DisplayScene) -> Option<Rect> {
+    let bounds = scene.bounds();
+    if bounds.is_empty() {
+        return None;
+    }
+    match clip {
+        Some(c) => c.intersection(bounds),
+        None => Some(bounds),
+    }
 }
 
 fn write_background_to_texture(
@@ -1104,6 +1114,109 @@ mod tests {
         );
         assert_cpu_gpu_within_one_lsb(&base)?;
         assert_cpu_gpu_within_one_lsb(&with_extra)?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_empty_offscreen_and_disjoint_clips_render_zero_pixels_matching_cpu()
+    -> Result<(), RasterError> {
+        let red = LinearColor::new(1.0, 0.0, 0.0, 1.0)?;
+        let blue = LinearColor::new(0.0, 0.0, 1.0, 1.0)?;
+        let empty_clip = Some(Rect::new(0.0, 0.0, 0.0, 0.0)?);
+        let offscreen_clip = Some(Rect::new(100.0, 100.0, 120.0, 120.0)?);
+        let disjoint_clip = Some(Rect::new(10.0, 10.0, 14.0, 14.0)?);
+
+        let mut tri = crate::path::Path::builder();
+        tri.move_to(2.0, 2.0)?;
+        tri.line_to(14.0, 2.0)?;
+        tri.line_to(8.0, 14.0)?;
+        tri.close();
+        let tri_path = tri.finish();
+
+        let scenes = [
+            DisplayScene::new(
+                16,
+                16,
+                LinearColor::TRANSPARENT,
+                vec![DisplayCommand::SolidRect {
+                    rect: Rect::new(2.0, 2.0, 14.0, 14.0)?,
+                    color: red,
+                    clip: empty_clip,
+                }],
+            )?,
+            DisplayScene::new(
+                16,
+                16,
+                LinearColor::TRANSPARENT,
+                vec![DisplayCommand::SolidRect {
+                    rect: Rect::new(2.0, 2.0, 14.0, 14.0)?,
+                    color: red,
+                    clip: offscreen_clip,
+                }],
+            )?,
+            DisplayScene::new(
+                16,
+                16,
+                LinearColor::TRANSPARENT,
+                vec![DisplayCommand::SolidRect {
+                    rect: Rect::new(2.0, 2.0, 6.0, 6.0)?,
+                    color: red,
+                    clip: disjoint_clip,
+                }],
+            )?,
+            DisplayScene::new(
+                16,
+                16,
+                LinearColor::TRANSPARENT,
+                vec![DisplayCommand::LinearGradientRect {
+                    rect: Rect::new(2.0, 2.0, 14.0, 14.0)?,
+                    gradient: crate::scene::LinearGradient {
+                        x0: 2.0,
+                        y0: 2.0,
+                        x1: 14.0,
+                        y1: 14.0,
+                        start_color: red,
+                        end_color: blue,
+                    },
+                    clip: empty_clip,
+                }],
+            )?,
+            DisplayScene::new(
+                16,
+                16,
+                LinearColor::TRANSPARENT,
+                vec![DisplayCommand::FillPath {
+                    path: tri_path.clone(),
+                    fill_rule: FillRule::NonZero,
+                    color: red,
+                    clip: empty_clip,
+                }],
+            )?,
+            DisplayScene::new(
+                16,
+                16,
+                LinearColor::TRANSPARENT,
+                vec![DisplayCommand::FillPath {
+                    path: tri_path,
+                    fill_rule: FillRule::NonZero,
+                    color: red,
+                    clip: offscreen_clip,
+                }],
+            )?,
+        ];
+
+        let cpu = CpuRasterizer::new();
+        let gpu = HybridRasterizer::new()?;
+        for scene in &scenes {
+            let cpu_img = cpu.rasterize(scene)?;
+            let gpu_img = gpu.rasterize(scene)?;
+            assert_eq!(cpu_img.pixels, gpu_img.pixels);
+            assert!(
+                gpu_img.pixels.iter().all(|&b| b == 0),
+                "empty/offscreen/disjoint clip must render zero pixels on GPU"
+            );
+        }
         Ok(())
     }
 }

@@ -99,9 +99,11 @@ impl<'a> MslEmitter<'a> {
             self.emit_struct(s);
         }
         for c in &self.module.consts {
-            let ty_str =
-                c.ty.as_ref()
-                    .map_or_else(|| infer_const_msl_type(&c.init), msl_type);
+            let inferred_ty =
+                c.ty.clone()
+                    .or_else(|| self.infer_expr_type(&c.init, 0))
+                    .unwrap_or(Type::Scalar(ScalarType::F32));
+            let ty_str = msl_type(&inferred_ty);
             let _ = write!(self.out, "constant {ty_str} {} = ", msl_ident(&c.name));
             self.emit_expr(&c.init, None);
             self.out.push_str(";\n");
@@ -283,12 +285,38 @@ impl<'a> MslEmitter<'a> {
             .unwrap_or_default();
         for gname in &used_globals {
             if let Some(g) = self.globals_by_name.get(gname) {
+                // Metal forbids `thread` address-space parameters on entry points;
+                // `var<private>` globals are declared as thread-local variables
+                // inside entry points and threaded as `thread T&` to helpers only.
+                if func.stage.is_some() && g.address_space == AddressSpace::Private {
+                    continue;
+                }
                 param_parts.push(msl_global_param(g, func.stage.is_some()));
             }
         }
 
         self.out.push_str(&param_parts.join(", "));
         self.out.push_str(") {\n");
+        if func.stage.is_some() {
+            for gname in &used_globals {
+                if let Some(g) = self.globals_by_name.get(gname)
+                    && g.address_space == AddressSpace::Private
+                {
+                    let ty_str = msl_type(&g.ty);
+                    if let Some(init_expr) = &g.init {
+                        let _ = write!(self.out, "    thread {ty_str} {} = ", msl_ident(&g.name));
+                        self.emit_expr(init_expr, None);
+                        self.out.push_str(";\n");
+                    } else {
+                        let _ = writeln!(
+                            self.out,
+                            "    thread {ty_str} {} = {{}};",
+                            msl_ident(&g.name)
+                        );
+                    }
+                }
+            }
+        }
         self.local_type_scopes.clear();
         self.local_type_scopes.push(
             func.params
@@ -480,10 +508,24 @@ impl<'a> MslEmitter<'a> {
                 target, op, value, ..
             } => {
                 self.out.push_str(&pad);
-                self.emit_expr(target, None);
-                let _ = write!(self.out, " {} ", msl_assign_op(*op));
-                self.emit_expr(value, None);
-                self.out.push_str(";\n");
+                if *op == AssignOp::ModAssign
+                    && (self.expr_is_float(target)
+                        || self.expr_is_float(value)
+                        || looks_float(target)
+                        || looks_float(value))
+                {
+                    self.emit_expr(target, None);
+                    self.out.push_str(" = fmod(");
+                    self.emit_expr(target, None);
+                    self.out.push_str(", ");
+                    self.emit_expr(value, None);
+                    self.out.push_str(");\n");
+                } else {
+                    self.emit_expr(target, None);
+                    let _ = write!(self.out, " {} ", msl_assign_op(*op));
+                    self.emit_expr(value, None);
+                    self.out.push_str(";\n");
+                }
             }
             Stmt::Expr { expr, .. } => {
                 self.out.push_str(&pad);
@@ -586,9 +628,23 @@ impl<'a> MslEmitter<'a> {
             Stmt::Assign {
                 target, op, value, ..
             } => {
-                self.emit_expr(target, None);
-                let _ = write!(self.out, " {} ", msl_assign_op(*op));
-                self.emit_expr(value, None);
+                if *op == AssignOp::ModAssign
+                    && (self.expr_is_float(target)
+                        || self.expr_is_float(value)
+                        || looks_float(target)
+                        || looks_float(value))
+                {
+                    self.emit_expr(target, None);
+                    self.out.push_str(" = fmod(");
+                    self.emit_expr(target, None);
+                    self.out.push_str(", ");
+                    self.emit_expr(value, None);
+                    self.out.push(')');
+                } else {
+                    self.emit_expr(target, None);
+                    let _ = write!(self.out, " {} ", msl_assign_op(*op));
+                    self.emit_expr(value, None);
+                }
             }
             Stmt::Expr { expr, .. } => self.emit_expr(expr, None),
             _ => {}
@@ -1006,16 +1062,6 @@ const fn msl_binop(op: BinaryOp) -> &'static str {
         BinaryOp::BitXor => "^",
         BinaryOp::Shl => "<<",
         BinaryOp::Shr => ">>",
-    }
-}
-
-fn infer_const_msl_type(expr: &Expr) -> String {
-    match expr {
-        Expr::BoolLit(_) => "bool".to_owned(),
-        Expr::IntLit(_) => "int".to_owned(),
-        Expr::UintLit(_) => "uint".to_owned(),
-        Expr::TypeConstruct { ty, .. } => msl_type(ty),
-        _ => "float".to_owned(),
     }
 }
 

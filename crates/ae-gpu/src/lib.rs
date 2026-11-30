@@ -1268,4 +1268,110 @@ mod tests {
         drop(library);
         Ok(())
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_executes_fmod_assign_and_untyped_consts() -> Result<(), GpuError> {
+        let device = Device::new(BackendKind::Metal)?;
+        let fmod_actual = run_vec4_compute_oracle(
+            &device,
+            "var a: f32 = 5.5; a %= 2.0; var v = vec2<f32>(5.5, 7.25); v %= vec2<f32>(2.0, 3.0); output_data[0] = vec4<f32>(a, v.x, v.y, 1.0);",
+        )?;
+        assert_eq!(fmod_actual, [1.5, 1.5, 1.25, 1.0]);
+
+        let untyped_consts = r"
+            const A = 1u;
+            const B = A + 2u;
+            const V = vec2<f32>(1.0, 2.0) + vec2<f32>(3.0, 4.0);
+            @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                out[0] = vec4<f32>(f32(B), V.x, V.y, 0.0);
+            }
+        ";
+        let lib = device.compile_wgsl(untyped_consts)?;
+        let pipe = device.create_compute_pipeline(&lib, "cs_main")?;
+        let buf =
+            device.create_buffer(16, BufferUsage::STORAGE_WRITE.union(BufferUsage::COPY_SRC))?;
+        let bindings = [BufferBinding {
+            buffer: &buf,
+            offset: 0,
+            index: 0,
+        }];
+        device.execute_compute(ComputeDispatch {
+            pipeline: &pipe,
+            bindings: &bindings,
+            threads: Extent3d::new(1, 1, 1),
+            threads_per_workgroup: Extent3d::new(1, 1, 1),
+        })?;
+        let bytes = device.read_buffer(&buf, 0, 16)?;
+        let values = [
+            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        ];
+        assert_eq!(values, [3.0, 4.0, 6.0, 0.0]);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_executes_private_globals_and_zero_length_buffer_edges() -> Result<(), GpuError> {
+        let device = Device::new(BackendKind::Metal)?;
+        let private_compute = r"
+            var<private> acc: u32;
+            var<private> base: u32 = 10u;
+            fn bump(delta: u32) {
+                acc += delta + base;
+            }
+            @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                bump(32u);
+                out[0] = acc;
+            }
+        ";
+        let lib = device.compile_wgsl(private_compute)?;
+        let pipe = device.create_compute_pipeline(&lib, "cs_main")?;
+        let u32_buf =
+            device.create_buffer(4, BufferUsage::STORAGE_WRITE.union(BufferUsage::COPY_SRC))?;
+        let u32_bindings = [BufferBinding {
+            buffer: &u32_buf,
+            offset: 0,
+            index: 0,
+        }];
+        device.execute_compute(ComputeDispatch {
+            pipeline: &pipe,
+            bindings: &u32_bindings,
+            threads: Extent3d::new(1, 1, 1),
+            threads_per_workgroup: Extent3d::new(1, 1, 1),
+        })?;
+        let bytes = device.read_buffer(&u32_buf, 0, 4)?;
+        assert_eq!(
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            42
+        );
+
+        let private_fragment = r"
+            var<private> tint: vec4<f32> = vec4<f32>(0.25, 0.5, 0.75, 1.0);
+            fn shade(scale: f32) -> vec4<f32> {
+                return tint * scale;
+            }
+            @fragment
+            fn fs_main() -> @location(0) vec4<f32> {
+                return shade(0.5);
+            }
+        ";
+        let _frag_lib = device.compile_wgsl(private_fragment)?;
+
+        // Zero-length buffer read/write at exact buffer end must succeed without UB.
+        let mut edge_buf =
+            device.create_buffer(16, BufferUsage::COPY_DST.union(BufferUsage::COPY_SRC))?;
+        device.write_buffer(&mut edge_buf, 16, &[])?;
+        assert_eq!(device.read_buffer(&edge_buf, 16, 0)?, Vec::<u8>::new());
+        assert!(device.write_buffer(&mut edge_buf, 16, &[1]).is_err());
+        assert!(device.read_buffer(&edge_buf, 15, 2).is_err());
+        Ok(())
+    }
 }

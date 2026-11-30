@@ -137,13 +137,13 @@ fn make_nsstring(text: &str) -> Result<OwnedObject, GpuError> {
     }
     let cls = ffi::class(c"NSString")
         .ok_or_else(|| GpuError::DeviceCreation("Objective-C class NSString not found".into()))?;
+    let init = required_selector(c"initWithBytes:length:encoding:")?;
     let alloc = ffi::send_id0(cls, required_selector(c"alloc")?);
     if alloc.is_null() {
         return Err(GpuError::ResourceCreation(
             "NSString alloc returned null".into(),
         ));
     }
-    let init = required_selector(c"initWithBytes:length:encoding:")?;
     let object = ffi::send_id2_ptr_usize_usize(
         alloc,
         init,
@@ -152,7 +152,9 @@ fn make_nsstring(text: &str) -> Result<OwnedObject, GpuError> {
         NS_UTF8_STRING_ENCODING,
     );
     if object.is_null() {
-        ffi::release_object(alloc);
+        // In Objective-C memory management, `init*` consumes `self` (`alloc`)
+        // and already releases it before returning `nil`; releasing `alloc`
+        // again would be a double-release on OOM.
         return Err(GpuError::ResourceCreation(
             "NSString initWithBytes:length:encoding: returned null".into(),
         ));
@@ -288,10 +290,17 @@ impl MetalDevice {
                 "Objective-C class MTLRenderPipelineDescriptor not found".into(),
             )
         })?;
+        let init = required_selector(c"init")?;
         let alloc = ffi::send_id0(cls, required_selector(c"alloc")?);
-        let descriptor = ffi::send_id0(alloc, required_selector(c"init")?);
+        if alloc.is_null() {
+            return Err(GpuError::ResourceCreation(
+                "MTLRenderPipelineDescriptor alloc returned null".into(),
+            ));
+        }
+        let descriptor = ffi::send_id0(alloc, init);
         if descriptor.is_null() {
-            ffi::release_object(alloc);
+            // In Objective-C memory management, `init` consumes `self` (`alloc`)
+            // and already releases it before returning `nil`; do not double-release.
             return Err(GpuError::ResourceCreation(
                 "MTLRenderPipelineDescriptor init returned null".into(),
             ));

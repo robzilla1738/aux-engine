@@ -18,6 +18,7 @@ pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// Emitted SPIR-V version word (`1.5`).
 pub const SPIRV_VERSION_1_5: u32 = 0x0001_0500;
 const AE_GENERATOR_ID: u32 = 0x0041_4501;
+const MAX_TYPE_RECURSION_DEPTH: u32 = 64;
 
 // SPIR-V opcodes
 const OP_NAME: u16 = 5;
@@ -417,6 +418,9 @@ struct SpirvBuilder<'a> {
     type_cache: HashMap<TypeKey, u32>,
     const_cache: HashMap<ConstKey, u32>,
     struct_defs: HashMap<&'a str, &'a StructDef>,
+    block_decorated_structs: HashSet<u32>,
+    layout_decorated_structs: HashSet<u32>,
+    visiting_structs: HashSet<String>,
     global_slots: HashMap<String, LocalSlot>,
     const_values: HashMap<String, (u32, Type)>,
     fn_ids: HashMap<String, u32>,
@@ -443,6 +447,9 @@ impl<'a> SpirvBuilder<'a> {
             type_cache: HashMap::new(),
             const_cache: HashMap::new(),
             struct_defs,
+            block_decorated_structs: HashSet::new(),
+            layout_decorated_structs: HashSet::new(),
+            visiting_structs: HashSet::new(),
             global_slots: HashMap::new(),
             const_values: HashMap::new(),
             fn_ids: HashMap::new(),
@@ -553,6 +560,9 @@ impl<'a> SpirvBuilder<'a> {
                     OP_MEMBER_DECORATE,
                     &[wrap_id, 0, DEC_OFFSET, 0],
                 );
+                // Recursively decorate any structs reachable inside `g.ty`
+                // (e.g. `array<Item>`, `array<Item, N>`, and nested structs).
+                self.decorate_buffer_reachable_structs(&g.ty, 0);
                 let key = TypeKey::WrapperStruct(wrap_name);
                 self.type_cache.insert(key.clone(), wrap_id);
                 (key, true)
@@ -603,20 +613,52 @@ impl<'a> SpirvBuilder<'a> {
     }
 
     fn decorate_block_struct(&mut self, struct_id: u32, sname: &str) {
-        push_inst(&mut self.annotations, OP_DECORATE, &[struct_id, DEC_BLOCK]);
-        if let Some(sdef) = self.struct_defs.get(sname).copied() {
-            let mut offset = 0u32;
-            for (idx, field) in sdef.fields.iter().enumerate() {
-                let align = std430_align(&field.ty, &self.struct_defs);
-                offset = align_up(offset, align);
-                let member_idx = u32::try_from(idx).unwrap_or(0);
-                push_inst(
-                    &mut self.annotations,
-                    OP_MEMBER_DECORATE,
-                    &[struct_id, member_idx, DEC_OFFSET, offset],
-                );
-                offset = offset.saturating_add(std430_size(&field.ty, &self.struct_defs));
+        if self.block_decorated_structs.insert(struct_id) {
+            push_inst(&mut self.annotations, OP_DECORATE, &[struct_id, DEC_BLOCK]);
+        }
+        self.decorate_struct_layout(struct_id, sname, 0);
+    }
+
+    fn decorate_buffer_reachable_structs(&mut self, ty: &Type, depth: u32) {
+        if depth >= MAX_TYPE_RECURSION_DEPTH {
+            return;
+        }
+        match ty {
+            Type::Struct(sname) => {
+                let struct_id = self.type_id(ty);
+                self.decorate_struct_layout(struct_id, sname, depth + 1);
             }
+            Type::Array { elem, .. } => {
+                // Ensure the array type itself is materialized with its `ArrayStride`
+                // decoration, then recurse into its element type.
+                let _ = self.type_id(ty);
+                self.decorate_buffer_reachable_structs(elem, depth + 1);
+            }
+            _ => {}
+        }
+    }
+
+    fn decorate_struct_layout(&mut self, struct_id: u32, sname: &str, depth: u32) {
+        if depth >= MAX_TYPE_RECURSION_DEPTH || !self.layout_decorated_structs.insert(struct_id) {
+            return;
+        }
+        let field_tys: Vec<Type> = self
+            .struct_defs
+            .get(sname)
+            .map(|sdef| sdef.fields.iter().map(|f| f.ty.clone()).collect())
+            .unwrap_or_default();
+        let mut offset = 0u32;
+        for (idx, field_ty) in field_tys.iter().enumerate() {
+            let align = std430_align(field_ty, &self.struct_defs);
+            offset = align_up(offset, align);
+            let member_idx = u32::try_from(idx).unwrap_or(0);
+            push_inst(
+                &mut self.annotations,
+                OP_MEMBER_DECORATE,
+                &[struct_id, member_idx, DEC_OFFSET, offset],
+            );
+            self.decorate_buffer_reachable_structs(field_ty, depth + 1);
+            offset = offset.saturating_add(std430_size(field_ty, &self.struct_defs));
         }
     }
 
@@ -2100,13 +2142,20 @@ impl<'a> SpirvBuilder<'a> {
 
     fn type_id(&mut self, ty: &Type) -> u32 {
         let key = type_to_key(ty);
-        self.type_id_from_key(key)
+        self.type_id_from_key_depth(key, 0)
+    }
+
+    fn type_id_from_key(&mut self, key: TypeKey) -> u32 {
+        self.type_id_from_key_depth(key, 0)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn type_id_from_key(&mut self, key: TypeKey) -> u32 {
+    fn type_id_from_key_depth(&mut self, key: TypeKey, depth: u32) -> u32 {
         if let Some(&id) = self.type_cache.get(&key) {
             return id;
+        }
+        if depth >= MAX_TYPE_RECURSION_DEPTH {
+            return self.type_id_from_key_depth(TypeKey::U32, 0);
         }
         let id = match &key {
             TypeKey::Void => {
@@ -2135,7 +2184,8 @@ impl<'a> SpirvBuilder<'a> {
                 id
             }
             TypeKey::Vector(size, scalar) => {
-                let comp = self.type_id(&Type::Scalar(*scalar));
+                let comp =
+                    self.type_id_from_key_depth(type_to_key(&Type::Scalar(*scalar)), depth + 1);
                 let id = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
@@ -2145,10 +2195,8 @@ impl<'a> SpirvBuilder<'a> {
                 id
             }
             TypeKey::Matrix(cols, rows, scalar) => {
-                let col_ty = self.type_id(&Type::Vector {
-                    size: *rows,
-                    scalar: *scalar,
-                });
+                let col_ty =
+                    self.type_id_from_key_depth(TypeKey::Vector(*rows, *scalar), depth + 1);
                 let id = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
@@ -2158,7 +2206,7 @@ impl<'a> SpirvBuilder<'a> {
                 id
             }
             TypeKey::Array(elem, count) => {
-                let elem_id = self.type_id_from_key((**elem).clone());
+                let elem_id = self.type_id_from_key_depth((**elem).clone(), depth + 1);
                 let len_id = self.const_u32(*count);
                 let id = self.alloc_id();
                 push_inst(
@@ -2175,7 +2223,7 @@ impl<'a> SpirvBuilder<'a> {
                 id
             }
             TypeKey::RuntimeArray(elem) => {
-                let elem_id = self.type_id_from_key((**elem).clone());
+                let elem_id = self.type_id_from_key_depth((**elem).clone(), depth + 1);
                 let id = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
@@ -2191,6 +2239,11 @@ impl<'a> SpirvBuilder<'a> {
                 id
             }
             TypeKey::Struct(name) => {
+                if !self.visiting_structs.insert(name.clone()) {
+                    // Defense in depth: validator already rejects cyclic structs,
+                    // but never stack-overflow even if invoked directly.
+                    return self.type_id_from_key_depth(TypeKey::U32, 0);
+                }
                 let field_tys: Vec<Type> = self
                     .struct_defs
                     .get(name.as_str())
@@ -2199,8 +2252,9 @@ impl<'a> SpirvBuilder<'a> {
                 let mut member_ids = Vec::with_capacity(field_tys.len() + 1);
                 let mut resolved = Vec::with_capacity(field_tys.len());
                 for ft in &field_tys {
-                    resolved.push(self.type_id(ft));
+                    resolved.push(self.type_id_from_key_depth(type_to_key(ft), depth + 1));
                 }
+                self.visiting_structs.remove(name.as_str());
                 let id = self.alloc_id();
                 member_ids.push(id);
                 member_ids.extend(resolved);
@@ -2209,7 +2263,7 @@ impl<'a> SpirvBuilder<'a> {
                 id
             }
             TypeKey::Image2d(s) => {
-                let st = self.type_id(&Type::Scalar(*s));
+                let st = self.type_id_from_key_depth(type_to_key(&Type::Scalar(*s)), depth + 1);
                 let id = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
@@ -2224,7 +2278,7 @@ impl<'a> SpirvBuilder<'a> {
                 id
             }
             TypeKey::SampledImage(s) => {
-                let img = self.type_id(&Type::Texture2d(*s));
+                let img = self.type_id_from_key_depth(TypeKey::Image2d(*s), depth + 1);
                 let id = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
@@ -2234,7 +2288,7 @@ impl<'a> SpirvBuilder<'a> {
                 id
             }
             TypeKey::Pointer(sc, pointee) => {
-                let p_id = self.type_id_from_key((**pointee).clone());
+                let p_id = self.type_id_from_key_depth((**pointee).clone(), depth + 1);
                 let id = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
@@ -2244,10 +2298,10 @@ impl<'a> SpirvBuilder<'a> {
                 id
             }
             TypeKey::Function(ret, params) => {
-                let r_id = self.type_id_from_key((**ret).clone());
+                let r_id = self.type_id_from_key_depth((**ret).clone(), depth + 1);
                 let p_ids: Vec<u32> = params
                     .iter()
-                    .map(|pk| self.type_id_from_key(pk.clone()))
+                    .map(|pk| self.type_id_from_key_depth(pk.clone(), depth + 1))
                     .collect();
                 let id = self.alloc_id();
                 let mut ops = vec![id, r_id];
@@ -2536,24 +2590,48 @@ const fn swizzle_index(b: u8) -> Option<u8> {
 }
 
 fn std430_align(ty: &Type, structs: &HashMap<&str, &StructDef>) -> u32 {
+    std430_align_depth(ty, structs, 0)
+}
+
+fn std430_align_depth(ty: &Type, structs: &HashMap<&str, &StructDef>, depth: u32) -> u32 {
+    if depth >= MAX_TYPE_RECURSION_DEPTH {
+        return 4;
+    }
     match ty {
         Type::Vector { size: 2, .. } => 8,
         Type::Vector { size: 3 | 4, .. } | Type::Matrix { .. } => 16,
-        Type::Array { elem, .. } => std430_align(elem, structs),
+        Type::Array { elem, .. } => std430_align_depth(elem, structs, depth + 1),
         Type::Struct(name) => structs
             .get(name.as_str())
-            .and_then(|s| s.fields.iter().map(|f| std430_align(&f.ty, structs)).max())
+            .and_then(|s| {
+                s.fields
+                    .iter()
+                    .map(|f| std430_align_depth(&f.ty, structs, depth + 1))
+                    .max()
+            })
             .unwrap_or(4),
         _ => 4,
     }
 }
 
 fn std430_size(ty: &Type, structs: &HashMap<&str, &StructDef>) -> u32 {
+    std430_size_depth(ty, structs, 0)
+}
+
+fn std430_size_depth(ty: &Type, structs: &HashMap<&str, &StructDef>, depth: u32) -> u32 {
+    if depth >= MAX_TYPE_RECURSION_DEPTH {
+        return 4;
+    }
     match ty {
         Type::Vector { size, .. } => u32::from(*size) * 4,
         Type::Matrix { cols, rows, .. } => u32::from(*cols) * align_up(u32::from(*rows) * 4, 16),
         Type::Array { elem, count } => {
-            std430_size(elem, structs).saturating_mul(count.unwrap_or(1))
+            let stride = align_up(
+                std430_size_depth(elem, structs, depth + 1),
+                std430_align_depth(elem, structs, depth + 1),
+            )
+            .max(4);
+            stride.saturating_mul(count.unwrap_or(1))
         }
         Type::Struct(name) => {
             let Some(sdef) = structs.get(name.as_str()) else {
@@ -2562,9 +2640,9 @@ fn std430_size(ty: &Type, structs: &HashMap<&str, &StructDef>) -> u32 {
             let mut off = 0u32;
             let mut max_a = 4u32;
             for f in &sdef.fields {
-                let a = std430_align(&f.ty, structs);
+                let a = std430_align_depth(&f.ty, structs, depth + 1);
                 max_a = max_a.max(a);
-                off = align_up(off, a).saturating_add(std430_size(&f.ty, structs));
+                off = align_up(off, a).saturating_add(std430_size_depth(&f.ty, structs, depth + 1));
             }
             align_up(off, max_a)
         }
@@ -2572,30 +2650,40 @@ fn std430_size(ty: &Type, structs: &HashMap<&str, &StructDef>) -> u32 {
     }
 }
 
-fn key_std430_size(key: &TypeKey, structs: &HashMap<&str, &StructDef>) -> u32 {
+fn key_std430_size_depth(key: &TypeKey, structs: &HashMap<&str, &StructDef>, depth: u32) -> u32 {
+    if depth >= MAX_TYPE_RECURSION_DEPTH {
+        return 4;
+    }
     match key {
         TypeKey::Vector(sz, _) => u32::from(*sz) * 4,
         TypeKey::Matrix(cols, rows, _) => u32::from(*cols) * align_up(u32::from(*rows) * 4, 16),
-        TypeKey::Struct(name) => std430_size(&Type::Struct(name.clone()), structs),
+        TypeKey::Struct(name) => std430_size_depth(&Type::Struct(name.clone()), structs, depth + 1),
         TypeKey::Array(elem, count) => {
-            key_std430_array_stride(elem, structs).saturating_mul(*count)
+            key_std430_array_stride_depth(elem, structs, depth + 1).saturating_mul(*count)
         }
-        TypeKey::RuntimeArray(elem) => key_std430_array_stride(elem, structs),
+        TypeKey::RuntimeArray(elem) => key_std430_array_stride_depth(elem, structs, depth + 1),
         _ => 4,
     }
 }
 
-fn key_std430_align(key: &TypeKey, structs: &HashMap<&str, &StructDef>) -> u32 {
+fn key_std430_align_depth(key: &TypeKey, structs: &HashMap<&str, &StructDef>, depth: u32) -> u32 {
+    if depth >= MAX_TYPE_RECURSION_DEPTH {
+        return 4;
+    }
     match key {
         TypeKey::Vector(2, _) => 8,
         TypeKey::Vector(3 | 4, _) | TypeKey::Matrix(_, _, _) => 16,
-        TypeKey::Array(elem, _) | TypeKey::RuntimeArray(elem) => key_std430_align(elem, structs),
+        TypeKey::Array(elem, _) | TypeKey::RuntimeArray(elem) => {
+            key_std430_align_depth(elem, structs, depth + 1)
+        }
         TypeKey::Struct(name) => structs
             .get(name.as_str())
             .and_then(|sdef| {
                 sdef.fields
                     .iter()
-                    .map(|field| key_std430_align(&type_to_key(&field.ty), structs))
+                    .map(|field| {
+                        key_std430_align_depth(&type_to_key(&field.ty), structs, depth + 1)
+                    })
                     .max()
             })
             .unwrap_or(4),
@@ -2604,9 +2692,17 @@ fn key_std430_align(key: &TypeKey, structs: &HashMap<&str, &StructDef>) -> u32 {
 }
 
 fn key_std430_array_stride(key: &TypeKey, structs: &HashMap<&str, &StructDef>) -> u32 {
+    key_std430_array_stride_depth(key, structs, 0)
+}
+
+fn key_std430_array_stride_depth(
+    key: &TypeKey,
+    structs: &HashMap<&str, &StructDef>,
+    depth: u32,
+) -> u32 {
     align_up(
-        key_std430_size(key, structs),
-        key_std430_align(key, structs),
+        key_std430_size_depth(key, structs, depth),
+        key_std430_align_depth(key, structs, depth),
     )
     .max(4)
 }

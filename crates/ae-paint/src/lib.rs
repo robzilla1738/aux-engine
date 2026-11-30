@@ -237,4 +237,54 @@ mod tests {
         lower_display_list(16, 16, LinearColor::TRANSPARENT, &single, &trees)?;
         Ok(())
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn disjoint_nested_clips_render_zero_pixels_on_cpu_and_gpu() -> Result<(), PaintError> {
+        let mut allocator = SlotAllocator::new();
+        let slot = allocator
+            .allocate()
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        let mut trees = PaintPropertyTrees::new();
+        let clip_a = trees.clips.insert(
+            None,
+            TransformNodeId::ROOT,
+            ClipShape::Rect(
+                Rect::new(0.0, 0.0, 5.0, 5.0).map_err(|err| PaintError::Raster(err.to_string()))?,
+            ),
+        )?;
+        let clip_b = trees.clips.insert(
+            Some(clip_a),
+            TransformNodeId::ROOT,
+            ClipShape::Rect(
+                Rect::new(10.0, 10.0, 15.0, 15.0)
+                    .map_err(|err| PaintError::Raster(err.to_string()))?,
+            ),
+        )?;
+        let list = DisplayList {
+            items: vec![DisplayItem {
+                node: slot,
+                kind: DisplayItemKind::SolidRect {
+                    rect: Rect::new(0.0, 0.0, 16.0, 16.0)
+                        .map_err(|err| PaintError::Raster(err.to_string()))?,
+                    color: LinearColor::new(1.0, 0.0, 0.0, 1.0)
+                        .map_err(|err| PaintError::Raster(err.to_string()))?,
+                },
+                transform: TransformNodeId::ROOT,
+                clip: Some(clip_b),
+                effect: EffectNodeId::ROOT,
+                scroll: ScrollNodeId::ROOT,
+            }],
+        };
+        let scene = lower_display_list(16, 16, LinearColor::TRANSPARENT, &list, &trees)?;
+        let cpu = CpuRasterizer::new()
+            .rasterize(&scene)
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        let gpu = ae_raster::HybridRasterizer::new()
+            .and_then(|rasterizer| rasterizer.rasterize(&scene))
+            .map_err(|err| PaintError::Raster(err.to_string()))?;
+        assert_eq!(cpu.pixels, gpu.pixels);
+        assert!(gpu.pixels.iter().all(|&b| b == 0));
+        Ok(())
+    }
 }

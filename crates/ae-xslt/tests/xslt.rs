@@ -211,3 +211,72 @@ fn namespace_aware_patterns_match_expanded_names() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn result_tree_fragment_variables_copy_nodes_instead_of_flattening() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output method="xml" omit-xml-declaration="yes"/><xsl:template match="/"><out><xsl:variable name="frag"><b attr="v">text</b></xsl:variable><xsl:copy-of select="$frag"/></out></xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, "<r/>", &[])?;
+    if !out.contains(r#"<b attr="v">text</b>"#) {
+        return Err(format!(
+            "result-tree fragment was not copied as nodes: {out}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn top_level_variables_resolve_legal_forward_dependencies_and_reject_cycles() -> Result<(), String>
+{
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output method="text"/><xsl:variable name="a" select="$b"/><xsl:variable name="b" select="'ok'"/><xsl:template match="/"><xsl:value-of select="$a"/></xsl:template></xsl:stylesheet>"#;
+    if transform(ss, "<r/>", &[])? != "ok" {
+        return Err("forward top-level variable reference failed".into());
+    }
+    let cyclic = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:variable name="a" select="$b"/><xsl:variable name="b" select="$a"/><xsl:template match="/">x</xsl:template></xsl:stylesheet>"#;
+    if transform(cyclic, "<r/>", &[]).is_ok() {
+        return Err("circular top-level variables accepted".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn unprefixed_patterns_do_not_match_default_namespace_elements() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output method="text"/><xsl:template match="a">MATCHED</xsl:template><xsl:template match="/"><xsl:apply-templates/></xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, r#"<a xmlns="urn:default"/>"#, &[])?;
+    if out.contains("MATCHED") {
+        return Err(format!("unprefixed QName matched default namespace: {out}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn constructed_qnames_resolve_namespaces_and_invalid_attribute_names_error() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:p="urn:p"><xsl:output method="xml" omit-xml-declaration="yes"/><xsl:template match="/"><xsl:element name="p:out">x</xsl:element></xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, "<r/>", &[])?;
+    if !out.contains(r#"xmlns:p="urn:p""#) {
+        return Err(format!("namespace declaration missing: {out}"));
+    }
+    let bad = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><out><xsl:attribute name="'bad name'">x</xsl:attribute></out></xsl:template></xsl:stylesheet>"#;
+    if transform(bad, "<r/>", &[]).is_ok() {
+        return Err("invalid dynamic attribute QName accepted".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn specific_attribute_pattern_priority_beats_attribute_wildcard() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output method="text"/><xsl:template match="/"><xsl:apply-templates select="/r/@a"/></xsl:template><xsl:template match="@a">SPECIFIC</xsl:template><xsl:template match="@*">WILDCARD</xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, r#"<r a="v"/>"#, &[])?;
+    if out != "SPECIFIC" {
+        return Err(format!("wrong attribute priority result: {out}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn legitimate_template_recursion_depth_forty_is_allowed_and_cycles_bounded() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output method="text"/><xsl:template match="/"><xsl:call-template name="n"><xsl:with-param name="depth" select="40"/></xsl:call-template></xsl:template><xsl:template name="n"><xsl:param name="depth" select="0"/><xsl:choose><xsl:when test="$depth &lt;= 0">done</xsl:when><xsl:otherwise><xsl:call-template name="n"><xsl:with-param name="depth" select="$depth - 1"/></xsl:call-template></xsl:otherwise></xsl:choose></xsl:template></xsl:stylesheet>"#;
+    if transform(ss, "<r/>", &[])? != "done" {
+        return Err("legitimate depth-40 recursion rejected".into());
+    }
+    Ok(())
+}

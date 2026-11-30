@@ -90,6 +90,83 @@ fn fast_path_falls_back_before_mutation_for_complex_input() -> Result<(), String
     Ok(())
 }
 
+#[test]
+fn fast_path_differential_corpus_positive_and_negative() -> Result<(), String> {
+    let positive = [
+        "",
+        "plain &amp; text",
+        "<div>one</div>",
+        "<div a=1 a=2>x</div>",
+        "<div><span title='&copy;'>x</span><br></div><!--c-->",
+        "<b><i><u>deep</u></i></b>",
+        "<div><img src=x alt='a&amp;b'><input disabled><wbr></div>",
+        "<font color=red>x</font><tt>y</tt>",
+    ];
+    let negative = [
+        "<p>paragraph</p>",
+        "<div><span>x</div></span>",
+        "<div><b>x",
+        "</div>",
+        "<table><tr><td>x</td></tr></table>",
+        "<select><option>x</option></select>",
+        "<script>if(a<b)x()</script>",
+        "<template><div>x</div></template>",
+        "<?pi data?>",
+        "<!doctype html>",
+        "<div/>x",
+        "<svg><circle/></svg>",
+        "<div>\0</div>",
+    ];
+    for input in positive.iter().chain(&negative) {
+        let fast = HtmlFastPathParser::parse_fragment(input).map_err(|e| e.to_string())?;
+        let full = parse_fragment(Namespace::Html, "div", input).map_err(|e| e.to_string())?;
+        let fast_dump = fast.result.document.html5lib_tree_dump();
+        let full_dump = full.document.html5lib_tree_dump();
+        if fast_dump != full_dump {
+            return Err(format!(
+                "differential mismatch for {input:?}\nfast:\n{fast_dump}\nfull:\n{full_dump}"
+            ));
+        }
+    }
+    for input in positive {
+        let fast = HtmlFastPathParser::parse_fragment(input).map_err(|e| e.to_string())?;
+        if !fast.used_fast_path {
+            return Err(format!("positive corpus input fell back: {input:?}"));
+        }
+    }
+    for input in negative {
+        let fast = HtmlFastPathParser::parse_fragment(input).map_err(|e| e.to_string())?;
+        if fast.used_fast_path {
+            return Err(format!("negative corpus input used fast path: {input:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn template_fragment_forms_and_customizable_select_match_current_html() -> Result<(), String> {
+    let form = parse_fragment(
+        Namespace::Html,
+        "template",
+        "<br>BC<form>D<div>E</form>F</div>G",
+    )
+    .map_err(|e| e.to_string())?;
+    let dump = form.document.html5lib_tree_dump();
+    if !dump.contains("| <form>\n|   \"D\"\n|   <div>\n|     \"E\"\n| \"FG\"") {
+        return Err(format!("template form fragment mismatch:\n{dump}"));
+    }
+
+    let select =
+        parse_document("<select><button><selectedcontent></button><option>x<i>i<b>ib</i>b")
+            .map_err(|e| e.to_string())?;
+    let dump = select.document.html5lib_tree_dump();
+    if !dump.contains("<selectedcontent>") || !dump.contains("|           <b>\n|             \"b\"")
+    {
+        return Err(format!("selectedcontent mirror mismatch:\n{dump}"));
+    }
+    Ok(())
+}
+
 fn count_shadow_roots(document: &ae_html::HtmlDocument, slot: ae_base::NodeSlot) -> usize {
     let own = match &document.node(slot).map(|node| &node.kind) {
         Some(NodeKind::Element(el)) if el.shadow_root.is_some() => 1,

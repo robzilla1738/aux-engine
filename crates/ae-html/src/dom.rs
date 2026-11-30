@@ -517,6 +517,97 @@ impl HtmlDocument {
         }
     }
 
+    fn descendants_of(&self, root: NodeSlot) -> Vec<NodeSlot> {
+        let mut out = Vec::new();
+        let mut stack: Vec<_> = self.children(root).iter().rev().copied().collect();
+        while let Some(slot) = stack.pop() {
+            out.push(slot);
+            for child in self.children(slot).iter().rev() {
+                stack.push(*child);
+            }
+        }
+        out
+    }
+
+    fn clone_subtree_into(&mut self, source: NodeSlot, parent: NodeSlot) {
+        let Some(kind) = self.node(source).map(|node| node.kind.clone()) else {
+            return;
+        };
+        let copy = match kind {
+            NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
+            NodeKind::Doctype(data) => {
+                self.create_doctype(data.name, data.public_id, data.system_id)
+            }
+            NodeKind::Element(el) => {
+                let attributes = el.attributes.clone();
+                self.create_element_with_atom(el.namespace, el.tag, attributes)
+            }
+            NodeKind::Text(text) => self.create_text(text),
+            NodeKind::Comment(data) => self.create_comment(data),
+            NodeKind::ProcessingInstruction { target, data } => {
+                self.create_processing_instruction(target, data)
+            }
+        };
+        let Some(copy) = copy else {
+            return;
+        };
+        self.append_child(parent, copy);
+        let children: Vec<_> = self.children(source).clone();
+        for child in children {
+            self.clone_subtree_into(child, copy);
+        }
+        // Template contents are not ordinary light-DOM children; copy the inert contents too.
+        if let (Some(source_contents), Some(copy_contents)) =
+            (self.template_contents(source), self.template_contents(copy))
+        {
+            let template_children: Vec<_> = self.children(source_contents).clone();
+            for child in template_children {
+                self.clone_subtree_into(child, copy_contents);
+            }
+        }
+    }
+
+    /// Populates each `<selectedcontent>` mirror from the select's chosen option.
+    ///
+    /// Spec: WHATWG HTML §4.10.11 (`<selectedcontent>` clone behavior for customizable select).
+    pub fn update_selectedcontent_mirrors(&mut self) {
+        let slots: Vec<_> = self.nodes.iter().flatten().map(|node| node.slot).collect();
+        for select in slots {
+            if !self.is_html_element(select, "select") {
+                continue;
+            }
+            let descendants = self.descendants_of(select);
+            let Some(mirror) = descendants
+                .iter()
+                .copied()
+                .find(|slot| self.is_html_element(*slot, "selectedcontent"))
+            else {
+                continue;
+            };
+            let options: Vec<_> = descendants
+                .iter()
+                .copied()
+                .filter(|slot| self.is_html_element(*slot, "option"))
+                .collect();
+            let chosen = options
+                .iter()
+                .copied()
+                .find(|slot| self.attr_value(*slot, "selected").is_some())
+                .or_else(|| options.first().copied());
+            let Some(chosen) = chosen else {
+                continue;
+            };
+            let old: Vec<_> = self.children(mirror).clone();
+            for child in old {
+                self.remove_from_parent(child);
+            }
+            let chosen_children: Vec<_> = self.children(chosen).clone();
+            for child in chosen_children {
+                self.clone_subtree_into(child, mirror);
+            }
+        }
+    }
+
     /// Detaches `child` from its current parent, if any.
     pub fn remove_from_parent(&mut self, child: NodeSlot) {
         let Some(node) = self.node(child) else {

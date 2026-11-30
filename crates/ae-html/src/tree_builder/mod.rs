@@ -303,9 +303,11 @@ pub(super) struct TreeBuilder<'a> {
 
 impl<'a> TreeBuilder<'a> {
     fn new_document(input: &'a str, options: HtmlParserOptions) -> Self {
+        let mut document = HtmlDocument::new();
+        document.set_scripting_enabled(options.scripting_enabled);
         Self {
             tokenizer: Tokenizer::new(input),
-            document: HtmlDocument::new(),
+            document,
             options,
             mode: InsertionMode::Initial,
             original_mode: None,
@@ -387,6 +389,7 @@ impl<'a> TreeBuilder<'a> {
             }
         }
 
+        self.document.update_selectedcontent_mirrors();
         if self.context_element.is_some() {
             self.finish_fragment();
         }
@@ -398,8 +401,16 @@ impl<'a> TreeBuilder<'a> {
 
     fn finish_fragment(&mut self) {
         let root = self.document.root();
-        if let Some(&html) = self.open_elements.first() {
-            let children = self.document.children(html);
+        // The html element is a fragment-parser implementation artifact, regardless of how
+        // malformed form/template/table markup mutated the open-element stack. Unwrap that
+        // artifact by identity in the fragment root instead of assuming it remains stack bottom.
+        let html = self.document.children(root).iter().copied().find(|node| {
+            self.document
+                .element_name(*node)
+                .is_some_and(|(ns, tag)| ns == crate::Namespace::Html && tag == "html")
+        });
+        if let Some(html) = html {
+            let children: Vec<_> = self.document.children(html).clone();
             for child in children {
                 self.document.append_child(root, child);
             }
@@ -796,7 +807,11 @@ impl<'a> TreeBuilder<'a> {
     }
 
     pub(super) fn insert_phantom(&mut self, name: &str) -> NodeSlot {
-        self.insert_element(true, Namespace::Html, name, Vec::new())
+        let node = self.insert_element(true, Namespace::Html, name, Vec::new());
+        if name == "body" {
+            self.frameset_ok = true;
+        }
+        node
     }
 
     /// Spec: WHATWG HTML §13.2.6.2 (generic RCDATA/RAWTEXT parsing algorithm).
@@ -864,6 +879,31 @@ impl<'a> TreeBuilder<'a> {
         self.open_elements
             .iter()
             .any(|node| self.is_html_element(*node, name))
+    }
+
+    /// Whether `name` occurs before the nearest enclosing select when scanning inward from the
+    /// current node. Unlike select scope, formatting elements are transparent here; this predicate
+    /// only determines whether an end tag belongs to markup inside the current select.
+    pub(super) fn in_select_contents_named(&self, name: &str) -> bool {
+        for &node in self.open_elements.iter().rev() {
+            if self.is_html_element(node, name) {
+                return true;
+            }
+            if self.is_html_element(node, "select") {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Whether template parsing semantics apply. During fragment parsing the context element is
+    /// not itself pushed onto the stack, but a template context still selects the template-specific
+    /// form algorithms used for template contents.
+    pub(super) fn in_template_contents(&self) -> bool {
+        self.in_html_elem_named("template")
+            || self
+                .context_element
+                .is_some_and(|node| self.is_html_element(node, "template"))
     }
 
     fn is_mathml_text_integration_point(&self, slot: NodeSlot) -> bool {
@@ -1081,7 +1121,38 @@ impl<'a> TreeBuilder<'a> {
                 | "p"
                 | "section"
                 | "span"
-        ) || local.contains('-')
+        ) || (local.contains('-') && Self::valid_custom_element_name(local))
+    }
+
+    /// HTML custom-element-name production and reserved-name exclusion.
+    /// Spec: WHATWG HTML §4.13.2 (valid custom element name).
+    fn valid_custom_element_name(name: &str) -> bool {
+        const RESERVED: &[&str] = &[
+            "annotation-xml",
+            "color-profile",
+            "font-face",
+            "font-face-src",
+            "font-face-uri",
+            "font-face-format",
+            "font-face-name",
+            "missing-glyph",
+        ];
+        fn pcen_char(c: char) -> bool {
+            matches!(c,
+                '-' | '.' | '0'..='9' | '_' | 'a'..='z'
+                | '\u{b7}' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{37d}'
+                | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{203f}'..='\u{2040}'
+                | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}'
+                | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
+        }
+        let mut chars = name.chars();
+        if !chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            || !chars.all(pcen_char)
+            || !name.contains('-')
+        {
+            return false;
+        }
+        !RESERVED.contains(&name)
     }
 
     pub(super) fn should_attach_declarative_shadow(&self, tag: &TagToken) -> bool {

@@ -266,6 +266,7 @@ pub struct XmlParser<'a> {
     events: std::collections::VecDeque<XmlEvent>,
     open: Vec<OpenElement>,
     entities: HashMap<String, String>,
+    parameter_entities: HashMap<String, String>,
     expansion_bytes: usize,
     entity_depth: usize,
     max_expansion_bytes: usize,
@@ -293,6 +294,7 @@ impl<'a> XmlParser<'a> {
             events: std::collections::VecDeque::default(),
             open: Vec::new(),
             entities: HashMap::new(),
+            parameter_entities: HashMap::new(),
             expansion_bytes: 0,
             entity_depth: 0,
             max_expansion_bytes: 4 * 1024 * 1024,
@@ -419,11 +421,23 @@ impl<'a> XmlParser<'a> {
                 .map_or(0, char::len_utf8);
         }
     }
+    /// XML 1.0 Fifth Edition `[4] NameStartChar`.
     fn name_start(c: char) -> bool {
-        c == '_' || c == ':' || c.is_ascii_alphabetic() || c > '\u{7f}'
+        matches!(c,
+            ':' | 'A'..='Z' | '_' | 'a'..='z'
+            | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}'
+            | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}'
+            | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}'
+            | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}'
+            | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}'
+            | '\u{10000}'..='\u{effff}')
     }
+    /// XML 1.0 Fifth Edition `[4a] NameChar`.
     fn name_char(c: char) -> bool {
-        Self::name_start(c) || c.is_ascii_digit() || matches!(c, '-' | '.' | '\u{b7}')
+        Self::name_start(c)
+            || matches!(c,
+                '-' | '.' | '0'..='9' | '\u{b7}'
+                | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
     }
     fn take_name(&mut self) -> Result<String, XmlError> {
         let start = self.pos;
@@ -539,8 +553,12 @@ impl<'a> XmlParser<'a> {
         if literal(body, &mut pos)? != "1.0" {
             return Err("only XML version 1.0 is supported".to_owned());
         }
-        let had_space = space(body, &mut pos);
-        if had_space && word(body, &mut pos, "encoding") {
+
+        // VersionInfo, the optional EncodingDecl, and the optional SDDecl are separate
+        // grammatical tokens. XML requires whitespace before each of them; in particular
+        // `version="1.0"standalone="yes"` is not a declaration.
+        let mut token_separated = space(body, &mut pos);
+        if token_separated && word(body, &mut pos, "encoding") {
             space(body, &mut pos);
             if !word(body, &mut pos, "=") {
                 return Err("encoding declaration lacks =".to_owned());
@@ -553,11 +571,18 @@ impl<'a> XmlParser<'a> {
             {
                 return Err("invalid encoding declaration name".to_owned());
             }
-            if !space(body, &mut pos) && pos != body.len() {
-                return Err("missing space after encoding declaration".to_owned());
+            token_separated = space(body, &mut pos);
+            if pos < body.len() && !token_separated {
+                return Err("missing whitespace after encoding declaration".to_owned());
             }
         }
-        if word(body, &mut pos, "standalone") {
+        if pos < body.len() {
+            if !token_separated {
+                return Err("missing whitespace before standalone declaration".to_owned());
+            }
+            if !word(body, &mut pos, "standalone") {
+                return Err("trailing content in XML declaration".to_owned());
+            }
             space(body, &mut pos);
             if !word(body, &mut pos, "=") {
                 return Err("standalone declaration lacks =".to_owned());
@@ -662,15 +687,32 @@ impl<'a> XmlParser<'a> {
     fn entity_decl(&mut self) -> Result<(), XmlError> {
         self.pos += 8;
         self.skip_ws();
-        if self.consume("%") {
+        let parameter = self.consume("%");
+        if parameter {
+            if !self.input[self.pos..]
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+            {
+                return Err(self.err("parameter entity marker must be followed by whitespace"));
+            }
             self.skip_ws();
         }
         let name = self.take_name()?;
         self.skip_ws();
         if self.input[self.pos..].starts_with(['\'', '"']) {
-            let value = self.literal()?;
-            self.entities.entry(name).or_insert(value);
+            let literal_value = self.literal()?;
+            let replacement =
+                self.construct_entity_replacement(&literal_value, 0, &mut Vec::new())?;
+            if parameter {
+                self.parameter_entities.entry(name).or_insert(replacement);
+            } else {
+                self.entities.entry(name).or_insert(replacement);
+            }
         } else {
+            // External entities are outside this parser's non-validating scope. Consume the
+            // declaration lexically so a later reference is diagnosed as undefined rather than
+            // silently expanding external bytes.
             while self.pos < self.input.len() && !self.consume(">") {
                 self.pos += self.input[self.pos..]
                     .chars()
@@ -684,6 +726,80 @@ impl<'a> XmlParser<'a> {
             return Err(self.err("unterminated entity declaration"));
         }
         Ok(())
+    }
+
+    /// XML 1.0 §4.5: construct an internal entity's replacement text before it is included.
+    /// Character references and parameter-entity references in the literal entity value are
+    /// replaced here; general-entity references are deliberately left in place so they are
+    /// bypassed at declaration time and expanded only when the entity itself is included.
+    fn construct_entity_replacement(
+        &mut self,
+        literal_value: &str,
+        depth: usize,
+        visiting: &mut Vec<String>,
+    ) -> Result<String, XmlError> {
+        if depth >= 32 {
+            return Err(self.err("parameter entity recursion limit exceeded"));
+        }
+        let mut out = String::new();
+        let mut pos = 0usize;
+        while pos < literal_value.len() {
+            let rest = &literal_value[pos..];
+            if let Some(after_percent) = rest.strip_prefix('%') {
+                let Some(end) = after_percent.find(';') else {
+                    return Err(self.err("unterminated parameter entity reference in entity value"));
+                };
+                let name = &after_percent[..end];
+                if name.is_empty()
+                    || !name.chars().next().is_some_and(Self::name_start)
+                    || !name.chars().all(Self::name_char)
+                {
+                    return Err(self.err("invalid parameter entity reference name"));
+                }
+                if visiting.iter().any(|x| x == name) {
+                    return Err(self.err(format!("recursive parameter entity %{name};")));
+                }
+                let replacement = self
+                    .parameter_entities
+                    .get(name)
+                    .ok_or_else(|| self.err(format!("undefined parameter entity %{name};")))?
+                    .clone();
+                // References inside entity values are included in literal: unlike parameter
+                // references between DTD declarations, no padding spaces are attached here.
+                visiting.push(name.to_owned());
+                out.push_str(&self.construct_entity_replacement(
+                    &replacement,
+                    depth + 1,
+                    visiting,
+                )?);
+                visiting.pop();
+                pos += end + 2;
+            } else if rest.starts_with('&') {
+                let (body, next) =
+                    Self::reference_body(literal_value, pos).map_err(|m| self.err(m))?;
+                if body.starts_with('#') {
+                    let mut clone = Self::new("");
+                    out.push_str(&clone.expand_char_reference(&body)?);
+                } else {
+                    // XML 1.0 §4.5: general-entity references in EntityValue are bypassed.
+                    out.push('&');
+                    out.push_str(&body);
+                    out.push(';');
+                }
+                pos = next;
+            } else {
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| self.err("truncated entity value"))?;
+                if !Self::valid_xml_char(ch) {
+                    return Err(self.err("invalid XML character in entity value"));
+                }
+                out.push(ch);
+                pos += ch.len_utf8();
+            }
+        }
+        Ok(out)
     }
 
     fn skip_markup_decl(&mut self) -> Result<(), XmlError> {
@@ -1122,6 +1238,9 @@ impl<'a> XmlParser<'a> {
         self.entity_depth += 1;
         let mut nested = XmlParser::new(&wrapper);
         nested.entities.clone_from(&self.entities);
+        nested
+            .parameter_entities
+            .clone_from(&self.parameter_entities);
         nested.max_expansion_bytes = self.max_expansion_bytes;
         nested.entity_expansion_accounting = EntityExpansionAccounting::Preaccounted;
         let mut parse_result = Ok(());

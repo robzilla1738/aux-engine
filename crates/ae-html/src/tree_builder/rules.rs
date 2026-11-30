@@ -192,7 +192,7 @@ impl TreeBuilder<'_> {
     }
 
     fn end_template(&mut self, tag: TagToken) -> R {
-        if !self.in_html_elem_named("template") {
+        if !self.in_template_contents() {
             return self.unexpected(&TreeToken::Tag(tag));
         }
         self.generate_implied_end_tags(true);
@@ -326,7 +326,7 @@ impl TreeBuilder<'_> {
             match name {
                 "html" => {
                     self.parse_error("unexpected-html-start-tag");
-                    if !self.in_html_elem_named("template")
+                    if !self.in_template_contents()
                         && let Some(html) = self.html_element_slot()
                     {
                         self.add_attrs_if_missing(html, &tag.attrs);
@@ -338,7 +338,7 @@ impl TreeBuilder<'_> {
                 "body" => {
                     self.parse_error("unexpected-body-start-tag");
                     if self.open_elements().len() != 1
-                        && !self.in_html_elem_named("template")
+                        && !self.in_template_contents()
                         && let Some(body) = self.body_element_slot()
                     {
                         self.set_frameset_ok(false);
@@ -385,12 +385,12 @@ impl TreeBuilder<'_> {
                     R::Done
                 }
                 "form" => {
-                    if self.form_element().is_some() && !self.in_html_elem_named("template") {
+                    if self.form_element().is_some() && !self.in_template_contents() {
                         self.parse_error("nested-form");
                     } else {
                         self.close_p_element_in_button_scope();
                         let element = self.insert_element_for(tag);
-                        if !self.in_html_elem_named("template") {
+                        if !self.in_template_contents() {
                             self.set_form_element(Some(element));
                         }
                     }
@@ -777,7 +777,7 @@ impl TreeBuilder<'_> {
     }
 
     fn end_form(&mut self) -> R {
-        if self.in_html_elem_named("template") {
+        if self.in_template_contents() {
             if !self.in_scope_named(Scope::Default, "form") {
                 self.parse_error("form-not-in-scope");
                 return R::Done;
@@ -916,9 +916,11 @@ impl TreeBuilder<'_> {
                 }
                 "form" => {
                     self.parse_error("form-in-table");
-                    if !self.in_html_elem_named("template") && self.form_element().is_none() {
+                    if self.form_element().is_none() {
                         let el = self.insert_and_pop_element_for(tag);
-                        self.set_form_element(Some(el));
+                        if !self.in_template_contents() {
+                            self.set_form_element(Some(el));
+                        }
                     }
                     R::Done
                 }
@@ -1225,7 +1227,10 @@ impl TreeBuilder<'_> {
     fn step_in_select(&mut self, token: TreeToken) -> R {
         match token {
             TreeToken::NullCharacter => self.unexpected(&TreeToken::NullCharacter),
-            TreeToken::Characters(_, text) => self.append_text(text),
+            TreeToken::Characters(_, text) => {
+                self.reconstruct_active_formatting_elements();
+                self.append_text(text)
+            }
             TreeToken::Comment(text) => self.append_comment(text),
             TreeToken::Eof => self.step_in_body(TreeToken::Eof),
             TreeToken::Tag(tag) => {
@@ -1268,6 +1273,15 @@ impl TreeBuilder<'_> {
                             R::Done
                         }
                         "template" => self.step_in_head(TreeToken::Tag(tag)),
+                        // Formatting end tags must not cross the select boundary and rewrite an
+                        // outer formatting-element ancestor through adoption-agency processing.
+                        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s"
+                        | "small" | "strike" | "strong" | "tt" | "u"
+                            if !self.in_select_contents_named(n) =>
+                        {
+                            self.parse_error("formatting-end-tag-outside-select-scope");
+                            R::Done
+                        }
                         // Current HTML permits general markup in <select>; use the in-body rules
                         // so formatting elements, foreign content, and form-associated elements are
                         // represented rather than silently discarded.
@@ -1306,7 +1320,7 @@ impl TreeBuilder<'_> {
                         }
                         "select" => {
                             self.parse_error("nested-select");
-                            if self.in_scope_named(Scope::Select, "select") {
+                            if self.in_scope_named(Scope::Default, "select") {
                                 self.pop_until_named("select");
                                 self.set_mode(self.reset_insertion_mode());
                             }
@@ -1404,7 +1418,7 @@ impl TreeBuilder<'_> {
         }
         match token {
             TreeToken::Eof => {
-                if !self.in_html_elem_named("template") {
+                if !self.in_template_contents() {
                     return self.stop_parsing();
                 }
                 self.parse_error("eof-in-template");

@@ -1,9 +1,2 @@
-# Explicit conformance ratchet for implemented-but-incomplete customizable-select behavior.
-# Entries are file::case-number. Harness fails if any entry starts passing or no longer executes.
-tests1.dat::30
-tests1.dat::100
-webkit02.dat::45
-webkit02.dat::46
-webkit02.dat::47
-webkit02.dat::48
-webkit02.dat::49
+# Explicit conformance ratchet. Entries are file::case-number.
+# Currently empty: all non-scripted, non-superseded copied cases pass.

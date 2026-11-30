@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use ae_xml::{XmlDocument, XmlNodeKind};
 
-use crate::XsltError;
+use crate::{ResultFragment, XsltError};
 
 /// `XPath` node identity, including attribute and namespace nodes which are not tree children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,6 +29,9 @@ pub(crate) enum XNode {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum XPathValue {
     Nodes(Vec<XNode>),
+    /// XSLT 1.0 result-tree fragment. This is not an `XPath` 1.0 object type, but `XPath`
+    /// conversion rules used by XSLT define string, number, and boolean coercions for it.
+    ResultTreeFragment(ResultFragment),
     String(String),
     Number(f64),
     Boolean(bool),
@@ -40,6 +43,7 @@ impl XPathValue {
     pub(crate) fn boolean(&self) -> bool {
         match self {
             Self::Nodes(nodes) => !nodes.is_empty(),
+            Self::ResultTreeFragment(_) => true,
             Self::String(s) => !s.is_empty(),
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
             Self::Boolean(b) => *b,
@@ -52,6 +56,7 @@ impl XPathValue {
             Self::Nodes(nodes) => nodes
                 .first()
                 .map_or_else(String::new, |n| string_value(doc, *n)),
+            Self::ResultTreeFragment(fragment) => fragment.string_value(),
             Self::String(s) => s.clone(),
             Self::Number(n) => xpath_number_string(*n),
             Self::Boolean(b) => b.to_string(),
@@ -1021,7 +1026,7 @@ fn expanded_name_matches(
     namespaces: &BTreeMap<String, String>,
 ) -> bool {
     let (prefix, local) = qname_parts(test);
-    let (namespace, node_prefix, node_local) = match node {
+    let (namespace, _node_prefix, node_local) = match node {
         XNode::Tree(i) => doc.element(i).map_or((None, None, ""), |e| {
             (
                 e.name.namespace.as_deref(),
@@ -1047,9 +1052,10 @@ fn expanded_name_matches(
         return false;
     }
     let Some(prefix) = prefix else {
-        return namespace.is_none()
-            || node_prefix.is_none()
-            || prefix_is_compatible(prefix, namespace, node_prefix, namespaces);
+        // XPath 1.0 expanded names do not use the default namespace for unprefixed node
+        // tests. An unprefixed QName matches only nodes in no namespace, regardless of
+        // whether the source element happened to use a prefix lexically.
+        return namespace.is_none();
     };
     let expected_ns = namespaces
         .get(prefix)
@@ -1059,15 +1065,7 @@ fn expanded_name_matches(
         } else {
             None
         });
-    expected_ns == namespace || (expected_ns.is_none() && node_prefix == Some(prefix))
-}
-fn prefix_is_compatible(
-    _prefix: Option<&str>,
-    namespace: Option<&str>,
-    node_prefix: Option<&str>,
-    _namespaces: &BTreeMap<String, String>,
-) -> bool {
-    namespace.is_none() || node_prefix.is_none()
+    expected_ns.is_some_and(|expected| Some(expected) == namespace)
 }
 
 fn node_test_matches(
@@ -1084,7 +1082,7 @@ fn node_test_matches(
         NodeTest::LocalOrQName(name) => expanded_name_matches(doc, node, name, namespaces),
         NodeTest::NamespaceWildcard(prefix) => {
             let expected = namespaces.get(prefix).map(String::as_str);
-            let (ns, node_prefix) = match node {
+            let (ns, _) = match node {
                 XNode::Tree(i) => doc.element(i).map_or((None, None), |e| {
                     (e.name.namespace.as_deref(), e.name.prefix.as_deref())
                 }),
@@ -1096,7 +1094,7 @@ fn node_test_matches(
                     }),
                 XNode::Namespace { .. } => (None, None),
             };
-            expected == ns || (expected.is_none() && node_prefix == Some(prefix.as_str()))
+            expected.is_some_and(|uri| Some(uri) == ns)
         }
         NodeTest::NodeType(kind, literal) => match kind {
             NodeTypeTest::Node => true,

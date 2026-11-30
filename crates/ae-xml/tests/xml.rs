@@ -328,7 +328,94 @@ fn character_reference_newlines_and_entity_namespace_context_are_preserved() -> 
 }
 
 #[test]
-fn ampersands_in_entity_comments_and_cdata_are_not_false_entity_references() {
-    let xml = r#"<!DOCTYPE r [<!ENTITY x "<!-- a&b --><![CDATA[c&d]]>">]><r>&x;</r>"#;
-    assert!(XmlParser::parse_document(xml).is_ok());
+fn entity_value_references_inside_eventual_comments_and_cdata_are_lexically_validated() {
+    let valid = r#"<!DOCTYPE r [<!ENTITY x "<!-- a&amp;b --><![CDATA[c&amp;d]]>">]><r>&x;</r>"#;
+    assert!(XmlParser::parse_document(valid).is_ok());
+    let invalid = r#"<!DOCTYPE r [<!ENTITY x "<!-- a&b --><![CDATA[c&d]]>">]><r>&x;</r>"#;
+    assert!(XmlParser::parse_document(invalid).is_err());
+}
+
+#[test]
+fn xml_declaration_requires_whitespace_before_standalone() {
+    assert!(XmlParser::parse_document("<?xml version=\"1.0\"standalone=\"yes\"?><r/>").is_err());
+    assert!(XmlParser::parse_document("<?xml version=\"1.0\" standalone=\"yes\"?><r/>").is_ok());
+    assert!(
+        XmlParser::parse_document(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"standalone=\"no\"?><r/>"
+        )
+        .is_err()
+    );
+    assert!(
+        XmlParser::parse_document(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?><r/>"
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn xml_name_start_char_ranges_reject_combining_marks_and_noncharacters() {
+    for xml in [
+        "<\u{0301}></\u{0301}>",
+        "<\u{fffe}></\u{fffe}>",
+        "<\u{ffff}></\u{ffff}>",
+        "<\u{0001}></\u{0001}>",
+    ] {
+        assert!(XmlParser::parse_document(xml).is_err(), "{xml:?} accepted");
+    }
+    assert!(XmlParser::parse_document("<\u{00c0}x\u{0301}/>").is_ok());
+}
+
+#[test]
+fn entity_character_references_are_replaced_before_markup_reparse() -> Result<(), String> {
+    let xml = "<!DOCTYPE r [<!ENTITY x \"&#60;b&#62;ok&#60;/b&#62;\">]><r>&x;</r>";
+    let doc = XmlParser::parse_document(xml).map_err(|e| e.to_string())?;
+    let root = doc.root_element().ok_or("missing root")?;
+    if !doc
+        .children(root)
+        .iter()
+        .any(|n| doc.element(*n).is_some_and(|e| e.name.local == "b"))
+    {
+        return Err("character references did not construct replacement markup".into());
+    }
+    if doc.string_value(root) != "ok" {
+        return Err(format!("wrong entity text: {:?}", doc.string_value(root)));
+    }
+    Ok(())
+}
+
+#[test]
+fn parameter_entities_in_entity_values_are_included_in_literal_without_padding()
+-> Result<(), String> {
+    let xml = "<!DOCTYPE r [<!ENTITY % frag \"<b>ok</b>\"><!ENTITY x \"%frag;\">]><r>&x;</r>";
+    let doc = XmlParser::parse_document(xml).map_err(|e| e.to_string())?;
+    let root = doc.root_element().ok_or("missing root")?;
+    if !doc
+        .children(root)
+        .iter()
+        .any(|n| doc.element(*n).is_some_and(|e| e.name.local == "b"))
+    {
+        return Err("parameter entity replacement did not construct markup".into());
+    }
+    if doc.string_value(root) != "ok" {
+        return Err(format!(
+            "padding leaked into entity value: {:?}",
+            doc.string_value(root)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn general_entity_references_are_bypassed_at_entity_declaration_time() -> Result<(), String> {
+    let xml = "<!DOCTYPE r [<!ENTITY inner \"text\"><!ENTITY outer \"&inner;\">]><r>&outer;</r>";
+    let doc = XmlParser::parse_document(xml).map_err(|e| e.to_string())?;
+    let root = doc.root_element().ok_or("missing root")?;
+    if doc.string_value(root) != "text" {
+        return Err(format!(
+            "nested general entity did not expand on inclusion: {:?}",
+            doc.string_value(root)
+        ));
+    }
+    Ok(())
 }

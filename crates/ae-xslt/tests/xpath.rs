@@ -173,3 +173,12 @@ fn doctype_is_not_in_xpath_child_data_model() {
         1.0
     );
 }
+
+#[test]
+fn unprefixed_qname_does_not_use_default_namespace() {
+    let result = evaluate_xpath(r#"<a xmlns="urn:default"><b>wrong</b></a>"#, "/a/b");
+    assert!(
+        matches!(result, Ok(XPathResult::Empty)),
+        "unprefixed XPath QName matched default namespace: {result:?}"
+    );
+}

@@ -427,4 +427,196 @@ mod tests {
         );
         Ok(())
     }
+
+    fn spirv_instructions(words: &[u32]) -> Vec<(u16, &[u32])> {
+        let mut result = Vec::new();
+        let mut offset = 5_usize;
+        while offset < words.len() {
+            let word = words[offset];
+            let count = usize::try_from(word >> 16).unwrap_or(0);
+            let opcode = u16::try_from(word & 0xffff).unwrap_or(0);
+            if count == 0 || offset + count > words.len() {
+                break;
+            }
+            result.push((opcode, &words[offset + 1..offset + count]));
+            offset += count;
+        }
+        result
+    }
+
+    #[test]
+    fn validator_rejects_unsigned_negation_and_missing_returns() {
+        let unsigned_negation = r"
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                let value = -1u;
+            }
+        ";
+        assert!(
+            compile_wgsl_to_msl(unsigned_negation).is_err(),
+            "unsigned unary minus must be rejected"
+        );
+
+        let missing_return = r"
+            fn broken(x: f32) -> f32 {
+                let value = x * 2.0;
+            }
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                let value = broken(1.0);
+            }
+        ";
+        assert!(
+            compile_wgsl_to_spirv(missing_return).is_err(),
+            "missing non-void return must be rejected before codegen"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shader_backend_regressions_for_const_modulo_texture_bool_stride_and_slots()
+    -> Result<(), ShaderError> {
+        let const_negative = r"
+            const base: f32 = 5.0;
+            const neg: f32 = -base;
+            @group(0) @binding(0) var<storage, read_write> output_data: array<f32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                output_data[0] = neg;
+            }
+        ";
+        let words = compile_wgsl_to_spirv(const_negative)?;
+        assert!(
+            words.contains(&(-5.0_f32).to_bits()),
+            "const unary negation through another const must materialize -5.0"
+        );
+        assert!(!words.contains(&5.0_f32.to_bits().wrapping_neg()));
+
+        let typed_float_modulo = r"
+            @group(0) @binding(0) var<storage, read_write> output_data: array<f32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                var a: f32 = 5.5;
+                var b: f32 = 2.0;
+                output_data[0] = a % b;
+            }
+        ";
+        let msl = compile_wgsl_to_msl(typed_float_modulo)?;
+        assert!(msl.contains("fmod(a, b)"), "MSL was:\n{msl}");
+        assert!(!msl.contains("a % b"), "MSL was:\n{msl}");
+
+        let texture_dimensions = r"
+            @group(0) @binding(0) var tex: texture_2d<f32>;
+            @group(0) @binding(1) var<storage, read_write> output_data: array<vec2<u32>>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                output_data[0] = textureDimensions(tex, 1u);
+            }
+        ";
+        let msl = compile_wgsl_to_msl(texture_dimensions)?;
+        assert!(msl.contains(".get_width(uint(1u))"), "MSL was:\n{msl}");
+        assert!(msl.contains(".get_height(uint(1u))"), "MSL was:\n{msl}");
+        let words = compile_wgsl_to_spirv(texture_dimensions)?;
+        assert!(
+            spirv_instructions(&words)
+                .iter()
+                .any(|(opcode, _)| *opcode == 103),
+            "textureDimensions with LOD must emit OpImageQuerySizeLod"
+        );
+
+        let bool_equality = r"
+            @group(0) @binding(0) var<storage, read_write> output_data: array<u32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                var a = true;
+                var b = false;
+                if (a == b) {
+                    output_data[0] = 1u;
+                } else {
+                    output_data[0] = 0u;
+                }
+            }
+        ";
+        let words = compile_wgsl_to_spirv(bool_equality)?;
+        assert!(
+            spirv_instructions(&words)
+                .iter()
+                .any(|(opcode, _)| *opcode == 164),
+            "bool equality must emit OpLogicalEqual"
+        );
+        assert!(
+            !spirv_instructions(&words)
+                .iter()
+                .any(|(opcode, ops)| *opcode == 170 && ops.len() >= 4),
+            "Boolean equality must not use OpIEqual"
+        );
+        let mut corrupted = words.clone();
+        let mut changed = false;
+        let mut offset = 5_usize;
+        while offset < corrupted.len() {
+            let count = usize::try_from(corrupted[offset] >> 16).unwrap_or(0);
+            if count == 0 || offset + count > corrupted.len() {
+                break;
+            }
+            if !changed && (corrupted[offset] & 0xffff) == 164 {
+                corrupted[offset] = (corrupted[offset] & 0xffff_0000) | 0x00aa;
+                changed = true;
+            }
+            offset += count;
+        }
+        assert!(changed);
+        assert!(
+            validate_spirv(&corrupted).is_err(),
+            "semantic validator must reject OpIEqual on Boolean operands"
+        );
+
+        let vec3_runtime_array = r"
+            @group(0) @binding(0) var<storage, read_write> output_data: array<vec3<f32>>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                output_data[0] = vec3<f32>(1.0, 2.0, 3.0);
+            }
+        ";
+        let words = compile_wgsl_to_spirv(vec3_runtime_array)?;
+        assert!(
+            spirv_instructions(&words).iter().any(|(opcode, ops)| {
+                *opcode == 71 && ops.len() >= 3 && ops[1] == 6 && ops[2] == 16
+            }),
+            "runtime array<vec3<f32>> must use ArrayStride 16"
+        );
+        let mut bad_stride = words.clone();
+        let mut changed = false;
+        let mut offset = 5_usize;
+        while offset < bad_stride.len() {
+            let count = usize::try_from(bad_stride[offset] >> 16).unwrap_or(0);
+            if count == 0 || offset + count > bad_stride.len() {
+                break;
+            }
+            let opcode = bad_stride[offset] & 0xffff;
+            if !changed && opcode == 71 && count >= 4 && bad_stride[offset + 2] == 6 {
+                bad_stride[offset + 3] = 12;
+                changed = true;
+            }
+            offset += count;
+        }
+        assert!(changed);
+        assert!(
+            validate_spirv(&bad_stride).is_err(),
+            "semantic validator must reject under-aligned ArrayStride 12 for vec3"
+        );
+
+        let colliding_slots = r"
+            @group(0) @binding(8) var<storage, read> a_data: array<f32>;
+            @group(1) @binding(0) var<storage, read> b_data: array<f32>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                let value = a_data[0] + b_data[0];
+            }
+        ";
+        assert!(
+            compile_wgsl_to_msl(colliding_slots).is_err(),
+            "colliding flattened Metal slots must be rejected"
+        );
+        Ok(())
+    }
 }

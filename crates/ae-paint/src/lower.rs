@@ -77,8 +77,16 @@ fn validate_opacity_group_atomicity(
         if trees.effects.opacity_to_root(item.effect)? == 0.0 {
             continue;
         }
-        if let Some(group) = trees.effects.nearest_opacity_group(item.effect)? {
-            *counts.entry(group).or_insert(0) += 1;
+        // Every opacity-introducing ancestor is an atomic group boundary, not
+        // merely the nearest one. Counting only the nearest group lets nested
+        // child groups bypass rejection even though they jointly belong to a
+        // parent opacity group. Until offscreen group compositing exists, any
+        // opacity node containing more than one paint item is unsupported.
+        for effect_id in trees.effects.chain_ids_to_root(item.effect)? {
+            let opacity = trees.effects.node(effect_id)?.opacity;
+            if opacity < 1.0 {
+                *counts.entry(effect_id).or_insert(0) += 1;
+            }
         }
     }
     for (group, count) in counts {

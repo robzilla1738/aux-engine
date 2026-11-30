@@ -17,9 +17,46 @@ use crate::validate::validate_module;
 /// Returns [`ShaderError`] if module validation fails.
 pub fn emit_msl(module: &ShaderModule) -> Result<String, ShaderError> {
     let _validated = validate_module(module)?;
+    reject_metal_resource_slot_collisions(module)?;
     let mut emitter = MslEmitter::new(module);
     emitter.emit_module();
     Ok(emitter.out)
+}
+
+fn reject_metal_resource_slot_collisions(module: &ShaderModule) -> Result<(), ShaderError> {
+    // Metal has independent buffer/texture/sampler index spaces but no bind-group
+    // concept. The current backend lowering uses `group * 8 + binding` inside each
+    // space. Until structured resource-interface metadata and dense backend slot
+    // allocation are implemented, any collision must be a compile error rather
+    // than silently aliasing two distinct WGSL resources to the same Metal slot.
+    let mut seen: HashMap<(u8, u32), (u32, u32)> = HashMap::new();
+    for global in &module.globals {
+        let Some(binding) = global.binding else {
+            continue;
+        };
+        let namespace = match global.ty {
+            Type::Texture2d(_) => 1_u8,
+            Type::Sampler => 2_u8,
+            _ => 0_u8,
+        };
+        let flat = binding
+            .group
+            .saturating_mul(8)
+            .saturating_add(binding.binding);
+        let pair = (binding.group, binding.binding);
+        if let Some(previous) = seen.insert((namespace, flat), pair)
+            && previous != pair
+        {
+            return Err(ShaderError::single(crate::ir::ShaderDiagnostic::new(
+                crate::ir::DiagnosticKind::Codegen,
+                format!(
+                    "Metal resource slot collision: group {} binding {} and group {} binding {} both map to namespace {} slot {}; structured resource-interface remapping is not yet implemented",
+                    previous.0, previous.1, pair.0, pair.1, namespace, flat
+                ),
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct MslEmitter<'a> {
@@ -29,6 +66,7 @@ struct MslEmitter<'a> {
     fn_globals: HashMap<&'a str, Vec<&'a str>>,
     stage_in_substitutions: HashMap<String, String>,
     stage_member_substitutions: HashMap<(String, String), String>,
+    local_type_scopes: Vec<HashMap<String, Type>>,
     out: String,
 }
 
@@ -48,6 +86,7 @@ impl<'a> MslEmitter<'a> {
             fn_globals,
             stage_in_substitutions: HashMap::new(),
             stage_member_substitutions: HashMap::new(),
+            local_type_scopes: Vec::new(),
             out: String::with_capacity(2048),
         }
     }
@@ -250,8 +289,163 @@ impl<'a> MslEmitter<'a> {
 
         self.out.push_str(&param_parts.join(", "));
         self.out.push_str(") {\n");
+        self.local_type_scopes.clear();
+        self.local_type_scopes.push(
+            func.params
+                .iter()
+                .map(|param| (param.name.clone(), param.ty.clone()))
+                .collect(),
+        );
         self.emit_stmts(&func.body, 1);
+        self.local_type_scopes.clear();
         self.out.push_str("}\n\n");
+    }
+
+    fn emit_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize) {
+        self.local_type_scopes.push(HashMap::new());
+        self.emit_stmts(stmts, indent);
+        let _ = self.local_type_scopes.pop();
+    }
+
+    fn remember_local_type(&mut self, name: &str, explicit: Option<&Type>, init: Option<&Expr>) {
+        let ty = explicit
+            .cloned()
+            .or_else(|| init.and_then(|expr| self.infer_expr_type(expr, 0)));
+        if let (Some(scope), Some(ty)) = (self.local_type_scopes.last_mut(), ty) {
+            scope.insert(name.to_owned(), ty);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn infer_expr_type(&self, expr: &Expr, depth: u32) -> Option<Type> {
+        if depth > 16 {
+            return None;
+        }
+        match expr {
+            Expr::BoolLit(_) => Some(Type::Scalar(ScalarType::Bool)),
+            Expr::IntLit(_) => Some(Type::Scalar(ScalarType::I32)),
+            Expr::UintLit(_) => Some(Type::Scalar(ScalarType::U32)),
+            Expr::FloatLit(_) => Some(Type::Scalar(ScalarType::F32)),
+            Expr::Ident(name) => {
+                for scope in self.local_type_scopes.iter().rev() {
+                    if let Some(ty) = scope.get(name) {
+                        return Some(ty.clone());
+                    }
+                }
+                if let Some(global) = self.globals_by_name.get(name.as_str()) {
+                    return Some(global.ty.clone());
+                }
+                let constant = self
+                    .module
+                    .consts
+                    .iter()
+                    .find(|constant| constant.name == *name)?;
+                constant
+                    .ty
+                    .clone()
+                    .or_else(|| self.infer_expr_type(&constant.init, depth + 1))
+            }
+            Expr::Unary { op, expr } => {
+                if *op == UnaryOp::Not {
+                    self.infer_expr_type(expr, depth + 1).map(|ty| match ty {
+                        Type::Vector { size, .. } => Type::Vector {
+                            size,
+                            scalar: ScalarType::Bool,
+                        },
+                        _ => Type::Scalar(ScalarType::Bool),
+                    })
+                } else {
+                    self.infer_expr_type(expr, depth + 1)
+                }
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                let lt = self.infer_expr_type(lhs, depth + 1)?;
+                let rt = self.infer_expr_type(rhs, depth + 1)?;
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                        | BinaryOp::And
+                        | BinaryOp::Or
+                ) {
+                    return Some(match lt {
+                        Type::Vector { size, .. } => Type::Vector {
+                            size,
+                            scalar: ScalarType::Bool,
+                        },
+                        _ => Type::Scalar(ScalarType::Bool),
+                    });
+                }
+                match (&lt, &rt) {
+                    (Type::Vector { .. }, _) => Some(lt),
+                    (_, Type::Vector { .. }) => Some(rt),
+                    (Type::Matrix { .. }, _) => Some(lt),
+                    (_, Type::Matrix { .. }) => Some(rt),
+                    (Type::Scalar(ScalarType::F32), _) => Some(lt),
+                    (_, Type::Scalar(ScalarType::F32)) => Some(rt),
+                    _ => Some(lt),
+                }
+            }
+            Expr::Member { base, field } => {
+                let base_ty = self.infer_expr_type(base, depth + 1)?;
+                match base_ty {
+                    Type::Struct(name) => self
+                        .module
+                        .find_struct(&name)
+                        .and_then(|sdef| sdef.fields.iter().find(|f| f.name == *field))
+                        .map(|f| f.ty.clone()),
+                    Type::Vector { scalar, .. } => {
+                        if field.len() == 1 {
+                            Some(Type::Scalar(scalar))
+                        } else if (2..=4).contains(&field.len()) {
+                            Some(Type::Vector {
+                                size: u8::try_from(field.len()).ok()?,
+                                scalar,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Index { base, .. } => match self.infer_expr_type(base, depth + 1)? {
+                Type::Array { elem, .. } => Some(*elem),
+                Type::Vector { scalar, .. } => Some(Type::Scalar(scalar)),
+                Type::Matrix { rows, scalar, .. } => Some(Type::Vector { size: rows, scalar }),
+                _ => None,
+            },
+            Expr::TypeConstruct { ty, .. } => Some(ty.clone()),
+            Expr::Call { callee, args } => {
+                if let Some(func) = self.module.find_function(callee) {
+                    return Some(func.return_type.clone());
+                }
+                if self.struct_names.contains(callee.as_str()) {
+                    return Some(Type::Struct(callee.clone()));
+                }
+                match callee.as_str() {
+                    "textureSample" | "textureLoad" => Some(Type::vec_f32(4)),
+                    "textureDimensions" => Some(Type::vec_u32(2)),
+                    "dot" | "distance" | "length" => Some(Type::Scalar(ScalarType::F32)),
+                    "arrayLength" => Some(Type::Scalar(ScalarType::U32)),
+                    "select" => args
+                        .first()
+                        .and_then(|arg| self.infer_expr_type(arg, depth + 1)),
+                    _ => args
+                        .first()
+                        .and_then(|arg| self.infer_expr_type(arg, depth + 1)),
+                }
+            }
+        }
+    }
+
+    fn expr_is_float(&self, expr: &Expr) -> bool {
+        self.infer_expr_type(expr, 0)
+            .is_some_and(|ty| ty.scalar() == Some(ScalarType::F32))
     }
 
     fn emit_stmts(&mut self, stmts: &[Stmt], indent: usize) {
@@ -269,6 +463,7 @@ impl<'a> MslEmitter<'a> {
                 let _ = write!(self.out, "{pad}const {ty_str} {} = ", msl_ident(name));
                 self.emit_expr(init, None);
                 self.out.push_str(";\n");
+                self.remember_local_type(name, ty.as_ref(), Some(init));
             }
             Stmt::Var { name, ty, init, .. } => {
                 let ty_str = ty.as_ref().map_or_else(|| "auto".to_owned(), msl_type);
@@ -279,6 +474,7 @@ impl<'a> MslEmitter<'a> {
                 } else {
                     let _ = writeln!(self.out, "{pad}{ty_str} {} = {{}};", msl_ident(name));
                 }
+                self.remember_local_type(name, ty.as_ref(), init.as_ref());
             }
             Stmt::Assign {
                 target, op, value, ..
@@ -303,12 +499,12 @@ impl<'a> MslEmitter<'a> {
                 let _ = write!(self.out, "{pad}if (");
                 self.emit_expr(cond, None);
                 self.out.push_str(") {\n");
-                self.emit_stmts(then_block, indent + 1);
+                self.emit_scoped_stmts(then_block, indent + 1);
                 if else_block.is_empty() {
                     let _ = writeln!(self.out, "{pad}}}");
                 } else {
                     let _ = writeln!(self.out, "{pad}}} else {{");
-                    self.emit_stmts(else_block, indent + 1);
+                    self.emit_scoped_stmts(else_block, indent + 1);
                     let _ = writeln!(self.out, "{pad}}}");
                 }
             }
@@ -319,6 +515,7 @@ impl<'a> MslEmitter<'a> {
                 body,
                 ..
             } => {
+                self.local_type_scopes.push(HashMap::new());
                 let _ = write!(self.out, "{pad}for (");
                 if let Some(init_stmt) = init {
                     self.emit_inline_stmt(init_stmt);
@@ -332,19 +529,20 @@ impl<'a> MslEmitter<'a> {
                     self.emit_inline_stmt(upd_stmt);
                 }
                 self.out.push_str(") {\n");
-                self.emit_stmts(body, indent + 1);
+                self.emit_scoped_stmts(body, indent + 1);
                 let _ = writeln!(self.out, "{pad}}}");
+                let _ = self.local_type_scopes.pop();
             }
             Stmt::While { cond, body, .. } => {
                 let _ = write!(self.out, "{pad}while (");
                 self.emit_expr(cond, None);
                 self.out.push_str(") {\n");
-                self.emit_stmts(body, indent + 1);
+                self.emit_scoped_stmts(body, indent + 1);
                 let _ = writeln!(self.out, "{pad}}}");
             }
             Stmt::Loop { body, .. } => {
                 let _ = writeln!(self.out, "{pad}while (true) {{");
-                self.emit_stmts(body, indent + 1);
+                self.emit_scoped_stmts(body, indent + 1);
                 let _ = writeln!(self.out, "{pad}}}");
             }
             Stmt::Break(_) => {
@@ -372,16 +570,18 @@ impl<'a> MslEmitter<'a> {
         match stmt {
             Stmt::Var { name, ty, init, .. } => {
                 let ty_str = ty.as_ref().map_or_else(|| "auto".to_owned(), msl_type);
-                let _ = write!(self.out, "{ty_str} {name}");
+                let _ = write!(self.out, "{ty_str} {}", msl_ident(name));
                 if let Some(init_expr) = init {
                     self.out.push_str(" = ");
                     self.emit_expr(init_expr, None);
                 }
+                self.remember_local_type(name, ty.as_ref(), init.as_ref());
             }
             Stmt::Let { name, ty, init, .. } => {
                 let ty_str = ty.as_ref().map_or_else(|| "auto".to_owned(), msl_type);
-                let _ = write!(self.out, "const {ty_str} {name} = ");
+                let _ = write!(self.out, "const {ty_str} {} = ", msl_ident(name));
                 self.emit_expr(init, None);
+                self.remember_local_type(name, ty.as_ref(), Some(init));
             }
             Stmt::Assign {
                 target, op, value, ..
@@ -426,7 +626,12 @@ impl<'a> MslEmitter<'a> {
                 self.out.push(')');
             }
             Expr::Binary { op, lhs, rhs } => {
-                if *op == BinaryOp::Mod && (looks_float(lhs) || looks_float(rhs)) {
+                if *op == BinaryOp::Mod
+                    && (self.expr_is_float(lhs)
+                        || self.expr_is_float(rhs)
+                        || looks_float(lhs)
+                        || looks_float(rhs))
+                {
                     self.out.push_str("fmod(");
                     self.emit_expr(lhs, None);
                     self.out.push_str(", ");
@@ -508,9 +713,19 @@ impl<'a> MslEmitter<'a> {
         if callee == "textureDimensions" && !args.is_empty() {
             self.out.push_str("uint2(");
             self.emit_expr(&args[0], None);
-            self.out.push_str(".get_width(), ");
-            self.emit_expr(&args[0], None);
-            self.out.push_str(".get_height())");
+            if let Some(lod) = args.get(1) {
+                self.out.push_str(".get_width(uint(");
+                self.emit_expr(lod, None);
+                self.out.push_str(")), ");
+                self.emit_expr(&args[0], None);
+                self.out.push_str(".get_height(uint(");
+                self.emit_expr(lod, None);
+                self.out.push_str(")))");
+            } else {
+                self.out.push_str(".get_width(), ");
+                self.emit_expr(&args[0], None);
+                self.out.push_str(".get_height())");
+            }
             return;
         }
         if callee == "select" && args.len() == 3 {

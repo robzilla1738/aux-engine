@@ -29,6 +29,6 @@ evidence = ["Seatbelt deny-by-default integration test", "verifier audit"]
 [[crate]]
 name = "ae-gpu"
 tier = 1
-max_unsafe_blocks = 85
+max_unsafe_blocks = 87
 justification = "Direct bare-metal OS GPU FFI: exact non-variadic arm64 Objective-C/Metal message sends, shared-memory copies, Linux dlopen/dlsym, and Vulkan 1.3 command/resource calls. Every occurrence is encapsulated behind validated safe HAL operations with structured SAFETY proofs."
-evidence = ["live Metal compute test", "live Metal render-pass pixel test", "live hybrid raster adversarial CPU golden comparisons", "Linux x86_64 compile check only; no Vulkan runtime evidence", "SAFETY review"]
+evidence = ["live Metal compute test", "live Metal render-pass pixel test", "live Metal CPU golden comparisons for enumerated alpha/path/fractional-clip scenes", "Linux x86_64 strict compile/Clippy only; no Vulkan runtime evidence", "SAFETY review", "thread-safe Vulkan shared-device Send/Sync proofs"]

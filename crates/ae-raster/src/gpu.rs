@@ -109,8 +109,17 @@ fn gradient_color_local(line: vec4<f32>, c0: vec4<f32>, c1: vec4<f32>, x: f32, y
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let x = input.position.x;
     let y = input.position.y;
-    var coverage = rect_coverage_local(input.rect, x, y);
-    coverage = coverage * rect_coverage_local(input.clip, x, y);
+    // CPU reference semantics first intersect the source rectangle and clip as
+    // geometry, then evaluate the area coverage of that one intersection.
+    // Multiplying independent rectangle coverages is not equivalent for
+    // fractional edges: overlap lengths are subadditive in fractional parts.
+    let effective_rect = vec4<f32>(
+        max(input.rect.x, input.clip.x),
+        max(input.rect.y, input.clip.y),
+        min(input.rect.z, input.clip.z),
+        min(input.rect.w, input.clip.w),
+    );
+    var coverage = rect_coverage_local(effective_rect, x, y);
     var color = input.color0;
     if (input.meta.x > 0.5) {
         color = gradient_color_local(
@@ -904,6 +913,59 @@ mod tests {
             );
         }
         Ok(max_delta)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_fractional_rect_clip_intersection_matches_cpu() -> Result<(), RasterError> {
+        let color = LinearColor::new(0.8, 0.2, 0.1, 0.75)?;
+        let scene = DisplayScene::new(
+            12,
+            9,
+            LinearColor::TRANSPARENT,
+            vec![DisplayCommand::SolidRect {
+                rect: Rect::new(1.31, 0.74, 10.87, 8.19)?,
+                color,
+                clip: Some(Rect::new(2.62, 1.43, 8.71, 7.66)?),
+            }],
+        )?;
+        let max_delta = assert_cpu_gpu_within_one_lsb(&scene)?;
+        assert!(max_delta <= 1, "fractional clip max delta {max_delta}");
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_interleaved_fractional_clip_alpha_matches_cpu() -> Result<(), RasterError> {
+        let mut builder = crate::path::Path::builder();
+        builder.move_to(1.2, 2.3)?;
+        builder.line_to(14.8, 1.4)?;
+        builder.line_to(11.6, 13.9)?;
+        builder.close();
+        let scene = DisplayScene::new(
+            17,
+            15,
+            LinearColor::TRANSPARENT,
+            vec![
+                DisplayCommand::FillPath {
+                    path: builder.finish(),
+                    fill_rule: FillRule::NonZero,
+                    color: LinearColor::new(0.9, 0.1, 0.0, 0.4)?,
+                    clip: None,
+                },
+                DisplayCommand::SolidRect {
+                    rect: Rect::new(2.27, 3.41, 15.83, 13.78)?,
+                    color: LinearColor::new(0.0, 0.25, 0.9, 0.55)?,
+                    clip: Some(Rect::new(4.13, 2.66, 12.47, 11.29)?),
+                },
+            ],
+        )?;
+        let max_delta = assert_cpu_gpu_within_one_lsb(&scene)?;
+        assert!(
+            max_delta <= 1,
+            "interleaved fractional clip max delta {max_delta}"
+        );
+        Ok(())
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

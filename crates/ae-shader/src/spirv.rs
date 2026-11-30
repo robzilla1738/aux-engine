@@ -1,4 +1,5 @@
-//! Clean-room `SPIR-V 1.5` binary emitter and structural binary validator.
+//! Clean-room `SPIR-V 1.5` binary emitter plus bounded structural/semantic
+//! binary validation. The validator is not a replacement for `spirv-val`.
 //!
 //! Spec: Khronos SPIR-V Specification Version 1.5, Revision 4
 
@@ -62,6 +63,7 @@ const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -85,6 +87,8 @@ const OP_VECTOR_TIMES_SCALAR: u16 = 142;
 const OP_MATRIX_TIMES_VECTOR: u16 = 145;
 const OP_MATRIX_TIMES_MATRIX: u16 = 146;
 const OP_DOT: u16 = 148;
+const OP_LOGICAL_EQUAL: u16 = 164;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
 const OP_LOGICAL_OR: u16 = 166;
 const OP_LOGICAL_AND: u16 = 167;
 const OP_LOGICAL_NOT: u16 = 168;
@@ -234,23 +238,27 @@ fn preflight_spirv_codegen(module: &ShaderModule) -> Result<(), ShaderError> {
 }
 
 fn supported_const_expr(expr: &Expr, module: &ShaderModule) -> bool {
-    match expr {
-        Expr::BoolLit(_) | Expr::IntLit(_) | Expr::UintLit(_) | Expr::FloatLit(_) => true,
-        Expr::Ident(name) => module.consts.iter().any(|constant| constant.name == *name),
-        Expr::Unary { expr, .. } => supported_const_expr(expr, module),
-        Expr::Binary { lhs, rhs, .. } => scalar_shaped_const(lhs) && scalar_shaped_const(rhs),
-        Expr::TypeConstruct { args, .. } => {
-            args.iter().all(|arg| supported_const_expr(arg, module))
-        }
-        _ => false,
+    if scalar_const_value(expr, module, 0).is_some() {
+        return true;
     }
-}
-
-fn scalar_shaped_const(expr: &Expr) -> bool {
     match expr {
-        Expr::BoolLit(_) | Expr::IntLit(_) | Expr::UintLit(_) | Expr::FloatLit(_) => true,
-        Expr::Unary { expr, .. } => scalar_shaped_const(expr),
-        Expr::Binary { lhs, rhs, .. } => scalar_shaped_const(lhs) && scalar_shaped_const(rhs),
+        Expr::TypeConstruct { ty, args } => match ty {
+            Type::Vector { size, .. } => {
+                (args.len() == 1 || args.len() == usize::from(*size))
+                    && args
+                        .iter()
+                        .all(|arg| scalar_const_value(arg, module, 0).is_some())
+            }
+            Type::Array { elem, count } => {
+                count.is_some_and(|count| args.len() == usize::try_from(count).unwrap_or(0))
+                    && args.iter().all(|arg| match elem.as_ref() {
+                        Type::Scalar(_) => scalar_const_value(arg, module, 0).is_some(),
+                        _ => supported_const_expr(arg, module),
+                    })
+            }
+            Type::Scalar(_) => scalar_const_value(expr, module, 0).is_some(),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1581,6 +1589,20 @@ impl<'a> SpirvBuilder<'a> {
             );
             return (res_id, res_ty);
         }
+        if callee == "textureDimensions" && !eval.is_empty() {
+            let res_ty = Type::vec_u32(2);
+            let res_ty_id = self.type_id(&res_ty);
+            let lod = eval
+                .get(1)
+                .map_or_else(|| self.const_u32(0), |(lod, _)| *lod);
+            let res_id = self.alloc_id();
+            push_inst(
+                insts,
+                OP_IMAGE_QUERY_SIZE_LOD,
+                &[res_ty_id, res_id, eval[0].0, lod],
+            );
+            return (res_id, res_ty);
+        }
         if callee == "textureLoad" && eval.len() == 3 {
             let res_ty = Type::vec_f32(4);
             let res_ty_id = self.type_id(&res_ty);
@@ -1783,8 +1805,10 @@ impl<'a> SpirvBuilder<'a> {
             (BinaryOp::Mod, ScalarType::F32) => OP_F_MOD,
             (BinaryOp::Mod, ScalarType::U32) => OP_U_MOD,
             (BinaryOp::Mod, _) => OP_S_REM,
+            (BinaryOp::Eq, ScalarType::Bool) => OP_LOGICAL_EQUAL,
             (BinaryOp::Eq, ScalarType::F32) => OP_F_ORD_EQUAL,
             (BinaryOp::Eq, _) => OP_I_EQUAL,
+            (BinaryOp::Ne, ScalarType::Bool) => OP_LOGICAL_NOT_EQUAL,
             (BinaryOp::Ne, ScalarType::F32) => OP_F_ORD_NOT_EQUAL,
             (BinaryOp::Ne, _) => OP_I_NOT_EQUAL,
             (BinaryOp::Lt, ScalarType::F32) => OP_F_ORD_LESS_THAN,
@@ -1889,7 +1913,28 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
+    fn materialize_const_scalar(&mut self, value: ConstScalar, hint: Option<&Type>) -> (u32, Type) {
+        let (value, ty) = if let Some(Type::Scalar(target)) = hint {
+            convert_const_scalar(value, *target).map_or_else(
+                || (value, const_scalar_type(value)),
+                |converted| (converted, Type::Scalar(*target)),
+            )
+        } else {
+            (value, const_scalar_type(value))
+        };
+        let id = match value {
+            ConstScalar::Bool(v) => self.const_bool(v),
+            ConstScalar::I32(v) => self.const_i32(v),
+            ConstScalar::U32(v) => self.const_u32(v),
+            ConstScalar::F32(v) => self.const_f32(v),
+        };
+        (id, ty)
+    }
+
     fn eval_const_expr(&mut self, expr: &Expr, hint: Option<&Type>) -> (u32, Type) {
+        if let Some(value) = scalar_const_value(expr, self.module, 0) {
+            return self.materialize_const_scalar(value, hint);
+        }
         match expr {
             Expr::BoolLit(v) => (self.const_bool(*v), Type::Scalar(ScalarType::Bool)),
             Expr::IntLit(v) => {
@@ -1941,7 +1986,26 @@ impl<'a> SpirvBuilder<'a> {
                     let ty_id = self.type_id(ty);
                     let mut ids = Vec::new();
                     for arg in args {
-                        ids.push(self.eval_const_expr(arg, None).0);
+                        let scalar_hint = match ty {
+                            Type::Vector { scalar, .. } => Some(Type::Scalar(*scalar)),
+                            Type::Array { elem, .. } => Some((**elem).clone()),
+                            _ => None,
+                        };
+                        ids.push(self.eval_const_expr(arg, scalar_hint.as_ref()).0);
+                    }
+                    if let Type::Vector { size, scalar } = ty
+                        && ids.len() == 1
+                        && args
+                            .first()
+                            .is_some_and(|arg| scalar_const_value(arg, self.module, 0).is_some())
+                    {
+                        let scalar_ty = Type::Scalar(*scalar);
+                        let mut splatted = Vec::new();
+                        for _ in 0..usize::from(*size) {
+                            splatted.push(ids[0]);
+                        }
+                        ids = splatted;
+                        let _ = scalar_ty;
                     }
                     let id = self.alloc_id();
                     let mut ops = vec![ty_id, id];
@@ -1963,58 +2027,10 @@ impl<'a> SpirvBuilder<'a> {
         rhs: &Expr,
         hint: Option<&Type>,
     ) -> Option<(u32, Type)> {
-        let lv = scalar_const_value(lhs)?;
-        let rv = scalar_const_value(rhs)?;
-        let value = match (op, lv, rv) {
-            (BinaryOp::Add, ConstScalar::F32(a), ConstScalar::F32(b)) => ConstScalar::F32(a + b),
-            (BinaryOp::Sub, ConstScalar::F32(a), ConstScalar::F32(b)) => ConstScalar::F32(a - b),
-            (BinaryOp::Mul, ConstScalar::F32(a), ConstScalar::F32(b)) => ConstScalar::F32(a * b),
-            (BinaryOp::Div, ConstScalar::F32(a), ConstScalar::F32(b)) => ConstScalar::F32(a / b),
-            (BinaryOp::Add, ConstScalar::I32(a), ConstScalar::I32(b)) => {
-                ConstScalar::I32(a.wrapping_add(b))
-            }
-            (BinaryOp::Sub, ConstScalar::I32(a), ConstScalar::I32(b)) => {
-                ConstScalar::I32(a.wrapping_sub(b))
-            }
-            (BinaryOp::Mul, ConstScalar::I32(a), ConstScalar::I32(b)) => {
-                ConstScalar::I32(a.wrapping_mul(b))
-            }
-            (BinaryOp::Add, ConstScalar::U32(a), ConstScalar::U32(b)) => {
-                ConstScalar::U32(a.wrapping_add(b))
-            }
-            (BinaryOp::Sub, ConstScalar::U32(a), ConstScalar::U32(b)) => {
-                ConstScalar::U32(a.wrapping_sub(b))
-            }
-            (BinaryOp::Mul, ConstScalar::U32(a), ConstScalar::U32(b)) => {
-                ConstScalar::U32(a.wrapping_mul(b))
-            }
-            _ => return None,
-        };
-        let ty = match value {
-            ConstScalar::F32(_) => Type::Scalar(ScalarType::F32),
-            ConstScalar::I32(_) => {
-                if hint == Some(&Type::Scalar(ScalarType::U32)) {
-                    Type::Scalar(ScalarType::U32)
-                } else {
-                    Type::Scalar(ScalarType::I32)
-                }
-            }
-            ConstScalar::U32(_) => Type::Scalar(ScalarType::U32),
-            ConstScalar::Bool(_) => Type::Scalar(ScalarType::Bool),
-        };
-        let id = match value {
-            ConstScalar::F32(v) => self.const_f32(v),
-            ConstScalar::I32(v) => {
-                if ty == Type::Scalar(ScalarType::U32) {
-                    self.const_u32(u32::try_from(v).unwrap_or(0))
-                } else {
-                    self.const_i32(v)
-                }
-            }
-            ConstScalar::U32(v) => self.const_u32(v),
-            ConstScalar::Bool(v) => self.const_bool(v),
-        };
-        Some((id, ty))
+        let lv = scalar_const_value(lhs, self.module, 0)?;
+        let rv = scalar_const_value(rhs, self.module, 0)?;
+        let value = eval_const_binary(op, lv, rv)?;
+        Some(self.materialize_const_scalar(value, hint))
     }
 
     fn const_bool(&mut self, v: bool) -> u32 {
@@ -2150,7 +2166,7 @@ impl<'a> SpirvBuilder<'a> {
                     OP_TYPE_ARRAY,
                     &[id, elem_id, len_id],
                 );
-                let stride = key_std430_size(elem, &self.struct_defs).max(4);
+                let stride = key_std430_array_stride(elem, &self.struct_defs);
                 push_inst(
                     &mut self.annotations,
                     OP_DECORATE,
@@ -2166,7 +2182,7 @@ impl<'a> SpirvBuilder<'a> {
                     OP_TYPE_RUNTIME_ARRAY,
                     &[id, elem_id],
                 );
-                let stride = key_std430_size(elem, &self.struct_defs).max(4);
+                let stride = key_std430_array_stride(elem, &self.struct_defs);
                 push_inst(
                     &mut self.annotations,
                     OP_DECORATE,
@@ -2277,58 +2293,147 @@ enum ConstScalar {
     F32(f32),
 }
 
-fn scalar_const_value(expr: &Expr) -> Option<ConstScalar> {
+fn scalar_const_value(expr: &Expr, module: &ShaderModule, depth: u32) -> Option<ConstScalar> {
+    if depth > 32 {
+        return None;
+    }
     match expr {
         Expr::BoolLit(v) => Some(ConstScalar::Bool(*v)),
         Expr::IntLit(v) => Some(ConstScalar::I32(*v)),
         Expr::UintLit(v) => Some(ConstScalar::U32(*v)),
         Expr::FloatLit(v) => Some(ConstScalar::F32(*v)),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } => match scalar_const_value(expr)? {
-            ConstScalar::I32(v) => Some(ConstScalar::I32(v.wrapping_neg())),
-            ConstScalar::F32(v) => Some(ConstScalar::F32(-v)),
-            _ => None,
-        },
-        Expr::Binary { op, lhs, rhs } => {
-            let l = scalar_const_value(lhs)?;
-            let r = scalar_const_value(rhs)?;
-            match (op, l, r) {
-                (BinaryOp::Add, ConstScalar::F32(a), ConstScalar::F32(b)) => {
-                    Some(ConstScalar::F32(a + b))
-                }
-                (BinaryOp::Sub, ConstScalar::F32(a), ConstScalar::F32(b)) => {
-                    Some(ConstScalar::F32(a - b))
-                }
-                (BinaryOp::Mul, ConstScalar::F32(a), ConstScalar::F32(b)) => {
-                    Some(ConstScalar::F32(a * b))
-                }
-                (BinaryOp::Div, ConstScalar::F32(a), ConstScalar::F32(b)) => {
-                    Some(ConstScalar::F32(a / b))
-                }
-                (BinaryOp::Add, ConstScalar::I32(a), ConstScalar::I32(b)) => {
-                    Some(ConstScalar::I32(a.wrapping_add(b)))
-                }
-                (BinaryOp::Sub, ConstScalar::I32(a), ConstScalar::I32(b)) => {
-                    Some(ConstScalar::I32(a.wrapping_sub(b)))
-                }
-                (BinaryOp::Mul, ConstScalar::I32(a), ConstScalar::I32(b)) => {
-                    Some(ConstScalar::I32(a.wrapping_mul(b)))
-                }
-                (BinaryOp::Add, ConstScalar::U32(a), ConstScalar::U32(b)) => {
-                    Some(ConstScalar::U32(a.wrapping_add(b)))
-                }
-                (BinaryOp::Sub, ConstScalar::U32(a), ConstScalar::U32(b)) => {
-                    Some(ConstScalar::U32(a.wrapping_sub(b)))
-                }
-                (BinaryOp::Mul, ConstScalar::U32(a), ConstScalar::U32(b)) => {
-                    Some(ConstScalar::U32(a.wrapping_mul(b)))
-                }
+        Expr::Ident(name) => {
+            let constant = module
+                .consts
+                .iter()
+                .find(|constant| constant.name == *name)?;
+            scalar_const_value(&constant.init, module, depth + 1)
+        }
+        Expr::Unary { op, expr } => {
+            let value = scalar_const_value(expr, module, depth + 1)?;
+            match (op, value) {
+                (UnaryOp::Neg, ConstScalar::I32(v)) => Some(ConstScalar::I32(v.wrapping_neg())),
+                (UnaryOp::Neg, ConstScalar::F32(v)) => Some(ConstScalar::F32(-v)),
+                (UnaryOp::BitNot, ConstScalar::I32(v)) => Some(ConstScalar::I32(!v)),
+                (UnaryOp::BitNot, ConstScalar::U32(v)) => Some(ConstScalar::U32(!v)),
+                (UnaryOp::Not, ConstScalar::Bool(v)) => Some(ConstScalar::Bool(!v)),
                 _ => None,
             }
         }
+        Expr::TypeConstruct { ty, args } => {
+            let Type::Scalar(target) = ty else {
+                return None;
+            };
+            let value = scalar_const_value(args.first()?, module, depth + 1)?;
+            convert_const_scalar(value, *target)
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            let l = scalar_const_value(lhs, module, depth + 1)?;
+            let r = scalar_const_value(rhs, module, depth + 1)?;
+            eval_const_binary(*op, l, r)
+        }
         _ => None,
+    }
+}
+
+// WGSL numeric conversion semantics intentionally include rounding/truncation
+// where the source cannot be represented exactly. These casts are explicit
+// shader-language conversions, not accidental Rust numeric narrowing.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn convert_const_scalar(value: ConstScalar, target: ScalarType) -> Option<ConstScalar> {
+    match (value, target) {
+        (ConstScalar::Bool(v), ScalarType::Bool) => Some(ConstScalar::Bool(v)),
+        (ConstScalar::I32(v), ScalarType::I32) => Some(ConstScalar::I32(v)),
+        (ConstScalar::U32(v), ScalarType::U32) => Some(ConstScalar::U32(v)),
+        (ConstScalar::F32(v), ScalarType::F32) => Some(ConstScalar::F32(v)),
+        (ConstScalar::I32(v), ScalarType::U32) => u32::try_from(v).ok().map(ConstScalar::U32),
+        (ConstScalar::U32(v), ScalarType::I32) => i32::try_from(v).ok().map(ConstScalar::I32),
+        (ConstScalar::I32(v), ScalarType::F32) => Some(ConstScalar::F32(v as f32)),
+        (ConstScalar::U32(v), ScalarType::F32) => Some(ConstScalar::F32(v as f32)),
+        (ConstScalar::F32(v), ScalarType::I32) => Some(ConstScalar::I32(v as i32)),
+        (ConstScalar::F32(v), ScalarType::U32) => Some(ConstScalar::U32(v as u32)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::float_cmp)]
+fn eval_const_binary(op: BinaryOp, l: ConstScalar, r: ConstScalar) -> Option<ConstScalar> {
+    use BinaryOp as B;
+    use ConstScalar as C;
+    match (op, l, r) {
+        (B::Add, C::F32(a), C::F32(b)) => Some(C::F32(a + b)),
+        (B::Sub, C::F32(a), C::F32(b)) => Some(C::F32(a - b)),
+        (B::Mul, C::F32(a), C::F32(b)) => Some(C::F32(a * b)),
+        (B::Div, C::F32(a), C::F32(b)) => Some(C::F32(a / b)),
+        (B::Mod, C::F32(a), C::F32(b)) => Some(C::F32(a % b)),
+        (B::Add, C::I32(a), C::I32(b)) => Some(C::I32(a.wrapping_add(b))),
+        (B::Sub, C::I32(a), C::I32(b)) => Some(C::I32(a.wrapping_sub(b))),
+        (B::Mul, C::I32(a), C::I32(b)) => Some(C::I32(a.wrapping_mul(b))),
+        (B::Div, C::I32(a), C::I32(b)) if b != 0 => Some(C::I32(a.wrapping_div(b))),
+        (B::Mod, C::I32(a), C::I32(b)) if b != 0 => Some(C::I32(a.wrapping_rem(b))),
+        (B::Add, C::U32(a), C::U32(b)) => Some(C::U32(a.wrapping_add(b))),
+        (B::Sub, C::U32(a), C::U32(b)) => Some(C::U32(a.wrapping_sub(b))),
+        (B::Mul, C::U32(a), C::U32(b)) => Some(C::U32(a.wrapping_mul(b))),
+        (B::Div, C::U32(a), C::U32(b)) if b != 0 => Some(C::U32(a / b)),
+        (B::Mod, C::U32(a), C::U32(b)) if b != 0 => Some(C::U32(a % b)),
+        (B::BitAnd, C::I32(a), C::I32(b)) => Some(C::I32(a & b)),
+        (B::BitOr, C::I32(a), C::I32(b)) => Some(C::I32(a | b)),
+        (B::BitXor, C::I32(a), C::I32(b)) => Some(C::I32(a ^ b)),
+        (B::BitAnd, C::U32(a), C::U32(b)) => Some(C::U32(a & b)),
+        (B::BitOr, C::U32(a), C::U32(b)) => Some(C::U32(a | b)),
+        (B::BitXor, C::U32(a), C::U32(b)) => Some(C::U32(a ^ b)),
+        (B::Shl, C::I32(a), C::I32(b)) if b >= 0 => u32::try_from(b)
+            .ok()
+            .map(|shift| C::I32(a.wrapping_shl(shift))),
+        (B::Shl, C::I32(a), C::U32(b)) => Some(C::I32(a.wrapping_shl(b))),
+        (B::Shr, C::I32(a), C::I32(b)) if b >= 0 => u32::try_from(b)
+            .ok()
+            .map(|shift| C::I32(a.wrapping_shr(shift))),
+        (B::Shr, C::I32(a), C::U32(b)) => Some(C::I32(a.wrapping_shr(b))),
+        (B::Shl, C::U32(a), C::I32(b)) if b >= 0 => u32::try_from(b)
+            .ok()
+            .map(|shift| C::U32(a.wrapping_shl(shift))),
+        (B::Shl, C::U32(a), C::U32(b)) => Some(C::U32(a.wrapping_shl(b))),
+        (B::Shr, C::U32(a), C::I32(b)) if b >= 0 => u32::try_from(b)
+            .ok()
+            .map(|shift| C::U32(a.wrapping_shr(shift))),
+        (B::Shr, C::U32(a), C::U32(b)) => Some(C::U32(a.wrapping_shr(b))),
+        (B::And, C::Bool(a), C::Bool(b)) => Some(C::Bool(a && b)),
+        (B::Or, C::Bool(a), C::Bool(b)) => Some(C::Bool(a || b)),
+        (B::Eq, C::Bool(a), C::Bool(b)) => Some(C::Bool(a == b)),
+        (B::Ne, C::Bool(a), C::Bool(b)) => Some(C::Bool(a != b)),
+        (B::Eq, C::I32(a), C::I32(b)) => Some(C::Bool(a == b)),
+        (B::Ne, C::I32(a), C::I32(b)) => Some(C::Bool(a != b)),
+        (B::Lt, C::I32(a), C::I32(b)) => Some(C::Bool(a < b)),
+        (B::Le, C::I32(a), C::I32(b)) => Some(C::Bool(a <= b)),
+        (B::Gt, C::I32(a), C::I32(b)) => Some(C::Bool(a > b)),
+        (B::Ge, C::I32(a), C::I32(b)) => Some(C::Bool(a >= b)),
+        (B::Eq, C::U32(a), C::U32(b)) => Some(C::Bool(a == b)),
+        (B::Ne, C::U32(a), C::U32(b)) => Some(C::Bool(a != b)),
+        (B::Lt, C::U32(a), C::U32(b)) => Some(C::Bool(a < b)),
+        (B::Le, C::U32(a), C::U32(b)) => Some(C::Bool(a <= b)),
+        (B::Gt, C::U32(a), C::U32(b)) => Some(C::Bool(a > b)),
+        (B::Ge, C::U32(a), C::U32(b)) => Some(C::Bool(a >= b)),
+        (B::Eq, C::F32(a), C::F32(b)) => Some(C::Bool(a == b)),
+        (B::Ne, C::F32(a), C::F32(b)) => Some(C::Bool(a != b)),
+        (B::Lt, C::F32(a), C::F32(b)) => Some(C::Bool(a < b)),
+        (B::Le, C::F32(a), C::F32(b)) => Some(C::Bool(a <= b)),
+        (B::Gt, C::F32(a), C::F32(b)) => Some(C::Bool(a > b)),
+        (B::Ge, C::F32(a), C::F32(b)) => Some(C::Bool(a >= b)),
+        _ => None,
+    }
+}
+
+fn const_scalar_type(value: ConstScalar) -> Type {
+    match value {
+        ConstScalar::Bool(_) => Type::Scalar(ScalarType::Bool),
+        ConstScalar::I32(_) => Type::Scalar(ScalarType::I32),
+        ConstScalar::U32(_) => Type::Scalar(ScalarType::U32),
+        ConstScalar::F32(_) => Type::Scalar(ScalarType::F32),
     }
 }
 
@@ -2470,9 +2575,40 @@ fn std430_size(ty: &Type, structs: &HashMap<&str, &StructDef>) -> u32 {
 fn key_std430_size(key: &TypeKey, structs: &HashMap<&str, &StructDef>) -> u32 {
     match key {
         TypeKey::Vector(sz, _) => u32::from(*sz) * 4,
+        TypeKey::Matrix(cols, rows, _) => u32::from(*cols) * align_up(u32::from(*rows) * 4, 16),
         TypeKey::Struct(name) => std430_size(&Type::Struct(name.clone()), structs),
+        TypeKey::Array(elem, count) => {
+            key_std430_array_stride(elem, structs).saturating_mul(*count)
+        }
+        TypeKey::RuntimeArray(elem) => key_std430_array_stride(elem, structs),
         _ => 4,
     }
+}
+
+fn key_std430_align(key: &TypeKey, structs: &HashMap<&str, &StructDef>) -> u32 {
+    match key {
+        TypeKey::Vector(2, _) => 8,
+        TypeKey::Vector(3 | 4, _) | TypeKey::Matrix(_, _, _) => 16,
+        TypeKey::Array(elem, _) | TypeKey::RuntimeArray(elem) => key_std430_align(elem, structs),
+        TypeKey::Struct(name) => structs
+            .get(name.as_str())
+            .and_then(|sdef| {
+                sdef.fields
+                    .iter()
+                    .map(|field| key_std430_align(&type_to_key(&field.ty), structs))
+                    .max()
+            })
+            .unwrap_or(4),
+        _ => 4,
+    }
+}
+
+fn key_std430_array_stride(key: &TypeKey, structs: &HashMap<&str, &StructDef>) -> u32 {
+    align_up(
+        key_std430_size(key, structs),
+        key_std430_align(key, structs),
+    )
+    .max(4)
 }
 
 const fn align_up(value: u32, align: u32) -> u32 {
@@ -2487,7 +2623,323 @@ const fn align_up(value: u32, align: u32) -> u32 {
     }
 }
 
-/// Structurally validates a binary `SPIR-V` module stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SpvTypeKind {
+    Void,
+    Bool,
+    Int { width: u32, signed: bool },
+    Float { width: u32 },
+    Vector { component: u32, size: u32 },
+    Matrix { column_type: u32, columns: u32 },
+    Image,
+    Sampler,
+    SampledImage,
+    Array { element: u32, length: u32 },
+    RuntimeArray { element: u32 },
+    Struct { members: Vec<u32> },
+    Pointer { pointee: u32 },
+    Function,
+}
+
+fn spv_scalar_kind(
+    type_id: u32,
+    types: &HashMap<u32, SpvTypeKind>,
+    depth: u32,
+) -> Option<SpvTypeKind> {
+    if depth > 8 {
+        return None;
+    }
+    match types.get(&type_id)? {
+        SpvTypeKind::Vector { component, .. } => spv_scalar_kind(*component, types, depth + 1),
+        kind => Some(kind.clone()),
+    }
+}
+
+fn spv_bool_shaped(type_id: u32, types: &HashMap<u32, SpvTypeKind>) -> bool {
+    matches!(spv_scalar_kind(type_id, types, 0), Some(SpvTypeKind::Bool))
+}
+
+fn spv_int_shaped(type_id: u32, types: &HashMap<u32, SpvTypeKind>) -> bool {
+    matches!(
+        spv_scalar_kind(type_id, types, 0),
+        Some(SpvTypeKind::Int { .. })
+    )
+}
+
+fn spv_float_shaped(type_id: u32, types: &HashMap<u32, SpvTypeKind>) -> bool {
+    matches!(
+        spv_scalar_kind(type_id, types, 0),
+        Some(SpvTypeKind::Float { .. })
+    )
+}
+
+fn spv_type_size_align(
+    type_id: u32,
+    types: &HashMap<u32, SpvTypeKind>,
+    depth: u32,
+) -> Option<(u32, u32)> {
+    if depth > 16 {
+        return None;
+    }
+    match types.get(&type_id)? {
+        SpvTypeKind::Bool => Some((4, 4)),
+        SpvTypeKind::Int { width, .. } | SpvTypeKind::Float { width } => {
+            Some((width.div_ceil(8), width.div_ceil(8)))
+        }
+        SpvTypeKind::Vector { component, size } => {
+            let (component_size, _) = spv_type_size_align(*component, types, depth + 1)?;
+            let align = match size {
+                2 => component_size.saturating_mul(2),
+                3 | 4 => 16,
+                _ => return None,
+            };
+            Some((component_size.saturating_mul(*size), align.max(4)))
+        }
+        SpvTypeKind::Matrix {
+            column_type,
+            columns,
+        } => {
+            let (column_size, _) = spv_type_size_align(*column_type, types, depth + 1)?;
+            Some((align_up(column_size, 16).saturating_mul(*columns), 16))
+        }
+        SpvTypeKind::Array { element, length } => {
+            let (size, align) = spv_type_size_align(*element, types, depth + 1)?;
+            let stride = align_up(size, align).max(4);
+            Some((stride.saturating_mul(*length), align))
+        }
+        SpvTypeKind::RuntimeArray { element } => {
+            let (size, align) = spv_type_size_align(*element, types, depth + 1)?;
+            Some((align_up(size, align).max(4), align))
+        }
+        SpvTypeKind::Struct { members } => {
+            let mut offset = 0_u32;
+            let mut max_align = 4_u32;
+            for member in members {
+                let (size, align) = spv_type_size_align(*member, types, depth + 1)?;
+                max_align = max_align.max(align);
+                offset = align_up(offset, align).saturating_add(size);
+            }
+            Some((align_up(offset, max_align), max_align))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn semantic_instruction_error(
+    opcode: u16,
+    ops: &[u32],
+    types: &HashMap<u32, SpvTypeKind>,
+    value_types: &HashMap<u32, u32>,
+) -> Option<String> {
+    let binary_type_error = |integer: bool, float: bool, boolean: bool, name: &str| {
+        if ops.len() < 4 {
+            return Some(format!(
+                "{name} requires result type, result id, and two operands"
+            ));
+        }
+        let result_type = ops[0];
+        let lhs_type = value_types.get(&ops[2]).copied();
+        let rhs_type = value_types.get(&ops[3]).copied();
+        if lhs_type.is_none() || rhs_type.is_none() {
+            return Some(format!(
+                "{name} references operands with unknown result types"
+            ));
+        }
+        if lhs_type != rhs_type {
+            return Some(format!(
+                "{name} operand types differ ({lhs_type:?} vs {rhs_type:?})"
+            ));
+        }
+        let valid_category = (integer && spv_int_shaped(result_type, types))
+            || (float && spv_float_shaped(result_type, types))
+            || (boolean && spv_bool_shaped(result_type, types));
+        if !valid_category {
+            return Some(format!("{name} result type has invalid scalar category"));
+        }
+        if lhs_type != Some(result_type) {
+            return Some(format!(
+                "{name} operand type {lhs_type:?} does not match result type {result_type:?}"
+            ));
+        }
+        None
+    };
+
+    match opcode {
+        OP_CONSTANT => {
+            if ops.len() < 3 {
+                return Some("OpConstant requires type, result id, and literal words".into());
+            }
+            match types.get(&ops[0]) {
+                Some(SpvTypeKind::Int { width: 32, .. } | SpvTypeKind::Float { width: 32 })
+                    if ops.len() == 3 =>
+                {
+                    None
+                }
+                Some(SpvTypeKind::Int { .. } | SpvTypeKind::Float { .. }) => {
+                    Some("only 32-bit scalar constants are supported by this validator".into())
+                }
+                _ => Some("OpConstant result type must be scalar integer or float".into()),
+            }
+        }
+        OP_CONSTANT_TRUE | OP_CONSTANT_FALSE => {
+            if types.get(&ops[0]) == Some(&SpvTypeKind::Bool) {
+                None
+            } else {
+                Some("boolean constant result type must be OpTypeBool".into())
+            }
+        }
+        OP_CONSTANT_COMPOSITE => {
+            if ops.len() < 3 {
+                return Some("OpConstantComposite requires at least one constituent".into());
+            }
+            match types.get(&ops[0]) {
+                Some(SpvTypeKind::Vector { size, .. })
+                    if ops.len() == usize::try_from(*size).unwrap_or(0) + 2 =>
+                {
+                    None
+                }
+                Some(SpvTypeKind::Array { length, .. })
+                    if ops.len() == usize::try_from(*length).unwrap_or(0) + 2 =>
+                {
+                    None
+                }
+                Some(SpvTypeKind::Struct { members }) if ops.len() == members.len() + 2 => None,
+                Some(
+                    SpvTypeKind::Vector { .. }
+                    | SpvTypeKind::Array { .. }
+                    | SpvTypeKind::Struct { .. },
+                ) => Some(
+                    "OpConstantComposite constituent count does not match result composite type"
+                        .into(),
+                ),
+                _ => {
+                    Some("OpConstantComposite result type must be vector, array, or struct".into())
+                }
+            }
+        }
+        OP_CONSTANT_NULL => match types.get(&ops[0]) {
+            Some(SpvTypeKind::Void) | None => {
+                Some("OpConstantNull requires a non-void result type".into())
+            }
+            _ => None,
+        },
+        OP_LOGICAL_EQUAL | OP_LOGICAL_NOT_EQUAL | OP_LOGICAL_AND | OP_LOGICAL_OR => {
+            binary_type_error(false, false, true, "logical binary instruction")
+        }
+        OP_I_EQUAL | OP_I_NOT_EQUAL => {
+            if ops.len() < 4 {
+                return Some("integer equality requires two operands".into());
+            }
+            let result_type = ops[0];
+            if !spv_bool_shaped(result_type, types) {
+                return Some("integer equality result type must be bool-shaped".into());
+            }
+            let lhs_type = value_types.get(&ops[2]).copied();
+            let rhs_type = value_types.get(&ops[3]).copied();
+            if lhs_type != rhs_type || lhs_type.is_none() {
+                return Some("integer equality operands must have the same known type".into());
+            }
+            if !lhs_type.is_some_and(|ty| spv_int_shaped(ty, types)) {
+                return Some(
+                    "OpIEqual/OpINotEqual operands must be integer, not bool or float".into(),
+                );
+            }
+            None
+        }
+        OP_F_ORD_EQUAL
+        | OP_F_ORD_NOT_EQUAL
+        | OP_F_ORD_LESS_THAN
+        | OP_F_ORD_GREATER_THAN
+        | OP_F_ORD_LESS_THAN_EQUAL
+        | OP_F_ORD_GREATER_THAN_EQUAL => {
+            if ops.len() < 4 {
+                return Some("floating comparison requires two operands".into());
+            }
+            if !spv_bool_shaped(ops[0], types) {
+                return Some("floating comparison result type must be bool-shaped".into());
+            }
+            let lhs_type = value_types.get(&ops[2]).copied();
+            let rhs_type = value_types.get(&ops[3]).copied();
+            if lhs_type != rhs_type || lhs_type.is_none() {
+                return Some("floating comparison operands must have the same known type".into());
+            }
+            if !lhs_type.is_some_and(|ty| spv_float_shaped(ty, types)) {
+                return Some("floating comparison operands must be float-shaped".into());
+            }
+            None
+        }
+        OP_U_GREATER_THAN
+        | OP_S_GREATER_THAN
+        | OP_U_GREATER_THAN_EQUAL
+        | OP_S_GREATER_THAN_EQUAL
+        | OP_U_LESS_THAN
+        | OP_S_LESS_THAN
+        | OP_U_LESS_THAN_EQUAL
+        | OP_S_LESS_THAN_EQUAL => {
+            if ops.len() < 4 {
+                return Some("integer comparison requires two operands".into());
+            }
+            if !spv_bool_shaped(ops[0], types) {
+                return Some("integer comparison result type must be bool-shaped".into());
+            }
+            let lhs_type = value_types.get(&ops[2]).copied();
+            let rhs_type = value_types.get(&ops[3]).copied();
+            if lhs_type != rhs_type || lhs_type.is_none() {
+                return Some("integer comparison operands must have the same known type".into());
+            }
+            if !lhs_type.is_some_and(|ty| spv_int_shaped(ty, types)) {
+                return Some("integer comparison operands must be integer-shaped".into());
+            }
+            None
+        }
+        OP_I_ADD | OP_I_SUB | OP_I_MUL | OP_U_DIV | OP_S_DIV | OP_U_MOD | OP_S_REM => {
+            binary_type_error(true, false, false, "integer arithmetic instruction")
+        }
+        OP_F_ADD | OP_F_SUB | OP_F_MUL | OP_F_DIV | OP_F_MOD => {
+            binary_type_error(false, true, false, "floating arithmetic instruction")
+        }
+        OP_BITWISE_OR | OP_BITWISE_XOR | OP_BITWISE_AND => {
+            binary_type_error(true, false, false, "bitwise instruction")
+        }
+        OP_LOAD => {
+            if ops.len() < 3 {
+                return Some("OpLoad requires result type, result id, and pointer".into());
+            }
+            let pointer_type = value_types.get(&ops[2]).and_then(|ty| types.get(ty));
+            match pointer_type {
+                Some(SpvTypeKind::Pointer { pointee }) if *pointee == ops[0] => None,
+                Some(SpvTypeKind::Pointer { .. }) => {
+                    Some("OpLoad result type differs from pointer pointee type".into())
+                }
+                _ => Some("OpLoad operand is not a known pointer".into()),
+            }
+        }
+        OP_IMAGE_QUERY_SIZE_LOD => {
+            if ops.len() < 4 {
+                return Some("OpImageQuerySizeLod requires result type/id/image/lod".into());
+            }
+            match types.get(&ops[0]) {
+                Some(SpvTypeKind::Vector { component, .. })
+                    if matches!(
+                        types.get(component),
+                        Some(SpvTypeKind::Int {
+                            width: 32,
+                            signed: false
+                        })
+                    ) =>
+                {
+                    None
+                }
+                _ => Some("OpImageQuerySizeLod result type must be a vec of u32".into()),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Validates a binary `SPIR-V` module stream structurally plus a bounded set of
+/// semantic type/layout invariants. This is not a replacement for `spirv-val`.
 ///
 /// Verifies header magic, version, SSA ID bounds, uniqueness of result IDs,
 /// instruction word lengths, mandatory capability/memory-model/entry-point
@@ -2540,6 +2992,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, SpirvValidationErro
     let mut has_memory_model = false;
     let mut entry_points = Vec::new();
     let mut defined_ids = HashSet::new();
+    let mut spv_types = HashMap::new();
+    let mut value_types = HashMap::new();
+    let mut literal_constants = HashMap::new();
+    let mut array_stride_decorations = Vec::new();
     let mut in_function = false;
     let mut in_block = false;
     let mut block_terminated = false;
@@ -2558,7 +3014,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, SpirvValidationErro
         }
         let ops = &words[pos + 1..pos + word_count];
 
-        if let Some(res_id) = instruction_result_id(opcode, ops) {
+        if let Some((result_type, res_id)) = instruction_result_type_and_id(opcode, ops) {
             if res_id == 0 || res_id >= bound {
                 return Err(SpirvValidationError {
                     word_offset: pos,
@@ -2571,9 +3027,122 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, SpirvValidationErro
                     message: format!("duplicate SSA result ID %{res_id}"),
                 });
             }
+            if let Some(result_type) = result_type {
+                value_types.insert(res_id, result_type);
+            }
         }
 
         match opcode {
+            OP_TYPE_VOID => {
+                if ops.len() == 1 {
+                    spv_types.insert(ops[0], SpvTypeKind::Void);
+                }
+            }
+            OP_TYPE_BOOL => {
+                if ops.len() == 1 {
+                    spv_types.insert(ops[0], SpvTypeKind::Bool);
+                }
+            }
+            OP_TYPE_INT => {
+                if ops.len() == 3 {
+                    spv_types.insert(
+                        ops[0],
+                        SpvTypeKind::Int {
+                            width: ops[1],
+                            signed: ops[2] != 0,
+                        },
+                    );
+                }
+            }
+            OP_TYPE_FLOAT => {
+                if ops.len() == 2 {
+                    spv_types.insert(ops[0], SpvTypeKind::Float { width: ops[1] });
+                }
+            }
+            OP_TYPE_VECTOR => {
+                if ops.len() == 3 {
+                    spv_types.insert(
+                        ops[0],
+                        SpvTypeKind::Vector {
+                            component: ops[1],
+                            size: ops[2],
+                        },
+                    );
+                }
+            }
+            OP_TYPE_MATRIX => {
+                if ops.len() == 3 {
+                    spv_types.insert(
+                        ops[0],
+                        SpvTypeKind::Matrix {
+                            column_type: ops[1],
+                            columns: ops[2],
+                        },
+                    );
+                }
+            }
+            OP_TYPE_IMAGE => {
+                if !ops.is_empty() {
+                    spv_types.insert(ops[0], SpvTypeKind::Image);
+                }
+            }
+            OP_TYPE_SAMPLER => {
+                if ops.len() == 1 {
+                    spv_types.insert(ops[0], SpvTypeKind::Sampler);
+                }
+            }
+            OP_TYPE_SAMPLED_IMAGE => {
+                if ops.len() >= 2 {
+                    spv_types.insert(ops[0], SpvTypeKind::SampledImage);
+                }
+            }
+            OP_TYPE_ARRAY => {
+                if ops.len() == 3 {
+                    let length = literal_constants.get(&ops[2]).copied().unwrap_or(1);
+                    spv_types.insert(
+                        ops[0],
+                        SpvTypeKind::Array {
+                            element: ops[1],
+                            length,
+                        },
+                    );
+                }
+            }
+            OP_TYPE_RUNTIME_ARRAY => {
+                if ops.len() == 2 {
+                    spv_types.insert(ops[0], SpvTypeKind::RuntimeArray { element: ops[1] });
+                }
+            }
+            OP_TYPE_STRUCT => {
+                if !ops.is_empty() {
+                    spv_types.insert(
+                        ops[0],
+                        SpvTypeKind::Struct {
+                            members: ops[1..].to_vec(),
+                        },
+                    );
+                }
+            }
+            OP_TYPE_POINTER => {
+                if ops.len() == 3 {
+                    spv_types.insert(ops[0], SpvTypeKind::Pointer { pointee: ops[2] });
+                }
+            }
+            OP_TYPE_FUNCTION => {
+                if ops.len() >= 2 {
+                    spv_types.insert(ops[0], SpvTypeKind::Function);
+                }
+            }
+            OP_CONSTANT => {
+                if ops.len() == 3 {
+                    literal_constants.insert(ops[1], ops[2]);
+                }
+            }
+            OP_DECORATE => {
+                if ops.len() >= 3 && ops[1] == DEC_ARRAY_STRIDE {
+                    array_stride_decorations.push((ops[0], ops[2], pos));
+                }
+            }
             OP_CAPABILITY => {
                 if ops.first() == Some(&1) {
                     has_shader_cap = true;
@@ -2661,6 +3230,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, SpirvValidationErro
             _ => {}
         }
 
+        if let Some(message) = semantic_instruction_error(opcode, ops, &spv_types, &value_types) {
+            return Err(SpirvValidationError {
+                word_offset: pos,
+                message,
+            });
+        }
+
         instruction_count += 1;
         pos += word_count;
     }
@@ -2690,6 +3266,42 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, SpirvValidationErro
         });
     }
 
+    for (target, stride, word_offset) in array_stride_decorations {
+        let Some(array_type) = spv_types.get(&target) else {
+            return Err(SpirvValidationError {
+                word_offset,
+                message: format!("ArrayStride decoration target %{target} is not a known type"),
+            });
+        };
+        let element = match array_type {
+            SpvTypeKind::Array { element, .. } | SpvTypeKind::RuntimeArray { element } => *element,
+            _ => {
+                return Err(SpirvValidationError {
+                    word_offset,
+                    message: format!(
+                        "ArrayStride decoration target %{target} is not an array type"
+                    ),
+                });
+            }
+        };
+        let Some((element_size, element_align)) = spv_type_size_align(element, &spv_types, 0)
+        else {
+            return Err(SpirvValidationError {
+                word_offset,
+                message: format!("cannot determine layout of array element type %{element}"),
+            });
+        };
+        let minimum_stride = align_up(element_size, element_align).max(4);
+        if stride < minimum_stride || !stride.is_multiple_of(element_align.max(4)) {
+            return Err(SpirvValidationError {
+                word_offset,
+                message: format!(
+                    "ArrayStride {stride} is invalid for element size {element_size}, alignment {element_align}; expected at least aligned stride {minimum_stride}"
+                ),
+            });
+        }
+    }
+
     Ok(SpirvSummary {
         version_major,
         version_minor,
@@ -2699,9 +3311,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, SpirvValidationErro
     })
 }
 
-fn instruction_result_id(opcode: u16, ops: &[u32]) -> Option<u32> {
+fn instruction_result_type_and_id(opcode: u16, ops: &[u32]) -> Option<(Option<u32>, u32)> {
     match opcode {
-        // Result ID is operand 0 (no result type)
+        // Result ID is operand 0 and these instructions do not produce typed values.
         OP_EXT_INST_IMPORT
         | OP_TYPE_VOID
         | OP_TYPE_BOOL
@@ -2717,24 +3329,28 @@ fn instruction_result_id(opcode: u16, ops: &[u32]) -> Option<u32> {
         | OP_TYPE_STRUCT
         | OP_TYPE_POINTER
         | OP_TYPE_FUNCTION
-        | OP_LABEL => ops.first().copied(),
-        // Result ID is operand 1 (operand 0 is Result Type)
+        | OP_LABEL => ops.first().copied().map(|id| (None, id)),
+        // Result Type is operand 0 and Result ID is operand 1.
         OP_EXT_INST
         | OP_CONSTANT_TRUE
         | OP_CONSTANT_FALSE
         | OP_CONSTANT
+        | OP_CONSTANT_COMPOSITE
+        | OP_CONSTANT_NULL
         | OP_FUNCTION
         | OP_FUNCTION_PARAMETER
         | OP_FUNCTION_CALL
         | OP_VARIABLE
         | OP_LOAD
         | OP_ACCESS_CHAIN
+        | OP_VECTOR_EXTRACT_DYNAMIC
         | OP_VECTOR_SHUFFLE
         | OP_COMPOSITE_CONSTRUCT
         | OP_COMPOSITE_EXTRACT
         | OP_SAMPLED_IMAGE
         | OP_IMAGE_SAMPLE_IMPLICIT_LOD
         | OP_IMAGE_FETCH
+        | OP_IMAGE_QUERY_SIZE_LOD
         | OP_CONVERT_F_TO_U
         | OP_CONVERT_F_TO_S
         | OP_CONVERT_S_TO_F
@@ -2758,6 +3374,8 @@ fn instruction_result_id(opcode: u16, ops: &[u32]) -> Option<u32> {
         | OP_MATRIX_TIMES_VECTOR
         | OP_MATRIX_TIMES_MATRIX
         | OP_DOT
+        | OP_LOGICAL_EQUAL
+        | OP_LOGICAL_NOT_EQUAL
         | OP_LOGICAL_OR
         | OP_LOGICAL_AND
         | OP_LOGICAL_NOT
@@ -2784,7 +3402,7 @@ fn instruction_result_id(opcode: u16, ops: &[u32]) -> Option<u32> {
         | OP_BITWISE_OR
         | OP_BITWISE_XOR
         | OP_BITWISE_AND
-        | OP_NOT => ops.get(1).copied(),
+        | OP_NOT => ops.get(1).copied().map(|id| (ops.first().copied(), id)),
         _ => None,
     }
 }

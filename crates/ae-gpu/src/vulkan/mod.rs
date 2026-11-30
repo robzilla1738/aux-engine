@@ -15,7 +15,7 @@
 
 use std::ffi::{CString, c_char, c_void};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::{
     BufferUsage, ComputeDispatch, Extent3d, GpuError, PixelFormat, RenderEntryPoints,
@@ -190,10 +190,10 @@ struct VkMemoryHeap {
 #[repr(C)]
 #[derive(Debug)]
 struct VkPhysicalDeviceMemoryProperties {
-    memory_type_count: u32,
-    memory_types: [VkMemoryType; 32],
-    memory_heap_count: u32,
-    memory_heaps: [VkMemoryHeap; 16],
+    type_count: u32,
+    types: [VkMemoryType; 32],
+    heap_count: u32,
+    heaps: [VkMemoryHeap; 16],
 }
 
 #[repr(C)]
@@ -580,7 +580,20 @@ struct SharedDevice {
     queue: VkQueue,
     queue_family_index: u32,
     memory_properties: VkPhysicalDeviceMemoryProperties,
+    queue_mutex: Mutex<()>,
 }
+
+// SAFETY: Vulkan instance/device/queue handles are immutable after construction;
+// device-level creation/destruction entry points are independent Vulkan objects,
+// and the single shared queue is externally synchronized through `queue_mutex`.
+// `dlopen` handles are process-wide immutable symbol sources while owned by `api`.
+#[allow(unsafe_code)]
+unsafe impl Send for SharedDevice {}
+// SAFETY: The same immutable-handle ownership and queue-synchronization proof
+// permits shared references across threads; mutable state is confined to mutexes
+// or uniquely owned child resources.
+#[allow(unsafe_code)]
+unsafe impl Sync for SharedDevice {}
 
 impl Drop for SharedDevice {
     fn drop(&mut self) {
@@ -716,7 +729,7 @@ impl VulkanDevice {
             s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            p_application_info: &app,
+            p_application_info: &raw const app,
             enabled_layer_count: 0,
             pp_enabled_layer_names: ptr::null(),
             enabled_extension_count: 0,
@@ -726,14 +739,16 @@ impl VulkanDevice {
         // SAFETY: All create-info pointers reference live stack objects with the
         // exact Vulkan layouts; `instance` is a valid writable out-handle.
         #[allow(unsafe_code)]
-        let result = unsafe { (api.create_instance)(&instance_info, ptr::null(), &mut instance) };
+        let result = unsafe {
+            (api.create_instance)(&raw const instance_info, ptr::null(), &raw mut instance)
+        };
         check_vk(result, "vkCreateInstance")?;
 
         let mut count = 0_u32;
         // SAFETY: Null output performs the required two-call count query.
         #[allow(unsafe_code)]
         let result =
-            unsafe { (api.enumerate_physical_devices)(instance, &mut count, ptr::null_mut()) };
+            unsafe { (api.enumerate_physical_devices)(instance, &raw mut count, ptr::null_mut()) };
         if result != VK_SUCCESS && result != VK_INCOMPLETE {
             return Err(GpuError::DeviceCreation(format!(
                 "vkEnumeratePhysicalDevices count failed with VkResult {result}"
@@ -748,7 +763,11 @@ impl VulkanDevice {
         // SAFETY: Vector memory is writable for `count` physical-device handles.
         #[allow(unsafe_code)]
         let result = unsafe {
-            (api.enumerate_physical_devices)(instance, &mut count, physical_devices.as_mut_ptr())
+            (api.enumerate_physical_devices)(
+                instance,
+                &raw mut count,
+                physical_devices.as_mut_ptr(),
+            )
         };
         check_vk(result, "vkEnumeratePhysicalDevices")?;
 
@@ -758,7 +777,7 @@ impl VulkanDevice {
             // SAFETY: Null output performs the queue-family count query.
             #[allow(unsafe_code)]
             unsafe {
-                (api.queue_family_properties)(physical, &mut family_count, ptr::null_mut());
+                (api.queue_family_properties)(physical, &raw mut family_count, ptr::null_mut());
             }
             let mut families = vec![
                 VkQueueFamilyProperties {
@@ -776,14 +795,18 @@ impl VulkanDevice {
             // SAFETY: `families` is writable for the exact count queried above.
             #[allow(unsafe_code)]
             unsafe {
-                (api.queue_family_properties)(physical, &mut family_count, families.as_mut_ptr());
+                (api.queue_family_properties)(
+                    physical,
+                    &raw mut family_count,
+                    families.as_mut_ptr(),
+                );
             }
             for (index, family) in families.iter().enumerate() {
                 if family.queue_count > 0
                     && (family.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0
                     && (family.queue_flags & VK_QUEUE_GRAPHICS_BIT) != 0
                 {
-                    selected = Some((physical, index as u32));
+                    selected = u32::try_from(index).ok().map(|index| (physical, index));
                     break;
                 }
             }
@@ -804,14 +827,14 @@ impl VulkanDevice {
             flags: 0,
             queue_family_index,
             queue_count: 1,
-            p_queue_priorities: &priority,
+            p_queue_priorities: &raw const priority,
         };
         let device_info = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
             queue_create_info_count: 1,
-            p_queue_create_infos: &queue_info,
+            p_queue_create_infos: &raw const queue_info,
             enabled_layer_count: 0,
             pp_enabled_layer_names: ptr::null(),
             enabled_extension_count: 0,
@@ -822,28 +845,34 @@ impl VulkanDevice {
         // SAFETY: Device-create info references live stack objects with exact ABI
         // layout and `device` is a valid writable out-handle.
         #[allow(unsafe_code)]
-        let result =
-            unsafe { (api.create_device)(physical, &device_info, ptr::null(), &mut device) };
+        let result = unsafe {
+            (api.create_device)(
+                physical,
+                &raw const device_info,
+                ptr::null(),
+                &raw mut device,
+            )
+        };
         check_vk(result, "vkCreateDevice")?;
         let mut queue = ptr::null_mut();
         // SAFETY: Queue zero was explicitly requested from the selected family.
         #[allow(unsafe_code)]
         unsafe {
-            (api.get_device_queue)(device, queue_family_index, 0, &mut queue);
+            (api.get_device_queue)(device, queue_family_index, 0, &raw mut queue);
         }
         let mut memory_properties = VkPhysicalDeviceMemoryProperties {
-            memory_type_count: 0,
-            memory_types: [VkMemoryType {
+            type_count: 0,
+            types: [VkMemoryType {
                 property_flags: 0,
                 heap_index: 0,
             }; 32],
-            memory_heap_count: 0,
-            memory_heaps: [VkMemoryHeap { size: 0, flags: 0 }; 16],
+            heap_count: 0,
+            heaps: [VkMemoryHeap { size: 0, flags: 0 }; 16],
         };
         // SAFETY: `memory_properties` is valid writable memory of the exact type.
         #[allow(unsafe_code)]
         unsafe {
-            (api.memory_properties)(physical, &mut memory_properties);
+            (api.memory_properties)(physical, &raw mut memory_properties);
         }
         Ok(Self {
             shared: Arc::new(SharedDevice {
@@ -853,6 +882,7 @@ impl VulkanDevice {
                 queue,
                 queue_family_index,
                 memory_properties,
+                queue_mutex: Mutex::new(()),
             }),
         })
     }
@@ -880,9 +910,9 @@ impl VulkanDevice {
         let result = unsafe {
             (self.shared.api.create_shader_module)(
                 self.shared.device,
-                &info,
+                &raw const info,
                 ptr::null(),
-                &mut module,
+                &raw mut module,
             )
         };
         check_vk(result, "vkCreateShaderModule")?;
@@ -912,7 +942,7 @@ impl VulkanDevice {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            binding_count: bindings.len() as u32,
+            binding_count: 32,
             p_bindings: bindings.as_ptr(),
         };
         let mut descriptor_layout = 0;
@@ -922,9 +952,9 @@ impl VulkanDevice {
         let result = unsafe {
             (self.shared.api.create_descriptor_set_layout)(
                 self.shared.device,
-                &layout_info,
+                &raw const layout_info,
                 ptr::null(),
-                &mut descriptor_layout,
+                &raw mut descriptor_layout,
             )
         };
         check_vk(result, "vkCreateDescriptorSetLayout")?;
@@ -933,7 +963,7 @@ impl VulkanDevice {
             p_next: ptr::null(),
             flags: 0,
             set_layout_count: 1,
-            p_set_layouts: &descriptor_layout,
+            p_set_layouts: &raw const descriptor_layout,
             push_constant_range_count: 0,
             p_push_constant_ranges: ptr::null(),
         };
@@ -943,9 +973,9 @@ impl VulkanDevice {
         let result = unsafe {
             (self.shared.api.create_pipeline_layout)(
                 self.shared.device,
-                &pipeline_layout_info,
+                &raw const pipeline_layout_info,
                 ptr::null(),
-                &mut layout,
+                &raw mut layout,
             )
         };
         check_vk(result, "vkCreatePipelineLayout")?;
@@ -976,9 +1006,9 @@ impl VulkanDevice {
                 self.shared.device,
                 0,
                 1,
-                &pipeline_info,
+                &raw const pipeline_info,
                 ptr::null(),
-                &mut pipeline,
+                &raw mut pipeline,
             )
         };
         check_vk(result, "vkCreateComputePipelines")?;
@@ -996,6 +1026,7 @@ impl VulkanDevice {
         _entry_points: RenderEntryPoints<'_>,
         _color_format: PixelFormat,
     ) -> Result<VulkanRenderPipeline, GpuError> {
+        let _ = self;
         Err(GpuError::PipelineCreation(
             "Vulkan graphics pipeline/render-pass backend is not yet implemented in this compile-time milestone".into(),
         ))
@@ -1038,7 +1069,12 @@ impl VulkanDevice {
         // is a writable out-handle.
         #[allow(unsafe_code)]
         let result = unsafe {
-            (self.shared.api.create_buffer)(self.shared.device, &info, ptr::null(), &mut buffer)
+            (self.shared.api.create_buffer)(
+                self.shared.device,
+                &raw const info,
+                ptr::null(),
+                &raw mut buffer,
+            )
         };
         check_vk(result, "vkCreateBuffer")?;
         let mut requirements = VkMemoryRequirements {
@@ -1052,7 +1088,7 @@ impl VulkanDevice {
             (self.shared.api.buffer_memory_requirements)(
                 self.shared.device,
                 buffer,
-                &mut requirements,
+                &raw mut requirements,
             );
         }
         let memory_type = choose_memory_type(
@@ -1060,8 +1096,7 @@ impl VulkanDevice {
             requirements.memory_type_bits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
         )?;
-        let coherent = (self.shared.memory_properties.memory_types[memory_type as usize]
-            .property_flags
+        let coherent = (self.shared.memory_properties.types[memory_type as usize].property_flags
             & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
             != 0;
         let allocate = VkMemoryAllocateInfo {
@@ -1076,9 +1111,9 @@ impl VulkanDevice {
         let result = unsafe {
             (self.shared.api.allocate_memory)(
                 self.shared.device,
-                &allocate,
+                &raw const allocate,
                 ptr::null(),
-                &mut memory,
+                &raw mut memory,
             )
         };
         check_vk(result, "vkAllocateMemory")?;
@@ -1107,11 +1142,13 @@ impl VulkanDevice {
         _format: PixelFormat,
         _usage: TextureUsage,
     ) -> Result<VulkanTexture, GpuError> {
+        let _ = self;
         Err(GpuError::ResourceCreation(
             "Vulkan image/render-target backend is not yet implemented in this compile-time milestone".into(),
         ))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn execute_compute(
         &self,
         pipeline: &VulkanComputePipeline,
@@ -1127,7 +1164,7 @@ impl VulkanDevice {
             flags: 0,
             max_sets: 1,
             pool_size_count: 1,
-            p_pool_sizes: &pool_size,
+            p_pool_sizes: &raw const pool_size,
         };
         let mut descriptor_pool = 0;
         // SAFETY: Pool create info points to live stack data and output is valid.
@@ -1135,9 +1172,9 @@ impl VulkanDevice {
         let result = unsafe {
             (self.shared.api.create_descriptor_pool)(
                 self.shared.device,
-                &pool_info,
+                &raw const pool_info,
                 ptr::null(),
-                &mut descriptor_pool,
+                &raw mut descriptor_pool,
             )
         };
         check_vk(result, "vkCreateDescriptorPool")?;
@@ -1146,7 +1183,7 @@ impl VulkanDevice {
             p_next: ptr::null(),
             descriptor_pool,
             descriptor_set_count: 1,
-            p_set_layouts: &pipeline.descriptor_layout,
+            p_set_layouts: &raw const pipeline.descriptor_layout,
         };
         let mut descriptor_set = 0;
         // SAFETY: Layout and pool are live handles and set output is valid.
@@ -1154,8 +1191,8 @@ impl VulkanDevice {
         let result = unsafe {
             (self.shared.api.allocate_descriptor_sets)(
                 self.shared.device,
-                &allocate_info,
-                &mut descriptor_set,
+                &raw const allocate_info,
+                &raw mut descriptor_set,
             )
         };
         check_vk(result, "vkAllocateDescriptorSets")?;
@@ -1180,17 +1217,20 @@ impl VulkanDevice {
                 descriptor_count: 1,
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 p_image_info: ptr::null(),
-                p_buffer_info: &infos[position],
+                p_buffer_info: &raw const infos[position],
                 p_texel_buffer_view: ptr::null(),
             });
         }
+        let write_count = u32::try_from(writes.len()).map_err(|_| {
+            GpuError::Validation("too many Vulkan descriptor writes for u32".into())
+        })?;
         // SAFETY: `writes` and `infos` vectors remain alive for this synchronous
         // descriptor update and each write points at its matching live buffer info.
         #[allow(unsafe_code)]
         unsafe {
             (self.shared.api.update_descriptor_sets)(
                 self.shared.device,
-                writes.len() as u32,
+                write_count,
                 writes.as_ptr(),
                 0,
                 ptr::null(),
@@ -1209,9 +1249,9 @@ impl VulkanDevice {
         let result = unsafe {
             (self.shared.api.create_command_pool)(
                 self.shared.device,
-                &command_pool_info,
+                &raw const command_pool_info,
                 ptr::null(),
-                &mut command_pool,
+                &raw mut command_pool,
             )
         };
         check_vk(result, "vkCreateCommandPool")?;
@@ -1228,8 +1268,8 @@ impl VulkanDevice {
         let result = unsafe {
             (self.shared.api.allocate_command_buffers)(
                 self.shared.device,
-                &allocate_command,
-                &mut command_buffer,
+                &raw const allocate_command,
+                &raw mut command_buffer,
             )
         };
         check_vk(result, "vkAllocateCommandBuffers")?;
@@ -1241,7 +1281,8 @@ impl VulkanDevice {
         };
         // SAFETY: `command_buffer` is a live allocated primary command buffer.
         #[allow(unsafe_code)]
-        let result = unsafe { (self.shared.api.begin_command_buffer)(command_buffer, &begin) };
+        let result =
+            unsafe { (self.shared.api.begin_command_buffer)(command_buffer, &raw const begin) };
         check_vk(result, "vkBeginCommandBuffer")?;
         // SAFETY: The pipeline was created for the compute bind point on this device.
         #[allow(unsafe_code)]
@@ -1262,7 +1303,7 @@ impl VulkanDevice {
                 pipeline.layout,
                 0,
                 1,
-                &descriptor_set,
+                &raw const descriptor_set,
                 0,
                 ptr::null(),
             );
@@ -1297,18 +1338,27 @@ impl VulkanDevice {
             p_wait_semaphores: ptr::null(),
             p_wait_dst_stage_mask: ptr::null(),
             command_buffer_count: 1,
-            p_command_buffers: &command_buffer,
+            p_command_buffers: &raw const command_buffer,
             signal_semaphore_count: 0,
             p_signal_semaphores: ptr::null(),
         };
-        // SAFETY: Submit info references the live command buffer for this call.
+        let queue_guard = self
+            .shared
+            .queue_mutex
+            .lock()
+            .map_err(|_| GpuError::Command("Vulkan queue mutex is poisoned".into()))?;
+        // SAFETY: Submit info references the live command buffer for this call,
+        // and the shared queue is externally synchronized by `queue_mutex`.
         #[allow(unsafe_code)]
-        let result = unsafe { (self.shared.api.queue_submit)(self.shared.queue, 1, &submit, 0) };
+        let result =
+            unsafe { (self.shared.api.queue_submit)(self.shared.queue, 1, &raw const submit, 0) };
         check_vk(result, "vkQueueSubmit")?;
-        // SAFETY: Waiting on the live queue is safe and synchronizes host access.
+        // SAFETY: Waiting on the live queue is safe, externally synchronized by
+        // `queue_mutex`, and synchronizes host access before resource destruction.
         #[allow(unsafe_code)]
         let result = unsafe { (self.shared.api.queue_wait_idle)(self.shared.queue) };
         check_vk(result, "vkQueueWaitIdle")?;
+        drop(queue_guard);
         // SAFETY: Submission completed, so the command buffer is no longer in use.
         #[allow(unsafe_code)]
         unsafe {
@@ -1316,7 +1366,7 @@ impl VulkanDevice {
                 self.shared.device,
                 command_pool,
                 1,
-                &command_buffer,
+                &raw const command_buffer,
             );
         }
         // SAFETY: Command pool is uniquely owned for this synchronous execution.
@@ -1342,6 +1392,7 @@ impl VulkanDevice {
         _target: &VulkanTexture,
         _pass: RenderPassDesc<'_>,
     ) -> Result<(), GpuError> {
+        let _ = self;
         Err(GpuError::Command(
             "Vulkan render-pass execution is not yet implemented in this compile-time milestone"
                 .into(),
@@ -1369,7 +1420,7 @@ impl VulkanBuffer {
                 offset as u64,
                 data.len() as u64,
                 0,
-                &mut mapped,
+                &raw mut mapped,
             )
         };
         check_vk(result, "vkMapMemory")?;
@@ -1389,7 +1440,8 @@ impl VulkanBuffer {
             };
             // SAFETY: Range references the same live allocation and written bytes.
             #[allow(unsafe_code)]
-            let result = unsafe { (self.shared.api.flush_memory)(self.shared.device, 1, &range) };
+            let result =
+                unsafe { (self.shared.api.flush_memory)(self.shared.device, 1, &raw const range) };
             check_vk(result, "vkFlushMappedMemoryRanges")?;
         }
         // SAFETY: The mapping being unmapped is the one created above.
@@ -1416,8 +1468,9 @@ impl VulkanBuffer {
             };
             // SAFETY: Range references the live allocation and exact read bytes.
             #[allow(unsafe_code)]
-            let result =
-                unsafe { (self.shared.api.invalidate_memory)(self.shared.device, 1, &range) };
+            let result = unsafe {
+                (self.shared.api.invalidate_memory)(self.shared.device, 1, &raw const range)
+            };
             check_vk(result, "vkInvalidateMappedMemoryRanges")?;
         }
         let mut mapped = ptr::null_mut();
@@ -1430,7 +1483,7 @@ impl VulkanBuffer {
                 offset as u64,
                 len as u64,
                 0,
-                &mut mapped,
+                &raw mut mapped,
             )
         };
         check_vk(result, "vkMapMemory")?;
@@ -1457,12 +1510,14 @@ impl VulkanTexture {
         _format: PixelFormat,
         _data: &[u8],
     ) -> Result<(), GpuError> {
+        let _ = self;
         Err(GpuError::Validation(
             "Vulkan texture upload is not yet implemented in this compile-time milestone".into(),
         ))
     }
 
     pub(crate) fn read(&self, _size: Extent3d, _format: PixelFormat) -> Result<Vec<u8>, GpuError> {
+        let _ = self;
         Err(GpuError::Readback(
             "Vulkan texture readback is not yet implemented in this compile-time milestone".into(),
         ))
@@ -1474,9 +1529,9 @@ fn choose_memory_type(
     type_bits: u32,
     required: u32,
 ) -> Result<u32, GpuError> {
-    for index in 0..properties.memory_type_count {
+    for index in 0..properties.type_count {
         if (type_bits & (1 << index)) != 0
-            && (properties.memory_types[index as usize].property_flags & required) == required
+            && (properties.types[index as usize].property_flags & required) == required
         {
             return Ok(index);
         }

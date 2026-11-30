@@ -190,4 +190,51 @@ mod tests {
         assert!(lower_display_list(8, 8, LinearColor::TRANSPARENT, &list, &trees).is_err());
         Ok(())
     }
+
+    #[test]
+    fn nested_multi_item_opacity_groups_are_reliably_rejected() -> Result<(), PaintError> {
+        let mut trees = PaintPropertyTrees::new();
+        let parent_half = trees
+            .effects
+            .insert(EffectNodeId::ROOT, 0.5, FilterEffect::None)?;
+        let child_a = trees.effects.insert(parent_half, 0.8, FilterEffect::None)?;
+        let child_b = trees.effects.insert(parent_half, 0.7, FilterEffect::None)?;
+        let mut allocator = SlotAllocator::new();
+        let slot_a = allocator
+            .allocate()
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        let slot_b = allocator
+            .allocate()
+            .map_err(|err| PaintError::Validation(err.to_string()))?;
+        let rect =
+            Rect::new(0.0, 0.0, 8.0, 8.0).map_err(|err| PaintError::Raster(err.to_string()))?;
+        let make_item = |node, effect| DisplayItem {
+            node,
+            kind: DisplayItemKind::SolidRect {
+                rect,
+                color: LinearColor::BLACK,
+            },
+            transform: TransformNodeId::ROOT,
+            clip: None,
+            effect,
+            scroll: ScrollNodeId::ROOT,
+        };
+        let list = DisplayList {
+            items: vec![make_item(slot_a, child_a), make_item(slot_b, child_b)],
+        };
+        let result = lower_display_list(16, 16, LinearColor::TRANSPARENT, &list, &trees);
+        assert!(
+            matches!(result, Err(PaintError::Unsupported(_))),
+            "nested overlapping opacity groups must not lower non-atomically"
+        );
+
+        // A nested opacity chain around exactly one item is still exact: atomic
+        // compositing a singleton group is mathematically identical to scaling
+        // that item's alpha by the composed opacity.
+        let single = DisplayList {
+            items: vec![make_item(slot_a, child_a)],
+        };
+        lower_display_list(16, 16, LinearColor::TRANSPARENT, &single, &trees)?;
+        Ok(())
+    }
 }

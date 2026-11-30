@@ -409,18 +409,18 @@ impl Device {
                 }
                 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
                 {
-                    return Err(GpuError::BackendUnavailable(
+                    Err(GpuError::BackendUnavailable(
                         "Metal requires macOS on arm64 Apple Silicon",
-                    ));
+                    ))
                 }
             }
             BackendKind::Vulkan => {
                 #[cfg(target_os = "linux")]
                 {
-                    return vulkan::VulkanDevice::new().map(|inner| Self {
+                    vulkan::VulkanDevice::new().map(|inner| Self {
                         backend,
                         inner: DeviceInner::Vulkan(inner),
-                    });
+                    })
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -931,6 +931,7 @@ fn validate_bindings(bindings: &[BufferBinding<'_>], max_index: u32) -> Result<(
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     const COPY_WGSL: &str = r"
         @group(0) @binding(0) var<storage, read> input_data: array<u32>;
         @group(0) @binding(1) var<storage, read_write> output_data: array<u32>;
@@ -1244,6 +1245,27 @@ mod tests {
                 .map_err(|err| GpuError::ShaderCompile(err.to_string()))?;
             assert!(msl.contains("fn") || msl.contains("main"));
         }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn live_metal_compiles_typed_fmod_and_texture_dimensions_lod() -> Result<(), GpuError> {
+        let source = r"
+            @group(0) @binding(0) var tex: texture_2d<f32>;
+            @group(0) @binding(1) var<storage, read_write> output_data: array<vec4<f32>>;
+            @compute @workgroup_size(1)
+            fn cs_main() {
+                var a: f32 = 5.5;
+                var b: f32 = 2.0;
+                let remainder = a % b;
+                let dimensions = textureDimensions(tex, 1u);
+                output_data[0] = vec4<f32>(remainder, f32(dimensions.x), f32(dimensions.y), 1.0);
+            }
+        ";
+        let device = Device::new(BackendKind::Metal)?;
+        let library = device.compile_wgsl(source)?;
+        drop(library);
         Ok(())
     }
 }

@@ -281,6 +281,15 @@ impl<'a> Validator<'a> {
         }
 
         self.validate_stmts(&func.body, &mut scopes, func, 0);
+        if func.return_type != Type::Void && !statements_guarantee_value_return(&func.body) {
+            self.push_err(
+                Some(func.span),
+                format!(
+                    "non-void function '{}' does not return a value on all control-flow paths",
+                    func.name
+                ),
+            );
+        }
     }
 
     fn validate_entry_point(&mut self, func: &Function, stage: ShaderStage) {
@@ -758,6 +767,12 @@ impl<'a> Validator<'a> {
                             self.push_err(
                                 Some(span),
                                 format!("unary '-' requires numeric operand, got {inner_ty:?}"),
+                            );
+                        }
+                        if inner_ty.scalar() == Some(ScalarType::U32) {
+                            self.push_err(
+                                Some(span),
+                                format!("unary '-' is not defined for unsigned integer operand {inner_ty:?}"),
                             );
                         }
                         Some(inner_ty)
@@ -1639,6 +1654,27 @@ impl<'a> Validator<'a> {
 
 const fn is_int_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::IntLit(_))
+}
+
+fn statement_guarantees_value_return(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { value, .. } => value.is_some(),
+        Stmt::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            statements_guarantee_value_return(then_block)
+                && statements_guarantee_value_return(else_block)
+        }
+        // Loops and non-control statements do not by themselves establish a
+        // conservative all-paths return proof; a later statement can still do so.
+        _ => false,
+    }
+}
+
+fn statements_guarantee_value_return(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(statement_guarantees_value_return)
 }
 
 fn constructor_scalar_compatible(target: ScalarType, source: ScalarType) -> bool {

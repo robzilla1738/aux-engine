@@ -383,11 +383,6 @@ impl XsltStylesheet {
         mode: Option<&str>,
         vars: &mut BTreeMap<String, Value>,
     ) -> Result<String, XsltError> {
-        if self.depth.get() >= 32 {
-            return Err(XsltError::new("XSLT template recursion limit exceeded"));
-        }
-        self.depth.set(self.depth.get() + 1);
-        let _guard = RecursionGuard { depth: &self.depth };
         let mut best: Option<&Template> = None;
         for t in &self.templates {
             if t.mode.as_deref() != mode {
@@ -406,6 +401,11 @@ impl XsltStylesheet {
         if let Some(t) = best {
             return self.sequence(doc, node, t.node, mode, vars);
         }
+        if self.depth.get() >= 32 {
+            return Err(XsltError::new("XSLT template recursion limit exceeded"));
+        }
+        self.depth.set(self.depth.get() + 1);
+        let _guard = RecursionGuard { depth: &self.depth };
         let mut out = String::new();
         for c in doc.children(node) {
             if doc.element(*c).is_some() {
@@ -424,11 +424,29 @@ impl XsltStylesheet {
         mode: Option<&str>,
         vars: &mut BTreeMap<String, Value>,
     ) -> Result<String, XsltError> {
-        let mut out = String::new();
-        for &n in self.source.children(template_node) {
-            out.push_str(&self.instruction(doc, context, n, mode, vars)?);
+        if self.depth.get() >= 32 {
+            return Err(XsltError::new("XSLT template recursion limit exceeded"));
         }
-        Ok(out)
+        self.depth.set(self.depth.get() + 1);
+        let _guard = RecursionGuard { depth: &self.depth };
+        let saved_vars = vars.clone();
+        let mut out = String::new();
+        let mut error = None;
+        for &n in self.source.children(template_node) {
+            match self.instruction(doc, context, n, mode, vars) {
+                Ok(fragment) => out.push_str(&fragment),
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        *vars = saved_vars;
+        if let Some(err) = error {
+            Err(err)
+        } else {
+            Ok(out)
+        }
     }
     fn eval_avt(
         &self,
@@ -473,7 +491,9 @@ impl XsltStylesheet {
         mode: Option<&str>,
         vars: &mut BTreeMap<String, Value>,
     ) -> Result<String, XsltError> {
+        let saved_vars = vars.clone();
         let mut out = String::new();
+        let mut error = None;
         for c in self.source.children(parent) {
             if self.source.element(*c).is_some_and(|e| {
                 e.name.namespace.as_deref() == Some("http://www.w3.org/1999/XSL/Transform")
@@ -481,9 +501,20 @@ impl XsltStylesheet {
             }) {
                 continue;
             }
-            out.push_str(&self.instruction(doc, context, *c, mode, vars)?);
+            match self.instruction(doc, context, *c, mode, vars) {
+                Ok(fragment) => out.push_str(&fragment),
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
         }
-        Ok(out)
+        *vars = saved_vars;
+        if let Some(err) = error {
+            Err(err)
+        } else {
+            Ok(out)
+        }
     }
 
     fn sort_nodes(
@@ -617,9 +648,7 @@ impl XsltStylesheet {
                 );
             }
             out.push('>');
-            for c in self.source.children(n) {
-                out.push_str(&self.instruction(doc, context, *c, mode, vars)?);
-            }
+            out.push_str(&self.child_sequence(doc, context, n, mode, vars)?);
             return Ok(out + &format!("</{q}>"));
         }
         match el.name.local.as_str() {
@@ -636,7 +665,7 @@ impl XsltStylesheet {
                         _ => Vec::new(),
                     }
                 };
-                let m = self.source.attribute(n, None, "mode").or(mode);
+                let m = self.source.attribute(n, None, "mode");
                 let nodes = self.sort_nodes(doc, n, nodes, vars)?;
                 let mut scoped = self.with_params(doc, context, n, vars)?;
                 let mut o = String::new();
@@ -879,13 +908,9 @@ impl XsltStylesheet {
                 }
                 Ok(String::new())
             }
-            _ => {
-                let mut o = String::new();
-                for c in self.source.children(n) {
-                    o.push_str(&self.instruction(doc, context, *c, mode, vars)?);
-                }
-                Ok(o)
-            }
+            other => Err(XsltError::new(format!(
+                "unsupported or unknown XSLT instruction xsl:{other}"
+            ))),
         }
     }
 }

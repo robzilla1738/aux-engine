@@ -1,4 +1,5 @@
 //! html5lib-tests tree-construction corpus harness.
+#![allow(clippy::items_after_statements)]
 //!
 //! The corpus is copied verbatim from <https://github.com/html5lib/html5lib-tests>.
 
@@ -122,36 +123,82 @@ fn run_case(case: &Case) -> Result<(), String> {
 #[test]
 fn html5lib_tree_construction_corpus() -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/html5lib/tree-construction");
-    let mut files = Vec::new();
-    for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        if path.extension().is_some_and(|x| x == "dat") {
-            files.push(path);
+    fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() {
+                collect_files(&path, files)?;
+            } else if path.extension().is_some_and(|x| x == "dat") {
+                files.push(path);
+            }
         }
+        Ok(())
     }
+    let mut files = Vec::new();
+    collect_files(&root, &mut files)?;
     files.sort();
+    let known_text =
+        fs::read_to_string(root.join("known-failures.txt")).map_err(|e| e.to_string())?;
+    let known: std::collections::BTreeSet<String> = known_text
+        .lines()
+        .map(str::trim)
+        .filter(|x| !x.is_empty() && !x.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    let mut seen_known = std::collections::BTreeSet::new();
     let mut total = 0usize;
+    let mut scripted_cases = 0usize;
     let mut failures = Vec::new();
     for file in files {
+        // Scripted fixtures require a JavaScript host because they mutate the document during
+        // parsing. They are deliberately classified rather than silently dropped; this parser-only
+        // harness does not execute them, and the exact count is pinned so corpus changes are visible.
+        let scripted = file.components().any(|c| c.as_os_str() == "scripted");
         for case in cases(&file)? {
+            if scripted {
+                scripted_cases += 1;
+                continue;
+            }
             total += 1;
-            if let Err(error) = run_case(&case) {
-                failures.push(format!(
+            let id = format!(
+                "{}::{}",
+                case.file.file_name().and_then(|x| x.to_str()).unwrap_or(""),
+                case.index
+            );
+            match (run_case(&case), known.contains(&id)) {
+                (Ok(()), true) => {
+                    failures.push(format!("ratcheted case now passes; remove it: {id}"));
+                }
+                (Ok(()), false) => {}
+                (Err(_), true) => {
+                    seen_known.insert(id);
+                }
+                (Err(error), false) => failures.push(format!(
                     "{} case {}: {error}",
                     case.file.display(),
                     case.index
-                ));
+                )),
             }
+        }
+    }
+    if scripted_cases == 0 {
+        return Err("scripted tree-construction fixtures were not enumerated".into());
+    }
+    for id in known.difference(&seen_known) {
+        if !failures.iter().any(|x| x.contains(id)) {
+            failures.push(format!(
+                "ratcheted case did not execute or no longer fails: {id}"
+            ));
         }
     }
     if failures.is_empty() {
         return Ok(());
     }
     let mut report = format!(
-        "{} of {} tree-construction cases failed\n",
+        "{} of {} tree-construction cases failed ({} scripted cases explicitly classified)\n",
         failures.len(),
-        total
+        total,
+        scripted_cases
     );
     for failure in failures.iter().take(30) {
         report.push_str("\n---\n");

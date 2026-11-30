@@ -74,7 +74,7 @@ fn location_paths_predicates_and_axes() {
     assert_eq!(node_count("/root/a/x[2]/preceding-sibling::*"), 1);
     assert_eq!(node_count("/root/a/x[1]/following::*"), 3);
     assert_eq!(node_count("/root/b/preceding::*"), 3);
-    assert_eq!(node_count("/root/a/namespace::*"), 1);
+    assert_eq!(node_count("/root/a/namespace::*"), 2);
     assert_eq!(node_count("/root/child::a/child::x"), 2);
     assert_eq!(node_count("//x"), 2);
     assert_eq!(node_count("/root/a//x"), 2);
@@ -129,4 +129,47 @@ fn filter_expressions_and_positions() {
     assert_eq!(node_count("(/root/*)[position()=last()]"), 1);
     assert_eq!(node_count("/root/*[position()=2]"), 1);
     assert_eq!(string("string(/root/a/x[position()=last()])"), "2");
+}
+
+#[test]
+fn reverse_axis_predicates_use_axis_order() {
+    let doc = "<a><b><c/></b></a>";
+    let result = evaluate_xpath(doc, "/a/b/c/ancestor::*[1]");
+    assert!(
+        matches!(&result, Ok(XPathResult::Nodes(nodes)) if nodes[0].starts_with("<b>")),
+        "unexpected {result:?}"
+    );
+    let doc = "<a><x/><y/><z/></a>";
+    let result = evaluate_xpath(doc, "/a/z/preceding-sibling::*[1]");
+    assert!(
+        matches!(&result, Ok(XPathResult::Nodes(nodes)) if nodes[0].starts_with("<y")),
+        "unexpected {result:?}"
+    );
+}
+
+#[test]
+fn xpath_lexical_and_data_model_edges() {
+    assert!(matches!(
+        evaluate_xpath("<a>1e3</a>", "number(/a)"),
+        Ok(XPathResult::Number(n)) if n.is_nan()
+    ));
+    assert_eq!(string("normalize-space('  a   b\t c  ')"), "a  b c");
+    assert_eq!(string("name(/root/b/processing-instruction())"), "pi");
+    assert_eq!(string("substring('12345',0,3)"), "12");
+    assert_eq!(string("substring('12345',1.5,2.6)"), "234");
+    assert!(evaluate_xpath(DOC, "concat('x')").is_err());
+    assert!(evaluate_xpath(DOC, "string-length('x','y')").is_err());
+    assert_eq!(node_count("/root/namespace::*"), 2); // declared n plus implicit xml
+}
+
+#[test]
+fn doctype_is_not_in_xpath_child_data_model() {
+    let doc = "<!DOCTYPE a><a><b/></a>";
+    assert_eq!(
+        match evaluate_xpath(doc, "count(/node())") {
+            Ok(XPathResult::Number(n)) => n,
+            _ => f64::NAN,
+        },
+        1.0
+    );
 }

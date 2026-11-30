@@ -69,6 +69,19 @@ fn serialize_node(document: &HtmlDocument, slot: NodeSlot, out: &mut String) {
             if let Some(name) = &doctype.name {
                 out.push_str(name);
             }
+            if let Some(public_id) = &doctype.public_id {
+                out.push_str(" PUBLIC \"");
+                out.push_str(public_id);
+                out.push('"');
+            }
+            if let Some(system_id) = &doctype.system_id {
+                if doctype.public_id.is_none() {
+                    out.push_str(" SYSTEM");
+                }
+                out.push_str(" \"");
+                out.push_str(system_id);
+                out.push('"');
+            }
             out.push('>');
         }
         NodeKind::Comment(data) => {

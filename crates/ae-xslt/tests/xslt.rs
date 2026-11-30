@@ -86,3 +86,28 @@ fn template_recursion_is_bounded() {
     let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><x><xsl:apply-templates select="/"/></x></xsl:template></xsl:stylesheet>"#;
     assert!(transform(ss, "<doc/>", &[]).is_err());
 }
+
+#[test]
+fn named_template_recursion_uses_same_bounded_recursion_budget() {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><xsl:call-template name="loop"/></xsl:template><xsl:template name="loop"><xsl:call-template name="loop"/></xsl:template></xsl:stylesheet>"#;
+    let result = transform(ss, "<doc/>", &[]);
+    assert!(result.is_err());
+    assert!(result.err().is_some_and(|e| e.contains("recursion limit")));
+}
+
+#[test]
+fn modes_do_not_leak_and_unknown_xslt_instructions_error() -> Result<(), String> {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><xsl:apply-templates select="/doc/item" mode="m"/></xsl:template><xsl:template match="item" mode="m"><xsl:apply-templates select="child"/></xsl:template><xsl:template match="child">default</xsl:template><xsl:template match="child" mode="m">mode</xsl:template></xsl:stylesheet>"#;
+    let out = transform(ss, "<doc><item><child/></item></doc>", &[])?;
+    assert!(out.contains("default"), "{out}");
+
+    let bad = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><xsl:not-an-instruction/></xsl:template></xsl:stylesheet>"#;
+    assert!(transform(bad, "<doc/>", &[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn template_variables_do_not_escape_lexical_scope() {
+    let ss = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><out><wrap><xsl:variable name="x">inside</xsl:variable></wrap><xsl:if test="$x">leaked</xsl:if></out></xsl:template></xsl:stylesheet>"#;
+    assert!(transform(ss, "<doc/>", &[]).is_err());
+}

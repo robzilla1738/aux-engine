@@ -4,6 +4,7 @@
 //!
 //! Spec: XML 1.0 Fifth Edition, Namespaces in XML 1.0, and XHTML 1.0.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// XML fatal well-formedness error with byte position.
@@ -254,7 +255,7 @@ struct OpenElement {
 /// Pull XML parser over a UTF-8 string input.
 #[derive(Debug)]
 pub struct XmlParser<'a> {
-    input: &'a str,
+    input: Cow<'a, str>,
     pos: usize,
     events: std::collections::VecDeque<XmlEvent>,
     open: Vec<OpenElement>,
@@ -273,8 +274,14 @@ impl<'a> XmlParser<'a> {
     /// Creates a parser. The default entity expansion bound is 4 MiB.
     #[must_use]
     pub fn new(input: &'a str) -> Self {
+        let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
+        let normalized = if stripped.contains('\r') {
+            Cow::Owned(stripped.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(stripped)
+        };
         Self {
-            input: input.strip_prefix('\u{feff}').unwrap_or(input),
+            input: normalized,
             pos: 0,
             events: std::collections::VecDeque::default(),
             open: Vec::new(),
@@ -335,7 +342,11 @@ impl<'a> XmlParser<'a> {
             self.xml_decl()?;
             return Ok(Some(XmlEvent::StartDocument));
         }
-        self.skip_misc()?;
+        if self.open.is_empty() {
+            // Whitespace in the prolog/epilog is Misc rather than character data. Comments and
+            // processing instructions remain events and are never consumed here.
+            self.skip_ws();
+        }
         if self.pos >= self.input.len() {
             if let Some(open) = self.open.last() {
                 return Err(self.err(format!("unclosed element <{}>", open.qname)));
@@ -343,7 +354,11 @@ impl<'a> XmlParser<'a> {
             self.ended = true;
             return Ok(Some(XmlEvent::EndDocument));
         }
-        if self.open.is_empty() && self.root_seen {
+        if self.open.is_empty()
+            && self.root_seen
+            && !self.input[self.pos..].starts_with("<!--")
+            && !self.input[self.pos..].starts_with("<?")
+        {
             return Err(self.err("content after document element"));
         }
         if self.input[self.pos..].starts_with("</") {
@@ -394,20 +409,6 @@ impl<'a> XmlParser<'a> {
                 .chars()
                 .next()
                 .map_or(0, char::len_utf8);
-        }
-    }
-    fn skip_misc(&mut self) -> Result<(), XmlError> {
-        loop {
-            self.skip_ws();
-            if self.starts("<!--") {
-                self.comment()?;
-                continue;
-            }
-            if self.starts("<?") {
-                self.pi()?;
-                continue;
-            }
-            return Ok(());
         }
     }
     fn name_start(c: char) -> bool {
@@ -464,16 +465,102 @@ impl<'a> XmlParser<'a> {
                 .find("?>")
                 .ok_or_else(|| self.err("unterminated XML declaration"))?;
             let body = &self.input[self.pos + 5..self.pos + end];
-            if !body.starts_with([' ', '\t', '\r', '\n']) {
-                return Err(self.err("invalid XML declaration"));
-            }
-            let trimmed = body.trim_start();
-            if !(trimmed.starts_with("version=\"1.0\"") || trimmed.starts_with("version='1.0'")) {
-                return Err(self.err("XML declaration must specify version 1.0"));
-            }
+            Self::validate_xml_decl_body(body).map_err(|message| XmlError {
+                message,
+                position: self.pos,
+            })?;
             self.pos += end + 2;
         }
         Ok(())
+    }
+
+    fn validate_xml_decl_body(body: &str) -> Result<(), String> {
+        fn space(input: &str, pos: &mut usize) -> bool {
+            let start = *pos;
+            while input[*pos..]
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+            {
+                *pos += input[*pos..].chars().next().map_or(0, char::len_utf8);
+            }
+            *pos > start
+        }
+        fn word(input: &str, pos: &mut usize, expected: &str) -> bool {
+            if input[*pos..].starts_with(expected) {
+                *pos += expected.len();
+                true
+            } else {
+                false
+            }
+        }
+        fn literal(input: &str, pos: &mut usize) -> Result<String, String> {
+            let quote = input[*pos..]
+                .chars()
+                .next()
+                .ok_or_else(|| "expected quoted XML declaration value".to_owned())?;
+            if !matches!(quote, '\'' | '"') {
+                return Err("expected quoted XML declaration value".to_owned());
+            }
+            *pos += 1;
+            let start = *pos;
+            while *pos < input.len() && !input[*pos..].starts_with(quote) {
+                *pos += input[*pos..].chars().next().map_or(1, char::len_utf8);
+            }
+            if *pos >= input.len() {
+                return Err("unterminated XML declaration value".to_owned());
+            }
+            let value = input[start..*pos].to_owned();
+            *pos += 1;
+            Ok(value)
+        }
+        let mut pos = 0usize;
+        if !space(body, &mut pos) || !word(body, &mut pos, "version") {
+            return Err("XML declaration must begin with version".to_owned());
+        }
+        space(body, &mut pos);
+        if !word(body, &mut pos, "=") {
+            return Err("XML declaration version lacks =".to_owned());
+        }
+        space(body, &mut pos);
+        if literal(body, &mut pos)? != "1.0" {
+            return Err("only XML version 1.0 is supported".to_owned());
+        }
+        let had_space = space(body, &mut pos);
+        if had_space && word(body, &mut pos, "encoding") {
+            space(body, &mut pos);
+            if !word(body, &mut pos, "=") {
+                return Err("encoding declaration lacks =".to_owned());
+            }
+            space(body, &mut pos);
+            let encoding = literal(body, &mut pos)?;
+            let mut chars = encoding.chars();
+            if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err("invalid encoding declaration name".to_owned());
+            }
+            if !space(body, &mut pos) && pos != body.len() {
+                return Err("missing space after encoding declaration".to_owned());
+            }
+        }
+        if word(body, &mut pos, "standalone") {
+            space(body, &mut pos);
+            if !word(body, &mut pos, "=") {
+                return Err("standalone declaration lacks =".to_owned());
+            }
+            space(body, &mut pos);
+            let standalone = literal(body, &mut pos)?;
+            if !matches!(standalone.as_str(), "yes" | "no") {
+                return Err("standalone must be yes or no".to_owned());
+            }
+            space(body, &mut pos);
+        }
+        if pos == body.len() {
+            Ok(())
+        } else {
+            Err("trailing content in XML declaration".to_owned())
+        }
     }
 
     fn doctype(&mut self) -> Result<XmlEvent, XmlError> {
@@ -622,11 +709,7 @@ impl<'a> XmlParser<'a> {
             if raw.contains('<') {
                 return Err(self.err("literal < in attribute value"));
             }
-            let value = Self::normalize_newlines(&self.expand_text(&raw, false)?)
-                .replace(['\t', '\n'], " ");
-            if Self::invalid_text(&value) {
-                return Err(self.err("invalid XML character in attribute"));
-            }
+            let value = self.expand_attribute_text(&raw, 0)?;
             if raw_attrs.iter().any(|(n, _)| n == &aname) {
                 return Err(self.err("duplicate attribute"));
             }
@@ -769,8 +852,313 @@ impl<'a> XmlParser<'a> {
         matches!(c, '\t' | '\r' | '\n' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
     }
 
-    fn normalize_newlines(text: &str) -> String {
-        text.replace("\r\n", "\n").replace('\r', "\n")
+    fn reference_body(text: &str, amp: usize) -> Result<(String, usize), String> {
+        let rest = &text[amp + 1..];
+        let Some(end) = rest.find(';') else {
+            return Err("unterminated reference".to_owned());
+        };
+        Ok((rest[..end].to_owned(), amp + 1 + end + 1))
+    }
+
+    fn char_reference_text(body: &str) -> Result<String, XmlError> {
+        let mut clone = Self::new("");
+        clone.expand_char_reference(body)
+    }
+
+    /// Computes the fully expanded byte cost of references in entity replacement text without
+    /// allocating that expansion. This is a security boundary: the cost is charged before any
+    /// recursively expanded buffer can be constructed.
+    fn expansion_cost_text(&self, text: &str, depth: usize) -> Result<usize, XmlError> {
+        if depth >= 32 {
+            return Err(self.err("entity recursion limit exceeded"));
+        }
+        let mut cost = 0usize;
+        let mut pos = 0usize;
+        while let Some(off) = text[pos..].find('&') {
+            let amp = pos + off;
+            cost = cost.saturating_add(amp - pos);
+            let (body, next) = Self::reference_body(text, amp).map_err(|m| self.err(m))?;
+            let reference_cost = match body.as_str() {
+                "amp" | "lt" | "gt" | "apos" | "quot" => 1,
+                _ if body.starts_with('#') => Self::char_reference_text(&body)?.len(),
+                name => {
+                    let replacement = self
+                        .entities
+                        .get(name)
+                        .ok_or_else(|| self.err(format!("undefined entity &{name};")))?;
+                    self.expansion_cost_text(replacement, depth + 1)?
+                }
+            };
+            cost = cost.saturating_add(reference_cost);
+            pos = next;
+        }
+        cost = cost.saturating_add(text.len() - pos);
+        Ok(cost)
+    }
+
+    fn account_entity_expansion(&mut self, name: &str) -> Result<(), XmlError> {
+        let replacement = self
+            .entities
+            .get(name)
+            .ok_or_else(|| self.err(format!("undefined entity &{name};")))?;
+        let cost = self.expansion_cost_text(replacement, 0)?;
+        self.expansion_bytes = self
+            .expansion_bytes
+            .checked_add(cost)
+            .ok_or_else(|| self.err("entity expansion limit exceeded"))?;
+        if self.expansion_bytes > self.max_expansion_bytes {
+            return Err(self.err("entity expansion limit exceeded"));
+        }
+        Ok(())
+    }
+
+    fn namespace_wrapper_attributes(&self) -> String {
+        let mut out = String::new();
+        let Some(open) = self.open.last() else {
+            return out;
+        };
+        for (prefix, uri) in &open.namespaces {
+            let Some(uri) = uri else { continue };
+            let escaped = uri.replace('&', "&amp;").replace('"', "&quot;");
+            if prefix.is_empty() {
+                out.push_str(" xmlns=\"");
+                out.push_str(&escaped);
+                out.push('"');
+            } else {
+                out.push_str(" xmlns:");
+                out.push_str(prefix);
+                out.push_str("=\"");
+                out.push_str(&escaped);
+                out.push('"');
+            }
+        }
+        out
+    }
+
+    fn clone_entity_tree_node(
+        &mut self,
+        source: &XmlDocument,
+        source_node: usize,
+        destination_parent: usize,
+        events: &mut Vec<XmlEvent>,
+    ) -> Result<(), XmlError> {
+        match source.node_kind(source_node) {
+            Some(XmlNodeKind::Element) => {
+                let element = source
+                    .element(source_node)
+                    .ok_or_else(|| self.err("entity node kind mismatch"))?
+                    .clone();
+                let name = element.name.clone();
+                let attributes = element.attributes.clone();
+                let dest = self
+                    .document
+                    .add_node(destination_parent, OutputNode::Element(element));
+                events.push(XmlEvent::StartElement {
+                    name: name.clone(),
+                    attributes,
+                });
+                for &child in source.children(source_node) {
+                    self.clone_entity_tree_node(source, child, dest, events)?;
+                }
+                events.push(XmlEvent::EndElement { name });
+                Ok(())
+            }
+            Some(XmlNodeKind::Text) => {
+                let text = source.text(source_node).unwrap_or("").to_owned();
+                self.document
+                    .add_node(destination_parent, OutputNode::Text(text.clone()));
+                events.push(XmlEvent::Text(text));
+                Ok(())
+            }
+            Some(XmlNodeKind::Comment) => {
+                let data = source.comment(source_node).unwrap_or("").to_owned();
+                self.document
+                    .add_node(destination_parent, OutputNode::Comment(data.clone()));
+                events.push(XmlEvent::Comment(data));
+                Ok(())
+            }
+            Some(XmlNodeKind::ProcessingInstruction) => {
+                let (target, data) = source
+                    .processing_instruction(source_node)
+                    .ok_or_else(|| self.err("entity processing instruction mismatch"))?;
+                let target = target.to_owned();
+                let data = data.to_owned();
+                self.document.add_node(
+                    destination_parent,
+                    OutputNode::Pi {
+                        target: target.clone(),
+                        data: data.clone(),
+                    },
+                );
+                events.push(XmlEvent::ProcessingInstruction { target, data });
+                Ok(())
+            }
+            _ => Err(self.err("DOCTYPE is not valid in entity replacement content")),
+        }
+    }
+
+    /// Reparse general entity replacement text as XML content. This intentionally does not
+    /// flatten `<` into character data: replacement markup becomes real elements in both the
+    /// event stream and the owned tree.
+    fn entity_content_events(&mut self, name: &str) -> Result<Vec<XmlEvent>, XmlError> {
+        self.account_entity_expansion(name)?;
+        if self.entity_depth >= 32 {
+            return Err(self.err("entity recursion limit exceeded"));
+        }
+        let replacement = self
+            .entities
+            .get(name)
+            .ok_or_else(|| self.err(format!("undefined entity &{name};")))?
+            .clone();
+        let wrapper = format!(
+            "<ae-entity-wrapper{}>{}</ae-entity-wrapper>",
+            self.namespace_wrapper_attributes(),
+            replacement
+        );
+        self.entity_depth += 1;
+        let mut nested = XmlParser::new(&wrapper);
+        nested.entities.clone_from(&self.entities);
+        nested.max_expansion_bytes = self.max_expansion_bytes;
+        let mut parse_result = Ok(());
+        while parse_result.is_ok() {
+            match nested.next_event() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => {
+                    parse_result = Err(error);
+                    break;
+                }
+            }
+        }
+        self.entity_depth = self.entity_depth.saturating_sub(1);
+        let fragment = parse_result
+            .map(|()| nested.document)
+            .map_err(|mut error| {
+                error.message = format!(
+                    "entity &{name}; replacement is not well-formed content: {}",
+                    error.message
+                );
+                error
+            })?;
+        let wrapper_root = fragment
+            .root_element()
+            .ok_or_else(|| self.err("entity wrapper lacks root"))?;
+        let mut events = Vec::new();
+        for &child in fragment.children(wrapper_root) {
+            self.clone_entity_tree_node(&fragment, child, self.current_node, &mut events)?;
+        }
+        Ok(events)
+    }
+
+    fn emit_content_text(
+        &mut self,
+        text: String,
+        events: &mut Vec<XmlEvent>,
+    ) -> Result<(), XmlError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if Self::invalid_text(&text) {
+            return Err(self.err("invalid XML character"));
+        }
+        if self.open.is_empty() {
+            return Err(self.err("text outside document element"));
+        }
+        self.document
+            .add_node(self.current_node, OutputNode::Text(text.clone()));
+        events.push(XmlEvent::Text(text));
+        Ok(())
+    }
+
+    fn content_events(&mut self, raw: &str) -> Result<Vec<XmlEvent>, XmlError> {
+        let mut events = Vec::new();
+        let mut pending = String::new();
+        let mut pos = 0usize;
+        while let Some(off) = raw[pos..].find('&') {
+            let amp = pos + off;
+            pending.push_str(&raw[pos..amp]);
+            let (body, next) = Self::reference_body(raw, amp).map_err(|m| self.err(m))?;
+            match body.as_str() {
+                "amp" => pending.push('&'),
+                "lt" => pending.push('<'),
+                "gt" => pending.push('>'),
+                "apos" => pending.push('\''),
+                "quot" => pending.push('"'),
+                _ if body.starts_with('#') => {
+                    let mut clone = Self::new("");
+                    pending.push_str(&clone.expand_char_reference(&body)?);
+                }
+                name => {
+                    let flushed = std::mem::take(&mut pending);
+                    self.emit_content_text(flushed, &mut events)?;
+                    events.extend(self.entity_content_events(name)?);
+                }
+            }
+            pos = next;
+        }
+        pending.push_str(&raw[pos..]);
+        self.emit_content_text(pending, &mut events)?;
+        if events.is_empty() {
+            // Preserve streaming progress for an entity whose replacement is empty without
+            // inventing character data in the tree.
+            events.push(XmlEvent::Text(String::new()));
+        }
+        Ok(events)
+    }
+
+    fn expand_attribute_entity(&mut self, name: &str, depth: usize) -> Result<String, XmlError> {
+        self.account_entity_expansion(name)?;
+        let replacement = self
+            .entities
+            .get(name)
+            .ok_or_else(|| self.err(format!("undefined entity &{name};")))?
+            .clone();
+        let expanded = self.expand_attribute_text(&replacement, depth + 1)?;
+        if expanded.contains('<') {
+            return Err(self.err("entity introduces < into an attribute value"));
+        }
+        Ok(expanded)
+    }
+
+    fn expand_attribute_text(&mut self, raw: &str, depth: usize) -> Result<String, XmlError> {
+        if depth >= 32 {
+            return Err(self.err("entity recursion limit exceeded"));
+        }
+        let mut out = String::new();
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            if raw[pos..].starts_with('&') {
+                let (body, next) = Self::reference_body(raw, pos).map_err(|m| self.err(m))?;
+                match body.as_str() {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "apos" => out.push('\''),
+                    "quot" => out.push('"'),
+                    _ if body.starts_with('#') => {
+                        let mut clone = Self::new("");
+                        out.push_str(&clone.expand_char_reference(&body)?);
+                    }
+                    name => out.push_str(&self.expand_attribute_entity(name, depth)?),
+                }
+                pos = next;
+            } else {
+                let c = raw[pos..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| self.err("truncated attribute text"))?;
+                if matches!(c, ' ' | '\t' | '\n' | '\r') {
+                    out.push(' ');
+                } else {
+                    out.push(c);
+                }
+                pos += c.len_utf8();
+            }
+        }
+        if Self::invalid_text(&out) {
+            return Err(self.err("invalid XML character in attribute"));
+        }
+        Ok(out)
     }
 
     fn expand_char_reference(&mut self, body: &str) -> Result<String, XmlError> {
@@ -788,49 +1176,6 @@ impl<'a> XmlParser<'a> {
         Ok(value.to_string())
     }
 
-    fn expand_text(&mut self, text: &str, in_entity: bool) -> Result<String, XmlError> {
-        let mut out = String::new();
-        let mut rest = text;
-        while let Some(i) = rest.find('&') {
-            out.push_str(&rest[..i]);
-            rest = &rest[i + 1..];
-            let end = rest
-                .find(';')
-                .ok_or_else(|| self.err("unterminated reference"))?;
-            let body = &rest[..end];
-            rest = &rest[end + 1..];
-            let expanded = match body {
-                "amp" => "&".to_owned(),
-                "lt" => "<".to_owned(),
-                "gt" => ">".to_owned(),
-                "apos" => "'".to_owned(),
-                "quot" => "\"".to_owned(),
-                _ if body.starts_with('#') => self.expand_char_reference(body)?,
-                _ => {
-                    let Some(v) = self.entities.get(body).cloned() else {
-                        return Err(self.err(format!("undefined entity &{body};")));
-                    };
-                    let _ = in_entity;
-                    if self.entity_depth >= 32 {
-                        return Err(self.err("entity recursion limit exceeded"));
-                    }
-                    self.entity_depth += 1;
-                    let expanded = self.expand_text(&v, true);
-                    self.entity_depth = self.entity_depth.saturating_sub(1);
-                    let expanded = expanded?;
-                    self.expansion_bytes += expanded.len();
-                    if self.expansion_bytes > self.max_expansion_bytes {
-                        return Err(self.err("entity expansion limit exceeded"));
-                    }
-                    expanded
-                }
-            };
-            out.push_str(&expanded);
-        }
-        out.push_str(rest);
-        Ok(out)
-    }
-
     fn invalid_text(text: &str) -> bool {
         text.chars().any(|c| !Self::valid_xml_char(c))
     }
@@ -843,32 +1188,25 @@ impl<'a> XmlParser<'a> {
                 .next()
                 .map_or(1, char::len_utf8);
         }
-        let raw = &self.input[start..self.pos];
+        let raw = self.input[start..self.pos].to_owned();
         if raw.contains("]]>") {
             return Err(XmlError {
                 message: "]]> in character data".into(),
                 position: start,
             });
         }
-        let text = Self::normalize_newlines(&self.expand_text(raw, false)?);
-        if Self::invalid_text(&text) {
-            return Err(XmlError {
-                message: "invalid XML character".into(),
-                position: start,
-            });
-        }
-        if self.open.is_empty() && !text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+        if self.open.is_empty() {
             return Err(XmlError {
                 message: "text outside document element".into(),
                 position: start,
             });
         }
-        if self.open.is_empty() {
-            return Ok(XmlEvent::Text(text));
+        let mut events = self.content_events(&raw)?;
+        let first = events.remove(0);
+        for event in events {
+            self.events.push_back(event);
         }
-        self.document
-            .add_node(self.current_node, OutputNode::Text(text.clone()));
-        Ok(XmlEvent::Text(text))
+        Ok(first)
     }
 
     fn scan_until(&mut self, end: &str, kind: &str) -> Result<String, XmlError> {
@@ -882,9 +1220,11 @@ impl<'a> XmlParser<'a> {
     fn comment(&mut self) -> Result<XmlEvent, XmlError> {
         self.pos += 4;
         let data = self.scan_until("-->", "comment")?;
-        let data = Self::normalize_newlines(&data);
         if data.contains("--") || data.ends_with('-') {
             return Err(self.err("-- in XML comment"));
+        }
+        if Self::invalid_text(&data) {
+            return Err(self.err("invalid XML character in comment"));
         }
         self.document
             .add_node(self.current_node, OutputNode::Comment(data.clone()));
@@ -895,7 +1235,7 @@ impl<'a> XmlParser<'a> {
             return Err(self.err("CDATA outside document element"));
         }
         self.pos += 9;
-        let data = Self::normalize_newlines(&self.scan_until("]]>", "CDATA section")?);
+        let data = self.scan_until("]]>", "CDATA section")?;
         if Self::invalid_text(&data) {
             return Err(self.err("invalid XML character in CDATA"));
         }
@@ -911,6 +1251,9 @@ impl<'a> XmlParser<'a> {
         }
         self.skip_ws();
         let data = self.scan_until("?>", "processing instruction")?;
+        if Self::invalid_text(&data) {
+            return Err(self.err("invalid XML character in processing instruction"));
+        }
         self.document.add_node(
             self.current_node,
             OutputNode::Pi {

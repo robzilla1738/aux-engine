@@ -1268,15 +1268,18 @@ impl TreeBuilder<'_> {
                             R::Done
                         }
                         "template" => self.step_in_head(TreeToken::Tag(tag)),
-                        _ => self.unexpected(&TreeToken::Tag(tag)),
+                        // Current HTML permits general markup in <select>; use the in-body rules
+                        // so formatting elements, foreign content, and form-associated elements are
+                        // represented rather than silently discarded.
+                        _ => self.step_in_body(TreeToken::Tag(tag)),
                     }
                 } else {
                     match n {
-                        "html" => self.step_in_body(TreeToken::Tag(tag)),
                         "option" => {
                             if self.current_node_named("option") {
                                 self.pop();
                             }
+                            self.reconstruct_active_formatting_elements();
                             self.insert_element_for(tag);
                             R::Done
                         }
@@ -1309,7 +1312,7 @@ impl TreeBuilder<'_> {
                             }
                             R::Done
                         }
-                        "input" | "keygen" | "textarea" => {
+                        "input" => {
                             self.parse_error("input-in-select");
                             if self.in_scope_named(Scope::Select, "select") {
                                 self.pop_until_named("select");
@@ -1320,7 +1323,9 @@ impl TreeBuilder<'_> {
                             }
                         }
                         "script" | "template" => self.step_in_head(TreeToken::Tag(tag)),
-                        _ => self.unexpected(&TreeToken::Tag(tag)),
+                        // Customizable-select parsing keeps most other markup in the tree; process
+                        // it with ordinary in-body semantics.
+                        _ => self.step_in_body(TreeToken::Tag(tag)),
                     }
                 }
             }

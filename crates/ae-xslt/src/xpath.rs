@@ -60,7 +60,7 @@ impl XPathValue {
     /// `XPath` number conversion.
     #[must_use]
     pub(crate) fn number(&self, doc: &XmlDocument) -> f64 {
-        self.string(doc).trim().parse().unwrap_or(f64::NAN)
+        xpath_parse_number(&self.string(doc))
     }
 }
 
@@ -80,6 +80,80 @@ pub(crate) fn xpath_number_string(n: f64) -> String {
         return format!("{n:.0}");
     }
     n.to_string()
+}
+
+fn is_xml_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+fn trim_xml_whitespace(input: &str) -> &str {
+    input.trim_matches(is_xml_whitespace)
+}
+
+/// Parses the `XPath` 1.0 `Number` grammar. Unlike Rust float syntax this excludes exponent
+/// notation, signs, `NaN`, and infinity literals.
+fn xpath_parse_number(input: &str) -> f64 {
+    let input = trim_xml_whitespace(input);
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    let integer_digits = pos;
+    let mut fractional_digits = 0usize;
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos += 1;
+        let start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        fractional_digits = pos - start;
+    }
+    if pos != input.len() || integer_digits + fractional_digits == 0 {
+        return f64::NAN;
+    }
+    input.parse().unwrap_or(f64::NAN)
+}
+
+fn normalize_xml_space(input: &str) -> String {
+    let mut out = String::new();
+    let mut in_space = true;
+    for c in input.chars() {
+        if is_xml_whitespace(c) {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(c);
+            in_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn xpath_round(n: f64) -> f64 {
+    if n.is_nan() || !n.is_finite() {
+        n
+    } else {
+        (n + 0.5).floor()
+    }
+}
+
+const IMPLICIT_XML_NAMESPACE_INDEX: usize = usize::MAX;
+
+fn namespace_node_parts(doc: &XmlDocument, owner: usize, index: usize) -> (Option<&str>, &str) {
+    if index == IMPLICIT_XML_NAMESPACE_INDEX {
+        return (Some("xml"), "http://www.w3.org/XML/1998/namespace");
+    }
+    doc.element(owner)
+        .and_then(|e| e.namespace_declarations.get(index))
+        .map_or((None, ""), |(prefix, uri)| {
+            (prefix.as_deref(), uri.as_deref().unwrap_or(""))
+        })
 }
 
 /// Runtime evaluation context.
@@ -755,10 +829,7 @@ pub(crate) fn string_value(doc: &XmlDocument, node: XNode) -> String {
             .element(owner)
             .and_then(|e| e.attributes.get(index))
             .map_or_else(String::new, |a| a.value.clone()),
-        XNode::Namespace { owner, index } => doc
-            .element(owner)
-            .and_then(|e| e.namespace_declarations.get(index))
-            .map_or_else(String::new, |(_, uri)| uri.clone().unwrap_or_default()),
+        XNode::Namespace { owner, index } => namespace_node_parts(doc, owner, index).1.to_owned(),
     }
 }
 
@@ -776,7 +847,12 @@ fn sort_dedup(nodes: &mut Vec<XNode>) {
 
 fn tree_children(doc: &XmlDocument, node: XNode) -> Vec<XNode> {
     match node {
-        XNode::Tree(i) => doc.children(i).iter().map(|x| XNode::Tree(*x)).collect(),
+        XNode::Tree(i) => doc
+            .children(i)
+            .iter()
+            .filter(|x| doc.node_kind(**x) != Some(XmlNodeKind::Doctype))
+            .map(|x| XNode::Tree(*x))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -845,7 +921,11 @@ fn siblings(doc: &XmlDocument, node: XNode, following: bool) -> Vec<XNode> {
             .map(|x| XNode::Tree(*x))
             .collect()
     } else {
-        children[..pos].iter().map(|x| XNode::Tree(*x)).collect()
+        children[..pos]
+            .iter()
+            .rev()
+            .map(|x| XNode::Tree(*x))
+            .collect()
     }
 }
 fn all_tree_nodes(doc: &XmlDocument) -> Vec<XNode> {
@@ -877,6 +957,7 @@ fn axis_nodes(doc: &XmlDocument, node: XNode, axis: Axis) -> Vec<XNode> {
                 .filter(|n| {
                     matches!(n, XNode::Tree(i) if *i < start) && !is_ancestor(doc, *n, node)
                 })
+                .rev()
                 .collect()
         }
         Axis::Attribute => match node {
@@ -908,6 +989,12 @@ fn axis_nodes(doc: &XmlDocument, node: XNode, axis: Axis) -> Vec<XNode> {
                             }
                         }
                     }
+                }
+                if seen.insert(Some("xml".to_owned())) {
+                    out.push(XNode::Namespace {
+                        owner,
+                        index: IMPLICIT_XML_NAMESPACE_INDEX,
+                    });
                 }
                 out
             }
@@ -953,10 +1040,7 @@ fn expanded_name_matches(
                 )
             }),
         XNode::Namespace { owner, index } => {
-            return doc
-                .element(owner)
-                .and_then(|e| e.namespace_declarations.get(index))
-                .is_some_and(|(p, _)| p.as_deref().unwrap_or("") == test);
+            return namespace_node_parts(doc, owner, index).0.unwrap_or("") == test;
         }
     };
     if local != node_local {
@@ -1045,7 +1129,13 @@ fn eval_step(
             }
         }
     }
-    sort_dedup(&mut selected);
+    let mut unique = Vec::new();
+    for node in selected {
+        if !unique.contains(&node) {
+            unique.push(node);
+        }
+    }
+    let mut selected = unique;
     for predicate in &step.predicates {
         let size = selected.len();
         let mut filtered = Vec::new();
@@ -1069,6 +1159,7 @@ fn eval_step(
         }
         selected = filtered;
     }
+    sort_dedup(&mut selected);
     Ok(selected)
 }
 
@@ -1279,6 +1370,9 @@ fn eval_function(
             Ok(XPathValue::Nodes(out))
         }
         "local-name" | "namespace-uri" | "name" => {
+            if values.len() > 1 {
+                return Err(XsltError::new(format!("wrong arity for {name}()")));
+            }
             let node = if values.is_empty() {
                 Some(ctx.node)
             } else if let XPathValue::Nodes(n) = &values[0] {
@@ -1288,13 +1382,19 @@ fn eval_function(
             };
             let result = node.map_or_else(String::new, |n| {
                 let (prefix, local, uri) = match n {
-                    XNode::Tree(i) => ctx.document.element(i).map_or((None, "", None), |e| {
-                        (
-                            e.name.prefix.as_deref(),
-                            e.name.local.as_str(),
-                            e.name.namespace.as_deref(),
-                        )
-                    }),
+                    XNode::Tree(i) => {
+                        if let Some((target, _)) = ctx.document.processing_instruction(i) {
+                            (None, target, None)
+                        } else {
+                            ctx.document.element(i).map_or((None, "", None), |e| {
+                                (
+                                    e.name.prefix.as_deref(),
+                                    e.name.local.as_str(),
+                                    e.name.namespace.as_deref(),
+                                )
+                            })
+                        }
+                    }
                     XNode::Attribute { owner, index } => ctx
                         .document
                         .element(owner)
@@ -1306,13 +1406,10 @@ fn eval_function(
                                 a.name.namespace.as_deref(),
                             )
                         }),
-                    XNode::Namespace { owner, index } => ctx
-                        .document
-                        .element(owner)
-                        .and_then(|e| e.namespace_declarations.get(index))
-                        .map_or((None, "", None), |(p, u)| {
-                            (p.as_deref(), p.as_deref().unwrap_or(""), u.as_deref())
-                        }),
+                    XNode::Namespace { owner, index } => {
+                        let (p, u) = namespace_node_parts(ctx.document, owner, index);
+                        (p, "", if u.is_empty() { None } else { Some(u) })
+                    }
                 };
                 match name {
                     "local-name" => local.to_owned(),
@@ -1329,9 +1426,14 @@ fn eval_function(
                 |v| v.string(ctx.document),
             )))
         }
-        "concat" => Ok(XPathValue::String(
-            values.iter().map(|v| v.string(ctx.document)).collect(),
-        )),
+        "concat" => {
+            if values.len() < 2 {
+                return Err(XsltError::new("wrong arity for concat()"));
+            }
+            Ok(XPathValue::String(
+                values.iter().map(|v| v.string(ctx.document)).collect(),
+            ))
+        }
         "starts-with" => {
             arity(2)?;
             Ok(XPathValue::Boolean(
@@ -1370,41 +1472,44 @@ fn eval_function(
                 return Err(XsltError::new("wrong arity for substring()"));
             }
             let s: Vec<char> = values[0].string(ctx.document).chars().collect();
-            let start = values[1].number(ctx.document).round().max(1.0) as usize;
-            let end = if let Some(v) = values.get(2) {
-                (start as f64 - 1.0 + v.number(ctx.document).round()).max(0.0) as usize
-            } else {
-                s.len()
-            };
-            Ok(XPathValue::String(if start > s.len() {
-                String::new()
-            } else {
-                s[start.saturating_sub(1)..end.min(s.len())]
-                    .iter()
-                    .collect()
-            }))
+            let start = xpath_round(values[1].number(ctx.document));
+            let end = values.get(2).map_or(f64::INFINITY, |v| {
+                start + xpath_round(v.number(ctx.document))
+            });
+            let mut out = String::new();
+            for (index, ch) in s.iter().enumerate() {
+                let position = (index + 1) as f64;
+                if position >= start && position < end {
+                    out.push(*ch);
+                }
+            }
+            Ok(XPathValue::String(out))
         }
-        "string-length" => Ok(XPathValue::Number(
-            values
+        "string-length" => {
+            if values.len() > 1 {
+                return Err(XsltError::new("wrong arity for string-length()"));
+            }
+            let length = values
                 .first()
                 .map_or_else(
                     || string_value(ctx.document, ctx.node),
                     |v| v.string(ctx.document),
                 )
                 .chars()
-                .count() as f64,
-        )),
-        "normalize-space" => Ok(XPathValue::String(
-            values
-                .first()
-                .map_or_else(
+                .count();
+            Ok(XPathValue::Number(length as f64))
+        }
+        "normalize-space" => {
+            if values.len() > 1 {
+                return Err(XsltError::new("wrong arity for normalize-space()"));
+            }
+            Ok(XPathValue::String(normalize_xml_space(
+                &values.first().map_or_else(
                     || string_value(ctx.document, ctx.node),
                     |v| v.string(ctx.document),
-                )
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" "),
-        )),
+                ),
+            )))
+        }
         "translate" => {
             arity(3)?;
             let input = values[0].string(ctx.document);
@@ -1462,17 +1567,17 @@ fn eval_function(
             }
             Ok(XPathValue::Boolean(false))
         }
-        "number" => Ok(XPathValue::Number(
-            values
-                .first()
-                .map_or_else(
+        "number" => {
+            if values.len() > 1 {
+                return Err(XsltError::new("wrong arity for number()"));
+            }
+            Ok(XPathValue::Number(xpath_parse_number(
+                &values.first().map_or_else(
                     || string_value(ctx.document, ctx.node),
                     |v| v.string(ctx.document),
-                )
-                .trim()
-                .parse()
-                .unwrap_or(f64::NAN),
-        )),
+                ),
+            )))
+        }
         "sum" => {
             arity(1)?;
             let XPathValue::Nodes(nodes) = &values[0] else {
@@ -1481,12 +1586,7 @@ fn eval_function(
             Ok(XPathValue::Number(
                 nodes
                     .iter()
-                    .map(|n| {
-                        string_value(ctx.document, *n)
-                            .trim()
-                            .parse::<f64>()
-                            .unwrap_or(f64::NAN)
-                    })
+                    .map(|n| xpath_parse_number(&string_value(ctx.document, *n)))
                     .sum(),
             ))
         }
@@ -1501,22 +1601,27 @@ fn eval_function(
         "round" => {
             arity(1)?;
             let n = values[0].number(ctx.document);
-            Ok(XPathValue::Number(if n.fract() == -0.5 {
-                n.ceil()
-            } else {
-                n.round()
-            }))
+            Ok(XPathValue::Number(xpath_round(n)))
         }
         "key" => {
             arity(2)?;
             let key_name = values[0].string(ctx.document);
-            let key_value = values[1].string(ctx.document);
-            let hidden = format!("\u{1}xslt-key:{key_name}:{key_value}");
-            Ok(ctx
-                .variables
-                .get(&hidden)
-                .cloned()
-                .unwrap_or(XPathValue::Nodes(Vec::new())))
+            let key_values: Vec<String> = match &values[1] {
+                XPathValue::Nodes(nodes) => nodes
+                    .iter()
+                    .map(|n| string_value(ctx.document, *n))
+                    .collect(),
+                value => vec![value.string(ctx.document)],
+            };
+            let mut out = Vec::new();
+            for key_value in key_values {
+                let hidden = format!("\u{1}xslt-key:{key_name}:{key_value}");
+                if let Some(XPathValue::Nodes(nodes)) = ctx.variables.get(&hidden) {
+                    out.extend(nodes.iter().copied());
+                }
+            }
+            sort_dedup(&mut out);
+            Ok(XPathValue::Nodes(out))
         }
         "current" => {
             arity(0)?;

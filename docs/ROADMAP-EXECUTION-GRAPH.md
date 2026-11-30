@@ -247,7 +247,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium confidence (shader compiler + Metal/Vulkan HAL validation).
 
 ### N07 — M2 Dual-Region Unified GC & 32 GB Heap Sandbox
-- **State**: `active` (Wave 1 Worker 2 on `lane/n07-gc-cage` — **#1 critical-path priority!**)
+- **State**: `verified` (checkpoint merged from `lane/n07-gc-cage` @ `f8aee93`. `cargo xtask verify` passed on the lane. Acceptance is still open: executed Verus, Miri/TSan, and a real sub-0.5 ms p99 measurement.)
 - **Requirements covered**: §4 (32 GB shift-by-3 compressed cage, External Pointer Table, Trusted Space), §5 (Verus GC & cage safety proofs), §9 (`ae-gc`: nursery scavenger + Immix/LXR mark-region, concurrent SATB marking, compile-time `Gc<'gc, T>`, auto write barriers, ephemerons/WeakRef, snapshots)
 - **Implementation prerequisites**: `N00` (`ae-base`, `security/unsafe-ledger.toml`)
 - **Scope**: `crates/ae-gc` (Tier 2 runtime crate with Verus + Kani harnesses + Miri/HWASan stress suite).

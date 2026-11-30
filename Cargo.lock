@@ -7,6 +7,13 @@ name = "ae-base"
 version = "0.1.0"
 
 [[package]]
+name = "ae-gc"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+]
+
+[[package]]
 name = "ae-ipc"
 version = "0.1.0"
 dependencies = [

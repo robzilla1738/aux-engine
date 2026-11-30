@@ -40,6 +40,9 @@ quinn-proto = { version = "0.11.19", default-features = false, features = ["rust
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc"] }
 bytes = "1"
+# ICU4X-backed UTS #46 (WHATWG configuration) — replaces hand-rolled partial
+# IDNA mapping per SPEC §7 approved-dependency policy.
+idna = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -247,11 +247,39 @@ pub struct HttpCache {
 
 impl HttpCache {
     /// Stores a response if storable, replacing same-key variants.
+    /// RFC 9111 §4.1: a stored response is replaced when a newer response selects
+    /// the same secondary key — including the empty vary key, which the previous
+    /// implementation accidentally exempted, letting duplicates accumulate.
     pub fn store(&mut self, partition: &NetworkPartitionKey, entry: CacheEntry) {
         let key = (partition.clone(), entry.method.clone(), entry.uri.clone());
         let variants = self.entries.entry(key).or_default();
-        variants.retain(|e| e.vary_key != entry.vary_key || e.vary_key.is_empty());
+        variants.retain(|e| e.vary_key != entry.vary_key);
         variants.push(entry);
+    }
+
+    /// Computes the secondary cache key for a stored response: the request's
+    /// values for each header named by the response `Vary` header.
+    /// Spec: RFC 9111 §4.1 — secondary cache keys / selecting header fields.
+    #[must_use]
+    pub fn vary_key_for(
+        response_headers: &Headers,
+        request_headers: &Headers,
+    ) -> Vec<(String, String)> {
+        let Some(vary) = header_text(response_headers, "vary") else {
+            return Vec::new();
+        };
+        vary.split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                let value = request_headers
+                    .get(name)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                (name.to_ascii_lowercase(), value)
+            })
+            .collect()
     }
 
     /// Looks up a cache decision for a request.
@@ -304,8 +332,40 @@ impl HttpCache {
         }) {
             return (CacheDecision::Revalidate, Some(entry));
         }
+        // RFC 9111 §5.2.1 request directives constrain reuse from the cache:
+        // no-cache and max-age=0 force revalidation; max-age=N tightens the
+        // freshness window; min-fresh requires remaining lifetime; max-stale
+        // (without value) permits serving any stale response.
+        let request_cc = header_text(request_headers, "cache-control").map(str::to_ascii_lowercase);
+        let directives: Vec<&str> = request_cc
+            .as_deref()
+            .map(|cc| cc.split(',').map(str::trim).collect())
+            .unwrap_or_default();
+        if directives.contains(&"no-cache") {
+            return (CacheDecision::Revalidate, Some(entry));
+        }
         let age = now_unix.saturating_sub(entry.stored_at_unix);
-        if age < entry.freshness_lifetime_secs {
+        let mut lifetime = entry.freshness_lifetime_secs;
+        for directive in &directives {
+            if let Some(value) = directive.strip_prefix("max-age=")
+                && let Ok(secs) = value.trim_matches('"').parse::<u64>()
+            {
+                lifetime = lifetime.min(secs);
+            }
+        }
+        if directives.iter().any(|d| d.starts_with("max-stale")) {
+            // max-stale relaxes freshness: stale responses may be served.
+            return (CacheDecision::Fresh, Some(entry));
+        }
+        if let Some(min_fresh) = directives
+            .iter()
+            .find_map(|d| d.strip_prefix("min-fresh="))
+            .and_then(|v| v.trim_matches('"').parse::<u64>().ok())
+            && lifetime.saturating_sub(age) < min_fresh
+        {
+            return (CacheDecision::Revalidate, Some(entry));
+        }
+        if age < lifetime {
             (CacheDecision::Fresh, Some(entry))
         } else {
             (CacheDecision::Revalidate, Some(entry))
@@ -313,14 +373,14 @@ impl HttpCache {
     }
 
     /// Invalidates entries for a URI after non-error unsafe methods.
-    /// Spec: RFC 9111 §4.4 — invalidation on POST/PUT/DELETE for target + Location/Content-Location.
+    /// Spec: RFC 9111 §4.4 + SPEC §6 — invalidation is strictly partition-scoped:
+    /// a POST in one partition must never evict another partition's entries, or
+    /// cross-partition cache probing/destruction becomes possible.
     pub fn invalidate(&mut self, partition: &NetworkPartitionKey, uri: &str) {
-        self.entries.retain(|(_, _, entry_uri), _| {
-            entry_uri != uri || {
-                let _ = partition;
-                false
-            }
-        });
+        self.entries
+            .retain(|(key_partition, _method, entry_uri), _| {
+                !(key_partition == partition && entry_uri == uri)
+            });
     }
 
     /// Builds conditional revalidation headers from a stale entry.
@@ -465,5 +525,157 @@ mod tests {
         assert!(!is_storable("GET", 200, None, &headers));
         assert!(!is_storable("POST", 200, None, &Headers::new()));
         assert!(is_storable("GET", 404, None, &Headers::new()));
+    }
+
+    fn entry(uri: &str, vary_key: Vec<(String, String)>, cc: &str) -> TestResult<CacheEntry> {
+        let mut headers = Headers::new();
+        headers
+            .append_str("cache-control", cc)
+            .map_err(|e| format!("{e:?}"))?;
+        if !vary_key.is_empty() {
+            let names: Vec<&str> = vary_key.iter().map(|(n, _)| n.as_str()).collect();
+            headers
+                .append_str("vary", &names.join(", "))
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(CacheEntry {
+            status: 200,
+            headers,
+            body: b"body".to_vec(),
+            stored_at_unix: 1000,
+            freshness_lifetime_secs: 500,
+            method: "GET".to_owned(),
+            uri: uri.to_owned(),
+            vary_key,
+        })
+    }
+
+    #[test]
+    fn invalidation_never_crosses_partitions() -> TestResult<()> {
+        // Regression: invalidate() used to evict matching URIs across ALL
+        // partitions — a POST in one context could destroy another's cache.
+        let mut cache = HttpCache::default();
+        let pa = partition()?;
+        let pb = partition_other_top()?;
+        cache.store(
+            &pa,
+            entry("https://example.com/x", Vec::new(), "max-age=500")?,
+        );
+        cache.store(
+            &pb,
+            entry("https://example.com/x", Vec::new(), "max-age=500")?,
+        );
+        cache.invalidate(&pa, "https://example.com/x");
+        let empty = Headers::new();
+        assert!(matches!(
+            cache
+                .lookup(&pa, "GET", "https://example.com/x", &empty, 1001)
+                .0,
+            CacheDecision::Miss
+        ));
+        assert!(
+            matches!(
+                cache
+                    .lookup(&pb, "GET", "https://example.com/x", &empty, 1001)
+                    .0,
+                CacheDecision::Fresh
+            ),
+            "other partition's entry must survive"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn variant_replacement_and_vary_selection() -> TestResult<()> {
+        let mut cache = HttpCache::default();
+        let pa = partition()?;
+        let uri = "https://example.com/v";
+        // Two variants distinguished by Accept-Encoding.
+        cache.store(
+            &pa,
+            entry(
+                uri,
+                vec![("accept-encoding".to_owned(), "gzip".to_owned())],
+                "max-age=500",
+            )?,
+        );
+        cache.store(
+            &pa,
+            entry(
+                uri,
+                vec![("accept-encoding".to_owned(), "br".to_owned())],
+                "max-age=500",
+            )?,
+        );
+        // Re-storing the gzip variant replaces it rather than accumulating.
+        let mut replacement = entry(
+            uri,
+            vec![("accept-encoding".to_owned(), "gzip".to_owned())],
+            "max-age=500",
+        )?;
+        replacement.body = b"new-gzip".to_vec();
+        cache.store(&pa, replacement);
+        let mut req = Headers::new();
+        req.append_str("accept-encoding", "gzip")
+            .map_err(|e| format!("{e:?}"))?;
+        let (decision, found) = cache.lookup(&pa, "GET", uri, &req, 1001);
+        assert!(matches!(decision, CacheDecision::Fresh));
+        assert_eq!(
+            found.map(|e| e.body.as_slice()),
+            Some(b"new-gzip".as_slice())
+        );
+        // The br variant is independently selectable.
+        let mut req2 = Headers::new();
+        req2.append_str("accept-encoding", "br")
+            .map_err(|e| format!("{e:?}"))?;
+        let (_, found2) = cache.lookup(&pa, "GET", uri, &req2, 1001);
+        assert_eq!(found2.map(|e| e.body.as_slice()), Some(b"body".as_slice()));
+        // A request whose header matches NEITHER variant misses.
+        let mut req3 = Headers::new();
+        req3.append_str("accept-encoding", "zstd")
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(
+            cache.lookup(&pa, "GET", uri, &req3, 1001).0,
+            CacheDecision::Miss
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn request_cache_directives_constrain_reuse() -> TestResult<()> {
+        let mut cache = HttpCache::default();
+        let pa = partition()?;
+        let uri = "https://example.com/d";
+        cache.store(&pa, entry(uri, Vec::new(), "max-age=500")?);
+        let empty = Headers::new();
+        assert!(matches!(
+            cache.lookup(&pa, "GET", uri, &empty, 1100).0,
+            CacheDecision::Fresh
+        ));
+        // no-cache forces revalidation even when fresh.
+        let mut nc = Headers::new();
+        nc.append_str("cache-control", "no-cache")
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(
+            cache.lookup(&pa, "GET", uri, &nc, 1100).0,
+            CacheDecision::Revalidate
+        ));
+        // max-age=10 in the request tightens freshness: age 100 > 10 → revalidate.
+        let mut ma = Headers::new();
+        ma.append_str("cache-control", "max-age=10")
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(
+            cache.lookup(&pa, "GET", uri, &ma, 1100).0,
+            CacheDecision::Revalidate
+        ));
+        // max-stale permits even expired entries.
+        let mut ms = Headers::new();
+        ms.append_str("cache-control", "max-stale")
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(
+            cache.lookup(&pa, "GET", uri, &ms, 9999).0,
+            CacheDecision::Fresh
+        ));
+        Ok(())
     }
 }

@@ -237,36 +237,6 @@ pub fn decode(input: &str) -> Result<String, IdnaError> {
     Ok(out.into_iter().collect())
 }
 
-/// Returns `true` if `ch` is a UTS #46 label separator dot.
-const fn is_label_separator(ch: char) -> bool {
-    matches!(ch, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}')
-}
-
-/// Returns `true` if `ch` is disallowed as a Unicode IDNA label character (e.g., disallowed
-/// control/whitespace or URL forbidden domain code points).
-const fn is_disallowed_domain_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0000}'
-            ..='\u{0020}'
-                | '#'
-                | '%'
-                | '/'
-                | ':'
-                | '<'
-                | '>'
-                | '?'
-                | '@'
-                | '['
-                | '\\'
-                | ']'
-                | '^'
-                | '|'
-                | '\u{007F}'
-                | '\u{FFFD}'
-    )
-}
-
 /// Converts a domain name into its ASCII ACE representation per WHATWG URL §3.3 (`domain to ASCII`).
 ///
 /// Spec: WHATWG URL §3.3 (domain to ASCII) & UTS #46.
@@ -274,69 +244,21 @@ const fn is_disallowed_domain_char(ch: char) -> bool {
 /// # Errors
 /// Returns [`IdnaError`] if any label fails Punycode decoding/encoding or validity checks.
 pub fn domain_to_ascii(domain: &str, be_strict: bool) -> Result<String, IdnaError> {
+    // SPEC §7 approved-dependency path: full UTS #46 mapping, validation,
+    // contextual-joiner (ZWJ/ZWNJ) rules, bidi rules, and noncharacter/forbidden
+    // input rejection via the ICU4X-backed `idna` crate in WHATWG configuration.
+    // The previous hand-rolled partial implementation accepted ZWJ-only labels
+    // and missed forbidden-input classes; there is no correct halfway version of
+    // UTS #46, so the machinery is delegated rather than reimplemented.
     if domain.is_empty() {
         return Err(IdnaError::InvalidDomainLabel);
     }
-
-    // Fast path for pure ASCII domains without `xn--` prefixes and without uppercase.
-    if domain.is_ascii() && !domain.contains("xn--") && !domain.contains("XN--") {
-        let lower = domain.to_ascii_lowercase();
-        if !lower.contains("xn--") {
-            validate_ascii_domain(&lower, be_strict)?;
-            return Ok(lower);
-        }
-    }
-
-    let mut labels = Vec::new();
-    for raw_label in domain.split(is_label_separator) {
-        let mapped = map_label(raw_label)?;
-        let ascii_label = if mapped.is_ascii() {
-            if let Some(puny) = mapped.strip_prefix("xn--") {
-                if puny.is_empty() {
-                    return Err(IdnaError::InvalidPunycode);
-                }
-                let decoded = decode(puny)?;
-                // Verify decoded label contains at least one non-ASCII char and no disallowed chars.
-                if decoded.is_ascii()
-                    || decoded
-                        .chars()
-                        .any(|c| is_disallowed_domain_char(c) || is_label_separator(c))
-                {
-                    return Err(IdnaError::InvalidPunycode);
-                }
-                // Re-encode check ensures canonical Punycode validity.
-                let reencoded = encode(&decoded)?;
-                if reencoded != puny {
-                    return Err(IdnaError::InvalidPunycode);
-                }
-            }
-            mapped
-        } else {
-            // Do not allow an unencoded label that already starts with `xn--`.
-            if mapped.starts_with("xn--") {
-                return Err(IdnaError::InvalidDomainLabel);
-            }
-            let encoded = encode(&mapped)?;
-            format!("xn--{encoded}")
-        };
-
-        if be_strict {
-            validate_strict_label(&ascii_label)?;
-        }
-        labels.push(ascii_label);
-    }
-
-    let result = labels.join(".");
-    if result.is_empty() {
-        return Err(IdnaError::InvalidDomainLabel);
-    }
-    if be_strict {
-        let check_len = result.strip_suffix('.').unwrap_or(&result);
-        if check_len.len() > 253 {
-            return Err(IdnaError::InvalidDomainLabel);
-        }
-    }
-    Ok(result)
+    let result = if be_strict {
+        idna::domain_to_ascii_strict(domain)
+    } else {
+        idna::domain_to_ascii(domain)
+    };
+    result.map_err(|_| IdnaError::InvalidDomainLabel)
 }
 
 /// Converts a domain name into its Unicode display form per WHATWG URL §3.3 (`domain to Unicode`).
@@ -344,73 +266,6 @@ pub fn domain_to_ascii(domain: &str, be_strict: bool) -> Result<String, IdnaErro
 /// Spec: WHATWG URL §3.3 (domain to Unicode).
 #[must_use]
 pub fn domain_to_unicode(domain: &str) -> String {
-    domain
-        .split(is_label_separator)
-        .map(|label| {
-            let lower = label.to_lowercase();
-            if let Some(puny) = lower.strip_prefix("xn--")
-                && let Ok(decoded) = decode(puny)
-                && !decoded.is_ascii()
-            {
-                return decoded;
-            }
-            lower
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-fn map_label(raw: &str) -> Result<String, IdnaError> {
-    let mut mapped = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        // UTS #46 default-ignorable soft hyphen (U+00AD) is mapped away.
-        if ch == '\u{00AD}' {
-            continue;
-        }
-        for lower_ch in ch.to_lowercase() {
-            if is_disallowed_domain_char(lower_ch) {
-                return Err(IdnaError::InvalidDomainLabel);
-            }
-            mapped.push(lower_ch);
-        }
-    }
-    Ok(mapped)
-}
-
-fn validate_ascii_domain(domain: &str, be_strict: bool) -> Result<(), IdnaError> {
-    if domain.chars().any(is_disallowed_domain_char) {
-        return Err(IdnaError::InvalidDomainLabel);
-    }
-    if be_strict {
-        let check_len = domain.strip_suffix('.').unwrap_or(domain);
-        if check_len.len() > 253 {
-            return Err(IdnaError::InvalidDomainLabel);
-        }
-        for label in domain.split('.') {
-            if !label.is_empty() {
-                validate_strict_label(label)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_strict_label(label: &str) -> Result<(), IdnaError> {
-    if label.len() > 63 {
-        return Err(IdnaError::InvalidDomainLabel);
-    }
-    let bytes = label.as_bytes();
-    if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
-        return Err(IdnaError::InvalidDomainLabel);
-    }
-    if bytes.len() >= 4 && bytes[2] == b'-' && bytes[3] == b'-' && !label.starts_with("xn--") {
-        return Err(IdnaError::InvalidDomainLabel);
-    }
-    if !bytes
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        return Err(IdnaError::InvalidDomainLabel);
-    }
-    Ok(())
+    let (unicode, _) = idna::domain_to_unicode(domain);
+    unicode
 }

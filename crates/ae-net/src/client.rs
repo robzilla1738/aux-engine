@@ -264,23 +264,24 @@ impl HttpClient {
         let mut redirects = 0u8;
         loop {
             let response = self.fetch_once(&current)?;
-            if is_redirect(response.status) && redirects < self.max_redirects {
-                if let Some(location) = response.headers.get("location").and_then(|v| v.as_str()) {
-                    let base = Url::parse(&current.url)
-                        .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
-                    let next = Url::parse_with_base(location, Some(&base))
-                        .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
-                    redirects += 1;
-                    current.url = next.serialize(true);
-                    if response.status == 303
-                        || ((response.status == 301 || response.status == 302)
-                            && current.method == "POST")
-                    {
-                        current.method = "GET".to_owned();
-                        current.body = Vec::new();
-                    }
-                    continue;
+            if is_redirect(response.status)
+                && redirects < self.max_redirects
+                && let Some(location) = response.headers.get("location").and_then(|v| v.as_str())
+            {
+                let base =
+                    Url::parse(&current.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+                let next = Url::parse_with_base(location, Some(&base))
+                    .map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+                redirects += 1;
+                current.url = next.serialize(true);
+                if response.status == 303
+                    || ((response.status == 301 || response.status == 302)
+                        && current.method == "POST")
+                {
+                    "GET".clone_into(&mut current.method);
+                    current.body = Vec::new();
                 }
+                continue;
             }
             return Ok(response);
         }
@@ -288,18 +289,18 @@ impl HttpClient {
 
     fn fetch_once(&mut self, request: &FetchRequest) -> Result<FetchResponse, ClientError> {
         // 1. Reputation hook (off by default).
-        if let Some(delegate) = &self.reputation {
-            if delegate.check_url(&request.url) == ReputationVerdict::Block {
-                return Err(ClientError::BlockedByReputation);
-            }
+        if let Some(delegate) = &self.reputation
+            && delegate.check_url(&request.url) == ReputationVerdict::Block
+        {
+            return Err(ClientError::BlockedByReputation);
         }
         // 2. Parse + HSTS upgrade.
         let mut url =
             Url::parse(&request.url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
-        if url.scheme() == "http" {
-            if let Some(upgraded) = self.hsts.upgrade_url(&request.url, now_unix()) {
-                url = Url::parse(&upgraded).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
-            }
+        if url.scheme() == "http"
+            && let Some(upgraded) = self.hsts.upgrade_url(&request.url, now_unix())
+        {
+            url = Url::parse(&upgraded).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
         }
         let scheme = url.scheme().to_owned();
         if scheme != "http" && scheme != "https" {
@@ -313,7 +314,7 @@ impl HttpClient {
             .ok_or_else(|| ClientError::InvalidUrl("no port".to_owned()))?;
         let mut target = url.serialize_path();
         if target.is_empty() {
-            target = "/".to_owned();
+            "/".clone_into(&mut target);
         }
         if let Some(query) = url.query() {
             target.push('?');
@@ -336,17 +337,17 @@ impl HttpClient {
                 ),
                 other => (other.0, None),
             };
-            if decision == CacheDecision::Fresh {
-                if let Some((status, headers, body)) = entry_body {
-                    return Ok(FetchResponse {
-                        url: url.serialize(true),
-                        status,
-                        headers,
-                        body,
-                        protocol: NegotiatedProtocol::Http11,
-                        from_cache: true,
-                    });
-                }
+            if decision == CacheDecision::Fresh
+                && let Some((status, headers, body)) = entry_body
+            {
+                return Ok(FetchResponse {
+                    url: url.serialize(true),
+                    status,
+                    headers,
+                    body,
+                    protocol: NegotiatedProtocol::Http11,
+                    from_cache: true,
+                });
             }
         }
 
@@ -361,18 +362,32 @@ impl HttpClient {
 
         // 6. Response processing: cookies, HSTS, cache.
         self.process_response_cookies(request, &host, &target, secure, &response.headers);
-        if secure {
-            if let Some(hsts_value) = response
+        if secure
+            && let Some(hsts_value) = response
                 .headers
                 .get("strict-transport-security")
                 .and_then(|v| v.as_str())
-            {
-                let _ = self.hsts.process_header(&host, hsts_value, now);
-            }
+        {
+            let _ = self.hsts.process_header(&host, hsts_value, now);
         }
-        if is_storable(&request.method, response.status, None, &response.headers) {
+        let request_cc = request
+            .headers
+            .get("cache-control")
+            .and_then(|v| v.as_str());
+        if is_storable(
+            &request.method,
+            response.status,
+            request_cc,
+            &response.headers,
+        ) {
             let lifetime = freshness_lifetime(&response.headers, response.status, now);
             if lifetime > 0 {
+                // RFC 9111 §4.1: the secondary cache key is the request's values
+                // for the response's Vary-named headers — never an empty stub, or
+                // variants collapse onto each other and the wrong representation
+                // is served.
+                let vary_key =
+                    crate::cache::HttpCache::vary_key_for(&response.headers, &request.headers);
                 self.cache.store(
                     &request.partition,
                     CacheEntry {
@@ -383,10 +398,21 @@ impl HttpClient {
                         freshness_lifetime_secs: lifetime,
                         method: request.method.clone(),
                         uri: url.serialize(true),
-                        vary_key: Vec::new(),
+                        vary_key,
                     },
                 );
             }
+        }
+        // RFC 9111 §4.4: a non-error response to an unsafe method invalidates the
+        // target URI (and Location/Content-Location when same-origin — simplified
+        // here to the target, which is the mandatory half).
+        if !matches!(
+            request.method.as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "TRACE"
+        ) && response.status < 400
+        {
+            self.cache
+                .invalidate(&request.partition, &url.serialize(true));
         }
         response.protocol = protocol;
         response.from_cache = false;
@@ -445,16 +471,16 @@ impl HttpClient {
             request.partition.top_level_site.host()
         );
         for value in headers.get_all("set-cookie") {
-            if let Some(text) = value.as_str() {
-                if let Ok(cookie) = parse_set_cookie(
+            if let Some(text) = value.as_str()
+                && let Ok(cookie) = parse_set_cookie(
                     text,
                     host,
                     target.split('?').next().unwrap_or("/"),
                     secure,
                     now,
-                ) {
-                    self.cookies.store(cookie, Some(partition_key.clone()), now);
-                }
+                )
+            {
+                self.cookies.store(cookie, Some(partition_key.clone()), now);
             }
         }
     }
@@ -686,6 +712,7 @@ impl HttpClient {
                     stream_id: id,
                     data,
                     end_stream,
+                    ..
                 } if *id == stream_id => {
                     body.extend_from_slice(data);
                     if *end_stream {
@@ -754,6 +781,27 @@ impl HttpClient {
                 ));
             }
             let events = connection.receive(&buf[..n]).map_err(ClientError::Http2)?;
+            // Honestly release flow-control credit for consumed bytes (RFC 9113
+            // §6.9): the body is moved into application-owned memory here, so the
+            // connection's buffered credit can return to the peer.
+            let consumed: u32 = events
+                .iter()
+                .map(|event| match event {
+                    H2Event::Data { wire_len, .. } => *wire_len,
+                    _ => 0,
+                })
+                .sum();
+            if consumed > 0 {
+                connection
+                    .release_incoming_data(stream_id, consumed)
+                    .map_err(ClientError::Http2)?;
+                let updates = connection.take_output();
+                if !updates.is_empty() {
+                    transport
+                        .write_all(&updates)
+                        .map_err(|e| ClientError::Transport(e.to_string()))?;
+                }
+            }
             let done = Self::process_h2_response_events(
                 &events,
                 stream_id,
@@ -785,20 +833,6 @@ impl HttpClient {
                 transport
                     .flush()
                     .map_err(|e| ClientError::Transport(e.to_string()))?;
-            }
-            if false {
-                return Ok((
-                    FetchResponse {
-                        url: String::new(),
-                        status,
-                        headers,
-                        body,
-                        protocol: NegotiatedProtocol::Http2,
-                        from_cache: false,
-                    },
-                    transport,
-                    connection,
-                ));
             }
         }
         Err(ClientError::Transport(
@@ -902,7 +936,7 @@ mod tests {
         assert_eq!(second.body, b"hello-client");
 
         // Cache expiry is keyed per partition; cookie jar stored sid=xyz.
-        assert!(client.cookies.len() > 0);
+        assert!(!client.cookies.is_empty());
         drop(server);
         Ok(())
     }

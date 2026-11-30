@@ -182,12 +182,31 @@ impl QpackEncoder {
     /// # Errors
     /// Returns errors for integer overflow in encoding inputs.
     pub fn encode_section(&mut self, fields: &[crate::h3::QpackField]) -> Result<Vec<u8>, H3Error> {
+        // RFC 9204 §4.5.1: the Required Insert Count is the minimum insert count
+        // the decoder needs — zero when no dynamic entry is referenced. Encoding
+        // the full table insert count unconditionally would make sections blocking
+        // for no reason (exactly what QPACK exists to avoid).
+        let mut required = 0u64;
+        for field in fields {
+            if let Some(absolute) = self
+                .table
+                .find_exact(&field.name, &field.value)
+                .or_else(|| self.table.find_name(&field.name))
+            {
+                required = required.max(absolute.saturating_add(1));
+            }
+        }
         let base = self.table.insert_count();
-        let encoded_insert_count = encode_insert_count(base, self.table.max_entries());
+        let encoded_insert_count = encode_insert_count(required, self.table.max_entries());
         let mut out = Vec::new();
         write_prefixed_int(&mut out, 8, 0, encoded_insert_count);
-        // Delta Base sign bit: Base >= Insert Count here; delta = base - insert_count = 0.
-        write_prefixed_int(&mut out, 7, 0, 0);
+        // Delta Base sign bit: Base >= Insert Count here; delta = base - insert_count.
+        let delta = if required == 0 {
+            base
+        } else {
+            base.checked_sub(required).ok_or(H3Error::Malformed)?
+        };
+        write_prefixed_int(&mut out, 7, 0, delta);
         for field in fields {
             if let Some(absolute) = self.table.find_exact(&field.name, &field.value) {
                 // Indexed Field Line with dynamic reference: '1' T=0, 6-bit relative index.
@@ -308,11 +327,18 @@ impl QpackDecoderDyn {
                 self.table
                     .set_capacity(usize::try_from(capacity).map_err(|_| H3Error::Malformed)?);
             } else if first & 0xE0 == 0x00 {
-                // Duplicate entry '000xxxxx': 5-bit absolute index.
+                // Duplicate entry '000xxxxx' (RFC 9204 §4.3.4): the index is
+                // RELATIVE to the current insert count — absolute =
+                // insert_count - index - 1 — as Appendix B.4 demonstrates.
                 let index = read_prefixed_int(input, &mut pos, 5)?;
+                let absolute = self
+                    .table
+                    .insert_count()
+                    .checked_sub(index.saturating_add(1))
+                    .ok_or(H3Error::Malformed)?;
                 let (name, value) = self
                     .table
-                    .get_absolute(index)
+                    .get_absolute(absolute)
                     .ok_or(H3Error::Malformed)?
                     .clone();
                 self.table.insert(name, value);
@@ -375,7 +401,9 @@ impl QpackDecoderDyn {
                         value: v.clone(),
                     });
                 }
-            } else if first & 0xF0 == 0x40 || first & 0xF0 == 0x50 {
+            } else if first & 0xC0 == 0x40 {
+                // Literal field line with name reference '01NTxxxx': N bit 0x20,
+                // T bit 0x10 (1 = static), 4-bit prefixed relative index.
                 let is_static = first & 0x10 != 0;
                 let relative = read_prefixed_int(input, &mut pos, 4)?;
                 let name = if is_static {
@@ -391,6 +419,32 @@ impl QpackDecoderDyn {
                         .0
                         .clone()
                 };
+                let value = read_string(input, &mut pos)?;
+                fields.push(crate::h3::QpackField { name, value });
+            } else if first & 0xF0 == 0x10 {
+                // Indexed field line with post-base index '0001xxxx' (RFC 9204
+                // §4.5.3): absolute index = Base + post-base index.
+                let post_base = read_prefixed_int(input, &mut pos, 4)?;
+                let absolute = base.checked_add(post_base).ok_or(H3Error::Malformed)?;
+                let (n, v) = self
+                    .table
+                    .get_absolute(absolute)
+                    .ok_or(H3Error::Malformed)?;
+                fields.push(crate::h3::QpackField {
+                    name: n.clone(),
+                    value: v.clone(),
+                });
+            } else if first & 0xF0 == 0x00 {
+                // Literal field line with post-base name reference '0000Nxxx'
+                // (RFC 9204 §4.5.5): 3-bit prefixed post-base index for the name.
+                let post_base = read_prefixed_int(input, &mut pos, 3)?;
+                let absolute = base.checked_add(post_base).ok_or(H3Error::Malformed)?;
+                let name = self
+                    .table
+                    .get_absolute(absolute)
+                    .ok_or(H3Error::Malformed)?
+                    .0
+                    .clone();
                 let value = read_string(input, &mut pos)?;
                 fields.push(crate::h3::QpackField { name, value });
             } else if first & 0xE0 == 0x20 {
@@ -540,5 +594,88 @@ mod tests {
             encoder.apply_decoder_instructions(&[0x00]),
             Err(H3Error::Malformed)
         );
+    }
+
+    fn hex(input: &str) -> Vec<u8> {
+        let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+        (0..clean.len())
+            .step_by(2)
+            .map(|i| {
+                u8::from_str_radix(clean.get(i..i.saturating_add(2)).unwrap_or("00"), 16)
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rfc9204_appendix_b2_dynamic_table_exact_vector() -> Result<(), H3Error> {
+        // Exact wire bytes from RFC 9204 Appendix B.2.
+        let mut decoder = QpackDecoderDyn::new(220);
+        let encoder_stream =
+            hex("3fbd01 c00f 7777772e6578616d706c652e636f6d c10c 2f73616d706c652f70617468");
+        // Encoder instructions: capacity 220, insert :authority=www.example.com,
+        // insert :path=/sample/path.
+        let ack = decoder.apply_encoder_instructions(&encoder_stream)?;
+        assert!(!ack.is_empty(), "insert count increment must be emitted");
+        assert_eq!(decoder.table().insert_count(), 2);
+        // Exact field section from stream 4: RIC=2, Base=0, two post-base refs.
+        let section = hex("0381 10 11");
+        let fields = decoder.decode_section(&section)?;
+        assert_eq!(fields.len(), 2);
+        assert_eq!(
+            fields
+                .first()
+                .map(|f| (f.name.as_slice(), f.value.as_slice())),
+            Some((b":authority".as_slice(), b"www.example.com".as_slice()))
+        );
+        assert_eq!(
+            fields
+                .get(1)
+                .map(|f| (f.name.as_slice(), f.value.as_slice())),
+            Some((b":path".as_slice(), b"/sample/path".as_slice()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rfc9204_appendix_b4_duplicate_and_relative_indexing() -> Result<(), H3Error> {
+        // Rebuild the B.2 state, then apply B.3's literal insert and B.4's
+        // duplicate so the table matches the appendix exactly.
+        let mut decoder = QpackDecoderDyn::new(220);
+        let setup = hex("3fbd01 c00f 7777772e6578616d706c652e636f6d c10c 2f73616d706c652f70617468");
+        drop(decoder.apply_encoder_instructions(&setup)?);
+        // B.3: insert literal custom-key=custom-value.
+        let insert_literal = hex("4a637573 746f6d2d6b6579 0c637573746f6d2d76616c7565"
+            .replace(' ', "")
+            .as_str());
+        drop(decoder.apply_encoder_instructions(&insert_literal)?);
+        assert_eq!(decoder.table().insert_count(), 3);
+        // B.4: duplicate with relative index 2 → duplicates absolute 0.
+        let duplicate = hex("02");
+        drop(decoder.apply_encoder_instructions(&duplicate)?);
+        assert_eq!(decoder.table().insert_count(), 4);
+        // Exact field section from stream 8: RIC=4, Base=4, dynamic+static refs.
+        let section = hex("0500 80 c1 81");
+        let fields = decoder.decode_section(&section)?;
+        assert_eq!(fields.len(), 3);
+        assert_eq!(
+            fields
+                .first()
+                .map(|f| (f.name.as_slice(), f.value.as_slice())),
+            Some((b":authority".as_slice(), b"www.example.com".as_slice()))
+        );
+        assert_eq!(
+            fields
+                .get(1)
+                .map(|f| (f.name.as_slice(), f.value.as_slice())),
+            Some((b":path".as_slice(), b"/".as_slice()))
+        );
+        assert_eq!(
+            fields
+                .get(2)
+                .map(|f| (f.name.as_slice(), f.value.as_slice())),
+            Some((b"custom-key".as_slice(), b"custom-value".as_slice()))
+        );
+        Ok(())
     }
 }

@@ -39,7 +39,8 @@ pub struct Cookie {
     /// Whether the cookie is session-only.
     pub session: bool,
     /// Expiry time as Unix seconds (meaningful when `session` is false).
-    pub expires_unix: u64,
+    /// Expiry as signed Unix seconds — pre-1970 values mean already-expired.
+    pub expires_unix: i64,
     /// CHIPS partition key: serialized top-level site or `None` for unpartitioned.
     pub partition_key: Option<String>,
     /// Creation time for eviction ordering (Unix seconds).
@@ -132,7 +133,11 @@ pub fn parse_set_cookie(
     let mut http_only = false;
     let mut same_site = SameSite::Lax;
     let mut session = true;
-    let mut expires_unix = 0u64;
+    // RFC 6265bis §5.5: Max-Age takes precedence over Expires regardless of
+    // attribute order, so the two are tracked independently and reconciled
+    // after the loop rather than letting whichever appears last win.
+    let mut max_age_expiry: Option<i64> = None;
+    let mut expires_attr_expiry: Option<i64> = None;
     let mut partitioned = false;
 
     for attribute in parts {
@@ -166,19 +171,21 @@ pub fn parse_set_cookie(
             }
             "max-age" => {
                 if let Ok(delta) = attr_value.parse::<i64>() {
+                    session = false;
                     if delta <= 0 {
-                        session = false;
-                        expires_unix = 0; // immediately expired
+                        // Non-positive Max-Age expires the cookie immediately;
+                        // a negative delta must not wrap the epoch forward.
+                        max_age_expiry = Some(-1);
                     } else {
-                        session = false;
-                        expires_unix = now_unix.saturating_add(u64::try_from(delta).unwrap_or(0));
+                        max_age_expiry =
+                            Some(i64::try_from(now_unix).unwrap_or(0).saturating_add(delta));
                     }
                 }
             }
             "expires" => {
                 if let Some(epoch) = crate::cookie_date::parse_cookie_date(attr_value) {
                     session = false;
-                    expires_unix = epoch;
+                    expires_attr_expiry = Some(epoch);
                 }
             }
             "partitioned" => partitioned = true,
@@ -204,7 +211,7 @@ pub fn parse_set_cookie(
         http_only,
         same_site,
         session,
-        expires_unix,
+        expires_unix: max_age_expiry.or(expires_attr_expiry).unwrap_or(0),
         partition_key: if partitioned {
             Some(String::new())
         } else {
@@ -296,12 +303,15 @@ impl CookieStore {
     /// Inserts or replaces a cookie; expired cookies are removed.
     /// The CHIPS partition key is the caller-computed serialized top-level site.
     pub fn store(&mut self, mut cookie: Cookie, partition: Option<String>, now_unix: u64) {
-        if !cookie.session && cookie.expires_unix <= now_unix {
-            self.remove(&cookie, partition.as_deref());
-            return;
-        }
+        // The effective partition must be assigned BEFORE computing any removal
+        // key: an expired partitioned cookie is removed from the partition it
+        // would be stored in, not from the empty/previous key it was parsed with.
         if cookie.partition_key.is_some() {
             cookie.partition_key = partition;
+        }
+        if !cookie.session && cookie.expires_unix <= i64::try_from(now_unix).unwrap_or(0) {
+            self.remove(&cookie);
+            return;
         }
         let key = Self::key_for(&cookie);
         self.cookies.insert(key, cookie);
@@ -316,7 +326,7 @@ impl CookieStore {
         )
     }
 
-    fn remove(&mut self, cookie: &Cookie, _partition: Option<&str>) {
+    fn remove(&mut self, cookie: &Cookie) {
         let key = Self::key_for(cookie);
         self.cookies.remove(&key);
     }
@@ -338,7 +348,7 @@ impl CookieStore {
             .cookies
             .values()
             .filter(|c| {
-                let expired = !c.session && c.expires_unix <= now_unix;
+                let expired = !c.session && c.expires_unix <= i64::try_from(now_unix).unwrap_or(0);
                 if expired || c.secure && !secure_scheme {
                     return false;
                 }
@@ -403,7 +413,7 @@ impl CookieStore {
     /// Purges expired cookies. Spec: RFC 6265bis §6.1 removal semantics.
     pub fn purge_expired(&mut self, now_unix: u64) {
         self.cookies
-            .retain(|_, c| c.session || c.expires_unix > now_unix);
+            .retain(|_, c| c.session || c.expires_unix > i64::try_from(now_unix).unwrap_or(0));
     }
 
     /// Clears all cookies for one network partition key.
@@ -502,5 +512,123 @@ mod tests {
         assert!(!path_matches("/foobar", "/foo"));
         assert_eq!(default_path("/a/b/c"), "/a/b");
         assert_eq!(default_path("/a"), "/");
+    }
+
+    #[test]
+    fn expired_partitioned_cookie_is_removed_from_effective_partition() -> Result<(), CookieError> {
+        // Regression: removal used to compute the key before assigning the
+        // effective CHIPS partition, so the live cookie survived "deletion".
+        fn reqp<'a>(partition: Option<&'a str>, now: u64) -> CookieRequest<'a> {
+            CookieRequest {
+                host: "example.com",
+                path: "/",
+                secure_scheme: true,
+                same_site_for_cookies: true,
+                is_top_level_navigation: true,
+                safe_method: true,
+                partition,
+                has_storage_access: false,
+                now_unix: now,
+            }
+        }
+        let mut store = CookieStore::default();
+        let live = parse_set_cookie(
+            "sess=1; Partitioned; SameSite=None; Secure; Max-Age=10000",
+            "example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        store.store(live, Some("site-a".to_owned()), 1000);
+        assert_eq!(store.cookies_for(&reqp(Some("site-a"), 1001)).len(), 1);
+        // Overwrite with an immediately-expired version in the same partition.
+        let tombstone = parse_set_cookie(
+            "sess=gone; Partitioned; SameSite=None; Secure; Max-Age=0",
+            "example.com",
+            "/",
+            true,
+            1001,
+        )?;
+        store.store(tombstone, Some("site-a".to_owned()), 1001);
+        assert_eq!(
+            store.cookies_for(&reqp(Some("site-a"), 1002)).len(),
+            0,
+            "expired overwrite must evict the partitioned cookie"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pre_1970_expires_means_already_expired_not_session() -> Result<(), CookieError> {
+        // RFC 6265bis §5.1.1 parses 1965 dates fine; the epoch is negative, so
+        // the cookie is born expired. The unsigned-era bug made it a session cookie.
+        let cookie = parse_set_cookie(
+            "old=1; Expires=Wed, 01 Jan 1965 00:00:00 GMT",
+            "example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        assert!(
+            !cookie.session,
+            "parsed Expires must clear the session flag"
+        );
+        assert!(cookie.expires_unix < 0, "pre-1970 epoch must be negative");
+        let mut store = CookieStore::default();
+        store.store(cookie, None, 1000);
+        fn req(now: u64) -> CookieRequest<'static> {
+            CookieRequest {
+                host: "example.com",
+                path: "/",
+                secure_scheme: true,
+                same_site_for_cookies: true,
+                is_top_level_navigation: true,
+                safe_method: true,
+                partition: None,
+                has_storage_access: false,
+                now_unix: now,
+            }
+        }
+        assert_eq!(
+            store.cookies_for(&req(1001)).len(),
+            0,
+            "already-expired cookie must never be sent"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn max_age_precedence_is_order_independent() -> Result<(), CookieError> {
+        // Max-Age beats Expires in EITHER order (RFC 6265bis §5.5). A zero
+        // Max-Age must expire the cookie even when a far-future Expires follows
+        // or precedes it.
+        let future = "Expires=Sun, 06 Nov 2094 08:49:37 GMT";
+        let a = parse_set_cookie(
+            &format!("k=1; Max-Age=0; {future}"),
+            "example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        let b = parse_set_cookie(
+            &format!("k=1; {future}; Max-Age=0"),
+            "example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        assert_eq!(a.expires_unix, -1, "Max-Age=0 wins when it comes first");
+        assert_eq!(b.expires_unix, -1, "Max-Age=0 wins when it comes last");
+        // Positive Max-Age likewise overrides a past Expires in either order.
+        let past = "Expires=Wed, 01 Jan 2020 00:00:00 GMT";
+        let c = parse_set_cookie(
+            &format!("k=1; {past}; Max-Age=5000"),
+            "example.com",
+            "/",
+            true,
+            1000,
+        )?;
+        assert_eq!(c.expires_unix, 6000);
+        Ok(())
     }
 }

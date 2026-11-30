@@ -604,12 +604,147 @@ pub struct CspSourceList {
     pub unsafe_eval: bool,
     /// Scheme sources like `https:`.
     pub schemes: HashSet<String>,
-    /// Host sources like `example.com` or `*.example.com`.
-    pub hosts: HashSet<String>,
+    /// Structured host sources preserving wildcard/port/path identity.
+    /// (The previous flat-string form silently discarded `*.` wildcards,
+    /// inverting exact/wildcard semantics.)
+    pub hosts: Vec<CspHostSource>,
     /// Nonce sources `'nonce-...'`.
     pub nonces: HashSet<String>,
     /// Hash sources `'sha256-...'` etc.
     pub hashes: HashSet<String>,
+}
+
+/// One structured host-source: `[scheme://]host[:port][/path]` with wildcard
+/// identity preserved. Spec: CSP3 §4.2 host-source grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CspHostSource {
+    /// Optional explicit scheme (lowercase), e.g. `https` in `https://example.com`.
+    pub scheme: Option<String>,
+    /// Host without any `*.` wildcard prefix, lowercase.
+    pub host: String,
+    /// Whether the host part began with `*.`.
+    pub wildcard: bool,
+    /// Whether the host part is exactly `*` (matches any host).
+    pub any_host: bool,
+    /// Optional explicit port; `None` means unspecified (default-port matching).
+    pub port: Option<u16>,
+    /// Whether the port part was the wildcard `*`.
+    pub any_port: bool,
+    /// Path part (empty when unspecified, which matches everything).
+    pub path: String,
+}
+
+/// CSP3 §6.7.2.9 scheme-part matching: asymmetric with secure-upgrade tolerance —
+/// `http` matches `https`, `ws` matches `wss`/`http`/`https`, `wss` matches `https`.
+#[must_use]
+pub fn csp_scheme_matches(source_scheme: &str, url_scheme: &str) -> bool {
+    let a = source_scheme.to_ascii_lowercase();
+    let b = url_scheme.to_ascii_lowercase();
+    a == b
+        || (a == "http" && b == "https")
+        || (a == "ws" && matches!(b.as_str(), "wss" | "http" | "https"))
+        || (a == "wss" && b == "https")
+}
+
+/// CSP3 §6.7.2.10 host-part matching. `*.example.com` matches subdomains at any
+/// depth but NOT the bare apex (the suffix includes the leading dot).
+#[must_use]
+pub fn csp_host_matches(pattern: &CspHostSource, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if pattern.any_host {
+        return true;
+    }
+    if pattern.wildcard {
+        let remaining = format!(".{}", pattern.host);
+        return host.ends_with(&remaining);
+    }
+    pattern.host.eq_ignore_ascii_case(&host)
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        _ => None,
+    }
+}
+
+/// CSP3 §6.7.2.11 port-part matching: explicit ports compare numerically with
+/// default-port normalization when the URL omits its port; unspecified source
+/// ports match only URLs on default/implicit ports.
+#[must_use]
+pub fn csp_port_matches(source: &CspHostSource, url_scheme: &str, url_port: Option<u16>) -> bool {
+    if source.any_port {
+        return true;
+    }
+    match source.port {
+        Some(port) => {
+            let effective = url_port.or_else(|| default_port(url_scheme));
+            effective == Some(port)
+        }
+        None => {
+            // Unspecified source port matches only URLs at their scheme default
+            // (including implicitly-defaulted ones).
+            url_port.is_none() || url_port == default_port(url_scheme)
+        }
+    }
+}
+
+/// CSP3 §6.7.2.12 path-part matching: percent-decoded segment comparison; a
+/// trailing-slash source path is a prefix match, otherwise exact segment count.
+#[must_use]
+pub fn csp_path_matches(source_path: &str, url_path: &str) -> bool {
+    if source_path.is_empty() {
+        return true;
+    }
+    if source_path == "/" && url_path.is_empty() {
+        return true;
+    }
+    let exact = !source_path.ends_with('/');
+    let mut pieces_a: Vec<&str> = source_path.split('/').collect();
+    let pieces_b: Vec<&str> = url_path.split('/').collect();
+    if pieces_a.len() > pieces_b.len() {
+        return false;
+    }
+    if exact && pieces_a.len() != pieces_b.len() {
+        return false;
+    }
+    if !exact {
+        // Trailing slash makes the final piece the empty string; drop it.
+        pieces_a.pop();
+    }
+    fn percent_decode(piece: &str) -> Vec<u8> {
+        let bytes = piece.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes.get(i) == Some(&b'%') && i.saturating_add(2) < bytes.len() {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (
+                    bytes.get(i + 1).copied().and_then(hex),
+                    bytes.get(i + 2).copied().and_then(hex),
+                ) {
+                    out.push(hi.saturating_mul(16).saturating_add(lo));
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes.get(i).copied().unwrap_or_default());
+            i += 1;
+        }
+        out
+    }
+    pieces_a
+        .iter()
+        .zip(pieces_b.iter())
+        .all(|(a, b)| percent_decode(a) == percent_decode(b))
 }
 
 /// Parses one directive value into a source list.
@@ -632,17 +767,50 @@ pub fn parse_csp_source_list(value: &str) -> CspSourceList {
                     list.nonces.insert(nonce.to_owned());
                 } else if token.starts_with("'sha") && token.ends_with('\'') {
                     list.hashes.insert(token.trim_matches('\'').to_owned());
-                } else if lower.ends_with(':') && !lower.contains('/') {
+                } else if lower.ends_with(':') && !lower.contains('/') && !lower.contains('.') {
                     list.schemes.insert(lower.trim_end_matches(':').to_owned());
                 } else {
-                    // host-source grammar: [scheme://]host[:port][/path]
-                    let without_scheme = lower
-                        .split("://")
-                        .nth(1)
-                        .map_or_else(|| lower.clone(), ToOwned::to_owned);
-                    let host = without_scheme.split('/').next().unwrap_or_default();
-                    let host = host.split(':').next().unwrap_or_default();
-                    list.hosts.insert(host.trim_start_matches("*.").to_owned());
+                    // host-source grammar: [scheme-part "://"] host-part [":" port-part] [path-part]
+                    let (scheme, rest) = match lower.split_once("://") {
+                        Some((sch, remainder)) => (Some(sch.to_owned()), remainder.to_owned()),
+                        None => (None, lower.clone()),
+                    };
+                    let (hostport, path) = match rest.split_once('/') {
+                        Some((hp, p)) => (hp.to_owned(), format!("/{p}")),
+                        None => (rest.clone(), String::new()),
+                    };
+                    let (hostpart, portpart) = match hostport.rsplit_once(':') {
+                        Some((h, pp))
+                            if !h.contains(']')
+                                || pp.chars().all(|c| c.is_ascii_digit() || c == '*') =>
+                        {
+                            (h.to_owned(), Some(pp.to_owned()))
+                        }
+                        _ => (hostport.clone(), None),
+                    };
+                    let any_host = hostpart == "*";
+                    let wildcard = hostpart.starts_with("*.");
+                    let host = if wildcard {
+                        hostpart.trim_start_matches("*.").to_owned()
+                    } else if any_host {
+                        String::new()
+                    } else {
+                        hostpart.clone()
+                    };
+                    let (port, any_port) = match portpart.as_deref() {
+                        Some("*") => (None, true),
+                        Some(digits) => (digits.parse::<u16>().ok(), false),
+                        None => (None, false),
+                    };
+                    list.hosts.push(CspHostSource {
+                        scheme,
+                        host,
+                        wildcard,
+                        any_host,
+                        port,
+                        any_port,
+                        path,
+                    });
                 }
             }
         }
@@ -690,14 +858,15 @@ pub fn parse_csp(header: &str) -> ContentSecurityPolicy {
 
 /// Whether a URL is allowed by a source list for a protected resource.
 ///
-/// Spec: CSP3 §6.6.2.6 — does url match source list (simplified to scheme/host
-/// matching, `'self'`, and wildcard hosts; paths/nonce matching handled by callers
-/// for element-specific checks).
+/// Spec: CSP3 §6.7.2.8 — does url match source list. Scheme matching follows
+/// §6.7.2.9 (secure upgrades tolerated), host §6.7.2.10 (wildcards exclude the
+/// apex), port §6.7.2.11, path §6.7.2.12 (percent-decoded segments).
 #[must_use]
 pub fn csp_source_allows(
     list: &CspSourceList,
     origin: &SecurityOrigin,
     target: &SecurityOrigin,
+    target_path: &str,
 ) -> bool {
     if list.none {
         return false;
@@ -705,18 +874,23 @@ pub fn csp_source_allows(
     if list.self_ && origin.same_origin(target) {
         return true;
     }
-    if list.schemes.contains(&target.scheme) {
-        return true;
-    }
-    if list.hosts.contains(&target.host)
-        || list
-            .hosts
-            .iter()
-            .any(|h| target.host.ends_with(&format!(".{h}")))
+    if list
+        .schemes
+        .iter()
+        .any(|scheme| csp_scheme_matches(scheme, &target.scheme))
     {
         return true;
     }
-    false
+    list.hosts.iter().any(|source| {
+        let scheme_ok = source
+            .scheme
+            .as_deref()
+            .is_none_or(|scheme| csp_scheme_matches(scheme, &target.scheme));
+        scheme_ok
+            && csp_host_matches(source, &target.host)
+            && csp_port_matches(source, &target.scheme, target.port)
+            && csp_path_matches(&source.path, target_path)
+    })
 }
 
 /// Effective directive resolution with `default-src` fallback.
@@ -870,12 +1044,12 @@ mod tests {
         let script = csp_directive_for(&policy, "script-src")
             .cloned()
             .unwrap_or_default();
-        assert!(csp_source_allows(&script, &protected, &target));
+        assert!(csp_source_allows(&script, &protected, &target, "/"));
         let img = csp_directive_for(&policy, "img-src")
             .cloned()
             .unwrap_or_default();
-        assert!(csp_source_allows(&img, &protected, &protected));
-        assert!(!csp_source_allows(&img, &protected, &target));
+        assert!(csp_source_allows(&img, &protected, &protected, "/"));
+        assert!(!csp_source_allows(&img, &protected, &target, "/"));
     }
 
     #[test]
@@ -917,5 +1091,112 @@ mod tests {
         assert!(orb_blocks(Some("application/json"), true, b"{}", true));
         assert!(orb_blocks(None, false, b"  {\"a\":1}", true));
         assert!(!orb_blocks(Some("image/png"), false, b"\x89PNG", true));
+    }
+
+    #[test]
+    fn csp_wildcard_and_exact_host_semantics() {
+        // CSP3 §6.7.2.10: *.example.com matches subdomains at any depth but NOT
+        // the bare apex — the wildcard suffix includes the leading dot.
+        let list = parse_csp_source_list("*.example.com");
+        let apex = SecurityOrigin::new("https", "example.com", None);
+        let sub = SecurityOrigin::new("https", "www.example.com", None);
+        let deep = SecurityOrigin::new("https", "a.b.example.com", None);
+        let evil = SecurityOrigin::new("https", "notexample.com", None);
+        let protected = SecurityOrigin::new("https", "app.example.com", None);
+        assert!(
+            !csp_source_allows(&list, &protected, &apex, "/"),
+            "wildcard must not match apex"
+        );
+        assert!(csp_source_allows(&list, &protected, &sub, "/"));
+        assert!(
+            csp_source_allows(&list, &protected, &deep, "/"),
+            "nested subdomains match"
+        );
+        assert!(
+            !csp_source_allows(&list, &protected, &evil, "/"),
+            "dot boundary prevents suffix attacks"
+        );
+
+        // Exact hosts match exactly — no implicit subdomain amplification.
+        let exact = parse_csp_source_list("example.com");
+        assert!(csp_source_allows(&exact, &protected, &apex, "/"));
+        assert!(
+            !csp_source_allows(&exact, &protected, &sub, "/"),
+            "exact host must not subdomain-match"
+        );
+
+        // Case-insensitive per spec.
+        let upper_list = parse_csp_source_list("EXAMPLE.com");
+        assert!(csp_source_allows(&upper_list, &protected, &apex, "/"));
+    }
+
+    #[test]
+    fn csp_scheme_port_path_matching() {
+        let protected = SecurityOrigin::new("https", "app.example.com", None);
+        // CSP3 §6.7.2.9: http source matches https URL (secure upgrade) but NOT reverse.
+        let http_src = parse_csp_source_list("http://example.com");
+        let https_target = SecurityOrigin::new("https", "example.com", None);
+        let http_target = SecurityOrigin::new("http", "example.com", None);
+        assert!(csp_source_allows(&http_src, &protected, &https_target, "/"));
+        assert!(csp_source_allows(&http_src, &protected, &http_target, "/"));
+        let https_src = parse_csp_source_list("https://example.com");
+        assert!(
+            !csp_source_allows(&https_src, &protected, &http_target, "/"),
+            "downgrade must not match"
+        );
+        assert!(csp_source_allows(
+            &https_src,
+            &protected,
+            &https_target,
+            "/"
+        ));
+
+        // Port matching: explicit source port requires the same effective port.
+        let ported = parse_csp_source_list("example.com:8443");
+        let on8443 = SecurityOrigin::new("https", "example.com", Some(8443));
+        let on443 = SecurityOrigin::new("https", "example.com", None);
+        assert!(csp_source_allows(&ported, &protected, &on8443, "/"));
+        assert!(!csp_source_allows(&ported, &protected, &on443, "/"));
+        // Unspecified source port matches default-port URLs only.
+        let unported = parse_csp_source_list("example.com");
+        assert!(csp_source_allows(&unported, &protected, &on443, "/"));
+        assert!(!csp_source_allows(&unported, &protected, &on8443, "/"));
+
+        // Path matching (CSP3 §6.7.2.12): trailing slash = prefix; exact otherwise.
+        let dir = parse_csp_source_list("example.com/scripts/");
+        assert!(csp_source_allows(
+            &dir,
+            &protected,
+            &on443,
+            "/scripts/app.js"
+        ));
+        assert!(!csp_source_allows(
+            &dir,
+            &protected,
+            &on443,
+            "/other/app.js"
+        ));
+        let file = parse_csp_source_list("example.com/exact.js");
+        assert!(csp_source_allows(&file, &protected, &on443, "/exact.js"));
+        assert!(!csp_source_allows(
+            &file,
+            &protected,
+            &on443,
+            "/exact.js/evil"
+        ));
+        // Percent-encoded segments compare after decoding.
+        let encoded = parse_csp_source_list("example.com/a%20b/");
+        assert!(csp_source_allows(
+            &encoded,
+            &protected,
+            &on443,
+            "/a%20b/file.js"
+        ));
+        assert!(csp_source_allows(
+            &encoded,
+            &protected,
+            &on443,
+            "/a b/file.js"
+        ));
     }
 }

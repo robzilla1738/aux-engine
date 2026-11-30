@@ -5,7 +5,7 @@
 ///
 /// Spec: RFC 6265bis-13 §5.1.1 (cookie-date parse algorithm).
 #[must_use]
-pub fn parse_cookie_date(input: &str) -> Option<u64> {
+pub fn parse_cookie_date(input: &str) -> Option<i64> {
     let tokens = split_cookie_date_tokens(input);
     let mut hour: Option<u64> = None;
     let mut minute: Option<u64> = None;
@@ -16,33 +16,33 @@ pub fn parse_cookie_date(input: &str) -> Option<u64> {
 
     for token in &tokens {
         // time production: hh:mm:ss
-        if hour.is_none() {
-            if let Some((h, m, s)) = parse_time_production(token) {
-                hour = Some(h);
-                minute = Some(m);
-                second = Some(s);
-                continue;
-            }
+        if hour.is_none()
+            && let Some((h, m, s)) = parse_time_production(token)
+        {
+            hour = Some(h);
+            minute = Some(m);
+            second = Some(s);
+            continue;
         }
         // day-of-month production: 1-2 digits
-        if day.is_none() {
-            if let Some(d) = parse_digits(token, 1, 2) {
-                day = Some(u32::try_from(d).ok()?);
-                continue;
-            }
+        if day.is_none()
+            && let Some(d) = parse_digits(token, 1, 2)
+        {
+            day = Some(u32::try_from(d).ok()?);
+            continue;
         }
         // month production: first three letters
-        if month.is_none() {
-            if let Some(m) = parse_month_production(token) {
-                month = Some(m);
-                continue;
-            }
+        if month.is_none()
+            && let Some(m) = parse_month_production(token)
+        {
+            month = Some(m);
+            continue;
         }
         // year production: 2-4 digits
-        if year.is_none() {
-            if let Some(y) = parse_digits(token, 2, 4) {
-                year = Some(i64::try_from(y).ok()?);
-            }
+        if year.is_none()
+            && let Some(y) = parse_digits(token, 2, 4)
+        {
+            year = Some(i64::try_from(y).ok()?);
         }
     }
 
@@ -71,8 +71,13 @@ pub fn parse_cookie_date(input: &str) -> Option<u64> {
     }
 
     let days = days_from_civil(year, month, day);
-    u64::try_from(days.checked_mul(86_400)?)
-        .ok()?
+    // Signed arithmetic: dates before 1970 yield negative epoch seconds, which
+    // correctly means "already expired" — an unsigned representation cannot
+    // express them and silently turned such cookies into session cookies.
+    let hour = i64::try_from(hour).ok()?;
+    let minute = i64::try_from(minute).ok()?;
+    let second = i64::try_from(second).ok()?;
+    days.checked_mul(86_400)?
         .checked_add(
             hour.checked_mul(3600)?
                 .checked_add(minute.checked_mul(60)?)?,

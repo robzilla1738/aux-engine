@@ -95,27 +95,39 @@ pub fn serialize_capsule(capsule_type: u64, payload: &[u8]) -> Vec<u8> {
 pub fn parse_capsules(input: &[u8]) -> Result<(Vec<Capsule>, usize), H3Error> {
     let mut capsules = Vec::new();
     let mut pos = 0usize;
-    loop {
-        let Ok((ctype, tlen)) = read_varint(input.get(pos..).unwrap_or_default()) else {
-            break;
-        };
-        let after_type = pos.saturating_add(tlen);
-        let Ok((len, llen)) = read_varint(input.get(after_type..).unwrap_or_default()) else {
-            break;
-        };
-        let len = usize::try_from(len).map_err(|_| H3Error::Malformed)?;
-        let start = after_type.saturating_add(llen);
-        let end = start.checked_add(len).ok_or(H3Error::Malformed)?;
-        if input.len() < end {
-            break;
-        }
-        capsules.push(Capsule {
-            capsule_type: ctype,
-            payload: input.get(start..end).unwrap_or_default().to_vec(),
-        });
-        pos = end;
+    while let Some((capsule, next)) = next_capsule(input, pos)? {
+        capsules.push(capsule);
+        pos = next;
     }
     Ok((capsules, pos))
+}
+
+/// Reads one capsule starting at `pos`, returning it and the position after it.
+/// Returns `Ok(None)` when the remaining bytes end mid-capsule.
+///
+/// # Errors
+/// Returns malformed errors for bad varints or overflowing lengths.
+fn next_capsule(input: &[u8], pos: usize) -> Result<Option<(Capsule, usize)>, H3Error> {
+    let Ok((ctype, tlen)) = read_varint(input.get(pos..).unwrap_or_default()) else {
+        return Ok(None);
+    };
+    let after_type = pos.saturating_add(tlen);
+    let Ok((len, llen)) = read_varint(input.get(after_type..).unwrap_or_default()) else {
+        return Ok(None);
+    };
+    let len = usize::try_from(len).map_err(|_| H3Error::Malformed)?;
+    let start = after_type.saturating_add(llen);
+    let end = start.checked_add(len).ok_or(H3Error::Malformed)?;
+    if input.len() < end {
+        return Ok(None);
+    }
+    Ok(Some((
+        Capsule {
+            capsule_type: ctype,
+            payload: input.get(start..end).unwrap_or_default().to_vec(),
+        },
+        end,
+    )))
 }
 
 /// Builds the CLOSE_WEBTRANSPORT_SESSION capsule payload (code u32 + UTF-8 reason).

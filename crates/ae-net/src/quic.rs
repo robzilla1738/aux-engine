@@ -347,10 +347,10 @@ impl LoopbackPair {
             {
                 self.client.connection.handle_timeout(tick);
             }
-            if let Some(server) = self.server.as_mut() {
-                if server.connection.poll_timeout().is_some_and(|t| t <= tick) {
-                    server.connection.handle_timeout(tick);
-                }
+            if let Some(server) = self.server.as_mut()
+                && server.connection.poll_timeout().is_some_and(|t| t <= tick)
+            {
+                server.connection.handle_timeout(tick);
             }
             for (_dest, payload) in self.client.take_transmits(tick) {
                 progress = true;
@@ -377,10 +377,10 @@ impl LoopbackPair {
             if let Some(t) = self.client.connection.poll_timeout() {
                 wakeups.push(t);
             }
-            if let Some(server) = self.server.as_mut() {
-                if let Some(t) = server.connection.poll_timeout() {
-                    wakeups.push(t);
-                }
+            if let Some(server) = self.server.as_mut()
+                && let Some(t) = server.connection.poll_timeout()
+            {
+                wakeups.push(t);
             }
             if progress {
                 quiet_rounds = 0;
@@ -576,10 +576,10 @@ mod tests {
             ) {
                 client_connected = true;
             }
-            if let Some(server) = pair.server.as_mut() {
-                if matches!(server.next_event(), Some(quinn_proto::Event::Connected)) {
-                    server_connected = true;
-                }
+            if let Some(server) = pair.server.as_mut()
+                && matches!(server.next_event(), Some(quinn_proto::Event::Connected))
+            {
+                server_connected = true;
             }
         }
         assert!(

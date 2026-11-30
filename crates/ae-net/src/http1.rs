@@ -345,7 +345,7 @@ pub fn parse_response_head_limited(
     let rest = status_line
         .get(first_space.saturating_add(1)..)
         .ok_or(Http1Error::InvalidStartLine)?;
-    if rest.len() < 5 {
+    if rest.len() < 4 {
         return Err(Http1Error::InvalidStartLine);
     }
     let status_bytes = rest.get(..3).ok_or(Http1Error::InvalidStartLine)?;
@@ -1239,5 +1239,30 @@ mod tests {
             .join()
             .map_err(|_| io::Error::other("HTTP/1.1 loopback server panicked"))??;
         Ok(())
+    }
+
+    #[test]
+    fn empty_reason_phrase_is_legal_rfc9112() {
+        // RFC 9112 §4: status-line = HTTP-version SP status-code SP [ reason-phrase ]
+        // A completely empty reason phrase after the mandatory SP is valid.
+        let parsed = parse_response_head(b"HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(
+            parsed
+                .ok()
+                .flatten()
+                .map(|(head, _)| (head.status, head.reason)),
+            Some((200, String::new())),
+            "empty reason phrase must parse"
+        );
+    }
+
+    #[test]
+    fn reason_phrase_still_validates_control_characters() {
+        // Adversarial: a reason containing raw control bytes must remain rejected.
+        assert!(parse_response_head(b"HTTP/1.1 200 bad\x01reason\r\n\r\n\r\n").is_err());
+        // Missing the SP before the reason position entirely stays rejected.
+        assert!(parse_response_head(b"HTTP/1.1 200\r\n\r\n\r\n").is_err());
+        // Truncated digit run stays rejected.
+        assert!(parse_response_head(b"HTTP/1.1 20 \r\n\r\n\r\n").is_err());
     }
 }

@@ -187,8 +187,9 @@ fn serve_h2_once<S: Read + Write>(
             if let H2Event::Headers {
                 stream_id, fields, ..
             } = event
+                && fields.iter().any(|f| f.name == b":method")
             {
-                if fields.iter().any(|f| f.name == b":method") {
+                {
                     responded = true;
                     let body = b"tls-body".to_vec();
                     h2.send_headers(

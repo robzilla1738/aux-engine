@@ -41,6 +41,10 @@ pub enum ProxyError {
     SocksFailure(u8),
     /// Truncated or malformed proxy response.
     MalformedResponse,
+    /// Hostname or credential exceeds the 255-octet wire limit or is empty.
+    /// RFC 1928/1929 length fields are one octet; silently truncating
+    /// security-relevant input is never acceptable.
+    InputTooLong,
 }
 
 impl fmt::Display for ProxyError {
@@ -105,7 +109,8 @@ pub fn connect_request(
         "CONNECT {authority_host}:{authority_port} HTTP/1.1\r\nHost: {authority_host}:{authority_port}\r\n"
     );
     for (name, value) in extra_headers {
-        out.push_str(&format!("{name}: {value}\r\n"));
+        use std::fmt::Write as _;
+        let _ = write!(out, "{name}: {value}\r\n");
     }
     out.push_str("\r\n");
     out.into_bytes()
@@ -146,18 +151,32 @@ pub fn socks5_method_selected(response: &[u8]) -> Result<u8, ProxyError> {
 }
 
 /// RFC 1929 username/password subnegotiation request.
-#[must_use]
-pub fn socks5_userpass_auth(username: &str, password: &str) -> Vec<u8> {
-    let mut out = vec![0x01, u8::try_from(username.len().min(255)).unwrap_or(0)];
-    out.extend_from_slice(&username.as_bytes()[..username.len().min(255)]);
-    out.push(u8::try_from(password.len().min(255)).unwrap_or(0));
-    out.extend_from_slice(&password.as_bytes()[..password.len().min(255)]);
-    out
+///
+/// # Errors
+/// Returns [`ProxyError::InputTooLong`] when either credential is empty or
+/// exceeds 255 octets — the one-octet ULEN/PLEN fields cannot represent it,
+/// and truncating credentials would silently authenticate as the wrong identity.
+pub fn socks5_userpass_auth(username: &str, password: &str) -> Result<Vec<u8>, ProxyError> {
+    if username.is_empty() || username.len() > 255 || password.is_empty() || password.len() > 255 {
+        return Err(ProxyError::InputTooLong);
+    }
+    let mut out = vec![
+        0x01,
+        u8::try_from(username.len()).map_err(|_| ProxyError::InputTooLong)?,
+    ];
+    out.extend_from_slice(username.as_bytes());
+    out.push(u8::try_from(password.len()).map_err(|_| ProxyError::InputTooLong)?);
+    out.extend_from_slice(password.as_bytes());
+    Ok(out)
 }
 
 /// CONNECT request for a domain or IP target. Spec: RFC 1928 §5.
-#[must_use]
-pub fn socks5_connect_request(host: &str, port: u16) -> Vec<u8> {
+///
+/// # Errors
+/// Returns [`ProxyError::InputTooLong`] when the hostname is empty or exceeds
+/// 255 octets — truncating it would silently connect to a different host,
+/// which is a security-relevant mutation.
+pub fn socks5_connect_request(host: &str, port: u16) -> Result<Vec<u8>, ProxyError> {
     let mut out = vec![0x05, 0x01, 0x00];
     if let Ok(ipv4) = host.parse::<std::net::Ipv4Addr>() {
         out.push(0x01);
@@ -166,12 +185,15 @@ pub fn socks5_connect_request(host: &str, port: u16) -> Vec<u8> {
         out.push(0x04);
         out.extend_from_slice(&ipv6.octets());
     } else {
+        if host.is_empty() || host.len() > 255 {
+            return Err(ProxyError::InputTooLong);
+        }
         out.push(0x03);
-        out.push(u8::try_from(host.len().min(255)).unwrap_or(0));
-        out.extend_from_slice(&host.as_bytes()[..host.len().min(255)]);
+        out.push(u8::try_from(host.len()).map_err(|_| ProxyError::InputTooLong)?);
+        out.extend_from_slice(host.as_bytes());
     }
     out.extend_from_slice(&port.to_be_bytes());
-    out
+    Ok(out)
 }
 
 /// Validates the CONNECT reply. Spec: RFC 1928 §6 reply codes.
@@ -222,7 +244,7 @@ mod tests {
             socks5_method_selected(&[0x05, 0xFF]),
             Err(ProxyError::SocksFailure(0xFF))
         ));
-        let req = socks5_connect_request("example.com", 443);
+        let req = socks5_connect_request("example.com", 443).unwrap_or_default();
         assert_eq!(req.first(), Some(&0x05));
         assert_eq!(req.get(3), Some(&0x03)); // domain form
         assert_eq!(req.last(), Some(&0xBB)); // 443 low byte
@@ -245,5 +267,38 @@ mod tests {
         assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
         assert!(text.contains("Proxy-Authorization: Basic x\r\n"));
         assert!(text.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn socks5_over_limit_inputs_error_instead_of_truncating() {
+        // RFC 1928/1929 use one-octet length fields: 256-octet inputs cannot be
+        // represented. Silently truncating them would target the wrong host or
+        // authenticate with the wrong credentials — both must be hard errors.
+        let long_host = "a".repeat(256) + ".example.com";
+        assert_eq!(
+            socks5_connect_request(&long_host, 443).map(|_| ()),
+            Err(ProxyError::InputTooLong)
+        );
+        assert_eq!(
+            socks5_connect_request("", 443).map(|_| ()),
+            Err(ProxyError::InputTooLong)
+        );
+        let long_user = "u".repeat(256);
+        assert_eq!(
+            socks5_userpass_auth(&long_user, "pw").map(|_| ()),
+            Err(ProxyError::InputTooLong)
+        );
+        assert_eq!(
+            socks5_userpass_auth("user", &"p".repeat(300)).map(|_| ()),
+            Err(ProxyError::InputTooLong)
+        );
+        assert_eq!(
+            socks5_userpass_auth("", "pw").map(|_| ()),
+            Err(ProxyError::InputTooLong)
+        );
+        // Boundary: exactly 255 octets remains legal.
+        let max_host = "h".repeat(255);
+        assert!(socks5_connect_request(&max_host, 443).is_ok());
+        assert!(socks5_userpass_auth(&"u".repeat(255), "pw").is_ok());
     }
 }

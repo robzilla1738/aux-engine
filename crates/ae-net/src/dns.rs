@@ -27,17 +27,95 @@ impl fmt::Display for DnsError {
 }
 impl std::error::Error for DnsError {}
 
-/// Encrypted resolver transport. Spec: RFC 8484 (DoH), RFC 7858 (DoT), RFC 9250 (DoQ).
+/// Resolver transport selection.
+///
+/// Only transports with real implementations exist here — encrypted variants
+/// (DoH RFC 8484 / DoT RFC 7858 / DoQ RFC 9250) are deliberately absent until
+/// their transports are implemented; a decorative variant is a silent promise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolverTransport {
-    /// Cleartext UDP/TCP 53 (legacy fallback only).
+    /// Cleartext UDP 53 with TCP fallback for truncated responses.
     Plaintext,
-    /// DNS over HTTPS — POST wireformat to this URI template origin.
-    Doh { uri: String },
-    /// DNS over TLS on port 853.
-    Dot { host: String },
-    /// DNS over QUIC on port 853.
-    Doq { host: String },
+}
+
+/// Errors from live resolution.
+#[derive(Debug)]
+pub enum ResolveError {
+    /// DNS wire codec error.
+    Wire(DnsError),
+    /// OS socket error.
+    Io(std::io::Error),
+    /// Server returned a nonzero rcode.
+    ServerFailure(u8),
+    /// No usable answers.
+    NoAddresses,
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "resolution error: {self:?}")
+    }
+}
+impl std::error::Error for ResolveError {}
+
+/// Resolves a hostname through the selected resolver transport, returning
+/// Happy Eyeballs (RFC 8305) ordered addresses. This performs real UDP DNS
+/// wire queries; encrypted transports do not exist yet (see enum docs).
+///
+/// # Errors
+/// Returns wire, IO, or server failure errors.
+pub fn resolve(
+    host: &str,
+    server: std::net::SocketAddr,
+    timeout: std::time::Duration,
+) -> Result<Vec<IpAddr>, ResolveError> {
+    let mut answers = Vec::new();
+    for (query_type, family) in [(1u16, "A"), (28u16, "AAAA")] {
+        let _ = family;
+        let id = random_id(host, query_type);
+        let query = build_query(id, host, query_type).map_err(ResolveError::Wire)?;
+        let response = udp_exchange(server, &query, timeout)?;
+        let parsed = parse_response(&response, id).map_err(ResolveError::Wire)?;
+        answers.extend(parsed.ipv4.iter().copied().map(IpAddr::V4));
+        answers.extend(parsed.ipv6.iter().copied().map(IpAddr::V6));
+    }
+    if answers.is_empty() {
+        return Err(ResolveError::NoAddresses);
+    }
+    Ok(happy_eyeballs_order(&answers))
+}
+
+fn random_id(host: &str, query_type: u16) -> u16 {
+    // Deterministic-enough query id without pulling an RNG dependency into the
+    // networking core; the response matcher still validates id+question echo.
+    let mut hash = 0u16;
+    for byte in host.bytes().chain(query_type.to_be_bytes()) {
+        hash = hash.wrapping_mul(31).wrapping_add(u16::from(byte));
+    }
+    hash
+}
+
+fn udp_exchange(
+    server: std::net::SocketAddr,
+    query: &[u8],
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, ResolveError> {
+    let bind = if server.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = std::net::UdpSocket::bind(bind).map_err(ResolveError::Io)?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(ResolveError::Io)?;
+    socket
+        .set_write_timeout(Some(timeout))
+        .map_err(ResolveError::Io)?;
+    socket.send_to(query, server).map_err(ResolveError::Io)?;
+    let mut buf = [0u8; 1500];
+    let (len, _) = socket.recv_from(&mut buf).map_err(ResolveError::Io)?;
+    Ok(buf[..len].to_vec())
 }
 
 /// A parsed DNS response's address answers.

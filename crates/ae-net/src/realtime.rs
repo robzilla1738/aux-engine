@@ -100,10 +100,7 @@ impl WsDecoder {
     pub fn push(&mut self, input: &[u8]) -> Result<Vec<WsFrame>, WsError> {
         self.buffer.extend_from_slice(input);
         let mut frames = Vec::new();
-        loop {
-            let Some(frame_len) = self.complete_frame_len()? else {
-                break;
-            };
+        while let Some(frame_len) = self.complete_frame_len()? {
             let bytes: Vec<u8> = self.buffer.drain(..frame_len).collect();
             frames.push(parse_frame(&bytes)?);
         }
@@ -142,12 +139,25 @@ impl WsDecoder {
             }
             len => len,
         };
+        validate_ws_length(len7, payload_len)?;
         if payload_len > WS_MAX_PAYLOAD {
             return Err(WsError::TooLarge);
         }
         let total =
             header.saturating_add(usize::try_from(payload_len).map_err(|_| WsError::TooLarge)?);
         Ok((self.buffer.len() >= total).then_some(total))
+    }
+}
+
+/// RFC 6455 §5.2 length validation: extended lengths must be minimal encodings
+/// ("the minimal number of bytes MUST be used"), and 64-bit lengths must have
+/// the most significant bit zero.
+fn validate_ws_length(len7: u64, payload_len: u64) -> Result<(), WsError> {
+    match len7 {
+        126 if payload_len < 126 => Err(WsError::Protocol),
+        127 if payload_len >= (1u64 << 63) => Err(WsError::Protocol),
+        127 if payload_len < 65_536 => Err(WsError::Protocol),
+        _ => Ok(()),
     }
 }
 
@@ -189,6 +199,7 @@ fn parse_frame(bytes: &[u8]) -> Result<WsFrame, WsError> {
         }
         len => len,
     };
+    validate_ws_length(len7, payload_len)?;
     let is_control = matches!(opcode, WsOpcode::Close | WsOpcode::Ping | WsOpcode::Pong);
     if is_control && (!fin || payload_len > 125) {
         return Err(WsError::InvalidControl);
@@ -302,6 +313,16 @@ impl SseParser {
             .iter()
             .position(|b| matches!(b, b'\n' | b'\r'))
         {
+            // HTML §9.2.7: CR terminates a line, and a CR immediately followed
+            // by LF is a single line ending. When CR is the final buffered byte we
+            // cannot yet know whether LF arrives in the next chunk, so defer the
+            // decision instead of emitting a spurious empty line (which would
+            // dispatch a duplicate event when the CRLF pair straddles chunks).
+            if self.input_tail.get(pos) == Some(&b'\r')
+                && pos.saturating_add(1) == self.input_tail.len()
+            {
+                break;
+            }
             let mut line: Vec<u8> = self.input_tail.drain(..=pos).collect();
             let term = line.pop().unwrap_or_default();
             if term == b'\r' && self.input_tail.first() == Some(&b'\n') {
@@ -309,7 +330,9 @@ impl SseParser {
             }
             let line = String::from_utf8_lossy(&line).into_owned();
             if line.is_empty() {
-                events.push(self.dispatch());
+                if let Some(event) = self.dispatch() {
+                    events.push(event);
+                }
             } else {
                 self.process_line(&line);
             }
@@ -331,10 +354,10 @@ impl SseParser {
                 }
                 self.data.push_str(value);
             }
-            "event" => self.event_type = value.to_owned(),
+            "event" => value.clone_into(&mut self.event_type),
             "id" => {
                 if !value.contains('\0') {
-                    self.id = value.to_owned();
+                    value.clone_into(&mut self.id);
                 }
             }
             "retry" => {
@@ -346,7 +369,14 @@ impl SseParser {
         }
     }
 
-    fn dispatch(&mut self) -> SseEvent {
+    fn dispatch(&mut self) -> Option<SseEvent> {
+        // HTML §9.2.8 dispatch step 1: "If the data buffer is an empty string, set
+        // the data buffer and the event type buffer to the empty string and return."
+        // No event fires for a blank line that carries no data.
+        if self.data.is_empty() {
+            self.event_type.clear();
+            return None;
+        }
         let event = SseEvent {
             data: std::mem::take(&mut self.data),
             event_type: if self.event_type.is_empty() {
@@ -357,7 +387,7 @@ impl SseParser {
             id: self.id.clone(),
             retry_ms: self.retry_ms.take(),
         };
-        event
+        Some(event)
     }
 }
 
@@ -408,5 +438,75 @@ mod tests {
             events.get(1).map(|e| e.event_type.as_str()),
             Some("message")
         );
+    }
+
+    #[test]
+    fn non_minimal_extended_lengths_are_rejected() {
+        let mut decoder = WsDecoder::default();
+        // 16-bit extended length carrying 125 — must have used 7-bit form.
+        assert_eq!(
+            decoder.push(&[0x81, 126, 0, 125]).map(|_| ()),
+            Err(WsError::Protocol)
+        );
+        decoder.buffer.clear();
+        // 64-bit extended length carrying 1000 — must have used 16-bit form.
+        let mut wire = vec![0x81, 127, 0, 0, 0, 0, 0, 0, 0x03, 0xE8];
+        assert_eq!(decoder.push(&wire).map(|_| ()), Err(WsError::Protocol));
+        decoder.buffer.clear();
+        // 64-bit length with the most significant bit set — always forbidden.
+        wire = vec![0x81, 127, 0x80, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(decoder.push(&wire).map(|_| ()), Err(WsError::Protocol));
+        decoder.buffer.clear();
+        // Legal minimal encodings still pass: 126 encoded in 16-bit form needs payload.
+        // (header-only check: no Protocol error, just incomplete)
+        let legal = decoder.push(&[0x81, 126, 0, 126]);
+        assert!(legal.is_ok());
+    }
+
+    #[test]
+    fn sse_split_crlf_does_not_duplicate_events() {
+        // Adversarial chunking: CR arrives at the end of one chunk, LF starts the next.
+        let mut parser = SseParser::default();
+        assert!(
+            parser.push(b"data: hello\r").is_empty(),
+            "trailing CR must defer"
+        );
+        let events = parser.push(b"\n\r\n");
+        assert_eq!(events.len(), 1, "exactly one event for one data block");
+        assert_eq!(events.first().map(|e| e.data.as_str()), Some("hello"));
+    }
+
+    #[test]
+    fn sse_blank_line_without_data_dispatches_nothing() {
+        let mut parser = SseParser::default();
+        // HTML §9.2.8: empty data buffer means no event fires, but the event
+        // type buffer is still reset.
+        let ev = parser.push(b"event: ping\n\n");
+        assert!(ev.is_empty(), "{ev:?}");
+        let ev = parser.push(b"\n\n\n");
+        assert!(ev.is_empty(), "{ev:?}");
+        // Comment-only blocks never dispatch either.
+        let ev = parser.push(b": keepalive\n\n");
+        assert!(ev.is_empty(), "{ev:?}");
+        // And a following real event still works after the suppressed ones.
+        let events = parser.push(b"data: x\n\n");
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn sse_lone_cr_line_endings_work() {
+        let mut parser = SseParser::default();
+        // Classic Mac-style CR-only line endings in a single chunk (CR followed
+        // by more data is unambiguous).
+        let events = parser.push(b"data: a\r\rdata: b\r\r");
+        // The final CR sits exactly at the buffer end: the parser cannot yet tell
+        // whether an LF follows, so the second event is deferred (not lost).
+        assert_eq!(events.len(), 1);
+        assert_eq!(events.first().map(|e| e.data.as_str()), Some("a"));
+        // Any further input resolves the pending CR and completes the event.
+        let rest = parser.push(b"data: c\n\n");
+        assert!(!rest.is_empty(), "expected events, got none");
+        assert_eq!(rest.first().map(|e| e.data.as_str()), Some("b"));
+        assert_eq!(rest.get(1).map(|e| e.data.as_str()), Some("c"));
     }
 }

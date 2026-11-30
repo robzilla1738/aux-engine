@@ -111,24 +111,23 @@ impl H2Frame {
             return Err(H2Error::FrameTooLarge);
         }
         match self.frame_type {
-            FRAME_DATA
-            | FRAME_HEADERS
-            | FRAME_PRIORITY
-            | FRAME_RST_STREAM
-            | FRAME_CONTINUATION
-            | FRAME_PRIORITY_UPDATE
+            FRAME_DATA | FRAME_HEADERS | FRAME_PRIORITY | FRAME_RST_STREAM | FRAME_CONTINUATION
                 if self.stream_id == 0 =>
             {
                 Err(H2Error::InvalidFrameTypeForStreamZero)
             }
-            FRAME_SETTINGS | FRAME_PING | FRAME_GOAWAY if self.stream_id != 0 => {
+            FRAME_SETTINGS | FRAME_PING | FRAME_GOAWAY | FRAME_PRIORITY_UPDATE
+                if self.stream_id != 0 =>
+            {
                 Err(H2Error::InvalidFrameForNonzeroStream)
             }
             FRAME_PRIORITY if self.payload.len() != 5 => Err(H2Error::InvalidPriority),
             FRAME_RST_STREAM if self.payload.len() != 4 => Err(H2Error::Truncated),
             FRAME_PING if self.payload.len() != 8 => Err(H2Error::Truncated),
             FRAME_WINDOW_UPDATE if self.payload.len() != 4 => Err(H2Error::Truncated),
-            FRAME_SETTINGS if self.payload.len() % 6 != 0 => Err(H2Error::InvalidSettings),
+            FRAME_SETTINGS if !self.payload.len().is_multiple_of(6) => {
+                Err(H2Error::InvalidSettings)
+            }
             FRAME_GOAWAY if self.payload.len() < 8 => Err(H2Error::Truncated),
             FRAME_PRIORITY_UPDATE if self.payload.len() < 4 => Err(H2Error::InvalidPriorityUpdate),
             _ => Ok(()),
@@ -237,6 +236,11 @@ pub enum H2Event {
         stream_id: u32,
         data: Vec<u8>,
         end_stream: bool,
+        /// Full wire payload length including padding — the amount deducted from
+        /// flow-control windows (RFC 9113 §6.1). Pass this to
+        /// [`H2Connection::release_incoming_data`] when the application has consumed
+        /// the bytes; releasing the stripped data length would leak credit slowly.
+        wire_len: u32,
     },
     Ping([u8; 8], bool),
     GoAway {
@@ -284,41 +288,56 @@ impl ExtensiblePriority {
             incremental,
         })
     }
+    /// Serializes as an RFC 8941 sf-dictionary: `u=3` plus the bare boolean key
+    /// `i` when incremental (a true boolean serializes without `=?1`).
+    /// Spec: RFC 9218 §4, RFC 8941 §4.1.3/§3.1.2.
     #[must_use]
     pub fn serialize(self) -> String {
-        format!(
-            "u={}{}",
-            self.urgency,
-            if self.incremental { ", ?1" } else { "" }
-        )
+        if self.incremental {
+            format!("u={}, i", self.urgency)
+        } else {
+            format!("u={}", self.urgency)
+        }
     }
+    /// Parses an RFC 8941 sf-dictionary priority value. Boolean `i` accepts the
+    /// bare-key true form (`i`), explicit `i=?1`, or `i=?0`. Unknown keys are
+    /// ignored per RFC 9218 §4 extensibility rules; a malformed `u` rejects.
     #[must_use]
     pub fn parse(input: &str) -> Option<Self> {
         let mut urgency = 3u8;
         let mut incremental = false;
-        let mut saw_u = false;
         for item in input.split(',') {
             let item = item.trim();
-            if let Some(value) = item.strip_prefix("u=") {
-                urgency = value.parse().ok()?;
-                if urgency > 7 {
-                    return None;
+            if item.is_empty() {
+                continue;
+            }
+            let (key, value) = match item.split_once('=') {
+                Some((k, v)) => (k.trim(), Some(v.trim())),
+                None => (item, None),
+            };
+            match key {
+                "u" => {
+                    let parsed: u8 = value?.parse().ok()?;
+                    if parsed > 7 {
+                        return None;
+                    }
+                    urgency = parsed;
                 }
-                saw_u = true;
-            } else if item == "?1" {
-                incremental = true;
-            } else if item == "?0" {
-            } else if item.is_empty() {
-            } else {
-                return None;
+                "i" => {
+                    incremental = match value {
+                        None | Some("?1") => true,
+                        Some("?0") => false,
+                        Some(_) => return None,
+                    };
+                }
+                // RFC 9218 §4: unknown keys MUST be ignored for extensibility.
+                _ => {}
             }
         }
-        saw_u
-            .then_some(Self {
-                urgency,
-                incremental,
-            })
-            .or(Some(Self::default()))
+        Some(Self {
+            urgency,
+            incremental,
+        })
     }
 }
 
@@ -395,6 +414,22 @@ impl H2Connection {
         self.queue_frame(FRAME_SETTINGS, 0, 0, payload);
     }
 
+    /// Header blocks this endpoint sends: clients send requests, servers responses.
+    fn send_header_kind(&self) -> HeaderKind {
+        match self.role {
+            H2Role::Client => HeaderKind::Request,
+            H2Role::Server => HeaderKind::Response,
+        }
+    }
+
+    /// Header blocks this endpoint receives: clients receive responses, servers requests.
+    fn receive_header_kind(&self) -> HeaderKind {
+        match self.role {
+            H2Role::Client => HeaderKind::Response,
+            H2Role::Server => HeaderKind::Request,
+        }
+    }
+
     /// Starts a request or response stream by HPACK-encoding validated headers.
     ///
     /// Pseudo-header ordering and forbidden connection-specific fields are enforced.
@@ -406,29 +441,27 @@ impl H2Connection {
         end_stream: bool,
         trailers: bool,
     ) -> Result<(), H2Error> {
-        validate_h2_headers(&mut fields, trailers)?;
+        validate_h2_headers(&mut fields, trailers, self.send_header_kind())?;
         let mut block = std::mem::take(&mut self.pending_table_update);
         block.extend_from_slice(&self.hpack_encoder.encode(&fields));
-        let flags = if end_stream { 0x1 } else { 0 } | 0x4;
-        for (index, chunk) in block.chunks(self.max_remote_frame_size.max(1)).enumerate() {
+        // RFC 9113 §6.2/§6.10: END_HEADERS (0x4) is set on the HEADERS frame only
+        // when the entire header block fits in it; otherwise the block continues in
+        // CONTINUATION frames and END_HEADERS is set on the final one only.
+        let max_chunk = self.max_remote_frame_size.max(1);
+        let chunk_count = block.len().div_ceil(max_chunk).max(1);
+        let end_stream_flag = u8::from(end_stream);
+        for (index, chunk) in block.chunks(max_chunk).enumerate() {
+            let last = index.saturating_add(1) == chunk_count;
+            let end_headers = if last { 0x4 } else { 0 };
             if index == 0 {
                 self.queue_frame(
                     FRAME_HEADERS,
-                    flags | if chunk.len() == block.len() { 0x4 } else { 0 },
+                    end_stream_flag | end_headers,
                     stream_id,
                     chunk.to_vec(),
                 );
             } else {
-                self.queue_frame(
-                    FRAME_CONTINUATION,
-                    if index * self.max_remote_frame_size + chunk.len() == block.len() {
-                        0x4
-                    } else {
-                        0
-                    },
-                    stream_id,
-                    chunk.to_vec(),
-                );
+                self.queue_frame(FRAME_CONTINUATION, end_headers, stream_id, chunk.to_vec());
             }
         }
         let stream = self
@@ -488,12 +521,7 @@ impl H2Connection {
         if end_stream {
             stream.state = StreamState::HalfClosedLocal;
         }
-        self.queue_frame(
-            FRAME_DATA,
-            if end_stream { 1 } else { 0 },
-            stream_id,
-            data.to_vec(),
-        );
+        self.queue_frame(FRAME_DATA, u8::from(end_stream), stream_id, data.to_vec());
         Ok(())
     }
 
@@ -501,7 +529,9 @@ impl H2Connection {
         let mut payload = Vec::new();
         payload.extend_from_slice(&stream_id.to_be_bytes());
         payload.extend_from_slice(priority.serialize().as_bytes());
-        self.queue_frame(FRAME_PRIORITY_UPDATE, 0, stream_id, payload);
+        // RFC 9218 §5: PRIORITY_UPDATE is a connection-level frame sent on stream
+        // zero; the prioritized stream ID lives in the payload, not the header.
+        self.queue_frame(FRAME_PRIORITY_UPDATE, 0, 0, payload);
     }
 
     fn queue_frame(&mut self, frame_type: u8, flags: u8, stream_id: u32, payload: Vec<u8>) {
@@ -585,7 +615,7 @@ impl H2Connection {
             events.push(H2Event::SettingsAck);
             return Ok(());
         }
-        for chunk in frame.payload.chunks_exact(6) {
+        for chunk in frame.payload.as_chunks::<6>().0 {
             let id = u16::from_be_bytes([
                 chunk.first().copied().unwrap_or_default(),
                 chunk.get(1).copied().unwrap_or_default(),
@@ -713,7 +743,7 @@ impl H2Connection {
             | HpackError::LengthOverflow
             | HpackError::Truncated => H2Error::InvalidHeaderBlock,
         })?;
-        validate_h2_headers(&mut fields, trailers)?;
+        validate_h2_headers(&mut fields, trailers, self.receive_header_kind())?;
         let stream = self
             .streams
             .entry(stream_id)
@@ -733,6 +763,11 @@ impl H2Connection {
     }
 
     fn process_data(&mut self, frame: &H2Frame, events: &mut Vec<H2Event>) -> Result<(), H2Error> {
+        // RFC 9113 §6.1: "The entire DATA frame payload is included in flow control,
+        // including the Pad Length and Padding fields if present." Accounting must
+        // therefore use the wire payload length before padding is stripped.
+        let accounted_len =
+            i32::try_from(frame.payload.len()).map_err(|_| H2Error::FlowControlViolation)?;
         let mut payload = frame.payload.as_slice();
         if frame.flags & 8 != 0 {
             let pad = usize::from(*payload.first().ok_or(H2Error::InvalidPadding)?);
@@ -743,41 +778,62 @@ impl H2Connection {
                 .get(1..payload.len().saturating_sub(pad))
                 .ok_or(H2Error::InvalidPadding)?;
         }
-        let len = i32::try_from(payload.len()).map_err(|_| H2Error::FlowControlViolation)?;
-        if len > self.connection_local_window {
+        if accounted_len > self.connection_local_window {
             return Err(H2Error::FlowControlViolation);
         }
-        self.connection_local_window -= len;
+        self.connection_local_window -= accounted_len;
         let stream = self
             .streams
             .get_mut(&frame.stream_id)
             .ok_or(H2Error::UnknownStream)?;
-        if len > stream.local_window {
+        if accounted_len > stream.local_window {
             return Err(H2Error::FlowControlViolation);
         }
-        stream.local_window -= len;
+        stream.local_window -= accounted_len;
         let end_stream = frame.flags & 1 != 0;
         if end_stream {
             stream.state = StreamState::HalfClosedRemote;
         }
-        // Immediately restore consumed capacity. Real embedders can instead delay updates
-        // until application bytes are consumed; this state machine exposes explicit methods.
-        self.connection_local_window = self.connection_local_window.saturating_add(len);
-        stream.local_window = stream.local_window.saturating_add(len);
-        if len > 0 {
-            self.queue_frame(FRAME_WINDOW_UPDATE, 0, 0, len.to_be_bytes().to_vec());
-            self.queue_frame(
-                FRAME_WINDOW_UPDATE,
-                0,
-                frame.stream_id,
-                len.to_be_bytes().to_vec(),
-            );
-        }
+        // Flow-control credit is deliberately NOT restored here: windows shrink until
+        // the application consumes bytes and calls `release_incoming_data`. Anything
+        // less would silently neutralize backpressure — the exact bug RFC 9113 §5.2
+        // warns about when flow control is treated as decoration.
         events.push(H2Event::Data {
             stream_id: frame.stream_id,
             data: payload.to_vec(),
             end_stream,
+            wire_len: u32::try_from(frame.payload.len()).unwrap_or(0),
         });
+        Ok(())
+    }
+
+    /// Releases receive-window credit after the application has consumed
+    /// `byte_count` bytes of stream data, emitting the WINDOW_UPDATE frames that
+    /// re-open the peer's send window. This is the honest half of RFC 9113 §6.9
+    /// backpressure: credit returns only when memory is actually reclaimed.
+    ///
+    /// # Errors
+    /// Returns errors for unknown streams or out-of-range counts.
+    pub fn release_incoming_data(
+        &mut self,
+        stream_id: u32,
+        byte_count: u32,
+    ) -> Result<(), H2Error> {
+        if byte_count == 0 || byte_count > 0x7FFF_FFFF {
+            return Err(H2Error::InvalidWindowIncrement);
+        }
+        let increment = i32::try_from(byte_count).map_err(|_| H2Error::FlowControlViolation)?;
+        self.connection_local_window = self.connection_local_window.saturating_add(increment);
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.local_window = stream.local_window.saturating_add(increment);
+        }
+        self.queue_frame(FRAME_WINDOW_UPDATE, 0, 0, byte_count.to_be_bytes().to_vec());
+        self.queue_frame(
+            FRAME_WINDOW_UPDATE,
+            0,
+            stream_id,
+            byte_count.to_be_bytes().to_vec(),
+        );
         Ok(())
     }
 
@@ -832,10 +888,29 @@ fn read_u32(input: &[u8], offset: usize) -> Result<u32, H2Error> {
     Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-fn validate_h2_headers(fields: &mut [HpackField], trailers: bool) -> Result<(), H2Error> {
+/// Whether a header block is a request or a response — pseudo-header rules
+/// differ fundamentally between the two (RFC 9113 §8.3.1 vs §8.3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderKind {
+    Request,
+    Response,
+}
+
+fn field_value<'a>(fields: &'a [HpackField], name: &[u8]) -> Option<&'a [u8]> {
+    fields
+        .iter()
+        .find(|f| f.name.as_slice() == name)
+        .map(|f| f.value.as_slice())
+}
+
+fn validate_h2_headers(
+    fields: &mut [HpackField],
+    trailers: bool,
+    kind: HeaderKind,
+) -> Result<(), H2Error> {
     let mut regular = false;
     let mut seen = std::collections::HashSet::new();
-    for field in fields {
+    for field in fields.iter() {
         if field.name.iter().any(u8::is_ascii_uppercase) {
             return Err(H2Error::UppercaseHeaderName);
         }
@@ -860,6 +935,51 @@ fn validate_h2_headers(fields: &mut [HpackField], trailers: bool) -> Result<(), 
             }
         } else {
             regular = true;
+        }
+    }
+    if trailers {
+        return Ok(());
+    }
+    match kind {
+        HeaderKind::Request => {
+            // RFC 9113 §8.3.1: response pseudo-headers never appear in requests.
+            if field_value(fields, b":status").is_some() {
+                return Err(H2Error::InvalidPseudoHeader);
+            }
+            let method = field_value(fields, b":method").ok_or(H2Error::InvalidPseudoHeader)?;
+            let has_scheme = field_value(fields, b":scheme").is_some();
+            let has_path = field_value(fields, b":path").is_some();
+            let has_protocol = field_value(fields, b":protocol").is_some();
+            if method == b"CONNECT" && !has_protocol {
+                // Plain CONNECT: :scheme and :path MUST be omitted, :authority
+                // carries the target host:port (RFC 9113 §8.5).
+                if has_scheme || has_path {
+                    return Err(H2Error::InvalidPseudoHeader);
+                }
+                if field_value(fields, b":authority").is_none() {
+                    return Err(H2Error::InvalidPseudoHeader);
+                }
+            } else {
+                // Regular and Extended CONNECT (RFC 8441) requests: exactly one
+                // valid :method, :scheme, and :path are mandatory.
+                if !has_scheme || !has_path {
+                    return Err(H2Error::InvalidPseudoHeader);
+                }
+            }
+        }
+        HeaderKind::Response => {
+            // RFC 9113 §8.3.2: exactly one :status; request pseudo-headers forbidden.
+            if field_value(fields, b":method").is_some()
+                || field_value(fields, b":scheme").is_some()
+                || field_value(fields, b":authority").is_some()
+                || field_value(fields, b":path").is_some()
+                || field_value(fields, b":protocol").is_some()
+            {
+                return Err(H2Error::InvalidPseudoHeader);
+            }
+            if field_value(fields, b":status").is_none() {
+                return Err(H2Error::InvalidPseudoHeader);
+            }
         }
     }
     Ok(())
@@ -925,14 +1045,36 @@ mod tests {
 
     #[test]
     fn priority_parsing_and_serializing() {
+        // RFC 8941 dictionary boolean true serializes as the bare key.
         assert_eq!(
             ExtensiblePriority::new(0, true).map(ExtensiblePriority::serialize),
-            Some("u=0, ?1".to_owned())
+            Some("u=0, i".to_owned())
         );
         assert_eq!(
-            ExtensiblePriority::parse("u=1, ?1"),
+            ExtensiblePriority::new(3, false).map(ExtensiblePriority::serialize),
+            Some("u=3".to_owned())
+        );
+        // Parse accepts bare-key, explicit-boolean, and unknown-key extension forms.
+        assert_eq!(
+            ExtensiblePriority::parse("u=1, i"),
             ExtensiblePriority::new(1, true)
         );
+        assert_eq!(
+            ExtensiblePriority::parse("u=1, i=?1"),
+            ExtensiblePriority::new(1, true)
+        );
+        assert_eq!(
+            ExtensiblePriority::parse("u=2, i=?0"),
+            ExtensiblePriority::new(2, false)
+        );
+        // RFC 9218 §4: unknown keys MUST be ignored, not rejected.
+        assert_eq!(
+            ExtensiblePriority::parse("u=5, x-future=1"),
+            ExtensiblePriority::new(5, false)
+        );
+        // Malformed urgency still rejects: out of range or non-numeric.
+        assert_eq!(ExtensiblePriority::parse("u=8"), None);
+        assert_eq!(ExtensiblePriority::parse("u=abc"), None);
         assert_eq!(ExtensiblePriority::new(8, false), None);
     }
 
@@ -959,10 +1101,10 @@ mod tests {
                         end_stream: _,
                         trailers: _,
                     } = event
-                    {
-                        if fields
+                        && fields
                             .iter()
                             .any(|f| f.name == b":method" && f.value == b"GET")
+                    {
                         {
                             body = b"aux-h2-live".to_vec();
                             h2.send_headers(
@@ -1036,6 +1178,196 @@ mod tests {
             .join()
             .map_err(|_| std::io::Error::other("h2 server panicked"))??;
         assert_eq!(server_body, b"aux-h2-live");
+        Ok(())
+    }
+
+    #[test]
+    fn priority_update_frame_uses_stream_zero_rfc9218() -> Result<(), H2Error> {
+        // RFC 9218 §5: the frame header carries stream zero; the prioritized
+        // stream id lives in the payload's first four bytes.
+        let mut conn = H2Connection::new(H2Role::Client);
+        conn.send_priority_update(
+            3,
+            ExtensiblePriority::new(1, true).ok_or(H2Error::InvalidPriorityUpdate)?,
+        );
+        let wire = conn.take_output();
+        // Skip the client preface bytes.
+        let frame_bytes = wire.get(CLIENT_PREFACE.len()..).ok_or(H2Error::Truncated)?;
+        let mut decoder = H2FrameDecoder::new(16_384);
+        let frames = decoder.push(frame_bytes)?;
+        let frame = frames
+            .iter()
+            .find(|f| f.frame_type == FRAME_PRIORITY_UPDATE)
+            .ok_or(H2Error::Truncated)?;
+        assert_eq!(
+            frame.stream_id, 0,
+            "PRIORITY_UPDATE must be sent on stream zero"
+        );
+        assert_eq!(read_u32(&frame.payload, 0)? & 0x7FFF_FFFF, 3);
+        assert!(frame.validate(16_384).is_ok());
+        // Adversarial inverse: a PRIORITY_UPDATE addressed at a nonzero stream
+        // in the frame header is invalid.
+        let bad = H2Frame::new(FRAME_PRIORITY_UPDATE, 0, 3, vec![0, 0, 0, 3])?;
+        assert!(bad.validate(16_384).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_headers_set_end_headers_only_on_final_fragment() -> Result<(), H2Error> {
+        // Force fragmentation with a tiny peer-advertised frame size.
+        let mut conn = H2Connection::new(H2Role::Client);
+        conn.max_remote_frame_size = 16;
+        let mut fields = request_headers("GET", "https", "example.com", "/", None);
+        fields.push(HpackField::new(b"x-pad".to_vec(), vec![b'a'; 64]));
+        conn.send_headers(1, fields, false, false)?;
+        let wire = conn.take_output();
+        let mut decoder = H2FrameDecoder::new(16_384);
+        let frames = decoder.push(wire.get(CLIENT_PREFACE.len()..).ok_or(H2Error::Truncated)?)?;
+        assert!(frames.len() > 1, "header block must actually fragment");
+        // The client preface carries a leading SETTINGS frame; the header block
+        // frames follow it.
+        let header_frames: Vec<&H2Frame> = frames
+            .iter()
+            .filter(|f| f.frame_type == FRAME_HEADERS || f.frame_type == FRAME_CONTINUATION)
+            .collect();
+        let frames = header_frames.as_slice();
+        assert!(
+            frames.len() > 1,
+            "header block must actually fragment into continuations"
+        );
+        let first = frames.first().ok_or(H2Error::Truncated)?;
+        assert_eq!(first.frame_type, FRAME_HEADERS);
+        assert_eq!(
+            first.flags & 0x4,
+            0,
+            "initial HEADERS must NOT carry END_HEADERS when fragmented"
+        );
+        for middle in frames
+            .get(1..frames.len().saturating_sub(1))
+            .unwrap_or_default()
+        {
+            assert_eq!(middle.frame_type, FRAME_CONTINUATION);
+            assert_eq!(
+                middle.flags & 0x4,
+                0,
+                "intermediate CONTINUATION must not end the block"
+            );
+        }
+        let last = frames.last().ok_or(H2Error::Truncated)?;
+        assert_eq!(last.frame_type, FRAME_CONTINUATION);
+        assert_ne!(
+            last.flags & 0x4,
+            0,
+            "final CONTINUATION must carry END_HEADERS"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pseudo_headers_enforce_role_rules() {
+        // Server receiving a request missing :scheme must reject (RFC 9113 §8.3.1).
+        let incomplete = vec![
+            HpackField::new(b":method".to_vec(), b"GET".to_vec()),
+            HpackField::new(b":path".to_vec(), b"/".to_vec()),
+        ];
+        let mut server = H2Connection::new(H2Role::Server);
+        // Consume the preface requirement first by sending valid preface bytes.
+        let mut wire = CLIENT_PREFACE.to_vec();
+        // Build the invalid block manually, bypassing client-side validation
+        // (which correctly refuses) by encoding raw HPACK.
+        let mut enc = crate::hpack::HpackEncoder::new(4096);
+        let block = enc.encode(&incomplete);
+        let frame = H2Frame {
+            frame_type: FRAME_HEADERS,
+            flags: 0x4,
+            stream_id: 1,
+            payload: block,
+        };
+        wire.extend(frame.serialize());
+        let result = server.receive(&wire);
+        assert!(result.is_err(), "request missing :scheme must be rejected");
+
+        // Client receiving a response missing :status must reject (RFC 9113 §8.3.2).
+        let mut client2 = H2Connection::new(H2Role::Client);
+        let mut enc2 = crate::hpack::HpackEncoder::new(4096);
+        let bad_response = vec![HpackField::new(b"content-length".to_vec(), b"0".to_vec())];
+        let frame2 = H2Frame {
+            frame_type: FRAME_HEADERS,
+            flags: 0x4,
+            stream_id: 1,
+            payload: enc2.encode(&bad_response),
+        };
+        let result2 = client2.receive(&frame2.serialize());
+        assert!(
+            result2.is_err(),
+            "response missing :status must be rejected"
+        );
+
+        // Plain CONNECT must omit :scheme/:path (RFC 9113 §8.5): a client
+        // attempting to send one WITH them is rejected at validation.
+        let connect_bad = vec![
+            HpackField::new(b":method".to_vec(), b"CONNECT".to_vec()),
+            HpackField::new(b":scheme".to_vec(), b"https".to_vec()),
+            HpackField::new(b":authority".to_vec(), b"example.com:443".to_vec()),
+            HpackField::new(b":path".to_vec(), b"/".to_vec()),
+        ];
+        let mut client3 = H2Connection::new(H2Role::Client);
+        assert!(client3.send_headers(1, connect_bad, false, false).is_err());
+
+        // Legal plain CONNECT passes validation.
+        let connect_ok = vec![
+            HpackField::new(b":method".to_vec(), b"CONNECT".to_vec()),
+            HpackField::new(b":authority".to_vec(), b"example.com:443".to_vec()),
+        ];
+        let mut client4 = H2Connection::new(H2Role::Client);
+        assert!(client4.send_headers(1, connect_ok, false, false).is_ok());
+    }
+
+    #[test]
+    fn flow_control_counts_padding_and_preserves_backpressure() -> Result<(), H2Error> {
+        // RFC 9113 §6.1: padding bytes count against flow-control windows.
+        let mut conn = H2Connection::new(H2Role::Server);
+        let mut wire = CLIENT_PREFACE.to_vec();
+        // Register stream 1 via a valid request first.
+        let fields = request_headers("GET", "https", "example.com", "/", None);
+        let mut enc = crate::hpack::HpackEncoder::new(4096);
+        let headers_frame = H2Frame {
+            frame_type: FRAME_HEADERS,
+            flags: 0x4,
+            stream_id: 1,
+            payload: enc.encode(&fields),
+        };
+        wire.extend(headers_frame.serialize());
+        drop(conn.receive(&wire)?);
+
+        let before_conn = conn.connection_local_window;
+        // DATA frame: flags PADDED (0x8), pad length 10, data "ab" — wire payload
+        // is 1 + 2 + 10 = 13 bytes; flow control must deduct all 13, not 2.
+        let mut payload = vec![10u8, b'a', b'b'];
+        payload.extend(std::iter::repeat_n(0u8, 10));
+        let data_frame = H2Frame {
+            frame_type: FRAME_DATA,
+            flags: 0x8,
+            stream_id: 1,
+            payload,
+        };
+        let events = conn.receive(&data_frame.serialize())?;
+        let consumed = before_conn - conn.connection_local_window;
+        assert_eq!(consumed, 13, "padding must count toward flow control");
+        let data = events.iter().find_map(|e| match e {
+            H2Event::Data { data, .. } => Some(data.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            data.as_deref(),
+            Some(b"ab".as_slice()),
+            "padding is stripped for the application but not for accounting"
+        );
+        // Window is NOT silently restored: backpressure survives until the
+        // application explicitly releases credit.
+        assert_eq!(conn.connection_local_window, before_conn - 13);
+        conn.release_incoming_data(1, 13)?;
+        assert_eq!(conn.connection_local_window, before_conn);
         Ok(())
     }
 }

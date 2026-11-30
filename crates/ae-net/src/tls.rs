@@ -43,28 +43,6 @@ impl core::fmt::Display for AuxTlsError {
 }
 impl core::error::Error for AuxTlsError {}
 
-/// Policy controlling which TLS behavior the embedder may override.
-///
-/// Certificate-error bypass is explicitly *not* offered: embedders must route
-/// user-facing interstitial decisions through [`certificate_decision`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TlsPolicy {
-    /// Enforce certificate transparency style platform verification (always true;
-    /// field retained for forward-compatible policy evolution).
-    pub enforce_verification: bool,
-    /// Require TLS 1.3-only (drops TLS 1.2 per RFC 9113 §9.2.1 guidance for new deployments).
-    pub tls13_only: bool,
-}
-
-impl Default for TlsPolicy {
-    fn default() -> Self {
-        Self {
-            enforce_verification: true,
-            tls13_only: false,
-        }
-    }
-}
-
 /// Builds a rustls client configuration using the platform trust store,
 /// aws-lc-rs cryptography, prefer-post-quantum hybrid key exchange, and ALPN.
 ///

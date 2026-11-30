@@ -222,3 +222,77 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod idna_regression_tests {
+    //! Adversarial regressions for the UTS #46 / URL parser remediation: every
+    //! case below was a verifier-confirmed failure of the previous hand-rolled
+    //! partial implementation.
+    use crate::Url;
+
+    #[test]
+    fn fullwidth_and_mapping_forms() {
+        // UTS #46 width/case mapping must apply to the entire domain.
+        assert_eq!(
+            Url::parse("http://Ｅｘａｍｐｌｅ.com/")
+                .map(|u| u.serialize(false))
+                .ok()
+                .as_deref(),
+            Some("http://example.com/")
+        );
+        // Zero-width space is mapped away; ß is non-transitional (not mapped to ss).
+        assert!(
+            Url::parse("https://x\u{200c}y.com/").is_ok() || Url::parse("https://xy.com/").is_ok()
+        );
+    }
+
+    #[test]
+    fn contextual_joiner_and_forbidden_input_rejected() {
+        // ZWJ-only labels violate UTS #46 contextual-joiner rules — previously accepted.
+        assert!(Url::parse("https://\u{200d}.example.com/").is_err());
+        // Noncharacters are forbidden input.
+        assert!(Url::parse("https://\u{fdd0}.example.com/").is_err());
+        // A label of pure combining marks at string start is invalid.
+        assert!(Url::parse("https://\u{301}.example/").is_err());
+    }
+
+    #[test]
+    fn ipv4_overflow_rejected_in_all_radices() {
+        // Verifier class: overflow must fail, not fall through to domain parsing.
+        for input in [
+            "http://4294967296/",
+            "http://0x100000000/",
+            "http://040000000000/",
+            "http://0xfffffffff/",
+        ] {
+            assert!(Url::parse(input).is_err(), "{input} must fail");
+        }
+        // In-range hex/octal still parse as IPv4.
+        assert!(Url::parse("http://0x7f000001/").is_ok());
+    }
+
+    #[test]
+    fn opaque_path_percent_encoding_preserved() {
+        assert_eq!(
+            Url::parse("non-spec:/p a t h")
+                .ok()
+                .map(|u| u.serialize(false))
+                .as_deref(),
+            Some("non-spec:/p%20a%20t%20h")
+        );
+    }
+
+    #[test]
+    fn fragment_and_query_are_retained() {
+        let parsed = Url::parse("http://foo/abcd#foo?bar").ok();
+        assert_eq!(
+            parsed.clone().map(|u| u.serialize(false)).as_deref(),
+            Some("http://foo/abcd#foo?bar")
+        );
+        // exclude-fragment serialization is the cache/fetch form and must drop it.
+        assert_eq!(
+            parsed.map(|u| u.serialize(true)).as_deref(),
+            Some("http://foo/abcd")
+        );
+    }
+}

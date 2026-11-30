@@ -174,7 +174,14 @@ fn ends_in_a_number(input: &str) -> bool {
     if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
         return true;
     }
-    parse_ipv4_number(last).is_ok()
+    // WHATWG ends-in-a-number is a SYNTACTIC classification: hex/octal/decimal
+    // numeric forms route into the IPv4 parser even when their value overflows
+    // u32 — the parser then rejects them as invalid. Classifying by successful
+    // parse let overflowing forms like `0x100000000` escape into domain parsing.
+    if let Some(rest) = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        return rest.is_empty() || rest.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
 }
 
 /// Parses a single IPv4 numeric component (decimal, octal `0...`, or hex `0x...`).

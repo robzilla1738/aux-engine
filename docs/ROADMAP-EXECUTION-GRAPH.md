@@ -237,7 +237,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, medium-high confidence.
 
 ### N06 — M1 Clean-Room Bare-Metal GPU HAL, Shader Compiler & Hybrid Rasterizer
-- **State**: `active` (Wave 1 Worker 4 on `lane/n06-shader-gpu-raster`)
+- **State**: `verified` (checkpoint merged from `lane/n06-shader-gpu-raster` @ `019068e`. Live Metal golden on this Mac matched the CPU rasterizer at 0 LSB. Vulkan graphics and texture submission still return unsupported. No Vulkan hardware ran here. No naga differential.)
 - **Requirements covered**: §13 (PaintNG display lists, clean-room hybrid `ae-raster` Tier A instanced + Tier B sparse-strip/compute + deterministic CPU raster, clean-room bare-metal Metal 3/4 & Vulkan 1.3 `ae-gpu`, clean-room `ae-shader` WGSL/GLSL → MSL/SPIR-V, `moxcms` HDR/P3)
 - **Implementation prerequisites**: `N00` (`ae-base`, `ae-ipc-schema`, `ae-ipc`)
 - **Acceptance prerequisites**: `N05` (`FragmentTree` display-list feeding), `N01` (pixel diff oracle)

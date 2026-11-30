@@ -32,3 +32,10 @@ tier = 2
 max_unsafe_blocks = 18
 justification = "Core runtime 32 GiB heap cage OS virtual-memory syscalls and strict-provenance object relocation in cage.rs, plus the user-mandated unsafe Trace proof trait and its minimal built-in structural proof implementations. The five additional proof declarations are an architectural exception requiring explicit review; raw compressed integers are not edge capabilities and no longer require a proof implementation."
 evidence = ["Kani compressed-pointer harnesses", "Verus SATB/cage invariant model", "comprehensive collector stress tests", "concurrent SATB pause tests", "adversarial overlapping-region and whole-object write-barrier regression tests"]
+
+[[crate]]
+name = "ae-gpu"
+tier = 1
+max_unsafe_blocks = 85
+justification = "Direct bare-metal OS GPU FFI: exact non-variadic arm64 Objective-C/Metal message sends, shared-memory copies, Linux dlopen/dlsym, and Vulkan 1.3 command/resource calls. Every occurrence is encapsulated behind validated safe HAL operations with structured SAFETY proofs."
+evidence = ["live Metal compute test", "live Metal render-pass pixel test", "live Metal CPU golden comparisons for enumerated alpha/path/fractional-clip scenes", "Linux x86_64 strict compile/Clippy only; no Vulkan runtime evidence", "SAFETY review"]

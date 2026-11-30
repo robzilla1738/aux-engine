@@ -227,7 +227,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence.
 
 ### N05 — M1 Text Engine & Initial LayoutNG (Block + Inline)
-- **State**: `planned` (waits on `N04` computed style contract)
+- **State**: `active` (Wave 2 on `lane/n05-layout`, based on `eca5022`)
 - **Requirements covered**: §11 (4-pillar `ConstraintSpace`/`ExclusionSpace`/`BreakToken`/`FragmentTree`, flat `InlineItems`, Block + Inline + Floats), §12 (`HarfRust`, `Skrifa`, `ICU4X`, fallback, optimal line breaking, color fonts)
 - **Implementation prerequisites**: `N00`, `N04` (computed style struct contract)
 - **Acceptance prerequisites**: `N01` (CSS2 + `css-text` reftest harness), `N06` (CPU rasterizer for reftests)
@@ -256,7 +256,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, medium confidence (formal concurrency proofs + low-pause tuning).
 
 ### N08 — M2 JS Frontend, Bytecode, Tier 0 Assembly Interpreter, Annex B & Regex
-- **State**: `planned` (waits on `N07` GC handle/object model contract)
+- **State**: `active` (Wave 2 on `lane/n08-js`, based on `eca5022`)
 - **Requirements covered**: §14 (streaming lexer/parser, lazy preparse, register bytecode, `ae-jit-masm` threaded arm64/x86-64 interpreter, NaN-boxed `JsValue` + compressed slots, shapes, ICs, builtins, Annex B + `IsHTMLDDA`, `ICU4X` Intl, `temporal_rs`, dual backtracking+linear `ae-regex`, Realm heap snapshot)
 - **Implementation prerequisites**: `N07` (`ae-gc`)
 - **Acceptance prerequisites**: `N01` (Test262 + V8/JSC differential harness)
@@ -302,7 +302,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium-high confidence.
 
 ### N13 — M6 Shared `ae-codegen` & 4-Tier JS Optimizing JIT
-- **State**: `ready` for `ae-codegen` core after `N00`; full JS wiring waits on `N08`/`N09`
+- **State**: `active` for `ae-codegen` core on `lane/n13-codegen` (based on `eca5022`). Full JS JIT wiring still waits on `N08`/`N09`.
 - **Requirements covered**: §4 (JIT W^X, constant blinding, Spectre bounds-check masking, optional OOP JIT), §5 (SMT ISLE verifier, Lean 4 deopt/OSR proof, SMT bounds-check elimination), §14 (Tier 1 baseline, Tier 2 fast SSA, Tier 3 `ae-codegen` e-graph + ISLE + SSA regalloc + DOMJIT inlining, bidirectional OSR/deopt)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N08` (`ae-js-vm`/`ae-jit-masm`); `N09` for DOMJIT intrinsics
 - **Scope**: `crates/ae-codegen`, `crates/ae-jit`, `proofs/isle-smt/`, `proofs/lean-deopt/`.

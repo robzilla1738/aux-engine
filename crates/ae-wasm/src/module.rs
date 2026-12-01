@@ -2,10 +2,12 @@
 //!
 //! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
 //! Custom sections may sit between them. One funcref table, active element
-//! segments (prefix `0x00`), active data segments (prefix `0x00`, §5.5.14),
-//! and passive data segments (prefix `0x01`) are decoded. Start, data count,
-//! and tag sections are recognized and rejected. Memory-indexed data segments
-//! (prefix `0x02`) are not executed.
+//! segments (prefix `0x00`), passive element segments (prefix `0x01`), active
+//! data segments (prefix `0x00`, §5.5.14), and passive data segments (prefix
+//! `0x01`) are decoded. Passive element prefix `0x01` is stored and copied
+//! only by `table.init`. An active element segment is dropped after its
+//! instantiation copy. Start, data count, and tag sections are recognized and
+//! rejected. Memory-indexed data segments (prefix `0x02`) are not executed.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -14,7 +16,7 @@ use crate::types::{
     MemType, Mutability, RefType, StorageType, StructType, ValType, check_i32_limits,
     validate_types,
 };
-use crate::validate::{Body, check_data_indices, compile};
+use crate::validate::{Body, check_data_indices, check_elem_indices, compile};
 
 /// Decoded module. Instantiate it with [`crate::Instance::instantiate`].
 #[derive(Clone, Debug)]
@@ -64,10 +66,22 @@ pub(crate) enum ElemOffset {
     Global(u32),
 }
 
+/// One element segment. Active function indices are copied at instantiation
+/// and then dropped. Passive prefix `0x01` is stored and copied only by
+/// `table.init`.
 #[derive(Clone, Debug)]
 pub(crate) struct ElemSegment {
-    pub offset: ElemOffset,
+    pub mode: ElemMode,
     pub funcs: Vec<u32>,
+}
+
+/// Active on table 0, or passive. Passive does not require a table.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ElemMode {
+    /// Constant i32 offset, copied at instantiation and then dropped.
+    Active(ElemOffset),
+    /// Not copied at instantiation. `table.init` copies these indices.
+    Passive,
 }
 
 /// One data segment. Active bytes are copied at instantiation and then dropped.
@@ -242,7 +256,9 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
         return Err(Error::invalid("function body count"));
     }
     // Code precedes the data section, so `memory.init` indices are checked here.
+    // `table.init` element indices are checked after the element section is decoded.
     check_data_indices(&module.funcs, module.data.len())?;
+    check_elem_indices(&module.funcs, module.elements.len())?;
     Ok(module)
 }
 
@@ -604,6 +620,9 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
     Ok(Table { minimum, maximum })
 }
 
+/// Prefix `0x00` is active on table 0. Prefix `0x01` is passive funcref and
+/// does not require a table. It is stored and copied only by `table.init`.
+/// Prefixes `0x02` through `0x07` are recognized and rejected.
 fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     module
@@ -614,7 +633,8 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
         let offset = reader.abs();
         match reader.u8()? {
             0x00 => parse_active_elem(reader, module)?,
-            0x01..=0x07 => return Err(Error::unsupported("element segment")),
+            0x01 => parse_passive_elem(reader, module)?,
+            0x02..=0x07 => return Err(Error::unsupported("element segment")),
             _ => return Err(Error::malformed(offset, "element segment")),
         }
     }
@@ -623,6 +643,31 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
 
 fn parse_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let offset = parse_elem_offset(reader, module)?;
+    let funcs = read_elem_funcs(reader, module)?;
+    if module.tables.is_empty() {
+        return Err(Error::invalid("element table"));
+    }
+    module.elements.push(ElemSegment {
+        mode: ElemMode::Active(offset),
+        funcs,
+    });
+    Ok(())
+}
+
+fn parse_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let offset = reader.abs();
+    if reader.u8()? != 0x00 {
+        return Err(Error::malformed(offset, "element kind"));
+    }
+    let funcs = read_elem_funcs(reader, module)?;
+    module.elements.push(ElemSegment {
+        mode: ElemMode::Passive,
+        funcs,
+    });
+    Ok(())
+}
+
+fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<u32>, Error> {
     let count = reader.vec_len()?;
     let mut funcs = Vec::new();
     funcs
@@ -635,11 +680,7 @@ fn parse_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(),
         }
         funcs.push(index);
     }
-    if module.tables.is_empty() {
-        return Err(Error::invalid("element table"));
-    }
-    module.elements.push(ElemSegment { offset, funcs });
-    Ok(())
+    Ok(funcs)
 }
 
 /// Spec: WebAssembly 3.0 §5.5.14. Prefix `0x00` is active on memory 0.

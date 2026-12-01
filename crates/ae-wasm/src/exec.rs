@@ -18,7 +18,14 @@
 //! segment that is already empty succeeds.
 //! `call_indirect` indexes one funcref table and traps when the slot is
 //! missing, empty, or a different numeric type. `table.size` returns that
-//! table's length and does not grow it or write a slot. f32 and
+//! table's length and does not grow it or write a slot. `table.init` copies
+//! function indices from an element segment into that table and does not grow
+//! it. Both ranges are checked with `u64` addition before any write. `n == 0`
+//! at either end writes nothing and succeeds. `n == 0` past either end traps
+//! with `OutOfBoundsTable` and writes nothing. Passive element prefix `0x01`
+//! is stored and copied only by `table.init`. An active segment is dropped
+//! after its instantiation copy, so a later `table.init` with a non-zero
+//! length traps and the slots already written stay. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
 //! canonicalize NaN. Non-trapping conversions and reinterpret are implemented.
 //! Reinterpret copies bits and does not canonicalize a NaN. Non-saturating
@@ -30,7 +37,8 @@ use std::fmt;
 
 use crate::error::{Error, Trap};
 use crate::module::{
-    DataMode, ElemOffset, ExportKind, FuncKind, GlobalInit, ImportKind, Module, Table, to_index,
+    DataMode, ElemMode, ElemOffset, ExportKind, FuncKind, GlobalInit, ImportKind, Module, Table,
+    to_index,
 };
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{Composite, FuncType, MAX_I32_PAGES, MemType, ValType};
@@ -233,8 +241,8 @@ impl Instance {
             *slot = value;
         }
 
-        let table = init_table(module, &globals)?;
         let mut owned = module.clone();
+        let table = init_table(&mut owned, &globals)?;
         init_data(&mut owned, &globals, &mut memories)?;
         Ok(Self {
             module: owned,
@@ -570,6 +578,7 @@ impl Instance {
                 let len = u32::try_from(self.table.len()).map_err(|_| Error::broken("table"))?;
                 stack.push(Value::I32(len));
             }
+            Op::TableInit { elem, table } => self.table_init(stack, elem, table)?,
             Op::Drop => {
                 pop(stack)?;
             }
@@ -829,6 +838,44 @@ impl Instance {
         copy_from_segment(memory, segment, start, from, count)
     }
 
+    /// Copy `n` function indices from element segment `elem` at `src` into the
+    /// table at `dest`.
+    ///
+    /// Both ranges are checked before any write. The trap is `OutOfBoundsTable`.
+    /// `n == 0` at either end succeeds and writes nothing. `n == 0` past either
+    /// end traps. A dropped active segment has length 0. Passive segments are
+    /// not emptied, and the table is not grown.
+    fn table_init(&mut self, stack: &mut Vec<Value>, elem: u32, table: u32) -> Result<(), Error> {
+        let len = pop_i32(stack)?;
+        let src = pop_i32(stack)?;
+        let dest = pop_i32(stack)?;
+        if table != 0 {
+            return Err(Error::broken("table"));
+        }
+        let elem_at = to_index(elem)?;
+        let table_len = self.table.len();
+        let seg_len = self
+            .module
+            .elements
+            .get(elem_at)
+            .ok_or(Error::broken("element"))?
+            .funcs
+            .len();
+        table_range_fits(dest, len, table_len)?;
+        table_range_fits(src, len, seg_len)?;
+        let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
+        let from = usize::try_from(src).map_err(|_| Error::broken("table"))?;
+        let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
+        let Instance { module, table, .. } = self;
+        let funcs = module
+            .elements
+            .get(elem_at)
+            .ok_or(Error::broken("element"))?
+            .funcs
+            .as_slice();
+        copy_from_elems(table, funcs, start, from, count)
+    }
+
     /// Empty one data segment. Memory is not written. A second drop succeeds.
     fn data_drop(&mut self, data: u32) -> Result<(), Error> {
         let segment = self
@@ -861,12 +908,24 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
     }
 }
 
-fn init_table(module: &Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Error> {
+/// Copy active element segments into the one funcref table.
+///
+/// Passive segments are skipped and do not require a table. An active segment
+/// with no table is invalid. The end offset is `u64` addition, checked before
+/// any write. `len == 0` at `offset == table.len()` writes nothing and
+/// succeeds. Out of range is `Trap::OutOfBoundsTable` and that segment writes
+/// nothing. After a successful copy, `segment.funcs` is emptied. The table is
+/// not grown. A later failure drops this table and returns no instance.
+fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Error> {
     let Some(declared) = module.tables.first().copied() else {
-        if module.elements.is_empty() {
-            return Ok(Vec::new());
+        if module
+            .elements
+            .iter()
+            .any(|segment| matches!(segment.mode, ElemMode::Active(_)))
+        {
+            return Err(Error::invalid("element table"));
         }
-        return Err(Error::invalid("element table"));
+        return Ok(Vec::new());
     };
     check_table_limits(declared)?;
     let len = usize::try_from(declared.minimum).map_err(|_| Error::resource("table"))?;
@@ -875,8 +934,11 @@ fn init_table(module: &Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Er
         .try_reserve(len)
         .map_err(|_| Error::resource("table"))?;
     table.resize(len, None);
-    for segment in &module.elements {
-        let offset = elem_offset(globals, segment.offset)?;
+    for segment in &mut module.elements {
+        let ElemMode::Active(offset_expr) = segment.mode else {
+            continue;
+        };
+        let offset = elem_offset(globals, offset_expr)?;
         let count = u64::try_from(segment.funcs.len()).map_err(|_| Error::resource("elements"))?;
         let end = u64::from(offset)
             .checked_add(count)
@@ -892,6 +954,7 @@ fn init_table(module: &Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Er
             let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
             *entry = Some(*func);
         }
+        segment.funcs = Vec::new();
     }
     Ok(table)
 }
@@ -1153,6 +1216,46 @@ fn range_fits(offset: u32, len: u32, memory_len: usize) -> Result<(), Error> {
     } else {
         Ok(())
     }
+}
+
+/// Traps when `offset + len` does not fit in `slots`.
+///
+/// The sum is `u64` addition, not wrapping `u32` addition. `len == 0` and
+/// `offset == slots` fits and writes nothing. `len == 0` and `offset > slots`
+/// traps. The trap is `OutOfBoundsTable`, not `OutOfBoundsMemory`.
+fn table_range_fits(offset: u32, len: u32, slots: usize) -> Result<(), Error> {
+    let slots = u64::try_from(slots).map_err(|_| Error::broken("table"))?;
+    if u64::from(offset) + u64::from(len) > slots {
+        Err(Trap::OutOfBoundsTable.into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Copy `len` function indices from `funcs` into `table`. The buffers do not alias.
+///
+/// Callers reject an out-of-range access before this runs, so a trap writes
+/// nothing. No second copy of `funcs` is allocated.
+fn copy_from_elems(
+    table: &mut [Option<u32>],
+    funcs: &[u32],
+    dest: usize,
+    src: usize,
+    len: usize,
+) -> Result<(), Error> {
+    let dest_end = dest.checked_add(len).ok_or(Error::broken("table"))?;
+    let src_end = src.checked_add(len).ok_or(Error::broken("table"))?;
+    let from = funcs.get(src..src_end).ok_or(Error::broken("element"))?;
+    let to = table
+        .get_mut(dest..dest_end)
+        .ok_or(Error::broken("table"))?;
+    if to.len() != from.len() {
+        return Err(Error::broken("table"));
+    }
+    for (slot, func) in to.iter_mut().zip(from) {
+        *slot = Some(*func);
+    }
+    Ok(())
 }
 
 /// Copy `len` bytes from `segment` into `memory`. The buffers do not alias.

@@ -46,6 +46,7 @@ members = [
     "crates/ae-webnn",
     "crates/ae-webgpu",
     "crates/ae-a11y",
+    "crates/ae-agent",
     "crates/ae-devtools",
     "crates/ae-wasm",
     "crates/ae-embed",
@@ -108,6 +109,7 @@ ae-webrtc = { path = "crates/ae-webrtc" }
 ae-webnn = { path = "crates/ae-webnn" }
 ae-webgpu = { path = "crates/ae-webgpu" }
 ae-a11y = { path = "crates/ae-a11y" }
+ae-agent = { path = "crates/ae-agent" }
 ae-devtools = { path = "crates/ae-devtools" }
 ae-wasm = { path = "crates/ae-wasm" }
 ae-embed = { path = "crates/ae-embed" }

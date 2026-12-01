@@ -357,7 +357,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Medium-Large, high confidence.
 
 ### N19 — M12 Agent-Native Engine Superpowers
-- **State**: `planned` (waits on `N14`, `N17`; SDK exposure via `N18`)
+- **State**: `verified` (checkpoint merged from `lane/n19-agent` @ `4f4f5c4`. Owned semantic tree, caller-budgeted preorder outline, id-ordered diff, an ephemeral storage fork, and a quiescence counter. An 8192-node chain is outlined. WebMCP, record/replay, Set-of-Mark, style provenance, and WebArena were not built.)
 - **Requirements covered**: §22 (`ae-agent`: sub-ms semantic tree + budgeted outline + in/out-of-viewport diffs, `read_page`, true-quiescence action engine, atomic visual+semantic snapshots with Set-of-Mark, < 10 ms CoW `fork_ephemeral`, cold snapshot/restore, real style/geometry hidden-text provenance tagging, W3C WebMCP, deterministic mode & bit-identical record/replay, resource budgets)
 - **Implementation prerequisites**: `N14` (CoW `ae-storage-kv`), `N17` (`ae-a11y`/`ae-devtools`)
 - **Acceptance prerequisites**: `N18` (`ae-embed`/`ae-shell-headless`)

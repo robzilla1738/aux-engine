@@ -7,6 +7,8 @@
 //! §10.1.4, §10.3.3, §10.3.5, §10.3.7, §10.6.3, §10.6.4, §10.6.7;
 //! CSS Display 3 §2.7 (blockification); CSS Fragmentation 3 §4 (break tokens).
 
+use std::collections::BTreeMap;
+
 use ae_style::ContainerBox;
 use ae_text::FontSet;
 
@@ -67,6 +69,7 @@ pub(crate) struct LaidBox {
     pub floats: Vec<Fragment>,
     pub break_token: Option<BreakToken>,
     pub containers: Vec<LaidQueryContainer>,
+    static_anchors: BTreeMap<Vec<usize>, StaticAnchor>,
 }
 
 pub(crate) struct FloatPlace<'a> {
@@ -238,13 +241,14 @@ pub(crate) struct FlowState {
     pub placed_in_flow: bool,
     pub saw_clearance: bool,
     pub saw_line: bool,
-    /// Static positions of direct block-level absolute children, by child index.
-    static_anchors: Vec<StaticAnchor>,
+    /// Hypothetical margin edges, relative to this box’s border edge.
+    static_anchors: BTreeMap<Vec<usize>, StaticAnchor>,
 }
 
 struct StaticAnchor {
-    index: usize,
-    pos: AbsStatic,
+    x: f64,
+    y: f64,
+    ltr: bool,
 }
 
 impl FlowState {
@@ -260,7 +264,7 @@ impl FlowState {
             placed_in_flow: false,
             saw_clearance: false,
             saw_line: false,
-            static_anchors: Vec::new(),
+            static_anchors: BTreeMap::new(),
         }
     }
 }
@@ -787,6 +791,14 @@ fn adopt_child(
         && metrics.min_height <= EPS;
     let border_y = flow_border_y(state, &laid, clear, collapse_top, style, bfc_y, exclusions);
     let x = style.border.left + metrics.padding.left + laid.margin_left;
+    if let Some(index) = child_index {
+        for (mut path, mut anchor) in laid.static_anchors {
+            path.insert(0, index);
+            anchor.x += x;
+            anchor.y += border_y;
+            state.static_anchors.insert(path, anchor);
+        }
+    }
     shift_fragment(&mut laid.fragment, x, border_y);
     state.floats.extend(laid.floats);
     state.children.push(laid.fragment);
@@ -933,6 +945,11 @@ fn finish_box(
         floats: if is_bfc { Vec::new() } else { state.floats },
         break_token: state.break_token,
         containers: state.containers,
+        static_anchors: if style.position == Position::Static && ctx.role != Role::Root {
+            state.static_anchors
+        } else {
+            BTreeMap::new()
+        },
     })
 }
 
@@ -1076,9 +1093,8 @@ fn descend_abs_children(
 /// Solves and lays out one out-of-flow box against `walk`'s containing block.
 ///
 /// Absolute and fixed share the solver; only the containing block differs
-/// (CSS 2.2 §9.6.1, §10.3.7, and §10.6.4). A recorded static position exists
-/// only for a direct block-level child of that containing block, so a nested
-/// fixed box that needs one stays unsupported rather than placed at 0.
+/// (CSS 2.2 §9.6.1, §10.3.7, and §10.6.4). Static flow boxes pass their
+/// descendants’ hypothetical positions up to the positioned ancestor.
 fn place_out_of_flow(
     element: &ElementNode<'_>,
     inherited: &Inherited,
@@ -1089,7 +1105,19 @@ fn place_out_of_flow(
     if walk.fragmented {
         return Err(LayoutError::unsupported("position", value));
     }
-    let static_pos = recorded_static(walk.state, walk.path);
+    let static_pos = walk
+        .state
+        .static_anchors
+        .get(walk.path.as_slice())
+        .map(|anchor| AbsStatic {
+            inline: if anchor.ltr {
+                anchor.x - walk.origin.0
+            } else {
+                walk.origin.0 + walk.cb.width - anchor.x
+            },
+            block: anchor.y - walk.origin.1,
+            ltr: anchor.ltr,
+        });
     let mut laid = layout_absolute(
         element,
         inherited,
@@ -1198,7 +1226,7 @@ fn prepend_path(containers: &mut [LaidQueryContainer], path: &[usize]) {
     }
 }
 
-/// Records static position for block-level absolutes that precede any inline or float.
+/// Records static positions for out-of-flow block children before inline content or floats.
 ///
 /// An inline formatting context has no block cursor. A later float, or a float
 /// already in `exclusions`, leaves the position unrecorded.
@@ -1232,7 +1260,7 @@ fn note_ifc_static_absolutes(
     Ok(())
 }
 
-/// Records a direct block-level absolute seen by the block child loop.
+/// Records an out-of-flow block child seen by the block child loop.
 ///
 /// A pending inline run, a float already in this box, or a non-empty exclusion
 /// space leaves the position unrecorded. The cursor and pending margin stay put.
@@ -1266,21 +1294,23 @@ fn push_static_anchor(
     metrics: &BoxMetrics,
     state: &mut FlowState,
 ) {
-    let inline = if style.direction == ae_text::BaseDirection::Ltr {
-        metrics.padding.left
-    } else {
-        metrics.padding.right
-    };
-    state.static_anchors.push(StaticAnchor {
-        index,
-        pos: AbsStatic {
-            inline,
-            block: static_top(used, ctx, style, metrics, state),
+    let ltr = style.direction == ae_text::BaseDirection::Ltr;
+    let content_left = style.border.left + metrics.padding.left;
+    state.static_anchors.insert(
+        vec![index],
+        StaticAnchor {
+            x: if ltr {
+                content_left
+            } else {
+                content_left + metrics.solved.content
+            },
+            y: static_top(used, ctx, style, metrics, state),
+            ltr,
         },
-    });
+    );
 }
 
-/// `hypothetical_border_y - margin-top - border-top`.
+/// Hypothetical top margin edge, relative to this box’s border edge.
 ///
 /// Spec: CSS 2.2 §10.6.4. Same adjoining rules as [`flow_border_y`], including
 /// collapse through a parent with no border-top, padding-top, or min-height.
@@ -1310,24 +1340,7 @@ fn static_top(
     } else {
         tentative
     };
-    let border_top = if ctx.resume.is_none() {
-        style.border.top
-    } else {
-        0.0
-    };
-    border_y - margin_top - border_top
-}
-
-fn recorded_static(state: &FlowState, path: &[usize]) -> Option<AbsStatic> {
-    let index = match path {
-        [index] => *index,
-        _ => return None,
-    };
-    state
-        .static_anchors
-        .iter()
-        .find(|anchor| anchor.index == index)
-        .map(|anchor| anchor.pos)
+    border_y - margin_top
 }
 
 fn layout_absolute(
@@ -1858,6 +1871,7 @@ fn empty_box() -> LaidBox {
         floats: Vec::new(),
         break_token: None,
         containers: Vec::new(),
+        static_anchors: BTreeMap::new(),
     }
 }
 

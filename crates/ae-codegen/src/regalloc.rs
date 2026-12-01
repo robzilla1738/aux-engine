@@ -15,6 +15,9 @@ use crate::program::VReg;
 const PALETTE: usize = 14;
 const SCRATCH_A: u8 = 14;
 const SCRATCH_B: u8 = 15;
+/// Caller-saved scalar doubles. `d8`–`d15` are callee-saved and stay untouched.
+const FP_A: u8 = 30;
+const FP_B: u8 = 31;
 
 /// Colors `insts` and expands spills into `sp`-relative loads and stores.
 pub(crate) fn allocate(insts: &[LInst]) -> Result<Vec<PInst>, CodegenError> {
@@ -299,6 +302,7 @@ impl Emitter {
                 Ok(())
             }
             LInst::Ret { value } => self.emit_ret(value),
+            LInst::FloatToInt { dst, src } => self.emit_float_to_int(dst, src),
         }
     }
 
@@ -329,9 +333,82 @@ impl Emitter {
         left: VReg,
         right: VReg,
     ) -> Result<(), CodegenError> {
+        if op.is_float() {
+            return self.emit_float(op, dst, left, right);
+        }
         let (left_phys, right_phys) = self.read_two(left, right)?;
         let phys = self.dest_phys(dst, &[(left, left_phys), (right, right_phys)])?;
-        self.code.push(binary_inst(op, phys, left_phys, right_phys));
+        self.code
+            .push(binary_inst(op, phys, left_phys, right_phys)?);
+        self.store(dst, phys)
+    }
+
+    /// Float values stay in general registers as bit patterns. Each op copies
+    /// them through caller-saved `d30`/`d31` and writes the bits back.
+    fn emit_float(
+        &mut self,
+        op: Opcode,
+        dst: VReg,
+        left: VReg,
+        right: VReg,
+    ) -> Result<(), CodegenError> {
+        let (left_phys, right_phys) = self.read_two(left, right)?;
+        let phys = self.dest_phys(dst, &[(left, left_phys), (right, right_phys)])?;
+        self.code.push(PInst::FmovToD {
+            dest: FP_A,
+            src: left_phys,
+        });
+        self.code.push(PInst::FmovToD {
+            dest: FP_B,
+            src: right_phys,
+        });
+        let arith = match op {
+            Opcode::FAdd => PInst::Fadd {
+                dest: FP_A,
+                left: FP_A,
+                right: FP_B,
+            },
+            Opcode::FSub => PInst::Fsub {
+                dest: FP_A,
+                left: FP_A,
+                right: FP_B,
+            },
+            Opcode::FMul => PInst::Fmul {
+                dest: FP_A,
+                left: FP_A,
+                right: FP_B,
+            },
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::Shl
+            | Opcode::Shr => {
+                return Err(CodegenError::Internal("integer op in the float encoder"));
+            }
+        };
+        self.code.push(arith);
+        self.code.push(PInst::FmovToX {
+            dest: phys,
+            src: FP_A,
+        });
+        self.store(dst, phys)
+    }
+
+    fn emit_float_to_int(&mut self, dst: VReg, src: VReg) -> Result<(), CodegenError> {
+        let mut reserved = Vec::new();
+        let src_phys = self.read(src, &mut reserved)?;
+        let phys = self.dest_phys(dst, &[(src, src_phys)])?;
+        self.code.push(PInst::FmovToD {
+            dest: FP_A,
+            src: src_phys,
+        });
+        self.code.push(PInst::Fcvtzs {
+            dest: phys,
+            src: FP_A,
+        });
         self.store(dst, phys)
     }
 
@@ -495,8 +572,8 @@ fn free_scratch(reserved: &[u8]) -> Result<u8, CodegenError> {
     Err(CodegenError::RegisterAllocation)
 }
 
-fn binary_inst(op: Opcode, dest: u8, left: u8, right: u8) -> PInst {
-    match op {
+fn binary_inst(op: Opcode, dest: u8, left: u8, right: u8) -> Result<PInst, CodegenError> {
+    Ok(match op {
         Opcode::Add => PInst::AddReg { dest, left, right },
         Opcode::Sub => PInst::SubReg { dest, left, right },
         Opcode::And => PInst::AndReg { dest, left, right },
@@ -505,7 +582,10 @@ fn binary_inst(op: Opcode, dest: u8, left: u8, right: u8) -> PInst {
         Opcode::Mul => PInst::Mul { dest, left, right },
         Opcode::Shl => PInst::Lsl { dest, left, right },
         Opcode::Shr => PInst::Lsr { dest, left, right },
-    }
+        Opcode::FAdd | Opcode::FSub | Opcode::FMul => {
+            return Err(CodegenError::Internal("integer encoder saw a float op"));
+        }
+    })
 }
 
 #[cfg(test)]
@@ -568,6 +648,65 @@ mod tests {
         assert_eq!(run(&bytes, &[])?, expected);
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         assert_eq!(crate::wx::execute(&bytes, &[])?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn spilled_float_adds_reload_and_match() -> Result<(), crate::error::CodegenError> {
+        let count = 16_u16;
+        let mut insts = Vec::new();
+        let mut sources = Vec::new();
+        for value in 1..=count {
+            let dst = VReg(value - 1);
+            sources.push(dst);
+            insts.push(LInst::MovZ {
+                dst,
+                imm16: 0x3FF0 + value,
+                shift_hw: 3,
+            });
+        }
+        let Some(first) = sources.first().copied() else {
+            return Err(crate::error::CodegenError::Internal("float chain"));
+        };
+        let mut acc = first;
+        let mut next = count;
+        let mut expected_bits = u64::from(0x3FF1_u16) << 48;
+        for src in sources.iter().copied().skip(1) {
+            let dst = VReg(next);
+            next = next
+                .checked_add(1)
+                .ok_or(crate::error::CodegenError::TooManyValues)?;
+            insts.push(LInst::Binary {
+                op: Opcode::FAdd,
+                dst,
+                left: acc,
+                right: src,
+            });
+            let lane = u16::try_from(src.index())
+                .ok()
+                .and_then(|index| 0x3FF0_u16.checked_add(index))
+                .and_then(|lane| lane.checked_add(1))
+                .ok_or(crate::error::CodegenError::Internal("float lane"))?;
+            let right_bits = u64::from(lane) << 48;
+            expected_bits = (f64::from_bits(expected_bits) + f64::from_bits(right_bits)).to_bits();
+            acc = dst;
+        }
+        insts.push(LInst::Ret { value: acc });
+        let machine = allocate(&insts)?;
+        assert!(
+            machine
+                .iter()
+                .any(|inst| matches!(inst, PInst::StrSp { .. }))
+        );
+        assert!(
+            machine
+                .iter()
+                .any(|inst| matches!(inst, PInst::Fadd { .. }))
+        );
+        let bytes = encode(&machine)?;
+        assert_eq!(run(&bytes, &[])?, expected_bits);
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        assert_eq!(crate::wx::execute(&bytes, &[])?, expected_bits);
         Ok(())
     }
 }

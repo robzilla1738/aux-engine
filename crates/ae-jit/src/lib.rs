@@ -1,21 +1,25 @@
 #![forbid(unsafe_code)]
 
-//! Baseline JIT for straight-line integer arithmetic.
+//! Baseline JIT for straight-line integer and binary64 arithmetic.
 //!
 //! Spec: SPEC.md §14 (Tier 1 baseline) and §4 (JIT W^X). A bytecode function
 //! whose result is a straight-line chain of exact integer add, subtract,
 //! multiply, bitwise and/or/xor, or shift is lowered into [`ae_codegen`] SSA
-//! and emitted as arm64. [`eval`] publishes that leaf with the existing W^X
-//! path. Every other function deopts to the Tier 0 interpreter in [`ae_js_vm`].
+//! and emitted as arm64. A straight-line chain of finite `f64` add, subtract,
+//! and multiply is emitted the same way. [`eval`] publishes that leaf with the
+//! existing W^X path. Every other function deopts to the Tier 0 interpreter
+//! in [`ae_js_vm`].
 //!
 //! An operation on known integers is compiled only when its ECMAScript number
 //! result is an exact `i64` equal to the mathematical integer operation. Shifts
 //! use the codegen mask (six bits) only when that result is the JavaScript
-//! result. A wide immediate that would need a blinding key is refused and
-//! interpreted, so this crate never publishes an unblinded constant.
+//! result. A wide integer immediate that would need a blinding key is refused
+//! and interpreted, so this crate never publishes an unblinded constant.
+//! Multi-lane `f64` bit patterns are blinded with [`FLOAT_BLINDING_KEY`].
 //!
-//! Not in this slice: DOMJIT, loop OSR, floats, value guards, Tier 2, Tier 3 JS
-//! lowering, deopt back into a live frame, and blinding-key publication.
+//! Not in this slice: DOMJIT, loop OSR, division, remainder, value guards,
+//! Tier 2, Tier 3 JS lowering, deopt back into a live frame, and random
+//! blinding-key publication.
 
 use std::fmt;
 
@@ -73,6 +77,9 @@ pub enum Baseline {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// `value` is `x0` after the published leaf returned. Not an interpreter result.
+    ///
+    /// An exact integer, including an `f64` chain whose result is that integer,
+    /// is the integer. Any other finite `f64` result is the IEEE-754 bit pattern.
     Emitted {
         /// Leaf return value.
         value: u64,
@@ -86,24 +93,39 @@ pub enum Outcome {
     },
 }
 
-/// Lowers `func` when it is a straight-line exact integer computation.
+/// Blinding key for multi-lane `f64` bit patterns.
 ///
-/// Constants must be exact integers. Each add, subtract, multiply, bitwise
-/// and/or/xor, or shift on known integers is compiled only when the ECMAScript
-/// result is an exact `i64` equal to the mathematical operation. Shifts follow
-/// the codegen count mask (six bits) only when that matches JavaScript.
-/// Arguments are the `ae-codegen` integer ABI and are not value-guarded. Any
-/// other opcode refuses with [`Baseline::Deopt`].
+/// Integer leaves keep a zero key and deopt rather than publish a wide immediate.
+/// A random per-compilation key is still open.
+const FLOAT_BLINDING_KEY: u64 = 0xA5A5_A5A5_A5A5_A5A5;
+
+/// Lowers `func` when it is a straight-line exact integer or finite `f64` computation.
+///
+/// Constants that are exact integers stay on the integer opcodes. Each add,
+/// subtract, multiply, bitwise and/or/xor, or shift on known integers is compiled
+/// only when the ECMAScript result is an exact `i64` equal to the mathematical
+/// operation. Shifts follow the codegen count mask (six bits) only when that
+/// matches JavaScript. Finite numbers that are not that integer case lower to
+/// `fadd`, `fsub`, and `fmul`. A non-finite result deopts. Arguments are the
+/// `ae-codegen` integer ABI and are not value-guarded. Division, remainder, and
+/// any other opcode refuse with [`Baseline::Deopt`].
 ///
 /// # Errors
 /// Returns [`BaselineError::Codegen`] when a leaf that should publish is rejected
 /// for a reason other than a missing blinding key.
 #[must_use = "a deopt must be interpreted"]
 pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, BaselineError> {
-    let Some(ssa) = lower(func, constants) else {
+    let Some(leaf) = lower(func, constants) else {
         return Ok(Baseline::Deopt);
     };
-    match ae_codegen::compile(&ssa, &CompileOptions::default()) {
+    let options = if leaf.floats {
+        CompileOptions {
+            blinding_key: FLOAT_BLINDING_KEY,
+        }
+    } else {
+        CompileOptions::default()
+    };
+    match ae_codegen::compile(&leaf.func, &options) {
         Ok(code) => Ok(Baseline::Code(code)),
         Err(CodegenError::BlindingKeyRequired) => Ok(Baseline::Deopt),
         Err(error) => Err(error.into()),
@@ -160,30 +182,52 @@ fn interpreter_cage() -> GcConfig {
     }
 }
 
-/// A register holding an exact integer input or a compiled integer op.
+/// A register holding a known number, an integer argument, or a compiled op.
 #[derive(Clone, Copy)]
 enum Sym {
+    /// Exact integer. Not an `f64` bit pattern.
     Imm(i64),
+    /// Finite `f64` that is not an exact `i64`. The payload is IEEE-754 bits.
+    Num(u64),
     Arg(u8),
     /// Index into [`Shape::nodes`].
     Bin(u32),
 }
 
-/// Compile-time knowledge of an integer symbol.
+/// Compile-time knowledge of a symbol.
 #[derive(Clone, Copy)]
 enum Fact {
-    Exact(i64),
+    Int(i64),
+    /// Finite `f64` bits.
+    Num(u64),
     /// Argument, or an op that depends on one. Integer ABI, no value guard.
     Runtime,
 }
 
+#[derive(Clone, Copy)]
+enum Arith {
+    Int(Opcode),
+    Float(FloatOp),
+}
+
+#[derive(Clone, Copy)]
+enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+}
+
 struct Node {
-    op: Opcode,
+    op: Arith,
     left: Sym,
     right: Sym,
-    /// Exact result when both inputs are known and the op matches JavaScript.
-    /// `None` is an argument-dependent integer-ABI value.
-    known: Option<i64>,
+    fact: Fact,
+}
+
+struct Leaf {
+    func: Function,
+    /// The leaf contains an `f64` operator, so wide bit patterns may be blinded.
+    floats: bool,
 }
 
 struct Shape {
@@ -195,7 +239,7 @@ struct Shape {
     op_count: usize,
 }
 
-fn lower(func: &ByteFunc, constants: &[Constant]) -> Option<Function> {
+fn lower(func: &ByteFunc, constants: &[Constant]) -> Option<Leaf> {
     let mut shape = Shape {
         cells: Vec::new(),
         nodes: Vec::new(),
@@ -242,10 +286,13 @@ impl Shape {
         let Some(Constant::Number(value)) = constants.get(index) else {
             return false;
         };
-        let Some(integer) = exact_i64(*value) else {
-            return false;
-        };
-        self.write(dst, Sym::Imm(integer))
+        if let Some(integer) = exact_i64(*value) {
+            return self.write(dst, Sym::Imm(integer));
+        }
+        if value.is_finite() {
+            return self.write(dst, Sym::Num(value.to_bits()));
+        }
+        false
     }
 
     fn load_arg(&mut self, dst: u32, index: u32) -> bool {
@@ -263,40 +310,44 @@ impl Shape {
     }
 
     fn binary(&mut self, dst: u32, op: u8, left: u32, right: u32) -> bool {
-        let Some(opcode) = integer_opcode(op) else {
-            return false;
-        };
         let Some(lhs) = self.read(left) else {
             return false;
         };
         let Some(rhs) = self.read(right) else {
             return false;
         };
-        let Some(left_known) = self.known(lhs) else {
+        let Some(left_fact) = self.known(lhs) else {
             return false;
         };
-        let Some(right_known) = self.known(rhs) else {
+        let Some(right_fact) = self.known(rhs) else {
             return false;
         };
-        let known = if let (Fact::Exact(left_value), Fact::Exact(right_value)) =
-            (left_known, right_known)
+        if let Some(opcode) = integer_opcode(op)
+            && let Some(node) = integer_node(opcode, lhs, rhs, left_fact, right_fact)
         {
-            match js_integer_op(opcode, left_value, right_value) {
-                Some(value) => Some(value),
-                None => return false,
-            }
-        } else {
-            None
+            return self.push_node(dst, node);
+        }
+        // Two exact integers that miss the integer rule stay on the interpreter.
+        // Falling through would turn `9007199254740991+2` into a float add.
+        if matches!(left_fact, Fact::Int(_) | Fact::Runtime)
+            && matches!(right_fact, Fact::Int(_) | Fact::Runtime)
+        {
+            return false;
+        }
+        let Some(float_op) = float_op(op) else {
+            return false;
         };
+        let Some(node) = float_node(float_op, lhs, rhs, left_fact, right_fact) else {
+            return false;
+        };
+        self.push_node(dst, node)
+    }
+
+    fn push_node(&mut self, dst: u32, node: Node) -> bool {
         let Some(index) = u32::try_from(self.nodes.len()).ok() else {
             return false;
         };
-        self.nodes.push(Node {
-            op: opcode,
-            left: lhs,
-            right: rhs,
-            known,
-        });
+        self.nodes.push(node);
         self.write(dst, Sym::Bin(index))
     }
 
@@ -333,15 +384,12 @@ impl Shape {
     /// `None` means the symbol is not a value this shape built.
     fn known(&self, sym: Sym) -> Option<Fact> {
         match sym {
-            Sym::Imm(value) => Some(Fact::Exact(value)),
+            Sym::Imm(value) => Some(Fact::Int(value)),
+            Sym::Num(bits) => Some(Fact::Num(bits)),
             Sym::Arg(_) => Some(Fact::Runtime),
             Sym::Bin(index) => {
                 let index = usize::try_from(index).ok()?;
-                let known = self.nodes.get(index)?.known;
-                Some(match known {
-                    Some(value) => Fact::Exact(value),
-                    None => Fact::Runtime,
-                })
+                Some(self.nodes.get(index)?.fact)
             }
         }
     }
@@ -368,22 +416,43 @@ impl Shape {
         true
     }
 
-    fn build(&self, ret: Sym) -> Option<Function> {
+    fn build(&self, ret: Sym) -> Option<Leaf> {
         let (arg_count, live) = self.plan(ret)?;
         let mut func = Function::new(arg_count).ok()?;
         let mut values = vec![None; self.nodes.len()];
+        let mut floats = false;
         for (index, node) in self.nodes.iter().enumerate() {
             if !*live.get(index)? {
                 continue;
             }
-            let left = Self::materialize(&mut func, node.left, &values)?;
-            let right = Self::materialize(&mut func, node.right, &values)?;
-            let value = func.binary(node.op, left, right).ok()?;
+            let value = match node.op {
+                Arith::Int(op) => {
+                    let left = Self::materialize_int(&mut func, node.left, &values)?;
+                    let right = Self::materialize_int(&mut func, node.right, &values)?;
+                    func.binary(op, left, right).ok()?
+                }
+                Arith::Float(op) => {
+                    floats = true;
+                    let left = self.materialize_float(&mut func, node.left, &values)?;
+                    let right = self.materialize_float(&mut func, node.right, &values)?;
+                    func.binary(float_opcode(op), left, right).ok()?
+                }
+            };
             *values.get_mut(index)? = Some(value);
         }
-        let value = Self::materialize(&mut func, ret, &values)?;
+        let mut value = if self.float_bits(ret).is_some() {
+            self.materialize_float(&mut func, ret, &values)?
+        } else {
+            Self::materialize_int(&mut func, ret, &values)?
+        };
+        if let Some(bits) = self.float_bits(ret)
+            && exact_i64(f64::from_bits(bits)).is_some()
+        {
+            value = func.float_to_int(value).ok()?;
+            floats = true;
+        }
         func.set_return(value).ok()?;
-        Some(func)
+        Some(Leaf { func, floats })
     }
 
     fn plan(&self, ret: Sym) -> Option<(u8, Vec<bool>)> {
@@ -392,7 +461,7 @@ impl Shape {
         let mut stack = vec![ret];
         while let Some(sym) = stack.pop() {
             match sym {
-                Sym::Imm(_) => {}
+                Sym::Imm(_) | Sym::Num(_) => {}
                 Sym::Arg(index) => {
                     count = count.max(index.checked_add(1)?);
                 }
@@ -403,15 +472,58 @@ impl Shape {
                     }
                     *live.get_mut(index)? = true;
                     let node = self.nodes.get(index)?;
-                    stack.push(node.left);
-                    stack.push(node.right);
+                    match node.op {
+                        Arith::Int(_) => {
+                            stack.push(node.left);
+                            stack.push(node.right);
+                        }
+                        Arith::Float(_) => {
+                            if !self.float_immediate(node.left) {
+                                stack.push(node.left);
+                            }
+                            if !self.float_immediate(node.right) {
+                                stack.push(node.right);
+                            }
+                        }
+                    }
                 }
             }
         }
         Some((count, live))
     }
 
-    fn materialize(func: &mut Function, sym: Sym, values: &[Option<Value>]) -> Option<Value> {
+    /// An integer-valued input of a float op is rematerialized as `f64` bits.
+    fn float_immediate(&self, sym: Sym) -> bool {
+        match sym {
+            Sym::Imm(_) | Sym::Num(_) => true,
+            Sym::Arg(_) => false,
+            Sym::Bin(index) => {
+                let Some(index) = usize::try_from(index).ok() else {
+                    return false;
+                };
+                matches!(
+                    self.nodes.get(index).map(|node| node.fact),
+                    Some(Fact::Int(_))
+                )
+            }
+        }
+    }
+
+    fn float_bits(&self, sym: Sym) -> Option<u64> {
+        match sym {
+            Sym::Num(bits) => Some(bits),
+            Sym::Bin(index) => {
+                let index = usize::try_from(index).ok()?;
+                match self.nodes.get(index)?.fact {
+                    Fact::Num(bits) => Some(bits),
+                    Fact::Int(_) | Fact::Runtime => None,
+                }
+            }
+            Sym::Imm(_) | Sym::Arg(_) => None,
+        }
+    }
+
+    fn materialize_int(func: &mut Function, sym: Sym, values: &[Option<Value>]) -> Option<Value> {
         match sym {
             Sym::Imm(immediate) => func.iconst(immediate).ok(),
             Sym::Arg(index) => func.arg(index).ok(),
@@ -419,7 +531,106 @@ impl Shape {
                 let index = usize::try_from(index).ok()?;
                 values.get(index).copied().flatten()
             }
+            Sym::Num(_) => None,
         }
+    }
+
+    fn materialize_float(
+        &self,
+        func: &mut Function,
+        sym: Sym,
+        values: &[Option<Value>],
+    ) -> Option<Value> {
+        match sym {
+            Sym::Imm(integer) => func.iconst(f64_bits(i64_to_f64(integer))).ok(),
+            Sym::Num(bits) => func.iconst(bits.cast_signed()).ok(),
+            Sym::Arg(_) => None,
+            Sym::Bin(index) => {
+                let index = usize::try_from(index).ok()?;
+                match self.nodes.get(index)?.fact {
+                    Fact::Num(_) => values.get(index).copied().flatten(),
+                    Fact::Int(integer) => func.iconst(f64_bits(i64_to_f64(integer))).ok(),
+                    Fact::Runtime => None,
+                }
+            }
+        }
+    }
+}
+
+fn integer_node(op: Opcode, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
+    if !integer_domain(lhs) || !integer_domain(rhs) {
+        return None;
+    }
+    let fact = match (lhs, rhs) {
+        (Fact::Int(left_value), Fact::Int(right_value)) => {
+            Fact::Int(js_integer_op(op, left_value, right_value)?)
+        }
+        _ => Fact::Runtime,
+    };
+    Some(Node {
+        op: Arith::Int(op),
+        left,
+        right,
+        fact,
+    })
+}
+
+fn float_node(op: FloatOp, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
+    let left_value = finite_f64(lhs)?;
+    let right_value = finite_f64(rhs)?;
+    let bits = op.apply(left_value, right_value)?;
+    Some(Node {
+        op: Arith::Float(op),
+        left,
+        right,
+        fact: Fact::Num(bits),
+    })
+}
+
+fn integer_domain(fact: Fact) -> bool {
+    matches!(fact, Fact::Int(_) | Fact::Runtime)
+}
+
+fn finite_f64(fact: Fact) -> Option<f64> {
+    match fact {
+        Fact::Int(value) => Some(i64_to_f64(value)),
+        Fact::Num(bits) => {
+            let value = f64::from_bits(bits);
+            value.is_finite().then_some(value)
+        }
+        Fact::Runtime => None,
+    }
+}
+
+fn f64_bits(value: f64) -> i64 {
+    value.to_bits().cast_signed()
+}
+
+fn float_op(op: u8) -> Option<FloatOp> {
+    match op {
+        BIN_ADD => Some(FloatOp::Add),
+        BIN_SUB => Some(FloatOp::Sub),
+        BIN_MUL => Some(FloatOp::Mul),
+        _ => None,
+    }
+}
+
+fn float_opcode(op: FloatOp) -> Opcode {
+    match op {
+        FloatOp::Add => Opcode::FAdd,
+        FloatOp::Sub => Opcode::FSub,
+        FloatOp::Mul => Opcode::FMul,
+    }
+}
+
+impl FloatOp {
+    fn apply(self, left: f64, right: f64) -> Option<u64> {
+        let value = match self {
+            Self::Add => left + right,
+            Self::Sub => left - right,
+            Self::Mul => left * right,
+        };
+        value.is_finite().then_some(value.to_bits())
     }
 }
 
@@ -470,6 +681,7 @@ fn js_f64(op: Opcode, left: i64, right: i64) -> Option<f64> {
         Opcode::Shr => Some(i64_to_f64(i64::from(
             to_int32(left)?.wrapping_shr(js_shift_count(right)?),
         ))),
+        Opcode::FAdd | Opcode::FSub | Opcode::FMul => None,
     }
 }
 
@@ -481,6 +693,7 @@ fn math_i128(op: Opcode, left: i64, right: i64) -> Option<i128> {
         Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Shl | Opcode::Shr => {
             codegen_i64(op, left, right).map(i128::from)
         }
+        Opcode::FAdd | Opcode::FSub | Opcode::FMul => None,
     }
 }
 
@@ -496,6 +709,7 @@ fn codegen_i64(op: Opcode, left: i64, right: i64) -> Option<i64> {
         Opcode::Xor => left ^ right,
         Opcode::Shl => left.wrapping_shl(masked_shift(right)?),
         Opcode::Shr => left.wrapping_shr(masked_shift(right)?),
+        Opcode::FAdd | Opcode::FSub | Opcode::FMul => return None,
     };
     Some(bits.cast_signed())
 }
@@ -767,6 +981,136 @@ mod tests {
         Ok(())
     }
 
+    fn fp_count(bytes: &[u8], opcode: u32) -> usize {
+        bytes
+            .chunks(4)
+            .filter(|word| word_bits(word) & 0xFFE0_FC00 == opcode)
+            .count()
+    }
+
+    fn has_fcvtzs(bytes: &[u8]) -> bool {
+        bytes
+            .chunks(4)
+            .any(|word| word_bits(word) & 0xFFFF_FC00 == 0x9E78_0000)
+    }
+
+    fn word_bits(word: &[u8]) -> u32 {
+        u32::from_le_bytes([
+            word.first().copied().unwrap_or(0),
+            word.get(1).copied().unwrap_or(0),
+            word.get(2).copied().unwrap_or(0),
+            word.get(3).copied().unwrap_or(0),
+        ])
+    }
+
+    fn reference_float(
+        op: Opcode,
+        left: f64,
+        right: f64,
+    ) -> Result<ae_codegen::CompiledCode, BaselineError> {
+        let mut func = Function::new(0)?;
+        let lhs = func.iconst(left.to_bits().cast_signed())?;
+        let rhs = func.iconst(right.to_bits().cast_signed())?;
+        let value = func.binary(op, lhs, rhs)?;
+        func.set_return(value)?;
+        Ok(ae_codegen::compile(
+            &func,
+            &CompileOptions {
+                blinding_key: super::FLOAT_BLINDING_KEY,
+            },
+        )?)
+    }
+
+    #[test]
+    fn emitted_f64_add_matches_the_interpreter() -> Result<(), BaselineError> {
+        let source = "1.5 + 1.25";
+        let interpreted = super::interpret(source)?;
+        assert_eq!(interpreted, "2.75");
+        match eval(source)? {
+            Outcome::Emitted { value, code } => {
+                assert_eq!(value, 2.75_f64.to_bits());
+                assert_eq!(fp_count(code.bytes(), 0x1E60_2800), 1, "fadd missing");
+                assert!(!has_fcvtzs(code.bytes()));
+                assert_eq!(run(&code, &[])?, value);
+                let expected = reference_float(Opcode::FAdd, 1.5, 1.25)?;
+                assert_eq!(code.bytes(), expected.bytes());
+            }
+            Outcome::Deoptimized { value } => {
+                return Err(BaselineError::Bytecode(format!("interpreted {value}")));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn emitted_float_chain_returns_integer_80() -> Result<(), BaselineError> {
+        let source = "(20.5 + 21.5) * 2 - 4";
+        assert_eq!(super::interpret(source)?, "80");
+        match eval(source)? {
+            Outcome::Emitted { value, code } => {
+                assert_eq!(value, 80);
+                assert!(fp_count(code.bytes(), 0x1E60_2800) >= 1, "fadd missing");
+                assert!(fp_count(code.bytes(), 0x1E60_0800) >= 1, "fmul missing");
+                assert!(fp_count(code.bytes(), 0x1E60_3800) >= 1, "fsub missing");
+                assert!(has_fcvtzs(code.bytes()), "integer return was not fcvtzs");
+                assert_eq!(run(&code, &[])?, 80);
+                let mut expected = Function::new(0)?;
+                let left = expected.iconst(20.5_f64.to_bits().cast_signed())?;
+                let right = expected.iconst(21.5_f64.to_bits().cast_signed())?;
+                let sum = expected.binary(Opcode::FAdd, left, right)?;
+                let two = expected.iconst(2.0_f64.to_bits().cast_signed())?;
+                let product = expected.binary(Opcode::FMul, sum, two)?;
+                let four = expected.iconst(4.0_f64.to_bits().cast_signed())?;
+                let diff = expected.binary(Opcode::FSub, product, four)?;
+                let integer = expected.float_to_int(diff)?;
+                expected.set_return(integer)?;
+                let expected = ae_codegen::compile(
+                    &expected,
+                    &CompileOptions {
+                        blinding_key: super::FLOAT_BLINDING_KEY,
+                    },
+                )?;
+                assert_eq!(code.bytes(), expected.bytes());
+            }
+            Outcome::Deoptimized { value } => {
+                return Err(BaselineError::Bytecode(format!("interpreted {value}")));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn straight_float_ops_emit_without_a_depth_cap() -> Result<(), BaselineError> {
+        let mut source = String::from("1.25");
+        for _ in 0..63 {
+            source.push_str("+1.25");
+        }
+        assert_eq!(emitted_value(&source)?, 80);
+        let program = bytecode(&source)?;
+        let func = entry(&program)?;
+        let code = require_code(func, &program.constants)?;
+        assert!(fp_count(code.bytes(), 0x1E60_2800) >= 63);
+        assert!(has_fcvtzs(code.bytes()));
+        let wide = "0.1+0.2";
+        match eval(wide)? {
+            Outcome::Emitted { value, code } => {
+                let sum = 0.1_f64 + 0.2_f64;
+                assert_eq!(value, sum.to_bits());
+                assert_eq!(super::interpret(wide)?, format!("{sum}"));
+                assert!(fp_count(code.bytes(), 0x1E60_2800) >= 1);
+                assert_eq!(run(&code, &[])?, value);
+            }
+            Outcome::Deoptimized { value } => {
+                return Err(BaselineError::Bytecode(format!(
+                    "{wide} interpreted {value}"
+                )));
+            }
+        }
+        assert_eq!(emitted_value("3.5-1.25")?, 2.25_f64.to_bits());
+        assert_eq!(emitted_value("1.5*2")?, 3);
+        Ok(())
+    }
+
     #[test]
     fn unsupported_bytecode_deopts_to_the_interpreter() -> Result<(), BaselineError> {
         let cases = [
@@ -775,6 +1119,12 @@ mod tests {
             ("(9007199254740991+2)-2", "9007199254740990"),
             ("100000+100000", "200000"),
             ("1/2", "0.5"),
+            ("5%2", "1"),
+            ("1.5/2", "0.75"),
+            ("1.5+'a'", "1.5a"),
+            ("'a'+1.5", "a1.5"),
+            ("1e308*2", "Infinity"),
+            ("1.5<<1", "2"),
             ("1<<40", "256"),
             ("1<<31", "-2147483648"),
             ("2147483648&2147483648", "-2147483648"),

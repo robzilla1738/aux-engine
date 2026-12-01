@@ -5,11 +5,10 @@
 //! Spec: SPEC.md §14 (Tier 1 baseline) and §4 (JIT W^X). A bytecode function
 //! whose result is a straight-line chain of exact integer add, subtract,
 //! multiply, bitwise and/or/xor, or shift is lowered into [`ae_codegen`] SSA
-//! and emitted as arm64. A straight-line chain of finite `f64` add, subtract,
-//! and multiply, and straight-line `f64` division and remainder, is emitted the
-//! same way. Division publishes `Infinity` and `NaN`. Remainder follows
-//! `Number::remainder`. Add, subtract, and multiply still deopt when the result
-//! is not finite. [`eval`] publishes that leaf with the existing W^X path.
+//! and emitted as arm64. A straight-line chain of `f64` add, subtract, multiply,
+//! division, and remainder is emitted the same way. Those operators publish
+//! `Infinity` and `NaN`. Remainder follows `Number::remainder`. [`eval`]
+//! publishes that leaf with the existing W^X path.
 //! Every other function deopts to the Tier 0 interpreter in [`ae_js_vm`].
 //!
 //! An operation on known integers is compiled only when its ECMAScript number
@@ -102,18 +101,19 @@ pub enum Outcome {
 /// A random per-compilation key is still open.
 const FLOAT_BLINDING_KEY: u64 = 0xA5A5_A5A5_A5A5_A5A5;
 
-/// Lowers `func` when it is a straight-line exact integer or finite `f64` computation.
+/// Lowers `func` when it is a straight-line exact integer or `f64` computation.
 ///
 /// Constants that are exact integers stay on the integer opcodes. Each add,
 /// subtract, multiply, bitwise and/or/xor, or shift on known integers is compiled
 /// only when the ECMAScript result is an exact `i64` equal to the mathematical
 /// operation. Shifts follow the codegen count mask (six bits) only when that
-/// matches JavaScript. Finite numbers that are not that integer case lower to
-/// `fadd`, `fsub`, and `fmul`. Those three deopt when the result is not finite.
-/// Division lowers to `fdiv` for integer or finite inputs, including a
-/// non-finite result (`Infinity` or `NaN`). Remainder lowers to `frem` for the
-/// same inputs. Arguments are the `ae-codegen` integer ABI and are not
-/// value-guarded. Any other opcode refuses with [`Baseline::Deopt`].
+/// matches JavaScript. Numbers that are not that integer case lower to `fadd`,
+/// `fsub`, and `fmul`, including a non-finite result (`Infinity` or `NaN`).
+/// Division lowers to `fdiv` for known numeric inputs, including a non-finite
+/// result. Remainder lowers to `frem` for the same inputs. `FCVTZS` is used only
+/// when the `f64` result is an exact `i64`. Arguments are the `ae-codegen`
+/// integer ABI and are not value-guarded. Any other opcode refuses with
+/// [`Baseline::Deopt`].
 ///
 /// # Errors
 /// Returns [`BaselineError::Codegen`] when a leaf that should publish is rejected
@@ -203,8 +203,7 @@ enum Sym {
 #[derive(Clone, Copy)]
 enum Fact {
     Int(i64),
-    /// IEEE-754 bits. Add, subtract, and multiply store only finite values.
-    /// Division may store `Infinity` or `NaN`. Remainder may store `NaN`.
+    /// IEEE-754 bits, including `Infinity` and `NaN`. Not an exact `i64`.
     Num(u64),
     /// Argument, or an op that depends on one. Integer ABI, no value guard.
     Runtime,
@@ -613,9 +612,9 @@ fn integer_node(op: Opcode, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Opti
 }
 
 fn float_node(op: FloatOp, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
-    let left_value = float_input(op, lhs)?;
-    let right_value = float_input(op, rhs)?;
-    let bits = op.apply(left_value, right_value)?;
+    let left_value = float_input(lhs)?;
+    let right_value = float_input(rhs)?;
+    let bits = op.apply(left_value, right_value);
     Some(Node {
         op: Arith::Float(op),
         left,
@@ -628,20 +627,13 @@ fn integer_domain(fact: Fact) -> bool {
     matches!(fact, Fact::Int(_) | Fact::Runtime)
 }
 
-/// Add, subtract, and multiply require finite inputs. Division and remainder
-/// accept a non-finite input so a later operator can keep a straight-line
-/// `Infinity` or `NaN`.
-fn float_input(op: FloatOp, fact: Fact) -> Option<f64> {
+/// Known number for a float op. A runtime value is not guarded, so it deopts.
+/// Non-finite inputs stay on IEEE-754 for add, subtract, multiply, division,
+/// and remainder.
+fn float_input(fact: Fact) -> Option<f64> {
     match fact {
         Fact::Int(value) => Some(i64_to_f64(value)),
-        Fact::Num(bits) => {
-            let value = f64::from_bits(bits);
-            if matches!(op, FloatOp::Div | FloatOp::Rem) || value.is_finite() {
-                Some(value)
-            } else {
-                None
-            }
-        }
+        Fact::Num(bits) => Some(f64::from_bits(bits)),
         Fact::Runtime => None,
     }
 }
@@ -680,18 +672,14 @@ fn float_opcode(op: FloatOp) -> Opcode {
 }
 
 impl FloatOp {
-    fn apply(self, left: f64, right: f64) -> Option<u64> {
-        let value = match self {
-            Self::Add => left + right,
-            Self::Sub => left - right,
-            Self::Mul => left * right,
-            Self::Div => left / right,
-            Self::Rem => return Some(number_remainder(left.to_bits(), right.to_bits())),
-        };
-        if matches!(self, Self::Div) || value.is_finite() {
-            Some(value.to_bits())
-        } else {
-            None
+    /// IEEE-754 result bits, including `Infinity` and `NaN`.
+    fn apply(self, left: f64, right: f64) -> u64 {
+        match self {
+            Self::Add => (left + right).to_bits(),
+            Self::Sub => (left - right).to_bits(),
+            Self::Mul => (left * right).to_bits(),
+            Self::Div => (left / right).to_bits(),
+            Self::Rem => number_remainder(left.to_bits(), right.to_bits()),
         }
     }
 }
@@ -1173,6 +1161,12 @@ mod tests {
         Ok(())
     }
 
+    /// Scalar `FADD` (double): `word & 0xFFE0_FC00 == 0x1E60_2800`.
+    const FADD: u32 = 0x1E60_2800;
+    /// Scalar `FSUB` (double): `word & 0xFFE0_FC00 == 0x1E60_3800`.
+    const FSUB: u32 = 0x1E60_3800;
+    /// Scalar `FMUL` (double): `word & 0xFFE0_FC00 == 0x1E60_0800`.
+    const FMUL: u32 = 0x1E60_0800;
     /// Scalar `FDIV` (double): `word & 0xFFE0_FC00 == 0x1E60_1800`.
     const FDIV: u32 = 0x1E60_1800;
 
@@ -1369,16 +1363,79 @@ mod tests {
     }
 
     #[test]
+    fn emitted_nonfinite_add_sub_mul() -> Result<(), BaselineError> {
+        assert_nonfinite(
+            "(1/0)+1",
+            FADD,
+            "Infinity",
+            FloatBits::Exact(f64::INFINITY.to_bits()),
+        )?;
+        assert_nonfinite(
+            "(-1/0)+1",
+            FADD,
+            "-Infinity",
+            FloatBits::Exact(f64::NEG_INFINITY.to_bits()),
+        )?;
+        assert_nonfinite("(1/0)-(1/0)", FSUB, "NaN", FloatBits::Nan)?;
+        assert_nonfinite("(1/0)*0", FMUL, "NaN", FloatBits::Nan)?;
+        assert_nonfinite(
+            "(-1/0)*(-1/0)",
+            FMUL,
+            "Infinity",
+            FloatBits::Exact(f64::INFINITY.to_bits()),
+        )?;
+        assert_nonfinite(
+            "1e308*2",
+            FMUL,
+            "Infinity",
+            FloatBits::Exact(f64::INFINITY.to_bits()),
+        )?;
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum FloatBits {
+        Exact(u64),
+        Nan,
+    }
+
+    fn assert_nonfinite(
+        source: &str,
+        opcode: u32,
+        text: &str,
+        expected: FloatBits,
+    ) -> Result<(), BaselineError> {
+        assert_eq!(super::interpret(source)?, text, "{source}");
+        match eval(source)? {
+            Outcome::Emitted { value, code } => {
+                match expected {
+                    FloatBits::Exact(bits) => assert_eq!(value, bits, "{source}"),
+                    FloatBits::Nan => assert!(f64::from_bits(value).is_nan(), "{source}"),
+                }
+                assert!(
+                    fp_count(code.bytes(), opcode) >= 1,
+                    "{source} missing {opcode:#x} in {:?}",
+                    code.bytes()
+                );
+                assert!(!has_fcvtzs(code.bytes()), "{source} used fcvtzs");
+                assert_eq!(run(&code, &[])?, value, "{source}");
+                Ok(())
+            }
+            Outcome::Deoptimized { value } => Err(BaselineError::Bytecode(format!(
+                "{source} interpreted {value}"
+            ))),
+        }
+    }
+
+    #[test]
     fn unsupported_bytecode_deopts_to_the_interpreter() -> Result<(), BaselineError> {
         let cases = [
             ("'x'+1", "x1"),
             ("9007199254740991+2", "9007199254740992"),
             ("(9007199254740991+2)-2", "9007199254740990"),
             ("100000+100000", "200000"),
-            ("(1/0)+1", "Infinity"),
             ("1.5+'a'", "1.5a"),
             ("'a'+1.5", "a1.5"),
-            ("1e308*2", "Infinity"),
             ("1.5<<1", "2"),
             ("1<<40", "256"),
             ("1<<31", "-2147483648"),

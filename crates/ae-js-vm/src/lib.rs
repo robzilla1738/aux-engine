@@ -617,4 +617,39 @@ mod tests {
         assert_eq!(eval(&mut realm, "key.id")?, "k");
         Ok(())
     }
+
+    #[test]
+    fn array_find_some_every_and_at() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §23.1.3 `find`, `findIndex`, `some`, `every`, and `at`.
+        for source in [
+            "var seen = []; var found = [1, 2, 3].find(function(v, i, a) { seen.push(v + ':' + i + ':' + (a.length === 3) + ':' + (this.tag === 7)); return v === 2; }, {tag: 7}); found === 2 && seen.join(',') === '1:0:true:true,2:1:true:true'",
+            "[10, 20, 30].findIndex(function(v) { return v === 20 }) === 1",
+            "[10, 20, 30].findIndex(function() { return false }) === -1",
+            "[10, 20, 30].find(function() { return false }) === undefined",
+            "var hole = [1, 2, 3]; delete hole[1]; var walked = []; hole.find(function(v) { walked.push(v); return false }); walked.join(',') === '1,3'",
+            "hole.at(1) === undefined && hole.at(0) === 1 && hole.at(-1) === 3",
+            "[].some(function() { return true }) === false",
+            "[].every(function() { return false }) === true",
+            "[1, 2].some(function(v) { return v === 2 }) === true",
+            "[1, 2].every(function(v) { return v > 0 }) === true",
+            "[1, 2].every(function(v) { return v > 1 }) === false",
+            "[10, 20, 30].at(0) === 10 && [10, 20, 30].at(-1) === 30",
+            "[10, 20, 30].at(3) === undefined && [10, 20, 30].at(-4) === undefined",
+            "[10, 20, 30].at(NaN) === 10 && [10, 20, 30].at(Infinity) === undefined && [10, 20, 30].at(-Infinity) === undefined",
+            "var visits = 0; [1, 2, 3].some(function(v) { visits++; return v === 1 }) === true && visits === 1",
+            "Array.prototype.find.call({0: 'a', 1: 'b', length: 2}, function(v) { return v === 'b' }) === 'b'",
+            "Array.prototype.at.call({0: 'z', length: 1}, -1) === 'z'",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_throws(&mut realm, "[].find(1)", "TypeError")?;
+        assert_throws(&mut realm, "[].every(1)", "TypeError")?;
+        assert_throws(
+            &mut realm,
+            "Array.prototype.at.call(undefined, 0)",
+            "TypeError",
+        )?;
+        Ok(())
+    }
 }

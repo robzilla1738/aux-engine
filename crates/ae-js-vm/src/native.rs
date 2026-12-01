@@ -76,6 +76,11 @@ pub(crate) const N_ARR_INCLUDES: u32 = 55;
 pub(crate) const N_ARR_CONCAT: u32 = 56;
 pub(crate) const N_ARR_IS_ARRAY: u32 = 57;
 pub(crate) const N_ARR_ITER: u32 = 58;
+pub(crate) const N_ARR_FIND: u32 = 125;
+pub(crate) const N_ARR_FIND_INDEX: u32 = 126;
+pub(crate) const N_ARR_SOME: u32 = 127;
+pub(crate) const N_ARR_EVERY: u32 = 128;
+pub(crate) const N_ARR_AT: u32 = 129;
 pub(crate) const N_ITER_NEXT: u32 = 59;
 pub(crate) const N_STR_CHAR_AT: u32 = 60;
 pub(crate) const N_STR_CHAR_CODE_AT: u32 = 61;
@@ -427,6 +432,31 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             Method {
                 name: "concat",
                 id: N_ARR_CONCAT,
+                length: 1,
+            },
+            Method {
+                name: "find",
+                id: N_ARR_FIND,
+                length: 1,
+            },
+            Method {
+                name: "findIndex",
+                id: N_ARR_FIND_INDEX,
+                length: 1,
+            },
+            Method {
+                name: "some",
+                id: N_ARR_SOME,
+                length: 1,
+            },
+            Method {
+                name: "every",
+                id: N_ARR_EVERY,
+                length: 1,
+            },
+            Method {
+                name: "at",
+                id: N_ARR_AT,
                 length: 1,
             },
         ],
@@ -1173,6 +1203,11 @@ pub(crate) fn call<'gc>(
         N_ARR_INDEX_OF => array_index_of(vm, this, arg(0), arg(1)),
         N_ARR_INCLUDES => array_includes(vm, this, arg(0), arg(1)),
         N_ARR_CONCAT => array_concat(vm, this, args),
+        N_ARR_FIND => array_scan(vm, this, arg(0), arg(1), ArrayScan::Find),
+        N_ARR_FIND_INDEX => array_scan(vm, this, arg(0), arg(1), ArrayScan::FindIndex),
+        N_ARR_SOME => array_scan(vm, this, arg(0), arg(1), ArrayScan::Some),
+        N_ARR_EVERY => array_scan(vm, this, arg(0), arg(1), ArrayScan::Every),
+        N_ARR_AT => array_at(vm, this, arg(0)),
         N_ARR_IS_ARRAY => Ok(Val::bool(vm.is_array(arg(0))?)),
         N_ARR_ITER => make_iterator(vm, this),
         N_ITER_NEXT => iter_next(vm, this),
@@ -1928,6 +1963,83 @@ fn array_slice<'gc>(
     }
     vm.set_length(out, f64::from(to - from))?;
     Ok(out)
+}
+
+enum ArrayScan {
+    Find,
+    FindIndex,
+    Some,
+    Every,
+}
+
+/// `Array.prototype.find` (§23.1.3.9), `findIndex` (§23.1.3.10),
+/// `every` (§23.1.3.6), and `some` (§23.1.3.29).
+/// Holes are skipped. `every` on an empty list is `true`.
+fn array_scan<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    callback: Val<'gc>,
+    this_arg: Val<'gc>,
+    scan: ArrayScan,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    if !vm.is_callable(callback)? {
+        let name = match scan {
+            ArrayScan::Find => "find",
+            ArrayScan::FindIndex => "findIndex",
+            ArrayScan::Some => "some",
+            ArrayScan::Every => "every",
+        };
+        return Err(vm.type_error(&format!(
+            "Array.prototype.{name} callback is not a function"
+        )));
+    }
+    for index in 0..len {
+        if !vm.has_index(this, index)? {
+            continue;
+        }
+        let value = vm.get_index(this, index)?;
+        let hit = vm.call_value(
+            callback,
+            this_arg,
+            &[value, Val::number(f64::from(index)), this],
+            CallMode::Call,
+        )?;
+        let yes = vm.to_boolean(hit)?;
+        match scan {
+            ArrayScan::Find if yes => return Ok(value),
+            ArrayScan::FindIndex if yes => return Ok(Val::number(f64::from(index))),
+            ArrayScan::Some if yes => return Ok(Val::bool(true)),
+            ArrayScan::Every if !yes => return Ok(Val::bool(false)),
+            _ => {}
+        }
+    }
+    Ok(match scan {
+        ArrayScan::Find => Val::undef(),
+        ArrayScan::FindIndex => Val::number(-1.0),
+        ArrayScan::Some => Val::bool(false),
+        ArrayScan::Every => Val::bool(true),
+    })
+}
+
+/// `Array.prototype.at` (ECMA-262 §23.1.3.1). A negative index counts from the end.
+fn array_at<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    index: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    // Spec: ECMA-262 §7.1.25 `ToAbsoluteIndex`. Non-finite values stay put.
+    let mut k = vm.to_integer(index)?;
+    if k.is_finite() && k < 0.0 {
+        k += f64::from(len);
+    }
+    if !(0.0..f64::from(len)).contains(&k) {
+        return Ok(Val::undef());
+    }
+    vm.get_index(this, value::to_uint32(k))
 }
 
 fn array_index_of<'gc>(

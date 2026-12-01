@@ -978,13 +978,8 @@ fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
         section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD0, 0x70, 0x0b])?,
         code(&[seven])?,
     ]);
-    assert!(matches!(
-        Module::parse(&null_ref),
-        Err(Error::Unsupported {
-            detail: "constant expression"
-        })
-    ));
-    assert!(instantiate(&null_ref).is_err());
+    assert!(Module::parse(&null_ref).is_ok());
+    assert!(instantiate(&null_ref).is_ok());
 
     let const_expr = module_bytes(&[
         section(4, &[1, 0x70, 0x00, 1])?,
@@ -1134,12 +1129,8 @@ fn passive_element_prefix_05_copies_ref_func() -> Result<(), Error> {
         section(9, &[1, 0x05, 0x70, 1, 0xD0, 0x70, 0x0b])?,
         code(&[seven])?,
     ]);
-    assert!(matches!(
-        Module::parse(&null_ref),
-        Err(Error::Unsupported {
-            detail: "constant expression"
-        })
-    ));
+    assert!(Module::parse(&null_ref).is_ok());
+    assert!(instantiate(&null_ref).is_ok());
 
     let no_table = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
@@ -1246,12 +1237,8 @@ fn active_element_prefix_06_copies_ref_func() -> Result<(), Error> {
         )?,
         code(&[seven])?,
     ]);
-    assert!(matches!(
-        Module::parse(&null_ref),
-        Err(Error::Unsupported {
-            detail: "constant expression"
-        })
-    ));
+    assert!(Module::parse(&null_ref).is_ok());
+    assert!(instantiate(&null_ref).is_ok());
 
     let prefix_07 = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x07])?]);
     assert!(matches!(
@@ -1328,12 +1315,8 @@ fn declarative_element_prefix_07_is_not_copied() -> Result<(), Error> {
         section(9, &[1, 0x07, 0x70, 1, 0xD0, 0x70, 0x0B])?,
         code(&[&[0x00, 0x0b]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&null_ref),
-        Err(Error::Unsupported {
-            detail: "constant expression"
-        })
-    ));
+    assert!(Module::parse(&null_ref).is_ok());
+    assert!(instantiate(&null_ref).is_ok());
 
     let past_func = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
@@ -1365,6 +1348,144 @@ fn declarative_element_prefix_07_is_not_copied() -> Result<(), Error> {
         Module::parse(&past),
         Err(Error::Invalid {
             detail: "element index"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn element_item_ref_null_writes_a_null_slot() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let call0: &[u8] = &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let call1: &[u8] = &[0x00, 0x41, 0x01, 0x11, 0x00, 0x00, 0x0b];
+    let isnull0: &[u8] = &[0x00, 0x41, 0x00, 0x25, 0x00, 0xD1, 0x0b];
+    let isnull1: &[u8] = &[0x00, 0x41, 0x01, 0x25, 0x00, 0xD1, 0x0b];
+    let size: &[u8] = &[0x00, 0xFC, 0x10, 0x00, 0x0b];
+    let init: &[u8] = &[
+        0x00, 0x41, 0x01, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let active = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 0, 0, 0, 0, 1])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        exports(&[
+            ("call0", 0, 1),
+            ("call1", 0, 2),
+            ("isnull0", 0, 3),
+            ("isnull1", 0, 4),
+            ("size", 0, 5),
+            ("init", 0, 6),
+        ])?,
+        section(
+            9,
+            &[
+                2, 0x05, 0x70, 1, 0xD0, 0x70, 0x0b, 0x04, 0x41, 0x00, 0x0b, 2, 0xD0, 0x70, 0x0b,
+                0xD2, 0x00, 0x0b,
+            ],
+        )?,
+        code(&[seven, call0, call1, isnull0, isnull1, size, init])?,
+    ]);
+    let mut instance = instantiate(&active)?;
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("isnull0", &[])?)?, 1);
+    expect_trap(instance.invoke("call0", &[]), Trap::UninitializedElement)?;
+    assert_eq!(only_i32(instance.invoke("call1", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("isnull1", &[])?)?, 0);
+    assert_eq!(instance.invoke("init", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("isnull0", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("isnull1", &[])?)?, 1);
+    expect_trap(instance.invoke("call1", &[]), Trap::UninitializedElement)?;
+    assert_eq!(instance.invoke("init", &[])?, Vec::<Value>::new());
+
+    let indexed = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        exports(&[("call0", 0, 1), ("call1", 0, 2), ("isnull0", 0, 3)])?,
+        section(
+            9,
+            &[
+                1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x70, 2, 0xD0, 0x70, 0x0b, 0xD2, 0x00, 0x0b,
+            ],
+        )?,
+        code(&[seven, call0, call1, isnull0])?,
+    ]);
+    let mut indexed_instance = instantiate(&indexed)?;
+    assert_eq!(only_i32(indexed_instance.invoke("isnull0", &[])?)?, 1);
+    expect_trap(
+        indexed_instance.invoke("call0", &[]),
+        Trap::UninitializedElement,
+    )?;
+    assert_eq!(only_i32(indexed_instance.invoke("call1", &[])?)?, 7);
+
+    let declarative = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("call", 0, 1)])?,
+        section(9, &[1, 0x07, 0x70, 2, 0xD2, 0x00, 0x0b, 0xD0, 0x70, 0x0b])?,
+        code(&[seven, call0])?,
+    ]);
+    let mut declarative_instance = instantiate(&declarative)?;
+    expect_trap(
+        declarative_instance.invoke("call", &[]),
+        Trap::UninitializedElement,
+    )?;
+    let init_declarative = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x07, 0x70, 1, 0xD0, 0x70, 0x0b])?,
+        code(&[&[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+        ]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&init_declarative),
+        Err(Error::Invalid {
+            detail: "passive element"
+        })
+    ));
+
+    let offset_04 = module_bytes(&[
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x04, 0xD0, 0x70, 0x0b, 0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&offset_04),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let offset_00 = module_bytes(&[
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x00, 0xD0, 0x70, 0x0b, 0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&offset_00),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let offset_06 = module_bytes(&[
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x06, 0x00, 0xD0, 0x70, 0x0b, 0x70, 0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&offset_06),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let wrong_heap = module_bytes(&[
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD0, 0x6F, 0x0b])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&wrong_heap),
+        Err(Error::Unsupported {
+            detail: "constant expression"
         })
     ));
     Ok(())

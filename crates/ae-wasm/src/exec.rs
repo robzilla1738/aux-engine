@@ -1013,8 +1013,8 @@ impl Instance {
         copy_from_segment(memory, segment, start, from, count)
     }
 
-    /// Copy `n` function indices from element segment `elem` at `src` into the
-    /// table at `dest`.
+    /// Copy `n` funcref slots from element segment `elem` at `src` into the
+    /// table at `dest`. A null item writes a null slot.
     ///
     /// Both ranges are checked before any write. The trap is `OutOfBoundsTable`.
     /// `n == 0` at either end succeeds and writes nothing. `n == 0` past either
@@ -1201,9 +1201,10 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
 /// Declarative indices are not cleared. An active segment with no table is
 /// invalid. The end offset is `u64` addition, checked before any write.
 /// `len == 0` at `offset == table.len()` writes nothing and succeeds. Out of
-/// range is `Trap::OutOfBoundsTable` and that segment writes nothing. After a
-/// successful copy, `segment.funcs` is emptied. The table is not grown. A
-/// later failure drops this table and returns no instance.
+/// range is `Trap::OutOfBoundsTable` and that segment writes nothing. A null
+/// item writes `None` and does not trap. After a successful copy,
+/// `segment.funcs` is emptied. The table is not grown. A later failure drops
+/// this table and returns no instance.
 fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Error> {
     let Some(declared) = module.tables.first().copied() else {
         if module
@@ -1240,7 +1241,7 @@ fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>
         for (delta, func) in segment.funcs.iter().enumerate() {
             let slot = start.checked_add(delta).ok_or(Error::broken("table"))?;
             let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
-            *entry = Some(*func);
+            *entry = *func;
         }
         segment.funcs = Vec::new();
     }
@@ -1533,13 +1534,13 @@ fn table_range_fits(offset: u32, len: u32, slots: usize) -> Result<(), Error> {
     }
 }
 
-/// Copy `len` function indices from `funcs` into `table`. The buffers do not alias.
+/// Copy `len` funcref slots from `funcs` into `table`. The buffers do not alias.
 ///
-/// Callers reject an out-of-range access before this runs, so a trap writes
-/// nothing. No second copy of `funcs` is allocated.
+/// `None` is a null funcref. Callers reject an out-of-range access before this
+/// runs, so a trap writes nothing. No second copy of `funcs` is allocated.
 fn copy_from_elems(
     table: &mut [Option<u32>],
-    funcs: &[u32],
+    funcs: &[Option<u32>],
     dest: usize,
     src: usize,
     len: usize,
@@ -1554,7 +1555,7 @@ fn copy_from_elems(
         return Err(Error::broken("table"));
     }
     for (slot, func) in to.iter_mut().zip(from) {
-        *slot = Some(*func);
+        *slot = *func;
     }
     Ok(())
 }

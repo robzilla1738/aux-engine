@@ -10,6 +10,8 @@
 //! Unary minus flips the IEEE-754 sign bit. Subtracting from zero does not:
 //! `-(+0)` must be `-0`. Those operators publish `Infinity` and `NaN`.
 //! Unary plus of a known number reuses that number, and any other unary plus deopts.
+//! Computed bitwise not of a known integer complements it when that is the
+//! JavaScript result, and any other bitwise not deopts.
 //! Remainder follows `Number::remainder`. [`eval`]
 //! publishes that leaf with the existing W^X path.
 //! Every other function deopts to the Tier 0 interpreter in [`ae_js_vm`].
@@ -37,7 +39,8 @@ use ae_codegen::{
 use ae_gc::GcConfig;
 use ae_js_bytecode::{
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_MUL, BIN_REM, BIN_SHL, BIN_SHR,
-    BIN_SUB, BIN_USHR, ByteFunc, Constant, Op, Program, UN_MINUS, UN_PLUS, compile_script,
+    BIN_SUB, BIN_USHR, ByteFunc, Constant, Op, Program, UN_BITNOT, UN_MINUS, UN_PLUS,
+    compile_script,
 };
 use ae_js_syntax::parse_script;
 use ae_js_vm::{Realm, VmError};
@@ -119,7 +122,9 @@ pub enum Outcome {
 /// result. Remainder lowers to `frem` for the same inputs. Computed unary minus
 /// xors the sign bit of a known number. A finite constant minus stays folded.
 /// A runtime unary minus deopts. Unary plus of a known number reuses that
-/// number, and any other unary plus deopts. `FCVTZS` is used only when the
+/// number, and any other unary plus deopts. Computed bitwise not xors a known
+/// integer with all ones only when that 64-bit complement is the JavaScript
+/// `ToInt32` result; any other bitwise not deopts. `FCVTZS` is used only when the
 /// `f64` result is an exact `i64`. Arguments are the `ae-codegen` integer ABI
 /// and are not value-guarded. Any other opcode refuses with [`Baseline::Deopt`].
 ///
@@ -133,7 +138,7 @@ pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, Base
     let Some(leaf) = lower(func, constants) else {
         return Ok(Baseline::Deopt);
     };
-    let options = if leaf.floats {
+    let options = if leaf.blinded {
         CompileOptions {
             blinding_key: random_blinding_key()?,
         }
@@ -225,6 +230,8 @@ enum Arith {
     Float(FloatOp),
     /// Sign-bit flip of a computed `f64` in `left`. `right` is not an operand.
     Neg,
+    /// Bitwise complement of a computed integer in `left`. `right` is not an operand.
+    BitNot,
 }
 
 #[derive(Clone, Copy)]
@@ -245,8 +252,9 @@ struct Node {
 
 struct Leaf {
     func: Function,
-    /// The leaf contains an `f64` operator, so wide bit patterns may be blinded.
-    floats: bool,
+    /// The leaf contains an `f64` operator or a bitwise not, so wide bit
+    /// patterns may be blinded.
+    blinded: bool,
 }
 
 struct Shape {
@@ -289,6 +297,7 @@ impl Shape {
                 self.plus(dst, op, src)
                     || self.negate_const(dst, op, src)
                     || self.negate_computed(dst, op, src)
+                    || self.bit_not_computed(dst, op, src)
             }
             Op::Bin {
                 dst,
@@ -379,6 +388,30 @@ impl Shape {
             dst,
             Node {
                 op: Arith::Neg,
+                left: sym,
+                right: sym,
+                fact,
+            },
+        )
+    }
+
+    /// Complement of a computed integer. JavaScript complements `ToInt32`,
+    /// so a wider integer deopts: `~(2 ** 31)` is not the 64-bit complement.
+    /// A runtime or float source deopts.
+    fn bit_not_computed(&mut self, dst: u32, op: u8, src: u32) -> bool {
+        if op != UN_BITNOT {
+            return false;
+        }
+        let Some(sym @ Sym::Bin(_)) = self.read(src) else {
+            return false;
+        };
+        let Some(fact) = self.known(sym).and_then(bit_not_fact) else {
+            return false;
+        };
+        self.push_node(
+            dst,
+            Node {
+                op: Arith::BitNot,
                 left: sym,
                 right: sym,
                 fact,
@@ -516,7 +549,7 @@ impl Shape {
         let (arg_count, live) = self.plan(ret)?;
         let mut func = Function::new(arg_count).ok()?;
         let mut values = vec![None; self.nodes.len()];
-        let mut floats = false;
+        let mut blinded = false;
         for (index, node) in self.nodes.iter().enumerate() {
             if !*live.get(index)? {
                 continue;
@@ -528,17 +561,24 @@ impl Shape {
                     func.binary(op, left, right).ok()?
                 }
                 Arith::Float(op) => {
-                    floats = true;
+                    blinded = true;
                     let left = self.materialize_float(&mut func, node.left, &values)?;
                     let right = self.materialize_float(&mut func, node.right, &values)?;
                     func.binary(float_opcode(op), left, right).ok()?
                 }
                 Arith::Neg => {
-                    floats = true;
+                    blinded = true;
                     let source = self.materialize_float(&mut func, node.left, &values)?;
                     // One move-wide lane, so this sign bit is not blinded.
                     let sign = func.iconst(i64::MIN).ok()?;
                     func.binary(Opcode::Xor, source, sign).ok()?
+                }
+                Arith::BitNot => {
+                    // All ones is a four-lane pattern, so this leaf is blinded.
+                    blinded = true;
+                    let source = Self::materialize_int(&mut func, node.left, &values)?;
+                    let ones = func.iconst(-1).ok()?;
+                    func.binary(Opcode::Xor, source, ones).ok()?
                 }
             };
             *values.get_mut(index)? = Some(value);
@@ -552,10 +592,10 @@ impl Shape {
             && exact_i64(f64::from_bits(bits)).is_some()
         {
             value = func.float_to_int(value).ok()?;
-            floats = true;
+            blinded = true;
         }
         func.set_return(value).ok()?;
-        Some(Leaf { func, floats })
+        Some(Leaf { func, blinded })
     }
 
     fn plan(&self, ret: Sym) -> Option<(u8, Vec<bool>)> {
@@ -592,6 +632,9 @@ impl Shape {
                             if !self.float_immediate(node.left) {
                                 stack.push(node.left);
                             }
+                        }
+                        Arith::BitNot => {
+                            stack.push(node.left);
                         }
                     }
                 }
@@ -714,6 +757,21 @@ fn negated_fact(fact: Fact) -> Option<Fact> {
         Fact::Runtime => return None,
     };
     Some(Fact::Num(bits))
+}
+
+/// JavaScript `~` of a known integer, when the 64-bit complement an `xor`
+/// with all ones computes is that result. That holds exactly when the value
+/// is the sign extension of its low 32 bits. A float or runtime value deopts.
+fn bit_not_fact(fact: Fact) -> Option<Fact> {
+    let Fact::Int(value) = fact else {
+        return None;
+    };
+    let js = i64::from(!to_int32(value)?);
+    if js == !value {
+        Some(Fact::Int(js))
+    } else {
+        None
+    }
 }
 
 fn float_node(op: FloatOp, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
@@ -926,7 +984,7 @@ mod tests {
     use ae_codegen::{CompileOptions, Function, Opcode};
     use ae_js_bytecode::{
         BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_MUL, BIN_SHL, BIN_SHR, BIN_SUB,
-        BIN_USHR, ByteFunc, Constant, Op, UN_PLUS,
+        BIN_USHR, ByteFunc, Constant, Op, UN_BITNOT, UN_PLUS,
     };
 
     fn two_arg(op: u8) -> ByteFunc {
@@ -1658,6 +1716,68 @@ mod tests {
             Outcome::Emitted { value, .. } => {
                 Err(BaselineError::Bytecode(format!("{source} emitted {value}")))
             }
+        }
+    }
+
+    #[test]
+    fn computed_bitwise_not_complements_a_known_integer() -> Result<(), BaselineError> {
+        assert_bit_not("~(20+22)", (-43_i64).cast_unsigned(), "-43")?;
+        assert_bit_not("~(1-1)", (-1_i64).cast_unsigned(), "-1")?;
+        assert_bit_not("~(0-5)", 4, "4")?;
+        assert_bit_not("~(20+22)+1", (-42_i64).cast_unsigned(), "-42")?;
+        let (_, code) = published("~(20+22)")?;
+        assert!(
+            fp_count(code.bytes(), EOR) >= 1,
+            "~(20+22) xor missing in {:?}",
+            code.bytes()
+        );
+        assert_interpreted("~(0/0)", "-1")?;
+        assert_interpreted("~(1/0)", "-1")?;
+        assert_interpreted("~(2147483647+1)", "2147483647")?;
+        assert_interpreted("~42", "-43")?;
+        assert!(
+            matches!(compile(&unary_bitnot_arg(), &[])?, Baseline::Deopt),
+            "runtime bitwise not compiled"
+        );
+        Ok(())
+    }
+
+    fn has_un_bitnot(func: &ByteFunc) -> bool {
+        func.ops
+            .iter()
+            .any(|op| matches!(op, Op::Un { op: UN_BITNOT, .. }))
+    }
+
+    fn assert_bit_not(source: &str, expected: u64, text: &str) -> Result<(), BaselineError> {
+        assert_eq!(super::interpret(source)?, text, "{source}");
+        let program = bytecode(source)?;
+        let func = entry(&program)?;
+        assert!(has_un_bitnot(func), "{source} ops {:?}", func.ops);
+        let (value, _) = published(source)?;
+        assert_eq!(value, expected, "{source}");
+        Ok(())
+    }
+
+    fn unary_bitnot_arg() -> ByteFunc {
+        ByteFunc {
+            name: None,
+            length: 1,
+            ops: vec![
+                Op::LoadArg { dst: 0, index: 0 },
+                Op::Un {
+                    dst: 1,
+                    op: UN_BITNOT,
+                    src: 0,
+                },
+                Op::Return { src: 1 },
+            ],
+            registers: 2,
+            strict: true,
+            arrow: true,
+            derived: false,
+            construct: false,
+            script: false,
+            field_inits: Vec::new(),
         }
     }
 

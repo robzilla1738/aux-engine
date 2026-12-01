@@ -60,6 +60,12 @@ pub enum Trap {
     InvalidConversionToInteger,
     /// A load or store fell outside linear memory.
     OutOfBoundsMemory,
+    /// A table index fell outside the funcref table.
+    OutOfBoundsTable,
+    /// A table slot does not hold a function.
+    UninitializedElement,
+    /// The callee's type does not match the `call_indirect` type.
+    IndirectCallTypeMismatch,
     /// A host import trapped or returned the wrong shape.
     HostSignature,
 }
@@ -119,6 +125,9 @@ impl fmt::Display for Trap {
             Self::IntegerOverflow => "integer overflow",
             Self::InvalidConversionToInteger => "invalid conversion to integer",
             Self::OutOfBoundsMemory => "out of bounds memory access",
+            Self::OutOfBoundsTable => "out of bounds table access",
+            Self::UninitializedElement => "uninitialized element",
+            Self::IndirectCallTypeMismatch => "indirect call type mismatch",
             Self::HostSignature => "host import signature",
         })
     }

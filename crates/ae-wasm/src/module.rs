@@ -1,8 +1,9 @@
 //! WebAssembly 3.0 binary module parser.
 //!
 //! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
-//! Custom sections may sit between them. Table, start, element, data,
-//! data count, and tag sections are recognized and rejected.
+//! Custom sections may sit between them. One funcref table and active
+//! element segments (prefix `0x00`) are decoded. Start, data, data count,
+//! and tag sections are recognized and rejected.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -18,8 +19,10 @@ use crate::validate::{Body, compile};
 pub struct Module {
     pub(crate) types: Vec<DefType>,
     pub(crate) funcs: Vec<Func>,
+    pub(crate) tables: Vec<Table>,
     pub(crate) memories: Vec<Memory>,
     pub(crate) globals: Vec<Global>,
+    pub(crate) elements: Vec<ElemSegment>,
     pub(crate) exports: Vec<Export>,
     pub(crate) imports: Vec<Import>,
 }
@@ -42,6 +45,26 @@ pub(crate) enum FuncKind {
 pub(crate) struct Memory {
     pub ty: MemType,
     pub imported: bool,
+}
+
+/// One funcref table. `maximum` is recorded and is not grown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Table {
+    pub minimum: u32,
+    pub maximum: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ElemOffset {
+    I32(u32),
+    /// Imported immutable i32 global.
+    Global(u32),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ElemSegment {
+    pub offset: ElemOffset,
+    pub funcs: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -144,8 +167,10 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     let mut module = Module {
         types: Vec::new(),
         funcs: Vec::new(),
+        tables: Vec::new(),
         memories: Vec::new(),
         globals: Vec::new(),
+        elements: Vec::new(),
         exports: Vec::new(),
         imports: Vec::new(),
     };
@@ -174,11 +199,13 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
             1 => parse_types(&mut body, &mut module.types)?,
             2 => parse_imports(&mut body, &mut module)?,
             3 => parse_functions(&mut body, &mut module)?,
+            4 => parse_tables(&mut body, &mut module)?,
             5 => parse_memories(&mut body, &mut module)?,
             6 => parse_globals(&mut body, &mut module)?,
             7 => parse_exports(&mut body, &mut module)?,
+            9 => parse_elements(&mut body, &mut module)?,
             10 => parse_code(&mut body, &mut module)?,
-            4 | 8 | 9 | 11 | 12 | 13 => return Err(unsupported_section(id)),
+            8 | 11 | 12 | 13 => return Err(unsupported_section(id)),
             _ => return Err(Error::malformed(offset, "section id")),
         }
         body.expect_empty()?;
@@ -196,9 +223,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
 
 fn unsupported_section(id: u8) -> Error {
     let detail = match id {
-        4 => "table section",
         8 => "start section",
-        9 => "element section",
         11 => "data section",
         12 => "data count section",
         13 => "tag section",
@@ -525,6 +550,74 @@ fn parse_functions(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), E
     Ok(())
 }
 
+fn parse_tables(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    for _ in 0..count {
+        if !module.tables.is_empty() {
+            return Err(Error::unsupported("multiple tables"));
+        }
+        if reader.u8()? != 0x70 {
+            return Err(Error::unsupported("table type"));
+        }
+        module.tables.push(parse_table_type(reader)?);
+    }
+    Ok(())
+}
+
+fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
+    let (minimum, maximum) = match reader.u8()? {
+        0x00 => (reader.u32()?, None),
+        0x01 => {
+            let minimum = reader.u32()?;
+            let maximum = reader.u32()?;
+            if minimum > maximum {
+                return Err(Error::invalid("table maximum"));
+            }
+            (minimum, Some(maximum))
+        }
+        _ => return Err(Error::unsupported("table limits")),
+    };
+    Ok(Table { minimum, maximum })
+}
+
+fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    module
+        .elements
+        .try_reserve(count)
+        .map_err(|_| Error::resource("elements"))?;
+    for _ in 0..count {
+        let offset = reader.abs();
+        match reader.u8()? {
+            0x00 => parse_active_elem(reader, module)?,
+            0x01..=0x07 => return Err(Error::unsupported("element segment")),
+            _ => return Err(Error::malformed(offset, "element segment")),
+        }
+    }
+    Ok(())
+}
+
+fn parse_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let offset = parse_elem_offset(reader, module)?;
+    let count = reader.vec_len()?;
+    let mut funcs = Vec::new();
+    funcs
+        .try_reserve(count)
+        .map_err(|_| Error::resource("elements"))?;
+    for _ in 0..count {
+        let index = reader.u32()?;
+        if to_index(index)? >= module.funcs.len() {
+            return Err(Error::invalid("function index"));
+        }
+        funcs.push(index);
+    }
+    if module.tables.is_empty() {
+        return Err(Error::invalid("element table"));
+    }
+    module.elements.push(ElemSegment { offset, funcs });
+    Ok(())
+}
+
 fn parse_memories(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     for _ in 0..count {
@@ -594,6 +687,23 @@ fn parse_global_init(
     }
 }
 
+fn parse_elem_offset(reader: &mut Reader<'_>, module: &Module) -> Result<ElemOffset, Error> {
+    match parse_global_init(
+        reader,
+        module,
+        GlobalType {
+            mutable: false,
+            ty: ValType::I32,
+        },
+    )? {
+        GlobalInit::I32(value) => Ok(ElemOffset::I32(value)),
+        GlobalInit::GlobalGet(index) => Ok(ElemOffset::Global(index)),
+        GlobalInit::Import | GlobalInit::I64(_) | GlobalInit::F32(_) | GlobalInit::F64(_) => {
+            Err(Error::broken("element offset"))
+        }
+    }
+}
+
 fn parse_exports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     for _ in 0..count {
@@ -649,6 +759,7 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
             &module.types,
             &module.funcs,
             module.memories.len(),
+            module.tables.len(),
             &module.globals,
             type_index,
             &mut body_reader,

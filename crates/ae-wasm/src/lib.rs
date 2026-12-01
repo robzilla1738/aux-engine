@@ -49,7 +49,9 @@
 //! non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, and saturating truncations. Non-saturating
 //! truncations trap when the value is NaN, infinite, or out of range.
-//! Saturating truncations do not trap.
+//! Saturating truncations do not trap. One defined funcref table and
+//! `call_indirect` run. `table.get`, `table.set`, `ref.null`, `call_ref`,
+//! a second table, and element prefixes other than active `0x00` do not.
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.

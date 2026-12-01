@@ -303,6 +303,323 @@ fn host_sees_call_arguments_in_order() -> Result<(), Error> {
 }
 
 #[test]
+fn call_indirect_runs_defined_functions() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f])?,
+        func_section(&[0, 0, 1])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        exports(&[("run", 0, 2)])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 2, 0, 1])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x41, 0x09, 0x0b],
+            &[0x00, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("run", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("run", &[i32(1)])?)?, 9);
+    expect_trap(instance.invoke("run", &[i32(2)]), Trap::OutOfBoundsTable)?;
+    expect_trap(instance.invoke("run", &[i32(-1)]), Trap::OutOfBoundsTable)?;
+    Ok(())
+}
+
+#[test]
+fn call_indirect_matches_type_shape_not_index() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x7f])?,
+        func_section(&[1, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 1)])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0])?,
+        code(&[
+            &[0x00, 0x41, 0x05, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    assert_eq!(only_i32(invoke(&bytes, "run", &[])?)?, 5);
+    Ok(())
+}
+
+#[test]
+fn call_indirect_uninitialized_element_traps() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f])?,
+        func_section(&[0, 1])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        exports(&[("run", 0, 1)])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("run", &[i32(0)])?)?, 7);
+    expect_trap(
+        instance.invoke("run", &[i32(1)]),
+        Trap::UninitializedElement,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn call_indirect_type_mismatch_does_not_call() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f])?,
+        func_section(&[1, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 1)])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0])?,
+        code(&[
+            &[0x00, 0x00, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    expect_trap(invoke(&bytes, "run", &[]), Trap::IndirectCallTypeMismatch)?;
+    Ok(())
+}
+
+#[test]
+fn call_indirect_runs_imported_host() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f])?,
+        section(
+            2,
+            &[
+                0x01, 0x03, b'e', b'n', b'v', 0x04, b'h', b'o', b's', b't', 0x00, 0x00,
+            ],
+        )?,
+        func_section(&[1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 1)])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0])?,
+        code(&[&[0x00, 0x41, 0x2a, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b]])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let mut instance = Instance::instantiate(
+        &module,
+        vec![ImportValue::Func(Box::new(|args| {
+            let [Value::I32(bits)] = args else {
+                return Err(Trap::HostSignature);
+            };
+            Ok(vec![Value::I32(bits.wrapping_add(1))])
+        }))],
+    )?;
+    assert_eq!(instance.invoke("run", &[])?, vec![Value::I32(43)]);
+    Ok(())
+}
+
+#[test]
+fn element_offset_out_of_bounds_traps() -> Result<(), Error> {
+    let over = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x00, 0x41, 0x01, 0x0b, 1, 0])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        instantiate(&over),
+        Err(Error::Trap(Trap::OutOfBoundsTable))
+    ));
+    // i32.const -1 is the bit pattern 2^32-1, not slot 0.
+    let negative = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x00, 0x41, 0x7f, 0x0b, 1, 0])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        instantiate(&negative),
+        Err(Error::Trap(Trap::OutOfBoundsTable))
+    ));
+    let exact = module_bytes(&[
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x00, 0x41, 0x01, 0x0b, 0])?,
+    ]);
+    assert!(instantiate(&exact).is_ok());
+    Ok(())
+}
+
+#[test]
+fn element_offset_reads_imported_global() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(
+            2,
+            &[0x01, 0x03, b'e', b'n', b'v', 0x01, b'g', 0x03, 0x7f, 0x00],
+        )?,
+        func_section(&[0, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 1)])?,
+        section(9, &[1, 0x00, 0x23, 0x00, 0x0b, 1, 0])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let mut instance = Instance::instantiate(&module, vec![ImportValue::Global(Value::I32(0))])?;
+    assert_eq!(only_i32(instance.invoke("run", &[])?)?, 7);
+    assert!(matches!(
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::I32(1))]),
+        Err(Error::Trap(Trap::OutOfBoundsTable))
+    ));
+    Ok(())
+}
+
+#[test]
+fn table_of_100_000_funcrefs_instantiates() -> Result<(), Error> {
+    let mut limits = vec![1, 0x70, 0x00];
+    limits.extend(leb(100_000));
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f])?,
+        func_section(&[1])?,
+        section(4, &limits)?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b]])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    expect_trap(
+        instance.invoke("run", &[Value::I32(65_536)]),
+        Trap::UninitializedElement,
+    )?;
+    expect_trap(
+        instance.invoke("run", &[Value::I32(99_999)]),
+        Trap::UninitializedElement,
+    )?;
+    expect_trap(
+        instance.invoke("run", &[Value::I32(100_000)]),
+        Trap::OutOfBoundsTable,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), Error> {
+    let direct = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0])?,
+        section(4, &[1, 0x70, 0x00, 0])?,
+        exports(&[("run", 0, 1)])?,
+        code(&[&[0x00, 0x41, 0x07, 0x0b], &[0x00, 0x10, 0x00, 0x0b]])?,
+    ]);
+    assert_eq!(only_i32(invoke(&direct, "run", &[])?)?, 7);
+
+    let ret_call = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x12, 0x00, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&ret_call),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+    let ref_null = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xd0, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&ref_null),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+    let externref = module_bytes(&[section(4, &[1, 0x6f, 0x00, 1])?]);
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "table type"
+        })
+    ));
+    let second = module_bytes(&[section(4, &[2, 0x70, 0x00, 1, 0x70, 0x00, 1])?]);
+    assert!(matches!(
+        Module::parse(&second),
+        Err(Error::Unsupported {
+            detail: "multiple tables"
+        })
+    ));
+    let passive = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x01])?]);
+    assert!(matches!(
+        Module::parse(&passive),
+        Err(Error::Unsupported {
+            detail: "element segment"
+        })
+    ));
+    let active_expr = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x04])?]);
+    assert!(matches!(
+        Module::parse(&active_expr),
+        Err(Error::Unsupported {
+            detail: "element segment"
+        })
+    ));
+    let legacy = module_bytes(&[
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x41, 0x00, 0x0b, 0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&legacy),
+        Err(Error::Malformed { .. })
+    ));
+    let missing = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+    let wrong_table = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x41, 0x00, 0x11, 0x00, 0x01, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&wrong_table),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+    let href = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x70, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x41, 0x00, 0x11, 0x01, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&href),
+        Err(Error::Unsupported {
+            detail: "non-integer function"
+        })
+    ));
+    let limits = module_bytes(&[section(4, &[1, 0x70, 0x04, 1])?]);
+    assert!(matches!(
+        Module::parse(&limits),
+        Err(Error::Unsupported {
+            detail: "table limits"
+        })
+    ));
+    let backwards = module_bytes(&[section(4, &[1, 0x70, 0x01, 2, 1])?]);
+    assert!(matches!(
+        Module::parse(&backwards),
+        Err(Error::Invalid {
+            detail: "table maximum"
+        })
+    ));
+    let bare_elem = module_bytes(&[section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 0])?]);
+    assert!(matches!(
+        Module::parse(&bare_elem),
+        Err(Error::Invalid {
+            detail: "element table"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn arithmetic_control_memory_and_globals() -> Result<(), Error> {
     let early = single(
         &[1, 0x60, 0, 1, 0x7f],
@@ -859,9 +1176,13 @@ fn malformed_and_invalid_modules_are_errors() -> Result<(), Error> {
         Err(Error::Invalid { .. })
     ));
     let table = module_bytes(&[section(4, &[0])?]);
+    assert!(Module::parse(&table).is_ok());
+    let not_funcref = module_bytes(&[section(4, &[1, 0x71, 0x00, 0])?]);
     assert!(matches!(
-        Module::parse(&table),
-        Err(Error::Unsupported { .. })
+        Module::parse(&not_funcref),
+        Err(Error::Unsupported {
+            detail: "table type"
+        })
     ));
     let reference = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xd0, 0x0b])?;
     assert!(matches!(

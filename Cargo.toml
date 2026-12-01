@@ -34,6 +34,8 @@ members = [
     "crates/ae-jit-masm",
     "crates/ae-regex",
     "crates/ae-js-vm",
+    "crates/ae-a11y",
+    "crates/ae-devtools",
     "xtask",
 ]
 
@@ -78,6 +80,8 @@ ae-js-bytecode = { path = "crates/ae-js-bytecode" }
 ae-jit-masm = { path = "crates/ae-jit-masm" }
 ae-regex = { path = "crates/ae-regex" }
 ae-js-vm = { path = "crates/ae-js-vm" }
+ae-a11y = { path = "crates/ae-a11y" }
+ae-devtools = { path = "crates/ae-devtools" }
 unicode-ident = "=1.0.27"
 encoding_rs = "0.8.44"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }

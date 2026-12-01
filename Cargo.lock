@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "ae-a11y"
+version = "0.1.0"
+
+[[package]]
 name = "ae-base"
 version = "0.1.0"
 
@@ -22,6 +26,15 @@ name = "ae-css"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+]
+
+[[package]]
+name = "ae-devtools"
+version = "0.1.0"
+dependencies = [
+ "ae-a11y",
+ "ae-gc",
+ "ae-js-vm",
 ]
 
 [[package]]

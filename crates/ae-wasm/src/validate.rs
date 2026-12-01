@@ -6,14 +6,14 @@
 //! to a block, if, or function carries the results. f32 and f64 are numeric
 //! types. Non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, and saturating truncations are checked here.
-//! `memory.fill` and `memory.copy` are checked here. Any other `0xFC`
-//! immediate, including `memory.init`, is unsupported. `call_indirect`
+//! `memory.fill`, `memory.copy`, and `memory.init` are checked here.
+//! `data.drop` and any other `0xFC` immediate are unsupported. `call_indirect`
 //! targets the one funcref table. References, vectors,
 //! `table.get`, `table.set`, `ref.null`, and `call_ref` are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
-use crate::module::{Func, Global, parse_valtype, to_index};
+use crate::module::{Func, FuncKind, Global, parse_valtype, to_index};
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{Composite, DefType, FuncType, ValType};
 
@@ -122,6 +122,30 @@ pub(crate) fn compile(
         ops: checker.ops,
         br_table: checker.br_table,
     })
+}
+
+/// `memory.init` data indices refer to segments in the data section.
+///
+/// That section follows code, and the data count section stays unsupported,
+/// so the check runs after both sections have been decoded.
+pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<(), Error> {
+    for func in funcs {
+        let FuncKind::Defined(body) = &func.kind else {
+            continue;
+        };
+        for op in &body.ops {
+            let Op::MemoryInit { data, .. } = op else {
+                continue;
+            };
+            let Ok(index) = usize::try_from(*data) else {
+                return Err(Error::invalid("data index"));
+            };
+            if index >= data_count {
+                return Err(Error::invalid("data index"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn func_type(types: &[DefType], index: u32) -> Result<&FuncType, Error> {
@@ -971,9 +995,9 @@ impl Checker<'_> {
     }
 
     /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
-    /// `memory.copy` (`0x0A`), and `memory.fill` (`0x0B`). Any other immediate,
-    /// including `memory.init` (`0x08`), stays unsupported. A missing immediate
-    /// is malformed.
+    /// `memory.init` (`0x08`), `memory.copy` (`0x0A`), and `memory.fill` (`0x0B`).
+    /// `data.drop` (`0x09`) and any other immediate stay unsupported. A missing
+    /// immediate is malformed.
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
             0x00 => self.cvt(Cvt::I32TruncSatF32S),
@@ -984,10 +1008,25 @@ impl Checker<'_> {
             0x05 => self.cvt(Cvt::I64TruncSatF32U),
             0x06 => self.cvt(Cvt::I64TruncSatF64S),
             0x07 => self.cvt(Cvt::I64TruncSatF64U),
+            0x08 => self.memory_init(reader),
             0x0A => self.memory_copy(reader),
             0x0B => self.memory_fill(reader),
             _ => Err(Error::unsupported("instruction")),
         }
+    }
+
+    /// `memory.init`: data index, then memory index. Stack is `n`, `src`, `dest`.
+    ///
+    /// The data index is checked after the data section is decoded.
+    fn memory_init(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let data = reader.u32()?;
+        let mem = reader.u32()?;
+        self.memory_index(mem)?;
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.ops.push(Op::MemoryInit { data, mem });
+        Ok(false)
     }
 
     /// `memory.fill`: one memory index, then `n`, `value`, and `dest` on the stack.

@@ -47,11 +47,13 @@
 //! integer code, and f32/f64 constants, arithmetic, comparisons, unary
 //! operators, min, max, copysign, little-endian f32/f64 loads and stores,
 //! non-trapping conversions, reinterpret, non-saturating truncating
-//! float-to-int conversions, saturating truncations, `memory.fill`, and
-//! `memory.copy` on the one linear memory. Active data segments with prefix
-//! `0x00` initialize memory 0 at instantiation. `memory.init` and the other
-//! bulk opcodes stay unsupported. Non-saturating truncations trap when the value
-//! is NaN, infinite, or out of range. Saturating truncations do not trap.
+//! float-to-int conversions, saturating truncations, `memory.fill`,
+//! `memory.copy`, and `memory.init` on the one linear memory. Active data
+//! segments with prefix `0x00` initialize memory 0 at instantiation and are
+//! then dropped. Passive segments with prefix `0x01` stay until `memory.init`
+//! copies them. Prefix `0x02` and `data.drop` stay unsupported. Non-saturating
+//! truncations trap when the value is NaN, infinite, or out of range.
+//! Saturating truncations do not trap.
 //! One defined funcref table and
 //! `call_indirect` run. `table.get`, `table.set`, `ref.null`, `call_ref`,
 //! a second table, and element prefixes other than active `0x00` do not.

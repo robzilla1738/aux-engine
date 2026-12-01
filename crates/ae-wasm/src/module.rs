@@ -2,9 +2,10 @@
 //!
 //! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
 //! Custom sections may sit between them. One funcref table, active element
-//! segments (prefix `0x00`), and active data segments (prefix `0x00`,
-//! §5.5.14) are decoded. Start, data count, and tag sections are recognized
-//! and rejected. Passive and memory-indexed data segments are not executed.
+//! segments (prefix `0x00`), active data segments (prefix `0x00`, §5.5.14),
+//! and passive data segments (prefix `0x01`) are decoded. Start, data count,
+//! and tag sections are recognized and rejected. Memory-indexed data segments
+//! (prefix `0x02`) are not executed.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -13,7 +14,7 @@ use crate::types::{
     MemType, Mutability, RefType, StorageType, StructType, ValType, check_i32_limits,
     validate_types,
 };
-use crate::validate::{Body, compile};
+use crate::validate::{Body, check_data_indices, compile};
 
 /// Decoded module. Instantiate it with [`crate::Instance::instantiate`].
 #[derive(Clone, Debug)]
@@ -69,12 +70,21 @@ pub(crate) struct ElemSegment {
     pub funcs: Vec<u32>,
 }
 
-/// Active data on memory 0. The offset is the same constant i32 expression
-/// as an active element offset.
+/// One data segment. Active bytes are copied at instantiation and then dropped.
+/// Passive bytes stay until `memory.init`.
 #[derive(Clone, Debug)]
 pub(crate) struct DataSegment {
-    pub offset: ElemOffset,
+    pub mode: DataMode,
     pub bytes: Vec<u8>,
+}
+
+/// Active on memory 0, or passive. Passive does not require a memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DataMode {
+    /// Constant i32 offset, same expression as an active element offset.
+    Active(ElemOffset),
+    /// Not copied at instantiation.
+    Passive,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -230,6 +240,8 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     {
         return Err(Error::invalid("function body count"));
     }
+    // Code precedes the data section, so `memory.init` indices are checked here.
+    check_data_indices(&module.funcs, module.data.len())?;
     Ok(module)
 }
 
@@ -630,7 +642,8 @@ fn parse_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(),
 }
 
 /// Spec: WebAssembly 3.0 §5.5.14. Prefix `0x00` is active on memory 0.
-/// Prefixes `0x01` and `0x02` are recognized and rejected.
+/// Prefix `0x01` is passive and does not require a memory. Prefix `0x02`
+/// is recognized and rejected.
 fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     module
@@ -641,7 +654,14 @@ fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
         let offset = reader.abs();
         match reader.u8()? {
             0x00 => parse_active_data(reader, module)?,
-            0x01 | 0x02 => return Err(Error::unsupported("data segment")),
+            0x01 => {
+                let bytes = read_data_bytes(reader)?;
+                module.data.push(DataSegment {
+                    mode: DataMode::Passive,
+                    bytes,
+                });
+            }
+            0x02 => return Err(Error::unsupported("data segment")),
             _ => return Err(Error::malformed(offset, "data segment")),
         }
     }
@@ -650,18 +670,26 @@ fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
 
 fn parse_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let offset = parse_elem_offset(reader, module)?;
-    let count = reader.vec_len()?;
-    let raw = reader.take(count)?;
+    let bytes = read_data_bytes(reader)?;
     if module.memories.is_empty() {
         return Err(Error::invalid("data memory"));
     }
+    module.data.push(DataSegment {
+        mode: DataMode::Active(offset),
+        bytes,
+    });
+    Ok(())
+}
+
+fn read_data_bytes(reader: &mut Reader<'_>) -> Result<Vec<u8>, Error> {
+    let count = reader.vec_len()?;
+    let raw = reader.take(count)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve(count)
         .map_err(|_| Error::resource("data"))?;
     bytes.extend_from_slice(raw);
-    module.data.push(DataSegment { offset, bytes });
-    Ok(())
+    Ok(bytes)
 }
 
 fn parse_memories(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {

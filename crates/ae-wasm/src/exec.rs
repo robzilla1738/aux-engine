@@ -6,11 +6,14 @@
 //! is 0. Floating-point division by zero yields an IEEE infinity and does not
 //! trap. `sqrt` of a negative number is a NaN and does not trap. Load and
 //! store addresses wrap modulo 2^32 and then the access must fall inside the
-//! memory. `memory.fill` and `memory.copy` do not wrap: the unsigned address
-//! and length are added in `u64`, and an out-of-range access traps before a
-//! write. An overlapping copy moves bytes inside that one memory. Active data
-//! segments use that same `u64` bound, copy into the existing memory, and do
-//! not grow it. A segment that does not fit traps before it writes.
+//! memory. `memory.fill`, `memory.copy`, and `memory.init` do not wrap: the
+//! unsigned address and length are added in `u64`, and an out-of-range access
+//! traps before a write. An overlapping copy moves bytes inside that one
+//! memory. `memory.init` copies from a data segment into that memory and does
+//! not allocate another buffer. Active data segments use that same `u64`
+//! bound, copy into the existing memory, and do not grow it. After that copy,
+//! the active segment is dropped. Passive segments are not copied at
+//! instantiation. A segment that does not fit traps before it writes.
 //! `call_indirect` indexes one funcref table and traps when the slot is
 //! missing, empty, or a different numeric type. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
@@ -24,7 +27,7 @@ use std::fmt;
 
 use crate::error::{Error, Trap};
 use crate::module::{
-    ElemOffset, ExportKind, FuncKind, GlobalInit, ImportKind, Module, Table, to_index,
+    DataMode, ElemOffset, ExportKind, FuncKind, GlobalInit, ImportKind, Module, Table, to_index,
 };
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{Composite, FuncType, MAX_I32_PAGES, MemType, ValType};
@@ -228,9 +231,10 @@ impl Instance {
         }
 
         let table = init_table(module, &globals)?;
-        init_data(module, &globals, &mut memories)?;
+        let mut owned = module.clone();
+        init_data(&mut owned, &globals, &mut memories)?;
         Ok(Self {
-            module: module.clone(),
+            module: owned,
             memories,
             globals,
             hosts,
@@ -616,6 +620,7 @@ impl Instance {
             }
             Op::MemoryFill(index) => self.memory_fill(stack, index)?,
             Op::MemoryCopy { dst, src } => self.memory_copy(stack, dst, src)?,
+            Op::MemoryInit { data, mem } => self.memory_init(stack, data, mem)?,
             Op::I32Const(bits) => stack.push(Value::I32(bits)),
             Op::I64Const(bits) => stack.push(Value::I64(bits)),
             Op::F32Const(bits) => stack.push(Value::F32(bits)),
@@ -770,6 +775,51 @@ impl Instance {
         range_fits(src_addr, len, memory.bytes.len())?;
         copy_within_memory(&mut memory.bytes, dest_addr, src_addr, len)
     }
+
+    /// Copy `n` bytes from data segment `data` at `src` into memory `mem` at `dest`.
+    ///
+    /// Both ranges are checked before any write. `n == 0` at either end succeeds.
+    /// `n == 0` past either end traps. A dropped segment has length 0.
+    fn memory_init(&mut self, stack: &mut Vec<Value>, data: u32, mem: u32) -> Result<(), Error> {
+        let len = pop_i32(stack)?;
+        let src = pop_i32(stack)?;
+        let dest = pop_i32(stack)?;
+        let mem_at = to_index(mem)?;
+        let data_at = to_index(data)?;
+        let mem_len = self
+            .memories
+            .get(mem_at)
+            .ok_or(Error::broken("memory"))?
+            .bytes
+            .len();
+        let seg_len = self
+            .module
+            .data
+            .get(data_at)
+            .ok_or(Error::broken("data"))?
+            .bytes
+            .len();
+        range_fits(dest, len, mem_len)?;
+        range_fits(src, len, seg_len)?;
+        let start = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
+        let from = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
+        let count = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
+        let Instance {
+            memories, module, ..
+        } = self;
+        let segment = module
+            .data
+            .get(data_at)
+            .ok_or(Error::broken("data"))?
+            .bytes
+            .as_slice();
+        let memory = memories
+            .get_mut(mem_at)
+            .ok_or(Error::broken("memory"))?
+            .bytes
+            .as_mut_slice();
+        copy_from_segment(memory, segment, start, from, count)
+    }
 }
 
 fn fits(value: Value, ty: ValType) -> bool {
@@ -829,17 +879,23 @@ fn init_table(module: &Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Er
 
 /// Copy active data into memory 0 after globals have been evaluated.
 ///
-/// Spec: WebAssembly 3.0 §5.5.14. The end offset is `u64` addition, not
-/// wrapping `u32` addition and not the load/store address helper. The check
-/// runs before the write. `len == 0` at `offset == memory.len()` writes
-/// nothing and succeeds. `len == 0` past the end traps. The memory is not grown.
+/// Spec: WebAssembly 3.0 §5.5.14. Passive segments are skipped. The end
+/// offset is `u64` addition, not wrapping `u32` addition and not the
+/// load/store address helper. The check runs before the write. `len == 0`
+/// at `offset == memory.len()` writes nothing and succeeds. `len == 0` past
+/// the end traps. The memory is not grown. After a successful copy, that
+/// segment's bytes are dropped so later `memory.init` sees length 0. Bytes
+/// already written stay in memory.
 fn init_data(
-    module: &Module,
+    module: &mut Module,
     globals: &[Value],
     memories: &mut [LinearMemory],
 ) -> Result<(), Error> {
-    for segment in &module.data {
-        let offset = elem_offset(globals, segment.offset)?;
+    for segment in &mut module.data {
+        let DataMode::Active(offset_expr) = segment.mode else {
+            continue;
+        };
+        let offset = elem_offset(globals, offset_expr)?;
         let len = u32::try_from(segment.bytes.len()).map_err(|_| Error::broken("data"))?;
         let memory = memories.first_mut().ok_or(Error::invalid("data memory"))?;
         range_fits(offset, len, memory.bytes.len())?;
@@ -847,12 +903,18 @@ fn init_data(
         let end = start
             .checked_add(segment.bytes.len())
             .ok_or(Error::broken("memory"))?;
-        let dest = memory
-            .bytes
-            .get_mut(start..end)
-            .ok_or(Error::broken("memory"))?;
-        dest.copy_from_slice(&segment.bytes);
+        copy_bytes(&mut memory.bytes, start, end, &segment.bytes)?;
+        segment.bytes = Vec::new();
     }
+    Ok(())
+}
+
+fn copy_bytes(memory: &mut [u8], start: usize, end: usize, bytes: &[u8]) -> Result<(), Error> {
+    let dest = memory.get_mut(start..end).ok_or(Error::broken("memory"))?;
+    if dest.len() != bytes.len() {
+        return Err(Error::broken("memory"));
+    }
+    dest.copy_from_slice(bytes);
     Ok(())
 }
 
@@ -1072,6 +1134,27 @@ fn range_fits(offset: u32, len: u32, memory_len: usize) -> Result<(), Error> {
     } else {
         Ok(())
     }
+}
+
+/// Copy `len` bytes from `segment` into `memory`. The buffers do not alias.
+fn copy_from_segment(
+    memory: &mut [u8],
+    segment: &[u8],
+    dest: usize,
+    src: usize,
+    len: usize,
+) -> Result<(), Error> {
+    let dest_end = dest.checked_add(len).ok_or(Error::broken("memory"))?;
+    let src_end = src.checked_add(len).ok_or(Error::broken("memory"))?;
+    let from = segment.get(src..src_end).ok_or(Error::broken("memory"))?;
+    let to = memory
+        .get_mut(dest..dest_end)
+        .ok_or(Error::broken("memory"))?;
+    if to.len() != from.len() {
+        return Err(Error::broken("memory"));
+    }
+    to.copy_from_slice(from);
+    Ok(())
 }
 
 /// Move `len` bytes inside one memory, like `memmove`.

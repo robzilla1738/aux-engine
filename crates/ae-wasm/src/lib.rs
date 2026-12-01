@@ -55,12 +55,15 @@
 //! `data.drop` empties them. Prefix `0x02` stays unsupported. Non-saturating
 //! truncations trap when the value is NaN, infinite, or out of range.
 //! Saturating truncations do not trap.
-//! One defined funcref table, `call_indirect`, `table.size`, `table.init`, and
-//! `elem.drop` run. `table.size` returns that table's length and does not grow
-//! it. `elem.drop` empties one segment and does not write the table.
+//! One defined funcref table, `call_indirect`, `table.size`, `table.init`,
+//! `elem.drop`, and `table.copy` run. `table.size` returns that table's length
+//! and does not grow it. `table.copy` copies slots inside that one table,
+//! including an overlapping range, and does not grow it. `elem.drop` empties
+//! one segment and does not write the table.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
 //! An active element segment is dropped after its instantiation copy.
-//! `table.get`, `table.set`, `ref.null`, `call_ref`, and a second table do not.
+//! `table.get`, `table.set`, `ref.null`, `table.grow`, `call_ref`, and a second
+//! table do not.
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.

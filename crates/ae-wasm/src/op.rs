@@ -9,10 +9,11 @@
 //! `memory.copy`, and `memory.init`. `data.drop` empties one segment and does
 //! not write memory. `table.size` returns the one funcref table's length.
 //! `table.init` copies function indices from an element segment into that
-//! table. `elem.drop` empties one segment and does not write the table.
-//! Passive element prefix `0x01` is stored and copied only by `table.init`.
-//! An active element segment is dropped after its instantiation copy. The
-//! other bulk opcodes do not run.
+//! table. `table.copy` copies slots inside the one table, including an
+//! overlapping range, and does not grow it. `elem.drop` empties one segment
+//! and does not write the table. Passive element prefix `0x01` is stored and
+//! copied only by `table.init`. An active element segment is dropped after
+//! its instantiation copy. The other bulk opcodes do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -260,6 +261,14 @@ pub(crate) enum Op {
     /// `elem.drop` empties element segment `elem` and does not write the table.
     ElemDrop {
         elem: u32,
+    },
+    /// `table.copy` from table `src` into table `dst`.
+    ///
+    /// Copies funcref slots inside the one table, including an overlapping
+    /// range. The table is not grown.
+    TableCopy {
+        dst: u32,
+        src: u32,
     },
     Drop,
     Select,

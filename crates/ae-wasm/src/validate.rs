@@ -10,9 +10,11 @@
 //! `data.drop` empties one segment and does not write memory. `elem.drop`
 //! empties one element segment and does not write the table. `table.size`
 //! returns the one funcref table's length. `table.init` copies function
-//! indices from an element segment. Passive element prefix `0x01` is stored
-//! and copied only by `table.init`. An active element segment is dropped
-//! after its instantiation copy. Any other `0xFC` immediate is unsupported.
+//! indices from an element segment. `table.copy` copies slots inside the one
+//! table, including an overlapping range, and does not grow it. Passive
+//! element prefix `0x01` is stored and copied only by `table.init`. An active
+//! element segment is dropped after its instantiation copy. Any other `0xFC`
+//! immediate is unsupported.
 //! `call_indirect` targets the one funcref table. References, vectors,
 //! `table.get`, `table.set`, `ref.null`, and `call_ref` are unsupported.
 
@@ -1030,16 +1032,19 @@ impl Checker<'_> {
 
     /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
     /// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`),
-    /// `memory.fill` (`0x0B`), `table.init` (`0x0C`), `elem.drop` (`0x0D`), and
-    /// `table.size` (`0x10`). `table.size` returns the one funcref table's length
-    /// and does not pop the stack. `table.init` pops three `i32`s and pushes
-    /// nothing. `elem.drop` empties one segment and does not write the table.
-    /// It does not pop the type stack. Passive element prefix `0x01` is stored
-    /// and copied only by `table.init`. An active element segment is dropped
-    /// after its instantiation copy. `data.drop` empties one segment and does
-    /// not write memory. Any other immediate stays unsupported. A missing
-    /// immediate, or a missing `table.size`, `table.init`, or `elem.drop` index,
-    /// is malformed.
+    /// `memory.fill` (`0x0B`), `table.init` (`0x0C`), `elem.drop` (`0x0D`),
+    /// `table.copy` (`0x0E`), and `table.size` (`0x10`). `table.size` returns
+    /// the one funcref table's length and does not pop the stack. `table.init`
+    /// pops three `i32`s and pushes nothing. `table.copy` copies slots inside
+    /// the one table, including an overlapping range, and does not grow it. It
+    /// pops three `i32`s and pushes nothing. `elem.drop` empties one segment
+    /// and does not write the table. It does not pop the type stack. Passive
+    /// element prefix `0x01` is stored and copied only by `table.init`. An
+    /// active element segment is dropped after its instantiation copy.
+    /// `data.drop` empties one segment and does not write memory. `table.grow`
+    /// (`0x0F`) and any other immediate stay unsupported. A missing immediate,
+    /// or a missing `table.size`, `table.init`, `elem.drop`, or `table.copy`
+    /// index, is malformed.
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
             0x00 => self.cvt(Cvt::I32TruncSatF32S),
@@ -1056,6 +1061,7 @@ impl Checker<'_> {
             0x0B => self.memory_fill(reader),
             0x0C => self.table_init(reader),
             0x0D => self.elem_drop(reader),
+            0x0E => self.table_copy(reader),
             0x10 => self.table_size(reader),
             _ => Err(Error::unsupported("instruction")),
         }
@@ -1086,6 +1092,24 @@ impl Checker<'_> {
     fn elem_drop(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let elem = reader.u32()?;
         self.ops.push(Op::ElemDrop { elem });
+        Ok(false)
+    }
+
+    /// `table.copy`: destination table, then source table. Stack is `n`, `src`, `dest`.
+    ///
+    /// Both indices must be 0 and the module must declare the one funcref
+    /// table. The copy stays inside that table, including an overlapping range,
+    /// and does not grow it. Nothing is pushed.
+    fn table_copy(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let dst = reader.u32()?;
+        let src = reader.u32()?;
+        if dst != 0 || src != 0 || self.tables != 1 {
+            return Err(Error::invalid("table index"));
+        }
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.ops.push(Op::TableCopy { dst, src });
         Ok(false)
     }
 

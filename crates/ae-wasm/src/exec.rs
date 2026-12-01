@@ -27,7 +27,12 @@
 //! after its instantiation copy. `elem.drop` empties one segment and does not
 //! write the table. A later `table.init` of a non-zero length traps and the
 //! slots already written stay. Dropping a segment that is already empty
-//! succeeds. f32 and
+//! succeeds. `table.copy` copies slots inside that one table, including an
+//! overlapping range, and does not grow it. Both of its ranges are checked
+//! with `u64` addition before any write. `n == 0` at either end writes
+//! nothing and succeeds. `n == 0` past either end traps and writes nothing.
+//! An overlapping copy moves backward when the destination is above the
+//! source, and forward otherwise. An empty slot stays empty. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
 //! canonicalize NaN. Non-trapping conversions and reinterpret are implemented.
 //! Reinterpret copies bits and does not canonicalize a NaN. Non-saturating
@@ -581,6 +586,7 @@ impl Instance {
                 stack.push(Value::I32(len));
             }
             Op::TableInit { elem, table } => self.table_init(stack, elem, table)?,
+            Op::TableCopy { dst, src } => self.table_copy(stack, dst, src)?,
             Op::Drop => {
                 pop(stack)?;
             }
@@ -877,6 +883,26 @@ impl Instance {
             .funcs
             .as_slice();
         copy_from_elems(table, funcs, start, from, count)
+    }
+
+    /// Copy `n` funcref slots from `src` to `dest` inside the one table.
+    ///
+    /// Both ranges are checked with `u64` addition before any write. The trap
+    /// is `OutOfBoundsTable`. `n == 0` at either end succeeds and writes
+    /// nothing. `n == 0` past either end traps and writes nothing. An
+    /// overlapping range copies backward when `dest` is above `src`. An empty
+    /// slot stays empty. The table is not grown.
+    fn table_copy(&mut self, stack: &mut Vec<Value>, dst: u32, src: u32) -> Result<(), Error> {
+        let len = pop_i32(stack)?;
+        let src_index = pop_i32(stack)?;
+        let dest_index = pop_i32(stack)?;
+        if dst != src {
+            return Err(Error::broken("table"));
+        }
+        let table_len = self.table.len();
+        table_range_fits(dest_index, len, table_len)?;
+        table_range_fits(src_index, len, table_len)?;
+        copy_within_table(&mut self.table, dest_index, src_index, len)
     }
 
     /// Empty one data segment. Memory is not written. A second drop succeeds.
@@ -1324,6 +1350,47 @@ fn copy_within_memory(bytes: &mut [u8], dest: u32, src: u32, len: u32) -> Result
 fn move_byte(bytes: &mut [u8], dest: usize, src: usize) -> Result<(), Error> {
     let byte = *bytes.get(src).ok_or(Error::broken("memory"))?;
     *bytes.get_mut(dest).ok_or(Error::broken("memory"))? = byte;
+    Ok(())
+}
+
+/// Move `len` funcref slots inside one table, like `memmove`.
+///
+/// Copy forward when `dest <= src` and backward when `dest > src`. Each step
+/// copies one `Option<u32>`. An empty slot stays empty. Callers reject an
+/// out-of-range access before this runs, so a trap writes nothing. The table
+/// length does not change and no second table is allocated.
+fn copy_within_table(
+    slots: &mut [Option<u32>],
+    dest: u32,
+    src: u32,
+    len: u32,
+) -> Result<(), Error> {
+    let dest = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
+    let src = usize::try_from(src).map_err(|_| Error::broken("table"))?;
+    let len = usize::try_from(len).map_err(|_| Error::broken("table"))?;
+    if dest <= src {
+        let mut index = 0usize;
+        while index < len {
+            let from = src.checked_add(index).ok_or(Error::broken("table"))?;
+            let to = dest.checked_add(index).ok_or(Error::broken("table"))?;
+            move_slot(slots, to, from)?;
+            index = index.checked_add(1).ok_or(Error::broken("table"))?;
+        }
+    } else {
+        let mut index = len;
+        while index > 0 {
+            index = index.checked_sub(1).ok_or(Error::broken("table"))?;
+            let from = src.checked_add(index).ok_or(Error::broken("table"))?;
+            let to = dest.checked_add(index).ok_or(Error::broken("table"))?;
+            move_slot(slots, to, from)?;
+        }
+    }
+    Ok(())
+}
+
+fn move_slot(slots: &mut [Option<u32>], dest: usize, src: usize) -> Result<(), Error> {
+    let slot = *slots.get(src).ok_or(Error::broken("table"))?;
+    *slots.get_mut(dest).ok_or(Error::broken("table"))? = slot;
     Ok(())
 }
 

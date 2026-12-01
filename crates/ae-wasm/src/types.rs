@@ -120,6 +120,17 @@ impl ValType {
         matches!(self, Self::Ref(RefType { nullable: true, .. })) && self.is_externref()
     }
 
+    /// `(ref extern)`. Null does not satisfy it.
+    pub(crate) const fn is_nonnull_externref(self) -> bool {
+        matches!(
+            self,
+            Self::Ref(RefType {
+                nullable: false,
+                ..
+            })
+        ) && self.is_externref()
+    }
+
     /// A number or a reference in an executable heap.
     pub(crate) const fn is_executable(self) -> bool {
         self.is_num() || self.is_funcref() || self.is_exnref() || self.is_externref()

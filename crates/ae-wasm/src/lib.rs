@@ -127,8 +127,11 @@
 //! a non-null exnref parameter or result.
 //! Nullable externref values can cross host calls and be stored in locals and
 //! globals. Non-null externref parameters, results, and globals are supported.
-//! Nullable externref tables store those same host identities. Non-null tables
-//! stay unsupported. Funcref tables may be exported, and `Instance::table` returns its slots
+//! Nullable externref tables store those same host identities. A non-null
+//! funcref or externref table has no null default. Active elements must
+//! initialize every index in `0..minimum`, and `table.set`, `table.grow`, and
+//! `table.fill` reject null. `0x63 0x70` and `0x63 0x6F` stay nullable.
+//! Funcref tables may be exported, and `Instance::table` returns its slots
 //! (`None` is null, `Some` is a function index). `Instance::extern_table`
 //! returns an exported externref table (`None` is null, `Some` is a host identity).
 //! `Instance::tag` returns an

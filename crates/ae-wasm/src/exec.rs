@@ -358,6 +358,7 @@ impl Instance {
                 (ImportKind::Table, ImportValue::Table { slots, maximum }) => {
                     link_table(module, import.index, ElemKind::Func, slots.len(), maximum)?;
                     check_func_slots(module, &slots)?;
+                    reject_null_slots(module, import.index, &slots)?;
                     let table = tables
                         .get_mut(to_index(import.index)?)
                         .ok_or(Error::link("table import"))?;
@@ -368,6 +369,7 @@ impl Instance {
                 }
                 (ImportKind::Table, ImportValue::ExternTable { slots, maximum }) => {
                     link_table(module, import.index, ElemKind::Extern, slots.len(), maximum)?;
+                    reject_null_slots(module, import.index, &slots)?;
                     let table = tables
                         .get_mut(to_index(import.index)?)
                         .ok_or(Error::link("table import"))?;
@@ -1029,15 +1031,18 @@ impl Instance {
                 stack.push(self.table_get(table, index)?);
             }
             Op::TableSet(table) => {
+                let nullable = self.table_nullable(table)?;
                 let kind = self.table_instance(table)?.kind();
                 match kind {
                     ElemKind::Func => {
                         let value = pop_funcref(stack)?;
+                        reject_null_write(nullable, value.is_some())?;
                         let index = pop_i32(stack)?;
                         self.write_func(table, index, value)?;
                     }
                     ElemKind::Extern => {
                         let value = pop_externref(stack)?;
+                        reject_null_write(nullable, value.is_some())?;
                         let index = pop_i32(stack)?;
                         self.write_extern(table, index, value)?;
                     }
@@ -1424,7 +1429,9 @@ impl Instance {
             .ok_or(Error::broken("element"))?;
         let seg_len = segment.funcs.len();
         let seg_kind = segment.kind;
-        if self.table_instance(table)?.kind() != seg_kind {
+        let seg_nullable = segment.nullable;
+        let table_nullable = self.table_nullable(table)?;
+        if self.table_instance(table)?.kind() != seg_kind || (!table_nullable && seg_nullable) {
             return Err(Error::broken("element"));
         }
         table_range_fits(dest, len, table_len)?;
@@ -1451,22 +1458,26 @@ impl Instance {
         copy_items(slots, funcs, globals, start, from, count)
     }
 
-    /// Copy `n` slots from `src` to `dest` within or between tables of one element type.
+    /// Copy `n` slots from `src` to `dest` within or between matching tables.
     ///
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.copy`).
     ///
-    /// Both ranges are checked with `u64` addition before any write. The trap
-    /// is `OutOfBoundsTable`. `n == 0` at either end succeeds and writes
-    /// nothing. `n == 0` past either end traps and writes nothing. An
-    /// overlapping range copies backward when `dest` is above `src`. An empty
-    /// slot stays empty. The table is not grown.
+    /// The source reference type must match the destination. A non-null source
+    /// may fill a nullable table of the same heap. A nullable source does not
+    /// match a non-null destination. Both ranges are checked with `u64`
+    /// addition before any write. The trap is `OutOfBoundsTable`. `n == 0` at
+    /// either end succeeds and writes nothing. `n == 0` past either end traps
+    /// and writes nothing. An overlapping range copies backward when `dest` is
+    /// above `src`. An empty slot stays empty. The table is not grown.
     fn table_copy(&mut self, stack: &mut Vec<Value>, dst: u32, src: u32) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let src_index = pop_i32(stack)?;
         let dest_index = pop_i32(stack)?;
         table_range_fits(dest_index, len, self.table_instance(dst)?.len())?;
         table_range_fits(src_index, len, self.table_instance(src)?.len())?;
-        if self.table_instance(dst)?.kind() != self.table_instance(src)?.kind() {
+        if self.table_instance(dst)?.kind() != self.table_instance(src)?.kind()
+            || (!self.table_nullable(dst)? && self.table_nullable(src)?)
+        {
             return Err(Error::broken("table"));
         }
         if dst == src {
@@ -1527,6 +1538,7 @@ impl Instance {
     /// length and writes nothing. A null filler appends `None`.
     fn table_grow(&mut self, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
         let delta = pop_i32(stack)?;
+        let nullable = self.table_nullable(table)?;
         let kind = self.table_instance(table)?.kind();
         let old =
             u32::try_from(self.table_instance(table)?.len()).map_err(|_| Error::broken("table"))?;
@@ -1534,6 +1546,7 @@ impl Instance {
         let grown = match kind {
             ElemKind::Func => {
                 let filler = pop_funcref(stack)?;
+                reject_null_write(nullable, filler.is_some())?;
                 let TableSlots::Func(slots) = &mut self.table_instance_mut(table)?.slots else {
                     return Err(Error::broken("table"));
                 };
@@ -1541,6 +1554,7 @@ impl Instance {
             }
             ElemKind::Extern => {
                 let filler = pop_externref(stack)?;
+                reject_null_write(nullable, filler.is_some())?;
                 let TableSlots::Extern(slots) = &mut self.table_instance_mut(table)?.slots else {
                     return Err(Error::broken("table"));
                 };
@@ -1560,10 +1574,12 @@ impl Instance {
     /// `OutOfBoundsTable` and writes nothing. The table is not grown.
     fn table_fill(&mut self, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
         let len = pop_i32(stack)?;
+        let nullable = self.table_nullable(table)?;
         let kind = self.table_instance(table)?.kind();
         match kind {
             ElemKind::Func => {
                 let filler = pop_funcref(stack)?;
+                reject_null_write(nullable, filler.is_some())?;
                 let dest = pop_i32(stack)?;
                 let TableSlots::Func(slots) = &mut self.table_instance_mut(table)?.slots else {
                     return Err(Error::broken("table"));
@@ -1572,6 +1588,7 @@ impl Instance {
             }
             ElemKind::Extern => {
                 let filler = pop_externref(stack)?;
+                reject_null_write(nullable, filler.is_some())?;
                 let dest = pop_i32(stack)?;
                 let TableSlots::Extern(slots) = &mut self.table_instance_mut(table)?.slots else {
                     return Err(Error::broken("table"));
@@ -1579,6 +1596,14 @@ impl Instance {
                 fill_range(slots, dest, len, filler)
             }
         }
+    }
+
+    fn table_nullable(&self, index: u32) -> Result<bool, Error> {
+        self.module
+            .tables
+            .get(to_index(index)?)
+            .map(|table| table.nullable)
+            .ok_or(Error::broken("table"))
     }
 
     /// Empty one data segment. Memory is not written. A second drop succeeds.
@@ -1660,12 +1685,19 @@ fn init_elements(
         else {
             continue;
         };
+        let table_index = to_index(table)?;
+        let declared_nullable = module
+            .tables
+            .get(table_index)
+            .ok_or(Error::invalid("element table"))?
+            .nullable;
         let kind = module.elements[index].kind;
+        let segment_nullable = module.elements[index].nullable;
         let slots = &mut tables
-            .get_mut(to_index(table)?)
+            .get_mut(table_index)
             .ok_or(Error::invalid("element table"))?
             .slots;
-        if slots.kind() != kind {
+        if slots.kind() != kind || (!declared_nullable && segment_nullable) {
             return Err(Error::broken("element"));
         }
         let offset = elem_offset(&module.const_exprs, globals, offset_expr)?;
@@ -1699,7 +1731,34 @@ fn init_elements(
         }
         module.elements[index].funcs = Vec::new();
     }
+    ensure_nonnull_slots(module, tables)
+}
+
+/// A non-null table has no null default. Any slot in `0..minimum` that is still
+/// empty fails instantiation. Overlapping segments may fill the same index.
+fn ensure_nonnull_slots(module: &Module, tables: &[TableInstance]) -> Result<(), Error> {
+    for (index, declared) in module.tables.iter().enumerate() {
+        if declared.nullable {
+            continue;
+        }
+        let slots = &tables.get(index).ok_or(Error::broken("table"))?.slots;
+        let minimum = to_index(declared.minimum)?;
+        let missing = match slots {
+            TableSlots::Func(values) => prefix_has_null(values, minimum)?,
+            TableSlots::Extern(values) => prefix_has_null(values, minimum)?,
+        };
+        if missing {
+            return Err(Trap::UninitializedElement.into());
+        }
+    }
     Ok(())
+}
+
+fn prefix_has_null<T>(values: &[Option<T>], minimum: usize) -> Result<bool, Error> {
+    let Some(prefix) = values.get(..minimum) else {
+        return Err(Trap::UninitializedElement.into());
+    };
+    Ok(prefix.iter().any(Option::is_none))
 }
 
 /// Copy active data into memory 0 after globals have been evaluated.
@@ -1921,6 +1980,29 @@ fn link_table(
         return Err(Error::link("table import"));
     }
     Ok(())
+}
+
+/// A non-null import has no null default. Nullable imports may contain null.
+fn reject_null_slots<T>(module: &Module, index: u32, slots: &[Option<T>]) -> Result<(), Error> {
+    let nullable = module
+        .tables
+        .get(to_index(index)?)
+        .ok_or(Error::link("table import"))?
+        .nullable;
+    if !nullable && slots.iter().any(Option::is_none) {
+        return Err(Error::link("table import"));
+    }
+    Ok(())
+}
+
+/// Validation rejects a null operand on a non-null table. Reaching one is broken
+/// and must not write.
+fn reject_null_write(nullable: bool, present: bool) -> Result<(), Error> {
+    if !nullable && !present {
+        Err(Error::broken("table"))
+    } else {
+        Ok(())
+    }
 }
 
 /// Each `Some` slot must be a function index in this module.

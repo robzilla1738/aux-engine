@@ -8,7 +8,9 @@
 //! store addresses wrap modulo 2^32 and then the access must fall inside the
 //! memory. `memory.fill` and `memory.copy` do not wrap: the unsigned address
 //! and length are added in `u64`, and an out-of-range access traps before a
-//! write. An overlapping copy moves bytes inside that one memory.
+//! write. An overlapping copy moves bytes inside that one memory. Active data
+//! segments use that same `u64` bound, copy into the existing memory, and do
+//! not grow it. A segment that does not fit traps before it writes.
 //! `call_indirect` indexes one funcref table and traps when the slot is
 //! missing, empty, or a different numeric type. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
@@ -130,7 +132,8 @@ impl Instance {
     ///
     /// # Errors
     /// The import vector does not match the module, a memory or table cannot
-    /// be reserved, or an active element does not fit in the table.
+    /// be reserved, an active element does not fit in the table, or an active
+    /// data segment does not fit in memory.
     pub fn instantiate(module: &Module, imports: Vec<ImportValue>) -> Result<Self, Error> {
         if imports.len() != module.imports.len() {
             return Err(Error::link("import count"));
@@ -225,6 +228,7 @@ impl Instance {
         }
 
         let table = init_table(module, &globals)?;
+        init_data(module, &globals, &mut memories)?;
         Ok(Self {
             module: module.clone(),
             memories,
@@ -821,6 +825,35 @@ fn init_table(module: &Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Er
         }
     }
     Ok(table)
+}
+
+/// Copy active data into memory 0 after globals have been evaluated.
+///
+/// Spec: WebAssembly 3.0 §5.5.14. The end offset is `u64` addition, not
+/// wrapping `u32` addition and not the load/store address helper. The check
+/// runs before the write. `len == 0` at `offset == memory.len()` writes
+/// nothing and succeeds. `len == 0` past the end traps. The memory is not grown.
+fn init_data(
+    module: &Module,
+    globals: &[Value],
+    memories: &mut [LinearMemory],
+) -> Result<(), Error> {
+    for segment in &module.data {
+        let offset = elem_offset(globals, segment.offset)?;
+        let len = u32::try_from(segment.bytes.len()).map_err(|_| Error::broken("data"))?;
+        let memory = memories.first_mut().ok_or(Error::invalid("data memory"))?;
+        range_fits(offset, len, memory.bytes.len())?;
+        let start = usize::try_from(offset).map_err(|_| Error::broken("memory"))?;
+        let end = start
+            .checked_add(segment.bytes.len())
+            .ok_or(Error::broken("memory"))?;
+        let dest = memory
+            .bytes
+            .get_mut(start..end)
+            .ok_or(Error::broken("memory"))?;
+        dest.copy_from_slice(&segment.bytes);
+    }
+    Ok(())
 }
 
 fn check_table_limits(table: Table) -> Result<(), Error> {

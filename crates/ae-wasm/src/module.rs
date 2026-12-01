@@ -1,9 +1,10 @@
 //! WebAssembly 3.0 binary module parser.
 //!
 //! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
-//! Custom sections may sit between them. One funcref table and active
-//! element segments (prefix `0x00`) are decoded. Start, data, data count,
-//! and tag sections are recognized and rejected.
+//! Custom sections may sit between them. One funcref table, active element
+//! segments (prefix `0x00`), and active data segments (prefix `0x00`,
+//! §5.5.14) are decoded. Start, data count, and tag sections are recognized
+//! and rejected. Passive and memory-indexed data segments are not executed.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -23,6 +24,7 @@ pub struct Module {
     pub(crate) memories: Vec<Memory>,
     pub(crate) globals: Vec<Global>,
     pub(crate) elements: Vec<ElemSegment>,
+    pub(crate) data: Vec<DataSegment>,
     pub(crate) exports: Vec<Export>,
     pub(crate) imports: Vec<Import>,
 }
@@ -65,6 +67,14 @@ pub(crate) enum ElemOffset {
 pub(crate) struct ElemSegment {
     pub offset: ElemOffset,
     pub funcs: Vec<u32>,
+}
+
+/// Active data on memory 0. The offset is the same constant i32 expression
+/// as an active element offset.
+#[derive(Clone, Debug)]
+pub(crate) struct DataSegment {
+    pub offset: ElemOffset,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +181,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
         memories: Vec::new(),
         globals: Vec::new(),
         elements: Vec::new(),
+        data: Vec::new(),
         exports: Vec::new(),
         imports: Vec::new(),
     };
@@ -205,7 +216,8 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
             7 => parse_exports(&mut body, &mut module)?,
             9 => parse_elements(&mut body, &mut module)?,
             10 => parse_code(&mut body, &mut module)?,
-            8 | 11 | 12 | 13 => return Err(unsupported_section(id)),
+            11 => parse_data(&mut body, &mut module)?,
+            8 | 12 | 13 => return Err(unsupported_section(id)),
             _ => return Err(Error::malformed(offset, "section id")),
         }
         body.expect_empty()?;
@@ -224,7 +236,6 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
 fn unsupported_section(id: u8) -> Error {
     let detail = match id {
         8 => "start section",
-        11 => "data section",
         12 => "data count section",
         13 => "tag section",
         _ => "section",
@@ -615,6 +626,41 @@ fn parse_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(),
         return Err(Error::invalid("element table"));
     }
     module.elements.push(ElemSegment { offset, funcs });
+    Ok(())
+}
+
+/// Spec: WebAssembly 3.0 §5.5.14. Prefix `0x00` is active on memory 0.
+/// Prefixes `0x01` and `0x02` are recognized and rejected.
+fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    module
+        .data
+        .try_reserve(count)
+        .map_err(|_| Error::resource("data"))?;
+    for _ in 0..count {
+        let offset = reader.abs();
+        match reader.u8()? {
+            0x00 => parse_active_data(reader, module)?,
+            0x01 | 0x02 => return Err(Error::unsupported("data segment")),
+            _ => return Err(Error::malformed(offset, "data segment")),
+        }
+    }
+    Ok(())
+}
+
+fn parse_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let offset = parse_elem_offset(reader, module)?;
+    let count = reader.vec_len()?;
+    let raw = reader.take(count)?;
+    if module.memories.is_empty() {
+        return Err(Error::invalid("data memory"));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve(count)
+        .map_err(|_| Error::resource("data"))?;
+    bytes.extend_from_slice(raw);
+    module.data.push(DataSegment { offset, bytes });
     Ok(())
 }
 

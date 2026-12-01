@@ -909,6 +909,158 @@ fn memory_fill_and_copy() -> Result<(), Error> {
 }
 
 #[test]
+fn active_data_segment_initializes_memory() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("run", 0, 0), ("mem", 2, 0)])?,
+        code(&[&[0x00, 0x41, 0x01, 0x2d, 0x00, 0x00, 0x0b]])?,
+        section(11, &[1, 0x00, 0x41, 0x01, 0x0b, 3, 0x11, 0x22, 0x33])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0x11, 0x22, 0x33, 0x00]
+    );
+    assert_eq!(instance.memory("mem")?.last().copied(), Some(0));
+    assert_eq!(only_i32(instance.invoke("run", &[])?)?, 0x11);
+
+    let mut at_end = vec![1, 0x00, 0x41];
+    at_end.extend(leb(65_536));
+    at_end.extend([0x0b, 0]);
+    let exact = module_bytes(&[
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("mem", 2, 0)])?,
+        section(11, &at_end)?,
+    ]);
+    let instance = instantiate(&exact)?;
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    assert_eq!(instance.memory("mem")?.first().copied(), Some(0));
+
+    let mut past = vec![1, 0x00, 0x41];
+    past.extend(leb(65_537));
+    past.extend([0x0b, 0]);
+    let past = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &past)?]);
+    assert!(matches!(
+        instantiate(&past),
+        Err(Error::Trap(Trap::OutOfBoundsMemory))
+    ));
+
+    let mut over = vec![1, 0x00, 0x41];
+    over.extend(leb(65_536));
+    over.extend([0x0b, 1, 0x7f]);
+    let over = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &over)?]);
+    assert!(matches!(
+        instantiate(&over),
+        Err(Error::Trap(Trap::OutOfBoundsMemory))
+    ));
+
+    // i32.const -1 is the bit pattern 2^32-1, not address 0.
+    let negative = module_bytes(&[
+        section(5, &[1, 0x00, 1])?,
+        section(11, &[1, 0x00, 0x41, 0x7f, 0x0b, 1, 0x01])?,
+    ]);
+    assert!(matches!(
+        instantiate(&negative),
+        Err(Error::Trap(Trap::OutOfBoundsMemory))
+    ));
+
+    let plain = module_bytes(&[section(5, &[1, 0x00, 1])?, exports(&[("mem", 2, 0)])?]);
+    let instance = instantiate(&plain)?;
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    assert_eq!(instance.memory("mem")?.first().copied(), Some(0));
+
+    assert!(instantiate(&module_bytes(&[section(11, &[0])?])).is_ok());
+
+    let no_memory = module_bytes(&[section(11, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0x01])?]);
+    assert!(matches!(
+        Module::parse(&no_memory),
+        Err(Error::Invalid {
+            detail: "data memory"
+        })
+    ));
+
+    let passive = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x01])?]);
+    assert!(matches!(
+        Module::parse(&passive),
+        Err(Error::Unsupported {
+            detail: "data segment"
+        })
+    ));
+    let indexed = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x02])?]);
+    assert!(matches!(
+        Module::parse(&indexed),
+        Err(Error::Unsupported {
+            detail: "data segment"
+        })
+    ));
+    let legacy = module_bytes(&[
+        section(5, &[1, 0x00, 1])?,
+        section(11, &[1, 0x41, 0x00, 0x0b, 0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&legacy),
+        Err(Error::Malformed { .. })
+    ));
+    let f32_offset = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x00, 0x43])?]);
+    assert!(matches!(
+        Module::parse(&f32_offset),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let f64_offset = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x00, 0x44])?]);
+    assert!(matches!(
+        Module::parse(&f64_offset),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    assert!(matches!(
+        Module::parse(&module_bytes(&[section(8, &[0])?])),
+        Err(Error::Unsupported {
+            detail: "start section"
+        })
+    ));
+    assert!(matches!(
+        Module::parse(&module_bytes(&[section(12, &[0])?])),
+        Err(Error::Unsupported {
+            detail: "data count section"
+        })
+    ));
+    assert!(matches!(
+        Module::parse(&module_bytes(&[section(13, &[0])?])),
+        Err(Error::Unsupported {
+            detail: "tag section"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn data_offset_reads_imported_global() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(
+            2,
+            &[0x01, 0x03, b'e', b'n', b'v', 0x01, b'g', 0x03, 0x7f, 0x00],
+        )?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("mem", 2, 0)])?,
+        section(11, &[1, 0x00, 0x23, 0x00, 0x0b, 1, 0xab])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let instance = Instance::instantiate(&module, vec![ImportValue::Global(Value::I32(1))])?;
+    assert_eq!(&instance.memory("mem")?[..3], &[0, 0xab, 0]);
+    assert!(matches!(
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::I32(65_536))]),
+        Err(Error::Trap(Trap::OutOfBoundsMemory))
+    ));
+    Ok(())
+}
+
+#[test]
 fn deep_recursion_returns() -> Result<(), Error> {
     let rec = single(
         &[1, 0x60, 1, 0x7f, 1, 0x7f],

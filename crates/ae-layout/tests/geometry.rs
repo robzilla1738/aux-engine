@@ -45,6 +45,20 @@ fn near(label: &str, actual: f64, expected: f64) -> Result<(), String> {
     }
 }
 
+fn expect_unsupported<T: std::fmt::Debug>(
+    built: Result<T, LayoutError>,
+    property: &str,
+    value: &str,
+) -> Result<(), String> {
+    match built {
+        Err(LayoutError::Unsupported {
+            property: got,
+            value: got_value,
+        }) if got == property && got_value == value => Ok(()),
+        other => Err(format!("{other:?}")),
+    }
+}
+
 fn collect<'a>(fragment: &'a Fragment, out: &mut Vec<&'a Fragment>) {
     out.push(fragment);
     for child in &fragment.children {
@@ -1236,4 +1250,350 @@ fn absolute_auto_offsets_are_unsupported() -> Result<(), String> {
         }
         other => Err(format!("{other:?}")),
     }
+}
+
+fn definite_absolute(pairs: &[(&str, &str)]) -> ComputedStyle {
+    let mut all = vec![
+        ("position", "absolute"),
+        ("display", "block"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ];
+    all.extend_from_slice(pairs);
+    styles(&all)
+}
+
+#[test]
+fn absolute_static_margin_collapses_through_non_bfc_parent() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let parent_style = styles(&[("display", "block"), ("position", "relative")]);
+    let abs_style = definite_absolute(&[("margin-top", "10px")]);
+    let parent = element(
+        &parent_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(parent)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 0.0)?;
+    let parent = tree
+        .fragment_tree
+        .root
+        .children
+        .first()
+        .ok_or("missing parent")?;
+    near("parent y", parent.rect.y, 0.0)?;
+    near("parent height", parent.rect.height, 0.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_margin_stays_inside_root_bfc() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let abs_style = definite_absolute(&[("margin-top", "10px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 0.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_uses_parent_padding() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("padding-top", "8px"),
+        ("padding-left", "12px"),
+    ]);
+    let abs_style = definite_absolute(&[]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 12.0)?;
+    near("abs y", abs.rect.y, 8.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_adds_margin_left() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let abs_style = definite_absolute(&[("margin-left", "5px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 5.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_follows_previous_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let sibling = styles(&[("display", "block"), ("height", "20px")]);
+    let abs_style = definite_absolute(&[]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&sibling, Vec::new())),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs y", abs.rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_does_not_advance_following_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let before = styles(&[("display", "block"), ("height", "20px")]);
+    let after = styles(&[("display", "block"), ("height", "15px")]);
+    let abs_style = definite_absolute(&[]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&before, Vec::new())),
+            Node::Element(element(&abs_style, Vec::new())),
+            Node::Element(element(&after, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 35.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs y", abs.rect.y, 20.0)?;
+    let following = find_box(&tree.fragment_tree.root, 200.0, 15.0)?;
+    near("following y", following.rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_adjoins_previous_margin() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("padding-top", "1px")]);
+    let sibling = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-bottom", "10px"),
+    ]);
+    let abs_style = definite_absolute(&[("margin-top", "4px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&sibling, Vec::new())),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs y", abs.rect.y, 31.0)?;
+    near("root height", tree.fragment_tree.root.rect.height, 31.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_rtl_uses_padding_right() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("direction", "rtl"),
+        ("padding-right", "9px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("width", "40px"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 40.0, 10.0)?;
+    near("abs x", abs.rect.x, 151.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_specified_insets_ignore_static_position() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("padding-top", "8px"),
+        ("padding-left", "12px"),
+    ]);
+    let abs_style = definite_absolute(&[("top", "0px"), ("left", "0px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_inline_with_specified_top() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("padding-left", "12px")]);
+    let abs_style = definite_absolute(&[("top", "0px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("abs x", abs.rect.x, 12.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_shrink_to_fit_width_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "100px")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "width",
+        "auto",
+    )
+}
+
+#[test]
+fn absolute_static_nested_under_static_parent_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("height", "80px"),
+    ]);
+    let static_child = styles(&[("display", "block"), ("height", "40px")]);
+    let abs_style = definite_absolute(&[]);
+    let nested = element(
+        &static_child,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(nested)]);
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "left",
+        "auto",
+    )
+}
+
+#[test]
+fn absolute_static_after_float_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let float_style = styles(&[("float", "left"), ("width", "30px"), ("height", "20px")]);
+    let abs_style = definite_absolute(&[]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "left",
+        "auto",
+    )
+}
+
+#[test]
+fn absolute_static_auto_margin_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let abs_style = definite_absolute(&[("margin-left", "auto")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "margin-left",
+        "auto",
+    )
+}
+
+#[test]
+fn absolute_inline_block_static_position_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "40px")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "inline-block"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "left",
+        "auto",
+    )
+}
+
+#[test]
+fn absolute_flex_grid_and_table_static_position_is_unsupported() -> Result<(), String> {
+    let fonts = fonts()?;
+    let abs_style = definite_absolute(&[]);
+    let cases = [
+        styles(&[("display", "flex"), ("height", "40px")]),
+        styles(&[
+            ("display", "grid"),
+            ("width", "100px"),
+            ("height", "40px"),
+            ("grid-template-columns", "100px"),
+        ]),
+        styles(&[
+            ("display", "table"),
+            ("table-layout", "fixed"),
+            ("width", "100px"),
+        ]),
+    ];
+    for root_style in cases {
+        let root = element(
+            &root_style,
+            vec![Node::Element(element(&abs_style, Vec::new()))],
+        );
+        expect_unsupported(
+            layout(&root, &fonts, &ConstraintSpace::horizontal(200.0)),
+            "left",
+            "auto",
+        )?;
+    }
+    Ok(())
 }

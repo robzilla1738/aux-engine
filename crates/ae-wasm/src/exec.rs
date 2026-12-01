@@ -34,7 +34,9 @@
 //! branch value, and a null falls through. Typed `select` may choose a
 //! funcref. Untyped `select` rejects one. A funcref local starts null.
 //! A non-null funcref local is rejected. A nullable funcref global is
-//! `ref.null` or `ref.func`. A non-null funcref global is rejected.
+//! `ref.null` or `ref.func`. A non-null funcref global is rejected. A nullable
+//! funcref parameter and result are allowed. A non-null funcref signature is
+//! rejected.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a

@@ -111,7 +111,7 @@ pub(crate) fn compile(
 ) -> Result<Body, Error> {
     let func = func_type(types, type_index)?;
     for ty in func.params.iter().chain(func.results.iter()) {
-        require_num(*ty)?;
+        require_executable(*ty)?;
     }
     let mut checker = Checker {
         types,
@@ -227,6 +227,15 @@ fn require_num(ty: ValType) -> Result<(), Error> {
         Ok(())
     } else {
         Err(Error::unsupported("non-integer value"))
+    }
+}
+
+/// A function parameter or result may be a number or a nullable funcref.
+fn require_executable(ty: ValType) -> Result<(), Error> {
+    if ty.is_num() || ty.is_nullable_funcref() {
+        Ok(())
+    } else {
+        Err(Error::unsupported("non-integer function"))
     }
 }
 
@@ -810,7 +819,7 @@ impl Checker<'_> {
         let params = sig.params.clone();
         let results = sig.results.clone();
         for ty in params.iter().chain(results.iter()) {
-            require_num(*ty)?;
+            require_executable(*ty)?;
         }
         self.pop_types(&params)?;
         self.push_types(&results)?;
@@ -826,7 +835,7 @@ impl Checker<'_> {
             .type_index;
         let sig = func_type(self.types, type_index)?;
         for ty in sig.params.iter().chain(sig.results.iter()) {
-            require_num(*ty)?;
+            require_executable(*ty)?;
         }
         let params = sig.params.clone();
         let results = sig.results.clone();
@@ -846,7 +855,7 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !ty.is_num())
+            .any(|ty| !(ty.is_num() || ty.is_nullable_funcref()))
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -868,7 +877,7 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !ty.is_num())
+            .any(|ty| !(ty.is_num() || ty.is_nullable_funcref()))
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -884,15 +893,15 @@ impl Checker<'_> {
 
     /// `call_ref`. Pops a nullable funcref, then the parameters, and pushes the results.
     ///
-    /// There is no table index. A missing type is `"type index"`. A non-numeric
-    /// signature is `"non-integer function"`.
+    /// There is no table index. A missing type is `"type index"`. A non-null
+    /// funcref or any other reference signature is `"non-integer function"`.
     fn call_ref(&mut self, type_index: u32) -> Result<(), Error> {
         let sig = func_type(self.types, type_index)?;
         if sig
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !ty.is_num())
+            .any(|ty| !(ty.is_num() || ty.is_nullable_funcref()))
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -915,7 +924,7 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !ty.is_num())
+            .any(|ty| !(ty.is_num() || ty.is_nullable_funcref()))
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -1410,7 +1419,7 @@ impl Checker<'_> {
     /// The label type must end in a non-null funcref. That reference is the
     /// last branch value. A null leaves the values under it and continues.
     /// Both paths stay reachable. The block type may carry a funcref. A
-    /// function signature and a non-null funcref global still may not.
+    /// non-null funcref signature and a non-null funcref global still may not.
     fn br_on_non_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let label = reader.u32()?;
         self.pop_expect(nullable_funcref())?;

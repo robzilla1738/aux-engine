@@ -302,7 +302,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium-high confidence.
 
 ### N13 — M6 Shared `ae-codegen` & 4-Tier JS Optimizing JIT
-- **State**: `verified` for the integer core @ `1f67996` and the baseline integer-add JIT @ `deef6bd`. The emitted `20 + 22` returned 42 through W^X. DOMJIT, loop OSR, floats, Tier 2, Tier 3, SMT ISLE, and Lean deopt proofs are still open.
+- **State**: `verified` for the integer core @ `1f67996`, the baseline integer-add JIT @ `deef6bd`, and straight-line integer arithmetic @ `146edc4`. Add, sub, mul, and, or, xor, shl, and shr run through W^X when the ECMAScript result is that exact integer. `20 + 22` is 42 and `(20 + 22) * 2 - 4` is 80. DOMJIT, loop OSR, floats, Tier 2, Tier 3, SMT ISLE, Lean deopt proofs, and blinding-key publication are still open.
 - **Requirements covered**: §4 (JIT W^X, constant blinding, Spectre bounds-check masking, optional OOP JIT), §5 (SMT ISLE verifier, Lean 4 deopt/OSR proof, SMT bounds-check elimination), §14 (Tier 1 baseline, Tier 2 fast SSA, Tier 3 `ae-codegen` e-graph + ISLE + SSA regalloc + DOMJIT inlining, bidirectional OSR/deopt)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N08` (`ae-js-vm`/`ae-jit-masm`); `N09` for DOMJIT intrinsics
 - **Scope**: `crates/ae-codegen`, `crates/ae-jit`, `proofs/isle-smt/`, `proofs/lean-deopt/`.

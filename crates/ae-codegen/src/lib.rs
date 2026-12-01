@@ -1,8 +1,9 @@
 //! Codegen core: equality saturation, an ISLE lowering table, and arm64 emission.
 //!
-//! Integer opcodes are wrapping `u64` math. `fadd`, `fsub`, and `fmul` publish
-//! IEEE-754 binary64 results as bit patterns in `x0`, or as a signed integer
-//! after `fcvtzs` when the caller asks for that conversion.
+//! Integer opcodes are wrapping `u64` math. `fadd`, `fsub`, `fmul`, and `fdiv`
+//! publish IEEE-754 binary64 results as bit patterns in `x0`, or as a signed
+//! integer after `fcvtzs` when the caller asks for that conversion. Division by
+//! zero publishes `Infinity` or `NaN` and does not trap.
 //!
 //! Spec: SPEC.md §4 (strict W^X, constant blinding, speculative bounds-check masking)
 //! and §14 (`ae-codegen`).
@@ -278,6 +279,28 @@ mod tests {
     }
 
     #[test]
+    fn fdiv_emits_fdiv_and_matches_ieee() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let quotient = func.binary(Opcode::FDiv, func.arg(0)?, func.arg(1)?)?;
+        func.set_return(quotient)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        assert!(has_fp(code.bytes(), 0x1E60_1800), "fdiv missing");
+        let finite = [1.5_f64.to_bits(), 0.5_f64.to_bits()];
+        assert_eq!(interpret(&func, &finite)?, 3.0_f64.to_bits());
+        agree(&func, &finite, 0)?;
+        let positive = [1.0_f64.to_bits(), 0.0_f64.to_bits()];
+        assert_eq!(interpret(&func, &positive)?, f64::INFINITY.to_bits());
+        agree(&func, &positive, 0)?;
+        let negative = [(-1.0_f64).to_bits(), 0.0_f64.to_bits()];
+        assert_eq!(interpret(&func, &negative)?, f64::NEG_INFINITY.to_bits());
+        agree(&func, &negative, 0)?;
+        let nan = [0.0_f64.to_bits(), 0.0_f64.to_bits()];
+        assert!(f64::from_bits(interpret(&func, &nan)?).is_nan());
+        agree(&func, &nan, 0)?;
+        Ok(())
+    }
+
+    #[test]
     fn float_chain_converts_an_exact_integer_with_fcvtzs() -> Result<(), CodegenError> {
         const KEY: u64 = 0xA5A5_A5A5_A5A5_A5A5;
         let mut func = Function::new(0)?;
@@ -518,6 +541,7 @@ mod tests {
             | PInst::Fadd { .. }
             | PInst::Fsub { .. }
             | PInst::Fmul { .. }
+            | PInst::Fdiv { .. }
             | PInst::FmovToD { .. } => None,
         }
     }

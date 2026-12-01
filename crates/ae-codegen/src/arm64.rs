@@ -151,6 +151,12 @@ pub(crate) enum PInst {
         left: u8,
         right: u8,
     },
+    /// `FDIV Dd, Dn, Dm` (scalar double). Division by zero does not trap.
+    Fdiv {
+        dest: u8,
+        left: u8,
+        right: u8,
+    },
     /// `FMOV Dd, Xn`. Copies integer bits into a double register.
     FmovToD {
         dest: u8,
@@ -231,6 +237,7 @@ fn encode_word(inst: PInst) -> Result<u32, CodegenError> {
         PInst::Fadd { dest, left, right } => logical3(0x1E60_2800, dest, left, right)?,
         PInst::Fsub { dest, left, right } => logical3(0x1E60_3800, dest, left, right)?,
         PInst::Fmul { dest, left, right } => logical3(0x1E60_0800, dest, left, right)?,
+        PInst::Fdiv { dest, left, right } => logical3(0x1E60_1800, dest, left, right)?,
         PInst::FmovToD { dest, src } => logical3(0x9E67_0000, dest, src, 0)?,
         PInst::FmovToX { dest, src } => logical3(0x9E66_0000, dest, src, 0)?,
         PInst::Fcvtzs { dest, src } => logical3(0x9E78_0000, dest, src, 0)?,
@@ -281,6 +288,7 @@ fn decode_fp(word: u32) -> Result<Option<PInst>, CodegenError> {
         0x1E60_2800 => Some(PInst::Fadd { dest, left, right }),
         0x1E60_3800 => Some(PInst::Fsub { dest, left, right }),
         0x1E60_0800 => Some(PInst::Fmul { dest, left, right }),
+        0x1E60_1800 => Some(PInst::Fdiv { dest, left, right }),
         _ => None,
     };
     if arith.is_some() {
@@ -664,6 +672,14 @@ mod tests {
                 },
                 0x1E68_08E6,
             ),
+            (
+                PInst::Fdiv {
+                    dest: 0,
+                    left: 1,
+                    right: 2,
+                },
+                0x1E62_1820,
+            ),
             (PInst::FmovToX { dest: 0, src: 0 }, 0x9E66_0000),
             (PInst::FmovToD { dest: 30, src: 1 }, 0x9E67_003E),
             (PInst::Fcvtzs { dest: 2, src: 30 }, 0x9E78_03C2),
@@ -690,6 +706,14 @@ mod tests {
                     right: 31,
                 },
                 0x1E7F_0BDE,
+            ),
+            (
+                PInst::Fdiv {
+                    dest: 30,
+                    left: 30,
+                    right: 31,
+                },
+                0x1E7F_1BDE,
             ),
             (PInst::Fcvtzs { dest: 0, src: 30 }, 0x9E78_03C0),
         ];

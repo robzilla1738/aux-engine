@@ -378,6 +378,11 @@ impl Emitter {
                 left: FP_A,
                 right: FP_B,
             },
+            Opcode::FDiv => PInst::Fdiv {
+                dest: FP_A,
+                left: FP_A,
+                right: FP_B,
+            },
             Opcode::Add
             | Opcode::Sub
             | Opcode::Mul
@@ -582,7 +587,7 @@ fn binary_inst(op: Opcode, dest: u8, left: u8, right: u8) -> Result<PInst, Codeg
         Opcode::Mul => PInst::Mul { dest, left, right },
         Opcode::Shl => PInst::Lsl { dest, left, right },
         Opcode::Shr => PInst::Lsr { dest, left, right },
-        Opcode::FAdd | Opcode::FSub | Opcode::FMul => {
+        Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv => {
             return Err(CodegenError::Internal("integer encoder saw a float op"));
         }
     })

@@ -140,6 +140,10 @@ impl Machine {
                 let value = f64::from_bits(self.vread(left)) * f64::from_bits(self.vread(right));
                 self.vwrite(dest, value.to_bits());
             }
+            PInst::Fdiv { dest, left, right } => {
+                let value = f64::from_bits(self.vread(left)) / f64::from_bits(self.vread(right));
+                self.vwrite(dest, value.to_bits());
+            }
             PInst::FmovToD { dest, src } => self.vwrite(dest, self.read(src)),
             PInst::FmovToX { dest, src } => self.write(dest, self.vread(src)),
             PInst::Fcvtzs { dest, src } => self.write(dest, fcvtzs(self.vread(src))),

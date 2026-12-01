@@ -27,6 +27,7 @@
 //! slot. An index outside the table traps and does not write or grow the
 //! table. A negative `i32` index is out of bounds. `ref.null` pushes null.
 //! `ref.func` pushes a function index. `ref.is_null` pushes 1 for null.
+//! `ref.as_non_null` pushes the same funcref. A null traps and pushes nothing.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a
@@ -724,6 +725,12 @@ impl Instance {
             Op::RefIsNull => {
                 let func = pop_funcref(stack)?;
                 stack.push(Value::I32(u32::from(func.is_none())));
+            }
+            Op::RefAsNonNull => {
+                let Some(index) = pop_funcref(stack)? else {
+                    return Err(Trap::NullReference.into());
+                };
+                stack.push(Value::FuncRef(Some(index)));
             }
             Op::RefFunc(index) => stack.push(Value::FuncRef(Some(index))),
             Op::Drop => {

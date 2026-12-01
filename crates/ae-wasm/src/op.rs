@@ -330,6 +330,10 @@ pub(crate) enum Op {
     RefNull,
     /// `ref.is_null`. Pops a funcref and pushes `i32` 1 when it is null.
     RefIsNull,
+    /// `ref.as_non_null`. Pops a funcref and pushes it again.
+    ///
+    /// A null traps with `Trap::NullReference` and pushes nothing.
+    RefAsNonNull,
     /// `ref.func` of a function index in this module.
     RefFunc(u32),
     Drop,

@@ -61,7 +61,10 @@ enum Stk {
     I64,
     F32,
     F64,
+    /// Nullable funcref.
     FuncRef,
+    /// Non-null funcref. This is a subtype of [`Stk::FuncRef`].
+    NonNullFuncRef,
     Unknown,
 }
 
@@ -234,6 +237,13 @@ fn nullable_funcref() -> ValType {
     })
 }
 
+fn nonnull_funcref() -> ValType {
+    ValType::Ref(RefType {
+        nullable: false,
+        heap: HeapType::Abstract(AbstractHeap::Func),
+    })
+}
+
 fn stk_of(ty: ValType) -> Result<Stk, Error> {
     match ty {
         ValType::I32 => Ok(Stk::I32),
@@ -241,6 +251,7 @@ fn stk_of(ty: ValType) -> Result<Stk, Error> {
         ValType::F32 => Ok(Stk::F32),
         ValType::F64 => Ok(Stk::F64),
         ValType::Ref(_) if ty == nullable_funcref() => Ok(Stk::FuncRef),
+        ValType::Ref(_) if ty == nonnull_funcref() => Ok(Stk::NonNullFuncRef),
         _ => Err(Error::unsupported("non-integer value")),
     }
 }
@@ -252,8 +263,16 @@ fn ty_of(stk: Stk) -> Option<ValType> {
         Stk::F32 => Some(ValType::F32),
         Stk::F64 => Some(ValType::F64),
         Stk::FuncRef => Some(nullable_funcref()),
+        Stk::NonNullFuncRef => Some(nonnull_funcref()),
         Stk::Unknown => None,
     }
+}
+
+/// A non-null funcref satisfies a nullable funcref. The other direction does not.
+fn accepts(actual: Stk, expected: Stk) -> bool {
+    actual == Stk::Unknown
+        || actual == expected
+        || (actual == Stk::NonNullFuncRef && expected == Stk::FuncRef)
 }
 
 impl Checker<'_> {
@@ -594,6 +613,7 @@ impl Checker<'_> {
             0xD0 => self.ref_null(reader),
             0xD1 => self.ref_is_null(),
             0xD2 => self.ref_func(reader),
+            0xD4 => self.ref_as_non_null(),
             0xFC => self.trunc_sat(reader),
             byte if unsupported_opcode(byte) => Err(Error::unsupported("instruction")),
             _ => Err(Error::malformed(offset, "opcode")),
@@ -922,7 +942,9 @@ impl Checker<'_> {
         self.pop_expect(ValType::I32)?;
         let left = self.pop_stk()?;
         let right = self.pop_stk()?;
-        if left == Stk::FuncRef || right == Stk::FuncRef {
+        if matches!(left, Stk::FuncRef | Stk::NonNullFuncRef)
+            || matches!(right, Stk::FuncRef | Stk::NonNullFuncRef)
+        {
             return Err(Error::invalid("type mismatch"));
         }
         let result = match (left, right) {
@@ -1050,7 +1072,7 @@ impl Checker<'_> {
 
     fn pop_expect(&mut self, expected: ValType) -> Result<(), Error> {
         let actual = self.pop_stk()?;
-        if actual == Stk::Unknown || actual == stk_of(expected)? {
+        if accepts(actual, stk_of(expected)?) {
             Ok(())
         } else {
             Err(Error::invalid("type mismatch"))
@@ -1349,6 +1371,17 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    /// `ref.as_non_null`. Pops a nullable funcref and pushes a non-null funcref.
+    ///
+    /// A null traps at run time and pushes nothing. A non-null funcref still
+    /// satisfies a later nullable funcref operand.
+    fn ref_as_non_null(&mut self) -> Result<bool, Error> {
+        self.pop_expect(nullable_funcref())?;
+        self.push_val(nonnull_funcref())?;
+        self.ops.push(Op::RefAsNonNull);
+        Ok(false)
+    }
+
     /// `ref.func`. The index must be inside the function section.
     ///
     /// The result is a nullable funcref. This is a function-body instruction.
@@ -1587,5 +1620,8 @@ fn mem_op(opcode: u8) -> Option<MemOp> {
 }
 
 fn unsupported_opcode(opcode: u8) -> bool {
-    matches!(opcode, 0x08 | 0x0A | 0x1F | 0xD3..=0xD6 | 0xFB | 0xFD)
+    matches!(
+        opcode,
+        0x08 | 0x0A | 0x1F | 0xD3 | 0xD5 | 0xD6 | 0xFB | 0xFD
+    )
 }

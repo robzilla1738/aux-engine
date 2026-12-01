@@ -68,6 +68,8 @@ pub enum Trap {
     IndirectCallTypeMismatch,
     /// A host import trapped or returned the wrong shape.
     HostSignature,
+    /// `ref.as_non_null` popped a null funcref.
+    NullReference,
 }
 
 impl Error {
@@ -129,6 +131,7 @@ impl fmt::Display for Trap {
             Self::UninitializedElement => "uninitialized element",
             Self::IndirectCallTypeMismatch => "indirect call type mismatch",
             Self::HostSignature => "host import signature",
+            Self::NullReference => "null reference",
         })
     }
 }

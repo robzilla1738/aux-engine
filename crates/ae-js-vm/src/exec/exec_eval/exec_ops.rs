@@ -17,9 +17,9 @@ use ae_regex::RegExp;
 
 use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
-    BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_MAP_KEY, ITER_MAP_VALUE, JsCell, KIND_ARGUMENTS,
-    KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_MAP, KIND_REGEXP, KIND_STRING,
-    Key, MapEntry, Prop, Slot,
+    BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY,
+    ITER_SET_VALUE, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION,
+    KIND_ITER, KIND_MAP, KIND_REGEXP, KIND_SET, KIND_STRING, Key, MapEntry, Prop, Slot,
 };
 use crate::native::{self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES};
 use crate::value::{self, TAG_UNINIT};
@@ -523,6 +523,7 @@ impl<'gc> Interp<'gc> {
             crate::cell::KIND_NUMBER => "Number",
             crate::cell::KIND_BOOL => "Boolean",
             KIND_MAP => "Map",
+            KIND_SET => "Set",
             _ => "Object",
         }
         .to_owned())
@@ -1209,6 +1210,7 @@ impl<'gc> Interp<'gc> {
         key: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        let key = self.canonicalize_keyed_key(key);
         let cell = self.require_map(this)?;
         if let Some(index) = self.map_find(cell, key)? {
             self.scope
@@ -1330,7 +1332,11 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         mode: u32,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let target = self.require_map(this)?;
+        let target = if mode == ITER_SET_VALUE || mode == ITER_SET_ENTRY {
+            self.require_set(this)?
+        } else {
+            self.require_map(this)?
+        };
         let proto = self.iter_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);
@@ -1418,7 +1424,9 @@ impl<'gc> Interp<'gc> {
                 self.finish_iter(iter)?;
                 return self.iter_result(Val::undef(), true);
             };
-            if self.kind(target)? != KIND_MAP {
+            let kind = self.kind(target)?;
+            let set_mode = mode == ITER_SET_VALUE || mode == ITER_SET_ENTRY;
+            if (set_mode && kind != KIND_SET) || (!set_mode && kind != KIND_MAP) {
                 self.finish_iter(iter)?;
                 return self.iter_result(Val::undef(), true);
             }
@@ -1440,12 +1448,17 @@ impl<'gc> Interp<'gc> {
                 continue;
             }
             let key = self.map_slot(target, pos, true)?;
-            let value = self.map_slot(target, pos, false)?;
-            let yielded = if mode == ITER_MAP_KEY {
+            let yielded = if mode == ITER_MAP_KEY || mode == ITER_SET_VALUE {
                 key
+            } else if mode == ITER_SET_ENTRY {
+                let pair = self.new_array()?;
+                self.set_index(pair, 0, key)?;
+                self.set_index(pair, 1, key)?;
+                pair
             } else if mode == ITER_MAP_VALUE {
-                value
+                self.map_slot(target, pos, false)?
             } else {
+                let value = self.map_slot(target, pos, false)?;
                 let pair = self.new_array()?;
                 self.set_index(pair, 0, key)?;
                 self.set_index(pair, 1, value)?;
@@ -1453,6 +1466,148 @@ impl<'gc> Interp<'gc> {
             };
             return self.iter_result(yielded, false);
         }
+    }
+
+    /// `Set.prototype.add` (ECMA-262 §24.2.3.1). An existing value stays in place.
+    pub(crate) fn set_add(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let value = self.canonicalize_keyed_key(value);
+        let cell = self.require_set(this)?;
+        if self.map_find(cell, value)?.is_some() {
+            return Ok(this);
+        }
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                let mut entry = MapEntry {
+                    key: Slot::undef(),
+                    value: Slot::undef(),
+                    empty: false,
+                };
+                write_slot(token, &mut entry.key, value);
+                write_slot(token, &mut entry.value, value);
+                object.entries.push(entry);
+            })
+            .map_err(fail_gc)?;
+        Ok(this)
+    }
+
+    /// `Set.prototype.has` (ECMA-262 §24.2.3.7).
+    pub(crate) fn set_has(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_set(this)?;
+        Ok(Val::bool(self.map_find(cell, value)?.is_some()))
+    }
+
+    /// `Set.prototype.delete` (ECMA-262 §24.2.3.4). The record stays empty so indexes hold.
+    pub(crate) fn set_delete(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_set(this)?;
+        let Some(index) = self.map_find(cell, value)? else {
+            return Ok(Val::bool(false));
+        };
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                if let Some(entry) = object.entries.get_mut(index) {
+                    write_slot(token, &mut entry.key, Val::undef());
+                    write_slot(token, &mut entry.value, Val::undef());
+                    entry.empty = true;
+                }
+            })
+            .map_err(fail_gc)?;
+        Ok(Val::bool(true))
+    }
+
+    /// `Set.prototype.clear` (ECMA-262 §24.2.3.2).
+    pub(crate) fn set_clear(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_set(this)?;
+        self.scope
+            .mutate_cell(cell, |object, _| object.entries.clear())
+            .map_err(fail_gc)?;
+        Ok(Val::undef())
+    }
+
+    /// `get Set.prototype.size` (ECMA-262 §24.2.3.9).
+    pub(crate) fn set_size_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_set(this)?;
+        Ok(Val::number(self.map_live_count(cell)?))
+    }
+
+    /// `Set.prototype.forEach` (ECMA-262 §24.2.3.6). Both callback arguments are the value.
+    pub(crate) fn set_for_each(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        this_arg: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_set(this)?;
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("Set.prototype.forEach callback is not a function"));
+        }
+        let mut index = 0usize;
+        loop {
+            let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+            if index >= len {
+                break;
+            }
+            let empty = self
+                .scope
+                .get(cell)
+                .map_err(fail_gc)?
+                .entries
+                .get(index)
+                .is_some_and(|entry| entry.empty);
+            let current = index;
+            index += 1;
+            if empty {
+                continue;
+            }
+            let value = self.map_slot(cell, current, true)?;
+            let _called =
+                self.call_value(callback, this_arg, &[value, value, this], CallMode::Call)?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// `AddEntries` for `new Set(iterable)` (ECMA-262 §24.2.1.2).
+    pub(crate) fn set_load_iterable(
+        &mut self,
+        set: Val<'gc>,
+        iterable: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let adder = self.get_str(set, "add")?;
+        if !self.is_callable(adder)? {
+            return Err(self.type_error("Set add is not a function"));
+        }
+        let iter = self.get_iterator(iterable)?;
+        loop {
+            let next = match self.map_iter_value(iter) {
+                Ok(None) => return Ok(set),
+                Ok(Some(value)) => value,
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
+            };
+            if let Err(fail) = self.call_value(adder, set, &[next], CallMode::Call) {
+                return Err(self.close_on_fail(iter, fail));
+            }
+        }
+    }
+
+    fn require_set(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Set method called on an incompatible receiver"));
+        };
+        if self.kind(cell)? != KIND_SET {
+            return Err(self.type_error("Set method called on an incompatible receiver"));
+        }
+        Ok(cell)
     }
 
     fn require_map(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
@@ -1476,11 +1631,20 @@ impl<'gc> Interp<'gc> {
         Ok(f64::from(count))
     }
 
+    /// `CanonicalizeKeyedCollectionKey`: `-0` is stored and looked up as `+0`.
+    fn canonicalize_keyed_key(&self, key: Val<'gc>) -> Val<'gc> {
+        match self.as_number(key) {
+            Some(number) if number == 0.0 && number.is_sign_negative() => Val::number(0.0),
+            _ => key,
+        }
+    }
+
     fn map_find(
         &mut self,
         cell: Gc<'gc, JsCell>,
         key: Val<'gc>,
     ) -> Result<Option<usize>, Fail<'gc>> {
+        let key = self.canonicalize_keyed_key(key);
         let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
         for index in 0..len {
             let empty = self

@@ -1,4 +1,4 @@
-//! Core builtins (ECMA-262 §19–§22, §24.1 `Map`, §25.4 `JSON`, Annex B.2.1–B.2.2).
+//! Core builtins (ECMA-262 §19–§22, §24.1 `Map`, §24.2 `Set`, §25.4 `JSON`, Annex B.2.1–B.2.2).
 //!
 //! Native ids are stable: they are stored on function cells and restored with the heap.
 //! `0` is a bytecode function. Class `[[Call]]` for a base constructor is the one gap
@@ -7,8 +7,9 @@
 use ae_gc::{Gc, GcBarrierToken, GcError, GcScope, Root};
 
 use crate::cell::{
-    ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, JsCell, KIND_ARRAY, KIND_BOOL, KIND_ENV,
-    KIND_ERROR, KIND_FUNCTION, KIND_NUMBER, KIND_REGEXP, KIND_STRING, Key, Prop,
+    ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
+    KIND_ARRAY, KIND_BOOL, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER, KIND_REGEXP,
+    KIND_STRING, Key, Prop,
 };
 use crate::exec::{CallMode, Fail, Interp, Val, host};
 use crate::value;
@@ -131,7 +132,16 @@ pub(crate) const N_MAP_KEYS: u32 = 111;
 pub(crate) const N_MAP_VALUES: u32 = 112;
 pub(crate) const N_MAP_ENTRIES: u32 = 113;
 pub(crate) const N_MAP_SIZE: u32 = 114;
-pub(crate) const N_ITER_SELF: u32 = 115;
+pub(crate) const N_SET: u32 = 115;
+pub(crate) const N_SET_ADD: u32 = 116;
+pub(crate) const N_SET_HAS: u32 = 117;
+pub(crate) const N_SET_DELETE: u32 = 118;
+pub(crate) const N_SET_CLEAR: u32 = 119;
+pub(crate) const N_SET_FOREACH: u32 = 120;
+pub(crate) const N_SET_VALUES: u32 = 121;
+pub(crate) const N_SET_ENTRIES: u32 = 122;
+pub(crate) const N_SET_SIZE: u32 = 123;
+pub(crate) const N_ITER_SELF: u32 = 124;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 
@@ -166,6 +176,7 @@ pub(crate) struct Boot {
     pub regexp_proto: Root<JsCell>,
     pub iter_proto: Root<JsCell>,
     pub map_proto: Root<JsCell>,
+    pub set_proto: Root<JsCell>,
 }
 
 pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
@@ -882,6 +893,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let map_proto = ordinary(scope)?;
     set_proto(scope, map_proto, object_proto)?;
     let map_ctor = install_map(scope, map_proto, string_proto, function_proto)?;
+    let set_prototype = ordinary(scope)?;
+    set_proto(scope, set_prototype, object_proto)?;
+    let set_ctor = install_set(scope, set_prototype, string_proto, function_proto)?;
 
     let global = ordinary(scope)?;
     set_proto(scope, global, object_proto)?;
@@ -903,6 +917,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Symbol", symbol_ctor),
         ("BigInt", bigint_ctor),
         ("Map", map_ctor),
+        ("Set", set_ctor),
         ("Math", math),
         ("JSON", json),
     ];
@@ -1027,6 +1042,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         regexp_proto: scope.root(regexp_proto)?,
         iter_proto: scope.root(iter_proto)?,
         map_proto: scope.root(map_proto)?,
+        set_proto: scope.root(set_prototype)?,
     })
 }
 
@@ -1075,6 +1091,15 @@ pub(crate) fn call<'gc>(
         N_MAP_VALUES => vm.make_map_iterator(this, ITER_MAP_VALUE),
         N_MAP_ENTRIES => vm.make_map_iterator(this, ITER_MAP_ENTRY),
         N_MAP_SIZE => vm.map_size_value(this),
+        N_SET => set_ctor(vm, arg(0), construct, new_target),
+        N_SET_ADD => vm.set_add(this, arg(0)),
+        N_SET_HAS => vm.set_has(this, arg(0)),
+        N_SET_DELETE => vm.set_delete(this, arg(0)),
+        N_SET_CLEAR => vm.set_clear(this),
+        N_SET_FOREACH => vm.set_for_each(this, arg(0), arg(1)),
+        N_SET_VALUES => vm.make_map_iterator(this, ITER_SET_VALUE),
+        N_SET_ENTRIES => vm.make_map_iterator(this, ITER_SET_ENTRY),
+        N_SET_SIZE => vm.set_size_value(this),
         N_ITER_SELF => Ok(this),
         N_PARSE_INT => Ok(Val::number(parse_int(&vm.to_string(arg(0))?, arg(1), vm)?)),
         N_PARSE_FLOAT => Ok(Val::number(parse_float_js(&vm.to_string(arg(0))?))),
@@ -1392,6 +1417,24 @@ fn symbol_ctor<'gc>(
         Some(vm.to_string(desc)?)
     };
     Ok(vm.new_symbol(text))
+}
+
+/// `Set` (ECMA-262 §24.2.1). Calling it without `new` is a `TypeError`.
+fn set_ctor<'gc>(
+    vm: &mut Interp<'gc>,
+    iterable: Val<'gc>,
+    construct: bool,
+    new_target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !construct {
+        return Err(vm.type_error("Set constructor cannot be invoked without 'new'"));
+    }
+    let set = vm.new_set()?;
+    let set = apply_new_target(vm, set, new_target)?;
+    if vm.is_nullish(iterable) {
+        return Ok(set);
+    }
+    vm.set_load_iterable(set, iterable)
 }
 
 /// `Map` (ECMA-262 §24.1.1). Calling it without `new` is a `TypeError`.
@@ -3051,6 +3094,75 @@ impl Json<'_> {
             }
         }
     }
+}
+
+/// Spec: ECMA-262 §24.2.2 and §24.2.3. `keys`, `values`, and `@@iterator` are one function.
+fn install_set<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = ctor(scope, "Set", 1, N_SET, function_proto, proto)?;
+    install(
+        scope,
+        proto,
+        proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "add",
+                id: N_SET_ADD,
+                length: 1,
+            },
+            Method {
+                name: "has",
+                id: N_SET_HAS,
+                length: 1,
+            },
+            Method {
+                name: "delete",
+                id: N_SET_DELETE,
+                length: 1,
+            },
+            Method {
+                name: "clear",
+                id: N_SET_CLEAR,
+                length: 0,
+            },
+            Method {
+                name: "forEach",
+                id: N_SET_FOREACH,
+                length: 1,
+            },
+        ],
+    )?;
+    let values = make_fn(scope, "values", 0, N_SET_VALUES, function_proto, false)?;
+    def_gc(scope, proto, "values", values, true, false, true)?;
+    def_gc(scope, proto, "keys", values, true, false, true)?;
+    def_sym(scope, proto, SYM_ITERATOR, values)?;
+    let entries = make_fn(scope, "entries", 0, N_SET_ENTRIES, function_proto, false)?;
+    def_gc(scope, proto, "entries", entries, true, false, true)?;
+    let size = make_fn(scope, "get size", 0, N_SET_SIZE, function_proto, false)?;
+    def_getter(scope, proto, "size", size)?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "Set".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(ctor)
 }
 
 /// Spec: ECMA-262 §24.1.2 and §24.1.3.

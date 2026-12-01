@@ -38,6 +38,8 @@ pub(crate) const KIND_ITER: u8 = 11;
 pub(crate) const KIND_BIGINT: u8 = 12;
 /// Map exotic object (ECMA-262 §24.1).
 pub(crate) const KIND_MAP: u8 = 13;
+/// Set exotic object (ECMA-262 §24.2). The value is stored in the entry key.
+pub(crate) const KIND_SET: u8 = 14;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;
@@ -45,6 +47,10 @@ pub(crate) const ITER_MAP_KEY: u32 = 1;
 pub(crate) const ITER_MAP_VALUE: u32 = 2;
 /// `Map.prototype.entries` iterator.
 pub(crate) const ITER_MAP_ENTRY: u32 = 3;
+/// `Set.prototype.values` and `Set.prototype.keys` iterator.
+pub(crate) const ITER_SET_VALUE: u32 = 4;
+/// `Set.prototype.entries` iterator. Each yield is `[value, value]`.
+pub(crate) const ITER_SET_ENTRY: u32 = 5;
 
 /// `var`
 pub(crate) const BIND_VAR: u8 = 0;

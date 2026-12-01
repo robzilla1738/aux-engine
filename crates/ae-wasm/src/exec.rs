@@ -17,7 +17,9 @@
 //! `data.drop` empties one segment and does not write memory. Dropping a
 //! segment that is already empty succeeds.
 //! `call_indirect` indexes one funcref table and traps when the slot is
-//! missing, empty, or a different numeric type. `table.size` returns that
+//! missing, empty, or a different numeric type. `return_call` and
+//! `return_call_indirect` replace the current frame. Instructions after the
+//! tail call do not run. `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.init` copies
 //! function indices from an element segment into that table and does not grow
 //! it. Both ranges are checked with `u64` addition before any write. `n == 0`
@@ -135,6 +137,8 @@ enum Flow {
     Next,
     Done(Vec<Value>),
     Call(u32, Vec<Value>),
+    /// Tail call. The current activation is popped before `link`.
+    ReturnCall(u32, Vec<Value>),
 }
 
 /// Instantiated module.
@@ -361,6 +365,7 @@ impl Instance {
                     &mut frame.locals,
                 )?
             };
+            let tail = matches!(flow, Flow::ReturnCall(_, _));
             match flow {
                 Flow::Next => {}
                 Flow::Done(values) => {
@@ -370,7 +375,10 @@ impl Instance {
                         Some(parent) => parent.stack.extend(values),
                     }
                 }
-                Flow::Call(callee, callee_args) => {
+                Flow::Call(callee, callee_args) | Flow::ReturnCall(callee, callee_args) => {
+                    if tail {
+                        activations.pop().ok_or(Error::broken("call"))?;
+                    }
                     if let Some(done) = self.link(&mut activations, callee, callee_args)? {
                         return Ok(done);
                     }
@@ -563,6 +571,18 @@ impl Instance {
                 }
                 return Ok(Flow::Call(index, args));
             }
+            Op::ReturnCall(index) => {
+                let sig = self.signature(to_index(index)?)?;
+                let args = pop_args(stack, sig.params.len())?;
+                if args
+                    .iter()
+                    .zip(&sig.params)
+                    .any(|(value, ty)| !fits(*value, *ty))
+                {
+                    return Err(Error::broken("call"));
+                }
+                return Ok(Flow::ReturnCall(index, args));
+            }
             Op::CallIndirect { type_index } => {
                 let index = pop_i32(stack)?;
                 let expected = self.func_type_at(type_index)?;
@@ -580,6 +600,24 @@ impl Instance {
                     return Err(Trap::IndirectCallTypeMismatch.into());
                 }
                 return Ok(Flow::Call(func, args));
+            }
+            Op::ReturnCallIndirect { type_index } => {
+                let index = pop_i32(stack)?;
+                let expected = self.func_type_at(type_index)?;
+                let args = pop_args(stack, expected.params.len())?;
+                if args
+                    .iter()
+                    .zip(&expected.params)
+                    .any(|(value, ty)| !fits(*value, *ty))
+                {
+                    return Err(Error::broken("call"));
+                }
+                let func = self.table_func(index)?;
+                let actual = self.signature(to_index(func)?)?;
+                if actual.params != expected.params || actual.results != expected.results {
+                    return Err(Trap::IndirectCallTypeMismatch.into());
+                }
+                return Ok(Flow::ReturnCall(func, args));
             }
             Op::TableSize => {
                 let len = u32::try_from(self.table.len()).map_err(|_| Error::broken("table"))?;

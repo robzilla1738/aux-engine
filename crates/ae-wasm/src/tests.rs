@@ -1121,9 +1121,9 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     ]);
     assert_eq!(only_i32(invoke(&direct, "run", &[])?)?, 7);
 
-    let ret_call = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x12, 0x00, 0x0b])?;
+    let ret_call_ref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x15, 0x00, 0x0b])?;
     assert!(matches!(
-        Module::parse(&ret_call),
+        Module::parse(&ret_call_ref),
         Err(Error::Unsupported {
             detail: "instruction"
         })
@@ -1225,6 +1225,144 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
         Module::parse(&bare_elem),
         Err(Error::Invalid {
             detail: "element table"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn return_call_replaces_the_frame() -> Result<(), Error> {
+    let direct = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0])?,
+        exports(&[("run", 0, 1)])?,
+        code(&[&[0x00, 0x41, 0x07, 0x0b], &[0x00, 0x12, 0x00, 0x0b]])?,
+    ]);
+    assert_eq!(only_i32(invoke(&direct, "run", &[])?)?, 7);
+
+    let forwarded = module_bytes(&[
+        section(1, &[1, 0x60, 1, 0x7f, 1, 0x7f])?,
+        func_section(&[0, 0])?,
+        exports(&[("run", 0, 1)])?,
+        code(&[
+            &[0x00, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x0b],
+            &[0x00, 0x20, 0x00, 0x12, 0x00, 0x0b],
+        ])?,
+    ]);
+    assert_eq!(only_i32(invoke(&forwarded, "run", &[i32(6)])?)?, 7);
+
+    let skipped = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0])?,
+        exports(&[("run", 0, 2)])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x12, 0x00, 0x41, 0x01, 0x0b],
+            &[0x00, 0x10, 0x01, 0x0b],
+        ])?,
+    ]);
+    assert_eq!(only_i32(invoke(&skipped, "run", &[])?)?, 7);
+
+    let mismatch = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x12, 0x01, 0x0b], &[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mismatch),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+
+    let indirect = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f])?,
+        func_section(&[0, 1, 1])?,
+        section(4, &[1, 0x70, 0x00, 3])?,
+        exports(&[("run", 0, 2)])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 2, 0, 1])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x00, 0x0b],
+            &[0x00, 0x20, 0x00, 0x13, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&indirect)?;
+    assert_eq!(only_i32(instance.invoke("run", &[i32(0)])?)?, 7);
+    expect_trap(
+        instance.invoke("run", &[i32(1)]),
+        Trap::IndirectCallTypeMismatch,
+    )?;
+    expect_trap(
+        instance.invoke("run", &[i32(2)]),
+        Trap::UninitializedElement,
+    )?;
+
+    let missing = single(&[1, 0x60, 0, 1, 0x7f], "run", &[0x00, 0x12, 0x01, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "function index"
+        })
+    ));
+
+    let nested_host = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f])?,
+        section(
+            2,
+            &[
+                0x01, 0x03, b'e', b'n', b'v', 0x04, b'h', b'o', b's', b't', 0x00, 0x00,
+            ],
+        )?,
+        func_section(&[1, 1])?,
+        exports(&[("run", 0, 2)])?,
+        code(&[
+            &[0x00, 0x41, 0x06, 0x12, 0x00, 0x41, 0x01, 0x0b],
+            &[0x00, 0x10, 0x01, 0x41, 0x01, 0x6a, 0x0b],
+        ])?,
+    ]);
+    let module = Module::parse(&nested_host)?;
+    let mut instance = Instance::instantiate(
+        &module,
+        vec![ImportValue::Func(Box::new(|args| {
+            let [Value::I32(bits)] = args else {
+                return Err(Trap::HostSignature);
+            };
+            Ok(vec![Value::I32(bits.wrapping_add(1))])
+        }))],
+    )?;
+    assert_eq!(only_i32(instance.invoke("run", &[])?)?, 8);
+
+    let entry_host = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f])?,
+        section(
+            2,
+            &[
+                0x01, 0x03, b'e', b'n', b'v', 0x04, b'h', b'o', b's', b't', 0x00, 0x00,
+            ],
+        )?,
+        func_section(&[1])?,
+        exports(&[("run", 0, 1)])?,
+        code(&[&[0x00, 0x41, 0x06, 0x12, 0x00, 0x0b]])?,
+    ]);
+    let module = Module::parse(&entry_host)?;
+    let mut instance = Instance::instantiate(
+        &module,
+        vec![ImportValue::Func(Box::new(|args| {
+            let [Value::I32(bits)] = args else {
+                return Err(Trap::HostSignature);
+            };
+            Ok(vec![Value::I32(bits.wrapping_add(1))])
+        }))],
+    )?;
+    assert_eq!(only_i32(instance.invoke("run", &[])?)?, 7);
+
+    let call_ref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x14, 0x00, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&call_ref),
+        Err(Error::Unsupported {
+            detail: "instruction"
         })
     ));
     Ok(())

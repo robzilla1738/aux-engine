@@ -72,8 +72,8 @@
 //! reject it. Prefix `0x04` is active on table 0 when every init expression is
 //! `ref.func`. Prefix `0x05` is a passive `ref.func` segment. Prefix `0x06` is
 //! active on table 0 when every init expression is `ref.func`, and a non-zero
-//! table index is rejected. `ref.null` stays unsupported. Prefix `0x07` stays
-//! unsupported.
+//! table index is rejected. Prefix `0x07` is declarative `ref.func`. It is not
+//! copied. `table.init` and `elem.drop` reject it. `ref.null` stays unsupported.
 //! An active element segment is dropped after its instantiation copy.
 //! The start function runs once after element and data initialization.
 //! A trap during that call fails instantiation.

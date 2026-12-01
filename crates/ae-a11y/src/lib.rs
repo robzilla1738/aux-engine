@@ -14,7 +14,6 @@ mod role;
 mod snapshot;
 mod tree;
 
-pub use name::TreeError;
 pub use role::{Role, mapped_role};
 pub use snapshot::{Attribute, Snapshot, SnapshotError, SnapshotNode};
 pub use tree::{AccessibleNode, accessibility_tree, panel_json};
@@ -22,8 +21,8 @@ pub use tree::{AccessibleNode, accessibility_tree, panel_json};
 #[cfg(test)]
 mod tests {
     use super::{
-        Attribute, Role, Snapshot, SnapshotError, SnapshotNode, TreeError, accessibility_tree,
-        mapped_role, panel_json,
+        Attribute, Role, Snapshot, SnapshotError, SnapshotNode, accessibility_tree, mapped_role,
+        panel_json,
     };
 
     fn attribute(name: &str, value: &str) -> Attribute {
@@ -199,7 +198,7 @@ mod tests {
     #[test]
     fn snapshot_names_follow_accname_order() -> Result<(), String> {
         let snapshot = Snapshot::new(sample()).map_err(|error| error.to_string())?;
-        let tree = accessibility_tree(&snapshot).map_err(|error| error.to_string())?;
+        let tree = accessibility_tree(&snapshot);
         let outline: Vec<(u32, Role, String)> = tree
             .iter()
             .map(|node| {
@@ -277,30 +276,18 @@ mod tests {
     }
 
     #[test]
-    fn deep_snapshot_is_rejected() -> Result<(), String> {
-        let mut nodes = vec![element(1, None, "div", &[])];
-        for id in 2..=1025 {
-            nodes.push(element(id, Some(id - 1), "div", &[]));
-        }
-        let Err(error) = Snapshot::new(nodes) else {
-            return Err("expected a depth error".to_owned());
-        };
-        assert!(matches!(error, SnapshotError::TooDeep { .. }));
-        Ok(())
-    }
-
-    #[test]
-    fn deep_name_walk_is_an_error() -> Result<(), String> {
+    fn deep_acyclic_snapshot_is_named() -> Result<(), String> {
         let mut nodes = vec![element(1, None, "button", &[])];
-        for id in 2..=257 {
+        for id in 2..=2048 {
             nodes.push(element(id, Some(id - 1), "span", &[]));
         }
-        nodes.push(text(300, 257, "Deep"));
+        nodes.push(text(3000, 2048, "Deep"));
         let snapshot = Snapshot::new(nodes).map_err(|error| error.to_string())?;
-        let Err(error) = accessibility_tree(&snapshot) else {
-            return Err("expected a name depth error".to_owned());
-        };
-        assert!(matches!(error, TreeError::TooDeep { .. }));
+        let tree = accessibility_tree(&snapshot);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].id, 1);
+        assert_eq!(tree[0].role, Role::Button);
+        assert_eq!(tree[0].name, "Deep");
         Ok(())
     }
 }

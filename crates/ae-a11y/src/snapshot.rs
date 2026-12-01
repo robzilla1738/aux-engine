@@ -4,10 +4,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Longest root-to-node chain this crate will name. Deeper snapshots fail
-/// instead of recursing until the thread stack overflows.
-pub(crate) const MAX_TREE_DEPTH: usize = 1024;
-
 /// One element or text node supplied by the embedder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotNode {
@@ -49,8 +45,6 @@ pub enum SnapshotError {
     MissingParent { node: u32, parent: u32 },
     /// Parent links loop through `node`.
     Cycle(u32),
-    /// A root-to-leaf chain is longer than [`MAX_TREE_DEPTH`].
-    TooDeep { node: u32 },
 }
 
 impl fmt::Display for SnapshotError {
@@ -62,9 +56,6 @@ impl fmt::Display for SnapshotError {
                 write!(formatter, "node {node} parent {parent} is missing")
             }
             Self::Cycle(node) => write!(formatter, "snapshot parent cycle at node {node}"),
-            Self::TooDeep { node } => {
-                write!(formatter, "snapshot deeper than limit at node {node}")
-            }
         }
     }
 }
@@ -75,8 +66,7 @@ impl Snapshot {
     /// Validate `nodes` and keep them in the order given.
     ///
     /// # Errors
-    /// Duplicate ids, a missing parent, a parent cycle, id `0`, or a chain
-    /// longer than [`MAX_TREE_DEPTH`].
+    /// Duplicate ids, a missing parent, a parent cycle, or id `0`.
     pub fn new(nodes: Vec<SnapshotNode>) -> Result<Self, SnapshotError> {
         let mut by_id = BTreeMap::new();
         for node in &nodes {
@@ -108,14 +98,7 @@ impl Snapshot {
                 cursor = by_id.get(&id).copied().flatten();
             }
         }
-        let snapshot = Self { nodes };
-        let forest = Forest::index(&snapshot);
-        if forest.depth >= MAX_TREE_DEPTH {
-            return Err(SnapshotError::TooDeep {
-                node: forest.deepest,
-            });
-        }
-        Ok(snapshot)
+        Ok(Self { nodes })
     }
 
     /// Nodes in insertion order.
@@ -132,8 +115,6 @@ pub(crate) struct Forest<'a> {
     pub(crate) roots: Vec<u32>,
     pub(crate) order: Vec<u32>,
     element_ids: BTreeMap<String, u32>,
-    depth: usize,
-    deepest: u32,
 }
 
 impl<'a> Forest<'a> {
@@ -150,7 +131,6 @@ impl<'a> Forest<'a> {
             }
         }
         let order = preorder(&roots, &children);
-        let (depth, deepest) = measure_depth(&roots, &children);
         let mut element_ids = BTreeMap::new();
         for id in &order {
             let Some(node) = by_id.get(id).and_then(|index| snapshot.nodes.get(*index)) else {
@@ -171,8 +151,6 @@ impl<'a> Forest<'a> {
             roots,
             order,
             element_ids,
-            depth,
-            deepest,
         }
     }
 
@@ -252,24 +230,6 @@ fn preorder(roots: &[u32], children: &BTreeMap<u32, Vec<u32>>) -> Vec<u32> {
         }
     }
     order
-}
-
-fn measure_depth(roots: &[u32], children: &BTreeMap<u32, Vec<u32>>) -> (usize, u32) {
-    let mut best_depth = 0usize;
-    let mut deepest = 0u32;
-    let mut stack: Vec<(u32, usize)> = roots.iter().copied().map(|id| (id, 0)).collect();
-    while let Some((id, depth)) = stack.pop() {
-        if depth >= best_depth {
-            best_depth = depth;
-            deepest = id;
-        }
-        if let Some(kids) = children.get(&id) {
-            for kid in kids {
-                stack.push((*kid, depth + 1));
-            }
-        }
-    }
-    (best_depth, deepest)
 }
 
 pub(crate) fn attribute<'node>(node: &'node SnapshotNode, name: &str) -> Option<&'node str> {

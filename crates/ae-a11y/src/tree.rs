@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::name::{TreeError, accessible_name};
+use crate::name::accessible_name;
 use crate::role::{Role, mapped_role, role_level, role_name};
 use crate::snapshot::{Forest, Snapshot};
 
@@ -21,9 +21,10 @@ pub struct AccessibleNode {
 
 /// Build the accessibility tree. Unmapped nodes are transparent.
 ///
-/// # Errors
-/// The name walk exceeded its depth budget.
-pub fn accessibility_tree(snapshot: &Snapshot) -> Result<Vec<AccessibleNode>, TreeError> {
+/// Naming walks an explicit heap stack, so a deep acyclic snapshot still
+/// produces a name. Parent cycles never reach this function.
+#[must_use]
+pub fn accessibility_tree(snapshot: &Snapshot) -> Vec<AccessibleNode> {
     let forest = Forest::index(snapshot);
     let mut produced = BTreeMap::<u32, Vec<AccessibleNode>>::new();
     for id in forest.order.iter().rev().copied() {
@@ -34,7 +35,7 @@ pub fn accessibility_tree(snapshot: &Snapshot) -> Result<Vec<AccessibleNode>, Tr
             }
         }
         if let Some(role) = forest.node(id).and_then(mapped_role) {
-            let name = accessible_name(&forest, id)?;
+            let name = accessible_name(&forest, id);
             produced.insert(
                 id,
                 vec![AccessibleNode {
@@ -54,7 +55,7 @@ pub fn accessibility_tree(snapshot: &Snapshot) -> Result<Vec<AccessibleNode>, Tr
             roots.append(&mut nodes);
         }
     }
-    Ok(roots)
+    roots
 }
 
 /// JSON snapshot the devtools panel reads.

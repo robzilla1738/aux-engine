@@ -3498,6 +3498,117 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
 }
 
 #[test]
+fn i32_add_initializes_the_global_and_the_offsets() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let read: &[u8] = &[0x00, 0x23, 0x01, 0x0b];
+    let call: &[u8] = &[0x00, 0x41, 0x02, 0x11, 0x00, 0x00, 0x0b];
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 3])?,
+        section(5, &[1, 0x00, 1])?,
+        section(
+            6,
+            &[
+                9, 0x7f, 0x00, 0x41, 0x01, 0x0b, 0x7f, 0x00, 0x23, 0x00, 0x41, 41, 0x6A, 0x0b,
+                0x7f, 0x00, 0x41, 10, 0x41, 3, 0x6B, 0x0b, 0x7f, 0x00, 0x41, 6, 0x41, 7, 0x6C,
+                0x0b, 0x7f, 0x00, 0x41, 10, 0x41, 3, 0x6B, 0x41, 2, 0x6C, 0x0b, 0x7f, 0x00, 0x41,
+                0x7f, 0x41, 0x01, 0x6A, 0x0b, 0x7e, 0x00, 0x42, 20, 0x42, 22, 0x7C, 0x0b, 0x7e,
+                0x00, 0x42, 9, 0x42, 4, 0x7D, 0x0b, 0x7e, 0x00, 0x42, 6, 0x42, 7, 0x7E, 0x0b,
+            ],
+        )?,
+        exports(&[
+            ("sum", 3, 1),
+            ("diff", 3, 2),
+            ("prod", 3, 3),
+            ("nest", 3, 4),
+            ("wrap", 3, 5),
+            ("wide", 3, 6),
+            ("wsub", 3, 7),
+            ("wmul", 3, 8),
+            ("read", 0, 1),
+            ("call", 0, 2),
+            ("mem", 2, 0),
+        ])?,
+        section(9, &[1, 0x00, 0x23, 0x00, 0x41, 0x01, 0x6A, 0x0b, 1, 0])?,
+        code(&[seven, read, call])?,
+        section(11, &[1, 0x00, 0x23, 0x00, 0x41, 0x03, 0x6A, 0x0b, 1, 0xab])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.global("sum")?, Value::I32(42));
+    assert_eq!(instance.global("diff")?, Value::I32(7));
+    assert_eq!(instance.global("prod")?, Value::I32(42));
+    assert_eq!(instance.global("nest")?, Value::I32(14));
+    assert_eq!(instance.global("wrap")?, Value::I32(0));
+    assert_eq!(instance.global("wide")?, Value::I64(42));
+    assert_eq!(instance.global("wsub")?, Value::I64(5));
+    assert_eq!(instance.global("wmul")?, Value::I64(42));
+    assert_eq!(only_i32(instance.invoke("read", &[])?)?, 42);
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    assert_eq!(instance.memory("mem")?[4], 0xab);
+    assert_eq!(instance.memory("mem")?[0], 0);
+
+    let imported = module_bytes(&[
+        section(2, &[1, 1, b'e', 1, b'g', 3, 0x7f, 0])?,
+        section(6, &[1, 0x7f, 0x00, 0x23, 0x00, 0x41, 0x03, 0x6A, 0x0b])?,
+        exports(&[("sum", 3, 1)])?,
+    ]);
+    let module = Module::parse(&imported)?;
+    let imported = Instance::instantiate(&module, vec![ImportValue::Global(Value::I32(5))])?;
+    assert_eq!(imported.global("sum")?, Value::I32(8));
+
+    let mutable = module_bytes(&[section(
+        6,
+        &[
+            2, 0x7f, 0x01, 0x41, 0x01, 0x0b, 0x7f, 0x00, 0x41, 0x01, 0x23, 0x00, 0x6A, 0x0b,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&mutable),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let forward = module_bytes(&[section(
+        6,
+        &[
+            2, 0x7f, 0x00, 0x41, 0x01, 0x23, 0x01, 0x6A, 0x0b, 0x7f, 0x00, 0x41, 0x01, 0x0b,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&forward),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let divided = module_bytes(&[section(
+        6,
+        &[1, 0x7f, 0x00, 0x41, 0x01, 0x41, 0x02, 0x6D, 0x0b],
+    )?]);
+    assert!(matches!(
+        Module::parse(&divided),
+        Err(Error::Invalid {
+            detail: "constant expression"
+        })
+    ));
+    let one = module_bytes(&[section(6, &[1, 0x7f, 0x00, 0x41, 0x01, 0x6A, 0x0b])?]);
+    assert!(matches!(
+        Module::parse(&one),
+        Err(Error::Invalid {
+            detail: "constant expression"
+        })
+    ));
+    let gc = module_bytes(&[section(6, &[1, 0x7f, 0x00, 0x41, 0x01, 0xFB])?]);
+    assert!(matches!(
+        Module::parse(&gc),
+        Err(Error::Unsupported {
+            detail: "extended constant expression"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn funcref_param_and_result_round_trip() -> Result<(), Error> {
     let bytes = module_bytes(&[
         section(

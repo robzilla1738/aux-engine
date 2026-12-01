@@ -5881,7 +5881,7 @@ fn try_table_catch_returns_the_thrown_i32() -> Result<(), Error> {
         })
     ));
 
-    for kind in [0x01_u8, 0x02, 0x03] {
+    for kind in [0x01_u8, 0x03] {
         let caught = module_bytes(&[
             section(1, &[1, 0x60, 0, 0])?,
             func_section(&[0])?,
@@ -5904,6 +5904,91 @@ fn try_table_catch_returns_the_thrown_i32() -> Result<(), Error> {
         Err(Error::Malformed {
             detail: "catch",
             ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn try_table_catch_all_discards_the_payload() -> Result<(), Error> {
+    // Tag 0 takes an i32. Tag 1 takes nothing. `catch_all` matches either tag
+    // and does not push the payload. An earlier `catch` wins. A `catch_all`
+    // before a `catch` wins. An inner `catch_all` wins over an outer `catch`.
+    // The store after `throw` does not run. The store after the try does.
+    let bytes = module_bytes(&[
+        section(1, &[3, 0x60, 1, 0x7f, 0, 0x60, 0, 0, 0x60, 0, 1, 0x7f])?,
+        func_section(&[1, 2, 2, 2, 2])?,
+        section(5, &[1, 0x00, 1])?,
+        section(13, &[2, 0x00, 0, 0x00, 1])?,
+        exports(&[
+            ("catch_all_store", 0, 0),
+            ("specific_wins", 0, 1),
+            ("all_wins", 0, 2),
+            ("inner_all", 0, 3),
+            ("all_first", 0, 4),
+            ("mem", 2, 0),
+        ])?,
+        code(&[
+            &[
+                0x00, 0x41, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x1F, 0x40, 0x01, 0x02, 0x00, 0x41,
+                0x04, 0x41, 0x02, 0x36, 0x02, 0x00, 0x41, 0x07, 0x08, 0x00, 0x41, 0x08, 0x41, 0x03,
+                0x36, 0x02, 0x00, 0x0B, 0x41, 0x0C, 0x41, 0x04, 0x36, 0x02, 0x00, 0x0B,
+            ],
+            &[
+                0x00, 0x02, 0x7F, 0x1F, 0x40, 0x02, 0x00, 0x00, 0x01, 0x02, 0x00, 0x41, 0x07, 0x08,
+                0x00, 0x0B, 0x41, 0x01, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x02, 0x7F, 0x1F, 0x40, 0x02, 0x00, 0x00, 0x01, 0x02, 0x00, 0x08, 0x01, 0x0B,
+                0x41, 0x01, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x7F, 0x01, 0x00, 0x00, 0x00, 0x1F, 0x40, 0x01, 0x02, 0x00, 0x41, 0x07,
+                0x08, 0x00, 0x0B, 0x41, 0x01, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x02, 0x7F, 0x1F, 0x40, 0x02, 0x02, 0x00, 0x00, 0x00, 0x01, 0x41, 0x07, 0x08,
+                0x00, 0x0B, 0x41, 0x01, 0x0B, 0x0B,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(
+        instance.invoke("catch_all_store", &[])?,
+        Vec::<Value>::new()
+    );
+    let memory = instance.memory("mem")?;
+    assert_eq!(memory[0], 1);
+    assert_eq!(memory[4], 2);
+    assert_eq!(memory[8], 0);
+    assert_eq!(memory[12], 4);
+    assert_eq!(only_i32(instance.invoke("specific_wins", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("all_wins", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("inner_all", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("all_first", &[])?)?, 1);
+
+    let mismatch = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x1F, 0x7F, 0x01, 0x02, 0x00, 0x0B, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mismatch),
+        Err(Error::Invalid {
+            detail: "catch type"
+        })
+    ));
+    let missing = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x1F, 0x40, 0x01, 0x02, 0x02, 0x0B, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "unknown label"
         })
     ));
     Ok(())

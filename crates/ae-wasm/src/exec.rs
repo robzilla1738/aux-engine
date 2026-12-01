@@ -77,7 +77,7 @@ use crate::module::{
 };
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{Composite, FuncType, MAX_I32_PAGES, MemType, ValType};
-use crate::validate::{Body, LocalGroup};
+use crate::validate::{Body, Catch, LocalGroup};
 
 const PAGE: u64 = 65_536;
 const F32_SIGN: u32 = 0x8000_0000;
@@ -646,10 +646,11 @@ impl Instance {
                     return Err(Error::broken("throw"));
                 }
                 match self.catch_depth(func_index, index, ctrls)? {
-                    Some(depth) => {
+                    Some(Caught::Tag(depth)) => {
                         stack.extend(args);
                         jump(depth, stack, ctrls, pc)?;
                     }
+                    Some(Caught::All(depth)) => jump(depth, stack, ctrls, pc)?,
                     None => return Err(Trap::UncaughtException.into()),
                 }
             }
@@ -937,11 +938,12 @@ impl Instance {
         Ok(Flow::Next)
     }
 
-    /// Depth of the first `try_table` catch for `tag`, measured from the top frame.
+    /// The first handler that takes `tag`, measured from the top frame.
     ///
-    /// Inner frames are searched first. Within one `try_table`, the first
-    /// matching catch wins. The stored label is relative to that `try_table`.
-    fn catch_depth(&self, func: usize, tag: u32, ctrls: &[Frame]) -> Result<Option<u32>, Error> {
+    /// Inner frames are searched first. Within one `try_table`, source order
+    /// wins. A `catch_all` matches every tag and passes no values. The stored
+    /// label is relative to that `try_table`.
+    fn catch_depth(&self, func: usize, tag: u32, ctrls: &[Frame]) -> Result<Option<Caught>, Error> {
         let body = self.body(func)?;
         for (offset, frame) in ctrls.iter().rev().enumerate() {
             let Some((start, len)) = frame.catches else {
@@ -952,14 +954,15 @@ impl Instance {
             let end = start.checked_add(len).ok_or(Error::broken("catch"))?;
             let catches = body.catches.get(start..end).ok_or(Error::broken("catch"))?;
             for catch in catches {
-                if catch.tag != tag {
-                    continue;
+                match *catch {
+                    Catch::Tag { tag: wanted, label } if wanted == tag => {
+                        return Ok(Some(Caught::Tag(handler_depth(offset, label)?)));
+                    }
+                    Catch::All { label } => {
+                        return Ok(Some(Caught::All(handler_depth(offset, label)?)));
+                    }
+                    Catch::Tag { .. } => {}
                 }
-                let label = to_index(catch.label)?;
-                let depth = offset.checked_add(label).ok_or(Error::broken("catch"))?;
-                return Ok(Some(
-                    u32::try_from(depth).map_err(|_| Error::broken("catch"))?,
-                ));
             }
         }
         Ok(None)
@@ -1703,6 +1706,19 @@ fn enter(
         catches,
     });
     Ok(())
+}
+
+enum Caught {
+    /// `catch`. The depth's label receives the tag parameters.
+    Tag(u32),
+    /// `catch_all`. The depth's label receives nothing.
+    All(u32),
+}
+
+fn handler_depth(offset: usize, label: u32) -> Result<u32, Error> {
+    let rel = to_index(label)?;
+    let depth = offset.checked_add(rel).ok_or(Error::broken("catch"))?;
+    u32::try_from(depth).map_err(|_| Error::broken("catch"))
 }
 
 fn jump(

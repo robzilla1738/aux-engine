@@ -123,6 +123,8 @@ pub enum ImportValue {
         /// Host maximum. Instantiation keeps this when it is within the declared limit.
         maximum: Option<u32>,
     },
+    /// Host provides the imported tag. The module declares its type.
+    Tag,
 }
 
 impl fmt::Debug for ImportValue {
@@ -140,6 +142,7 @@ impl fmt::Debug for ImportValue {
                 .field("slots", &slots.len())
                 .field("maximum", maximum)
                 .finish(),
+            Self::Tag => formatter.write_str("Tag"),
         }
     }
 }
@@ -273,6 +276,11 @@ impl Instance {
                     }
                     link_table(module, import.index, &slots, maximum)?;
                     imported_table = Some((slots, maximum));
+                }
+                (ImportKind::Tag, ImportValue::Tag) => {
+                    if to_index(import.index)? >= module.tags.len() {
+                        return Err(Error::link("tag import"));
+                    }
                 }
                 (ImportKind::Global, ImportValue::Global(value)) => {
                     let declared = module

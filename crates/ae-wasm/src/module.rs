@@ -38,8 +38,8 @@
 //! not satisfy a non-null parameter. Externref, a non-null table, and a second
 //! table stay unsupported. The one funcref table may be exported, and
 //! `Instance::table` returns its slots (`None` is null, `Some` is a function
-//! index). `Instance::tag` returns an exported tag's index. A tag import
-//! stays unsupported.
+//! index). `Instance::tag` returns an exported tag's index. An imported tag
+//! takes the next tag index, and `ImportValue::Tag` links it.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and
@@ -49,8 +49,9 @@
 //! before global. Each tag is attribute `0x00` and a function type with no
 //! results. `throw` pops those parameters. A `try_table` catch branches to its
 //! label with them. `catch_all` branches with no values. Otherwise `throw`
-//! traps. `catch_ref`, `catch_all_ref`, `throw_ref`, and a tag import stay
-//! unsupported. `Instance::tag` returns an exported tag's index.
+//! traps. `catch_ref`, `catch_all_ref`, and `throw_ref` stay unsupported.
+//! `Instance::tag` returns an exported tag's index. An imported tag takes the
+//! next tag index, and `ImportValue::Tag` links it.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -243,6 +244,7 @@ pub(crate) enum ImportKind {
     Table,
     Memory,
     Global,
+    Tag,
 }
 
 impl Module {
@@ -395,27 +397,32 @@ fn parse_tags(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
             return Err(Error::malformed(offset, "tag attribute"));
         }
         let type_index = reader.u32()?;
-        let func = match module
-            .types
-            .get(to_index(type_index)?)
-            .map(|ty| &ty.composite)
-        {
-            Some(Composite::Func(func)) => func,
-            Some(_) => return Err(Error::invalid("function type")),
-            None => return Err(Error::invalid("type index")),
-        };
-        if !func.results.is_empty() {
-            return Err(Error::invalid("tag type"));
-        }
-        if func
-            .params
-            .iter()
-            .any(|ty| !(ty.is_num() || ty.is_funcref()))
-        {
-            return Err(Error::unsupported("non-integer function"));
-        }
-        module.tags.push(type_index);
+        define_tag(module, type_index)?;
     }
+    Ok(())
+}
+
+fn define_tag(module: &mut Module, type_index: u32) -> Result<(), Error> {
+    let func = match module
+        .types
+        .get(to_index(type_index)?)
+        .map(|ty| &ty.composite)
+    {
+        Some(Composite::Func(func)) => func,
+        Some(_) => return Err(Error::invalid("function type")),
+        None => return Err(Error::invalid("type index")),
+    };
+    if !func.results.is_empty() {
+        return Err(Error::invalid("tag type"));
+    }
+    if func
+        .params
+        .iter()
+        .any(|ty| !(ty.is_num() || ty.is_funcref()))
+    {
+        return Err(Error::unsupported("non-integer function"));
+    }
+    module.tags.push(type_index);
     Ok(())
 }
 
@@ -734,7 +741,20 @@ fn parse_imports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
                     index,
                 });
             }
-            0x04 => return Err(Error::unsupported("tag import")),
+            0x04 => {
+                let offset = reader.abs();
+                let attribute = reader.u8()?;
+                if attribute != 0x00 {
+                    return Err(Error::malformed(offset, "tag attribute"));
+                }
+                let type_index = reader.u32()?;
+                let index = u32::try_from(module.tags.len()).map_err(|_| Error::resource("tag"))?;
+                define_tag(module, type_index)?;
+                module.imports.push(Import {
+                    kind: ImportKind::Tag,
+                    index,
+                });
+            }
             _ => return Err(Error::malformed(offset, "import kind")),
         }
     }

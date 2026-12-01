@@ -5793,8 +5793,9 @@ fn uncaught_throw_traps() -> Result<(), Error> {
     let import = module_bytes(&[section(2, &[1, 1, b'e', 1, b't', 0x04])?]);
     assert!(matches!(
         Module::parse(&import),
-        Err(Error::Unsupported {
-            detail: "tag import"
+        Err(Error::Malformed {
+            detail: "truncated",
+            ..
         })
     ));
     Ok(())
@@ -6049,6 +6050,66 @@ fn exported_tag_returns_its_index() -> Result<(), Error> {
             detail: "export kind",
             ..
         })
+    ));
+    Ok(())
+}
+
+#[test]
+fn imported_tag_is_thrown_and_exported() -> Result<(), Error> {
+    // The import is tag 0. The tag section's tag is tag 1. Both have the same
+    // type. The host must pass `ImportValue::Tag`.
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x7f])?,
+        section(2, &[1, 1, b'e', 1, b't', 0x04, 0x00, 0])?,
+        func_section(&[1, 1])?,
+        section(13, &[1, 0x00, 0])?,
+        exports(&[("run0", 0, 0), ("run1", 0, 1), ("in", 4, 0), ("def", 4, 1)])?,
+        code(&[
+            &[
+                0x00, 0x1F, 0x7F, 0x01, 0x00, 0x00, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x7F, 0x01, 0x00, 0x01, 0x00, 0x41, 0x05, 0x08, 0x01, 0x0B, 0x0B,
+            ],
+        ])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let mut instance = Instance::instantiate(&module, vec![ImportValue::Tag])?;
+    assert_eq!(instance.tag("in")?, 0);
+    assert_eq!(instance.tag("def")?, 1);
+    assert_eq!(only_i32(instance.invoke("run0", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("run1", &[])?)?, 5);
+    assert!(matches!(
+        Instance::instantiate(&module, Vec::new()),
+        Err(Error::Link {
+            detail: "import count"
+        })
+    ));
+    assert!(matches!(
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::I32(0))]),
+        Err(Error::Link {
+            detail: "import kind"
+        })
+    ));
+
+    let attribute = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        section(2, &[1, 1, b'e', 1, b't', 0x04, 0x01, 0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&attribute),
+        Err(Error::Malformed {
+            detail: "tag attribute",
+            ..
+        })
+    ));
+    let results = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(2, &[1, 1, b'e', 1, b't', 0x04, 0x00, 0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&results),
+        Err(Error::Invalid { detail: "tag type" })
     ));
     Ok(())
 }

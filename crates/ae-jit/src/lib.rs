@@ -16,7 +16,10 @@
 //! An operation on known integers is compiled only when its ECMAScript number
 //! result is an exact `i64` equal to the mathematical integer operation. Shifts
 //! use the codegen mask (six bits) only when that result is the JavaScript
-//! result. A wide integer immediate that would need a blinding key is refused
+//! result. Unsigned right shift lowers to the existing logical shift when both
+//! operands are known integers and the six-bit result equals the JavaScript
+//! five-bit `ToUint32` result. Otherwise it deopts, and there is no new opcode.
+//! A wide integer immediate that would need a blinding key is refused
 //! and interpreted, so this crate never publishes an unblinded constant.
 //! Each float compile blinds multi-lane `f64` bit patterns with a fresh
 //! non-zero key from [`ae_codegen::random_blinding_key`]. Integer leaves keep
@@ -33,7 +36,7 @@ use ae_codegen::{
 use ae_gc::GcConfig;
 use ae_js_bytecode::{
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_MUL, BIN_REM, BIN_SHL, BIN_SHR,
-    BIN_SUB, ByteFunc, Constant, Op, Program, UN_MINUS, compile_script,
+    BIN_SUB, BIN_USHR, ByteFunc, Constant, Op, Program, UN_MINUS, compile_script,
 };
 use ae_js_syntax::parse_script;
 use ae_js_vm::{Realm, VmError};
@@ -106,7 +109,10 @@ pub enum Outcome {
 /// subtract, multiply, bitwise and/or/xor, or shift on known integers is compiled
 /// only when the ECMAScript result is an exact `i64` equal to the mathematical
 /// operation. Shifts follow the codegen count mask (six bits) only when that
-/// matches JavaScript. Numbers that are not that integer case lower to `fadd`,
+/// matches JavaScript. Unsigned right shift lowers to the existing logical shift
+/// when both operands are known integers and the six-bit result equals the
+/// JavaScript five-bit `ToUint32` result. Otherwise it deopts, and there is no
+/// new opcode. Numbers that are not that integer case lower to `fadd`,
 /// `fsub`, and `fmul`, including a non-finite result (`Infinity` or `NaN`).
 /// Division lowers to `fdiv` for known numeric inputs, including a non-finite
 /// result. Remainder lowers to `frem` for the same inputs. Computed unary minus
@@ -384,6 +390,12 @@ impl Shape {
         let Some(right_fact) = self.known(rhs) else {
             return false;
         };
+        if op == BIN_USHR {
+            let Some(node) = unsigned_shift(lhs, rhs, left_fact, right_fact) else {
+                return false;
+            };
+            return self.push_node(dst, node);
+        }
         if let Some(opcode) = integer_opcode(op)
             && let Some(node) = integer_node(opcode, lhs, rhs, left_fact, right_fact)
         {
@@ -653,6 +665,27 @@ fn integer_node(op: Opcode, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Opti
     })
 }
 
+/// `>>>` when both facts are known integers and [`Opcode::Shr`] matches.
+///
+/// The six-bit logical result must equal the JavaScript five-bit `ToUint32`
+/// result. A runtime value, a non-integer, or a mismatch is `None`: the caller
+/// deopts and does not emit a float op. There is no new opcode.
+fn unsigned_shift(left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
+    let (Fact::Int(left_value), Fact::Int(right_value)) = (lhs, rhs) else {
+        return None;
+    };
+    let js = i64::from(low_u32(left_value)?.wrapping_shr(low_u32(right_value)? & 31));
+    if codegen_i64(Opcode::Shr, left_value, right_value)? != js {
+        return None;
+    }
+    Some(Node {
+        op: Arith::Int(Opcode::Shr),
+        left,
+        right,
+        fact: Fact::Int(js),
+    })
+}
+
 /// `Fact::Num` keeps a NaN payload and flips whatever bits the op produced.
 /// `Fact::Int(0)` becomes `-0`. A runtime value deopts.
 fn negated_fact(fact: Fact) -> Option<Fact> {
@@ -874,7 +907,7 @@ mod tests {
     use ae_codegen::{CompileOptions, Function, Opcode};
     use ae_js_bytecode::{
         BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_MUL, BIN_SHL, BIN_SHR, BIN_SUB,
-        ByteFunc, Constant, Op,
+        BIN_USHR, ByteFunc, Constant, Op,
     };
 
     fn two_arg(op: u8) -> ByteFunc {
@@ -981,6 +1014,65 @@ mod tests {
             }
             Outcome::Deoptimized { value } => {
                 return Err(BaselineError::Bytecode(format!("interpreted {value}")));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsigned_right_shift_lowers_when_it_matches_lsr() -> Result<(), BaselineError> {
+        // Codegen folds a shift of two constants, so these leaves are the
+        // result immediate. Byte equality is with that folded `Opcode::Shr`.
+        assert_unsigned_leaf("8>>>1", 4, 8, 1)?;
+        assert_unsigned_leaf("1>>>40", 0, 1, 40)?;
+        let source = "-1>>>0";
+        let program = bytecode(source)?;
+        let func = entry(&program)?;
+        assert!(
+            matches!(compile(func, &program.constants)?, Baseline::Deopt),
+            "{source} compiled"
+        );
+        match eval(source)? {
+            Outcome::Deoptimized { value } => assert_eq!(value, "4294967295", "{source}"),
+            Outcome::Emitted { value, .. } => {
+                return Err(BaselineError::Bytecode(format!("{source} emitted {value}")));
+            }
+        }
+        assert!(
+            matches!(compile(&two_arg(BIN_USHR), &[])?, Baseline::Deopt),
+            "two-arg >>> compiled"
+        );
+        Ok(())
+    }
+
+    fn assert_unsigned_leaf(
+        source: &str,
+        expected: u64,
+        left: i64,
+        right: i64,
+    ) -> Result<(), BaselineError> {
+        let program = bytecode(source)?;
+        let func = entry(&program)?;
+        let code = require_code(func, &program.constants)?;
+        let mut leaf = Function::new(0)?;
+        let lhs = leaf.iconst(left)?;
+        let rhs = leaf.iconst(right)?;
+        let shifted = leaf.binary(Opcode::Shr, lhs, rhs)?;
+        leaf.set_return(shifted)?;
+        let leaf = ae_codegen::compile(&leaf, &CompileOptions::default())?;
+        assert_eq!(code.bytes(), leaf.bytes(), "{source}");
+        match eval(source)? {
+            Outcome::Emitted {
+                value,
+                code: published,
+            } => {
+                assert_eq!(value, expected, "{source}");
+                assert_eq!(published.bytes(), code.bytes(), "{source}");
+            }
+            Outcome::Deoptimized { value } => {
+                return Err(BaselineError::Bytecode(format!(
+                    "{source} interpreted {value}"
+                )));
             }
         }
         Ok(())

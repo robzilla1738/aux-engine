@@ -13,7 +13,7 @@ use crate::flow::{self, shift_fragment, unit_px};
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
-    self, Display, Inherited, Position, Role, SpecifiedPx, UsedStyle, resolve, resolve_specified,
+    self, Display, Inherited, Role, SpecifiedPx, UsedStyle, resolve, resolve_specified,
 };
 
 pub(crate) fn assign_auto_width(
@@ -436,7 +436,7 @@ fn take_child<'a>(
     anon: &mut Vec<(usize, &'a ElementNode<'a>)>,
 ) -> Result<(), LayoutError> {
     let used = resolve(child.style, inherited)?;
-    if used.display == Display::None || used.position == Position::Absolute {
+    if used.display == Display::None || used.position.is_out_of_flow() {
         return Ok(());
     }
     match used.display {
@@ -487,7 +487,7 @@ fn cells_of<'a>(
             Node::Text(_) => return Err(LayoutError::unsupported("display", "table-text")),
             Node::Element(child) => {
                 let used = resolve(child.style, inherited)?;
-                if used.position == Position::Absolute {
+                if used.position.is_out_of_flow() {
                     continue;
                 }
                 match used.display {

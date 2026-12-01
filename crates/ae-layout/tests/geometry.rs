@@ -1049,24 +1049,249 @@ fn relative_shift_keeps_static_flow_position() -> Result<(), String> {
 }
 
 #[test]
-fn fixed_and_sticky_position_are_unsupported() -> Result<(), String> {
+fn sticky_position_is_unsupported() -> Result<(), String> {
     let root_style = styles(&[("display", "block")]);
-    let fonts = fonts()?;
-    for value in ["fixed", "sticky"] {
-        let child_style = styles(&[("position", value), ("top", "0px"), ("left", "0px")]);
-        let root = element(
-            &root_style,
-            vec![Node::Element(element(&child_style, Vec::new()))],
-        );
-        match layout(&root, &fonts, &ConstraintSpace::horizontal(200.0)) {
-            Err(LayoutError::Unsupported {
-                property,
-                value: got,
-            }) if property == "position" && got == value => {}
-            other => return Err(format!("{value}: {other:?}")),
-        }
-    }
+    let child_style = styles(&[("position", "sticky"), ("top", "0px"), ("left", "0px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "position",
+        "sticky",
+    )
+}
+
+#[test]
+fn fixed_inside_relative_ancestor_uses_the_root() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let spacer_style = styles(&[("display", "block"), ("height", "50px")]);
+    let rel_style = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("height", "80px"),
+        ("border-top-style", "solid"),
+        ("border-top-width", "4px"),
+        ("border-left-style", "solid"),
+        ("border-left-width", "6px"),
+        ("padding-top", "8px"),
+        ("padding-left", "9px"),
+    ]);
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("top", "10px"),
+        ("left", "20px"),
+        ("width", "30px"),
+        ("height", "40px"),
+    ]);
+    let rel = element(
+        &rel_style,
+        vec![Node::Element(element(&fixed_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&spacer_style, Vec::new())),
+            Node::Element(rel),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 142.0)?;
+    let rel_box = find_box(&tree.fragment_tree.root, 200.0, 92.0)?;
+    near("rel y", rel_box.rect.y, 50.0)?;
+    let fixed = find_box(&tree.fragment_tree.root, 30.0, 40.0)?;
+    near("fixed x", fixed.rect.x, 20.0)?;
+    near("fixed y", fixed.rect.y, 10.0)?;
     Ok(())
+}
+
+#[test]
+fn fixed_inside_absolute_ancestor_uses_the_root() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "200px")]);
+    let outer_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "10px"),
+        ("width", "100px"),
+        ("height", "80px"),
+    ]);
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("top", "5px"),
+        ("left", "7px"),
+        ("width", "20px"),
+        ("height", "15px"),
+    ]);
+    let outer = element(
+        &outer_style,
+        vec![Node::Element(element(&fixed_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(outer)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let outer_box = find_box(&tree.fragment_tree.root, 100.0, 80.0)?;
+    near("outer x", outer_box.rect.x, 10.0)?;
+    near("outer y", outer_box.rect.y, 10.0)?;
+    let fixed = find_box(&tree.fragment_tree.root, 20.0, 15.0)?;
+    near("fixed x", fixed.rect.x, 7.0)?;
+    near("fixed y", fixed.rect.y, 5.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_inside_fixed_uses_the_root() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "200px")]);
+    let outer_style = styles(&[
+        ("position", "fixed"),
+        ("top", "10px"),
+        ("left", "10px"),
+        ("width", "100px"),
+        ("height", "80px"),
+    ]);
+    let inner_style = styles(&[
+        ("position", "fixed"),
+        ("top", "5px"),
+        ("left", "7px"),
+        ("width", "20px"),
+        ("height", "15px"),
+    ]);
+    let outer = element(
+        &outer_style,
+        vec![Node::Element(element(&inner_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(outer)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let outer_box = find_box(&tree.fragment_tree.root, 100.0, 80.0)?;
+    near("outer x", outer_box.rect.x, 10.0)?;
+    near("outer y", outer_box.rect.y, 10.0)?;
+    let inner = find_box(&tree.fragment_tree.root, 20.0, 15.0)?;
+    near("inner x", inner.rect.x, 7.0)?;
+    near("inner y", inner.rect.y, 5.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_stretches_against_the_root() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "100px")]);
+    let rel_style = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("width", "100px"),
+        ("height", "50px"),
+    ]);
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("left", "10px"),
+        ("right", "10px"),
+        ("width", "auto"),
+        ("top", "10px"),
+        ("bottom", "10px"),
+        ("height", "auto"),
+    ]);
+    let rel = element(
+        &rel_style,
+        vec![Node::Element(element(&fixed_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(rel)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 100.0)?;
+    let fixed = find_box(&tree.fragment_tree.root, 180.0, 80.0)?;
+    near("fixed x", fixed.rect.x, 10.0)?;
+    near("fixed y", fixed.rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_static_follows_previous_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let sibling = styles(&[("display", "block"), ("height", "20px")]);
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("display", "block"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&sibling, Vec::new())),
+            Node::Element(element(&fixed_style, Vec::new())),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    let fixed = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("fixed x", fixed.rect.x, 0.0)?;
+    near("fixed y", fixed.rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_in_relative_inline_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let inline_style = styles(&[("position", "relative")]);
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let inline = element(
+        &inline_style,
+        vec![Node::Element(element(&fixed_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(inline)]);
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "position",
+        "fixed",
+    )
+}
+
+#[test]
+fn fixed_static_nested_under_static_parent_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "80px")]);
+    let static_child = styles(&[("display", "block"), ("height", "40px")]);
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("display", "block"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let nested = element(
+        &static_child,
+        vec![Node::Element(element(&fixed_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(nested)]);
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "left",
+        "auto",
+    )
+}
+
+#[test]
+fn fixed_root_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("position", "fixed"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "100px"),
+        ("height", "40px"),
+    ]);
+    let root = element(&root_style, Vec::new());
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "position",
+        "fixed",
+    )
 }
 
 #[test]

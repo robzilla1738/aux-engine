@@ -877,6 +877,82 @@ fn active_element_prefix_02_initializes_table_0() -> Result<(), Error> {
 }
 
 #[test]
+fn declarative_element_prefix_03_is_not_copied() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("call", 0, 1)])?,
+        section(9, &[1, 0x03, 0x00, 1, 0])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    expect_trap(instance.invoke("call", &[]), Trap::UninitializedElement)?;
+
+    let init = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x03, 0x00, 1, 0])?,
+        code(&[&[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+        ]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&init),
+        Err(Error::Invalid {
+            detail: "passive element"
+        })
+    ));
+
+    let dropped = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(9, &[1, 0x03, 0x00, 1, 0])?,
+        code(&[&[0x00, 0xFC, 0x0D, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&dropped),
+        Err(Error::Invalid {
+            detail: "passive element"
+        })
+    ));
+
+    let kind = module_bytes(&[section(9, &[1, 0x03, 0x01])?]);
+    assert!(matches!(
+        Module::parse(&kind),
+        Err(Error::Malformed {
+            detail: "element kind",
+            ..
+        })
+    ));
+
+    let empty = module_bytes(&[section(9, &[1, 0x03, 0x00, 0])?]);
+    assert!(Module::parse(&empty).is_ok());
+    assert!(instantiate(&empty).is_ok());
+
+    let past = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x03, 0x00, 0])?,
+        code(&[&[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x01, 0x00, 0x0b,
+        ]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&past),
+        Err(Error::Invalid {
+            detail: "element index"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn elem_drop_empties_the_segment() -> Result<(), Error> {
     let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
     let size: &[u8] = &[0x00, 0xFC, 0x10, 0x00, 0x0b];

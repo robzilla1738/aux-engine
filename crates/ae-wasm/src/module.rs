@@ -3,12 +3,13 @@
 //! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
 //! Custom sections may sit between them. One funcref table, active element
 //! segments (prefix `0x00` and table-0 prefix `0x02`), passive element
-//! segments (prefix `0x01`), active data segments (prefix `0x00`, §5.5.14),
-//! passive data segments (prefix `0x01`), and memory-indexed active data
-//! (prefix `0x02`) are decoded.
+//! segments (prefix `0x01`), declarative element segments (prefix `0x03`),
+//! active data segments (prefix `0x00`, §5.5.14), passive data segments
+//! (prefix `0x01`), and memory-indexed active data (prefix `0x02`) are decoded.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
-//! Element prefix `0x02` is active on table 0, a non-zero table index is
-//! rejected, and prefixes `0x03` through `0x07` stay unsupported.
+//! Element prefix `0x02` is active on table 0, and a non-zero table index is
+//! rejected. Prefix `0x03` is declarative. It is not copied. `table.init` and
+//! `elem.drop` reject it. Prefixes `0x04` through `0x07` stay unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and
@@ -79,20 +80,23 @@ pub(crate) enum ElemOffset {
 
 /// One element segment. Active function indices are copied at instantiation
 /// and then dropped. Passive prefix `0x01` is stored and copied only by
-/// `table.init`.
+/// `table.init`. Declarative prefix `0x03` is not copied.
 #[derive(Clone, Debug)]
 pub(crate) struct ElemSegment {
     pub mode: ElemMode,
     pub funcs: Vec<u32>,
 }
 
-/// Active on table 0, or passive. Passive does not require a table.
+/// Active on table 0, passive, or declarative. Passive and declarative do not
+/// require a table.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ElemMode {
     /// Constant i32 offset, copied at instantiation and then dropped.
     Active(ElemOffset),
     /// Not copied at instantiation. `table.init` copies these indices.
     Passive,
+    /// Prefix `0x03`. Not copied. `table.init` and `elem.drop` reject it.
+    Declarative,
 }
 
 /// One data segment. Active bytes are copied at instantiation and then dropped.
@@ -280,7 +284,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     // Code precedes the data section, so `memory.init` indices are checked here.
     // `table.init` element indices are checked after the element section is decoded.
     check_data_indices(&module.funcs, module.data.len())?;
-    check_elem_indices(&module.funcs, module.elements.len())?;
+    check_elem_indices(&module.funcs, &module.elements)?;
     Ok(module)
 }
 
@@ -658,7 +662,8 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
 /// Prefix `0x00` is active on table 0. Prefix `0x01` is passive funcref and
 /// does not require a table. It is stored and copied only by `table.init`.
 /// Prefix `0x02` is active on table 0. A non-zero table index is rejected.
-/// Prefixes `0x03` through `0x07` stay unsupported.
+/// Prefix `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
+/// reject it. Prefixes `0x04` through `0x07` stay unsupported.
 fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     module
@@ -671,7 +676,8 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
             0x00 => parse_active_elem(reader, module)?,
             0x01 => parse_passive_elem(reader, module)?,
             0x02 => parse_indexed_active_elem(reader, module)?,
-            0x03..=0x07 => return Err(Error::unsupported("element segment")),
+            0x03 => parse_declarative_elem(reader, module)?,
+            0x04..=0x07 => return Err(Error::unsupported("element segment")),
             _ => return Err(Error::malformed(offset, "element segment")),
         }
     }
@@ -699,6 +705,24 @@ fn parse_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<()
     let funcs = read_elem_funcs(reader, module)?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Passive,
+        funcs,
+    });
+    Ok(())
+}
+
+/// Prefix `0x03`: `elemkind`, then function indices. Not copied into a table.
+///
+/// Spec: WebAssembly 3.0 element segment `0x03 elemkind:byte funcidx*:vec(funcidx)`.
+/// Elemkind `0x00` is funcref. Any other kind is `"element kind"`. The segment
+/// does not require a table.
+fn parse_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let offset = reader.abs();
+    if reader.u8()? != 0x00 {
+        return Err(Error::malformed(offset, "element kind"));
+    }
+    let funcs = read_elem_funcs(reader, module)?;
+    module.elements.push(ElemSegment {
+        mode: ElemMode::Declarative,
         funcs,
     });
     Ok(())

@@ -1409,8 +1409,8 @@ impl Checker<'_> {
     ///
     /// The label type must end in a non-null funcref. That reference is the
     /// last branch value. A null leaves the values under it and continues.
-    /// Both paths stay reachable. The block type may carry a funcref; a
-    /// function signature, local, and global still may not.
+    /// Both paths stay reachable. The block type may carry a funcref. A
+    /// function signature and a non-null funcref global still may not.
     fn br_on_non_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let label = reader.u32()?;
         self.pop_expect(nullable_funcref())?;

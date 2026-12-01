@@ -91,6 +91,8 @@
 //! `br_on_non_null` passes a non-null funcref to the label and falls through
 //! on null. Typed `select` may choose a funcref. Untyped `select` rejects one.
 //! A funcref local starts null. A non-null funcref local is rejected.
+//! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
+//! non-null funcref global is rejected.
 //! `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
 //! Instructions after `return_call_ref` do not run. Externref, a second table,

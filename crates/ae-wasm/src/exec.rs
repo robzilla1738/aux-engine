@@ -33,7 +33,8 @@
 //! `br_on_non_null` does the opposite: a non-null funcref is the label's last
 //! branch value, and a null falls through. Typed `select` may choose a
 //! funcref. Untyped `select` rejects one. A funcref local starts null.
-//! A non-null funcref local is rejected.
+//! A non-null funcref local is rejected. A nullable funcref global is
+//! `ref.null` or `ref.func`. A non-null funcref global is rejected.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a
@@ -71,9 +72,7 @@ use crate::module::{
     to_index,
 };
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
-use crate::types::{
-    AbstractHeap, Composite, FuncType, HeapType, MAX_I32_PAGES, MemType, RefType, ValType,
-};
+use crate::types::{Composite, FuncType, MAX_I32_PAGES, MemType, ValType};
 use crate::validate::{Body, LocalGroup};
 
 const PAGE: u64 = 65_536;
@@ -271,6 +270,7 @@ impl Instance {
                 GlobalInit::GlobalGet(src) => *globals
                     .get(to_index(src)?)
                     .ok_or(Error::broken("global initializer"))?,
+                GlobalInit::FuncRef(func) => Value::FuncRef(func),
                 GlobalInit::Import => return Err(Error::broken("global initializer")),
             };
             if !fits(value, global.ty.ty) {
@@ -1172,13 +1172,13 @@ impl Instance {
 }
 
 fn fits(value: Value, ty: ValType) -> bool {
-    matches!(
-        (value, ty),
-        (Value::I32(_), ValType::I32)
-            | (Value::I64(_), ValType::I64)
-            | (Value::F32(_), ValType::F32)
-            | (Value::F64(_), ValType::F64)
-    )
+    match value {
+        Value::I32(_) => ty == ValType::I32,
+        Value::I64(_) => ty == ValType::I64,
+        Value::F32(_) => ty == ValType::F32,
+        Value::F64(_) => ty == ValType::F64,
+        Value::FuncRef(_) => ty.is_nullable_funcref(),
+    }
 }
 
 fn zero_of(ty: ValType) -> Result<Value, Error> {
@@ -1187,10 +1187,7 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
         ValType::I64 => Ok(Value::I64(0)),
         ValType::F32 => Ok(Value::F32(0)),
         ValType::F64 => Ok(Value::F64(0)),
-        ValType::Ref(RefType {
-            nullable: true,
-            heap: HeapType::Abstract(AbstractHeap::Func),
-        }) => Ok(Value::FuncRef(None)),
+        _ if ty.is_nullable_funcref() => Ok(Value::FuncRef(None)),
         _ => Err(Error::broken("value type")),
     }
 }

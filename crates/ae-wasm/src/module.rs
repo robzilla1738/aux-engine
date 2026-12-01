@@ -16,6 +16,8 @@
 //! and a non-zero table index is rejected. Prefix `0x07` is declarative
 //! `ref.func`. It is not copied. `table.init` and `elem.drop` reject it.
 //! An element-segment `ref.null` stays an unsupported constant expression.
+//! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
+//! non-null funcref global is rejected.
 //! In a function body, `table.get` and `table.set` move a funcref in the one
 //! table, `ref.null` pushes null, `ref.func` pushes a function index, and
 //! `ref.is_null` returns 1 for null. `call_ref` and `return_call_ref` call
@@ -150,6 +152,8 @@ pub(crate) enum GlobalInit {
     F64(u64),
     /// Immutable imported global, copied at instantiation.
     GlobalGet(u32),
+    /// `None` is `ref.null`. `Some` is an in-range `ref.func`.
+    FuncRef(Option<u32>),
 }
 
 #[derive(Clone, Debug)]
@@ -556,7 +560,9 @@ fn parse_globaltype(reader: &mut Reader<'_>) -> Result<GlobalType, Error> {
         Mutability::Var => true,
         Mutability::Const => false,
     };
-    if !ty.is_num() {
+    // Instantiation fills every global with `zero_of` before the initializer
+    // runs. A non-null funcref has no null zero, so it stays rejected.
+    if !ty.is_num() && !ty.is_nullable_funcref() {
         return Err(Error::unsupported("non-integer global"));
     }
     Ok(GlobalType { mutable, ty })
@@ -1038,6 +1044,20 @@ fn parse_global_init(
         }
         (0x43, ValType::F32) => GlobalInit::F32(reader.f32_bits()?),
         (0x44, ValType::F64) => GlobalInit::F64(reader.f64_bits()?),
+        (0xD0, ty) if ty.is_nullable_funcref() => {
+            let heap = reader.s33()?;
+            if heap != -16 {
+                return Err(Error::unsupported("constant expression"));
+            }
+            GlobalInit::FuncRef(None)
+        }
+        (0xD2, ty) if ty.is_nullable_funcref() => {
+            let index = reader.u32()?;
+            if to_index(index)? >= module.funcs.len() {
+                return Err(Error::invalid("function index"));
+            }
+            GlobalInit::FuncRef(Some(index))
+        }
         (0x23, _) => {
             let index = reader.u32()?;
             let global = module
@@ -1074,9 +1094,11 @@ fn parse_elem_offset(reader: &mut Reader<'_>, module: &Module) -> Result<ElemOff
     )? {
         GlobalInit::I32(value) => Ok(ElemOffset::I32(value)),
         GlobalInit::GlobalGet(index) => Ok(ElemOffset::Global(index)),
-        GlobalInit::Import | GlobalInit::I64(_) | GlobalInit::F32(_) | GlobalInit::F64(_) => {
-            Err(Error::broken("element offset"))
-        }
+        GlobalInit::Import
+        | GlobalInit::I64(_)
+        | GlobalInit::F32(_)
+        | GlobalInit::F64(_)
+        | GlobalInit::FuncRef(_) => Err(Error::broken("element offset")),
     }
 }
 

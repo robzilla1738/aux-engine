@@ -51,6 +51,17 @@ impl ValType {
     pub(crate) const fn is_num(self) -> bool {
         matches!(self, Self::I32 | Self::I64 | Self::F32 | Self::F64)
     }
+
+    /// `(ref null func)`. A non-null funcref is not defaultable.
+    pub(crate) const fn is_nullable_funcref(self) -> bool {
+        matches!(
+            self,
+            Self::Ref(RefType {
+                nullable: true,
+                heap: HeapType::Abstract(AbstractHeap::Func),
+            })
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

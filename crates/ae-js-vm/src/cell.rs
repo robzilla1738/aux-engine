@@ -48,6 +48,16 @@ pub(crate) const KIND_WEAK_BOX: u8 = 16;
 /// WeakSet exotic object (ECMA-262 §24.4). `primitive_id` is the ephemeron map id.
 /// The value cell is the member itself, so membership is not a strong edge.
 pub(crate) const KIND_WEAKSET: u8 = 17;
+/// `ArrayBuffer`. `primitive_id` is the external backing-store handle, or `0` when detached.
+/// `strict` means resizable. `number` is `maxByteLength` when resizable.
+pub(crate) const KIND_ARRAY_BUFFER: u8 = 18;
+/// Integer-indexed typed array. `primitive_id` is the element kind. `number` is
+/// `[[ByteOffset]]`. `length` is `[[ArrayLength]]`, or NaN when the length is `auto`.
+/// `target` is the viewed `ArrayBuffer`. Indexed elements are not strong slots.
+pub(crate) const KIND_TYPED_ARRAY: u8 = 19;
+/// `DataView`. `number` is `[[ByteOffset]]`. `length` is `[[ByteLength]]`, or NaN when `auto`.
+/// `target` is the viewed `ArrayBuffer`.
+pub(crate) const KIND_DATA_VIEW: u8 = 20;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

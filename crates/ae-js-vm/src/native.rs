@@ -1,4 +1,4 @@
-//! Core builtins (ECMA-262 §19–§22, §24.1 `Map`, §24.2 `Set`, §24.3 `WeakMap`, §24.4 `WeakSet`, §25.4 `JSON`, Annex B.2.1–B.2.2).
+//! Core builtins (ECMA-262 §19–§22, §23.2 typed arrays, §24.1 `Map`, §24.2 `Set`, §24.3 `WeakMap`, §24.4 `WeakSet`, §25.1 `ArrayBuffer`, §25.3 `DataView`, §25.4 `JSON`, Annex B.2.1–B.2.2).
 //!
 //! Native ids are stable: they are stored on function cells and restored with the heap.
 //! `0` is a bytecode function. Class `[[Call]]` for a base constructor is the one gap
@@ -94,6 +94,42 @@ pub(crate) const N_WEAKSET: u32 = 139;
 pub(crate) const N_WEAKSET_ADD: u32 = 140;
 pub(crate) const N_WEAKSET_DELETE: u32 = 141;
 pub(crate) const N_WEAKSET_HAS: u32 = 142;
+pub(crate) const N_ARRAY_BUFFER: u32 = 143;
+pub(crate) const N_ARRAY_BUFFER_IS_VIEW: u32 = 144;
+pub(crate) const N_AB_BYTE_LENGTH: u32 = 145;
+pub(crate) const N_AB_MAX_BYTE_LENGTH: u32 = 146;
+pub(crate) const N_AB_RESIZABLE: u32 = 147;
+pub(crate) const N_AB_DETACHED: u32 = 148;
+pub(crate) const N_AB_SLICE: u32 = 149;
+pub(crate) const N_AB_RESIZE: u32 = 150;
+pub(crate) const N_AB_TRANSFER: u32 = 151;
+pub(crate) const N_AB_TRANSFER_FIXED: u32 = 152;
+pub(crate) const N_TYPED_ARRAY: u32 = 153;
+pub(crate) const N_TA_BUFFER: u32 = 154;
+pub(crate) const N_TA_BYTE_LENGTH: u32 = 155;
+pub(crate) const N_TA_BYTE_OFFSET: u32 = 156;
+pub(crate) const N_TA_LENGTH: u32 = 157;
+pub(crate) const N_TA_AT: u32 = 158;
+pub(crate) const N_TA_SET: u32 = 159;
+pub(crate) const N_TA_SUBARRAY: u32 = 160;
+pub(crate) const N_TA_SLICE: u32 = 161;
+pub(crate) const N_TA_FILL: u32 = 162;
+pub(crate) const N_TA_JOIN: u32 = 163;
+pub(crate) const N_TA_REVERSE: u32 = 164;
+pub(crate) const N_TA_INDEX_OF: u32 = 165;
+pub(crate) const N_TA_INCLUDES: u32 = 166;
+pub(crate) const N_TA_FOR_EACH: u32 = 167;
+pub(crate) const N_TA_VALUES: u32 = 168;
+pub(crate) const N_DATA_VIEW: u32 = 169;
+pub(crate) const N_DV_BUFFER: u32 = 170;
+pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
+pub(crate) const N_DV_BYTE_OFFSET: u32 = 172;
+pub(crate) const N_DV_GET: u32 = 173;
+pub(crate) const N_DV_SET: u32 = 174;
+
+pub(crate) fn is_buffer_native(id: u32) -> bool {
+    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
+}
 
 /// Hidden array of canonical cells for symbol WeakMap keys.
 pub(crate) const WEAK_SYMBOL_KEYS: &str = "weak.symbol.keys";
@@ -200,6 +236,10 @@ pub(crate) struct Boot {
     pub set_proto: Root<JsCell>,
     pub weak_map_proto: Root<JsCell>,
     pub weak_set_proto: Root<JsCell>,
+    pub array_buffer_proto: Root<JsCell>,
+    pub data_view_proto: Root<JsCell>,
+    pub typed_array_proto: Root<JsCell>,
+    pub typed_protos: [Root<JsCell>; 11],
     pub symbol_keys: Root<JsCell>,
 }
 
@@ -961,6 +1001,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let weak_set_proto = ordinary(scope)?;
     set_proto(scope, weak_set_proto, object_proto)?;
     let weak_set_ctor = install_weak_set(scope, weak_set_proto, string_proto, function_proto)?;
+    let buffers = install_buffers(scope, object_proto, string_proto, function_proto)?;
     let symbol_keys = blank(scope, KIND_ARRAY)?;
 
     let global = ordinary(scope)?;
@@ -986,11 +1027,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Set", set_ctor),
         ("WeakMap", weak_map_ctor),
         ("WeakSet", weak_set_ctor),
+        ("ArrayBuffer", buffers.array_buffer_ctor),
+        ("DataView", buffers.data_view_ctor),
         ("Math", math),
         ("JSON", json),
     ];
     for (name, cell) in globals {
         def_gc(scope, global, name, *cell, true, false, true)?;
+    }
+    for (element, ctor) in crate::buffer::ELEMENTS.iter().zip(buffers.typed_ctors) {
+        def_gc(scope, global, element.name, ctor, true, false, true)?;
     }
     for method in [
         Method {
@@ -1113,6 +1159,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         set_proto: scope.root(set_prototype)?,
         weak_map_proto: scope.root(weak_map_proto)?,
         weak_set_proto: scope.root(weak_set_proto)?,
+        array_buffer_proto: scope.root(buffers.array_buffer_proto)?,
+        data_view_proto: scope.root(buffers.data_view_proto)?,
+        typed_array_proto: scope.root(buffers.typed_array_proto)?,
+        typed_protos: rooted_typed_protos(scope, buffers.typed_protos)?,
         symbol_keys: scope.root(symbol_keys)?,
     })
 }
@@ -1332,11 +1382,14 @@ pub(crate) fn call<'gc>(
         N_SYM_FOR => symbol_for(vm, arg(0)),
         N_SYM_KEY_FOR => symbol_key_for(vm, arg(0)),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
+        id if is_buffer_native(id) => {
+            vm.buffer_native(id, callee, this, args, new_target, construct)
+        }
         _ => Err(host(format!("unknown native {id}"))),
     }
 }
 
-fn apply_new_target<'gc>(
+pub(crate) fn apply_new_target<'gc>(
     vm: &mut Interp<'gc>,
     obj: Val<'gc>,
     new_target: Val<'gc>,
@@ -3431,6 +3484,393 @@ impl Json<'_> {
             }
         }
     }
+}
+
+struct BufferInstall<'gc> {
+    array_buffer_proto: Gc<'gc, JsCell>,
+    array_buffer_ctor: Gc<'gc, JsCell>,
+    data_view_proto: Gc<'gc, JsCell>,
+    data_view_ctor: Gc<'gc, JsCell>,
+    typed_array_proto: Gc<'gc, JsCell>,
+    typed_protos: [Gc<'gc, JsCell>; 11],
+    typed_ctors: [Gc<'gc, JsCell>; 11],
+}
+
+struct TypedKindTables<'gc> {
+    protos: [Gc<'gc, JsCell>; 11],
+    ctors: [Gc<'gc, JsCell>; 11],
+}
+
+fn rooted_typed_protos<'gc>(
+    scope: &mut GcScope<'gc>,
+    protos: [Gc<'gc, JsCell>; 11],
+) -> Result<[Root<JsCell>; 11], GcError> {
+    Ok([
+        scope.root(protos[0])?,
+        scope.root(protos[1])?,
+        scope.root(protos[2])?,
+        scope.root(protos[3])?,
+        scope.root(protos[4])?,
+        scope.root(protos[5])?,
+        scope.root(protos[6])?,
+        scope.root(protos[7])?,
+        scope.root(protos[8])?,
+        scope.root(protos[9])?,
+        scope.root(protos[10])?,
+    ])
+}
+
+/// Spec: ECMA-262 §23.2, §25.1, and §25.3.
+/// `map`, `filter`, `reduce`, `sort`, `find`, `keys`, `entries`, `from`, and `of` are absent.
+/// `@@species` is absent. `SharedArrayBuffer` and `Atomics` are not installed.
+fn install_buffers<'gc>(
+    scope: &mut GcScope<'gc>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<BufferInstall<'gc>, GcError> {
+    let array_buffer_proto = ordinary(scope)?;
+    set_proto(scope, array_buffer_proto, object_proto)?;
+    let array_buffer_ctor = ctor(
+        scope,
+        "ArrayBuffer",
+        1,
+        N_ARRAY_BUFFER,
+        function_proto,
+        array_buffer_proto,
+    )?;
+    let is_view = make_fn(
+        scope,
+        "isView",
+        1,
+        N_ARRAY_BUFFER_IS_VIEW,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        array_buffer_ctor,
+        "isView",
+        is_view,
+        true,
+        false,
+        true,
+    )?;
+    install(
+        scope,
+        array_buffer_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "slice",
+                id: N_AB_SLICE,
+                length: 2,
+            },
+            Method {
+                name: "resize",
+                id: N_AB_RESIZE,
+                length: 1,
+            },
+            Method {
+                name: "transfer",
+                id: N_AB_TRANSFER,
+                length: 0,
+            },
+            Method {
+                name: "transferToFixedLength",
+                id: N_AB_TRANSFER_FIXED,
+                length: 0,
+            },
+        ],
+    )?;
+    def_accessor(
+        scope,
+        array_buffer_proto,
+        "byteLength",
+        N_AB_BYTE_LENGTH,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        array_buffer_proto,
+        "maxByteLength",
+        N_AB_MAX_BYTE_LENGTH,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        array_buffer_proto,
+        "resizable",
+        N_AB_RESIZABLE,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        array_buffer_proto,
+        "detached",
+        N_AB_DETACHED,
+        function_proto,
+    )?;
+    def_brand(scope, array_buffer_proto, string_proto, "ArrayBuffer")?;
+
+    let typed_array_proto = ordinary(scope)?;
+    set_proto(scope, typed_array_proto, object_proto)?;
+    install(
+        scope,
+        typed_array_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "at",
+                id: N_TA_AT,
+                length: 1,
+            },
+            Method {
+                name: "set",
+                id: N_TA_SET,
+                length: 1,
+            },
+            Method {
+                name: "subarray",
+                id: N_TA_SUBARRAY,
+                length: 2,
+            },
+            Method {
+                name: "slice",
+                id: N_TA_SLICE,
+                length: 2,
+            },
+            Method {
+                name: "fill",
+                id: N_TA_FILL,
+                length: 1,
+            },
+            Method {
+                name: "join",
+                id: N_TA_JOIN,
+                length: 1,
+            },
+            Method {
+                name: "reverse",
+                id: N_TA_REVERSE,
+                length: 0,
+            },
+            Method {
+                name: "indexOf",
+                id: N_TA_INDEX_OF,
+                length: 1,
+            },
+            Method {
+                name: "includes",
+                id: N_TA_INCLUDES,
+                length: 1,
+            },
+            Method {
+                name: "forEach",
+                id: N_TA_FOR_EACH,
+                length: 1,
+            },
+        ],
+    )?;
+    let values = make_fn(scope, "values", 0, N_TA_VALUES, function_proto, false)?;
+    def_gc(
+        scope,
+        typed_array_proto,
+        "values",
+        values,
+        true,
+        false,
+        true,
+    )?;
+    def_sym(scope, typed_array_proto, SYM_ITERATOR, values)?;
+    def_accessor(
+        scope,
+        typed_array_proto,
+        "buffer",
+        N_TA_BUFFER,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        typed_array_proto,
+        "byteLength",
+        N_TA_BYTE_LENGTH,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        typed_array_proto,
+        "byteOffset",
+        N_TA_BYTE_OFFSET,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        typed_array_proto,
+        "length",
+        N_TA_LENGTH,
+        function_proto,
+    )?;
+    let kinds = install_typed_kinds(scope, typed_array_proto, string_proto, function_proto)?;
+
+    let data_view_proto = ordinary(scope)?;
+    set_proto(scope, data_view_proto, object_proto)?;
+    let data_view_ctor = ctor(
+        scope,
+        "DataView",
+        1,
+        N_DATA_VIEW,
+        function_proto,
+        data_view_proto,
+    )?;
+    install_data_view_ops(scope, data_view_proto, function_proto)?;
+    def_accessor(
+        scope,
+        data_view_proto,
+        "buffer",
+        N_DV_BUFFER,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        data_view_proto,
+        "byteLength",
+        N_DV_BYTE_LENGTH,
+        function_proto,
+    )?;
+    def_accessor(
+        scope,
+        data_view_proto,
+        "byteOffset",
+        N_DV_BYTE_OFFSET,
+        function_proto,
+    )?;
+    def_brand(scope, data_view_proto, string_proto, "DataView")?;
+
+    Ok(BufferInstall {
+        array_buffer_proto,
+        array_buffer_ctor,
+        data_view_proto,
+        data_view_ctor,
+        typed_array_proto,
+        typed_protos: kinds.protos,
+        typed_ctors: kinds.ctors,
+    })
+}
+
+fn install_typed_kinds<'gc>(
+    scope: &mut GcScope<'gc>,
+    typed_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<TypedKindTables<'gc>, GcError> {
+    let mut protos: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
+    let mut ctors: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
+    for element in crate::buffer::ELEMENTS {
+        let proto = ordinary(scope)?;
+        set_proto(scope, proto, typed_proto)?;
+        let ctor = ctor(scope, element.name, 3, N_TYPED_ARRAY, function_proto, proto)?;
+        mutate(scope, ctor, |cell, _| cell.primitive_id = element.kind)?;
+        let bits = value::float_bits(f64::from(element.size));
+        def_num(scope, ctor, "BYTES_PER_ELEMENT", bits, false, false, false)?;
+        def_num(scope, proto, "BYTES_PER_ELEMENT", bits, false, false, false)?;
+        def_brand(scope, proto, string_proto, element.name)?;
+        let index = element.kind as usize;
+        let proto_slot = protos.get_mut(index).ok_or(GcError::InvalidConfiguration(
+            "typed array element kind is outside 0..11",
+        ))?;
+        *proto_slot = Some(proto);
+        let ctor_slot = ctors.get_mut(index).ok_or(GcError::InvalidConfiguration(
+            "typed array element kind is outside 0..11",
+        ))?;
+        *ctor_slot = Some(ctor);
+    }
+    Ok(TypedKindTables {
+        protos: filled_table(protos, "each element kind has a prototype")?,
+        ctors: filled_table(ctors, "each element kind has a constructor")?,
+    })
+}
+
+fn filled_table<T, const N: usize>(
+    slots: [Option<T>; N],
+    message: &'static str,
+) -> Result<[T; N], GcError> {
+    let filled = slots
+        .into_iter()
+        .collect::<Option<Vec<T>>>()
+        .ok_or(GcError::InvalidConfiguration(message))?;
+    filled
+        .try_into()
+        .map_err(|_| GcError::InvalidConfiguration(message))
+}
+
+fn install_data_view_ops<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    const OPS: &[(&str, u32)] = &[
+        ("Int8", crate::buffer::EL_INT8),
+        ("Uint8", crate::buffer::EL_UINT8),
+        ("Int16", crate::buffer::EL_INT16),
+        ("Uint16", crate::buffer::EL_UINT16),
+        ("Int32", crate::buffer::EL_INT32),
+        ("Uint32", crate::buffer::EL_UINT32),
+        ("Float32", crate::buffer::EL_FLOAT32),
+        ("Float64", crate::buffer::EL_FLOAT64),
+        ("BigInt64", crate::buffer::EL_BIGINT64),
+        ("BigUint64", crate::buffer::EL_BIGUINT64),
+    ];
+    for (name, kind) in OPS {
+        let get_name = format!("get{name}");
+        let set_name = format!("set{name}");
+        let getter = make_fn(scope, &get_name, 1, N_DV_GET, function_proto, false)?;
+        mutate(scope, getter, |cell, _| cell.primitive_id = *kind)?;
+        def_gc(scope, proto, &get_name, getter, true, false, true)?;
+        let setter = make_fn(scope, &set_name, 2, N_DV_SET, function_proto, false)?;
+        mutate(scope, setter, |cell, _| cell.primitive_id = *kind)?;
+        def_gc(scope, proto, &set_name, setter, true, false, true)?;
+    }
+    Ok(())
+}
+
+fn def_accessor<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: &str,
+    id: u32,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    let getter = make_fn(scope, &format!("get {key}"), 0, id, function_proto, false)?;
+    def_getter(scope, obj, key, getter)
+}
+
+fn def_brand<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    name: &str,
+) -> Result<(), GcError> {
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        name.clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )
 }
 
 /// Spec: ECMA-262 §24.4.2 and §24.4.3. No `size`, `clear`, `forEach`, or `@@iterator`.

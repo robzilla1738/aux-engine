@@ -381,6 +381,66 @@ impl GcHeap {
         self.external.remove(handle, tag).map_err(GcError::External)
     }
 
+    /// Live cells whose registered type is `T`.
+    #[must_use]
+    pub fn cells_of<T: 'static>(&self) -> Vec<CompressedPtr> {
+        self.trusted
+            .cells_iter()
+            .filter(|record| self.trusted.verify_live::<T>(record.ptr).is_ok())
+            .map(|record| record.ptr)
+            .collect()
+    }
+
+    /// Reads a live cell by its compressed address.
+    ///
+    /// # Errors
+    /// Returns [`GcError::InvalidPointer`] or [`GcError::TypeMismatch`] when `ptr` is not a live `T`.
+    pub fn read_cell<T: 'static>(&self, ptr: CompressedPtr) -> Result<&T, GcError> {
+        let verified = self.trusted.verify_live::<T>(ptr)?;
+        self.cage.cell_ref(&verified).map_err(GcError::Cage)
+    }
+
+    /// Mutates a live cell inside the same SATB and generational barrier as [`GcScope::mutate_cell`].
+    ///
+    /// # Errors
+    /// Returns [`GcError::InvalidPointer`] or [`GcError::TypeMismatch`] when `ptr` is not a live `T`.
+    pub fn write_cell<T: 'static, R>(
+        &mut self,
+        ptr: CompressedPtr,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Result<R, GcError> {
+        let pause_guard = self.satb.pause_guard();
+        for old in self.trace_children(ptr) {
+            self.record_satb_pre_write(old);
+        }
+        let verified = self.trusted.verify_live::<T>(ptr)?;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let cell = match self.cage.cell_mut(&verified).map_err(GcError::Cage) {
+                Ok(cell) => cell,
+                Err(err) => return Err(err),
+            };
+            Ok::<R, GcError>(f(cell))
+        }));
+        self.sync_dom_slot_ownership(ptr);
+        for new_edge in self.trace_children(ptr) {
+            self.record_generational_post_write(ptr, new_edge);
+        }
+        drop(pause_guard);
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => resume_unwind(payload),
+        }
+    }
+
+    /// Drains finalization records for one registry. Other registries stay queued.
+    #[must_use]
+    pub fn drain_finalization_registry(
+        &mut self,
+        registry: FinalizationRegistryId,
+    ) -> Vec<FinalizationRecord> {
+        self.finalization.drain_registry(registry)
+    }
+
     /// Registers a strong named root suitable for snapshotting Realm/bootstrap objects.
     ///
     /// The name itself owns an independent root slot, so the target remains live even if the
@@ -2981,6 +3041,63 @@ impl<'gc> GcScope<'gc> {
         self.heap
             .finalization
             .unregister(registry, unregister_token)
+    }
+
+    /// Inserts an out-of-cage resource. See [`GcHeap::insert_external`].
+    ///
+    /// # Errors
+    /// Returns [`GcError::External`] when table capacity is exhausted.
+    pub fn insert_external<T: Send + 'static>(
+        &mut self,
+        tag: ExternalTypeTag,
+        value: T,
+    ) -> Result<ExternalHandle, GcError> {
+        self.heap.insert_external(tag, value)
+    }
+
+    /// Resolves an external handle. See [`GcHeap::external`].
+    ///
+    /// # Errors
+    /// Returns [`GcError::External`] for stale, forged, or type-confused handles.
+    pub fn external<T: 'static>(
+        &self,
+        handle: ExternalHandle,
+        tag: ExternalTypeTag,
+    ) -> Result<&T, GcError> {
+        self.heap.external(handle, tag)
+    }
+
+    /// Resolves an external handle mutably. See [`GcHeap::external_mut`].
+    ///
+    /// # Errors
+    /// Returns [`GcError::External`] for stale, forged, or type-confused handles.
+    pub fn external_mut<T: 'static>(
+        &mut self,
+        handle: ExternalHandle,
+        tag: ExternalTypeTag,
+    ) -> Result<&mut T, GcError> {
+        self.heap.external_mut(handle, tag)
+    }
+
+    /// Removes an external resource. See [`GcHeap::remove_external`].
+    ///
+    /// # Errors
+    /// Returns [`GcError::External`] if the handle or type is invalid.
+    pub fn remove_external<T: Send + 'static>(
+        &mut self,
+        handle: ExternalHandle,
+        tag: ExternalTypeTag,
+    ) -> Result<T, GcError> {
+        self.heap.remove_external(handle, tag)
+    }
+
+    /// Mints a handle only after Trusted Space has validated `ptr` as a live `T`.
+    ///
+    /// # Errors
+    /// Returns [`GcError::InvalidPointer`] or [`GcError::TypeMismatch`] for a stale or forged address.
+    pub fn handle_from_live<T: 'static>(&self, ptr: CompressedPtr) -> Result<Gc<'gc, T>, GcError> {
+        let _verified = self.heap.trusted.verify_live::<T>(ptr)?;
+        Ok(Gc::from_compressed_verified(ptr))
     }
 }
 

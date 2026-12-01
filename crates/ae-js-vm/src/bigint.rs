@@ -59,6 +59,31 @@ impl BigInt {
         }
     }
 
+    /// Unsigned 64-bit residue, including `2^63`.
+    #[must_use]
+    pub(crate) fn from_u64(value: u64) -> Self {
+        if value == 0 {
+            Self::zero()
+        } else {
+            Self::from_mag(false, vec![value])
+        }
+    }
+
+    /// Two's-complement `i64`. `i64::MIN` is `-(2^63)`.
+    #[must_use]
+    pub(crate) fn from_i64(value: i64) -> Self {
+        if value < 0 {
+            let magnitude = if value == i64::MIN {
+                1_u64 << 63
+            } else {
+                value.unsigned_abs()
+            };
+            Self::from_mag(true, vec![magnitude])
+        } else {
+            Self::from_u64(u64::try_from(value).unwrap_or(0))
+        }
+    }
+
     #[must_use]
     pub(crate) fn is_zero(&self) -> bool {
         self.mag.is_empty()

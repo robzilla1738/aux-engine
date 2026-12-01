@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::cell::{JsCell, Key, Slot};
 use crate::value;
-use ae_gc::{GcBarrierToken, GcError, GcScope};
+use ae_gc::{Gc, GcBarrierToken, GcError, GcScope};
 use ae_js_bytecode::{Constant, Op, Program};
 
 use super::{
@@ -89,6 +89,20 @@ pub(crate) fn slice_units(units: &[u16], start: usize, end: usize) -> String {
     match units.get(start..end) {
         Some(slice) => String::from_utf16_lossy(slice),
         None => String::new(),
+    }
+}
+
+/// `CanonicalNumericIndexString` (ECMA-262 §7.1.23), using this VM's number spelling.
+/// `"-0"` is the one string whose display is `"0"`.
+pub(crate) fn canonical_numeric_index(text: &str) -> Option<f64> {
+    if text == "-0" {
+        return Some(-0.0);
+    }
+    let number = numeric_text(text);
+    if value::display_number(number) == text {
+        Some(number)
+    } else {
+        None
     }
 }
 
@@ -182,6 +196,7 @@ impl<'gc> Interp<'gc> {
         bigints: Vec<crate::bigint::BigInt>,
         regexp_statics: [String; 9],
         prng: u64,
+        buffer_registry: ae_gc::FinalizationRegistryId,
     ) -> Result<Self, VmError> {
         let global = scope
             .handle_from_named_root::<JsCell>("global")
@@ -249,6 +264,31 @@ impl<'gc> Interp<'gc> {
         let weak_set_proto = scope
             .handle_from_named_root::<JsCell>("weak.set.proto")
             .map_err(host_gc)?;
+        let array_buffer_proto = scope
+            .handle_from_named_root::<JsCell>("array.buffer.proto")
+            .map_err(host_gc)?;
+        let data_view_proto = scope
+            .handle_from_named_root::<JsCell>("data.view.proto")
+            .map_err(host_gc)?;
+        let mut typed_slots: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
+        for element in crate::buffer::ELEMENTS {
+            let proto = scope
+                .handle_from_named_root::<JsCell>(element.proto_root)
+                .map_err(host_gc)?;
+            let index = element.kind as usize;
+            let slot = typed_slots
+                .get_mut(index)
+                .ok_or_else(|| VmError::Host("bad typed array kind".to_owned()))?;
+            *slot = Some(proto);
+        }
+        let typed_protos = typed_slots
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                VmError::Host("typed prototype root missing after install".to_owned())
+            })?;
+        let typed_protos = <[_; 11]>::try_from(typed_protos)
+            .map_err(|_| VmError::Host("typed prototype root missing after install".to_owned()))?;
         Ok(Self {
             scope,
             program,
@@ -279,6 +319,10 @@ impl<'gc> Interp<'gc> {
             set_proto,
             weak_map_proto,
             weak_set_proto,
+            array_buffer_proto,
+            data_view_proto,
+            typed_protos,
+            buffer_registry,
             frames: Vec::new(),
             envs: Vec::new(),
             arg_stack: Vec::new(),

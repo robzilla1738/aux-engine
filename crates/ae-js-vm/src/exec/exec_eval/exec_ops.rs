@@ -18,9 +18,10 @@ use ae_regex::RegExp;
 use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY,
-    ITER_SET_VALUE, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION,
-    KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_WEAK_BOX,
-    KIND_WEAKMAP, KIND_WEAKSET, Key, MapEntry, Prop, Slot,
+    ITER_SET_VALUE, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ARRAY_BUFFER, KIND_DATA_VIEW,
+    KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_REGEXP, KIND_SET,
+    KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, Key, MapEntry, Prop,
+    Slot,
 };
 use crate::native::{
     self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES, WEAK_SYMBOL_KEYS,
@@ -267,6 +268,14 @@ impl<'gc> Interp<'gc> {
             return Ok(true);
         };
         let kind = self.kind(cell)?;
+        if kind == KIND_TYPED_ARRAY
+            && let Some(index) = self.typed_numeric_index(&key)
+        {
+            if self.typed_array_has_index(cell, index)? {
+                return self.reject_delete(strict);
+            }
+            return Ok(true);
+        }
         if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(&key) {
             return self.reject_delete(strict);
         }
@@ -322,6 +331,9 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn length_of(&mut self, obj: Val<'gc>) -> Result<f64, Fail<'gc>> {
         if let Some(cell) = obj.cell {
             let kind = self.kind(cell)?;
+            if kind == KIND_TYPED_ARRAY {
+                return self.typed_array_length_value(cell);
+            }
             if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
                 return Ok(self.scope.get(cell).map_err(fail_gc)?.length);
             }
@@ -414,6 +426,12 @@ impl<'gc> Interp<'gc> {
         let has_writable = self.own_has(desc, &PKey::Str("writable".to_owned()))?;
         if (has_get || has_set) && (has_value || has_writable) {
             return Err(self.type_error("Invalid property descriptor"));
+        }
+        if self.kind(cell)? == KIND_TYPED_ARRAY
+            && let Some(index) = self.typed_numeric_index(&key)
+        {
+            self.define_typed_index(cell, index, desc)?;
+            return Ok(obj);
         }
         let enumerable = self.desc_bool(desc, "enumerable", false)?;
         let configurable = self.desc_bool(desc, "configurable", false)?;
@@ -529,6 +547,8 @@ impl<'gc> Interp<'gc> {
             KIND_SET => "Set",
             KIND_WEAKMAP => "WeakMap",
             KIND_WEAKSET => "WeakSet",
+            KIND_ARRAY_BUFFER => "ArrayBuffer",
+            KIND_DATA_VIEW => "DataView",
             _ => "Object",
         }
         .to_owned())
@@ -2359,6 +2379,11 @@ impl<'gc> Interp<'gc> {
         receiver: Val<'gc>,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let kind = self.kind(cell)?;
+        if kind == KIND_TYPED_ARRAY
+            && let Some(index) = self.typed_numeric_index(key)
+        {
+            return Ok(Some(self.typed_array_get(cell, index)?));
+        }
         if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
             return Ok(Some(Val::number(
                 self.scope.get(cell).map_err(fail_gc)?.length,
@@ -2465,6 +2490,12 @@ impl<'gc> Interp<'gc> {
         strict: bool,
     ) -> Result<bool, Fail<'gc>> {
         let kind = self.kind(cell)?;
+        if kind == KIND_TYPED_ARRAY
+            && let Some(index) = self.typed_numeric_index(key)
+        {
+            self.typed_array_set(cell, index, value)?;
+            return Ok(true);
+        }
         if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
             self.assign_length(cell, value)?;
             return Ok(true);
@@ -2574,7 +2605,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn walk_has(
-        &self,
+        &mut self,
         mut current: Option<Gc<'gc, JsCell>>,
         key: &PKey,
     ) -> Result<bool, Fail<'gc>> {
@@ -2585,6 +2616,9 @@ impl<'gc> Interp<'gc> {
                 return Ok(false);
             }
             seen.push(raw);
+            if self.kind(cell)? == KIND_TYPED_ARRAY && self.typed_numeric_index(key).is_some() {
+                return self.cell_has(cell, key);
+            }
             if self.cell_has(cell, key)? {
                 return Ok(true);
             }
@@ -2593,15 +2627,20 @@ impl<'gc> Interp<'gc> {
         Ok(false)
     }
 
-    fn own_has(&self, obj: Val<'gc>, key: &PKey) -> Result<bool, Fail<'gc>> {
+    pub(super) fn own_has(&mut self, obj: Val<'gc>, key: &PKey) -> Result<bool, Fail<'gc>> {
         let Some(cell) = obj.cell else {
             return Ok(false);
         };
         self.cell_has(cell, key)
     }
 
-    fn cell_has(&self, cell: Gc<'gc, JsCell>, key: &PKey) -> Result<bool, Fail<'gc>> {
+    fn cell_has(&mut self, cell: Gc<'gc, JsCell>, key: &PKey) -> Result<bool, Fail<'gc>> {
         let kind = self.kind(cell)?;
+        if kind == KIND_TYPED_ARRAY
+            && let Some(index) = self.typed_numeric_index(key)
+        {
+            return self.typed_array_has_index(cell, index);
+        }
         if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
             return Ok(true);
         }
@@ -2763,12 +2802,18 @@ impl<'gc> Interp<'gc> {
     }
 
     fn string_keys(
-        &self,
+        &mut self,
         cell: Gc<'gc, JsCell>,
         enumerable_only: bool,
     ) -> Result<Vec<String>, Fail<'gc>> {
         let kind = self.kind(cell)?;
         let mut keys = Vec::new();
+        if kind == KIND_TYPED_ARRAY {
+            let count = self.typed_array_key_count(cell)?;
+            for index in 0..count {
+                keys.push(index.to_string());
+            }
+        }
         if kind == KIND_STRING {
             let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
             let units = utf16_units(&text);

@@ -254,6 +254,11 @@ pub(crate) enum Op {
     /// A null branches to the label. The reference is consumed and is not a
     /// branch value. A non-null funcref is pushed again and execution continues.
     BrOnNull(u32),
+    /// `br_on_non_null`. Pops a funcref.
+    ///
+    /// A non-null funcref is passed to the label as its last branch value.
+    /// A null is consumed and execution continues.
+    BrOnNonNull(u32),
     BrTable {
         start: u32,
         len: u32,

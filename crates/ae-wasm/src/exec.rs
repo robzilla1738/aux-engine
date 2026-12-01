@@ -30,6 +30,8 @@
 //! `ref.as_non_null` pushes the same funcref. A null traps and pushes nothing.
 //! `br_on_null` branches when that funcref is null and keeps the values under
 //! it. A non-null funcref stays on the stack and the following instruction runs.
+//! `br_on_non_null` does the opposite: a non-null funcref is the label's last
+//! branch value, and a null falls through.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a
@@ -627,6 +629,12 @@ impl Instance {
                 None => jump(label, stack, ctrls, pc)?,
                 Some(index) => stack.push(Value::FuncRef(Some(index))),
             },
+            Op::BrOnNonNull(label) => {
+                if let Some(index) = pop_funcref(stack)? {
+                    stack.push(Value::FuncRef(Some(index)));
+                    jump(label, stack, ctrls, pc)?;
+                }
+            }
             Op::BrTable {
                 start,
                 len,

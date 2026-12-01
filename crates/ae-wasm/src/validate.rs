@@ -615,6 +615,7 @@ impl Checker<'_> {
             0xD2 => self.ref_func(reader),
             0xD4 => self.ref_as_non_null(),
             0xD5 => self.br_on_null(reader),
+            0xD6 => self.br_on_non_null(reader),
             0xFC => self.trunc_sat(reader),
             byte if unsupported_opcode(byte) => Err(Error::unsupported("instruction")),
             _ => Err(Error::malformed(offset, "opcode")),
@@ -628,7 +629,7 @@ impl Checker<'_> {
             let index = u32::try_from(value).map_err(|_| Error::malformed(offset, "block type"))?;
             let func = func_type(self.types, index)?;
             for ty in func.params.iter().chain(func.results.iter()) {
-                require_num(*ty)?;
+                stk_of(*ty)?;
             }
             return Ok((func.params.clone(), func.results.clone()));
         }
@@ -1398,6 +1399,25 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    /// `br_on_non_null`. Pops a nullable funcref, then checks the label.
+    ///
+    /// The label type must end in a non-null funcref. That reference is the
+    /// last branch value. A null leaves the values under it and continues.
+    /// Both paths stay reachable. The block type may carry a funcref; a
+    /// function signature, local, and global still may not.
+    fn br_on_non_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let label = reader.u32()?;
+        self.pop_expect(nullable_funcref())?;
+        let mut types = self.label_types(label)?;
+        if types.pop() != Some(nonnull_funcref()) {
+            return Err(Error::invalid("type mismatch"));
+        }
+        self.pop_types(&types)?;
+        self.push_types(&types)?;
+        self.ops.push(Op::BrOnNonNull(label));
+        Ok(false)
+    }
+
     /// `ref.func`. The index must be inside the function section.
     ///
     /// The result is a nullable funcref. This is a function-body instruction.
@@ -1636,5 +1656,5 @@ fn mem_op(opcode: u8) -> Option<MemOp> {
 }
 
 fn unsupported_opcode(opcode: u8) -> bool {
-    matches!(opcode, 0x08 | 0x0A | 0x1F | 0xD3 | 0xD6 | 0xFB | 0xFD)
+    matches!(opcode, 0x08 | 0x0A | 0x1F | 0xD3 | 0xFB | 0xFD)
 }

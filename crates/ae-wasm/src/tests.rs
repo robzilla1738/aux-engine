@@ -2323,11 +2323,129 @@ fn br_on_null_branches_only_when_null() -> Result<(), Error> {
             detail: "type mismatch"
         })
     ));
-    let on_non_null = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD6])?;
+    let ref_eq = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD3])?;
     assert!(matches!(
-        Module::parse(&on_non_null),
+        Module::parse(&ref_eq),
         Err(Error::Unsupported {
             detail: "instruction"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn br_on_non_null_passes_the_funcref_to_the_label() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x64, 0x70, 0x60, 0, 2, 0x7f, 0x64, 0x70, 0x60, 1,
+                0x64, 0x70, 1, 0x7f,
+            ],
+        )?,
+        func_section(&[0, 0, 0, 0, 0, 0])?,
+        exports(&[
+            ("live", 0, 1),
+            ("null", 0, 2),
+            ("both", 0, 3),
+            ("kept", 0, 4),
+            ("restart", 0, 5),
+        ])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[
+                0x00, 0x02, 0x01, 0xD2, 0x00, 0xD6, 0x00, 0x41, 0x03, 0x0f, 0x0b, 0x14, 0x00, 0x0b,
+            ],
+            &[
+                0x00, 0x02, 0x01, 0xD0, 0x70, 0xD6, 0x00, 0x41, 0x03, 0x0f, 0x0b, 0x14, 0x00, 0x0b,
+            ],
+            &[
+                0x00, 0x02, 0x02, 0x41, 0x04, 0xD2, 0x00, 0xD6, 0x00, 0x1A, 0x41, 0x01, 0xD2, 0x00,
+                0xD4, 0x0b, 0x14, 0x00, 0x6A, 0x0b,
+            ],
+            &[
+                0x00, 0x02, 0x02, 0x41, 0x04, 0xD0, 0x70, 0xD6, 0x00, 0x1A, 0x41, 0x02, 0x0f, 0x0b,
+                0x14, 0x00, 0x6A, 0x0b,
+            ],
+            &[
+                0x01, 0x01, 0x7f, 0xD2, 0x00, 0xD4, 0x03, 0x03, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x22,
+                0x00, 0x41, 0x01, 0x4a, 0x04, 0x40, 0x41, 0x06, 0x0f, 0x0b, 0xD6, 0x00, 0x41, 0x09,
+                0x0f, 0x0b, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("live", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("null", &[])?)?, 3);
+    assert_eq!(only_i32(instance.invoke("both", &[])?)?, 11);
+    assert_eq!(only_i32(instance.invoke("kept", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("restart", &[])?)?, 6);
+
+    let not_ref = single(
+        &[2, 0x60, 0, 0, 0x60, 0, 1, 0x64, 0x70],
+        "run",
+        &[0x00, 0x02, 0x01, 0x41, 0x00, 0xD6, 0x00],
+    )?;
+    assert!(matches!(
+        Module::parse(&not_ref),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let bare = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[0x00, 0x02, 0x7f, 0xD0, 0x70, 0xD6, 0x00],
+    )?;
+    assert!(matches!(
+        Module::parse(&bare),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let nullable = single(
+        &[2, 0x60, 0, 0, 0x60, 0, 1, 0x70],
+        "run",
+        &[0x00, 0x02, 0x01, 0xD0, 0x70, 0xD6, 0x00],
+    )?;
+    assert!(matches!(
+        Module::parse(&nullable),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let unknown = single(
+        &[2, 0x60, 0, 0, 0x60, 0, 1, 0x64, 0x70],
+        "run",
+        &[0x00, 0x02, 0x01, 0xD0, 0x70, 0xD6, 0x02],
+    )?;
+    assert!(matches!(
+        Module::parse(&unknown),
+        Err(Error::Invalid {
+            detail: "unknown label"
+        })
+    ));
+    let externref = single(
+        &[2, 0x60, 0, 0, 0x60, 0, 1, 0x6f],
+        "run",
+        &[0x00, 0x02, 0x01, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "non-integer value"
+        })
+    ));
+    let signature = module_bytes(&[
+        section(1, &[1, 0x60, 1, 0x64, 0x70, 1, 0x7f])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x41, 0x01, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&signature),
+        Err(Error::Unsupported {
+            detail: "non-integer function"
         })
     ));
     Ok(())

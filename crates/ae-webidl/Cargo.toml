@@ -1,0 +1,13 @@
+[package]
+name = "ae-webidl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ae-specgen = { workspace = true }
+
+[lints]
+workspace = true

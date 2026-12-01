@@ -18,6 +18,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-dom"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-gc",
+ "ae-html",
+ "ae-webidl",
+]
+
+[[package]]
 name = "ae-encoding"
 version = "0.1.0"
 dependencies = [
@@ -159,6 +169,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-runtime"
+version = "0.1.0"
+dependencies = [
+ "ae-gc",
+ "ae-js-vm",
+]
+
+[[package]]
 name = "ae-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -211,6 +229,13 @@ dependencies = [
  "ae-base",
  "idna",
  "psl",
+]
+
+[[package]]
+name = "ae-webidl"
+version = "0.1.0"
+dependencies = [
+ "ae-specgen",
 ]
 
 [[package]]

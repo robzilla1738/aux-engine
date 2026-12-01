@@ -652,4 +652,39 @@ mod tests {
         )?;
         Ok(())
     }
+
+    #[test]
+    fn array_flat_and_flat_map() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §23.1.3.13 `flat` and §23.1.3.14 `flatMap`.
+        for source in [
+            "[1, [2, [3]]].flat().length === 3 && [1, [2, [3]]].flat()[0] === 1 && [1, [2, [3]]].flat()[1] === 2 && [1, [2, [3]]].flat()[2][0] === 3",
+            "[1, [2, [3, [4]]]].flat(2).length === 4 && [1, [2, [3, [4]]]].flat(2)[2] === 3 && [1, [2, [3, [4]]]].flat(2)[3][0] === 4",
+            "[1, [2, [3, [4]]]].flat(Infinity).join(',') === '1,2,3,4'",
+            "var hole = [1, 2, 3]; delete hole[1]; hole.flat().join(',') === '1,3' && hole.flat(0).join(',') === '1,3'",
+            "[1, [2]].flat(0).length === 2 && Array.isArray([1, [2]].flat(0)[1]) && [1, [2]].flat(0)[1][0] === 2",
+            "[1, [2]].flat(-1)[1][0] === 2 && [1, [2]].flat(NaN)[1][0] === 2 && [1, [2]].flat(1.9).join(',') === '1,2'",
+            "[].flat().length === 0",
+            "var box = {id: 1}; [box, [box]].flat()[0] === box && [box, [box]].flat()[1] === box",
+            "[1, 2].flatMap(function(v, i, a) { return [v, i, a.length]; }).join(',') === '1,0,2,2,1,2'",
+            "[1].flatMap(function(v) { return [this.tag, v]; }, {tag: 7}).join(',') === '7,1'",
+            "[1, 2].flatMap(function(v) { return [[v]]; }).length === 2 && [1, 2].flatMap(function(v) { return [[v]]; })[1][0] === 2",
+            "Array.prototype.flat.call({0: [1, 2], 1: 3, length: 2}).join(',') === '1,2,3'",
+            "var cycle = [1]; cycle.push(cycle); var once = cycle.flat(); once.length === 3 && once[0] === 1 && once[1] === 1 && once[2] === cycle",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_throws(&mut realm, "[].flatMap(1)", "TypeError")?;
+        assert_throws(
+            &mut realm,
+            "Array.prototype.flat.call(undefined)",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "var loop = [1]; loop.push(loop); loop.flat(Infinity)",
+            "RangeError",
+        )?;
+        Ok(())
+    }
 }

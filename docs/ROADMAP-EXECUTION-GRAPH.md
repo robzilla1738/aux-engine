@@ -293,7 +293,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium confidence (fragmentation + grid/table/anchor interactions).
 
 ### N12 — M5 Strict Site Isolation, OOPIFs, Partitions & Un-Nerfed WebExtensions
-- **State**: `active` (Wave 3 on `lane/n12-isolation`, based on `c325fe6`)
+- **State**: `verified` (checkpoint merged from `lane/n12-isolation` @ `7eca47f`. Site-per-process, out-of-process frames, partitioned cookies and caches, MV3 rules, blocking webRequest, an isolated extension host, and the native-messaging codec are in. Seatbelt stays deny-by-default and ae-sandbox stays at 10 unsafe blocks. Linux namespaces, seccomp, Landlock, extension packaging, and the rest of chrome.* are still absent.)
 - **Requirements covered**: §4 (site-per-process, origin isolation, OOPIF hit-test/focus/scroll/selection/print, full macOS Seatbelt & Linux namespaces/seccomp/Landlock enforcement), §8 (decoupled `StoragePartition`, traversable OOPIF session history), §17 (`ae-extensions`: MV3 + un-nerfed MV2 blocking `webRequest` + Native Messaging + isolated extension host)
 - **Implementation prerequisites**: `N02` (`ae-net`), `N09` (`ae-runtime`/`ae-dom`), `N10` (`ae-compositor`)
 - **Scope**: Full `crates/ae-kernel`, `crates/ae-sandbox`, `crates/ae-renderer`, `crates/ae-extensions`.

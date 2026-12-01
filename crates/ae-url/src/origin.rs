@@ -134,6 +134,18 @@ impl Origin {
             }
         }
     }
+
+    /// Stable process-isolation token.
+    ///
+    /// Tuple origins use the HTML origin serialization. Opaque origins include
+    /// their identity, because every opaque origin serializes to `"null"`.
+    #[must_use]
+    pub fn isolation_token(&self) -> String {
+        match self {
+            Self::Opaque(id) => format!("opaque:{id}"),
+            Self::Tuple { .. } => self.serialize(),
+        }
+    }
 }
 
 impl fmt::Display for Origin {
@@ -199,4 +211,25 @@ pub fn registrable_domain_str(host: &str) -> String {
         return trimmed.to_owned();
     }
     psl::domain_str(trimmed).unwrap_or(trimmed).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Host, Origin};
+
+    #[test]
+    fn isolation_token_keeps_opaque_origins_distinct() {
+        let first = Origin::new_opaque();
+        let second = Origin::new_opaque();
+        assert_ne!(first.isolation_token(), second.isolation_token());
+        assert_ne!(first.isolation_token(), "null");
+        let tuple = Origin::new_tuple("https", Host::Domain("a.example.com".to_owned()), None);
+        assert_eq!(tuple.isolation_token(), "https://a.example.com");
+        let port = Origin::new_tuple(
+            "https",
+            Host::Domain("a.example.com".to_owned()),
+            Some(8443),
+        );
+        assert_eq!(port.isolation_token(), "https://a.example.com:8443");
+    }
 }

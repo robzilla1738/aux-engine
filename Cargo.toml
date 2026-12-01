@@ -8,6 +8,7 @@ members = [
     "crates/ae-gc",
     "crates/ae-url",
     "crates/ae-encoding",
+    "crates/ae-extensions",
     "crates/ae-net",
     "crates/ae-css",
     "crates/ae-style",
@@ -54,6 +55,7 @@ ae-specgen = { path = "crates/ae-specgen" }
 ae-gc = { path = "crates/ae-gc" }
 ae-url = { path = "crates/ae-url" }
 ae-encoding = { path = "crates/ae-encoding" }
+ae-extensions = { path = "crates/ae-extensions" }
 ae-net = { path = "crates/ae-net" }
 ae-css = { path = "crates/ae-css" }
 ae-style = { path = "crates/ae-style" }

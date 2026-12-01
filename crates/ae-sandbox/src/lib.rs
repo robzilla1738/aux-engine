@@ -154,6 +154,16 @@ pub fn apply_current_process_sandbox(profile: SandboxProfile) -> Result<(), Sand
     os_sandbox::apply(profile)
 }
 
+/// Deny-by-default Seatbelt profile for every sandboxed child.
+///
+/// The only allow is `sysctl-read`. Filesystem, network, Mach lookup, and exec
+/// stay denied. A later profile may remove that allow; it must not add one.
+pub const STRICT_SEATBELT_PROFILE: &str = "\
+(version 1)
+(deny default)
+(allow sysctl-read)
+";
+
 const fn profile_env_name(profile: SandboxProfile) -> &'static str {
     match profile {
         SandboxProfile::Renderer => "renderer",
@@ -178,23 +188,16 @@ mod os_sandbox {
         fn sandbox_free_error(errorbuf: *mut c_char);
     }
 
-    // Deny-by-default Seatbelt profile for renderer and per-site decoder processes.
-    // Already-open inherited IPC file descriptors remain readable/writable while all new
-    // filesystem, network, Mach WindowServer, and exec operations are denied by the kernel.
-    const STRICT_SEATBELT_PROFILE: &str = "\
-(version 1)
-(deny default)
-(allow sysctl-read)
-";
-
     pub(super) fn apply(profile: SandboxProfile) -> Result<(), SandboxError> {
+        // Every profile uses the same deny-by-default policy. Extension hosts,
+        // decoders, and renderers do not get a looser allow set.
         let policy = match profile {
             SandboxProfile::Renderer
             | SandboxProfile::Decoder
             | SandboxProfile::Network
             | SandboxProfile::Storage
             | SandboxProfile::Gpu
-            | SandboxProfile::ExtensionHost => STRICT_SEATBELT_PROFILE,
+            | SandboxProfile::ExtensionHost => super::STRICT_SEATBELT_PROFILE,
         };
 
         let c_policy = CString::new(policy)
@@ -257,5 +260,25 @@ mod os_sandbox {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::STRICT_SEATBELT_PROFILE;
+
+    #[test]
+    fn seatbelt_profile_is_deny_by_default() {
+        let allows: Vec<_> = STRICT_SEATBELT_PROFILE
+            .lines()
+            .filter(|line| line.contains("(allow"))
+            .collect();
+        assert_eq!(allows, ["(allow sysctl-read)"]);
+        assert!(STRICT_SEATBELT_PROFILE.contains("(deny default)"));
+        assert!(!STRICT_SEATBELT_PROFILE.contains("file-read"));
+        assert!(!STRICT_SEATBELT_PROFILE.contains("file-write"));
+        assert!(!STRICT_SEATBELT_PROFILE.contains("network"));
+        assert!(!STRICT_SEATBELT_PROFILE.contains("mach-lookup"));
+        assert!(!STRICT_SEATBELT_PROFILE.contains("process-exec"));
     }
 }

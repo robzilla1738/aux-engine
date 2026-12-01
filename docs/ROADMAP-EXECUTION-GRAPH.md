@@ -311,7 +311,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium confidence (peak JIT tuning + formal verification).
 
 ### N14 — M7 Pure-Rust MVCC Storage, Workers, BFCache & Full Device APIs
-- **State**: `planned` (waits on `N02`, `N09`)
+- **State**: `active` (Wave 3 on `lane/n14-storage`, based on the current main. Device APIs stay out of `ae-kernel` and `ae-dom` while N12 owns those crates.)
 - **Requirements covered**: §8 (Navigation API, BFCache, Speculation Rules prerender), §17 (`ae-storage-kv` pure-Rust MVCC B-tree with CoW overlays, `ae-storage` IndexedDB/OPFS/Cache API/File System Access, `ae-workers` Dedicated/Shared/Service Workers & Worklets, WebAuthn, FedCM, WebCrypto, full device APIs)
 - **Implementation prerequisites**: `N02` (`ae-net`), `N09` (`ae-runtime`/`ae-dom`)
 - **Scope**: `crates/ae-storage-kv`, `crates/ae-storage`, `crates/ae-workers`, device/crypto modules in `crates/ae-dom`/`crates/ae-kernel`.
@@ -320,7 +320,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, high confidence.
 
 ### N15 — M8 Per-Site Decoders, Hardware Media, Audio, WebRTC, WebGPU, WebNN & PDF
-- **State**: `planned` (waits on `N02`, `N06`, `N10`)
+- **State**: `active` (Wave 3 on `lane/n15-media`, based on the current main. Do not edit `ae-gpu` or `ae-shader`.)
 - **Requirements covered**: §5 (Vest-verified image/font/media/PDF container parsers), §16 (`ae-codec`, `ae-media` hardware VideoToolbox/VA-API + `rav1d` + MSE + WebCodecs + ClearKey/sandboxed CDM, `ae-audio` Web Audio + PCM tap, `ae-webrtc` pure Rust, Canvas 2D, WebGL 1/2, WebGPU on `ae-gpu`/`ae-shader`, `ae-webnn` CoreML/MPS/Vulkan, `ae-pdf` viewer & vector print)
 - **Implementation prerequisites**: `N02` (`ae-net`), `N06` (`ae-gpu`/`ae-shader`/`ae-raster`), `N10` (`ae-compositor`)
 - **Scope**: `crates/ae-codec`, `crates/ae-media`, `crates/ae-audio`, `crates/ae-webrtc`, `crates/ae-webnn`, `crates/ae-pdf`.
@@ -329,7 +329,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium confidence (WebRTC + WebGPU + hardware video surface integration).
 
 ### N16 — M9 Complete WebAssembly + Unified GC + JS↔Wasm Cross-Inlining
-- **State**: `planned` (waits on `N07`, `N13`)
+- **State**: `active` (Wave 3 on `lane/n16-wasm`, based on the current main. New `ae-wasm` only. Do not edit `ae-codegen` or `ae-gc`.)
 - **Requirements covered**: §15 (`ae-wasm`: IPInt interpreter, baseline, `ae-codegen` peak tier with JS↔Wasm & Wasm↔DOM cross-inlining, Wasm GC on `ae-gc`, SIMD/relaxed SIMD, threads, exceptions, tail calls, memory64, JSPI, Component Model)
 - **Implementation prerequisites**: `N07` (`ae-gc`), `N13` (`ae-codegen`)
 - **Scope**: `crates/ae-wasm`.
@@ -338,7 +338,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence (reuses `ae-codegen` + `ae-gc`).
 
 ### N17 — M10 Owned Native Accessibility & Native Aux Engine DevTools
-- **State**: `planned` (waits on `N10`; full acceptance waits on `N11`, `N12`)
+- **State**: `active` (Wave 3 on `lane/n17-a11y`, based on the current main. Full acceptance still waits on `N11` and `N12`. Do not edit `ae-dom`.)
 - **Requirements covered**: §19 (`ae-a11y`: renderer a11y tree, AccName/AAM, OOPIF stitching, owned `NSAccessibility` & `AT-SPI` bridges), §20 (`ae-devtools`: CDP, WebDriver BiDi & Classic, Perfetto tracing, owned native DevTools UI in `devtools-ui/` linted with Oxlint + `anti-slop`)
 - **Implementation prerequisites**: `N10` (`ae-dom`/`ae-compositor`)
 - **Acceptance prerequisites**: `N11` (full `FragmentTree`), `N12` (OOPIFs)

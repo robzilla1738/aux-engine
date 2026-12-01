@@ -3,7 +3,15 @@
 version = 4
 
 [[package]]
+name = "ae-audio"
+version = "0.1.0"
+
+[[package]]
 name = "ae-base"
+version = "0.1.0"
+
+[[package]]
+name = "ae-codec"
 version = "0.1.0"
 
 [[package]]
@@ -151,6 +159,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-pdf"
+version = "0.1.0"
+dependencies = [
+ "ae-codec",
+]
+
+[[package]]
 name = "ae-raster"
 version = "0.1.0"
 dependencies = [
@@ -239,11 +254,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-webgpu"
+version = "0.1.0"
+dependencies = [
+ "ae-gpu",
+ "ae-shader",
+]
+
+[[package]]
 name = "ae-webidl"
 version = "0.1.0"
 dependencies = [
  "ae-specgen",
 ]
+
+[[package]]
+name = "ae-webnn"
+version = "0.1.0"
+
+[[package]]
+name = "ae-webrtc"
+version = "0.1.0"
 
 [[package]]
 name = "ae-xml"

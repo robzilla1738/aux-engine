@@ -2822,6 +2822,107 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
 }
 
 #[test]
+fn defined_global_initializes_the_next_global() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let call1: &[u8] = &[0x00, 0x41, 0x01, 0x11, 0x00, 0x00, 0x0b];
+    let call0: &[u8] = &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let read_num: &[u8] = &[0x00, 0x23, 0x04, 0x0b];
+    let via: &[u8] = &[0x00, 0x23, 0x03, 0x14, 0x00, 0x0b];
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        section(5, &[1, 0x00, 1])?,
+        section(
+            6,
+            &[
+                5, 0x7f, 0x00, 0x41, 0x01, 0x0b, 0x7f, 0x00, 0x23, 0x00, 0x0b, 0x70, 0x00, 0xD2,
+                0x00, 0x0b, 0x70, 0x00, 0x23, 0x02, 0x0b, 0x7f, 0x01, 0x41, 0x09, 0x0b,
+            ],
+        )?,
+        exports(&[
+            ("copy", 3, 1),
+            ("copyf", 3, 3),
+            ("num", 3, 4),
+            ("call", 0, 1),
+            ("miss", 0, 2),
+            ("read", 0, 3),
+            ("via", 0, 4),
+            ("mem", 2, 0),
+        ])?,
+        section(9, &[1, 0x00, 0x23, 0x01, 0x0b, 1, 0])?,
+        code(&[seven, call1, call0, read_num, via])?,
+        section(11, &[1, 0x00, 0x23, 0x01, 0x0b, 1, 0xab])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.global("copy")?, Value::I32(1));
+    assert_eq!(instance.global("copyf")?, Value::FuncRef(Some(0)));
+    assert_eq!(instance.global("num")?, Value::I32(9));
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    expect_trap(instance.invoke("miss", &[]), Trap::UninitializedElement)?;
+    assert_eq!(only_i32(instance.invoke("via", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("read", &[])?)?, 9);
+    assert_eq!(&instance.memory("mem")?[..3], &[0, 0xab, 0]);
+
+    let mutable = module_bytes(&[section(
+        6,
+        &[
+            2, 0x7f, 0x01, 0x41, 0x01, 0x0b, 0x7f, 0x00, 0x23, 0x00, 0x0b,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&mutable),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let into_funcref = module_bytes(&[section(
+        6,
+        &[
+            2, 0x7f, 0x00, 0x41, 0x01, 0x0b, 0x70, 0x00, 0x23, 0x00, 0x0b,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&into_funcref),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let into_i32 = module_bytes(&[section(
+        6,
+        &[
+            2, 0x70, 0x00, 0xD0, 0x70, 0x0b, 0x7f, 0x00, 0x23, 0x00, 0x0b,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&into_i32),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let itself = module_bytes(&[section(6, &[1, 0x7f, 0x00, 0x23, 0x00, 0x0b])?]);
+    assert!(matches!(
+        Module::parse(&itself),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let forward = module_bytes(&[section(
+        6,
+        &[
+            2, 0x7f, 0x00, 0x23, 0x01, 0x0b, 0x7f, 0x00, 0x41, 0x01, 0x0b,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&forward),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn funcref_param_and_result_round_trip() -> Result<(), Error> {
     let bytes = module_bytes(&[
         section(

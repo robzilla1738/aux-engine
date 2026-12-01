@@ -2,8 +2,8 @@
 //!
 //! Spectre masks are opaque: these rules never match `SpectreMask` or `CheckedIndex`,
 //! so saturation cannot delete a speculation barrier. Float add, subtract,
-//! multiply, and division are also opaque. Folding them would delete the
-//! `fadd`/`fsub`/`fmul`/`fdiv` the baseline JIT has to publish, and integer
+//! multiply, division, and remainder are also opaque. Folding them would delete the
+//! `fadd`/`fsub`/`fmul`/`fdiv`/`frem` the baseline JIT has to publish, and integer
 //! identities are not valid on IEEE-754 values.
 
 use crate::egraph::{ClassId, EGraph, Op};
@@ -224,6 +224,7 @@ fn binary_op(op: Op) -> Option<Opcode> {
         | Op::FSub
         | Op::FMul
         | Op::FDiv
+        | Op::FRem
         | Op::FloatToInt => None,
     }
 }

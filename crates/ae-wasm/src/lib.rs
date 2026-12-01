@@ -86,7 +86,8 @@
 //! A trap during that call fails instantiation.
 //! `table.get` and `table.set` move a funcref in the one table and do not
 //! grow it. `ref.null` pushes null. `ref.func` pushes a function index.
-//! `ref.is_null` returns 1 for null. `call_ref` and `return_call_ref` call
+//! `ref.is_null` returns 1 for null. `ref.as_non_null` pushes the same funcref,
+//! and a null traps. `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
 //! Instructions after `return_call_ref` do not run. Externref, a second table,
 //! and a funcref function signature stay unsupported.

@@ -2206,6 +2206,45 @@ fn call_ref_invokes_the_funcref() -> Result<(), Error> {
 }
 
 #[test]
+fn ref_as_non_null_traps_on_null() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0])?,
+        exports(&[("isnull", 0, 1), ("call", 0, 2), ("null", 0, 3)])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0xD2, 0x00, 0xD4, 0xD1, 0x0b],
+            &[0x00, 0xD2, 0x00, 0xD4, 0x14, 0x00, 0x0b],
+            &[0x00, 0xD0, 0x70, 0xD4, 0x1A, 0x41, 0x01, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 0);
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    expect_trap(instance.invoke("null", &[]), Trap::NullReference)?;
+
+    let not_ref = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[0x00, 0x41, 0x00, 0xD4, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&not_ref),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let empty = single(&[1, 0x60, 0, 1, 0x7f], "run", &[0x00, 0xD4])?;
+    assert!(matches!(
+        Module::parse(&empty),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn arithmetic_control_memory_and_globals() -> Result<(), Error> {
     let early = single(
         &[1, 0x60, 0, 1, 0x7f],

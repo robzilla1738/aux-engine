@@ -1247,8 +1247,12 @@ fn number_ctor<'gc>(
     value: Val<'gc>,
     construct: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    // Spec: ECMA-262 §21.1.1 (`Number` converts a `BigInt` through its
+    // mathematical value instead of `ToNumber`).
     let n = if vm.is_undefined(value) {
         0.0
+    } else if let Some(bigint) = vm.as_bigint(value) {
+        bigint.to_f64()
     } else {
         vm.to_number(value)?
     };

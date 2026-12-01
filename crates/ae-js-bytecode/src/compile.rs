@@ -16,8 +16,8 @@ use crate::op::{
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_METHOD,
     CALL_NEW, Constant, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, Op, Program, UN_BITNOT,
-    UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH,
-    WHEN_TRUTHY,
+    UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY,
+    WHEN_NOT_NULLISH, WHEN_TRUTHY,
 };
 
 /// The script cannot be lowered. The message names the construct.
@@ -200,6 +200,18 @@ impl Compiler {
 
     fn intern_number(&mut self, value: f64) -> Result<u32, CompileError> {
         self.constants.push(Constant::Number(value));
+        u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
+    }
+
+    fn intern_bigint(&mut self, text: &str) -> Result<u32, CompileError> {
+        if let Some(index) = self
+            .constants
+            .iter()
+            .position(|constant| matches!(constant, Constant::BigInt(found) if found == text))
+        {
+            return u32::try_from(index).map_err(|_| err("constant pool overflow"));
+        }
+        self.constants.push(Constant::BigInt(text.to_owned()));
         u32::try_from(self.constants.len() - 1).map_err(|_| err("constant pool overflow"))
     }
 
@@ -1479,6 +1491,12 @@ impl Compiler {
                 self.emit(Op::LoadConst { dst, idx });
                 Ok(dst)
             }
+            Expr::BigInt(text) => {
+                let idx = self.intern_bigint(text)?;
+                let dst = self.reg()?;
+                self.emit(Op::LoadConst { dst, idx });
+                Ok(dst)
+            }
             Expr::String {
                 value,
                 legacy_octal_escape,
@@ -2025,22 +2043,13 @@ impl Compiler {
     ) -> Result<u32, CompileError> {
         let place = self.place(peel(argument))?;
         let current = self.read_place(&place)?;
-        let one = self.intern_number(1.0)?;
-        let one_reg = self.reg()?;
-        self.emit(Op::LoadConst {
-            dst: one_reg,
-            idx: one,
-        });
+        // Spec: ECMA-262 §13.4. The step is in the operand's numeric type
+        // (`BigInt` steps by `1n`), so it is a unary op, not `+ 1`.
         let updated = self.reg()?;
-        self.emit(Op::Bin {
+        self.emit(Op::Un {
             dst: updated,
-            op: if op == UpdateOp::Inc {
-                BIN_ADD
-            } else {
-                BIN_SUB
-            },
-            left: current,
-            right: one_reg,
+            op: if op == UpdateOp::Inc { UN_INC } else { UN_DEC },
+            src: current,
         });
         self.write_place(&place, updated)?;
         if prefix { Ok(updated) } else { Ok(current) }

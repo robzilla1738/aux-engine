@@ -58,13 +58,13 @@ pub use op::{
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_METHOD,
     CALL_NEW, Constant, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, DecodeError, Op, Program,
-    UN_BITNOT, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY,
+    UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY,
     WHEN_NOT_NULLISH, WHEN_NULLISH, WHEN_TRUTHY, WHEN_UNDEF, rebase,
 };
 
 #[cfg(test)]
 mod tests {
-    use super::{Program, compile_script};
+    use super::{Constant, Program, compile_script};
     use ae_js_syntax::parse_script;
 
     #[test]
@@ -77,6 +77,28 @@ mod tests {
         }
         if program.functions.is_empty() {
             return Err("script produced no function".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bigint_constants_round_trip() -> Result<(), String> {
+        let script = parse_script("1n + 0xFFn;").map_err(|err| err.to_string())?;
+        let program = compile_script(&script).map_err(|err| err.to_string())?;
+        let decoded = Program::from_bytes(&program.to_bytes()).map_err(|err| err.to_string())?;
+        if program != decoded {
+            return Err("BigInt bytecode image did not round-trip".to_owned());
+        }
+        let bigints: Vec<&str> = program
+            .constants
+            .iter()
+            .filter_map(|constant| match constant {
+                Constant::BigInt(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        if bigints != ["1", "0xFF"] {
+            return Err(format!("unexpected BigInt constants: {bigints:?}"));
         }
         Ok(())
     }

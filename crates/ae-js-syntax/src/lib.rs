@@ -56,7 +56,7 @@
 //! (legacy octal, non-octal decimal integers, HTML-like comments, sloppy block functions).
 //!
 //! Untrusted source produces [`SyntaxError`]. The parser does not panic on script text.
-//! Modules, `async`/`await`, generators, private fields, decorators, `using`, and `BigInt`
+//! Modules, `async`/`await`, generators, private fields, decorators, and `using`
 //! are rejected with an explicit syntax error rather than parsed and dropped.
 
 mod ast;
@@ -122,10 +122,31 @@ mod tests {
         assert!(script("async function f() {}").is_err());
         assert!(script("function* g() {}").is_err());
         assert!(script("class C { #x = 1 }").is_err());
-        assert!(script("1n").is_err());
         assert!(script("import 'x';").is_err());
         let arrow = script("let f = (a, b) => a + b;")?;
         assert!(matches!(arrow.body.first(), Some(Stmt::Var { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn bigint_literals() -> Result<(), SyntaxError> {
+        // Spec: ECMA-262 §12.8.3.
+        let decimal = script("123_456n;")?;
+        assert!(matches!(
+            decimal.body.first(),
+            Some(Stmt::Expr(Expr::BigInt(text))) if text == "123456"
+        ));
+        let hex = script("0xFFn;")?;
+        assert!(matches!(
+            hex.body.first(),
+            Some(Stmt::Expr(Expr::BigInt(text))) if text == "0xFF"
+        ));
+        assert!(script("0n;").is_ok());
+        assert!(script("1.0n;").is_err());
+        assert!(script("1e3n;").is_err());
+        assert!(script("077n;").is_err());
+        assert!(script("0b12n;").is_err());
+        assert!(script("1nx;").is_err());
         Ok(())
     }
 }

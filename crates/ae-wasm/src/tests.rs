@@ -1763,10 +1763,104 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
     ));
     assert!(matches!(
         Module::parse(&module_bytes(&[section(8, &[0])?])),
-        Err(Error::Unsupported {
-            detail: "start section"
+        Err(Error::Invalid {
+            detail: "function index"
         })
     ));
+    assert!(matches!(
+        Module::parse(&module_bytes(&[section(12, &[0])?])),
+        Err(Error::Unsupported {
+            detail: "data count section"
+        })
+    ));
+    assert!(matches!(
+        Module::parse(&module_bytes(&[section(13, &[0])?])),
+        Err(Error::Unsupported {
+            detail: "tag section"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn start_function_runs_after_initialization() -> Result<(), Error> {
+    // i32.const 0; i32.const 0xAB; i32.store8. Data writes 0x11 at byte 1.
+    let store: &[u8] = &[0x00, 0x41, 0x00, 0x41, 0xab, 0x01, 0x3a, 0x00, 0x00, 0x0b];
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("mem", 2, 0)])?,
+        section(8, &[0])?,
+        code(&[store])?,
+        section(11, &[1, 0x00, 0x41, 0x01, 0x0b, 1, 0x11])?,
+    ]);
+    let instance = instantiate(&bytes)?;
+    assert_eq!(instance.memory("mem")?[0], 0xAB);
+    assert_eq!(instance.memory("mem")?[1], 0x11);
+
+    let trap = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(8, &[0])?,
+        code(&[&[0x00, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        instantiate(&trap),
+        Err(Error::Trap(Trap::Unreachable))
+    ));
+
+    let param = module_bytes(&[
+        section(1, &[1, 0x60, 1, 0x7f, 0])?,
+        func_section(&[0])?,
+        section(8, &[0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&param),
+        Err(Error::Invalid {
+            detail: "start function"
+        })
+    ));
+
+    let returns = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(8, &[0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&returns),
+        Err(Error::Invalid {
+            detail: "start function"
+        })
+    ));
+
+    let past = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(8, &[1])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&past),
+        Err(Error::Invalid {
+            detail: "function index"
+        })
+    ));
+
+    instantiate(&module_bytes(&[]))?;
+
+    let trailing = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(8, &[0, 0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&trailing),
+        Err(Error::Malformed {
+            detail: "trailing bytes",
+            ..
+        })
+    ));
+
     assert!(matches!(
         Module::parse(&module_bytes(&[section(12, &[0])?])),
         Err(Error::Unsupported {

@@ -92,7 +92,8 @@
 //! on null. Typed `select` may choose a funcref. Untyped `select` rejects one.
 //! A funcref local starts null. A non-null funcref local is rejected.
 //! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
-//! non-null funcref global is rejected. An earlier immutable global of the
+//! non-null funcref global is `ref.func` or an earlier immutable non-null
+//! funcref. `ref.null` does not initialize it. An earlier immutable global of the
 //! same type can initialize a later global and an element or data offset. A
 //! mutable global cannot.
 //! `call_ref` and `return_call_ref` call

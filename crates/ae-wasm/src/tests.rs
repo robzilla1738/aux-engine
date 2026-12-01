@@ -1735,9 +1735,7 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
     let indexed = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x02])?]);
     assert!(matches!(
         Module::parse(&indexed),
-        Err(Error::Unsupported {
-            detail: "data segment"
-        })
+        Err(Error::Malformed { .. })
     ));
     let legacy = module_bytes(&[
         section(5, &[1, 0x00, 1])?,
@@ -1777,6 +1775,67 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
         Module::parse(&module_bytes(&[section(13, &[0])?])),
         Err(Error::Unsupported {
             detail: "tag section"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn active_data_prefix_02_initializes_memory_0() -> Result<(), Error> {
+    // No start section. memory.init of the dropped segment: n=1 traps, n=0 does not.
+    let init_n1: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x08, 0x00, 0x00, 0x0B,
+    ];
+    let init_n0: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x08, 0x00, 0x00, 0x0B,
+    ];
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0, 0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("init_n1", 0, 0), ("init_n0", 0, 1), ("mem", 2, 0)])?,
+        code(&[init_n1, init_n0])?,
+        section(11, &[1, 0x02, 0x00, 0x41, 0x01, 0x0b, 1, 0x11])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    assert_eq!(instance.memory("mem")?[0], 0);
+    assert_eq!(instance.memory("mem")?[1], 0x11);
+    assert_eq!(instance.invoke("init_n0", &[])?, Vec::<Value>::new());
+    assert_eq!(instance.memory("mem")?[0], 0);
+    assert_eq!(instance.memory("mem")?[1], 0x11);
+    expect_trap(instance.invoke("init_n1", &[]), Trap::OutOfBoundsMemory)?;
+    assert_eq!(instance.memory("mem")?[0], 0);
+    assert_eq!(instance.memory("mem")?[1], 0x11);
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+
+    let rejected = module_bytes(&[
+        section(5, &[1, 0x00, 1])?,
+        section(11, &[1, 0x02, 0x01, 0x41, 0x01, 0x0b, 1, 0x11])?,
+    ]);
+    assert!(matches!(
+        instantiate(&rejected),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
+    ));
+
+    let second = module_bytes(&[
+        section(5, &[2, 0x00, 1, 0x00, 1])?,
+        section(11, &[1, 0x02, 0x01, 0x41, 0x01, 0x0b, 1, 0x11])?,
+    ]);
+    assert!(matches!(
+        instantiate(&second),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
+    ));
+
+    let no_memory = module_bytes(&[section(11, &[1, 0x02, 0x00, 0x41, 0x01, 0x0b, 1, 0x11])?]);
+    assert!(matches!(
+        Module::parse(&no_memory),
+        Err(Error::Invalid {
+            detail: "memory index"
         })
     ));
     Ok(())
@@ -2004,9 +2063,7 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
     let indexed = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x02])?]);
     assert!(matches!(
         Module::parse(&indexed),
-        Err(Error::Unsupported {
-            detail: "data segment"
-        })
+        Err(Error::Malformed { .. })
     ));
     let no_memory = module_bytes(&[section(11, &[1, 0x01, 3, 0x11, 0x22, 0x33])?]);
     assert!(instantiate(&no_memory).is_ok());
@@ -2210,9 +2267,7 @@ fn data_drop_empties_the_segment() -> Result<(), Error> {
     let indexed = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x02])?]);
     assert!(matches!(
         Module::parse(&indexed),
-        Err(Error::Unsupported {
-            detail: "data segment"
-        })
+        Err(Error::Malformed { .. })
     ));
     Ok(())
 }

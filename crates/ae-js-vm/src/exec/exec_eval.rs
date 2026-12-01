@@ -14,7 +14,7 @@ use ae_regex::RegExp;
 use crate::bigint::BigInt;
 use crate::cell::{
     JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FUNCTION,
-    KIND_NUMBER, KIND_ORDINARY, KIND_REGEXP, KIND_STRING,
+    KIND_MAP, KIND_NUMBER, KIND_ORDINARY, KIND_REGEXP, KIND_STRING,
 };
 use crate::native::SYM_TO_PRIMITIVE;
 use crate::value::{
@@ -784,6 +784,17 @@ impl<'gc> Interp<'gc> {
         let proto = self.array_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ARRAY);
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// Empty Map exotic object (ECMA-262 §24.1.1).
+    pub(crate) fn new_map(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self.map_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_MAP);
             cell.proto = token.field(proto);
             cell
         })?;

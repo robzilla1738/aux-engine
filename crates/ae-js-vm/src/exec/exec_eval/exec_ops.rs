@@ -17,8 +17,9 @@ use ae_regex::RegExp;
 
 use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
-    BIND_CONST, BIND_LET, BIND_VAR, Binding, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV,
-    KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_REGEXP, KIND_STRING, Key, Prop,
+    BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_MAP_KEY, ITER_MAP_VALUE, JsCell, KIND_ARGUMENTS,
+    KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_MAP, KIND_REGEXP, KIND_STRING,
+    Key, MapEntry, Prop, Slot,
 };
 use crate::native::{self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES};
 use crate::value::{self, TAG_UNINIT};
@@ -521,6 +522,7 @@ impl<'gc> Interp<'gc> {
             KIND_REGEXP => "RegExp",
             crate::cell::KIND_NUMBER => "Number",
             crate::cell::KIND_BOOL => "Boolean",
+            KIND_MAP => "Map",
             _ => "Object",
         }
         .to_owned())
@@ -1164,6 +1166,10 @@ impl<'gc> Interp<'gc> {
         if self.scope.get(cell).map_err(fail_gc)?.iter_done {
             return self.iter_result(Val::undef(), true);
         }
+        let mode = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        if mode != 0 {
+            return self.map_iterator_step(cell, mode);
+        }
         let index = self.scope.get(cell).map_err(fail_gc)?.iter_index;
         let Some(target) = self
             .scope
@@ -1194,6 +1200,328 @@ impl<'gc> Interp<'gc> {
         let value = self.get_index(target_val, index)?;
         self.bump_iter(cell)?;
         self.iter_result(value, false)
+    }
+
+    /// `Map.prototype.set` (ECMA-262 §24.1.3.9). An existing key is updated in place.
+    pub(crate) fn map_set(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_map(this)?;
+        if let Some(index) = self.map_find(cell, key)? {
+            self.scope
+                .mutate_cell(cell, |object, token| {
+                    if let Some(entry) = object.entries.get_mut(index) {
+                        write_slot(token, &mut entry.value, value);
+                    }
+                })
+                .map_err(fail_gc)?;
+            return Ok(this);
+        }
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                let mut entry = MapEntry {
+                    key: Slot::undef(),
+                    value: Slot::undef(),
+                    empty: false,
+                };
+                write_slot(token, &mut entry.key, key);
+                write_slot(token, &mut entry.value, value);
+                object.entries.push(entry);
+            })
+            .map_err(fail_gc)?;
+        Ok(this)
+    }
+
+    /// `Map.prototype.get` (ECMA-262 §24.1.3.6).
+    pub(crate) fn map_get(&mut self, this: Val<'gc>, key: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_map(this)?;
+        match self.map_find(cell, key)? {
+            Some(index) => self.map_slot(cell, index, false),
+            None => Ok(Val::undef()),
+        }
+    }
+
+    /// `Map.prototype.has` (ECMA-262 §24.1.3.7).
+    pub(crate) fn map_has(&mut self, this: Val<'gc>, key: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_map(this)?;
+        Ok(Val::bool(self.map_find(cell, key)?.is_some()))
+    }
+
+    /// `Map.prototype.delete` (ECMA-262 §24.1.3.3). The record stays empty so indexes hold.
+    pub(crate) fn map_delete(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_map(this)?;
+        let Some(index) = self.map_find(cell, key)? else {
+            return Ok(Val::bool(false));
+        };
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                if let Some(entry) = object.entries.get_mut(index) {
+                    write_slot(token, &mut entry.key, Val::undef());
+                    write_slot(token, &mut entry.value, Val::undef());
+                    entry.empty = true;
+                }
+            })
+            .map_err(fail_gc)?;
+        Ok(Val::bool(true))
+    }
+
+    /// `Map.prototype.clear` (ECMA-262 §24.1.3.2).
+    pub(crate) fn map_clear(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_map(this)?;
+        self.scope
+            .mutate_cell(cell, |object, _| object.entries.clear())
+            .map_err(fail_gc)?;
+        Ok(Val::undef())
+    }
+
+    /// `get Map.prototype.size` (ECMA-262 §24.1.3.10).
+    pub(crate) fn map_size_value(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_map(this)?;
+        Ok(Val::number(self.map_live_count(cell)?))
+    }
+
+    /// `Map.prototype.forEach` (ECMA-262 §24.1.3.5). Newly appended keys are visited.
+    pub(crate) fn map_for_each(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        this_arg: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_map(this)?;
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("Map.prototype.forEach callback is not a function"));
+        }
+        let mut index = 0usize;
+        loop {
+            let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+            if index >= len {
+                break;
+            }
+            let empty = self
+                .scope
+                .get(cell)
+                .map_err(fail_gc)?
+                .entries
+                .get(index)
+                .is_some_and(|entry| entry.empty);
+            let current = index;
+            index += 1;
+            if empty {
+                continue;
+            }
+            let key = self.map_slot(cell, current, true)?;
+            let value = self.map_slot(cell, current, false)?;
+            let _called =
+                self.call_value(callback, this_arg, &[value, key, this], CallMode::Call)?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// `Map.prototype.keys` / `values` / `entries` (ECMA-262 §24.1.3.8, §24.1.3.11, §24.1.3.4).
+    pub(crate) fn make_map_iterator(
+        &mut self,
+        this: Val<'gc>,
+        mode: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let target = self.require_map(this)?;
+        let proto = self.iter_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ITER);
+            cell.proto = token.field(proto);
+            cell.target = token.field(target);
+            cell.primitive_id = mode;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// `AddEntriesFromIterable` for `new Map(iterable)` (ECMA-262 §24.1.1.2).
+    pub(crate) fn map_load_iterable(
+        &mut self,
+        map: Val<'gc>,
+        iterable: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let adder = self.get_str(map, "set")?;
+        if !self.is_callable(adder)? {
+            return Err(self.type_error("Map set is not a function"));
+        }
+        let iter = self.get_iterator(iterable)?;
+        loop {
+            let step = self.map_iter_value(iter);
+            let next_item = match step {
+                Ok(None) => return Ok(map),
+                Ok(Some(value)) => value,
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
+            };
+            if !self.is_object(next_item)? {
+                let fail = self.type_error("Iterator value is not an entry object");
+                return Err(self.close_on_fail(iter, fail));
+            }
+            let key = match self.get_index(next_item, 0) {
+                Ok(key) => key,
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
+            };
+            let value = match self.get_index(next_item, 1) {
+                Ok(value) => value,
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
+            };
+            if let Err(fail) = self.call_value(adder, map, &[key, value], CallMode::Call) {
+                return Err(self.close_on_fail(iter, fail));
+            }
+        }
+    }
+
+    fn map_iter_value(&mut self, iter: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let next = self.get_str(iter, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        let result = self.call_value(next, iter, &[], CallMode::Call)?;
+        if !self.is_object(result)? {
+            return Err(self.type_error("Iterator result is not an object"));
+        }
+        let done_val = self.get_str(result, "done")?;
+        if self.to_boolean(done_val)? {
+            self.mark_closed(iter)?;
+            return Ok(None);
+        }
+        Ok(Some(self.get_str(result, "value")?))
+    }
+
+    fn close_on_fail(&mut self, iter: Val<'gc>, fail: Fail<'gc>) -> Fail<'gc> {
+        match self.iter_close(iter) {
+            Ok(()) => fail,
+            Err(close_fail) => close_fail,
+        }
+    }
+
+    /// `MapIteratorPrototype.next` (ECMA-262 §24.1.5.2).
+    fn map_iterator_step(
+        &mut self,
+        iter: Gc<'gc, JsCell>,
+        mode: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        loop {
+            let index = self.scope.get(iter).map_err(fail_gc)?.iter_index;
+            let Some(target) = self
+                .scope
+                .read_field(iter, |object| &object.target)
+                .map_err(fail_gc)?
+            else {
+                self.finish_iter(iter)?;
+                return self.iter_result(Val::undef(), true);
+            };
+            if self.kind(target)? != KIND_MAP {
+                self.finish_iter(iter)?;
+                return self.iter_result(Val::undef(), true);
+            }
+            let len = self.scope.get(target).map_err(fail_gc)?.entries.len();
+            let pos = value::u32_as_usize(index);
+            if pos >= len {
+                self.finish_iter(iter)?;
+                return self.iter_result(Val::undef(), true);
+            }
+            let empty = self
+                .scope
+                .get(target)
+                .map_err(fail_gc)?
+                .entries
+                .get(pos)
+                .is_some_and(|entry| entry.empty);
+            self.bump_iter(iter)?;
+            if empty {
+                continue;
+            }
+            let key = self.map_slot(target, pos, true)?;
+            let value = self.map_slot(target, pos, false)?;
+            let yielded = if mode == ITER_MAP_KEY {
+                key
+            } else if mode == ITER_MAP_VALUE {
+                value
+            } else {
+                let pair = self.new_array()?;
+                self.set_index(pair, 0, key)?;
+                self.set_index(pair, 1, value)?;
+                pair
+            };
+            return self.iter_result(yielded, false);
+        }
+    }
+
+    fn require_map(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Map method called on an incompatible receiver"));
+        };
+        if self.kind(cell)? != KIND_MAP {
+            return Err(self.type_error("Map method called on an incompatible receiver"));
+        }
+        Ok(cell)
+    }
+
+    fn map_live_count(&self, cell: Gc<'gc, JsCell>) -> Result<f64, Fail<'gc>> {
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        let mut count: u32 = 0;
+        for entry in &object.entries {
+            if !entry.empty {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(f64::from(count))
+    }
+
+    fn map_find(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: Val<'gc>,
+    ) -> Result<Option<usize>, Fail<'gc>> {
+        let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        for index in 0..len {
+            let empty = self
+                .scope
+                .get(cell)
+                .map_err(fail_gc)?
+                .entries
+                .get(index)
+                .is_some_and(|entry| entry.empty);
+            if empty {
+                continue;
+            }
+            let found = self.map_slot(cell, index, true)?;
+            if self.same_value_zero(found, key)? {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    fn map_slot(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: usize,
+        key: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (imm, raw) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            let Some(entry) = object.entries.get(index) else {
+                return Ok(Val::undef());
+            };
+            let slot = if key { &entry.key } else { &entry.value };
+            (slot.imm, slot.edge.raw().raw())
+        };
+        self.read_edge(cell, imm, raw, move |object| {
+            match object.entries.get(index) {
+                Some(entry) if key => &entry.key.edge,
+                Some(entry) => &entry.value.edge,
+                None => &object.proto,
+            }
+        })
     }
 
     pub(crate) fn regexp_test(

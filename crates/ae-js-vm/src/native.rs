@@ -1,4 +1,4 @@
-//! Core builtins (ECMA-262 §19–§22, §25.4 `JSON`, Annex B.2.1–B.2.2).
+//! Core builtins (ECMA-262 §19–§22, §24.1 `Map`, §25.4 `JSON`, Annex B.2.1–B.2.2).
 //!
 //! Native ids are stable: they are stored on function cells and restored with the heap.
 //! `0` is a bytecode function. Class `[[Call]]` for a base constructor is the one gap
@@ -7,8 +7,8 @@
 use ae_gc::{Gc, GcBarrierToken, GcError, GcScope, Root};
 
 use crate::cell::{
-    JsCell, KIND_ARRAY, KIND_BOOL, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER, KIND_REGEXP,
-    KIND_STRING, Key, Prop,
+    ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, JsCell, KIND_ARRAY, KIND_BOOL, KIND_ENV,
+    KIND_ERROR, KIND_FUNCTION, KIND_NUMBER, KIND_REGEXP, KIND_STRING, Key, Prop,
 };
 use crate::exec::{CallMode, Fail, Interp, Val, host};
 use crate::value;
@@ -120,6 +120,18 @@ pub(crate) const N_BIGINT_AS_UINT_N: u32 = 100;
 const N_BIGINT_TO_STRING: u32 = 101;
 const N_BIGINT_TO_LOCALE_STRING: u32 = 102;
 const N_BIGINT_VALUE_OF: u32 = 103;
+pub(crate) const N_MAP: u32 = 104;
+pub(crate) const N_MAP_SET: u32 = 105;
+pub(crate) const N_MAP_GET: u32 = 106;
+pub(crate) const N_MAP_HAS: u32 = 107;
+pub(crate) const N_MAP_DELETE: u32 = 108;
+pub(crate) const N_MAP_CLEAR: u32 = 109;
+pub(crate) const N_MAP_FOREACH: u32 = 110;
+pub(crate) const N_MAP_KEYS: u32 = 111;
+pub(crate) const N_MAP_VALUES: u32 = 112;
+pub(crate) const N_MAP_ENTRIES: u32 = 113;
+pub(crate) const N_MAP_SIZE: u32 = 114;
+pub(crate) const N_ITER_SELF: u32 = 115;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 
@@ -153,6 +165,7 @@ pub(crate) struct Boot {
     pub uri_error_proto: Root<JsCell>,
     pub regexp_proto: Root<JsCell>,
     pub iter_proto: Root<JsCell>,
+    pub map_proto: Root<JsCell>,
 }
 
 pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
@@ -663,6 +676,15 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let next = make_fn(scope, "next", 0, N_ITER_NEXT, function_proto, false)?;
     def_gc(scope, iter_proto, "next", next, true, false, true)?;
+    let iter_self = make_fn(
+        scope,
+        "[Symbol.iterator]",
+        0,
+        N_ITER_SELF,
+        function_proto,
+        false,
+    )?;
+    def_sym(scope, iter_proto, SYM_ITERATOR, iter_self)?;
 
     install(
         scope,
@@ -857,6 +879,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ],
     )?;
 
+    let map_proto = ordinary(scope)?;
+    set_proto(scope, map_proto, object_proto)?;
+    let map_ctor = install_map(scope, map_proto, string_proto, function_proto)?;
+
     let global = ordinary(scope)?;
     set_proto(scope, global, object_proto)?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
@@ -876,6 +902,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("RegExp", regexp_ctor),
         ("Symbol", symbol_ctor),
         ("BigInt", bigint_ctor),
+        ("Map", map_ctor),
         ("Math", math),
         ("JSON", json),
     ];
@@ -999,6 +1026,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         uri_error_proto: scope.root(uri_error_proto)?,
         regexp_proto: scope.root(regexp_proto)?,
         iter_proto: scope.root(iter_proto)?,
+        map_proto: scope.root(map_proto)?,
     })
 }
 
@@ -1036,6 +1064,18 @@ pub(crate) fn call<'gc>(
         N_BIGINT_TO_LOCALE_STRING => bigint_to_string(vm, this, Val::undef()),
         N_BIGINT_AS_INT_N => bigint_as_n(vm, arg(0), arg(1), true),
         N_BIGINT_AS_UINT_N => bigint_as_n(vm, arg(0), arg(1), false),
+        N_MAP => map_ctor(vm, arg(0), construct, new_target),
+        N_MAP_SET => vm.map_set(this, arg(0), arg(1)),
+        N_MAP_GET => vm.map_get(this, arg(0)),
+        N_MAP_HAS => vm.map_has(this, arg(0)),
+        N_MAP_DELETE => vm.map_delete(this, arg(0)),
+        N_MAP_CLEAR => vm.map_clear(this),
+        N_MAP_FOREACH => vm.map_for_each(this, arg(0), arg(1)),
+        N_MAP_KEYS => vm.make_map_iterator(this, ITER_MAP_KEY),
+        N_MAP_VALUES => vm.make_map_iterator(this, ITER_MAP_VALUE),
+        N_MAP_ENTRIES => vm.make_map_iterator(this, ITER_MAP_ENTRY),
+        N_MAP_SIZE => vm.map_size_value(this),
+        N_ITER_SELF => Ok(this),
         N_PARSE_INT => Ok(Val::number(parse_int(&vm.to_string(arg(0))?, arg(1), vm)?)),
         N_PARSE_FLOAT => Ok(Val::number(parse_float_js(&vm.to_string(arg(0))?))),
         N_IS_NAN => Ok(Val::bool(vm.to_number(arg(0))?.is_nan())),
@@ -1352,6 +1392,24 @@ fn symbol_ctor<'gc>(
         Some(vm.to_string(desc)?)
     };
     Ok(vm.new_symbol(text))
+}
+
+/// `Map` (ECMA-262 §24.1.1). Calling it without `new` is a `TypeError`.
+fn map_ctor<'gc>(
+    vm: &mut Interp<'gc>,
+    iterable: Val<'gc>,
+    construct: bool,
+    new_target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !construct {
+        return Err(vm.type_error("Map constructor cannot be invoked without 'new'"));
+    }
+    let map = vm.new_map()?;
+    let map = apply_new_target(vm, map, new_target)?;
+    if vm.is_nullish(iterable) {
+        return Ok(map);
+    }
+    vm.map_load_iterable(map, iterable)
 }
 
 /// `BigInt(value)` (ECMA-262 §21.2.1.1). Step 1: a `[[Construct]]` attempt
@@ -2995,6 +3053,87 @@ impl Json<'_> {
     }
 }
 
+/// Spec: ECMA-262 §24.1.2 and §24.1.3.
+fn install_map<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = ctor(scope, "Map", 1, N_MAP, function_proto, proto)?;
+    install(
+        scope,
+        proto,
+        proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "set",
+                id: N_MAP_SET,
+                length: 2,
+            },
+            Method {
+                name: "get",
+                id: N_MAP_GET,
+                length: 1,
+            },
+            Method {
+                name: "has",
+                id: N_MAP_HAS,
+                length: 1,
+            },
+            Method {
+                name: "delete",
+                id: N_MAP_DELETE,
+                length: 1,
+            },
+            Method {
+                name: "clear",
+                id: N_MAP_CLEAR,
+                length: 0,
+            },
+            Method {
+                name: "forEach",
+                id: N_MAP_FOREACH,
+                length: 1,
+            },
+            Method {
+                name: "keys",
+                id: N_MAP_KEYS,
+                length: 0,
+            },
+            Method {
+                name: "values",
+                id: N_MAP_VALUES,
+                length: 0,
+            },
+        ],
+    )?;
+    let entries = make_fn(scope, "entries", 0, N_MAP_ENTRIES, function_proto, false)?;
+    def_gc(scope, proto, "entries", entries, true, false, true)?;
+    def_sym(scope, proto, SYM_ITERATOR, entries)?;
+    let size = make_fn(scope, "get size", 0, N_MAP_SIZE, function_proto, false)?;
+    def_getter(scope, proto, "size", size)?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "Map".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(ctor)
+}
+
 /// Spec: ECMA-262 §21.2.1 and §21.2.2.1–2.
 fn make_bigint_ctor<'gc>(
     scope: &mut GcScope<'gc>,
@@ -3247,6 +3386,24 @@ fn def_gc_key<'gc>(
         prop.writable = writable;
         prop.enumerable = enumerable;
         prop.configurable = configurable;
+        cell.props.push(prop);
+    })?;
+    Ok(())
+}
+
+fn def_getter<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: &str,
+    getter: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    scope.mutate_cell(obj, |cell, token| {
+        let mut prop = Prop::data(Key::Str(key.to_owned()), value::undef());
+        prop.accessor = true;
+        prop.writable = false;
+        prop.enumerable = false;
+        prop.configurable = true;
+        prop.getter = token.field(getter);
         cell.props.push(prop);
     })?;
     Ok(())

@@ -55,7 +55,7 @@
 //!
 //! Absent from this tier: modules, `async`, generators, `Proxy`, `WeakMap`,
 //! typed arrays, `Intl`, `Promise`,
-//! `Intl`, `Temporal`, `Date`, `Map`/`Set`,
+//! `Intl`, `Temporal`, `Date`, `Set`,
 //! direct `eval` into the caller environment, and an x86-64 or executing JIT.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
 
@@ -370,6 +370,161 @@ mod tests {
                 "let fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); fs[0]()+fs[2]()",
             )?,
             "2"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn map_constructor_methods_and_iteration() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §24.1.1–§24.1.3 (Map constructor, prototype methods, size, @@toStringTag).
+        for source in [
+            "typeof Map === 'function'",
+            "Map.length === 1",
+            "new Map().size === 0",
+            "new Map(null).size === 0",
+            "new Map(undefined).size === 0",
+            "new Map([]).size === 0",
+            "new Map([['a', 1], ['b', 2]]).size === 2",
+            "new Map().set('a', 1).set('b', 2).get('a') === 1",
+            "Object.getPrototypeOf(Map.prototype) === Object.prototype",
+            "Map.prototype.constructor === Map",
+            "Object.getPrototypeOf(new Map()) === Map.prototype",
+            "Map.prototype[Symbol.toStringTag] === 'Map'",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_eq!(
+            eval(&mut realm, "Object.prototype.toString.call(new Map())")?,
+            "[object Map]"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var m = new Map(); m.set('b', 1); m.set('a', 2); m.set('b', 3); \
+                 var order = []; for (const key of m.keys()) order.push(key + ':' + m.get(key)); \
+                 order.join(',')"
+            )?,
+            "b:3,a:2"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var z = new Map(); z.set(-0, 'z'); \
+                 var zero = z.get(0) === 'z' && z.get(-0) === 'z' && z.has(0) && z.size === 1; \
+                 z.set(0, 'q'); zero = zero && z.get(-0) === 'q' && z.size === 1; \
+                 z.set(NaN, 'x'); z.set(NaN, 'y'); \
+                 var nan = z.get(NaN) === 'y' && z.has(NaN) && z.size === 2; \
+                 var a = {}; var b = {}; z.set(a, 1); z.set(b, 2); z.set(a, 3); \
+                 var obj = z.get(a) === 3 && z.get(b) === 2 && z.get({}) === undefined && z.size === 4; \
+                 zero && nan && obj"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var d = new Map([['a', 1], ['b', 2], ['c', 3]]); \
+                 var ok = d.delete('b') === true && d.delete('b') === false && d.size === 2; \
+                 ok = ok && d.has('a') && d.has('c') && d.has('b') === false && d.get('b') === undefined; \
+                 d.set('b', 4); var order = []; for (const key of d.keys()) order.push(key); \
+                 var ordered = order.join(','); d.clear(); \
+                 ok && ordered === 'a,c,b' && d.size === 0 && d.has('a') === false"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var m = new Map([['a', 1], ['b', 2]]); var box = {tag: 'T'}; var log = []; \
+                 m.forEach(function(value, key, map) { \
+                   log.push(key + ':' + value + ':' + (map === m) + ':' + this.tag); \
+                 }, box); log.join(',')"
+            )?,
+            "a:1:true:T,b:2:true:T"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var m = new Map([['a', 1], ['b', 2]]); \
+                 var entries = []; for (const pair of m) entries.push(pair[0] + ':' + pair[1]); \
+                 var again = []; for (const pair of m.entries()) again.push(pair[0]); \
+                 var keys = []; for (const key of m.keys()) keys.push(key); \
+                 var values = []; for (const value of m.values()) values.push(value); \
+                 entries.join(',') + '|' + again.join(',') + '|' + keys.join(',') + '|' + values.join(',')"
+            )?,
+            "a:1,b:2|a,b|a,b|1,2"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var m = new Map([['a', 1]]); var seen = []; \
+                 for (const key of m.keys()) { seen.push(key); if (key === 'a') m.set('b', 2); } \
+                 seen.join(',')"
+            )?,
+            "a,b"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var m = new Map([['a', 1], ['b', 2]]); var seen = []; \
+                 for (const key of m.keys()) { seen.push(key); m.delete(key); } \
+                 seen.join(',') + String(m.size)"
+            )?,
+            "a,b0"
+        );
+        for source in [
+            "Map()",
+            "new Map([1])",
+            "new Map([null])",
+            "new Map(1)",
+            "Map.prototype.get.call({}, 1)",
+            "Map.prototype.set.call(1, 'a', 1)",
+            "Map.prototype.has.call(null, 1)",
+            "Map.prototype.delete.call(undefined, 1)",
+            "Map.prototype.clear.call('x')",
+            "Map.prototype.forEach.call([], function() {})",
+            "Map.prototype.keys.call({})",
+            "Map.prototype.values.call(1)",
+            "Map.prototype.entries.call(null)",
+            "Map.prototype[Symbol.iterator].call(undefined)",
+            "Map.prototype.size",
+            "Object.create(Map.prototype).size",
+            "new Map().forEach(1)",
+        ] {
+            assert_throws(&mut realm, source, "TypeError")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn map_snapshot_restores_plain_values_and_map_entries() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // A realm snapshotted before any Map use still restores, including a BigInt.
+        eval(&mut realm, "let plain = {a: 1}; let n = 41n;")?;
+        let before = realm.snapshot()?;
+        eval(&mut realm, "plain = {a: 2}; n = 1n;")?;
+        realm.restore(&before)?;
+        assert_eq!(eval(&mut realm, "plain.a")?, "1");
+        assert_eq!(eval(&mut realm, "n + 1n")?, "42");
+        assert_eq!(eval(&mut realm, "new Map().size")?, "0");
+        assert_eq!(eval(&mut realm, "typeof Map")?, "function");
+
+        eval(
+            &mut realm,
+            "let key = {id: 'k'}; let m = new Map(); m.set(key, 99n); m.set('s', 1);",
+        )?;
+        let saved = realm.snapshot()?;
+        eval(&mut realm, "m.clear(); key = {};")?;
+        realm.restore(&saved)?;
+        realm.collect_minor()?;
+        assert_eq!(eval(&mut realm, "m.get(key) === 99n")?, "true");
+        assert_eq!(eval(&mut realm, "m.get('s')")?, "1");
+        assert_eq!(eval(&mut realm, "m.size")?, "2");
+        assert_eq!(eval(&mut realm, "key.id")?, "k");
+        assert_eq!(
+            eval(&mut realm, "Object.prototype.toString.call(m)")?,
+            "[object Map]"
         );
         Ok(())
     }

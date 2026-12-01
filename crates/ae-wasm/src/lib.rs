@@ -61,10 +61,14 @@
 //! Saturating truncations do not trap.
 //! One defined funcref table, `call_indirect`, `return_call`,
 //! `return_call_indirect`, `call_ref`, `return_call_ref`, `table.size`,
-//! `table.init`, `elem.drop`, and `table.copy` run. `return_call` and
-//! `return_call_ref` replace the current frame. Instructions after the tail
+//! `table.grow`, `table.fill`, `table.init`, `elem.drop`, and `table.copy` run.
+//! `return_call` and `return_call_ref` replace the current frame. Instructions
+//! after the tail
 //! call do not run. `table.size` returns that table's length and does not
-//! grow it. `table.copy` copies slots inside that one table,
+//! grow it. `table.grow` appends funcref slots and returns the old length, or
+//! `-1` without writing when the declared maximum would be exceeded.
+//! `table.fill` writes a funcref range and does not grow the table.
+//! `table.copy` copies slots inside that one table,
 //! including an overlapping range, and does not grow it. `elem.drop` empties
 //! one segment and does not write the table.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
@@ -83,8 +87,8 @@
 //! grow it. `ref.null` pushes null. `ref.func` pushes a function index.
 //! `ref.is_null` returns 1 for null. `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
-//! Instructions after `return_call_ref` do not run. Externref, `table.grow`,
-//! a second table, and a funcref function signature stay unsupported.
+//! Instructions after `return_call_ref` do not run. Externref, a second table,
+//! and a funcref function signature stay unsupported.
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.

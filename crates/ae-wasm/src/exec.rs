@@ -28,7 +28,10 @@
 //! table. A negative `i32` index is out of bounds. `ref.null` pushes null.
 //! `ref.func` pushes a function index. `ref.is_null` pushes 1 for null.
 //! `table.size` returns that
-//! table's length and does not grow it or write a slot. `table.init` copies
+//! table's length and does not grow it or write a slot. `table.grow` appends
+//! funcref slots and returns the old length, or `-1` without writing when the
+//! declared maximum would be exceeded. `table.fill` writes a funcref range and
+//! does not grow the table. `table.init` copies
 //! function indices from an element segment into that table and does not grow
 //! it. Both ranges are checked with `u64` addition before any write. `n == 0`
 //! at either end writes nothing and succeeds. `n == 0` past either end traps
@@ -704,6 +707,8 @@ impl Instance {
             }
             Op::TableInit { elem, table } => self.table_init(stack, elem, table)?,
             Op::TableCopy { dst, src } => self.table_copy(stack, dst, src)?,
+            Op::TableGrow => self.table_grow(stack)?,
+            Op::TableFill => self.table_fill(stack)?,
             Op::TableGet => {
                 let index = pop_i32(stack)?;
                 stack.push(Value::FuncRef(self.table_at(index)?));
@@ -1036,6 +1041,80 @@ impl Instance {
         table_range_fits(dest_index, len, table_len)?;
         table_range_fits(src_index, len, table_len)?;
         copy_within_table(&mut self.table, dest_index, src_index, len)
+    }
+
+    /// `table.grow` of the one funcref table.
+    ///
+    /// Pops the `i32` delta, then the funcref filler, and appends that many
+    /// slots. The old length is pushed. Overflow, a new length above
+    /// `tables[0].maximum`, or a failed `try_reserve` pushes `u32::MAX` and
+    /// leaves the table unchanged. Delta 0 pushes the current length and
+    /// writes nothing. A null filler appends `None`.
+    fn table_grow(&mut self, stack: &mut Vec<Value>) -> Result<(), Error> {
+        let delta = pop_i32(stack)?;
+        let filler = pop_funcref(stack)?;
+        let old = u32::try_from(self.table.len()).map_err(|_| Error::broken("table"))?;
+        let grown = self.append_funcrefs(old, delta, filler)?;
+        stack.push(Value::I32(grown));
+        Ok(())
+    }
+
+    /// Append `delta` copies of `filler`, or return `u32::MAX` without writing.
+    ///
+    /// There is no element cap beyond the declared maximum. `Ok(u32::MAX)` is
+    /// the grow failure result, which is also a legal length when delta is 0
+    /// and the table is already that long.
+    fn append_funcrefs(&mut self, old: u32, delta: u32, filler: Option<u32>) -> Result<u32, Error> {
+        let Some(new_len) = old.checked_add(delta) else {
+            return Ok(u32::MAX);
+        };
+        let maximum = self
+            .module
+            .tables
+            .first()
+            .copied()
+            .ok_or(Error::broken("table"))?
+            .maximum;
+        if maximum.is_some_and(|max| new_len > max) {
+            return Ok(u32::MAX);
+        }
+        if delta == 0 {
+            return Ok(old);
+        }
+        let Ok(extra) = usize::try_from(delta) else {
+            return Ok(u32::MAX);
+        };
+        let Ok(slots) = usize::try_from(new_len) else {
+            return Ok(u32::MAX);
+        };
+        if self.table.try_reserve(extra).is_err() {
+            return Ok(u32::MAX);
+        }
+        self.table.resize(slots, filler);
+        Ok(old)
+    }
+
+    /// `table.fill` of the one funcref table.
+    ///
+    /// Pops the `i32` length, the funcref filler, then the `i32` destination.
+    /// The end is `u64` addition, checked before any write. `n == 0` at
+    /// `dest == table.len()` writes nothing and succeeds. `n == 0` past the
+    /// end, and any other range outside the table, traps with
+    /// `OutOfBoundsTable` and writes nothing. The table is not grown.
+    fn table_fill(&mut self, stack: &mut Vec<Value>) -> Result<(), Error> {
+        let len = pop_i32(stack)?;
+        let filler = pop_funcref(stack)?;
+        let dest = pop_i32(stack)?;
+        table_range_fits(dest, len, self.table.len())?;
+        let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
+        let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
+        let end = start.checked_add(count).ok_or(Error::broken("table"))?;
+        let region = self
+            .table
+            .get_mut(start..end)
+            .ok_or(Error::broken("table"))?;
+        region.fill(filler);
+        Ok(())
     }
 
     /// Empty one data segment. Memory is not written. A second drop succeeds.

@@ -802,9 +802,7 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     let table_grow = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0F])?;
     assert!(matches!(
         Module::parse(&table_grow),
-        Err(Error::Unsupported {
-            detail: "instruction"
-        })
+        Err(Error::Malformed { .. })
     ));
     Ok(())
 }
@@ -1654,9 +1652,7 @@ fn table_copy_moves_slots_including_overlap() -> Result<(), Error> {
     let table_grow = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0F])?;
     assert!(matches!(
         Module::parse(&table_grow),
-        Err(Error::Unsupported {
-            detail: "instruction"
-        })
+        Err(Error::Malformed { .. })
     ));
     let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0E])?;
     assert!(matches!(
@@ -1762,6 +1758,123 @@ fn table_get_and_set_move_funcrefs() -> Result<(), Error> {
         Module::parse(&selected),
         Err(Error::Invalid {
             detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn table_grow_and_fill_the_funcref_table() -> Result<(), Error> {
+    let nulls = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0, 0])?,
+        section(4, &[1, 0x70, 0x01, 1, 2])?,
+        exports(&[
+            ("size", 0, 0),
+            ("grownull", 0, 1),
+            ("growzero", 0, 2),
+            ("call0", 0, 3),
+            ("call1", 0, 4),
+        ])?,
+        code(&[
+            &[0x00, 0xFC, 0x10, 0x00, 0x0b],
+            &[0x00, 0xD0, 0x70, 0x41, 0x01, 0xFC, 0x0F, 0x00, 0x0b],
+            &[0x00, 0xD0, 0x70, 0x41, 0x00, 0xFC, 0x0F, 0x00, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+            &[0x00, 0x41, 0x01, 0x11, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&nulls)?;
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("growzero", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("grownull", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 2);
+    expect_trap(instance.invoke("call1", &[]), Trap::UninitializedElement)?;
+    expect_trap(instance.invoke("call0", &[]), Trap::UninitializedElement)?;
+    assert_eq!(only_i32(instance.invoke("grownull", &[])?)?, u32::MAX);
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 2);
+
+    let defined = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0])?,
+        section(4, &[1, 0x70, 0x01, 1, 2])?,
+        exports(&[("grow", 0, 1), ("size", 0, 2), ("call", 0, 3)])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0xD2, 0x00, 0x41, 0x01, 0xFC, 0x0F, 0x00, 0x0b],
+            &[0x00, 0xFC, 0x10, 0x00, 0x0b],
+            &[0x00, 0x41, 0x01, 0x11, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&defined)?;
+    assert_eq!(only_i32(instance.invoke("grow", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 2);
+
+    let filled = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 0, 1, 1, 1, 1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[
+            ("call", 0, 1),
+            ("size", 0, 2),
+            ("fillfunc", 0, 3),
+            ("fillnull", 0, 4),
+            ("filloob", 0, 5),
+            ("zerofill", 0, 6),
+        ])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+            &[0x00, 0xFC, 0x10, 0x00, 0x0b],
+            &[
+                0x00, 0x41, 0x00, 0xD2, 0x00, 0x41, 0x01, 0xFC, 0x11, 0x00, 0x0b,
+            ],
+            &[
+                0x00, 0x41, 0x00, 0xD0, 0x70, 0x41, 0x01, 0xFC, 0x11, 0x00, 0x0b,
+            ],
+            &[
+                0x00, 0x41, 0x01, 0xD2, 0x00, 0x41, 0x01, 0xFC, 0x11, 0x00, 0x0b,
+            ],
+            &[
+                0x00, 0x41, 0x01, 0xD0, 0x70, 0x41, 0x00, 0xFC, 0x11, 0x00, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&filled)?;
+    expect_trap(instance.invoke("call", &[]), Trap::UninitializedElement)?;
+    assert!(instance.invoke("fillfunc", &[]).is_ok());
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    assert!(instance.invoke("fillnull", &[]).is_ok());
+    expect_trap(instance.invoke("call", &[]), Trap::UninitializedElement)?;
+    expect_trap(instance.invoke("filloob", &[]), Trap::OutOfBoundsTable)?;
+    expect_trap(instance.invoke("call", &[]), Trap::UninitializedElement)?;
+    assert!(instance.invoke("zerofill", &[]).is_ok());
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 1);
+
+    let missing = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[0x00, 0xD0, 0x70, 0x41, 0x00, 0xFC, 0x0F, 0x00, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+    let index_one = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x01, 1, 2])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xD0, 0x70, 0x41, 0x00, 0xFC, 0x0F, 0x01, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&index_one),
+        Err(Error::Invalid {
+            detail: "table index"
         })
     ));
     Ok(())

@@ -8,6 +8,8 @@
 //! the exact arithmetic and state-transition obligations implemented by `crates/ae-gc`; it is
 //! intentionally outside the Cargo crate because Verus uses its own frontend.
 
+#![crate_type = "lib"]
+
 use vstd::prelude::*;
 
 verus! {

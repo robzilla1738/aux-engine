@@ -367,7 +367,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence.
 
 ### N20 — M13 Formal Proof Closure, PGO/BOLT/Energy Tuning & Red Team
-- **State**: `active` (on `lane/n20-proofs`, based on `1f790d0`. Owns `proofs/` only. Execute the existing Verus URL and GC models if the toolchain can be installed without sudo. Do not edit crates, the ledger, or deny.toml.)
+- **State**: `verified` (checkpoint merged from `lane/n20-proofs` @ `0bdecbe`. Verus 0.2026.11.29.f823b28 `--no-cheating` accepted the GC model, 4 verified, and the URL model, 8 verified. Those files are models, not a proof extracted from `ae-gc` or `ae-url`. Verus used Rust 1.100.0. The repo pin stays 1.99.0. Kani, Lean, Miri, CHERI, SMT ISLE, PGO, BOLT, energy, and the red team were not run. This does not start N21.)
 - **Requirements covered**: §5 (every formal proof closed, unsafe ledger ratcheted to floor, CHERI provenance canary green), §23 (PGO, LTO, BOLT, runtime SIMD, memory <= 70% Chromium, energy <= Safari on Apple Silicon), §24 (independent external red team & bug bounty)
 - **Implementation prerequisites**: `N11`, `N12`, `N13`, `N14`, `N15`, `N16`, `N18`, `N19`
 - **Scope**: Whole-engine profiling, proof completion across `proofs/`, memory/power optimization, external red-team findings remediation.

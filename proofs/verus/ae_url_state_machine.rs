@@ -20,6 +20,8 @@
 //! Verification command (when Verus toolchain is provisioned in CI):
 //! `verus proofs/verus/ae_url_state_machine.rs`
 
+#![crate_type = "lib"]
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -258,7 +260,12 @@ pub open spec fn transition(
             _ => Outcome::Reconsume(State::Path),
         },
         State::RelativeSlash => match token {
-            InputClass::Slash | InputClass::Backslash if is_special(scheme) => {
+            // Verus rejects an or-pattern combined with a match guard. The two arms
+            // are the same transition: slash or backslash, and the scheme is special.
+            InputClass::Slash if is_special(scheme) => {
+                Outcome::Advance(State::SpecialAuthorityIgnoreSlashes)
+            }
+            InputClass::Backslash if is_special(scheme) => {
                 Outcome::Advance(State::SpecialAuthorityIgnoreSlashes)
             }
             InputClass::Slash => Outcome::Advance(State::Authority),

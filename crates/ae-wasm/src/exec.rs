@@ -32,7 +32,7 @@
 //! it. A non-null funcref stays on the stack and the following instruction runs.
 //! `br_on_non_null` does the opposite: a non-null funcref is the label's last
 //! branch value, and a null falls through. Typed `select` may choose a
-//! funcref. Untyped `select` rejects one. A funcref local starts null.
+//! funcref or an exnref. Untyped `select` rejects one. A funcref local starts null.
 //! A non-null funcref local is rejected. A nullable funcref global is
 //! `ref.null` or `ref.func`. A non-null funcref global is `ref.func` or an
 //! earlier immutable non-null funcref. `ref.null` does not initialize it.

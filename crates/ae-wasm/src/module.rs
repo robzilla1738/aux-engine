@@ -15,7 +15,12 @@
 //! Prefix `0x06` is active on table 0 when every init expression is `ref.func`,
 //! and a non-zero table index is rejected. Prefix `0x07` is declarative
 //! `ref.func`. It is not copied. `table.init` and `elem.drop` reject it.
-//! `ref.null` stays unsupported.
+//! An element-segment `ref.null` stays an unsupported constant expression.
+//! In a function body, `table.get` and `table.set` move a funcref in the one
+//! table, `ref.null` pushes null, `ref.func` pushes a function index, and
+//! `ref.is_null` returns 1 for null. Externref, `call_ref`, `return_call_ref`,
+//! `table.grow`, a second table, and a funcref function signature stay
+//! unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and

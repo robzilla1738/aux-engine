@@ -73,12 +73,16 @@
 //! `ref.func`. Prefix `0x05` is a passive `ref.func` segment. Prefix `0x06` is
 //! active on table 0 when every init expression is `ref.func`, and a non-zero
 //! table index is rejected. Prefix `0x07` is declarative `ref.func`. It is not
-//! copied. `table.init` and `elem.drop` reject it. `ref.null` stays unsupported.
+//! copied. `table.init` and `elem.drop` reject it. An element-segment
+//! `ref.null` stays an unsupported constant expression.
 //! An active element segment is dropped after its instantiation copy.
 //! The start function runs once after element and data initialization.
 //! A trap during that call fails instantiation.
-//! `table.get`, `table.set`, `ref.null`, `table.grow`, `call_ref`,
-//! `return_call_ref`, and a second table do not.
+//! `table.get` and `table.set` move a funcref in the one table and do not
+//! grow it. `ref.null` pushes null. `ref.func` pushes a function index.
+//! `ref.is_null` returns 1 for null. Externref, `call_ref`,
+//! `return_call_ref`, `table.grow`, a second table, and a funcref function
+//! signature stay unsupported.
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.

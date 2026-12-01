@@ -164,12 +164,22 @@ impl Edges<f64> {
 
 /// CSS `position` values this formatter lays out.
 ///
-/// Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `fixed` and `sticky` are rejected.
+/// Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `sticky` is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Position {
     Static,
     Relative,
     Absolute,
+    Fixed,
+}
+
+impl Position {
+    /// Out-of-flow boxes: `absolute` and its subset `fixed`.
+    ///
+    /// Spec: CSS 2.2 §9.6 and §9.6.1.
+    pub(crate) fn is_out_of_flow(self) -> bool {
+        matches!(self, Self::Absolute | Self::Fixed)
+    }
 }
 
 /// Resolved style the formatters actually read. Not a second computed-style type.
@@ -361,7 +371,7 @@ pub(crate) fn establishes_bfc(style: &UsedStyle, role: Role) -> bool {
         style.display,
         Display::FlowRoot | Display::InlineBlock | Display::Flex | Display::Grid | Display::Table
     ) || style.float_side.is_some()
-        || style.position == Position::Absolute
+        || style.position.is_out_of_flow()
         || style.overflow == OverflowAxes::NotVisible
 }
 
@@ -749,7 +759,7 @@ fn container_names_of(style: &ComputedStyle) -> Result<Vec<String>, LayoutError>
 }
 
 fn position_of(style: &ComputedStyle) -> Result<Position, LayoutError> {
-    // Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `fixed` and `sticky` are not absolute.
+    // Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `sticky` is not absolute.
     let value = one_keyword(
         style,
         "position",
@@ -759,7 +769,7 @@ fn position_of(style: &ComputedStyle) -> Result<Position, LayoutError> {
     match value.as_str() {
         "relative" => Ok(Position::Relative),
         "absolute" => Ok(Position::Absolute),
-        "fixed" => Err(LayoutError::unsupported("position", "fixed")),
+        "fixed" => Ok(Position::Fixed),
         "sticky" => Err(LayoutError::unsupported("position", "sticky")),
         _ => Ok(Position::Static),
     }

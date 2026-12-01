@@ -86,16 +86,22 @@ pub(crate) fn layout_block(
 ) -> Result<LaidBox, LayoutError> {
     let mut style = resolve(element.style, &ctx.inherited)?;
     style.display = blockify(style.display, ctx.role);
-    // Spec: CSS 2.2 §9.7. Absolute blockifies and computes `float` to `none`.
-    if style.position == Position::Absolute {
+    // Spec: CSS 2.2 §9.7. Absolute and fixed blockify and compute `float` to `none`.
+    if style.position.is_out_of_flow() {
         style.display = blockify(style.display, Role::Float);
     }
     if style.display == Display::None {
         return Ok(empty_box());
     }
-    // The root is the initial containing block. Its own absolute insets are not solved.
-    if ctx.role == Role::Root && style.position == Position::Absolute {
-        return Err(LayoutError::unsupported("position", "absolute"));
+    // The root is the initial containing block. Its own out-of-flow insets are not solved.
+    if ctx.role == Role::Root {
+        match style.position {
+            Position::Absolute => {
+                return Err(LayoutError::unsupported("position", "absolute"));
+            }
+            Position::Fixed => return Err(LayoutError::unsupported("position", "fixed")),
+            Position::Static | Position::Relative => {}
+        }
     }
     if style.display == Display::Inline {
         return Err(LayoutError::unsupported("display", "inline"));
@@ -348,9 +354,7 @@ fn is_in_flow_block(node: &Node<'_>, inherited: &Inherited) -> Result<bool, Layo
         return Ok(false);
     };
     let used = resolve(element.style, inherited)?;
-    if used.display == Display::None
-        || used.position == Position::Absolute
-        || used.float_side.is_some()
+    if used.display == Display::None || used.position.is_out_of_flow() || used.float_side.is_some()
     {
         return Ok(false);
     }
@@ -470,7 +474,7 @@ fn classify<'a>(
         Node::Text(text) => Ok(ChildKind::Text(text)),
         Node::Element(element) => {
             let used = resolve(element.style, inherited)?;
-            if used.display == Display::None || used.position == Position::Absolute {
+            if used.display == Display::None || used.position.is_out_of_flow() {
                 return Ok(ChildKind::Skip);
             }
             if used.float_side.is_some() {
@@ -508,7 +512,7 @@ fn push_inline<'a>(
     items: &mut Vec<InlineItem<'a>>,
 ) -> Result<(), LayoutError> {
     let used = resolve(element.style, inherited)?;
-    if used.position == Position::Absolute || used.display == Display::None {
+    if used.position.is_out_of_flow() || used.display == Display::None {
         return Ok(());
     }
     if used.float_side.is_some() {
@@ -932,6 +936,13 @@ fn finish_box(
     })
 }
 
+/// Places out-of-flow descendants against this box, or fixed ones against the root.
+///
+/// Spec: CSS 2.2 §10.1.4 (absolute: the padding edge of the nearest non-static
+/// ancestor, else the initial containing block) and §9.6.1 with §10.1 (fixed:
+/// the viewport, here the layout root's padding edge, regardless of any
+/// positioned ancestor). No transform or filter containing block is modeled,
+/// so nothing else can become a fixed box's containing block.
 fn place_absolutes(
     element: &ElementNode<'_>,
     env: &BoxEnv<'_>,
@@ -965,10 +976,11 @@ fn place_absolutes(
         fragmented,
         path: &mut path,
         state,
+        place_fixed: env.ctx.role == Role::Root,
     };
     for (index, child) in element.children.iter().enumerate() {
         walk.path.push(index);
-        place_abs_descendant(child, &inherited, style.display, &mut walk)?;
+        place_abs_descendant(child, &inherited, style.display, false, &mut walk)?;
         walk.path.pop();
     }
     Ok(())
@@ -981,12 +993,22 @@ struct AbsWalk<'a> {
     fragmented: bool,
     path: &'a mut Vec<usize>,
     state: &'a mut FlowState,
+    /// Only the root walk places fixed boxes, against its own padding edge.
+    ///
+    /// Spec: CSS 2.2 §9.6.1 and §10.1.
+    place_fixed: bool,
 }
 
+/// Walks one subtree placing out-of-flow boxes.
+///
+/// `fixed_only` is set once the walk crosses a positioned ancestor: absolutes
+/// below it were placed by that ancestor's own walk, but fixed boxes below it
+/// still belong to the root (CSS 2.2 §9.6.1 and §10.1).
 fn place_abs_descendant(
     node: &Node<'_>,
     inherited: &Inherited,
     parent_display: Display,
+    fixed_only: bool,
     walk: &mut AbsWalk<'_>,
 ) -> Result<(), LayoutError> {
     let Node::Element(element) = node else {
@@ -996,43 +1018,109 @@ fn place_abs_descendant(
     if used.display == Display::None {
         return Ok(());
     }
-    if used.position == Position::Absolute {
-        // A fragmented containing block is not the continuous padding edge.
-        if walk.fragmented {
-            return Err(LayoutError::unsupported("position", "absolute"));
+    if used.position == Position::Fixed {
+        // A non-root walk leaves this box for the root walk. Its own absolutes
+        // are placed when the root lays it out as a containing block.
+        if walk.place_fixed {
+            place_out_of_flow(element, inherited, "fixed", walk)?;
+            descend_abs_children(element, inherited, &used, true, walk)?;
         }
-        let static_pos = recorded_static(walk.state, walk.path);
-        let mut laid = layout_absolute(
-            element,
-            inherited,
-            walk.cb,
-            walk.origin,
-            walk.ctx,
-            static_pos,
-        )?;
-        prepend_path(&mut laid.containers, walk.path);
-        walk.state.containers.append(&mut laid.containers);
-        walk.state.children.push(laid.fragment);
+        return Ok(());
+    }
+    if used.position == Position::Absolute {
+        if !fixed_only {
+            place_out_of_flow(element, inherited, "absolute", walk)?;
+        }
+        if walk.place_fixed {
+            descend_abs_children(element, inherited, &used, true, walk)?;
+        }
         return Ok(());
     }
     if used.position != Position::Static {
         // This box already ran `place_absolutes` inside `layout_block`.
         // An inline or table-row containing block (CSS 2.2 §10.1.4) did not.
         let next = inherited.child(&used);
-        if !laid_out_as_box(parent_display, &used)
-            && contains_unplaced_absolute(element, &next, used.display)?
-        {
-            return Err(LayoutError::unsupported("position", "absolute"));
+        if !laid_out_as_box(parent_display, &used) {
+            if contains_unplaced_absolute(element, &next, used.display)? {
+                return Err(LayoutError::unsupported("position", "absolute"));
+            }
+            if walk.place_fixed && contains_fixed(element, &next)? {
+                return Err(LayoutError::unsupported("position", "fixed"));
+            }
+            return Ok(());
+        }
+        if walk.place_fixed {
+            descend_abs_children(element, inherited, &used, true, walk)?;
         }
         return Ok(());
     }
-    let next = inherited.child(&used);
+    descend_abs_children(element, inherited, &used, fixed_only, walk)
+}
+
+fn descend_abs_children(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    used: &UsedStyle,
+    fixed_only: bool,
+    walk: &mut AbsWalk<'_>,
+) -> Result<(), LayoutError> {
+    let next = inherited.child(used);
     for (index, child) in element.children.iter().enumerate() {
         walk.path.push(index);
-        place_abs_descendant(child, &next, used.display, walk)?;
+        place_abs_descendant(child, &next, used.display, fixed_only, walk)?;
         walk.path.pop();
     }
     Ok(())
+}
+
+/// Solves and lays out one out-of-flow box against `walk`'s containing block.
+///
+/// Absolute and fixed share the solver; only the containing block differs
+/// (CSS 2.2 §9.6.1, §10.3.7, and §10.6.4). A recorded static position exists
+/// only for a direct block-level child of that containing block, so a nested
+/// fixed box that needs one stays unsupported rather than placed at 0.
+fn place_out_of_flow(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    value: &str,
+    walk: &mut AbsWalk<'_>,
+) -> Result<(), LayoutError> {
+    // A fragmented containing block is not the continuous padding edge.
+    if walk.fragmented {
+        return Err(LayoutError::unsupported("position", value));
+    }
+    let static_pos = recorded_static(walk.state, walk.path);
+    let mut laid = layout_absolute(
+        element,
+        inherited,
+        walk.cb,
+        walk.origin,
+        walk.ctx,
+        static_pos,
+    )?;
+    prepend_path(&mut laid.containers, walk.path);
+    walk.state.containers.append(&mut laid.containers);
+    walk.state.children.push(laid.fragment);
+    Ok(())
+}
+
+fn contains_fixed(element: &ElementNode<'_>, inherited: &Inherited) -> Result<bool, LayoutError> {
+    for child in &element.children {
+        let Node::Element(child) = child else {
+            continue;
+        };
+        let used = resolve(child.style, inherited)?;
+        if used.display == Display::None {
+            continue;
+        }
+        if used.position == Position::Fixed {
+            return Ok(true);
+        }
+        if contains_fixed(child, &inherited.child(&used))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// True when layout built this child with `layout_block`.
@@ -1134,7 +1222,7 @@ fn note_ifc_static_absolutes(
         if used.display == Display::None {
             continue;
         }
-        if used.position != Position::Absolute {
+        if !used.position.is_out_of_flow() {
             break;
         }
         if is_block_level(used.display) {
@@ -1163,7 +1251,7 @@ fn note_grouped_static(
         return Ok(());
     };
     let used = resolve(element.style, &env.ctx.inherited.child(env.style))?;
-    if used.position != Position::Absolute || !is_block_level(used.display) {
+    if !used.position.is_out_of_flow() || !is_block_level(used.display) {
         return Ok(());
     }
     push_static_anchor(index, &used, env.ctx, env.style, env.metrics, state);
@@ -1279,7 +1367,7 @@ fn layout_absolute(
 ///
 /// Spec: CSS 2.2 §10.3.7. Text mins take the max and text maxes sum. An element
 /// child contributes the max of its own content sizes. `display: none` and
-/// absolutely positioned children are skipped. This box's border and padding
+/// out-of-flow children are skipped. This box's border and padding
 /// stay in the absolute solver's `extra` and are not added here.
 fn absolute_inline_content(
     element: &ElementNode<'_>,
@@ -1299,9 +1387,7 @@ fn absolute_inline_content(
             }
             Node::Element(nested) => {
                 let nested_used = resolve(nested.style, &child_inherited)?;
-                if nested_used.display == Display::None
-                    || nested_used.position == Position::Absolute
-                {
+                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
                     continue;
                 }
                 let (min, max) =
@@ -1469,9 +1555,7 @@ fn intrinsic_inline(
             }
             Node::Element(nested) => {
                 let nested_used = resolve(nested.style, &inherited.child(&used))?;
-                if nested_used.display == Display::None
-                    || nested_used.position == Position::Absolute
-                {
+                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
                     continue;
                 }
                 let (min, max) = intrinsic_inline(nested, fonts, &inherited.child(&used))?;
@@ -1580,9 +1664,7 @@ pub(crate) fn content_intrinsic(
             }
             Node::Element(nested) => {
                 let nested_used = resolve(nested.style, &next)?;
-                if nested_used.display == Display::None
-                    || nested_used.position == Position::Absolute
-                {
+                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
                     continue;
                 }
                 let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;

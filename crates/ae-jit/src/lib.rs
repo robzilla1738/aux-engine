@@ -9,6 +9,7 @@
 //! division, remainder, and computed unary minus is emitted the same way.
 //! Unary minus flips the IEEE-754 sign bit. Subtracting from zero does not:
 //! `-(+0)` must be `-0`. Those operators publish `Infinity` and `NaN`.
+//! Unary plus of a known number reuses that number, and any other unary plus deopts.
 //! Remainder follows `Number::remainder`. [`eval`]
 //! publishes that leaf with the existing W^X path.
 //! Every other function deopts to the Tier 0 interpreter in [`ae_js_vm`].
@@ -36,7 +37,7 @@ use ae_codegen::{
 use ae_gc::GcConfig;
 use ae_js_bytecode::{
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_MUL, BIN_REM, BIN_SHL, BIN_SHR,
-    BIN_SUB, BIN_USHR, ByteFunc, Constant, Op, Program, UN_MINUS, compile_script,
+    BIN_SUB, BIN_USHR, ByteFunc, Constant, Op, Program, UN_MINUS, UN_PLUS, compile_script,
 };
 use ae_js_syntax::parse_script;
 use ae_js_vm::{Realm, VmError};
@@ -117,9 +118,10 @@ pub enum Outcome {
 /// Division lowers to `fdiv` for known numeric inputs, including a non-finite
 /// result. Remainder lowers to `frem` for the same inputs. Computed unary minus
 /// xors the sign bit of a known number. A finite constant minus stays folded.
-/// A runtime unary minus deopts. `FCVTZS` is used only when the `f64` result is
-/// an exact `i64`. Arguments are the `ae-codegen` integer ABI and are not
-/// value-guarded. Any other opcode refuses with [`Baseline::Deopt`].
+/// A runtime unary minus deopts. Unary plus of a known number reuses that
+/// number, and any other unary plus deopts. `FCVTZS` is used only when the
+/// `f64` result is an exact `i64`. Arguments are the `ae-codegen` integer ABI
+/// and are not value-guarded. Any other opcode refuses with [`Baseline::Deopt`].
 ///
 /// # Errors
 /// Returns [`BaselineError::Codegen`] when a float leaf cannot read a blinding
@@ -284,7 +286,9 @@ impl Shape {
             Op::LoadArg { dst, index } => self.load_arg(dst, index),
             Op::Move { dst, src } => self.copy(dst, src),
             Op::Un { dst, op, src } => {
-                self.negate_const(dst, op, src) || self.negate_computed(dst, op, src)
+                self.plus(dst, op, src)
+                    || self.negate_const(dst, op, src)
+                    || self.negate_computed(dst, op, src)
             }
             Op::Bin {
                 dst,
@@ -327,6 +331,21 @@ impl Shape {
             return false;
         };
         self.write(dst, sym)
+    }
+
+    /// `ToNumber` of a value this shape already knows. The destination is that
+    /// symbol, not a new node. A runtime value, or any other opcode, returns false.
+    fn plus(&mut self, dst: u32, op: u8, src: u32) -> bool {
+        if op != UN_PLUS {
+            return false;
+        }
+        let Some(sym) = self.read(src) else {
+            return false;
+        };
+        match self.known(sym) {
+            Some(Fact::Int(_) | Fact::Num(_)) => self.write(dst, sym),
+            Some(Fact::Runtime) | None => false,
+        }
     }
 
     /// Finite constant unary minus. `-1/0` is this minus, then division.
@@ -907,7 +926,7 @@ mod tests {
     use ae_codegen::{CompileOptions, Function, Opcode};
     use ae_js_bytecode::{
         BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_MUL, BIN_SHL, BIN_SHR, BIN_SUB,
-        BIN_USHR, ByteFunc, Constant, Op,
+        BIN_USHR, ByteFunc, Constant, Op, UN_PLUS,
     };
 
     fn two_arg(op: u8) -> ByteFunc {
@@ -1579,5 +1598,89 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn unary_plus_reuses_a_known_number() -> Result<(), BaselineError> {
+        assert_reused_plus("+(20+22)", "20+22", 42)?;
+        assert_reused_plus("+(1.5+1.25)", "1.5+1.25", 2.75_f64.to_bits())?;
+        let program = bytecode("+(1/0)")?;
+        let func = entry(&program)?;
+        assert!(has_un_plus(func), "+(1/0) ops {:?}", func.ops);
+        let (value, code) = published("+(1/0)")?;
+        let (_, divided) = published("1/0")?;
+        assert_eq!(value, f64::INFINITY.to_bits());
+        assert_eq!(code.bytes(), divided.bytes(), "+(1/0)");
+        assert!(
+            fp_count(code.bytes(), FDIV) >= 1,
+            "+(1/0) fdiv missing in {:?}",
+            code.bytes()
+        );
+        assert_interpreted("+42", "42")?;
+        assert_interpreted("+'x'", "NaN")?;
+        assert!(
+            matches!(compile(&unary_plus_arg(), &[])?, Baseline::Deopt),
+            "runtime unary plus compiled"
+        );
+        Ok(())
+    }
+
+    fn has_un_plus(func: &ByteFunc) -> bool {
+        func.ops
+            .iter()
+            .any(|op| matches!(op, Op::Un { op: UN_PLUS, .. }))
+    }
+
+    fn assert_reused_plus(source: &str, plain: &str, expected: u64) -> Result<(), BaselineError> {
+        let program = bytecode(source)?;
+        let func = entry(&program)?;
+        assert!(has_un_plus(func), "{source} ops {:?}", func.ops);
+        let (value, code) = published(source)?;
+        let (plain_value, plain_code) = published(plain)?;
+        assert_eq!(value, expected, "{source}");
+        assert_eq!(plain_value, expected, "{plain}");
+        assert_eq!(code.bytes(), plain_code.bytes(), "{source}");
+        Ok(())
+    }
+
+    fn assert_interpreted(source: &str, expected: &str) -> Result<(), BaselineError> {
+        let program = bytecode(source)?;
+        let func = entry(&program)?;
+        assert!(
+            matches!(compile(func, &program.constants)?, Baseline::Deopt),
+            "{source} compiled"
+        );
+        match eval(source)? {
+            Outcome::Deoptimized { value } => {
+                assert_eq!(value, expected, "{source}");
+                Ok(())
+            }
+            Outcome::Emitted { value, .. } => {
+                Err(BaselineError::Bytecode(format!("{source} emitted {value}")))
+            }
+        }
+    }
+
+    fn unary_plus_arg() -> ByteFunc {
+        ByteFunc {
+            name: None,
+            length: 1,
+            ops: vec![
+                Op::LoadArg { dst: 0, index: 0 },
+                Op::Un {
+                    dst: 1,
+                    op: UN_PLUS,
+                    src: 0,
+                },
+                Op::Return { src: 1 },
+            ],
+            registers: 2,
+            strict: true,
+            arrow: true,
+            derived: false,
+            construct: false,
+            script: false,
+            field_inits: Vec::new(),
+        }
     }
 }

@@ -228,7 +228,10 @@ impl MemOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
     Unreachable,
-    /// `throw` of a tag index. Pops that tag's parameters and traps.
+    /// `throw` of a tag index. Pops that tag's parameters.
+    ///
+    /// A `try_table` catch for this tag branches to its label with those
+    /// parameters. Otherwise this traps.
     Throw(u32),
     Nop,
     Block {
@@ -247,6 +250,18 @@ pub(crate) enum Op {
         else_at: u32,
         end: u32,
         has_else: bool,
+    },
+    /// `try_table`. A block plus `catch` clauses.
+    ///
+    /// `catch_start` and `catch_len` index [`crate::validate::Body::catches`].
+    /// Each label depth is measured from this block. `catch_ref` and
+    /// `catch_all` are not represented.
+    TryTable {
+        params: u32,
+        results: u32,
+        end: u32,
+        catch_start: u32,
+        catch_len: u32,
     },
     Else,
     End,

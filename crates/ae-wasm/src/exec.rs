@@ -165,6 +165,8 @@ struct Frame {
     results: u32,
     end: usize,
     restart: Option<usize>,
+    /// `try_table` catch range in the function body, or none.
+    catches: Option<(u32, u32)>,
 }
 
 struct Activation {
@@ -562,6 +564,7 @@ impl Instance {
                 results,
                 end,
                 restart: None,
+                catches: None,
             }],
             pc: 0,
         })
@@ -642,7 +645,13 @@ impl Instance {
                 {
                     return Err(Error::broken("throw"));
                 }
-                return Err(Trap::UncaughtException.into());
+                match self.catch_depth(func_index, index, ctrls)? {
+                    Some(depth) => {
+                        stack.extend(args);
+                        jump(depth, stack, ctrls, pc)?;
+                    }
+                    None => return Err(Trap::UncaughtException.into()),
+                }
             }
             Op::Nop | Op::Else => {
                 if matches!(op, Op::Else) {
@@ -654,13 +663,13 @@ impl Instance {
                 params,
                 results,
                 end,
-            } => enter(stack, ctrls, params, results, end, None)?,
+            } => enter(stack, ctrls, params, results, end, None, None)?,
             Op::Loop {
                 params,
                 results,
                 end,
             } => {
-                enter(stack, ctrls, params, results, end, Some(*pc))?;
+                enter(stack, ctrls, params, results, end, Some(*pc), None)?;
             }
             Op::If {
                 params,
@@ -670,7 +679,7 @@ impl Instance {
                 has_else,
             } => {
                 let cond = pop_i32(stack)?;
-                enter(stack, ctrls, params, results, end, None)?;
+                enter(stack, ctrls, params, results, end, None, None)?;
                 if cond == 0 {
                     *pc = if has_else {
                         to_index(else_at)?.saturating_add(1)
@@ -679,6 +688,21 @@ impl Instance {
                     };
                 }
             }
+            Op::TryTable {
+                params,
+                results,
+                end,
+                catch_start,
+                catch_len,
+            } => enter(
+                stack,
+                ctrls,
+                params,
+                results,
+                end,
+                None,
+                Some((catch_start, catch_len)),
+            )?,
             Op::End => {
                 return Ok(match end_frame(stack, ctrls)? {
                     Some(values) => Flow::Done(values),
@@ -911,6 +935,34 @@ impl Instance {
             }
         }
         Ok(Flow::Next)
+    }
+
+    /// Depth of the first `try_table` catch for `tag`, measured from the top frame.
+    ///
+    /// Inner frames are searched first. Within one `try_table`, the first
+    /// matching catch wins. The stored label is relative to that `try_table`.
+    fn catch_depth(&self, func: usize, tag: u32, ctrls: &[Frame]) -> Result<Option<u32>, Error> {
+        let body = self.body(func)?;
+        for (offset, frame) in ctrls.iter().rev().enumerate() {
+            let Some((start, len)) = frame.catches else {
+                continue;
+            };
+            let start = to_index(start)?;
+            let len = to_index(len)?;
+            let end = start.checked_add(len).ok_or(Error::broken("catch"))?;
+            let catches = body.catches.get(start..end).ok_or(Error::broken("catch"))?;
+            for catch in catches {
+                if catch.tag != tag {
+                    continue;
+                }
+                let label = to_index(catch.label)?;
+                let depth = offset.checked_add(label).ok_or(Error::broken("catch"))?;
+                return Ok(Some(
+                    u32::try_from(depth).map_err(|_| Error::broken("catch"))?,
+                ));
+            }
+        }
+        Ok(None)
     }
 
     fn branch_label(
@@ -1636,6 +1688,7 @@ fn enter(
     results: u32,
     end: u32,
     restart: Option<usize>,
+    catches: Option<(u32, u32)>,
 ) -> Result<(), Error> {
     let param_count = to_index(params)?;
     if stack.len() < param_count {
@@ -1647,6 +1700,7 @@ fn enter(
         results,
         end: to_index(end)?,
         restart,
+        catches,
     });
     Ok(())
 }

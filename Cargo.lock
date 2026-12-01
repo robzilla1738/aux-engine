@@ -79,6 +79,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-jit"
+version = "0.1.0"
+dependencies = [
+ "ae-codegen",
+ "ae-gc",
+ "ae-js-bytecode",
+ "ae-js-syntax",
+ "ae-js-vm",
+]
+
+[[package]]
 name = "ae-jit-masm"
 version = "0.1.0"
 

@@ -14,6 +14,7 @@ use ae_jit_masm::thread_dispatch;
 use ae_js_bytecode::{Program, compile_script, rebase};
 use ae_js_syntax::parse_script;
 
+use crate::bigint::BigInt;
 use crate::cell::JsCell;
 use crate::native;
 use crate::value;
@@ -82,6 +83,7 @@ pub struct Realm {
     program: Program,
     symbols: Vec<Option<String>>,
     symbol_registry: Vec<(String, u32)>,
+    bigints: Vec<BigInt>,
     regexp_statics: [String; 9],
     prng: u64,
     dispatch: Vec<u8>,
@@ -132,6 +134,7 @@ impl Realm {
                 Some("Symbol.toStringTag".to_owned()),
             ],
             symbol_registry: Vec::new(),
+            bigints: Vec::new(),
             regexp_statics: std::array::from_fn(|_| String::new()),
             prng: 0xA5A5_5A5A_0123_4567,
             dispatch: image.code,
@@ -151,6 +154,7 @@ impl Realm {
         let main = link(&mut self.program, compiled)?;
         let symbols = std::mem::take(&mut self.symbols);
         let symbol_registry = std::mem::take(&mut self.symbol_registry);
+        let bigints = std::mem::take(&mut self.bigints);
         let regexp_statics = std::mem::take(&mut self.regexp_statics);
         let prng = self.prng;
         let program = self.program.clone();
@@ -160,6 +164,7 @@ impl Realm {
                 program,
                 symbols,
                 symbol_registry,
+                bigints,
                 regexp_statics,
                 prng,
             ) {
@@ -171,13 +176,15 @@ impl Realm {
                 result,
                 vm.symbols,
                 vm.symbol_registry,
+                vm.bigints,
                 vm.regexp_statics,
                 vm.prng,
             ))
         });
-        let (result, symbols, symbol_registry, regexp_statics, prng) = packed?;
+        let (result, symbols, symbol_registry, bigints, regexp_statics, prng) = packed?;
         self.symbols = symbols;
         self.symbol_registry = symbol_registry;
+        self.bigints = bigints;
         self.regexp_statics = regexp_statics;
         self.prng = prng;
         result
@@ -222,6 +229,11 @@ impl Realm {
             push_u32(&mut bytes, *offset);
         }
         push_bytes(&mut bytes, &self.program.to_bytes())?;
+        // Appended after the v1 body; older images simply end earlier.
+        push_u32(&mut bytes, u32_len(self.bigints.len())?);
+        for bigint in &self.bigints {
+            push_bytes(&mut bytes, bigint.to_signed_decimal().as_bytes())?;
+        }
         Ok(RealmSnapshot { bytes })
     }
 
@@ -284,6 +296,18 @@ impl Realm {
         let program_bytes = cur.bytes_owned()?;
         let program =
             Program::from_bytes(&program_bytes).map_err(|err| VmError::Host(err.to_string()))?;
+        let mut bigints = Vec::new();
+        if cur.index < cur.bytes.len() {
+            let bigint_len = cur.u32()?;
+            for _ in 0..bigint_len {
+                let text_bytes = cur.bytes_owned()?;
+                let text =
+                    String::from_utf8(text_bytes).map_err(|err| VmError::Host(err.to_string()))?;
+                let value = BigInt::parse_string(&text)
+                    .ok_or_else(|| VmError::Host("bad BigInt in realm snapshot".to_owned()))?;
+                bigints.push(value);
+            }
+        }
         if cur.index != cur.bytes.len() {
             return Err(VmError::Host("trailing realm snapshot bytes".to_owned()));
         }
@@ -291,6 +315,7 @@ impl Realm {
         self.program = program;
         self.symbols = symbols;
         self.symbol_registry = symbol_registry;
+        self.bigints = bigints;
         self.regexp_statics = regexp_statics;
         self.prng = prng;
         self.dispatch = dispatch;
@@ -454,6 +479,13 @@ impl<'gc> Val<'gc> {
         }
     }
 
+    pub(crate) fn bigint(id: u32) -> Self {
+        Self {
+            bits: value::bigint_bits(id),
+            cell: None,
+        }
+    }
+
     fn from_cell(cell: Gc<'gc, JsCell>) -> Self {
         Self {
             bits: value::heap_bits(cell.compressed().raw()),
@@ -594,6 +626,7 @@ pub(crate) struct Interp<'gc> {
     program: Program,
     symbols: Vec<Option<String>>,
     symbol_registry: Vec<(String, u32)>,
+    bigints: Vec<BigInt>,
     regexp_statics: [String; 9],
     prng: u64,
     pub(crate) global: Gc<'gc, JsCell>,

@@ -65,6 +65,9 @@ pub(crate) enum Tok {
         value: f64,
         legacy: NumericLegacy,
     },
+    /// `BigInt` literal body: decimal digits or a `0x`/`0o`/`0b` run, `_` removed.
+    /// Spec: ECMA-262 §12.8.3 (`BigIntLiteral`).
+    BigInt(String),
     String {
         value: String,
         legacy_octal_escape: bool,
@@ -437,6 +440,20 @@ impl<'a> Lexer<'a> {
                     if digits.is_empty() {
                         return Err(self.error("missing digits in numeric literal"));
                     }
+                    if self.peek() == Some('n') {
+                        // Spec: ECMA-262 §12.8.3 (`HexBigIntLiteral` and kin).
+                        let radix = radix_value(mark);
+                        for ch in digits.chars() {
+                            if f64::from(hex_val(ch)) >= radix {
+                                return Err(
+                                    self.error("digit does not fit the numeric literal radix")
+                                );
+                            }
+                        }
+                        self.bump();
+                        self.reject_ident_suffix()?;
+                        return Ok(Tok::BigInt(format!("0{mark}{digits}")));
+                    }
                     self.reject_ident_suffix()?;
                     let value = int_from_digits(&digits, radix_value(mark))?;
                     return Ok(Tok::Number {
@@ -468,7 +485,13 @@ impl<'a> Lexer<'a> {
                     .peek()
                     .is_some_and(|c| c == '.' || c == 'e' || c == 'E')
             {
-                self.reject_bigint_or_ident()?;
+                // Spec: ECMA-262 §12.8.3 has no legacy-octal `BigInt` production.
+                if self.peek() == Some('n') {
+                    return Err(
+                        self.error("BigInt suffix is not allowed on a legacy octal literal")
+                    );
+                }
+                self.reject_ident_suffix()?;
                 let text = self.src.get(rest_start..self.i).unwrap_or("");
                 let digits: String = text.chars().filter(|c| *c != '_').collect();
                 if saw_89 {
@@ -507,7 +530,9 @@ impl<'a> Lexer<'a> {
             // already handled above when there is no fraction; a fraction makes it decimal.
             legacy = NumericLegacy::None;
         }
+        let mut saw_fraction_or_exponent = false;
         if self.peek() == Some('.') && self.peek_at(1).is_none_or(|c| c != '.') {
+            saw_fraction_or_exponent = true;
             self.bump();
             text.push('.');
             while let Some(c) = self.peek() {
@@ -522,6 +547,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if matches!(self.peek(), Some('e' | 'E')) {
+            saw_fraction_or_exponent = true;
             text.push(self.bump().unwrap_or('e'));
             if matches!(self.peek(), Some('+' | '-')) {
                 text.push(self.bump().unwrap_or('+'));
@@ -542,7 +568,16 @@ impl<'a> Lexer<'a> {
                 return Err(self.error("missing exponent"));
             }
         }
-        self.reject_bigint_or_ident()?;
+        if self.peek() == Some('n') {
+            // Spec: ECMA-262 §12.8.3 (`DecimalBigIntLiteral` is integer-only).
+            if saw_fraction_or_exponent {
+                return Err(self.error("BigInt literal must be an integer"));
+            }
+            self.bump();
+            self.reject_ident_suffix()?;
+            return Ok(Tok::BigInt(text));
+        }
+        self.reject_ident_suffix()?;
         let value = parse_decimal(&text)?;
         Ok(Tok::Number { value, legacy })
     }
@@ -579,18 +614,14 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        self.reject_bigint_or_ident()?;
+        if self.peek() == Some('n') {
+            return Err(self.error("BigInt literal must be an integer"));
+        }
+        self.reject_ident_suffix()?;
         Ok(Tok::Number {
             value: parse_decimal(&text)?,
             legacy,
         })
-    }
-
-    fn reject_bigint_or_ident(&mut self) -> Result<(), SyntaxError> {
-        if self.peek() == Some('n') {
-            return Err(self.error("BigInt literals are not implemented"));
-        }
-        self.reject_ident_suffix()
     }
 
     fn reject_ident_suffix(&mut self) -> Result<(), SyntaxError> {
@@ -1091,6 +1122,7 @@ pub(crate) fn allows_regexp(kind: &Tok) -> bool {
         kind,
         Tok::Ident(_)
             | Tok::Number { .. }
+            | Tok::BigInt(_)
             | Tok::String { .. }
             | Tok::Regex { .. }
             | Tok::Template { .. }

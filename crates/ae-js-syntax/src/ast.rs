@@ -497,6 +497,10 @@ pub enum Expr {
         /// Legacy spelling, if any.
         legacy: NumericLegacy,
     },
+    /// `BigInt` literal. The text is the unsigned digit run (decimal, or with a
+    /// `0x`/`0o`/`0b` prefix), separators removed.
+    /// Spec: ECMA-262 §12.8.3 (`BigIntLiteral`).
+    BigInt(String),
     /// String literal.
     String {
         /// Value.

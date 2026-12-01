@@ -179,6 +179,7 @@ impl<'gc> Interp<'gc> {
         program: Program,
         symbols: Vec<Option<String>>,
         symbol_registry: Vec<(String, u32)>,
+        bigints: Vec<crate::bigint::BigInt>,
         regexp_statics: [String; 9],
         prng: u64,
     ) -> Result<Self, VmError> {
@@ -238,6 +239,7 @@ impl<'gc> Interp<'gc> {
             program,
             symbols,
             symbol_registry,
+            bigints,
             regexp_statics,
             prng,
             global,
@@ -411,6 +413,12 @@ impl<'gc> Interp<'gc> {
                 let value = match constant {
                     Constant::Number(number) => Val::number(number),
                     Constant::String(text) => self.new_string(&text)?,
+                    // Spec: ECMA-262 §12.8.3.2 (`NumericValue` of a literal).
+                    Constant::BigInt(text) => {
+                        let parsed = crate::bigint::BigInt::parse_literal(&text)
+                            .ok_or_else(|| host("bad BigInt constant"))?;
+                        self.new_bigint(parsed)
+                    }
                 };
                 self.write_reg(dst, value)
             }

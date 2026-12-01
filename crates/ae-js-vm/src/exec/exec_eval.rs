@@ -11,12 +11,15 @@ use ae_js_bytecode::{
 };
 use ae_regex::RegExp;
 
+use crate::bigint::BigInt;
 use crate::cell::{
     JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_BOOL, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER,
     KIND_ORDINARY, KIND_REGEXP, KIND_STRING,
 };
 use crate::native::SYM_TO_PRIMITIVE;
-use crate::value::{self, TAG_FALSE, TAG_NULL, TAG_SYMBOL, TAG_TRUE, TAG_UNDEF, TAG_UNINIT};
+use crate::value::{
+    self, TAG_BIGINT, TAG_FALSE, TAG_NULL, TAG_SYMBOL, TAG_TRUE, TAG_UNDEF, TAG_UNINIT,
+};
 
 use super::exec_run::{fail_gc, numeric_text};
 use super::{
@@ -72,6 +75,9 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn display(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
+        if let Some(bigint) = self.as_bigint(val) {
+            return Ok(bigint.display());
+        }
         if self.symbol_id(val).is_some() {
             let id = value::payload(val.bits);
             let desc = self
@@ -198,6 +204,30 @@ impl<'gc> Interp<'gc> {
         } else {
             Some(value::payload(val.bits))
         }
+    }
+
+    pub(crate) fn bigint_id(&self, val: Val<'gc>) -> Option<u32> {
+        if val.cell.is_some() || value::tag_of(val.bits) != Some(TAG_BIGINT) {
+            None
+        } else {
+            Some(value::payload(val.bits))
+        }
+    }
+
+    /// The mathematical value behind a `BigInt` immediate, if any
+    /// (ECMA-262 §6.1.6.2).
+    pub(crate) fn as_bigint(&self, val: Val<'gc>) -> Option<BigInt> {
+        let id = self.bigint_id(val)?;
+        self.bigints.get(value::u32_as_usize(id)).cloned()
+    }
+
+    /// Intern a `BigInt` mathematical value as an immediate.
+    pub(crate) fn new_bigint(&mut self, value: BigInt) -> Val<'gc> {
+        let Ok(id) = u32::try_from(self.bigints.len()) else {
+            return Val::bigint(u32::MAX);
+        };
+        self.bigints.push(value);
+        Val::bigint(id)
     }
 
     pub(crate) fn symbol_key(&self, id: u32) -> Option<String> {
@@ -356,6 +386,10 @@ impl<'gc> Interp<'gc> {
     // These `To*` operations allocate and throw, so the receiver is `&mut`.
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_boolean(&mut self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        // Spec: ECMA-262 §7.1.2 (`0n` is the only falsy `BigInt`).
+        if let Some(bigint) = self.as_bigint(val) {
+            return Ok(!bigint.is_zero());
+        }
         if self.is_object(val)? {
             return Ok(true);
         }
@@ -381,6 +415,10 @@ impl<'gc> Interp<'gc> {
         }
         if self.symbol_id(val).is_some() {
             return Err(self.type_error("Cannot convert a Symbol value to a number"));
+        }
+        // Spec: ECMA-262 §7.1.4 (`ToNumber` on a `BigInt` throws `TypeError`).
+        if self.bigint_id(val).is_some() {
+            return Err(self.type_error("Cannot convert a BigInt value to a number"));
         }
         if let Some(text) = self.primitive_string(val)? {
             return Ok(numeric_text(&text));
@@ -408,6 +446,10 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn to_string(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
         if self.symbol_id(val).is_some() {
             return Err(self.type_error("Cannot convert a Symbol value to a string"));
+        }
+        // Spec: ECMA-262 §7.1.17 via `BigInt::toString` at radix 10.
+        if let Some(bigint) = self.as_bigint(val) {
+            return Ok(bigint.to_string_radix10());
         }
         if let Some(text) = self.primitive_string(val)? {
             return Ok(text);
@@ -520,6 +562,10 @@ impl<'gc> Interp<'gc> {
         if let (Some(a), Some(b)) = (self.symbol_id(left), self.symbol_id(right)) {
             return Ok(a == b);
         }
+        // Spec: ECMA-262 §7.2.16 (`BigInt::equal` on the mathematical values).
+        if let (Some(a), Some(b)) = (self.as_bigint(left), self.as_bigint(right)) {
+            return Ok(a == b);
+        }
         if let (Some(a), Some(b)) = (self.as_bool(left), self.as_bool(right)) {
             return Ok(a == b);
         }
@@ -553,6 +599,33 @@ impl<'gc> Interp<'gc> {
         }
         if self.is_nullish(left) && self.is_nullish(right) {
             return Ok(true);
+        }
+        // Spec: ECMA-262 §7.2.14 `BigInt` steps (vs String via `StringToBigInt`,
+        // vs Number mathematically, vs Object via `ToPrimitive`). A Boolean other
+        // side falls through to the generic Boolean-to-Number step below.
+        if let Some(bigint) = self.as_bigint(left) {
+            if let Some(text) = self.primitive_string(right)? {
+                return Ok(BigInt::parse_string(&text).is_some_and(|parsed| parsed == bigint));
+            }
+            if let Some(number) = self.as_number(right) {
+                return Ok(bigint.cmp_f64(number) == Some(core::cmp::Ordering::Equal));
+            }
+            if self.is_object(right)? {
+                let prim = self.to_primitive(right, Hint::Default)?;
+                return self.loose_eq(left, prim);
+            }
+        }
+        if let Some(bigint) = self.as_bigint(right) {
+            if let Some(text) = self.primitive_string(left)? {
+                return Ok(BigInt::parse_string(&text).is_some_and(|parsed| parsed == bigint));
+            }
+            if let Some(number) = self.as_number(left) {
+                return Ok(bigint.cmp_f64(number) == Some(core::cmp::Ordering::Equal));
+            }
+            if self.is_object(left)? {
+                let prim = self.to_primitive(left, Hint::Default)?;
+                return self.loose_eq(prim, right);
+            }
         }
         if let Some(number) = self.as_number(left) {
             if self.primitive_string(right)?.is_some() {

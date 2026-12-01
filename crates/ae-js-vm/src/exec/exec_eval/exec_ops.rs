@@ -10,11 +10,12 @@ use ae_js_bytecode::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, CALL_METHOD, CALL_NEW,
-    DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF,
-    UN_VOID,
+    DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT,
+    UN_PLUS, UN_TYPEOF, UN_VOID,
 };
 use ae_regex::RegExp;
 
+use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV,
     KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_REGEXP, KIND_STRING, Key, Prop,
@@ -30,6 +31,12 @@ use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, PKey, Pending, Phase, ReMatch, TryRec,
     Val, host,
 };
+
+/// `ToNumeric` result (ECMA-262 §7.1.3).
+enum Numeric {
+    Number(f64),
+    BigInt(BigInt),
+}
 
 struct PropView {
     index: usize,
@@ -1409,25 +1416,11 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         match op {
             BIN_ADD => self.add(left, right),
-            BIN_SUB => Ok(Val::number(self.to_number(left)? - self.to_number(right)?)),
-            BIN_MUL => Ok(Val::number(self.to_number(left)? * self.to_number(right)?)),
-            BIN_DIV => Ok(Val::number(self.to_number(left)? / self.to_number(right)?)),
-            BIN_REM => Ok(Val::number(self.to_number(left)? % self.to_number(right)?)),
-            BIN_POW => Ok(Val::number(
-                self.to_number(left)?.powf(self.to_number(right)?),
-            )),
-            BIN_SHL => Ok(Val::number(f64::from(self.shift_left(left, right)?))),
-            BIN_SHR => Ok(Val::number(f64::from(self.shift_right(left, right)?))),
-            BIN_USHR => Ok(Val::number(f64::from(self.shift_ushr(left, right)?))),
-            BIN_BIT_AND => Ok(Val::number(f64::from(
-                self.to_i32(left)? & self.to_i32(right)?,
-            ))),
-            BIN_BIT_OR => Ok(Val::number(f64::from(
-                self.to_i32(left)? | self.to_i32(right)?,
-            ))),
-            BIN_BIT_XOR => Ok(Val::number(f64::from(
-                self.to_i32(left)? ^ self.to_i32(right)?,
-            ))),
+            // Spec: ECMA-262 §13.15.3 (`ApplyStringOrNumericBinaryOperator`):
+            // both sides go through `ToNumeric`, and mixing `BigInt` with
+            // Number is a `TypeError`.
+            BIN_SUB | BIN_MUL | BIN_DIV | BIN_REM | BIN_POW | BIN_SHL | BIN_SHR | BIN_USHR
+            | BIN_BIT_AND | BIN_BIT_OR | BIN_BIT_XOR => self.numeric_binary(op, left, right),
             BIN_EQ => Ok(Val::bool(self.loose_eq(left, right)?)),
             BIN_NE => Ok(Val::bool(!self.loose_eq(left, right)?)),
             BIN_SEQ => Ok(Val::bool(self.strict_eq(left, right)?)),
@@ -1451,12 +1444,117 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `ToNumeric` (ECMA-262 §7.1.3): `ToPrimitive` with the number hint,
+    /// then a `BigInt` stays a `BigInt` and everything else goes to Number.
+    #[allow(clippy::wrong_self_convention)]
+    fn to_numeric(&mut self, value: Val<'gc>) -> Result<Numeric, Fail<'gc>> {
+        let prim = self.to_primitive(value, Hint::Number)?;
+        if let Some(bigint) = self.as_bigint(prim) {
+            return Ok(Numeric::BigInt(bigint));
+        }
+        Ok(Numeric::Number(self.to_number(prim)?))
+    }
+
+    fn numeric_binary(
+        &mut self,
+        op: u8,
+        left: Val<'gc>,
+        right: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let left = self.to_numeric(left)?;
+        let right = self.to_numeric(right)?;
+        match (left, right) {
+            (Numeric::Number(a), Numeric::Number(b)) => {
+                let amount = value::to_uint32(b) & 31;
+                let result = match op {
+                    BIN_SUB => a - b,
+                    BIN_MUL => a * b,
+                    BIN_DIV => a / b,
+                    BIN_REM => a % b,
+                    BIN_POW => a.powf(b),
+                    BIN_SHL => f64::from(value::to_int32(a).wrapping_shl(amount)),
+                    BIN_SHR => f64::from(value::to_int32(a).wrapping_shr(amount)),
+                    BIN_USHR => f64::from(value::to_uint32(a).wrapping_shr(amount)),
+                    BIN_BIT_AND => f64::from(value::to_int32(a) & value::to_int32(b)),
+                    BIN_BIT_OR => f64::from(value::to_int32(a) | value::to_int32(b)),
+                    BIN_BIT_XOR => f64::from(value::to_int32(a) ^ value::to_int32(b)),
+                    _ => return Err(host("bad numeric operator")),
+                };
+                Ok(Val::number(result))
+            }
+            (Numeric::BigInt(a), Numeric::BigInt(b)) => self.bigint_binary(op, &a, &b),
+            _ => {
+                Err(self.type_error("Cannot mix BigInt and other types, use explicit conversions"))
+            }
+        }
+    }
+
+    /// `BigInt` arithmetic dispatch (ECMA-262 §6.1.6.2, §13.15.3).
+    fn bigint_binary(&mut self, op: u8, a: &BigInt, b: &BigInt) -> Result<Val<'gc>, Fail<'gc>> {
+        let result = match op {
+            BIN_ADD => a.add(b),
+            BIN_SUB => a.sub(b),
+            BIN_MUL => a.mul(b),
+            BIN_DIV => a
+                .divmod(b)
+                .map(|(quotient, _)| quotient)
+                .ok_or_else(|| self.range_error("Division by zero"))?,
+            BIN_REM => a
+                .divmod(b)
+                .map(|(_, remainder)| remainder)
+                .ok_or_else(|| self.range_error("Division by zero"))?,
+            BIN_POW => match a.pow(b) {
+                Ok(value) => value,
+                Err(BigIntError::NegativeExponent) => {
+                    return Err(self.range_error("Exponent must be positive"));
+                }
+                Err(BigIntError::TooLarge) => {
+                    return Err(self.range_error("Maximum BigInt size exceeded"));
+                }
+            },
+            BIN_SHL => match a.shl(b) {
+                Ok(value) => value,
+                Err(_) => return Err(self.range_error("Maximum BigInt size exceeded")),
+            },
+            BIN_SHR => match a.shr(b) {
+                Ok(value) => value,
+                Err(_) => return Err(self.range_error("Maximum BigInt size exceeded")),
+            },
+            // Spec: ECMA-262 §6.1.6.2.9 `unsignedRightShift` always throws.
+            BIN_USHR => {
+                return Err(self.type_error("BigInts have no unsigned right shift, use >> instead"));
+            }
+            BIN_BIT_AND => a.bit_and(b),
+            BIN_BIT_OR => a.bit_or(b),
+            BIN_BIT_XOR => a.bit_xor(b),
+            _ => return Err(host("bad BigInt operator")),
+        };
+        Ok(self.new_bigint(result))
+    }
+
     pub(crate) fn unary(&mut self, op: u8, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         match op {
+            // Spec: ECMA-262 §13.5.4 unary `+` is `ToNumber`, which throws on
+            // a `BigInt`; unary `-` and `~` go through `ToNumeric` (§13.5.5–6).
             UN_PLUS => Ok(Val::number(self.to_number(value)?)),
-            UN_MINUS => Ok(Val::number(-self.to_number(value)?)),
+            UN_MINUS => match self.to_numeric(value)? {
+                Numeric::BigInt(bigint) => Ok(self.new_bigint(bigint.neg())),
+                Numeric::Number(number) => Ok(Val::number(-number)),
+            },
             UN_NOT => Ok(Val::bool(!self.to_boolean(value)?)),
-            UN_BITNOT => Ok(Val::number(f64::from(!self.to_i32(value)?))),
+            UN_BITNOT => match self.to_numeric(value)? {
+                Numeric::BigInt(bigint) => Ok(self.new_bigint(bigint.bit_not())),
+                Numeric::Number(number) => Ok(Val::number(f64::from(!value::to_int32(number)))),
+            },
+            // Spec: ECMA-262 §13.4 (`++`/`--` step in the numeric type).
+            UN_INC => match self.to_numeric(value)? {
+                Numeric::BigInt(bigint) => Ok(self.new_bigint(bigint.add(&BigInt::one()))),
+                Numeric::Number(number) => Ok(Val::number(number + 1.0)),
+            },
+            UN_DEC => match self.to_numeric(value)? {
+                Numeric::BigInt(bigint) => Ok(self.new_bigint(bigint.sub(&BigInt::one()))),
+                Numeric::Number(number) => Ok(Val::number(number - 1.0)),
+            },
             UN_TYPEOF => {
                 let text = self.type_name(value)?;
                 Ok(self.new_string(&text)?)
@@ -2758,6 +2856,10 @@ impl<'gc> Interp<'gc> {
         if self.is_callable(value)? || self.is_undefined(value) || self.symbol_id(value).is_some() {
             return Ok(None);
         }
+        // Spec: ECMA-262 §25.5.2 (`SerializeJSONProperty` throws on `BigInt`).
+        if self.bigint_id(value).is_some() {
+            return Err(self.type_error("Do not know how to serialize a BigInt"));
+        }
         if self.is_null(value) {
             return Ok(Some("null".to_owned()));
         }
@@ -2846,20 +2948,57 @@ impl<'gc> Interp<'gc> {
     }
 
     fn add(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: ECMA-262 §13.15.3. A String on either side concatenates
+        // (a `BigInt` stringifies); otherwise both sides are `ToNumeric` and
+        // a `BigInt`/Number mix is a `TypeError`.
         let left = self.to_primitive(left, Hint::Default)?;
         let right = self.to_primitive(right, Hint::Default)?;
         if self.primitive_string(left)?.is_some() || self.primitive_string(right)?.is_some() {
             let text = format!("{}{}", self.to_string(left)?, self.to_string(right)?);
             return self.new_string(&text);
         }
+        if let (Some(a), Some(b)) = (self.as_bigint(left), self.as_bigint(right)) {
+            return Ok(self.new_bigint(a.add(&b)));
+        }
+        if self.bigint_id(left).is_some() || self.bigint_id(right).is_some() {
+            return Err(
+                self.type_error("Cannot mix BigInt and other types, use explicit conversions")
+            );
+        }
         Ok(Val::number(self.to_number(left)? + self.to_number(right)?))
     }
 
     fn compare(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<Option<bool>, Fail<'gc>> {
+        // Spec: ECMA-262 §7.2.13 (`Abstract Relational Comparison`). `None`
+        // is the spec's *undefined* (NaN, or an unparseable String against a
+        // `BigInt`).
         let left = self.to_primitive(left, Hint::Number)?;
         let right = self.to_primitive(right, Hint::Number)?;
         if let (Some(l), Some(r)) = (self.primitive_string(left)?, self.primitive_string(right)?) {
             return Ok(Some(l < r));
+        }
+        if let Some(bigint) = self.as_bigint(left) {
+            if let Some(text) = self.primitive_string(right)? {
+                return Ok(BigInt::parse_string(&text)
+                    .map(|parsed| bigint.cmp(&parsed) == core::cmp::Ordering::Less));
+            }
+            if let Some(other) = self.as_bigint(right) {
+                return Ok(Some(bigint.cmp(&other) == core::cmp::Ordering::Less));
+            }
+            let number = self.to_number(right)?;
+            return Ok(bigint
+                .cmp_f64(number)
+                .map(|order| order == core::cmp::Ordering::Less));
+        }
+        if let Some(bigint) = self.as_bigint(right) {
+            if let Some(text) = self.primitive_string(left)? {
+                return Ok(BigInt::parse_string(&text)
+                    .map(|parsed| parsed.cmp(&bigint) == core::cmp::Ordering::Less));
+            }
+            let number = self.to_number(left)?;
+            return Ok(bigint
+                .cmp_f64(number)
+                .map(|order| order == core::cmp::Ordering::Greater));
         }
         let left = self.to_number(left)?;
         let right = self.to_number(right)?;
@@ -2867,30 +3006,6 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         }
         Ok(Some(left < right))
-    }
-
-    #[allow(clippy::wrong_self_convention)]
-    fn to_i32(&mut self, value: Val<'gc>) -> Result<i32, Fail<'gc>> {
-        Ok(value::to_int32(self.to_number(value)?))
-    }
-
-    fn shift_left(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<i32, Fail<'gc>> {
-        let amount = self.shift_amount(right)?;
-        Ok(self.to_i32(left)?.wrapping_shl(amount))
-    }
-
-    fn shift_right(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<i32, Fail<'gc>> {
-        let amount = self.shift_amount(right)?;
-        Ok(self.to_i32(left)?.wrapping_shr(amount))
-    }
-
-    fn shift_ushr(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<u32, Fail<'gc>> {
-        let amount = self.shift_amount(right)?;
-        Ok(value::to_uint32(self.to_number(left)?).wrapping_shr(amount))
-    }
-
-    fn shift_amount(&mut self, value: Val<'gc>) -> Result<u32, Fail<'gc>> {
-        Ok(value::to_uint32(self.to_number(value)?) & 31)
     }
 
     fn instance_of(&mut self, value: Val<'gc>, ctor: Val<'gc>) -> Result<bool, Fail<'gc>> {

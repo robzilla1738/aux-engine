@@ -6,13 +6,16 @@
 
 use std::fmt;
 
-/// Number, string, or no payload. Booleans, null, and undefined are opcodes.
+/// Number, string, `BigInt`, or no payload. Booleans, null, and undefined are opcodes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
     /// IEEE-754 value. NaN is canonicalized by the VM, not here.
     Number(f64),
     /// UTF-8 string constant (ECMAScript strings are UTF-16 at runtime).
     String(String),
+    /// `BigInt` literal body: decimal digits or a `0x`/`0o`/`0b` run.
+    /// Spec: ECMA-262 §12.8.3 (`BigIntLiteral`). The VM owns the value domain.
+    BigInt(String),
 }
 
 /// One compiled function, script, arrow, method, or constructor.
@@ -129,6 +132,11 @@ pub const UN_BITNOT: u8 = 4;
 pub const UN_TYPEOF: u8 = 5;
 /// `void`
 pub const UN_VOID: u8 = 6;
+/// Increment by one in the operand's numeric type (`ToNumeric`, ECMA-262 §13.4).
+/// Lowering `++` to binary `+ 1` would stringify strings and reject `BigInt`s.
+pub const UN_INC: u8 = 7;
+/// Decrement by one in the operand's numeric type (ECMA-262 §13.4).
+pub const UN_DEC: u8 = 8;
 
 /// Jump when ToBoolean is false.
 pub const WHEN_FALSY: u8 = 0;
@@ -572,6 +580,10 @@ impl Program {
                     out.push(2);
                     write_str(&mut out, text);
                 }
+                Constant::BigInt(text) => {
+                    out.push(3);
+                    write_str(&mut out, text);
+                }
             }
         }
         write_u32(&mut out, u32_len(self.functions.len()));
@@ -619,6 +631,7 @@ impl Program {
                     constants.push(Constant::Number(f64::from_bits(bits)));
                 }
                 2 => constants.push(Constant::String(read_str(bytes, &mut i)?)),
+                3 => constants.push(Constant::BigInt(read_str(bytes, &mut i)?)),
                 _ => {
                     return Err(DecodeError {
                         message: "bad constant tag".to_owned(),

@@ -1079,6 +1079,10 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(Expr::Number { value, legacy })
             }
+            Tok::BigInt(text) => {
+                self.advance()?;
+                Ok(Expr::BigInt(text))
+            }
             Tok::String {
                 value,
                 legacy_octal_escape,
@@ -2028,6 +2032,7 @@ fn propagate_strict_expr(expr: &mut Expr) {
         | Expr::Null
         | Expr::Bool(_)
         | Expr::Number { .. }
+        | Expr::BigInt(_)
         | Expr::String { .. }
         | Expr::Regex { .. } => {}
     }
@@ -2274,6 +2279,7 @@ fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
         | Expr::Null
         | Expr::Bool(_)
         | Expr::Number { .. }
+        | Expr::BigInt(_)
         | Expr::String { .. }
         | Expr::Regex { .. } => Ok(()),
         Expr::Array(items) => {

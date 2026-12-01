@@ -54,10 +54,12 @@
 //! bits are rebuilt from its [`ae_gc::GcField`] after a moving collection.
 //!
 //! Absent from this tier: modules, `async`, generators, `Proxy`, `WeakMap`,
-//! typed arrays, `BigInt`, `Promise`, `Intl`, `Temporal`, `Date`, `Map`/`Set`,
+//! typed arrays, the `BigInt` global and wrapper objects (literals and their
+//! arithmetic are present), `Promise`, `Intl`, `Temporal`, `Date`, `Map`/`Set`,
 //! direct `eval` into the caller environment, and an x86-64 or executing JIT.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
 
+mod bigint;
 mod cell;
 mod exec;
 mod native;
@@ -123,6 +125,80 @@ mod tests {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn assert_throws(realm: &mut Realm, source: &str, expected: &str) -> Result<(), VmError> {
+        match realm.eval(source) {
+            Err(VmError::Exception { name, .. }) if name == expected => Ok(()),
+            other => Err(VmError::Host(format!(
+                "expected {expected} from {source:?}, got {other:?}"
+            ))),
+        }
+    }
+
+    #[test]
+    fn bigint_literals_arithmetic_and_errors() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §6.1.6.2, §12.8.3, §13.15.3.
+        assert_eq!(eval(&mut realm, "1n + 2n")?, "3");
+        assert_eq!(realm.eval("1n + 2n")?.type_of, "bigint");
+        assert_eq!(eval(&mut realm, "typeof 1n")?, "bigint");
+        assert_eq!(eval(&mut realm, "typeof 1n === 'bigint'")?, "true");
+        assert_eq!(eval(&mut realm, "5n - 8n")?, "-3");
+        assert_eq!(eval(&mut realm, "6n * 7n")?, "42");
+        assert_eq!(eval(&mut realm, "-5n")?, "-5");
+        assert_eq!(eval(&mut realm, "10n / 3n")?, "3");
+        assert_eq!(eval(&mut realm, "-10n / 3n")?, "-3");
+        assert_eq!(eval(&mut realm, "10n % 3n")?, "1");
+        assert_eq!(eval(&mut realm, "-10n % 3n")?, "-1");
+        assert_eq!(eval(&mut realm, "2n ** 64n")?, "18446744073709551616");
+        assert_eq!(
+            eval(&mut realm, "9007199254740993n + 1n")?,
+            "9007199254740994"
+        );
+        assert_eq!(eval(&mut realm, "0xFFn + 0b1n + 0o10n")?, "264");
+        assert_eq!(eval(&mut realm, "1n << 64n")?, "18446744073709551616");
+        assert_eq!(eval(&mut realm, "-8n >> 2n")?, "-2");
+        assert_eq!(eval(&mut realm, "-1n >> 100n")?, "-1");
+        assert_eq!(eval(&mut realm, "(6n & 3n) + (4n | 1n) + (5n ^ 3n)")?, "13");
+        assert_eq!(eval(&mut realm, "~0n")?, "-1");
+        assert_eq!(eval(&mut realm, "-0n === 0n")?, "true");
+        assert_eq!(eval(&mut realm, "2n < 3n && 3n >= 3n")?, "true");
+        assert_eq!(eval(&mut realm, "2n < 3 && 3n > 2.5")?, "true");
+        assert_eq!(eval(&mut realm, "1n == 1 && !(1n === 1)")?, "true");
+        assert_eq!(eval(&mut realm, "1n == '1' && 0n == false")?, "true");
+        assert_eq!(eval(&mut realm, "'x' + 1n")?, "x1");
+        assert_eq!(eval(&mut realm, "!0n && !(!1n)")?, "true");
+        assert_eq!(eval(&mut realm, "let a = 1n; a += 2n; a")?, "3");
+        assert_eq!(eval(&mut realm, "let c = 1n; c++; ++c")?, "3");
+        assert_eq!(eval(&mut realm, "let d = 3; d++; d")?, "4");
+        assert_eq!(eval(&mut realm, "let o = {v: 40n}; o.v + 2n")?, "42");
+        assert_eq!(
+            eval(&mut realm, "function inc(x){ return x + 1n } inc(41n)")?,
+            "42"
+        );
+        assert_eq!(eval(&mut realm, "Number(42n)")?, "42");
+        assert_eq!(
+            eval(&mut realm, "try { 1n + 1 } catch (e) { e.name }")?,
+            "TypeError"
+        );
+        assert_throws(&mut realm, "1n + 1", "TypeError")?;
+        assert_throws(&mut realm, "1n - 1", "TypeError")?;
+        assert_throws(&mut realm, "1n * 2", "TypeError")?;
+        assert_throws(&mut realm, "+1n", "TypeError")?;
+        assert_throws(&mut realm, "1n >>> 1n", "TypeError")?;
+        assert_throws(&mut realm, "Math.abs(1n)", "TypeError")?;
+        assert_throws(&mut realm, "JSON.stringify(1n)", "TypeError")?;
+        assert_throws(&mut realm, "1n / 0n", "RangeError")?;
+        assert_throws(&mut realm, "1n % 0n", "RangeError")?;
+        assert_throws(&mut realm, "2n ** -1n", "RangeError")?;
+        // Bindings and snapshots keep the side table.
+        eval(&mut realm, "let kept = 41n")?;
+        let saved = realm.snapshot()?;
+        eval(&mut realm, "kept = 1n")?;
+        realm.restore(&saved)?;
+        assert_eq!(eval(&mut realm, "kept + 1n")?, "42");
         Ok(())
     }
 

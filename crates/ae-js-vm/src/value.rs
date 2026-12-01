@@ -26,6 +26,9 @@ pub(crate) const TAG_INT: u32 = 6;
 pub(crate) const TAG_HEAP: u32 = 7;
 /// Symbol id payload.
 pub(crate) const TAG_SYMBOL: u32 = 8;
+/// `BigInt` id payload. The value lives in the realm's `BigInt` table,
+/// exactly like [`TAG_SYMBOL`]. Spec: ECMA-262 §6.1.6.2.
+pub(crate) const TAG_BIGINT: u32 = 9;
 
 /// `undefined`.
 #[must_use]
@@ -71,6 +74,12 @@ pub(crate) const fn heap_bits(raw: u32) -> u64 {
 #[must_use]
 pub(crate) const fn symbol_bits(id: u32) -> u64 {
     tag(TAG_SYMBOL, id)
+}
+
+/// `BigInt` immediate.
+#[must_use]
+pub(crate) const fn bigint_bits(id: u32) -> u64 {
+    tag(TAG_BIGINT, id)
 }
 
 const fn tag(id: u32, payload: u32) -> u64 {
@@ -215,7 +224,9 @@ pub(crate) fn immediate_truthy(bits: u64) -> bool {
             let value = f64::from_bits(bits);
             !(value == 0.0 || value.is_nan())
         }
-        Some(TAG_TRUE | TAG_HEAP | TAG_SYMBOL) => true,
+        // `TAG_BIGINT` truthiness needs the value table (`0n` is falsy);
+        // `Interp::to_boolean` answers it before delegating here.
+        Some(TAG_TRUE | TAG_HEAP | TAG_SYMBOL | TAG_BIGINT) => true,
         Some(TAG_INT) => payload(bits) != 0,
         _ => false,
     }
@@ -230,6 +241,7 @@ pub(crate) fn immediate_typeof(bits: u64) -> &'static str {
         Some(TAG_NULL) => "object",
         Some(TAG_FALSE | TAG_TRUE) => "boolean",
         Some(TAG_SYMBOL) => "symbol",
+        Some(TAG_BIGINT) => "bigint",
         Some(_) => "undefined",
     }
 }

@@ -256,7 +256,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, medium confidence (formal concurrency proofs + low-pause tuning).
 
 ### N08 — M2 JS Frontend, Bytecode, Tier 0 Assembly Interpreter, Annex B & Regex
-- **State**: `verified` (checkpoint merged from `lane/n08-js` @ `30746df`. Interpreter, parser, bytecode, regex, and the arm64 dispatch emitter are in. Test262 was not run. Modules, async, generators, BigInt, and most web builtins are still absent.)
+- **State**: `verified` (checkpoint merged from `lane/n08-js` @ `30746df`. Interpreter, parser, bytecode, regex, and the arm64 dispatch emitter are in. Test262 was not run. BigInt literals and integer arithmetic are in (`lane/n08-bigint` @ `ccf50a3`). Mixing a BigInt with a Number throws a TypeError, and division by zero throws a RangeError. The `BigInt` global, wrappers, `asIntN`/`asUintN`, and 64-bit typed arrays are still absent. Modules, async, generators, and most web builtins are still absent.)
 - **Requirements covered**: §14 (streaming lexer/parser, lazy preparse, register bytecode, `ae-jit-masm` threaded arm64/x86-64 interpreter, NaN-boxed `JsValue` + compressed slots, shapes, ICs, builtins, Annex B + `IsHTMLDDA`, `ICU4X` Intl, `temporal_rs`, dual backtracking+linear `ae-regex`, Realm heap snapshot)
 - **Implementation prerequisites**: `N07` (`ae-gc`)
 - **Acceptance prerequisites**: `N01` (Test262 + V8/JSC differential harness)

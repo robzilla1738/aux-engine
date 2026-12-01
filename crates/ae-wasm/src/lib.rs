@@ -75,12 +75,12 @@
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
 //! Prefix `0x02` is active on table 0, and a non-zero table index is rejected.
 //! Prefix `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
-//! reject it. Prefix `0x04` is active on table 0 when every init expression is
-//! `ref.func`. Prefix `0x05` is a passive `ref.func` segment. Prefix `0x06` is
-//! active on table 0 when every init expression is `ref.func`, and a non-zero
-//! table index is rejected. Prefix `0x07` is declarative `ref.func`. It is not
-//! copied. `table.init` and `elem.drop` reject it. An element-segment
-//! `ref.null` stays an unsupported constant expression.
+//! reject it. Prefix `0x04` is active on table 0. Each init expression is
+//! `ref.func` or nullable `ref.null`. Prefix `0x05` is a passive segment of
+//! those expressions. Prefix `0x06` is active on table 0, and a non-zero table
+//! index is rejected. Prefix `0x07` is declarative. It is not copied.
+//! `table.init` and `elem.drop` reject it. `ref.null` writes a null slot. An
+//! element offset `ref.null` stays an unsupported constant expression.
 //! An active element segment is dropped after its instantiation copy.
 //! The start function runs once after element and data initialization.
 //! A trap during that call fails instantiation.

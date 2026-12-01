@@ -10,12 +10,12 @@
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
 //! Element prefix `0x02` is active on table 0, and a non-zero table index is
 //! rejected. Prefix `0x03` is declarative. It is not copied. `table.init` and
-//! `elem.drop` reject it. Prefix `0x04` is active on table 0 when every init
-//! expression is `ref.func`. Prefix `0x05` is a passive `ref.func` segment.
-//! Prefix `0x06` is active on table 0 when every init expression is `ref.func`,
-//! and a non-zero table index is rejected. Prefix `0x07` is declarative
-//! `ref.func`. It is not copied. `table.init` and `elem.drop` reject it.
-//! An element-segment `ref.null` stays an unsupported constant expression.
+//! `elem.drop` reject it. Prefix `0x04` is active on table 0. Each init
+//! expression is `ref.func` or nullable `ref.null`. Prefix `0x05` is a passive
+//! segment of those expressions. Prefix `0x06` is active on table 0, and a
+//! non-zero table index is rejected. Prefix `0x07` is declarative. It is not
+//! copied. `table.init` and `elem.drop` reject it. `ref.null` writes a null
+//! slot. An element offset `ref.null` stays an unsupported constant expression.
 //! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
 //! non-null funcref global is rejected.
 //! In a function body, `table.get` and `table.set` move a funcref in the one
@@ -98,14 +98,16 @@ pub(crate) enum ElemOffset {
     Global(u32),
 }
 
-/// One element segment. Active function indices, including `ref.func` prefixes
-/// `0x04` and `0x06`, are copied at instantiation and then dropped. Passive
-/// prefixes `0x01` and `0x05` are stored and copied only by `table.init`.
-/// Declarative prefixes `0x03` and `0x07` are not copied.
+/// One element segment. `Some` is a function index. `None` is a null funcref
+/// from `ref.null` on prefixes `0x04`–`0x07`. Index prefixes `0x00`–`0x03`
+/// store only `Some`. Active items, including prefixes `0x04` and `0x06`, are
+/// copied at instantiation and then dropped. Passive prefixes `0x01` and
+/// `0x05` are stored and copied only by `table.init`. Declarative prefixes
+/// `0x03` and `0x07` are not copied.
 #[derive(Clone, Debug)]
 pub(crate) struct ElemSegment {
     pub mode: ElemMode,
-    pub funcs: Vec<u32>,
+    pub funcs: Vec<Option<u32>>,
 }
 
 /// Active on table 0, passive, or declarative. Passive and declarative do not
@@ -688,11 +690,12 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
 /// does not require a table. It is stored and copied only by `table.init`.
 /// Prefix `0x02` is active on table 0. A non-zero table index is rejected.
 /// Prefix `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
-/// reject it. Prefix `0x04` is active on table 0 when every init expression is
-/// `ref.func`. Prefix `0x05` is a passive `ref.func` segment. Prefix `0x06` is
-/// active on table 0 when every init expression is `ref.func`, and a non-zero
-/// table index is rejected. Prefix `0x07` is declarative `ref.func`. It is not
-/// copied. `table.init` and `elem.drop` reject it. `ref.null` stays unsupported.
+/// reject it. Prefix `0x04` is active on table 0. Each init expression is
+/// `ref.func` or nullable `ref.null`. Prefix `0x05` is a passive segment of
+/// those expressions. Prefix `0x06` is active on table 0, and a non-zero table
+/// index is rejected. Prefix `0x07` is declarative. It is not copied.
+/// `table.init` and `elem.drop` reject it. `ref.null` writes a null slot. An
+/// element offset `ref.null` stays unsupported.
 fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     module
@@ -786,14 +789,15 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
     Ok(())
 }
 
-/// Prefix `0x04`: an i32 offset, then one `ref.func` expression per item.
+/// Prefix `0x04`: an i32 offset, then one `ref.func` or nullable `ref.null`.
 ///
 /// Spec: WebAssembly 3.0 element segment `0x04 offset:expr init*:vec(expr)`.
-/// Active on table 0. Each init expression is opcode `0xD2`, one function
-/// index, then `end`. Any other opcode, including `ref.null` and `i32.const`,
-/// is `"constant expression"`. A bad end uses the same error as
+/// Active on table 0. `ref.func` is opcode `0xD2` and a function index.
+/// `ref.null` is opcode `0xD0` and heap type `-16` (byte `0x70`) and stores a
+/// null slot. Any other opcode, including `i32.const`, and any other heap is
+/// `"constant expression"`. A bad end uses the same error as
 /// `parse_elem_offset`. An extended constant expression is not accepted.
-/// The segment requires a table. `ref.null` is not stored as a hole.
+/// The segment requires a table. An element offset `ref.null` is not an item.
 fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let offset = parse_elem_offset(reader, module)?;
     let funcs = read_elem_ref_funcs(reader, module)?;
@@ -807,15 +811,13 @@ fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resul
     Ok(())
 }
 
-/// Prefix `0x05`: a funcref byte, then one `ref.func` expression per item.
+/// Prefix `0x05`: a funcref byte, then `ref.func` or nullable `ref.null`.
 ///
 /// Spec: WebAssembly 3.0 element segment `0x05 reftype:byte init*:vec(expr)`.
-/// Passive. It is not copied at instantiation. `table.init` copies the indices
-/// and does not drop the segment. The reference type must be funcref, byte
-/// `0x70`. Any other byte, including elemkind `0x00` and externref `0x6F`, is
-/// `"element type"`. Each init expression is `ref.func`. `ref.null` stays
-/// unsupported and is not stored as a hole. The segment does not require a
-/// table.
+/// Passive. It is not copied at instantiation. `table.init` copies the items,
+/// including a null, and does not drop the segment. The reference type must
+/// be funcref, byte `0x70`. Any other byte, including elemkind `0x00` and
+/// externref `0x6F`, is `"element type"`. The segment does not require a table.
 fn parse_expr_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     if reader.u8()? != 0x70 {
         return Err(Error::unsupported("element type"));
@@ -828,7 +830,7 @@ fn parse_expr_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resu
     Ok(())
 }
 
-/// Prefix `0x06`: table index, i32 offset, funcref, then `ref.func` items.
+/// Prefix `0x06`: table index, i32 offset, funcref, then expression items.
 ///
 /// Spec: WebAssembly 3.0 element segment
 /// `0x06 tableidx:u32 offset:expr reftype:byte init*:vec(expr)`.
@@ -836,9 +838,8 @@ fn parse_expr_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resu
 /// `module.tables`, and only index 0 is accepted. No table, and any other
 /// index, is `"table index"`. The reference type must be funcref, byte
 /// `0x70`. Any other byte, including externref `0x6F` and elemkind `0x00`,
-/// is `"element type"`. Each init expression is `ref.func`. `ref.null` stays
-/// unsupported and is not stored as a hole. The segment is dropped after its
-/// instantiation copy.
+/// is `"element type"`. Each init expression is `ref.func` or nullable
+/// `ref.null`. The segment is dropped after its instantiation copy.
 fn parse_expr_indexed_active_elem(
     reader: &mut Reader<'_>,
     module: &mut Module,
@@ -860,15 +861,14 @@ fn parse_expr_indexed_active_elem(
     Ok(())
 }
 
-/// Prefix `0x07`: a funcref byte, then one `ref.func` expression per item.
+/// Prefix `0x07`: a funcref byte, then `ref.func` or nullable `ref.null`.
 ///
 /// Spec: WebAssembly 3.0 element segment `0x07 reftype:byte init*:vec(expr)`.
 /// Declarative, the expression form of prefix `0x03`. It is not copied at
 /// instantiation. `table.init` and `elem.drop` reject it. The reference type
 /// must be funcref, byte `0x70`. Any other byte, including externref `0x6F`
-/// and elemkind `0x00`, is `"element type"`. Each init expression is
-/// `ref.func`. `ref.null` stays unsupported and is not stored as a hole. The
-/// segment does not require a table.
+/// and elemkind `0x00`, is `"element type"`. The segment does not require a
+/// table.
 fn parse_expr_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     if reader.u8()? != 0x70 {
         return Err(Error::unsupported("element type"));
@@ -881,23 +881,41 @@ fn parse_expr_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> 
     Ok(())
 }
 
-/// `ref.func` init expressions for prefixes `0x04`, `0x05`, `0x06`, and `0x07`. Opcode `0xD2` only.
-fn read_elem_ref_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<u32>, Error> {
+/// `ref.func` and nullable `ref.null` for prefixes `0x04`, `0x05`, `0x06`, and `0x07`.
+///
+/// `0xD2` stores `Some(index)`. `0xD0` with heap type `-16` (byte `0x70`) stores
+/// `None`. Any other opcode, and any other heap, is `"constant expression"`.
+/// An element offset still uses `parse_elem_offset`, so `ref.null` there stays
+/// `"constant expression"`.
+fn read_elem_ref_funcs(
+    reader: &mut Reader<'_>,
+    module: &Module,
+) -> Result<Vec<Option<u32>>, Error> {
     let count = reader.vec_len()?;
     let mut funcs = Vec::new();
     funcs
         .try_reserve(count)
         .map_err(|_| Error::resource("elements"))?;
     for _ in 0..count {
-        if reader.u8()? != 0xD2 {
-            return Err(Error::unsupported("constant expression"));
-        }
-        let index = reader.u32()?;
-        if to_index(index)? >= module.funcs.len() {
-            return Err(Error::invalid("function index"));
-        }
+        let item = match reader.u8()? {
+            0xD2 => {
+                let index = reader.u32()?;
+                if to_index(index)? >= module.funcs.len() {
+                    return Err(Error::invalid("function index"));
+                }
+                Some(index)
+            }
+            0xD0 => {
+                let heap = reader.s33()?;
+                if heap != -16 {
+                    return Err(Error::unsupported("constant expression"));
+                }
+                None
+            }
+            _ => return Err(Error::unsupported("constant expression")),
+        };
         expect_const_end(reader)?;
-        funcs.push(index);
+        funcs.push(item);
     }
     Ok(funcs)
 }
@@ -915,7 +933,7 @@ fn expect_const_end(reader: &mut Reader<'_>) -> Result<(), Error> {
     }
 }
 
-fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<u32>, Error> {
+fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<Option<u32>>, Error> {
     let count = reader.vec_len()?;
     let mut funcs = Vec::new();
     funcs
@@ -926,7 +944,7 @@ fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<u32>,
         if to_index(index)? >= module.funcs.len() {
             return Err(Error::invalid("function index"));
         }
-        funcs.push(index);
+        funcs.push(Some(index));
     }
     Ok(funcs)
 }

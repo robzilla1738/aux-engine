@@ -48,8 +48,9 @@
 //! operators, min, max, copysign, little-endian f32/f64 loads and stores,
 //! non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, saturating truncations, `memory.fill`, and
-//! `memory.copy` on the one linear memory. `memory.init` and the other bulk
-//! opcodes stay unsupported. Non-saturating truncations trap when the value
+//! `memory.copy` on the one linear memory. Active data segments with prefix
+//! `0x00` initialize memory 0 at instantiation. `memory.init` and the other
+//! bulk opcodes stay unsupported. Non-saturating truncations trap when the value
 //! is NaN, infinite, or out of range. Saturating truncations do not trap.
 //! One defined funcref table and
 //! `call_indirect` run. `table.get`, `table.set`, `ref.null`, `call_ref`,

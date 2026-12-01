@@ -132,6 +132,18 @@ fn only_i32(values: Vec<Value>) -> Result<u32, Error> {
     }
 }
 
+fn only_i64(values: Vec<Value>) -> Result<u64, Error> {
+    match values.as_slice() {
+        [Value::I64(bits)] => Ok(*bits),
+        _ => Err(Error::invalid("result")),
+    }
+}
+
+fn run_body(result: u8, body: &[u8]) -> Result<Vec<Value>, Error> {
+    let module = single(&[1, 0x60, 0, 1, result], "run", body)?;
+    invoke(&module, "run", &[])
+}
+
 fn only_f32_bits(values: Vec<Value>) -> Result<u32, Error> {
     match values.as_slice() {
         [Value::F32(bits)] => Ok(*bits),
@@ -449,21 +461,11 @@ fn float_load_and_store_round_trip_and_bounds_trap() -> Result<(), Error> {
         Trap::OutOfBoundsMemory,
     )?;
     assert_eq!(instance.memory("mem")?.len(), 65_536);
-
-    let convert = single(
-        &[1, 0x60, 0, 1, 0x7D],
-        "run",
-        &[0x00, 0x41, 0x01, 0xB2, 0x0B],
-    )?;
-    assert!(matches!(
-        Module::parse(&convert),
-        Err(Error::Unsupported { .. })
-    ));
     Ok(())
 }
 
 #[test]
-fn float_unary_min_max_copysign_and_convert_stays_unsupported() -> Result<(), Error> {
+fn float_unary_min_max_and_copysign() -> Result<(), Error> {
     let sign = 0x8000_0000_0000_0000;
 
     assert_eq!(run_f64(0x99, &[-1.5])?, 1.5f64.to_bits());
@@ -499,16 +501,118 @@ fn float_unary_min_max_copysign_and_convert_stays_unsupported() -> Result<(), Er
         only_f32_bits(invoke(&copysign, "run", &[])?)?,
         (-1.25f32).to_bits()
     );
+    Ok(())
+}
 
-    let convert = single(
-        &[1, 0x60, 0, 1, 0x7D],
+#[test]
+fn nontrapping_conversions_and_reinterpret() -> Result<(), Error> {
+    // i32.const -1, f64.convert_i32_s
+    assert_eq!(
+        only_f64_bits(run_body(0x7C, &[0x00, 0x41, 0x7F, 0xB7, 0x0B])?)?,
+        (-1.0f64).to_bits()
+    );
+    // i32.const bits 0xFFFFFFFF, f64.convert_i32_u
+    assert_eq!(
+        only_f64_bits(run_body(0x7C, &[0x00, 0x41, 0x7F, 0xB8, 0x0B])?)?,
+        4_294_967_295.0f64.to_bits()
+    );
+    // i32.const -1, f32.convert_i32_s / f32.convert_i32_u
+    assert_eq!(
+        only_f32_bits(run_body(0x7D, &[0x00, 0x41, 0x7F, 0xB2, 0x0B])?)?,
+        (-1.0f32).to_bits()
+    );
+    assert_eq!(
+        only_f32_bits(run_body(0x7D, &[0x00, 0x41, 0x7F, 0xB3, 0x0B])?)?,
+        4_294_967_296.0f32.to_bits()
+    );
+    // i64.const -1, signed and unsigned conversions
+    assert_eq!(
+        only_f64_bits(run_body(0x7C, &[0x00, 0x42, 0x7F, 0xB9, 0x0B])?)?,
+        (-1.0f64).to_bits()
+    );
+    assert_eq!(
+        only_f64_bits(run_body(0x7C, &[0x00, 0x42, 0x7F, 0xBA, 0x0B])?)?,
+        18_446_744_073_709_551_616.0f64.to_bits()
+    );
+    assert_eq!(
+        only_f32_bits(run_body(0x7D, &[0x00, 0x42, 0x7F, 0xB4, 0x0B])?)?,
+        (-1.0f32).to_bits()
+    );
+    assert_eq!(
+        only_f32_bits(run_body(0x7D, &[0x00, 0x42, 0x7F, 0xB5, 0x0B])?)?,
+        18_446_744_073_709_551_616.0f32.to_bits()
+    );
+
+    let mut demote = vec![0x00];
+    push_f64(&mut demote, 1.5);
+    demote.extend([0xB6, 0x0B]);
+    assert_eq!(only_f32_bits(run_body(0x7D, &demote)?)?, 1.5f32.to_bits());
+
+    let mut promote = vec![0x00];
+    push_f32(&mut promote, 1.5);
+    promote.extend([0xBB, 0x0B]);
+    assert_eq!(only_f64_bits(run_body(0x7C, &promote)?)?, 1.5f64.to_bits());
+
+    let mut as_i32 = vec![0x00];
+    push_f32(&mut as_i32, 1.5);
+    as_i32.extend([0xBC, 0x0B]);
+    let bits = only_i32(run_body(0x7F, &as_i32)?)?;
+    assert_eq!(bits, 1.5f32.to_bits());
+
+    let mut as_f32 = vec![0x00, 0x41];
+    as_f32.extend(leb(bits));
+    as_f32.extend([0xBE, 0x0B]);
+    assert_eq!(only_f32_bits(run_body(0x7D, &as_f32)?)?, 1.5f32.to_bits());
+
+    let nan32 = 0x7F80_0001u32;
+    let mut nan_i32 = vec![0x00, 0x43];
+    nan_i32.extend(nan32.to_le_bytes());
+    nan_i32.extend([0xBC, 0x0B]);
+    assert_eq!(only_i32(run_body(0x7F, &nan_i32)?)?, nan32);
+    let mut nan_f32 = vec![0x00, 0x41];
+    nan_f32.extend(leb(nan32));
+    nan_f32.extend([0xBE, 0x0B]);
+    assert_eq!(only_f32_bits(run_body(0x7D, &nan_f32)?)?, nan32);
+
+    let mut as_i64 = vec![0x00];
+    push_f64(&mut as_i64, 1.5);
+    as_i64.extend([0xBD, 0x0B]);
+    assert_eq!(only_i64(run_body(0x7E, &as_i64)?)?, 1.5f64.to_bits());
+
+    let nan64 = 0x7FF0_0000_0000_0001u64;
+    let mut nan_i64 = vec![0x00, 0x44];
+    nan_i64.extend(nan64.to_le_bytes());
+    nan_i64.extend([0xBD, 0x0B]);
+    assert_eq!(only_i64(run_body(0x7E, &nan_i64)?)?, nan64);
+    let back = single(
+        &[1, 0x60, 1, 0x7E, 1, 0x7C],
         "run",
-        &[0x00, 0x41, 0x01, 0xB2, 0x0B],
+        &[0x00, 0x20, 0x00, 0xBF, 0x0B],
     )?;
+    assert_eq!(
+        only_f64_bits(invoke(&back, "run", &[Value::I64(nan64)])?)?,
+        nan64
+    );
+
+    let mut trunc = vec![0x00];
+    push_f64(&mut trunc, 1.5);
+    trunc.extend([0xAA, 0x0B]);
+    let trunc = single(&[1, 0x60, 0, 1, 0x7F], "run", &trunc)?;
     assert!(matches!(
-        Module::parse(&convert),
+        Module::parse(&trunc),
         Err(Error::Unsupported { .. })
     ));
+    for opcode in [0xA8u8, 0xA9, 0xAB, 0xAE, 0xAF, 0xB0, 0xB1] {
+        let bytes = single(
+            &[1, 0x60, 0, 1, 0x7F],
+            "run",
+            &[0x00, 0x41, 0x01, opcode, 0x0B],
+        )?;
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Unsupported { .. })
+        ));
+    }
     Ok(())
 }
 

@@ -7,7 +7,8 @@
 //! types. Non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, and saturating truncations are checked here.
 //! `memory.fill`, `memory.copy`, and `memory.init` are checked here.
-//! `data.drop` empties one segment and does not write memory. `table.size`
+//! `data.drop` empties one segment and does not write memory. `elem.drop`
+//! empties one element segment and does not write the table. `table.size`
 //! returns the one funcref table's length. `table.init` copies function
 //! indices from an element segment. Passive element prefix `0x01` is stored
 //! and copied only by `table.init`. An active element segment is dropped
@@ -153,19 +154,22 @@ pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<()
     Ok(())
 }
 
-/// `table.init` element indices refer to segments in the element section.
+/// `table.init` and `elem.drop` element indices refer to segments in the
+/// element section.
 ///
 /// The check runs after that section has been decoded. A missing or
 /// out-of-range index is invalid. An in-range active segment is valid even
-/// though instantiation drops its function indices.
+/// though instantiation drops its function indices. `elem.drop` empties one
+/// segment and does not write the table.
 pub(crate) fn check_elem_indices(funcs: &[Func], elem_count: usize) -> Result<(), Error> {
     for func in funcs {
         let FuncKind::Defined(body) = &func.kind else {
             continue;
         };
         for op in &body.ops {
-            let Op::TableInit { elem, .. } = op else {
-                continue;
+            let elem = match op {
+                Op::TableInit { elem, .. } | Op::ElemDrop { elem } => elem,
+                _ => continue,
             };
             let Ok(index) = usize::try_from(*elem) else {
                 return Err(Error::invalid("element index"));
@@ -1026,14 +1030,16 @@ impl Checker<'_> {
 
     /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
     /// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`),
-    /// `memory.fill` (`0x0B`), `table.init` (`0x0C`), and `table.size` (`0x10`).
-    /// `table.size` returns the one funcref table's length and does not pop the
-    /// stack. `table.init` pops three `i32`s and pushes nothing. Passive element
-    /// prefix `0x01` is stored and copied only by `table.init`. An active element
-    /// segment is dropped after its instantiation copy. `data.drop` empties one
-    /// segment and does not write memory. Any other immediate stays unsupported.
-    /// A missing immediate, or a missing `table.size` or `table.init` index, is
-    /// malformed.
+    /// `memory.fill` (`0x0B`), `table.init` (`0x0C`), `elem.drop` (`0x0D`), and
+    /// `table.size` (`0x10`). `table.size` returns the one funcref table's length
+    /// and does not pop the stack. `table.init` pops three `i32`s and pushes
+    /// nothing. `elem.drop` empties one segment and does not write the table.
+    /// It does not pop the type stack. Passive element prefix `0x01` is stored
+    /// and copied only by `table.init`. An active element segment is dropped
+    /// after its instantiation copy. `data.drop` empties one segment and does
+    /// not write memory. Any other immediate stays unsupported. A missing
+    /// immediate, or a missing `table.size`, `table.init`, or `elem.drop` index,
+    /// is malformed.
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
             0x00 => self.cvt(Cvt::I32TruncSatF32S),
@@ -1049,6 +1055,7 @@ impl Checker<'_> {
             0x0A => self.memory_copy(reader),
             0x0B => self.memory_fill(reader),
             0x0C => self.table_init(reader),
+            0x0D => self.elem_drop(reader),
             0x10 => self.table_size(reader),
             _ => Err(Error::unsupported("instruction")),
         }
@@ -1069,6 +1076,16 @@ impl Checker<'_> {
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ValType::I32)?;
         self.ops.push(Op::TableInit { elem, table });
+        Ok(false)
+    }
+
+    /// `elem.drop`: one element index. The type stack is unchanged and the table is not written.
+    ///
+    /// The element index is checked after the element section is decoded. An
+    /// in-range active segment is valid. Nothing is pushed.
+    fn elem_drop(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let elem = reader.u32()?;
+        self.ops.push(Op::ElemDrop { elem });
         Ok(false)
     }
 

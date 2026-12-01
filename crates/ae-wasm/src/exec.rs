@@ -24,8 +24,10 @@
 //! at either end writes nothing and succeeds. `n == 0` past either end traps
 //! with `OutOfBoundsTable` and writes nothing. Passive element prefix `0x01`
 //! is stored and copied only by `table.init`. An active segment is dropped
-//! after its instantiation copy, so a later `table.init` with a non-zero
-//! length traps and the slots already written stay. f32 and
+//! after its instantiation copy. `elem.drop` empties one segment and does not
+//! write the table. A later `table.init` of a non-zero length traps and the
+//! slots already written stay. Dropping a segment that is already empty
+//! succeeds. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
 //! canonicalize NaN. Non-trapping conversions and reinterpret are implemented.
 //! Reinterpret copies bits and does not canonicalize a NaN. Non-saturating
@@ -638,6 +640,7 @@ impl Instance {
             Op::MemoryCopy { dst, src } => self.memory_copy(stack, dst, src)?,
             Op::MemoryInit { data, mem } => self.memory_init(stack, data, mem)?,
             Op::DataDrop { data } => self.data_drop(data)?,
+            Op::ElemDrop { elem } => self.elem_drop(elem)?,
             Op::I32Const(bits) => stack.push(Value::I32(bits)),
             Op::I64Const(bits) => stack.push(Value::I64(bits)),
             Op::F32Const(bits) => stack.push(Value::F32(bits)),
@@ -843,8 +846,8 @@ impl Instance {
     ///
     /// Both ranges are checked before any write. The trap is `OutOfBoundsTable`.
     /// `n == 0` at either end succeeds and writes nothing. `n == 0` past either
-    /// end traps. A dropped active segment has length 0. Passive segments are
-    /// not emptied, and the table is not grown.
+    /// end traps. A dropped segment has length 0. `elem.drop` empties one
+    /// segment and does not write the table. The table is not grown.
     fn table_init(&mut self, stack: &mut Vec<Value>, elem: u32, table: u32) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let src = pop_i32(stack)?;
@@ -884,6 +887,17 @@ impl Instance {
             .get_mut(to_index(data)?)
             .ok_or(Error::broken("data"))?;
         segment.bytes = Vec::new();
+        Ok(())
+    }
+
+    /// Empty one element segment. The table is not written. A second drop succeeds.
+    fn elem_drop(&mut self, elem: u32) -> Result<(), Error> {
+        let segment = self
+            .module
+            .elements
+            .get_mut(to_index(elem)?)
+            .ok_or(Error::broken("element"))?;
+        segment.funcs = Vec::new();
         Ok(())
     }
 }

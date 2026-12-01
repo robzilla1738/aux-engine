@@ -794,9 +794,7 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     let elem_drop = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0D])?;
     assert!(matches!(
         Module::parse(&elem_drop),
-        Err(Error::Unsupported {
-            detail: "instruction"
-        })
+        Err(Error::Malformed { .. })
     ));
     let table_copy = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0E])?;
     assert!(matches!(
@@ -808,6 +806,106 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     let table_grow = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0F])?;
     assert!(matches!(
         Module::parse(&table_grow),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn elem_drop_empties_the_segment() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let size: &[u8] = &[0x00, 0xFC, 0x10, 0x00, 0x0b];
+    let call: &[u8] = &[0x00, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let init: &[u8] = &[
+        0x00, 0x41, 0x01, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let drop_seg: &[u8] = &[0x00, 0xFC, 0x0D, 0x00, 0x0b];
+    let init_n0: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let module = module_bytes(&[
+        section(
+            1,
+            &[3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0],
+        )?,
+        func_section(&[0, 0, 1, 2, 2, 2, 2])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        exports(&[
+            ("size", 0, 1),
+            ("call", 0, 2),
+            ("init", 0, 3),
+            ("drop_seg", 0, 4),
+            ("init_n1", 0, 5),
+            ("init_n0", 0, 6),
+        ])?,
+        section(9, &[1, 0x01, 0x00, 1, 0])?,
+        code(&[seven, size, call, init, drop_seg, init, init_n0])?,
+    ]);
+    let mut instance = instantiate(&module)?;
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 2);
+    assert_eq!(instance.invoke("init", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(instance.invoke("call", &[i32(1)])?)?, 7);
+    assert_eq!(instance.invoke("drop_seg", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(instance.invoke("call", &[i32(1)])?)?, 7);
+    expect_trap(
+        instance.invoke("call", &[i32(0)]),
+        Trap::UninitializedElement,
+    )?;
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 2);
+    assert_eq!(instance.invoke("drop_seg", &[])?, Vec::<Value>::new());
+    expect_trap(instance.invoke("init_n1", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(instance.invoke("call", &[i32(1)])?)?, 7);
+    assert_eq!(instance.invoke("init_n0", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(instance.invoke("call", &[i32(1)])?)?, 7);
+    expect_trap(
+        instance.invoke("call", &[i32(0)]),
+        Trap::UninitializedElement,
+    )?;
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 2);
+
+    let active_call: &[u8] = &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let active_init: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let active = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 1, 1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("call", 0, 1), ("drop_seg", 0, 2), ("init", 0, 3)])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0])?,
+        code(&[seven, active_call, drop_seg, active_init])?,
+    ]);
+    let mut instance = instantiate(&active)?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    assert_eq!(instance.invoke("drop_seg", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    expect_trap(instance.invoke("init", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+
+    let past = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        section(9, &[1, 0x01, 0x00, 0])?,
+        code(&[&[0x00, 0xFC, 0x0D, 0x01, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&past),
+        Err(Error::Invalid {
+            detail: "element index"
+        })
+    ));
+    let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0D])?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Malformed { .. })
+    ));
+    let table_copy = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0E])?;
+    assert!(matches!(
+        Module::parse(&table_copy),
         Err(Error::Unsupported {
             detail: "instruction"
         })

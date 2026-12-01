@@ -3,7 +3,8 @@
 //! Block formatting and float placement.
 //!
 //! Spec: CSS 2.2 §9.4.1 (block formatting), §8.3.1 (collapsing margins),
-//! §9.5 and §9.5.2 (floats and clearance), §10.3.3, §10.3.5, §10.6.3, §10.6.7;
+//! §9.3.1, §9.6, §9.7 (absolute), §9.5 and §9.5.2 (floats and clearance),
+//! §10.1.4, §10.3.3, §10.3.5, §10.3.7, §10.6.3, §10.6.4, §10.6.7;
 //! CSS Display 3 §2.7 (blockification); CSS Fragmentation 3 §4 (break tokens).
 
 use ae_style::ContainerBox;
@@ -13,15 +14,15 @@ use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, ExclusionSpace};
 use crate::flow::{
-    Collapse, EPS, FloatEnv, InlineSolve, SolvedInline, content_width_spec, float_origin,
-    relative_shift, shift_fragment, solve_inline,
+    AbsContaining, Collapse, EPS, FloatEnv, InlineSolve, SolvedInline, content_width_spec,
+    float_origin, relative_shift, shift_fragment, solve_absolute, solve_inline,
 };
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
 use crate::inline::{self, InlineBody, InlineItem, LineContext};
 use crate::token::BreakToken;
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
-    BreakMode, ContainerKind, Display, Edges, Inherited, Role, SpecifiedPx, UsedStyle,
+    BreakMode, ContainerKind, Display, Edges, Inherited, Position, Role, SpecifiedPx, UsedStyle,
     anonymous_style, blockify, establishes_bfc, is_atomic_inline, is_block_level,
     is_table_internal, margin_px, padding_px, resolve, resolve_specified,
 };
@@ -85,8 +86,16 @@ pub(crate) fn layout_block(
 ) -> Result<LaidBox, LayoutError> {
     let mut style = resolve(element.style, &ctx.inherited)?;
     style.display = blockify(style.display, ctx.role);
+    // Spec: CSS 2.2 §9.7. Absolute blockifies and computes `float` to `none`.
+    if style.position == Position::Absolute {
+        style.display = blockify(style.display, Role::Float);
+    }
     if style.display == Display::None {
         return Ok(empty_box());
+    }
+    // The root is the initial containing block. Its own absolute insets are not solved.
+    if ctx.role == Role::Root && style.position == Position::Absolute {
+        return Err(LayoutError::unsupported("position", "absolute"));
     }
     if style.display == Display::Inline {
         return Err(LayoutError::unsupported("display", "inline"));
@@ -99,6 +108,7 @@ pub(crate) fn layout_block(
     if style.display == Display::Table {
         crate::table::assign_auto_width(element, &style, ctx, &mut box_metrics)?;
     }
+    apply_forced_inline(&style, ctx, &mut box_metrics);
     let content_y = top_inset(&style, &box_metrics, ctx.resume.is_none());
     let mut own = ExclusionSpace::new();
     let flow_exclusions = if is_bfc { &mut own } else { exclusions };
@@ -153,7 +163,7 @@ pub(crate) fn layout_block(
             return Err(LayoutError::unsupported("display", "table-internal"));
         }
     }
-    Ok(finish_box(&env, is_bfc, flow_exclusions, state))
+    finish_box(&env, element, is_bfc, flow_exclusions, state)
 }
 
 pub(crate) fn place_floated(
@@ -330,7 +340,10 @@ fn is_in_flow_block(node: &Node<'_>, inherited: &Inherited) -> Result<bool, Layo
         return Ok(false);
     };
     let used = resolve(element.style, inherited)?;
-    if used.display == Display::None || used.float_side.is_some() {
+    if used.display == Display::None
+        || used.position == Position::Absolute
+        || used.float_side.is_some()
+    {
         return Ok(false);
     }
     Ok(is_block_level(used.display))
@@ -446,7 +459,10 @@ fn classify<'a>(
         Node::Text(text) => Ok(ChildKind::Text(text)),
         Node::Element(element) => {
             let used = resolve(element.style, inherited)?;
-            if used.float_side.is_some() && used.display != Display::None {
+            if used.display == Display::None || used.position == Position::Absolute {
+                return Ok(ChildKind::Skip);
+            }
+            if used.float_side.is_some() {
                 return Ok(ChildKind::Float(element));
             }
             match used.display {
@@ -481,6 +497,9 @@ fn push_inline<'a>(
     items: &mut Vec<InlineItem<'a>>,
 ) -> Result<(), LayoutError> {
     let used = resolve(element.style, inherited)?;
+    if used.position == Position::Absolute || used.display == Display::None {
+        return Ok(());
+    }
     if used.float_side.is_some() {
         items.push(InlineItem {
             origin,
@@ -800,12 +819,23 @@ fn flow_border_y(
     border_y
 }
 
+fn apply_forced_inline(style: &UsedStyle, ctx: &BlockContext<'_>, metrics: &mut BoxMetrics) {
+    let Some(content) = ctx.forced_content_width else {
+        return;
+    };
+    let content = content.max(0.0);
+    let extra = style.border.horizontal() + metrics.padding.horizontal();
+    metrics.solved.content = content;
+    metrics.solved.border_box = content + extra;
+}
+
 fn finish_box(
     env: &BoxEnv<'_>,
+    element: &ElementNode<'_>,
     is_bfc: bool,
     exclusions: &ExclusionSpace,
     mut state: FlowState,
-) -> LaidBox {
+) -> Result<LaidBox, LayoutError> {
     let ctx = env.ctx;
     let style = env.style;
     let metrics = env.metrics;
@@ -853,14 +883,11 @@ fn finish_box(
     if is_bfc {
         state.children.append(&mut state.floats);
     }
+    let border_height = if through { 0.0 } else { border_height };
+    place_absolutes(element, env, border_height, first, &mut state)?;
     let mut fragment = Fragment::new(
         kind,
-        PhysicalRect::new(
-            0.0,
-            0.0,
-            metrics.solved.border_box,
-            if through { 0.0 } else { border_height },
-        ),
+        PhysicalRect::new(0.0, 0.0, metrics.solved.border_box, border_height),
     );
     fragment.children = state.children;
     let (dx, dy) = relative_shift(
@@ -877,7 +904,7 @@ fn finish_box(
         through,
         &mut state.containers,
     );
-    LaidBox {
+    Ok(LaidBox {
         fragment,
         margin_top: exported_top,
         margin_bottom: if through {
@@ -891,7 +918,208 @@ fn finish_box(
         floats: if is_bfc { Vec::new() } else { state.floats },
         break_token: state.break_token,
         containers: state.containers,
+    })
+}
+
+fn place_absolutes(
+    element: &ElementNode<'_>,
+    env: &BoxEnv<'_>,
+    border_height: f64,
+    first: bool,
+    state: &mut FlowState,
+) -> Result<(), LayoutError> {
+    let style = env.style;
+    if env.ctx.role != Role::Root && style.position == Position::Static {
+        return Ok(());
     }
+    let padding_edge_height =
+        (border_height - (if first { style.border.top } else { 0.0 }) - style.border.bottom)
+            .max(0.0);
+    let cb = AbsContaining {
+        width: (env.metrics.solved.content + env.metrics.padding.horizontal()).max(0.0),
+        height: padding_edge_height,
+        ltr: style.direction == ae_text::BaseDirection::Ltr,
+    };
+    let origin = (
+        style.border.left,
+        if first { style.border.top } else { 0.0 },
+    );
+    let fragmented = env.ctx.resume.is_some() || state.break_token.is_some();
+    let mut path = Vec::new();
+    let inherited = env.ctx.inherited.child(style);
+    let mut walk = AbsWalk {
+        cb: &cb,
+        origin,
+        ctx: env.ctx,
+        fragmented,
+        path: &mut path,
+        state,
+    };
+    for (index, child) in element.children.iter().enumerate() {
+        walk.path.push(index);
+        place_abs_descendant(child, &inherited, style.display, &mut walk)?;
+        walk.path.pop();
+    }
+    Ok(())
+}
+
+struct AbsWalk<'a> {
+    cb: &'a AbsContaining,
+    origin: (f64, f64),
+    ctx: &'a BlockContext<'a>,
+    fragmented: bool,
+    path: &'a mut Vec<usize>,
+    state: &'a mut FlowState,
+}
+
+fn place_abs_descendant(
+    node: &Node<'_>,
+    inherited: &Inherited,
+    parent_display: Display,
+    walk: &mut AbsWalk<'_>,
+) -> Result<(), LayoutError> {
+    let Node::Element(element) = node else {
+        return Ok(());
+    };
+    let used = resolve(element.style, inherited)?;
+    if used.display == Display::None {
+        return Ok(());
+    }
+    if used.position == Position::Absolute {
+        // A fragmented containing block is not the continuous padding edge.
+        if walk.fragmented {
+            return Err(LayoutError::unsupported("position", "absolute"));
+        }
+        let mut laid = layout_absolute(element, inherited, walk.cb, walk.origin, walk.ctx)?;
+        prepend_path(&mut laid.containers, walk.path);
+        walk.state.containers.append(&mut laid.containers);
+        walk.state.children.push(laid.fragment);
+        return Ok(());
+    }
+    if used.position != Position::Static {
+        // This box already ran `place_absolutes` inside `layout_block`.
+        // An inline or table-row containing block (CSS 2.2 §10.1.4) did not.
+        let next = inherited.child(&used);
+        if !laid_out_as_box(parent_display, &used)
+            && contains_unplaced_absolute(element, &next, used.display)?
+        {
+            return Err(LayoutError::unsupported("position", "absolute"));
+        }
+        return Ok(());
+    }
+    let next = inherited.child(&used);
+    for (index, child) in element.children.iter().enumerate() {
+        walk.path.push(index);
+        place_abs_descendant(child, &next, used.display, walk)?;
+        walk.path.pop();
+    }
+    Ok(())
+}
+
+/// True when layout built this child with `layout_block`.
+///
+/// Flex and grid items, and table cells, are principal boxes even if `display`
+/// is inline. A table row is not, and neither is an inline box.
+fn laid_out_as_box(parent: Display, used: &UsedStyle) -> bool {
+    if used.float_side.is_some() {
+        return true;
+    }
+    match parent {
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => true,
+        Display::Table
+        | Display::InlineTable
+        | Display::TableRow
+        | Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup => table_lays_out_cell(used.display),
+        Display::None
+        | Display::Block
+        | Display::Inline
+        | Display::InlineBlock
+        | Display::FlowRoot
+        | Display::TableCell
+        | Display::TableCaption
+        | Display::TableColumn
+        | Display::TableColumnGroup => is_block_level(used.display),
+    }
+}
+
+fn table_lays_out_cell(display: Display) -> bool {
+    !matches!(
+        display,
+        Display::TableCaption
+            | Display::TableColumn
+            | Display::TableColumnGroup
+            | Display::TableRow
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+    )
+}
+
+fn contains_unplaced_absolute(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    display: Display,
+) -> Result<bool, LayoutError> {
+    for child in &element.children {
+        let Node::Element(child) = child else {
+            continue;
+        };
+        let used = resolve(child.style, inherited)?;
+        if used.display == Display::None {
+            continue;
+        }
+        if used.position == Position::Absolute {
+            return Ok(true);
+        }
+        if laid_out_as_box(display, &used) && used.position != Position::Static {
+            continue;
+        }
+        if contains_unplaced_absolute(child, &inherited.child(&used), used.display)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn prepend_path(containers: &mut [LaidQueryContainer], path: &[usize]) {
+    for container in containers {
+        for (offset, index) in path.iter().enumerate() {
+            container.path.insert(offset, *index);
+        }
+    }
+}
+
+fn layout_absolute(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    cb: &AbsContaining,
+    origin: (f64, f64),
+    ctx: &BlockContext<'_>,
+) -> Result<LaidBox, LayoutError> {
+    let used = resolve(element.style, inherited)?;
+    let solved = solve_absolute(&used, *cb)?;
+    let constraint = ConstraintSpace {
+        available_inline: cb.width,
+        available_block: Some(cb.height),
+        percentage_inline_basis: cb.width,
+        percentage_block_basis: Some(cb.height),
+        bfc_inline_offset: 0.0,
+        bfc_block_offset: 0.0,
+        fragmentainer_block_size: None,
+    };
+    let mut abs_ctx = BlockContext::new(ctx.fonts, &constraint, Role::InFlow, None, *inherited);
+    abs_ctx.forced_content_width = Some(solved.content_width);
+    abs_ctx.forced_content_height = Some(solved.content_height);
+    let mut exclusions = ExclusionSpace::new();
+    let mut laid = layout_block(element, &abs_ctx, &mut exclusions)?;
+    shift_fragment(
+        &mut laid.fragment,
+        origin.0 + solved.border_x,
+        origin.1 + solved.border_y,
+    );
+    Ok(laid)
 }
 
 fn fragment_kind(style: &UsedStyle, role: Role) -> FragmentKind {
@@ -1048,6 +1276,12 @@ fn intrinsic_inline(
                 max_content += max;
             }
             Node::Element(nested) => {
+                let nested_used = resolve(nested.style, &inherited.child(&used))?;
+                if nested_used.display == Display::None
+                    || nested_used.position == Position::Absolute
+                {
+                    continue;
+                }
                 let (min, max) = intrinsic_inline(nested, fonts, &inherited.child(&used))?;
                 min_content = min_content.max(min);
                 max_content = max_content.max(max);
@@ -1154,7 +1388,9 @@ pub(crate) fn content_intrinsic(
             }
             Node::Element(nested) => {
                 let nested_used = resolve(nested.style, &next)?;
-                if nested_used.display == Display::None {
+                if nested_used.display == Display::None
+                    || nested_used.position == Position::Absolute
+                {
                     continue;
                 }
                 let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;

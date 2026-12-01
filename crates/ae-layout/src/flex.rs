@@ -12,8 +12,8 @@ use crate::flow::{self, EPS, shift_fragment, unit_px};
 use crate::fragment::Fragment;
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
-    self, BoxSizing, Display, Inherited, Role, Specified, SpecifiedPx, UsedStyle, resolve,
-    resolve_specified,
+    self, BoxSizing, Display, Inherited, Position, Role, Specified, SpecifiedPx, UsedStyle,
+    resolve, resolve_specified,
 };
 
 pub(crate) fn layout(
@@ -241,7 +241,7 @@ fn collect<'a>(
             return Err(LayoutError::unsupported("display", "flex-text"));
         };
         let used = resolve(child.style, &ctx.inherited)?;
-        if used.display == Display::None {
+        if used.display == Display::None || used.position == Position::Absolute {
             continue;
         }
         if used.float_side.is_some() {

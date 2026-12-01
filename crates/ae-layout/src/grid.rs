@@ -9,7 +9,7 @@ use crate::error::LayoutError;
 use crate::flow::{self, content_width_spec, shift_fragment, unit_px};
 use crate::fragment::Fragment;
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
-use crate::used::{self, Role, UsedStyle, resolve, resolve_specified};
+use crate::used::{self, Position, Role, UsedStyle, resolve, resolve_specified};
 use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
 
@@ -288,7 +288,7 @@ fn collect<'a>(
             return Err(LayoutError::unsupported("display", "grid-text"));
         };
         let used = resolve(child.style, &ctx.inherited)?;
-        if used.display == crate::used::Display::None {
+        if used.display == crate::used::Display::None || used.position == Position::Absolute {
             continue;
         }
         if used.float_side.is_some() {

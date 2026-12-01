@@ -162,11 +162,21 @@ impl Edges<f64> {
     }
 }
 
+/// CSS `position` values this formatter lays out.
+///
+/// Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `fixed` and `sticky` are rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Position {
+    Static,
+    Relative,
+    Absolute,
+}
+
 /// Resolved style the formatters actually read. Not a second computed-style type.
 #[derive(Debug, Clone)]
 pub(crate) struct UsedStyle {
     pub display: Display,
-    pub relative: bool,
+    pub position: Position,
     pub float_side: Option<FloatSide>,
     pub clear: Clear,
     pub direction: BaseDirection,
@@ -221,7 +231,7 @@ pub(crate) fn resolve(
     };
     Ok(UsedStyle {
         display: display_of(style)?,
-        relative: relative_of(style)?,
+        position: position_of(style)?,
         float_side: float_of(style)?,
         clear: clear_of(style)?,
         direction: font.direction,
@@ -351,6 +361,7 @@ pub(crate) fn establishes_bfc(style: &UsedStyle, role: Role) -> bool {
         style.display,
         Display::FlowRoot | Display::InlineBlock | Display::Flex | Display::Grid | Display::Table
     ) || style.float_side.is_some()
+        || style.position == Position::Absolute
         || style.overflow == OverflowAxes::NotVisible
 }
 
@@ -737,9 +748,21 @@ fn container_names_of(style: &ComputedStyle) -> Result<Vec<String>, LayoutError>
     }
 }
 
-fn relative_of(style: &ComputedStyle) -> Result<bool, LayoutError> {
-    let value = one_keyword(style, "position", "static", &["static", "relative"])?;
-    Ok(value == "relative")
+fn position_of(style: &ComputedStyle) -> Result<Position, LayoutError> {
+    // Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `fixed` and `sticky` are not absolute.
+    let value = one_keyword(
+        style,
+        "position",
+        "static",
+        &["static", "relative", "absolute", "fixed", "sticky"],
+    )?;
+    match value.as_str() {
+        "relative" => Ok(Position::Relative),
+        "absolute" => Ok(Position::Absolute),
+        "fixed" => Err(LayoutError::unsupported("position", "fixed")),
+        "sticky" => Err(LayoutError::unsupported("position", "sticky")),
+        _ => Ok(Position::Static),
+    }
 }
 
 fn float_of(style: &ComputedStyle) -> Result<Option<FloatSide>, LayoutError> {

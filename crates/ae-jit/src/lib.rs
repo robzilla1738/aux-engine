@@ -6,8 +6,10 @@
 //! whose result is a straight-line chain of exact integer add, subtract,
 //! multiply, bitwise and/or/xor, or shift is lowered into [`ae_codegen`] SSA
 //! and emitted as arm64. A straight-line chain of `f64` add, subtract, multiply,
-//! division, and remainder is emitted the same way. Those operators publish
-//! `Infinity` and `NaN`. Remainder follows `Number::remainder`. [`eval`]
+//! division, remainder, and computed unary minus is emitted the same way.
+//! Unary minus flips the IEEE-754 sign bit. Subtracting from zero does not:
+//! `-(+0)` must be `-0`. Those operators publish `Infinity` and `NaN`.
+//! Remainder follows `Number::remainder`. [`eval`]
 //! publishes that leaf with the existing W^X path.
 //! Every other function deopts to the Tier 0 interpreter in [`ae_js_vm`].
 //!
@@ -107,10 +109,11 @@ pub enum Outcome {
 /// matches JavaScript. Numbers that are not that integer case lower to `fadd`,
 /// `fsub`, and `fmul`, including a non-finite result (`Infinity` or `NaN`).
 /// Division lowers to `fdiv` for known numeric inputs, including a non-finite
-/// result. Remainder lowers to `frem` for the same inputs. `FCVTZS` is used only
-/// when the `f64` result is an exact `i64`. Arguments are the `ae-codegen`
-/// integer ABI and are not value-guarded. Any other opcode refuses with
-/// [`Baseline::Deopt`].
+/// result. Remainder lowers to `frem` for the same inputs. Computed unary minus
+/// xors the sign bit of a known number. A finite constant minus stays folded.
+/// A runtime unary minus deopts. `FCVTZS` is used only when the `f64` result is
+/// an exact `i64`. Arguments are the `ae-codegen` integer ABI and are not
+/// value-guarded. Any other opcode refuses with [`Baseline::Deopt`].
 ///
 /// # Errors
 /// Returns [`BaselineError::Codegen`] when a float leaf cannot read a blinding
@@ -212,6 +215,8 @@ enum Fact {
 enum Arith {
     Int(Opcode),
     Float(FloatOp),
+    /// Sign-bit flip of a computed `f64` in `left`. `right` is not an operand.
+    Neg,
 }
 
 #[derive(Clone, Copy)]
@@ -272,7 +277,9 @@ impl Shape {
             Op::LoadConst { dst, idx } => self.load_const(dst, idx, constants),
             Op::LoadArg { dst, index } => self.load_arg(dst, index),
             Op::Move { dst, src } => self.copy(dst, src),
-            Op::Un { dst, op, src } => self.negate_const(dst, op, src),
+            Op::Un { dst, op, src } => {
+                self.negate_const(dst, op, src) || self.negate_computed(dst, op, src)
+            }
             Op::Bin {
                 dst,
                 op,
@@ -316,8 +323,8 @@ impl Shape {
         self.write(dst, sym)
     }
 
-    /// Unary minus of a known finite number. `-1/0` is this minus, then division.
-    /// A runtime or computed input stays on the interpreter: there is no `fneg`.
+    /// Finite constant unary minus. `-1/0` is this minus, then division.
+    /// A non-constant source returns false.
     fn negate_const(&mut self, dst: u32, op: u8, src: u32) -> bool {
         if op != UN_MINUS {
             return false;
@@ -329,6 +336,29 @@ impl Shape {
             return false;
         }
         self.write_number(dst, -value)
+    }
+
+    /// Sign-bit flip of a computed number. `fsub` from zero is not negation:
+    /// `-(+0)` is `-0`. A runtime source deopts.
+    fn negate_computed(&mut self, dst: u32, op: u8, src: u32) -> bool {
+        if op != UN_MINUS {
+            return false;
+        }
+        let Some(sym @ Sym::Bin(_)) = self.read(src) else {
+            return false;
+        };
+        let Some(fact) = self.known(sym).and_then(negated_fact) else {
+            return false;
+        };
+        self.push_node(
+            dst,
+            Node {
+                op: Arith::Neg,
+                left: sym,
+                right: sym,
+                fact,
+            },
+        )
     }
 
     fn write_number(&mut self, dst: u32, value: f64) -> bool {
@@ -472,6 +502,13 @@ impl Shape {
                     let right = self.materialize_float(&mut func, node.right, &values)?;
                     func.binary(float_opcode(op), left, right).ok()?
                 }
+                Arith::Neg => {
+                    floats = true;
+                    let source = self.materialize_float(&mut func, node.left, &values)?;
+                    // One move-wide lane, so this sign bit is not blinded.
+                    let sign = func.iconst(i64::MIN).ok()?;
+                    func.binary(Opcode::Xor, source, sign).ok()?
+                }
             };
             *values.get_mut(index)? = Some(value);
         }
@@ -520,6 +557,11 @@ impl Shape {
                                 stack.push(node.right);
                             }
                         }
+                        Arith::Neg => {
+                            if !self.float_immediate(node.left) {
+                                stack.push(node.left);
+                            }
+                        }
                     }
                 }
             }
@@ -527,7 +569,8 @@ impl Shape {
         Some((count, live))
     }
 
-    /// An integer-valued input of a float op is rematerialized as `f64` bits.
+    /// An integer-valued input is rematerialized as `f64` bits, so an integer
+    /// add used only by unary minus is not kept live.
     fn float_immediate(&self, sym: Sym) -> bool {
         match sym {
             Sym::Imm(_) | Sym::Num(_) => true,
@@ -608,6 +651,17 @@ fn integer_node(op: Opcode, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Opti
         right,
         fact,
     })
+}
+
+/// `Fact::Num` keeps a NaN payload and flips whatever bits the op produced.
+/// `Fact::Int(0)` becomes `-0`. A runtime value deopts.
+fn negated_fact(fact: Fact) -> Option<Fact> {
+    let bits = match fact {
+        Fact::Num(bits) => bits ^ i64::MIN.cast_unsigned(),
+        Fact::Int(value) => (-i64_to_f64(value)).to_bits(),
+        Fact::Runtime => return None,
+    };
+    Some(Fact::Num(bits))
 }
 
 fn float_node(op: FloatOp, left: Sym, right: Sym, lhs: Fact, rhs: Fact) -> Option<Node> {
@@ -1134,6 +1188,10 @@ mod tests {
     const FMUL: u32 = 0x1E60_0800;
     /// Scalar `FDIV` (double): `word & 0xFFE0_FC00 == 0x1E60_1800`.
     const FDIV: u32 = 0x1E60_1800;
+    /// Unshifted `EOR Xd, Xn, Xm`: `word & 0xFFE0_FC00 == 0xCA00_0000`.
+    /// `EOR x0, x1, x2` is word `0xCA02_0020`. The immediate form
+    /// `EOR x0, x0, #0x8000000000000000` is `0xD241_0000` and is not emitted.
+    const EOR: u32 = 0xCA00_0000;
 
     #[test]
     fn emitted_f64_division_contains_fdiv() -> Result<(), BaselineError> {
@@ -1289,6 +1347,76 @@ mod tests {
             "Infinity",
             FloatBits::Exact(f64::INFINITY.to_bits()),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn computed_unary_minus_flips_the_sign_bit() -> Result<(), BaselineError> {
+        assert_sign_xor("-(1.5+1.25)", (-2.75_f64).to_bits(), FADD, "-2.75")?;
+        assert_sign_xor("-(1/0)", f64::NEG_INFINITY.to_bits(), FDIV, "-Infinity")?;
+        let (nan, _) = published("0/0")?;
+        let (flipped, code) = published("-(0/0)")?;
+        assert!(f64::from_bits(flipped).is_nan(), "-(0/0) was not NaN");
+        assert_eq!(
+            flipped,
+            nan ^ i64::MIN.cast_unsigned(),
+            "-(0/0) did not flip the sign of 0/0"
+        );
+        assert!(
+            fp_count(code.bytes(), EOR) >= 1,
+            "-(0/0) sign-bit xor missing in {:?}",
+            code.bytes()
+        );
+        assert_eq!(super::interpret("-(0/0)")?, "NaN");
+        let (negated, code) = published("-(20+22)")?;
+        assert_eq!(negated, (-42_i64).cast_unsigned());
+        assert!(has_fcvtzs(code.bytes()), "-(20+22) was not fcvtzs");
+        assert_eq!(super::interpret("-(20+22)")?, "-42");
+        assert_sign_xor("-(1/0)+1", f64::NEG_INFINITY.to_bits(), FADD, "-Infinity")?;
+        let (folded, code) = published("-(1.5)+1")?;
+        assert_eq!(folded, (-0.5_f64).to_bits());
+        assert_eq!(
+            fp_count(code.bytes(), EOR),
+            0,
+            "-(1.5)+1 folded a constant minus into a xor: {:?}",
+            code.bytes()
+        );
+        assert_eq!(super::interpret("-(1.5)+1")?, "-0.5");
+        Ok(())
+    }
+
+    fn published(source: &str) -> Result<(u64, ae_codegen::CompiledCode), BaselineError> {
+        match eval(source)? {
+            Outcome::Emitted { value, code } => {
+                assert_eq!(run(&code, &[])?, value, "{source}");
+                Ok((value, code))
+            }
+            Outcome::Deoptimized { value } => Err(BaselineError::Bytecode(format!(
+                "{source} interpreted {value}"
+            ))),
+        }
+    }
+
+    fn assert_sign_xor(
+        source: &str,
+        expected: u64,
+        opcode: u32,
+        text: &str,
+    ) -> Result<(), BaselineError> {
+        assert_eq!(super::interpret(source)?, text, "{source}");
+        let (value, code) = published(source)?;
+        assert_eq!(value, expected, "{source}");
+        assert!(
+            fp_count(code.bytes(), opcode) >= 1,
+            "{source} missing {opcode:#x} in {:?}",
+            code.bytes()
+        );
+        assert!(
+            fp_count(code.bytes(), EOR) >= 1,
+            "{source} sign-bit xor missing in {:?}",
+            code.bytes()
+        );
+        assert!(!has_fcvtzs(code.bytes()), "{source} used fcvtzs");
         Ok(())
     }
 

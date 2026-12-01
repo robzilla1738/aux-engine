@@ -58,8 +58,9 @@
 //! after memory and before global. Each tag is attribute `0x00` and a function
 //! type with no results. `throw` pops those parameters. A `try_table` catch
 //! branches to its label with them. `catch_all` branches with no values.
-//! Otherwise `throw` traps. `catch_ref`, `catch_all_ref`, and `throw_ref` stay
-//! unsupported. `Instance::tag` returns an exported tag's index. An imported
+//! `catch_ref` branches with those parameters and one non-null exnref.
+//! Otherwise `throw` traps. `catch_all_ref` and `throw_ref` stay unsupported.
+//! `Instance::tag` returns an exported tag's index. An imported
 //! tag takes the next tag index, and `ImportValue::Tag` links it.
 //! Non-saturating truncations trap when the value is NaN, infinite, or out of
 //! range.

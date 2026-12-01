@@ -5882,18 +5882,16 @@ fn try_table_catch_returns_the_thrown_i32() -> Result<(), Error> {
         })
     ));
 
-    for kind in [0x01_u8, 0x03] {
-        let caught = module_bytes(&[
-            section(1, &[1, 0x60, 0, 0])?,
-            func_section(&[0])?,
-            exports(&[("run", 0, 0)])?,
-            code(&[&[0x00, 0x1F, 0x40, 0x01, kind, 0x0B]])?,
-        ]);
-        assert!(matches!(
-            Module::parse(&caught),
-            Err(Error::Unsupported { detail: "catch" })
-        ));
-    }
+    let catch_all_ref = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x1F, 0x40, 0x01, 0x03, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&catch_all_ref),
+        Err(Error::Unsupported { detail: "catch" })
+    ));
     let bad_kind = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0])?,
@@ -6110,6 +6108,138 @@ fn imported_tag_is_thrown_and_exported() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&results),
         Err(Error::Invalid { detail: "tag type" })
+    ));
+    Ok(())
+}
+
+#[test]
+fn try_table_catch_ref_returns_the_exception() -> Result<(), Error> {
+    // Tag 0 and tag 1 take an i32. `ref_store` catches tag 0 with the thrown
+    // i32 and a non-null exnref. The store after `throw` does not run.
+    // `ref_other` catches tag 1 and keeps a second exception. `plain` and
+    // `all` catch without allocating. An earlier `catch` wins over `catch_ref`.
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 1, 0x7f, 0, 0x60, 0, 2, 0x7f, 0x64, 0x69, 0x60, 0, 1, 0x7f, 0x60, 0, 0,
+            ],
+        )?,
+        func_section(&[1, 1, 2, 3, 2])?,
+        section(5, &[1, 0x00, 1])?,
+        section(13, &[2, 0x00, 0, 0x00, 0])?,
+        exports(&[
+            ("ref_store", 0, 0),
+            ("ref_other", 0, 1),
+            ("plain", 0, 2),
+            ("all", 0, 3),
+            ("earlier", 0, 4),
+            ("mem", 2, 0),
+        ])?,
+        code(&[
+            &[
+                0x00, 0x41, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x1F, 0x01, 0x01, 0x01, 0x00, 0x00,
+                0x41, 0x04, 0x41, 0x02, 0x36, 0x02, 0x00, 0x41, 0x07, 0x08, 0x00, 0x41, 0x08, 0x41,
+                0x03, 0x36, 0x02, 0x00, 0x0B, 0x41, 0x0C, 0x41, 0x04, 0x36, 0x02, 0x00, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x01, 0x01, 0x01, 0x01, 0x00, 0x41, 0x09, 0x08, 0x01, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x7F, 0x01, 0x00, 0x00, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x40, 0x01, 0x02, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x02, 0x7F, 0x1F, 0x01, 0x02, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x41, 0x07,
+                0x08, 0x00, 0x0B, 0x1A, 0x0B, 0x0B,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    let stored = instance.invoke("ref_store", &[])?;
+    let (payload, first) = match stored.as_slice() {
+        [Value::I32(payload), Value::ExnRef(Some(id))] => (*payload, *id),
+        _ => return Err(Error::broken("exception")),
+    };
+    assert_eq!(payload, 7);
+    assert_eq!(instance.memory("mem")?[0], 1);
+    assert_eq!(instance.memory("mem")?[4], 2);
+    assert_eq!(instance.memory("mem")?[8], 0);
+    assert_eq!(instance.memory("mem")?[12], 4);
+    let other = instance.invoke("ref_other", &[])?;
+    let (payload, second) = match other.as_slice() {
+        [Value::I32(payload), Value::ExnRef(Some(id))] => (*payload, *id),
+        _ => return Err(Error::broken("exception")),
+    };
+    assert_eq!(payload, 9);
+    assert_ne!(first, second);
+    let (tag, values) = instance.exception(first)?;
+    assert_eq!(tag, 0);
+    assert_eq!(values, &[Value::I32(7)]);
+    let (tag, values) = instance.exception(second)?;
+    assert_eq!(tag, 1);
+    assert_eq!(values, &[Value::I32(9)]);
+    let (tag, values) = instance.exception(first)?;
+    assert_eq!(tag, 0);
+    assert_eq!(values, &[Value::I32(7)]);
+
+    let mut plain = instantiate(&bytes)?;
+    assert_eq!(only_i32(plain.invoke("plain", &[])?)?, 7);
+    assert!(matches!(
+        plain.exception(0),
+        Err(Error::Invalid {
+            detail: "exception"
+        })
+    ));
+    assert_eq!(plain.invoke("all", &[])?, Vec::<Value>::new());
+    assert!(matches!(
+        plain.exception(0),
+        Err(Error::Invalid {
+            detail: "exception"
+        })
+    ));
+    assert_eq!(only_i32(plain.invoke("earlier", &[])?)?, 7);
+    assert!(matches!(
+        plain.exception(0),
+        Err(Error::Invalid {
+            detail: "exception"
+        })
+    ));
+
+    let mismatch = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x7f])?,
+        func_section(&[1])?,
+        section(13, &[1, 0x00, 0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x1F, 0x7F, 0x01, 0x01, 0x00, 0x00, 0x0B, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mismatch),
+        Err(Error::Invalid {
+            detail: "catch type"
+        })
+    ));
+    let null_local = single(
+        &[1, 0x60, 0, 1, 0x69],
+        "run",
+        &[0x01, 0x01, 0x69, 0x20, 0x00, 0x0b],
+    )?;
+    let mut nulls = instantiate(&null_local)?;
+    assert_eq!(nulls.invoke("run", &[])?, vec![Value::ExnRef(None)]);
+    assert!(matches!(
+        nulls.exception(0),
+        Err(Error::Invalid {
+            detail: "exception"
+        })
+    ));
+    let nonnull = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x64, 0x69, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&nonnull),
+        Err(Error::Unsupported {
+            detail: "non-integer value"
+        })
     ));
     Ok(())
 }

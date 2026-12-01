@@ -48,8 +48,9 @@
 //! must equal the number of data segments. A tag section sits after memory and
 //! before global. Each tag is attribute `0x00` and a function type with no
 //! results. `throw` pops those parameters. A `try_table` catch branches to its
-//! label with them. `catch_all` branches with no values. Otherwise `throw`
-//! traps. `catch_ref`, `catch_all_ref`, and `throw_ref` stay unsupported.
+//! label with them. `catch_all` branches with no values. `catch_ref` branches
+//! with those parameters and one non-null exnref. Otherwise `throw` traps.
+//! `catch_all_ref` and `throw_ref` stay unsupported.
 //! `Instance::tag` returns an exported tag's index. An imported tag takes the
 //! next tag index, and `ImportValue::Tag` links it.
 
@@ -688,7 +689,7 @@ fn require_executable_func(types: &[DefType], index: u32) -> Result<(), Error> {
         .params
         .iter()
         .chain(func.results.iter())
-        .any(|ty| !(ty.is_num() || ty.is_funcref()))
+        .any(|ty| !ty.is_executable())
     {
         return Err(Error::unsupported("non-integer function"));
     }

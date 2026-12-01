@@ -98,6 +98,8 @@ pub enum Value {
     F64(u64),
     /// Null is `None`. `Some` is a function index in this module.
     FuncRef(Option<u32>),
+    /// Null is `None`. `Some` is an index in this instance's exception store.
+    ExnRef(Option<u32>),
 }
 
 /// Host function invoked for one imported function. It cannot re-enter the instance.
@@ -188,6 +190,13 @@ enum Flow {
     ReturnCall(u32, Vec<Value>),
 }
 
+/// One exception allocated by `catch_ref`. `catch` and `catch_all` do not allocate.
+#[derive(Debug)]
+struct Exception {
+    tag: u32,
+    payload: Vec<Value>,
+}
+
 /// Instantiated module.
 #[derive(Debug)]
 pub struct Instance {
@@ -197,6 +206,8 @@ pub struct Instance {
     hosts: Vec<Option<HostFn>>,
     /// Funcref slots for the one table. `None` is an uninitialized element.
     table: Vec<Option<u32>>,
+    /// Exceptions allocated by `catch_ref`, in allocation order.
+    exceptions: Vec<Exception>,
 }
 
 impl Instance {
@@ -330,6 +341,7 @@ impl Instance {
             globals,
             hosts,
             table,
+            exceptions: Vec::new(),
         };
         if let Some(index) = instance.module.start {
             instance.call(index, Vec::new())?;
@@ -379,6 +391,21 @@ impl Instance {
         Ok(self.table.as_slice())
     }
 
+    /// Tag and payload of one `catch_ref` exception.
+    ///
+    /// The index is this instance's allocation order. A `catch` or `catch_all`
+    /// does not allocate an exception. `throw_ref` stays unsupported.
+    ///
+    /// # Errors
+    /// `index` does not name an allocated exception.
+    pub fn exception(&self, index: u32) -> Result<(u32, &[Value]), Error> {
+        let exception = self
+            .exceptions
+            .get(to_index(index)?)
+            .ok_or(Error::invalid("exception"))?;
+        Ok((exception.tag, exception.payload.as_slice()))
+    }
+
     /// Index of an exported tag.
     ///
     /// Two tags with the same type have different indices. The index is the
@@ -404,6 +431,19 @@ impl Instance {
             .get(to_index(index)?)
             .copied()
             .ok_or(Error::invalid("global export"))
+    }
+
+    fn store_exception(&mut self, tag: u32, payload: &[Value]) -> Result<u32, Error> {
+        let index =
+            u32::try_from(self.exceptions.len()).map_err(|_| Error::resource("exception"))?;
+        self.exceptions
+            .try_reserve(1)
+            .map_err(|_| Error::resource("exception"))?;
+        self.exceptions.push(Exception {
+            tag,
+            payload: payload.to_vec(),
+        });
+        Ok(index)
     }
 
     fn export_index(&self, name: &str, kind: ExportKind) -> Result<u32, Error> {
@@ -657,8 +697,7 @@ impl Instance {
                     .copied()
                     .ok_or(Error::broken("tag"))?;
                 let sig = self
-                    .module
-                    .func_type(type_index)
+                    .func_type_at(type_index)
                     .map_err(|_| Error::broken("tag"))?;
                 let args = pop_args(stack, sig.params.len())?;
                 if args
@@ -671,6 +710,12 @@ impl Instance {
                 match self.catch_depth(func_index, index, ctrls)? {
                     Some(Caught::Tag(depth)) => {
                         stack.extend(args);
+                        jump(depth, stack, ctrls, pc)?;
+                    }
+                    Some(Caught::Ref(depth)) => {
+                        let exn = self.store_exception(index, &args)?;
+                        stack.extend(args);
+                        stack.push(Value::ExnRef(Some(exn)));
                         jump(depth, stack, ctrls, pc)?;
                     }
                     Some(Caught::All(depth)) => jump(depth, stack, ctrls, pc)?,
@@ -964,8 +1009,9 @@ impl Instance {
     /// The first handler that takes `tag`, measured from the top frame.
     ///
     /// Inner frames are searched first. Within one `try_table`, source order
-    /// wins. A `catch_all` matches every tag and passes no values. The stored
-    /// label is relative to that `try_table`.
+    /// wins. A `catch_all` matches every tag and passes no values. A
+    /// `catch_ref` passes the parameters and one exnref. The stored label is
+    /// relative to that `try_table`.
     fn catch_depth(&self, func: usize, tag: u32, ctrls: &[Frame]) -> Result<Option<Caught>, Error> {
         let body = self.body(func)?;
         for (offset, frame) in ctrls.iter().rev().enumerate() {
@@ -981,10 +1027,13 @@ impl Instance {
                     Catch::Tag { tag: wanted, label } if wanted == tag => {
                         return Ok(Some(Caught::Tag(handler_depth(offset, label)?)));
                     }
+                    Catch::Ref { tag: wanted, label } if wanted == tag => {
+                        return Ok(Some(Caught::Ref(handler_depth(offset, label)?)));
+                    }
                     Catch::All { label } => {
                         return Ok(Some(Caught::All(handler_depth(offset, label)?)));
                     }
-                    Catch::Tag { .. } => {}
+                    Catch::Tag { .. } | Catch::Ref { .. } => {}
                 }
             }
         }
@@ -1324,6 +1373,8 @@ fn fits(value: Value, ty: ValType) -> bool {
         Value::F64(_) => ty == ValType::F64,
         Value::FuncRef(None) => ty.is_nullable_funcref(),
         Value::FuncRef(Some(_)) => ty.is_funcref(),
+        Value::ExnRef(None) => ty.is_nullable_exnref(),
+        Value::ExnRef(Some(_)) => ty.is_exnref(),
     }
 }
 
@@ -1334,6 +1385,7 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
         ValType::F32 => Ok(Value::F32(0)),
         ValType::F64 => Ok(Value::F64(0)),
         _ if ty.is_nullable_funcref() => Ok(Value::FuncRef(None)),
+        _ if ty.is_nullable_exnref() => Ok(Value::ExnRef(None)),
         _ => Err(Error::broken("value type")),
     }
 }
@@ -1559,9 +1611,14 @@ fn elem_offset(
         ElemOffset::I32(bits) => Ok(bits),
         ElemOffset::Global(index) => match globals.get(to_index(index)?) {
             Some(Value::I32(bits)) => Ok(*bits),
-            Some(Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_)) | None => {
-                Err(Error::broken("element offset"))
-            }
+            Some(
+                Value::I64(_)
+                | Value::F32(_)
+                | Value::F64(_)
+                | Value::FuncRef(_)
+                | Value::ExnRef(_),
+            )
+            | None => Err(Error::broken("element offset")),
         },
         ElemOffset::Expr(index) => {
             let ops = exprs
@@ -1569,9 +1626,11 @@ fn elem_offset(
                 .ok_or(Error::broken("element offset"))?;
             match eval_const(ops, globals)? {
                 Value::I32(bits) => Ok(bits),
-                Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
-                    Err(Error::broken("element offset"))
-                }
+                Value::I64(_)
+                | Value::F32(_)
+                | Value::F64(_)
+                | Value::FuncRef(_)
+                | Value::ExnRef(_) => Err(Error::broken("element offset")),
             }
         }
     }
@@ -1734,6 +1793,8 @@ fn enter(
 enum Caught {
     /// `catch`. The depth's label receives the tag parameters.
     Tag(u32),
+    /// `catch_ref`. The depth's label receives the parameters and one exnref.
+    Ref(u32),
     /// `catch_all`. The depth's label receives nothing.
     All(u32),
 }
@@ -1796,7 +1857,7 @@ fn pop(stack: &mut Vec<Value>) -> Result<Value, Error> {
 fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
     match pop(stack)? {
         Value::I32(bits) => Ok(bits),
-        Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
+        Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
             Err(Error::broken("i32 operand"))
         }
     }
@@ -1805,7 +1866,7 @@ fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
 fn pop_funcref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
     match pop(stack)? {
         Value::FuncRef(func) => Ok(func),
-        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) => {
+        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::ExnRef(_) => {
             Err(Error::broken("funcref operand"))
         }
     }
@@ -2542,7 +2603,7 @@ fn convert(op: Cvt, value: Value) -> Result<Value, Error> {
 fn i32_bits(value: Value) -> Result<u32, Error> {
     match value {
         Value::I32(bits) => Ok(bits),
-        Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
+        Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
             Err(Error::broken("convert"))
         }
     }
@@ -2551,7 +2612,7 @@ fn i32_bits(value: Value) -> Result<u32, Error> {
 fn i64_bits(value: Value) -> Result<u64, Error> {
     match value {
         Value::I64(bits) => Ok(bits),
-        Value::I32(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
+        Value::I32(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
             Err(Error::broken("convert"))
         }
     }
@@ -2560,7 +2621,7 @@ fn i64_bits(value: Value) -> Result<u64, Error> {
 fn f32_bits(value: Value) -> Result<u32, Error> {
     match value {
         Value::F32(bits) => Ok(bits),
-        Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::FuncRef(_) => {
+        Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
             Err(Error::broken("convert"))
         }
     }
@@ -2569,7 +2630,7 @@ fn f32_bits(value: Value) -> Result<u32, Error> {
 fn f64_bits(value: Value) -> Result<u64, Error> {
     match value {
         Value::F64(bits) => Ok(bits),
-        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::FuncRef(_) => {
+        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
             Err(Error::broken("convert"))
         }
     }

@@ -78,6 +78,38 @@ impl ValType {
     pub(crate) const fn is_funcref(self) -> bool {
         self.is_nullable_funcref() || self.is_nonnull_funcref()
     }
+
+    /// `(ref null exn)`. A non-null exnref is not defaultable.
+    pub(crate) const fn is_nullable_exnref(self) -> bool {
+        matches!(
+            self,
+            Self::Ref(RefType {
+                nullable: true,
+                heap: HeapType::Abstract(AbstractHeap::Exn),
+            })
+        )
+    }
+
+    /// `(ref exn)`. Null does not satisfy it.
+    pub(crate) const fn is_nonnull_exnref(self) -> bool {
+        matches!(
+            self,
+            Self::Ref(RefType {
+                nullable: false,
+                heap: HeapType::Abstract(AbstractHeap::Exn),
+            })
+        )
+    }
+
+    /// Either exnref form. Not a funcref.
+    pub(crate) const fn is_exnref(self) -> bool {
+        self.is_nullable_exnref() || self.is_nonnull_exnref()
+    }
+
+    /// A number, a funcref, or an exnref. An externref is not executable.
+    pub(crate) const fn is_executable(self) -> bool {
+        self.is_num() || self.is_funcref() || self.is_exnref()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

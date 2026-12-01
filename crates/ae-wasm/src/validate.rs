@@ -56,6 +56,8 @@ pub(crate) struct Body {
 pub(crate) enum Catch {
     /// `catch`. The label receives this tag's parameters.
     Tag { tag: u32, label: u32 },
+    /// `catch_ref`. The label receives this tag's parameters and one exnref.
+    Ref { tag: u32, label: u32 },
     /// `catch_all`. The label receives no values.
     All { label: u32 },
 }
@@ -76,6 +78,10 @@ enum Stk {
     FuncRef,
     /// Non-null funcref. This is a subtype of [`Stk::FuncRef`].
     NonNullFuncRef,
+    /// Nullable exnref.
+    ExnRef,
+    /// Non-null exnref. This is a subtype of [`Stk::ExnRef`].
+    NonNullExnRef,
     Unknown,
 }
 
@@ -248,9 +254,9 @@ fn require_num(ty: ValType) -> Result<(), Error> {
     }
 }
 
-/// A function parameter or result may be a number or a nullable funcref.
+/// A function parameter or result may be a number, a funcref, or an exnref.
 fn require_executable(ty: ValType) -> Result<(), Error> {
-    if ty.is_num() || ty.is_funcref() {
+    if ty.is_executable() {
         Ok(())
     } else {
         Err(Error::unsupported("non-integer function"))
@@ -271,6 +277,20 @@ fn nonnull_funcref() -> ValType {
     })
 }
 
+fn nullable_exnref() -> ValType {
+    ValType::Ref(RefType {
+        nullable: true,
+        heap: HeapType::Abstract(AbstractHeap::Exn),
+    })
+}
+
+fn nonnull_exnref() -> ValType {
+    ValType::Ref(RefType {
+        nullable: false,
+        heap: HeapType::Abstract(AbstractHeap::Exn),
+    })
+}
+
 fn stk_of(ty: ValType) -> Result<Stk, Error> {
     match ty {
         ValType::I32 => Ok(Stk::I32),
@@ -279,6 +299,8 @@ fn stk_of(ty: ValType) -> Result<Stk, Error> {
         ValType::F64 => Ok(Stk::F64),
         ValType::Ref(_) if ty == nullable_funcref() => Ok(Stk::FuncRef),
         ValType::Ref(_) if ty == nonnull_funcref() => Ok(Stk::NonNullFuncRef),
+        ValType::Ref(_) if ty == nullable_exnref() => Ok(Stk::ExnRef),
+        ValType::Ref(_) if ty == nonnull_exnref() => Ok(Stk::NonNullExnRef),
         _ => Err(Error::unsupported("non-integer value")),
     }
 }
@@ -291,15 +313,18 @@ fn ty_of(stk: Stk) -> Option<ValType> {
         Stk::F64 => Some(ValType::F64),
         Stk::FuncRef => Some(nullable_funcref()),
         Stk::NonNullFuncRef => Some(nonnull_funcref()),
+        Stk::ExnRef => Some(nullable_exnref()),
+        Stk::NonNullExnRef => Some(nonnull_exnref()),
         Stk::Unknown => None,
     }
 }
 
-/// A non-null funcref satisfies a nullable funcref. The other direction does not.
+/// A non-null reference satisfies the nullable form of the same heap type.
 fn accepts(actual: Stk, expected: Stk) -> bool {
     actual == Stk::Unknown
         || actual == expected
         || (actual == Stk::NonNullFuncRef && expected == Stk::FuncRef)
+        || (actual == Stk::NonNullExnRef && expected == Stk::ExnRef)
 }
 
 impl Checker<'_> {
@@ -312,7 +337,7 @@ impl Checker<'_> {
         for _ in 0..count {
             let group = reader.u32()?;
             let ty = parse_valtype(reader)?;
-            if ty != nullable_funcref() {
+            if ty != nullable_funcref() && ty != nullable_exnref() {
                 require_num(ty)?;
             }
             total = total
@@ -863,8 +888,9 @@ impl Checker<'_> {
     /// `try_table`. Opens a block, then reads its handlers.
     ///
     /// Label 0 is this block. A `catch` label's types must equal the tag's
-    /// parameters. A `catch_all` label's types must be empty. `catch_ref`
-    /// (`0x01`) and `catch_all_ref` (`0x03`) stay unsupported.
+    /// parameters. A `catch_ref` label's types must equal those parameters
+    /// plus one non-null exnref. A `catch_all` label's types must be empty.
+    /// `catch_all_ref` (`0x03`) stays unsupported.
     fn try_table(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let (params, results) = self.block_type(reader)?;
         self.push_block(Kind::Try, params, results)?;
@@ -885,6 +911,16 @@ impl Checker<'_> {
                     }
                     self.catches.push(Catch::Tag { tag, label });
                 }
+                0x01 => {
+                    let tag = reader.u32()?;
+                    let label = reader.u32()?;
+                    let mut expected = self.tag_params(tag)?;
+                    expected.push(nonnull_exnref());
+                    if self.label_types(label)? != expected {
+                        return Err(Error::invalid("catch type"));
+                    }
+                    self.catches.push(Catch::Ref { tag, label });
+                }
                 0x02 => {
                     let label = reader.u32()?;
                     if !self.label_types(label)?.is_empty() {
@@ -892,7 +928,7 @@ impl Checker<'_> {
                     }
                     self.catches.push(Catch::All { label });
                 }
-                0x01 | 0x03 => return Err(Error::unsupported("catch")),
+                0x03 => return Err(Error::unsupported("catch")),
                 _ => return Err(Error::malformed(offset, "catch")),
             }
         }
@@ -967,7 +1003,7 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !(ty.is_num() || ty.is_funcref()))
+            .any(|ty| !ty.is_executable())
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -989,7 +1025,7 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !(ty.is_num() || ty.is_funcref()))
+            .any(|ty| !ty.is_executable())
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -1013,7 +1049,7 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !(ty.is_num() || ty.is_funcref()))
+            .any(|ty| !ty.is_executable())
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -1036,7 +1072,7 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !(ty.is_num() || ty.is_funcref()))
+            .any(|ty| !ty.is_executable())
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -1067,9 +1103,13 @@ impl Checker<'_> {
         self.pop_expect(ValType::I32)?;
         let left = self.pop_stk()?;
         let right = self.pop_stk()?;
-        if matches!(left, Stk::FuncRef | Stk::NonNullFuncRef)
-            || matches!(right, Stk::FuncRef | Stk::NonNullFuncRef)
-        {
+        if matches!(
+            left,
+            Stk::FuncRef | Stk::NonNullFuncRef | Stk::ExnRef | Stk::NonNullExnRef
+        ) || matches!(
+            right,
+            Stk::FuncRef | Stk::NonNullFuncRef | Stk::ExnRef | Stk::NonNullExnRef
+        ) {
             return Err(Error::invalid("type mismatch"));
         }
         let result = match (left, right) {
@@ -1087,8 +1127,8 @@ impl Checker<'_> {
 
     /// `select` with one result type.
     ///
-    /// The type may be a number or a funcref. Untyped `select` still rejects a
-    /// funcref. Any other non-numeric type is rejected.
+    /// The type may be a number, a funcref, or an exnref. Untyped `select`
+    /// still rejects a reference. Any other non-numeric type is rejected.
     fn select_typed(&mut self, reader: &mut Reader<'_>) -> Result<(), Error> {
         let count = reader.vec_len()?;
         if count != 1 {

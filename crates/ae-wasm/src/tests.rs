@@ -1,0 +1,455 @@
+//! Interpreter, validator, and struct-allocation checks.
+//!
+//! These are hand-written modules. They are not the WebAssembly spec suite or WPT.
+
+use ae_gc::GcConfig;
+use ae_gc::cage::CAGE_CHUNK_SIZE;
+
+use crate::{Engine, Error, ImportValue, Instance, Module, StructInit, Trap, Value};
+
+fn test_engine() -> Result<Engine, Error> {
+    Engine::with_config(GcConfig {
+        reserved_bytes: 16 * CAGE_CHUNK_SIZE,
+        nursery_semi_space_bytes: CAGE_CHUNK_SIZE,
+        tenure_age: 2,
+    })
+}
+
+fn leb(mut value: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let low = value & 0x7F;
+        value >>= 7;
+        let Ok(mut byte) = u8::try_from(low) else {
+            break;
+        };
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn section(id: u8, payload: &[u8]) -> Result<Vec<u8>, Error> {
+    let len = u32::try_from(payload.len()).map_err(|_| Error::resource("section"))?;
+    let mut out = vec![id];
+    out.extend(leb(len));
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn module_bytes(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    for part in parts {
+        out.extend(part);
+    }
+    out
+}
+
+fn func_section(type_indices: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut payload =
+        leb(u32::try_from(type_indices.len()).map_err(|_| Error::resource("function"))?);
+    payload.extend_from_slice(type_indices);
+    section(3, &payload)
+}
+
+fn exports(items: &[(&str, u8, u8)]) -> Result<Vec<u8>, Error> {
+    let mut payload = leb(u32::try_from(items.len()).map_err(|_| Error::resource("export"))?);
+    for (name, kind, index) in items {
+        let len = u8::try_from(name.len()).map_err(|_| Error::resource("export"))?;
+        payload.push(len);
+        payload.extend(name.as_bytes());
+        payload.push(*kind);
+        payload.push(*index);
+    }
+    section(7, &payload)
+}
+
+fn code(bodies: &[&[u8]]) -> Result<Vec<u8>, Error> {
+    let mut payload = leb(u32::try_from(bodies.len()).map_err(|_| Error::resource("code"))?);
+    for body in bodies {
+        let len = u32::try_from(body.len()).map_err(|_| Error::resource("code"))?;
+        payload.extend(leb(len));
+        payload.extend_from_slice(body);
+    }
+    section(0x0A, &payload)
+}
+
+fn single(type_payload: &[u8], name: &str, body: &[u8]) -> Result<Vec<u8>, Error> {
+    Ok(module_bytes(&[
+        section(1, type_payload)?,
+        func_section(&[0])?,
+        exports(&[(name, 0, 0)])?,
+        code(&[body])?,
+    ]))
+}
+
+fn instantiate(bytes: &[u8]) -> Result<Instance, Error> {
+    let module = Module::parse(bytes)?;
+    Instance::instantiate(&module, Vec::new())
+}
+
+fn invoke(bytes: &[u8], name: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
+    instantiate(bytes)?.invoke(name, args)
+}
+
+fn i32(value: i32) -> Value {
+    Value::I32(u32::from_ne_bytes(value.to_ne_bytes()))
+}
+
+fn i64(value: i64) -> Value {
+    Value::I64(u64::from_ne_bytes(value.to_ne_bytes()))
+}
+
+fn only_i32(values: Vec<Value>) -> Result<u32, Error> {
+    match values.as_slice() {
+        [Value::I32(bits)] => Ok(*bits),
+        _ => Err(Error::invalid("result")),
+    }
+}
+
+fn expect_trap(result: Result<Vec<Value>, Error>, trap: Trap) -> Result<(), Error> {
+    match result {
+        Err(Error::Trap(actual)) if actual == trap => Ok(()),
+        Err(err) => Err(err),
+        Ok(_) => Err(Error::invalid("expected trap")),
+    }
+}
+
+/// `(import "env" "host" (func (param i32) (result i32)))`
+/// `(func (export "run") (result i32) (call 0 (i32.add (i32.const 20) (i32.const 22))))`
+const HOST_ADD: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+    0x60, 0x00, 0x01, 0x7f, 0x02, 0x0c, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x04, 0x68, 0x6f, 0x73, 0x74,
+    0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x01, 0x0a,
+    0x0b, 0x01, 0x09, 0x00, 0x41, 0x14, 0x41, 0x16, 0x6a, 0x10, 0x00, 0x0b,
+];
+
+#[test]
+fn host_add_computes_42_and_returns_43() -> Result<(), Error> {
+    let module = Module::parse(HOST_ADD)?;
+    let mut instance = Instance::instantiate(
+        &module,
+        vec![ImportValue::Func(Box::new(|args| {
+            let [Value::I32(bits)] = args else {
+                return Err(Trap::HostSignature);
+            };
+            Ok(vec![Value::I32(bits.wrapping_add(1))])
+        }))],
+    )?;
+    assert_eq!(instance.invoke("run", &[])?, vec![Value::I32(43)]);
+    Ok(())
+}
+
+#[test]
+fn host_sees_call_arguments_in_order() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+            ],
+        )?,
+        section(
+            2,
+            &[
+                0x01, 0x03, b'e', b'n', b'v', 0x04, b'h', b'o', b's', b't', 0x00, 0x00,
+            ],
+        )?,
+        func_section(&[1])?,
+        exports(&[("run", 0, 1)])?,
+        code(&[&[0x00, 0x41, 0x14, 0x41, 0x16, 0x10, 0x00, 0x0b]])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let mut instance = Instance::instantiate(
+        &module,
+        vec![ImportValue::Func(Box::new(|args| {
+            let [Value::I32(first), Value::I32(_)] = args else {
+                return Err(Trap::HostSignature);
+            };
+            Ok(vec![Value::I32(*first)])
+        }))],
+    )?;
+    assert_eq!(instance.invoke("run", &[])?, vec![Value::I32(20)]);
+    Ok(())
+}
+
+#[test]
+fn arithmetic_control_memory_and_globals() -> Result<(), Error> {
+    let early = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[
+            0x00, 0x02, 0x7f, 0x41, 0x07, 0x0c, 0x00, 0x41, 0x09, 0x0b, 0x0b,
+        ],
+    )?;
+    assert_eq!(only_i32(invoke(&early, "run", &[])?)?, 7);
+
+    let abs = single(
+        &[1, 0x60, 1, 0x7f, 1, 0x7f],
+        "run",
+        &[
+            0x00, 0x20, 0x00, 0x41, 0x00, 0x48, 0x04, 0x7f, 0x41, 0x00, 0x20, 0x00, 0x6b, 0x05,
+            0x20, 0x00, 0x0b, 0x0b,
+        ],
+    )?;
+    assert_eq!(only_i32(invoke(&abs, "run", &[i32(-5)])?)?, 5);
+    assert_eq!(only_i32(invoke(&abs, "run", &[i32(4)])?)?, 4);
+
+    let mut twice_body = vec![0x01, 0x01, 0x7f];
+    twice_body.extend_from_slice(&[
+        0x03, 0x40, 0x20, 0x01, 0x20, 0x00, 0x45, 0x0d, 0x01, 0x1a, 0x20, 0x01, 0x41, 0x02, 0x6a,
+        0x21, 0x01, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x20, 0x01, 0x0b,
+    ]);
+    let twice = single(&[1, 0x60, 1, 0x7f, 1, 0x7f], "run", &twice_body)?;
+    assert_eq!(only_i32(invoke(&twice, "run", &[i32(4)])?)?, 8);
+    assert_eq!(only_i32(invoke(&twice, "run", &[i32(0)])?)?, 0);
+
+    let div = module_bytes(&[
+        section(1, &[1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f])?,
+        func_section(&[0, 0])?,
+        exports(&[("div", 0, 0), ("rem", 0, 1)])?,
+        code(&[
+            &[0x00, 0x20, 0x00, 0x20, 0x01, 0x6d, 0x0b],
+            &[0x00, 0x20, 0x00, 0x20, 0x01, 0x6f, 0x0b],
+        ])?,
+    ]);
+    assert_eq!(
+        only_i32(invoke(&div, "div", &[i32(-5), i32(2)])?)?,
+        u32::from_ne_bytes((-2_i32).to_ne_bytes())
+    );
+    assert_eq!(
+        only_i32(invoke(&div, "rem", &[i32(-5), i32(2)])?)?,
+        u32::from_ne_bytes((-1_i32).to_ne_bytes())
+    );
+    assert_eq!(
+        only_i32(invoke(&div, "rem", &[i32(i32::MIN), i32(-1)])?)?,
+        0
+    );
+    expect_trap(
+        invoke(&div, "div", &[i32(i32::MIN), i32(-1)]),
+        Trap::IntegerOverflow,
+    )?;
+    expect_trap(
+        invoke(&div, "div", &[i32(1), i32(0)]),
+        Trap::IntegerDivideByZero,
+    )?;
+
+    let add64 = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7e])?,
+        func_section(&[1])?,
+        exports(&[("add", 0, 0)])?,
+        code(&[&[0x00, 0x42, 0x14, 0x42, 0x16, 0x7c, 0x0b]])?,
+    ]);
+    assert_eq!(invoke(&add64, "add", &[])?, vec![i64(42)]);
+
+    let memory = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f])?,
+        func_section(&[0, 1])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("run", 0, 0), ("mem", 2, 0), ("oob", 0, 1)])?,
+        code(&[
+            &[
+                0x00, 0x41, 0x00, 0x41, 0x81, 0x84, 0x8c, 0x20, 0x36, 0x02, 0x00, 0x41, 0x00, 0x2d,
+                0x00, 0x00, 0x0b,
+            ],
+            &[0x00, 0x20, 0x00, 0x28, 0x02, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&memory)?;
+    assert_eq!(only_i32(instance.invoke("run", &[])?)?, 1);
+    assert_eq!(&instance.memory("mem")?[..4], &[0x01, 0x02, 0x03, 0x04]);
+    expect_trap(
+        instance.invoke("oob", &[i32(65_536)]),
+        Trap::OutOfBoundsMemory,
+    )?;
+    expect_trap(
+        instance.invoke("oob", &[i32(65_535)]),
+        Trap::OutOfBoundsMemory,
+    )?;
+
+    let grow = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(5, &[1, 0x01, 1, 2])?,
+        exports(&[("grow", 0, 0), ("mem", 2, 0)])?,
+        code(&[&[0x00, 0x41, 0x01, 0x40, 0x00, 0x0b]])?,
+    ]);
+    let mut instance = instantiate(&grow)?;
+    assert_eq!(only_i32(instance.invoke("grow", &[])?)?, 1);
+    assert_eq!(instance.memory("mem")?.len(), 131_072);
+    assert_eq!(only_i32(instance.invoke("grow", &[])?)?, u32::MAX);
+    assert_eq!(instance.memory("mem")?.len(), 131_072);
+
+    let global = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(6, &[1, 0x7f, 0x01, 0x41, 0x01, 0x0b])?,
+        exports(&[("g", 3, 0), ("inc", 0, 0)])?,
+        code(&[&[0x00, 0x23, 0x00, 0x41, 0x01, 0x6a, 0x24, 0x00, 0x0b]])?,
+    ]);
+    let mut instance = instantiate(&global)?;
+    assert_eq!(instance.global("g")?, Value::I32(1));
+    assert_eq!(instance.invoke("inc", &[])?, Vec::<Value>::new());
+    assert_eq!(instance.global("g")?, Value::I32(2));
+    Ok(())
+}
+
+#[test]
+fn recursion_traps_at_the_frame_limit() -> Result<(), Error> {
+    let rec = single(
+        &[1, 0x60, 1, 0x7f, 1, 0x7f],
+        "rec",
+        &[
+            0x00, 0x20, 0x00, 0x45, 0x04, 0x7f, 0x41, 0x01, 0x05, 0x20, 0x00, 0x41, 0x01, 0x6b,
+            0x10, 0x00, 0x0b, 0x0b,
+        ],
+    )?;
+    assert_eq!(only_i32(invoke(&rec, "rec", &[i32(10)])?)?, 1);
+    expect_trap(
+        invoke(&rec, "rec", &[i32(10_000)]),
+        Trap::CallStackExhausted,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn malformed_and_invalid_modules_are_errors() -> Result<(), Error> {
+    assert!(matches!(
+        Module::parse(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]),
+        Err(Error::Malformed { .. })
+    ));
+    assert!(matches!(
+        Module::parse(&[0x00, 0x61, 0x73, 0x6d]),
+        Err(Error::Malformed { .. })
+    ));
+    assert!(Module::parse(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).is_ok());
+    let duplicate = module_bytes(&[section(1, &[1, 0x60, 0, 0])?, section(1, &[1, 0x60, 0, 0])?]);
+    assert!(matches!(
+        Module::parse(&duplicate),
+        Err(Error::Malformed { .. })
+    ));
+    let mismatch = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[0x00, 0x42, 0x01, 0x42, 0x02, 0x6a, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&mismatch),
+        Err(Error::Invalid { .. })
+    ));
+    let bare_if = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[0x00, 0x41, 0x01, 0x04, 0x7f, 0x41, 0x02, 0x0b, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&bare_if),
+        Err(Error::Invalid { .. })
+    ));
+    let table = module_bytes(&[section(4, &[0])?]);
+    assert!(matches!(
+        Module::parse(&table),
+        Err(Error::Unsupported { .. })
+    ));
+    let reference = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xd0, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&reference),
+        Err(Error::Unsupported { .. })
+    ));
+    Ok(())
+}
+
+const STRUCT_I32: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x5f, 0x02, 0x7f, 0x00, 0x7f,
+    0x00,
+];
+
+const NESTED_REF: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x5f, 0x01, 0x7f, 0x00, 0x5f,
+    0x01, 0x64, 0x00, 0x00,
+];
+
+#[test]
+fn structs_allocate_through_gc_and_survive_collection() -> Result<(), Error> {
+    // Engine is declared first so struct roots unregister before the heap drops.
+    let mut engine = test_engine()?;
+    let scalar = Module::parse(STRUCT_I32)?;
+    let object = engine.alloc_struct(&scalar, 0, &[StructInit::I32(7), StructInit::I32(8)])?;
+    engine.collect_minor()?;
+    assert_eq!(engine.read_i32(&object, 0)?, 7);
+    assert_eq!(engine.read_i32(&object, 1)?, 8);
+
+    let nested = Module::parse(NESTED_REF)?;
+    let parent = {
+        let child = engine.alloc_struct(&nested, 0, &[StructInit::I32(99)])?;
+        engine.alloc_struct(&nested, 1, &[StructInit::Ref(&child)])?
+    };
+    engine.collect_minor()?;
+    let child = engine
+        .read_ref(&parent, 0)?
+        .ok_or(Error::invalid("missing edge"))?;
+    assert_eq!(engine.read_i32(&child, 0)?, 99);
+    assert!(matches!(
+        engine.alloc_struct(&nested, 1, &[StructInit::Null]),
+        Err(Error::Invalid { .. })
+    ));
+
+    let packed = Module::parse(&module_bytes(&[section(
+        1,
+        &[0x02, 0x5f, 0x01, 0x78, 0x00, 0x5f, 0x01, 0x77, 0x00],
+    )?]))?;
+    let byte = engine.alloc_struct(&packed, 0, &[StructInit::I8(0xfe)])?;
+    let wide = engine.alloc_struct(&packed, 1, &[StructInit::I16(0xfffe)])?;
+    assert_eq!(engine.read_i8(&byte, 0)?, 0xfe);
+    assert_eq!(engine.read_i16(&wide, 0)?, 0xfffe);
+
+    let hierarchy = Module::parse(&module_bytes(&[section(
+        1,
+        &[
+            0x04, 0x50, 0x00, 0x5f, 0x01, 0x7f, 0x00, 0x50, 0x01, 0x00, 0x5f, 0x02, 0x7f, 0x00,
+            0x7e, 0x00, 0x5f, 0x01, 0x63, 0x00, 0x00, 0x5f, 0x01, 0x7e, 0x00,
+        ],
+    )?]))?;
+    let child = engine.alloc_struct(&hierarchy, 1, &[StructInit::I32(2), StructInit::I64(3)])?;
+    let holder = engine.alloc_struct(&hierarchy, 2, &[StructInit::Ref(&child)])?;
+    let held = engine
+        .read_ref(&holder, 0)?
+        .ok_or(Error::invalid("missing edge"))?;
+    assert_eq!(engine.read_i32(&held, 0)?, 2);
+    assert_eq!(engine.read_i64(&held, 1)?, 3);
+    let other = engine.alloc_struct(&hierarchy, 3, &[StructInit::I64(4)])?;
+    assert!(matches!(
+        engine.alloc_struct(&hierarchy, 2, &[StructInit::Ref(&other)]),
+        Err(Error::Invalid { .. })
+    ));
+    let empty = engine.alloc_struct(&hierarchy, 2, &[StructInit::Null])?;
+    assert!(engine.read_ref(&empty, 0)?.is_none());
+
+    let final_super = module_bytes(&[section(
+        1,
+        &[0x02, 0x5f, 0x00, 0x50, 0x01, 0x00, 0x5f, 0x00],
+    )?]);
+    assert!(matches!(
+        Module::parse(&final_super),
+        Err(Error::Invalid { .. })
+    ));
+    let forward = Module::parse(&module_bytes(&[section(
+        1,
+        &[0x02, 0x5f, 0x01, 0x63, 0x01, 0x00, 0x5f, 0x00],
+    )?]))?;
+    let tail = engine.alloc_struct(&forward, 1, &[])?;
+    let head = engine.alloc_struct(&forward, 0, &[StructInit::Ref(&tail)])?;
+    assert!(engine.read_ref(&head, 0)?.is_some());
+
+    let array = Module::parse(&module_bytes(&[section(1, &[0x01, 0x5e, 0x7f, 0x00])?]))?;
+    assert!(matches!(
+        engine.alloc_struct(&array, 0, &[]),
+        Err(Error::Invalid { .. })
+    ));
+    Ok(())
+}

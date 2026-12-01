@@ -55,6 +55,13 @@ justification = "one unsafe impl Trace for JsCell; every GcField is visited"
 evidence = ["realm snapshot round-trip", "minor GC between evals"]
 
 [[crate]]
+name = "ae-wasm"
+tier = 2
+max_unsafe_blocks = 1
+justification = "one unsafe impl Trace for WasmStruct; every GcField slot is visited and scalar field bits are not edges."
+evidence = ["struct allocation round-trip through ae-gc", "minor collection preserves rooted struct fields"]
+
+[[crate]]
 name = "ae-gpu"
 tier = 1
 max_unsafe_blocks = 85

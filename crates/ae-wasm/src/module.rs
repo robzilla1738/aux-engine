@@ -33,7 +33,7 @@
 //! `-1` and writes nothing. `table.fill` writes a funcref range and
 //! does not grow the table. A nullable funcref parameter and result are
 //! allowed. A non-null funcref parameter and result are allowed. A null does
-//! not satisfy a non-null parameter. Externref and non-null tables stay unsupported. Funcref tables may be exported, and
+//! not satisfy a non-null parameter. Externref tables and non-null tables stay unsupported. Funcref tables may be exported, and
 //! `Instance::table` returns its slots (`None` is null, `Some` is a function
 //! index). `Instance::tag` returns an exported tag's index. An imported tag
 //! takes the next tag index, and `ImportValue::Tag` links it.
@@ -195,6 +195,8 @@ pub(crate) enum GlobalInit {
     FuncRef(Option<u32>),
     /// `ref.null exn`. A constant exnref is null.
     ExnRef,
+    /// Null host reference.
+    ExternRef,
     /// Index into `Module::const_exprs`. One `i32` or `i64` result.
     Expr(u32),
 }
@@ -212,6 +214,7 @@ pub(crate) enum ConstOp {
     RefNull,
     /// `ref.null exn` when a constant expression continues.
     RefNullExn,
+    RefNullExtern,
     RefFunc(u32),
     GlobalGet(u32),
     I32Add,
@@ -674,10 +677,8 @@ fn parse_globaltype(reader: &mut Reader<'_>) -> Result<GlobalType, Error> {
         Mutability::Var => true,
         Mutability::Const => false,
     };
-    // Numbers, either funcref, or a nullable exnref. Externref and a non-null
-    // exnref stay rejected. A non-null funcref is not defaultable. Its import
-    // or initializer is written before the global can be read.
-    if !ty.is_num() && !ty.is_funcref() && !ty.is_nullable_exnref() {
+    // Non-null exnref globals are outside the supported initializer subset.
+    if !ty.is_num() && !ty.is_funcref() && !ty.is_nullable_exnref() && !ty.is_externref() {
         return Err(Error::unsupported("non-integer global"));
     }
     Ok(GlobalType { mutable, ty })
@@ -1259,6 +1260,12 @@ fn parse_global_init(
             }
             GlobalInit::ExnRef
         }
+        (0xD0, ty) if ty.is_nullable_externref() => {
+            if reader.s33()? != -17 {
+                return Err(Error::unsupported("constant expression"));
+            }
+            GlobalInit::ExternRef
+        }
         (0xD2, ty) if ty.is_funcref() => {
             let index = reader.u32()?;
             if to_index(index)? >= module.funcs.len() {
@@ -1368,6 +1375,7 @@ fn const_op(init: GlobalInit) -> Result<ConstOp, Error> {
         GlobalInit::FuncRef(None) => Ok(ConstOp::RefNull),
         GlobalInit::FuncRef(Some(index)) => Ok(ConstOp::RefFunc(index)),
         GlobalInit::ExnRef => Ok(ConstOp::RefNullExn),
+        GlobalInit::ExternRef => Ok(ConstOp::RefNullExtern),
         GlobalInit::Import | GlobalInit::Expr(_) => Err(Error::broken("constant expression")),
     }
 }
@@ -1411,7 +1419,8 @@ fn parse_elem_offset(reader: &mut Reader<'_>, module: &mut Module) -> Result<Ele
         | GlobalInit::F32(_)
         | GlobalInit::F64(_)
         | GlobalInit::FuncRef(_)
-        | GlobalInit::ExnRef => Err(Error::broken("element offset")),
+        | GlobalInit::ExnRef
+        | GlobalInit::ExternRef => Err(Error::broken("element offset")),
     }
 }
 

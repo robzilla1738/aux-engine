@@ -2207,13 +2207,6 @@ fn table_get_and_set_move_funcrefs() -> Result<(), Error> {
     expect_trap(instance.invoke("getneg", &[]), Trap::OutOfBoundsTable)?;
     assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 1);
 
-    let externref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD0, 0x6F, 0x1A, 0x0b])?;
-    assert!(matches!(
-        Module::parse(&externref),
-        Err(Error::Unsupported {
-            detail: "reference type"
-        })
-    ));
     let wrong_table = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0])?,
@@ -3150,13 +3143,13 @@ fn br_on_non_null_passes_the_funcref_to_the_label() -> Result<(), Error> {
             detail: "unknown label"
         })
     ));
-    let externref = single(
-        &[2, 0x60, 0, 0, 0x60, 0, 1, 0x6f],
+    let anyref = single(
+        &[2, 0x60, 0, 0, 0x60, 0, 1, 0x6E],
         "run",
         &[0x00, 0x02, 0x01, 0x0b],
     )?;
     assert!(matches!(
-        Module::parse(&externref),
+        Module::parse(&anyref),
         Err(Error::Unsupported {
             detail: "non-integer value"
         })
@@ -3224,9 +3217,9 @@ fn typed_select_chooses_a_funcref() -> Result<(), Error> {
             detail: "type mismatch"
         })
     ));
-    let externref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x1C, 0x01, 0x6f])?;
+    let anyref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x1C, 0x01, 0x6E])?;
     assert!(matches!(
-        Module::parse(&externref),
+        Module::parse(&anyref),
         Err(Error::Unsupported {
             detail: "non-integer value"
         })
@@ -3393,13 +3386,6 @@ fn funcref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
             detail: "non-integer value"
         })
     ));
-    let externref = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x6f, 0x0b])?;
-    assert!(matches!(
-        Module::parse(&externref),
-        Err(Error::Unsupported {
-            detail: "non-integer value"
-        })
-    ));
     Ok(())
 }
 
@@ -3503,13 +3489,6 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
         Module::parse(&nonnull),
         Err(Error::Invalid {
             detail: "function index"
-        })
-    ));
-    let externref = module_bytes(&[section(6, &[1, 0x6f, 0x00, 0xD0, 0x6f, 0x0B])?]);
-    assert!(matches!(
-        Module::parse(&externref),
-        Err(Error::Unsupported {
-            detail: "non-integer global"
         })
     ));
     let wrong_null = module_bytes(&[section(6, &[1, 0x70, 0x00, 0xD0, 0x6f, 0x0B])?]);
@@ -4016,9 +3995,9 @@ fn funcref_param_and_result_round_trip() -> Result<(), Error> {
             detail: "type mismatch"
         })
     ));
-    let externref = module_bytes(&[section(1, &[1, 0x60, 1, 0x6f, 0])?, func_section(&[0])?]);
+    let anyref = module_bytes(&[section(1, &[1, 0x60, 1, 0x6E, 0])?, func_section(&[0])?]);
     assert!(matches!(
-        Module::parse(&externref),
+        Module::parse(&anyref),
         Err(Error::Unsupported {
             detail: "non-integer function"
         })
@@ -6538,9 +6517,9 @@ fn ref_null_exn_pushes_a_null_exnref() -> Result<(), Error> {
     let throws = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD0, 0x69, 0x0A, 0x0B])?;
     let mut instance = instantiate(&throws)?;
     expect_trap(instance.invoke("run", &[]), Trap::NullReference)?;
-    let extern_heap = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD0, 0x6F, 0x1A, 0x0B])?;
+    let any_heap = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD0, 0x6E, 0x1A, 0x0B])?;
     assert!(matches!(
-        Module::parse(&extern_heap),
+        Module::parse(&any_heap),
         Err(Error::Unsupported {
             detail: "reference type"
         })
@@ -6567,6 +6546,7 @@ fn exn_id(value: Value) -> Result<u32, Error> {
         | Value::I64(_)
         | Value::F32(_)
         | Value::F64(_)
+        | Value::ExternRef(_)
         | Value::FuncRef(_) => Err(Error::broken("exception")),
     }
 }
@@ -6737,13 +6717,6 @@ fn exnref_global_keeps_a_caught_exception() -> Result<(), Error> {
     let nonnull = module_bytes(&[section(6, &[1, 0x64, 0x69, 0x00, 0xD0, 0x69, 0x0B])?]);
     assert!(matches!(
         Module::parse(&nonnull),
-        Err(Error::Unsupported {
-            detail: "non-integer global"
-        })
-    ));
-    let externref = module_bytes(&[section(6, &[1, 0x6f, 0x00, 0xD0, 0x6f, 0x0B])?]);
-    assert!(matches!(
-        Module::parse(&externref),
         Err(Error::Unsupported {
             detail: "non-integer global"
         })
@@ -7286,6 +7259,100 @@ fn multiple_tables_reject_missing_indices() -> Result<(), Error> {
             Module::parse(&bytes),
             Err(Error::Invalid {
                 detail: "table index"
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn externref_round_trips_through_host_calls_and_guest_storage() -> Result<(), Error> {
+    // Type 0 carries a nullable host reference. The identity function is imported.
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 1, 0x6f, 1, 0x6f, 0x60, 0, 1, 0x6f, 0x60, 1, 0x6f, 1, 0x7f, 0x60, 1, 0x6f,
+                1, 0x64, 0x6f,
+            ],
+        )?,
+        section(
+            2,
+            &[2, 1, b'e', 1, b'f', 0, 0, 1, b'e', 1, b'g', 3, 0x6f, 0],
+        )?,
+        func_section(&[0, 1, 1, 2, 3, 0, 0])?,
+        section(6, &[2, 0x6f, 1, 0xD0, 0x6f, 0x0b, 0x6f, 0, 0x23, 0, 0x0b])?,
+        exports(&[
+            ("store", 0, 1),
+            ("local_default", 0, 2),
+            ("literal", 0, 3),
+            ("is_null", 0, 4),
+            ("non_null", 0, 5),
+            ("select", 0, 6),
+            ("branch", 0, 7),
+            ("slot", 3, 1),
+            ("copy", 3, 2),
+        ])?,
+        code(&[
+            &[
+                1, 1, 0x6f, 0x20, 0, 0x10, 0, 0x22, 1, 0x24, 1, 0x20, 1, 0x0b,
+            ],
+            &[1, 1, 0x6f, 0x20, 0, 0x0b],
+            &[0, 0xD0, 0x6f, 0x0b],
+            &[0, 0x20, 0, 0xD1, 0x0b],
+            &[0, 0x20, 0, 0xD4, 0x0b],
+            &[0, 0xD0, 0x6f, 0x20, 0, 0x41, 0, 0x1C, 1, 0x6f, 0x0b],
+            &[
+                0, 0x02, 0x64, 0x6f, 0x20, 0, 0xD6, 0, 0x23, 2, 0xD4, 0x0b, 0x0b,
+            ],
+        ])?,
+    ]);
+    let token = Value::ExternRef(Some(u64::MAX));
+    let other = Value::ExternRef(Some(0));
+    let null = Value::ExternRef(None);
+    let mut instance = Instance::instantiate(
+        &Module::parse(&bytes)?,
+        vec![
+            ImportValue::Func(Box::new(|values| Ok(values.to_vec()))),
+            ImportValue::Global(token),
+        ],
+    )?;
+    assert_eq!(instance.global("slot")?, null);
+    assert_eq!(instance.global("copy")?, token);
+    assert_eq!(instance.invoke("local_default", &[])?, [null]);
+    assert_eq!(instance.invoke("literal", &[])?, [null]);
+    assert_eq!(instance.invoke("store", &[token])?, [token]);
+    assert_eq!(instance.global("slot")?, token);
+    assert_eq!(instance.invoke("store", &[other])?, [other]);
+    assert_eq!(instance.global("slot")?, other);
+    assert_eq!(instance.invoke("is_null", &[token])?, [i32(0)]);
+    assert_eq!(instance.invoke("is_null", &[null])?, [i32(1)]);
+    assert_eq!(instance.invoke("non_null", &[other])?, [other]);
+    expect_trap(instance.invoke("non_null", &[null]), Trap::NullReference)?;
+    assert_eq!(instance.invoke("select", &[other])?, [other]);
+    assert_eq!(instance.invoke("branch", &[other])?, [other]);
+    assert_eq!(instance.invoke("branch", &[null])?, [token]);
+    assert!(instance.invoke("store", &[Value::FuncRef(None)]).is_err());
+    assert_eq!(instance.global("slot")?, other);
+    Ok(())
+}
+
+#[test]
+fn nonnull_external_global_requires_a_host_identity() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(2, &[1, 1, b'e', 1, b'g', 3, 0x64, 0x6f, 0])?,
+        section(6, &[1, 0x64, 0x6f, 0, 0x23, 0, 0x0b])?,
+        exports(&[("copy", 3, 1)])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let identity = Value::ExternRef(Some(42));
+    let instance = Instance::instantiate(&module, vec![ImportValue::Global(identity)])?;
+    assert_eq!(instance.global("copy")?, identity);
+    for wrong in [Value::ExternRef(None), Value::FuncRef(Some(42))] {
+        assert!(matches!(
+            Instance::instantiate(&module, vec![ImportValue::Global(wrong)]),
+            Err(Error::Link {
+                detail: "global import"
             })
         ));
     }

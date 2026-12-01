@@ -104,6 +104,9 @@ pub enum Value {
     FuncRef(Option<u32>),
     /// Null is `None`. `Some` is an index in this instance's exception store.
     ExnRef(Option<u32>),
+    /// Opaque host identity. The embedder owns the referent and its lifetime.
+    /// The guest can carry the identity or test for null, but cannot create one.
+    ExternRef(Option<u64>),
 }
 
 /// Host function invoked for one imported function. It cannot re-enter the instance.
@@ -259,6 +262,8 @@ impl Instance {
             // below refuses to publish a value that still does not fit.
             let value = if global.ty.ty.is_nonnull_funcref() {
                 Value::FuncRef(None)
+            } else if global.ty.ty.is_externref() && !global.ty.ty.is_nullable_externref() {
+                Value::ExternRef(None)
             } else {
                 zero_of(global.ty.ty)?
             };
@@ -810,11 +815,13 @@ impl Instance {
                 }
             }
             Op::BrOnNull(label) => match pop_heap_ref(stack)? {
-                HeapRef::Func(None) | HeapRef::Exn(None) => jump(label, stack, ctrls, pc)?,
+                HeapRef::Func(None) | HeapRef::Exn(None) | HeapRef::Extern(None) => {
+                    jump(label, stack, ctrls, pc)?
+                }
                 other => push_heap_ref(stack, other),
             },
             Op::BrOnNonNull(label) => match pop_heap_ref(stack)? {
-                HeapRef::Func(None) | HeapRef::Exn(None) => {}
+                HeapRef::Func(None) | HeapRef::Exn(None) | HeapRef::Extern(None) => {}
                 other => {
                     push_heap_ref(stack, other);
                     jump(label, stack, ctrls, pc)?;
@@ -929,15 +936,17 @@ impl Instance {
             }
             Op::RefNull => stack.push(Value::FuncRef(None)),
             Op::RefNullExn => stack.push(Value::ExnRef(None)),
+            Op::RefNullExtern => stack.push(Value::ExternRef(None)),
             Op::RefIsNull => {
                 let null = match pop_heap_ref(stack)? {
                     HeapRef::Func(func) => func.is_none(),
                     HeapRef::Exn(exn) => exn.is_none(),
+                    HeapRef::Extern(reference) => reference.is_none(),
                 };
                 stack.push(Value::I32(u32::from(null)));
             }
             Op::RefAsNonNull => match pop_heap_ref(stack)? {
-                HeapRef::Func(None) | HeapRef::Exn(None) => {
+                HeapRef::Func(None) | HeapRef::Exn(None) | HeapRef::Extern(None) => {
                     return Err(Trap::NullReference.into());
                 }
                 other => push_heap_ref(stack, other),
@@ -1479,6 +1488,8 @@ fn fits(value: Value, ty: ValType) -> bool {
         Value::FuncRef(Some(_)) => ty.is_funcref(),
         Value::ExnRef(None) => ty.is_nullable_exnref(),
         Value::ExnRef(Some(_)) => ty.is_exnref(),
+        Value::ExternRef(None) => ty.is_nullable_externref(),
+        Value::ExternRef(Some(_)) => ty.is_externref(),
     }
 }
 
@@ -1490,6 +1501,7 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
         ValType::F64 => Ok(Value::F64(0)),
         _ if ty.is_nullable_funcref() => Ok(Value::FuncRef(None)),
         _ if ty.is_nullable_exnref() => Ok(Value::ExnRef(None)),
+        _ if ty.is_nullable_externref() => Ok(Value::ExternRef(None)),
         _ => Err(Error::broken("value type")),
     }
 }
@@ -1616,6 +1628,7 @@ fn eval_global_init(
             .ok_or(Error::broken("global initializer")),
         GlobalInit::FuncRef(func) => Ok(Value::FuncRef(func)),
         GlobalInit::ExnRef => Ok(Value::ExnRef(None)),
+        GlobalInit::ExternRef => Ok(Value::ExternRef(None)),
         GlobalInit::Expr(index) => {
             let ops = exprs
                 .get(to_index(index)?)
@@ -1638,6 +1651,7 @@ fn eval_const(ops: &[ConstOp], globals: &[Value]) -> Result<Value, Error> {
             ConstOp::F64(bits) => stack.push(Value::F64(bits)),
             ConstOp::RefNull => stack.push(Value::FuncRef(None)),
             ConstOp::RefNullExn => stack.push(Value::ExnRef(None)),
+            ConstOp::RefNullExtern => stack.push(Value::ExternRef(None)),
             ConstOp::RefFunc(index) => stack.push(Value::FuncRef(Some(index))),
             ConstOp::GlobalGet(index) => {
                 let value = globals
@@ -1696,7 +1710,8 @@ fn elem_offset(
                 | Value::F32(_)
                 | Value::F64(_)
                 | Value::FuncRef(_)
-                | Value::ExnRef(_),
+                | Value::ExnRef(_)
+                | Value::ExternRef(_),
             )
             | None => Err(Error::broken("element offset")),
         },
@@ -1710,7 +1725,8 @@ fn elem_offset(
                 | Value::F32(_)
                 | Value::F64(_)
                 | Value::FuncRef(_)
-                | Value::ExnRef(_) => Err(Error::broken("element offset")),
+                | Value::ExnRef(_)
+                | Value::ExternRef(_) => Err(Error::broken("element offset")),
             }
         }
     }
@@ -1939,21 +1955,26 @@ fn pop(stack: &mut Vec<Value>) -> Result<Value, Error> {
 fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
     match pop(stack)? {
         Value::I32(bits) => Ok(bits),
-        Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
-            Err(Error::broken("i32 operand"))
-        }
+        Value::I64(_)
+        | Value::F32(_)
+        | Value::F64(_)
+        | Value::FuncRef(_)
+        | Value::ExnRef(_)
+        | Value::ExternRef(_) => Err(Error::broken("i32 operand")),
     }
 }
 
 enum HeapRef {
     Func(Option<u32>),
     Exn(Option<u32>),
+    Extern(Option<u64>),
 }
 
 fn pop_heap_ref(stack: &mut Vec<Value>) -> Result<HeapRef, Error> {
     match pop(stack)? {
         Value::FuncRef(func) => Ok(HeapRef::Func(func)),
         Value::ExnRef(exn) => Ok(HeapRef::Exn(exn)),
+        Value::ExternRef(reference) => Ok(HeapRef::Extern(reference)),
         Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) => {
             Err(Error::broken("reference operand"))
         }
@@ -1964,24 +1985,31 @@ fn push_heap_ref(stack: &mut Vec<Value>, value: HeapRef) {
     match value {
         HeapRef::Func(func) => stack.push(Value::FuncRef(func)),
         HeapRef::Exn(exn) => stack.push(Value::ExnRef(exn)),
+        HeapRef::Extern(reference) => stack.push(Value::ExternRef(reference)),
     }
 }
 
 fn pop_funcref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
     match pop(stack)? {
         Value::FuncRef(func) => Ok(func),
-        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::ExnRef(_) => {
-            Err(Error::broken("funcref operand"))
-        }
+        Value::I32(_)
+        | Value::I64(_)
+        | Value::F32(_)
+        | Value::F64(_)
+        | Value::ExnRef(_)
+        | Value::ExternRef(_) => Err(Error::broken("funcref operand")),
     }
 }
 
 fn pop_exnref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
     match pop(stack)? {
         Value::ExnRef(exn) => Ok(exn),
-        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
-            Err(Error::broken("exnref operand"))
-        }
+        Value::I32(_)
+        | Value::I64(_)
+        | Value::F32(_)
+        | Value::F64(_)
+        | Value::FuncRef(_)
+        | Value::ExternRef(_) => Err(Error::broken("exnref operand")),
     }
 }
 
@@ -2716,36 +2744,48 @@ fn convert(op: Cvt, value: Value) -> Result<Value, Error> {
 fn i32_bits(value: Value) -> Result<u32, Error> {
     match value {
         Value::I32(bits) => Ok(bits),
-        Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
-            Err(Error::broken("convert"))
-        }
+        Value::I64(_)
+        | Value::F32(_)
+        | Value::F64(_)
+        | Value::FuncRef(_)
+        | Value::ExnRef(_)
+        | Value::ExternRef(_) => Err(Error::broken("convert")),
     }
 }
 
 fn i64_bits(value: Value) -> Result<u64, Error> {
     match value {
         Value::I64(bits) => Ok(bits),
-        Value::I32(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
-            Err(Error::broken("convert"))
-        }
+        Value::I32(_)
+        | Value::F32(_)
+        | Value::F64(_)
+        | Value::FuncRef(_)
+        | Value::ExnRef(_)
+        | Value::ExternRef(_) => Err(Error::broken("convert")),
     }
 }
 
 fn f32_bits(value: Value) -> Result<u32, Error> {
     match value {
         Value::F32(bits) => Ok(bits),
-        Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
-            Err(Error::broken("convert"))
-        }
+        Value::I32(_)
+        | Value::I64(_)
+        | Value::F64(_)
+        | Value::FuncRef(_)
+        | Value::ExnRef(_)
+        | Value::ExternRef(_) => Err(Error::broken("convert")),
     }
 }
 
 fn f64_bits(value: Value) -> Result<u64, Error> {
     match value {
         Value::F64(bits) => Ok(bits),
-        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
-            Err(Error::broken("convert"))
-        }
+        Value::I32(_)
+        | Value::I64(_)
+        | Value::F32(_)
+        | Value::FuncRef(_)
+        | Value::ExnRef(_)
+        | Value::ExternRef(_) => Err(Error::broken("convert")),
     }
 }
 

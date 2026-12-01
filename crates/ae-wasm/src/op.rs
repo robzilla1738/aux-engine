@@ -25,7 +25,7 @@
 //! reservation returns `-1` and writes nothing. `table.fill`
 //! writes a funcref range and does not grow the table. The other bulk opcodes
 //! do not run. A nullable or non-null funcref parameter and result are
-//! allowed. A null does not satisfy a non-null parameter. Externref does not run.
+//! allowed. A null does not satisfy a non-null parameter. Externref values carry opaque host identities.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -368,6 +368,8 @@ pub(crate) enum Op {
     RefNull,
     /// `ref.null` exn. Pushes a null exnref.
     RefNullExn,
+    /// Null host reference.
+    RefNullExtern,
     /// `ref.is_null`. Pops a funcref or an exnref and pushes `i32` 1 when it is null.
     RefIsNull,
     /// `ref.as_non_null`. Pops a funcref or an exnref and pushes it again.

@@ -1104,7 +1104,7 @@ fn passive_element_prefix_05_copies_ref_func() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&externref),
         Err(Error::Unsupported {
-            detail: "element type"
+            detail: "constant expression"
         })
     ));
 
@@ -1223,7 +1223,7 @@ fn active_element_prefix_06_copies_ref_func() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&externref),
         Err(Error::Unsupported {
-            detail: "element type"
+            detail: "constant expression"
         })
     ));
 
@@ -1296,9 +1296,7 @@ fn declarative_element_prefix_07_is_not_copied() -> Result<(), Error> {
     let externref = module_bytes(&[section(9, &[1, 0x07, 0x6F])?]);
     assert!(matches!(
         Module::parse(&externref),
-        Err(Error::Unsupported {
-            detail: "element type"
-        })
+        Err(Error::Malformed { .. })
     ));
 
     let elemkind = module_bytes(&[section(9, &[1, 0x07, 0x00])?]);
@@ -1834,9 +1832,7 @@ fn nonnull_element_segment_copies_a_function() -> Result<(), Error> {
     let externref = module_bytes(&[section(9, &[1, 0x05, 0x6F])?]);
     assert!(matches!(
         Module::parse(&externref),
-        Err(Error::Unsupported {
-            detail: "element type"
-        })
+        Err(Error::Malformed { .. })
     ));
 
     let imported = module_bytes(&[
@@ -2592,12 +2588,7 @@ fn imported_funcref_table_keeps_host_slots() -> Result<(), Error> {
     assert_eq!(only_i32(capped.invoke("grow1", &[])?)?, u32::MAX);
 
     let externref = module_bytes(&[section(2, &[1, 1, b'e', 1, b't', 0x01, 0x6f, 0x00, 1])?]);
-    assert!(matches!(
-        Module::parse(&externref),
-        Err(Error::Unsupported {
-            detail: "table type"
-        })
-    ));
+    assert!(Module::parse(&externref).is_ok());
     let non_null = module_bytes(&[section(
         2,
         &[1, 1, b'e', 1, b't', 0x01, 0x64, 0x70, 0x00, 1],
@@ -2649,12 +2640,7 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
         })
     ));
     let externref = module_bytes(&[section(4, &[1, 0x6f, 0x00, 1])?]);
-    assert!(matches!(
-        Module::parse(&externref),
-        Err(Error::Unsupported {
-            detail: "table type"
-        })
-    ));
+    assert!(Module::parse(&externref).is_ok());
     let second = module_bytes(&[section(4, &[2, 0x70, 0x00, 1, 0x70, 0x00, 1])?]);
     assert!(Module::parse(&second).is_ok());
     let passive = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x01])?]);
@@ -7353,6 +7339,449 @@ fn nonnull_external_global_requires_a_host_identity() -> Result<(), Error> {
             Instance::instantiate(&module, vec![ImportValue::Global(wrong)]),
             Err(Error::Link {
                 detail: "global import"
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn funcref_and_externref_tables_keep_separate_slots() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 0, 0x60, 1, 0x6f, 0])?,
+        func_section(&[0, 0, 1])?,
+        section(4, &[2, 0x70, 0x00, 1, 0x6f, 0x00, 1])?,
+        exports(&[
+            ("funcs", 1, 0),
+            ("hosts", 1, 1),
+            ("set_func", 0, 1),
+            ("set_host", 0, 2),
+        ])?,
+        code(&[
+            &[0x00, 0x0b],
+            &[0x00, 0x41, 0x00, 0xD2, 0x00, 0x26, 0x00, 0x0b],
+            &[0x00, 0x41, 0x00, 0x20, 0x00, 0x26, 0x01, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.table("funcs")?, &[None]);
+    assert_eq!(instance.extern_table("hosts")?, &[None]);
+    assert!(matches!(
+        instance.table("hosts"),
+        Err(Error::Invalid {
+            detail: "table export"
+        })
+    ));
+    assert!(matches!(
+        instance.extern_table("funcs"),
+        Err(Error::Invalid {
+            detail: "table export"
+        })
+    ));
+    instance.invoke("set_func", &[])?;
+    assert_eq!(instance.table("funcs")?, &[Some(0)]);
+    assert_eq!(instance.extern_table("hosts")?, &[None]);
+    instance.invoke("set_host", &[Value::ExternRef(Some(42))])?;
+    assert_eq!(instance.table("funcs")?, &[Some(0)]);
+    assert_eq!(instance.extern_table("hosts")?, &[Some(42)]);
+    Ok(())
+}
+
+#[test]
+fn externref_table_get_set_grow_fill_and_copy() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                7, 0x60, 2, 0x7f, 0x6f, 0, 0x60, 1, 0x7f, 1, 0x6f, 0x60, 2, 0x6f, 0x7f, 1, 0x7f,
+                0x60, 3, 0x7f, 0x6f, 0x7f, 0, 0x60, 3, 0x7f, 0x7f, 0x7f, 0, 0x60, 0, 1, 0x7f, 0x60,
+                1, 0x7f, 0,
+            ],
+        )?,
+        func_section(&[0, 1, 2, 3, 4, 5, 6])?,
+        section(4, &[1, 0x6F, 0x00, 4])?,
+        exports(&[
+            ("t", 1, 0),
+            ("set", 0, 0),
+            ("get", 0, 1),
+            ("grow", 0, 2),
+            ("fill", 0, 3),
+            ("copy", 0, 4),
+            ("size", 0, 5),
+            ("setnull", 0, 6),
+        ])?,
+        code(&[
+            &[0x00, 0x20, 0x00, 0x20, 0x01, 0x26, 0x00, 0x0b],
+            &[0x00, 0x20, 0x00, 0x25, 0x00, 0x0b],
+            &[0x00, 0x20, 0x00, 0x20, 0x01, 0xFC, 0x0F, 0x00, 0x0b],
+            &[
+                0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFC, 0x11, 0x00, 0x0b,
+            ],
+            &[
+                0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+            ],
+            &[0x00, 0xFC, 0x10, 0x00, 0x0b],
+            &[0x00, 0x20, 0x00, 0xD0, 0x6F, 0x26, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert!(matches!(
+        instance.table("t"),
+        Err(Error::Invalid {
+            detail: "table export"
+        })
+    ));
+    assert_eq!(instance.extern_table("t")?, &[None, None, None, None]);
+    let wide = Value::ExternRef(Some(u64::MAX));
+    instance.invoke("set", &[i32(0), wide])?;
+    assert_eq!(instance.invoke("get", &[i32(0)])?, [wide]);
+    assert_eq!(instance.invoke("get", &[i32(1)])?, [Value::ExternRef(None)]);
+    instance.invoke("set", &[i32(0), Value::ExternRef(Some(1))])?;
+    instance.invoke("set", &[i32(1), Value::ExternRef(Some(2))])?;
+    instance.invoke("set", &[i32(2), Value::ExternRef(Some(3))])?;
+    assert_eq!(
+        instance.extern_table("t")?,
+        &[Some(1), Some(2), Some(3), None]
+    );
+    instance.invoke("copy", &[i32(0), i32(1), i32(2)])?;
+    assert_eq!(
+        instance.extern_table("t")?,
+        &[Some(2), Some(3), Some(3), None]
+    );
+    instance.invoke("set", &[i32(0), Value::ExternRef(Some(1))])?;
+    instance.invoke("set", &[i32(1), Value::ExternRef(Some(2))])?;
+    instance.invoke("setnull", &[i32(2)])?;
+    assert_eq!(instance.extern_table("t")?, &[Some(1), Some(2), None, None]);
+    instance.invoke("copy", &[i32(1), i32(0), i32(2)])?;
+    assert_eq!(
+        instance.extern_table("t")?,
+        &[Some(1), Some(1), Some(2), None]
+    );
+    instance.invoke("setnull", &[i32(0)])?;
+    assert_eq!(instance.invoke("get", &[i32(0)])?, [Value::ExternRef(None)]);
+    instance.invoke("set", &[i32(0), Value::ExternRef(Some(1))])?;
+    instance.invoke("fill", &[i32(0), Value::ExternRef(None), i32(2)])?;
+    assert_eq!(instance.extern_table("t")?, &[None, None, Some(2), None]);
+    instance.invoke("fill", &[i32(0), Value::ExternRef(Some(9)), i32(1)])?;
+    assert_eq!(instance.extern_table("t")?, &[Some(9), None, Some(2), None]);
+    assert_eq!(
+        only_i32(instance.invoke("grow", &[Value::ExternRef(Some(1)), i32(1)])?)?,
+        4
+    );
+    assert_eq!(
+        instance.extern_table("t")?,
+        &[Some(9), None, Some(2), None, Some(1)]
+    );
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 5);
+    assert_eq!(
+        only_i32(instance.invoke("grow", &[Value::ExternRef(None), i32(1)])?)?,
+        5
+    );
+    assert_eq!(
+        instance.extern_table("t")?,
+        &[Some(9), None, Some(2), None, Some(1), None]
+    );
+
+    let across = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x6f, 0, 0x60, 0, 0])?,
+        func_section(&[0, 1])?,
+        section(4, &[2, 0x6F, 0x00, 1, 0x6F, 0x00, 1])?,
+        exports(&[("a", 1, 0), ("b", 1, 1), ("set", 0, 0), ("copy", 0, 1)])?,
+        code(&[
+            &[0x00, 0x41, 0x00, 0x20, 0x00, 0x26, 0x00, 0x0b],
+            &[
+                0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0E, 0x01, 0x00, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut across = instantiate(&across)?;
+    across.invoke("set", &[Value::ExternRef(Some(4))])?;
+    across.invoke("copy", &[])?;
+    assert_eq!(across.extern_table("a")?, &[Some(4)]);
+    assert_eq!(across.extern_table("b")?, &[Some(4)]);
+    Ok(())
+}
+
+#[test]
+fn call_indirect_rejects_an_externref_table() -> Result<(), Error> {
+    for opcode in [0x11_u8, 0x13] {
+        let bytes = module_bytes(&[
+            section(1, &[1, 0x60, 0, 0])?,
+            func_section(&[0])?,
+            section(4, &[1, 0x6F, 0x00, 1])?,
+            exports(&[("run", 0, 0)])?,
+            code(&[&[0x00, 0x41, 0x00, opcode, 0x00, 0x00, 0x0b]])?,
+        ]);
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Invalid {
+                detail: "type mismatch"
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_externref_table_round_trips_and_grow_stops_at_host_maximum() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x7f, 1, 0x6f, 0x60, 0, 1, 0x7f])?,
+        section(2, &[1, 1, b'e', 1, b't', 0x01, 0x6F, 0x01, 2, 4])?,
+        func_section(&[0, 1, 1])?,
+        exports(&[("t", 1, 0), ("get", 0, 0), ("grow1", 0, 1), ("grow2", 0, 2)])?,
+        code(&[
+            &[0x00, 0x20, 0x00, 0x25, 0x00, 0x0b],
+            &[0x00, 0xD0, 0x6F, 0x41, 0x01, 0xFC, 0x0F, 0x00, 0x0b],
+            &[0x00, 0xD0, 0x6F, 0x41, 0x02, 0xFC, 0x0F, 0x00, 0x0b],
+        ])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let mut instance = Instance::instantiate(
+        &module,
+        vec![ImportValue::ExternTable {
+            slots: vec![Some(u64::MAX), None],
+            maximum: Some(3),
+        }],
+    )?;
+    assert_eq!(instance.extern_table("t")?, &[Some(u64::MAX), None]);
+    assert!(matches!(
+        instance.table("t"),
+        Err(Error::Invalid {
+            detail: "table export"
+        })
+    ));
+    assert_eq!(
+        instance.invoke("get", &[i32(0)])?,
+        [Value::ExternRef(Some(u64::MAX))]
+    );
+    assert_eq!(instance.invoke("get", &[i32(1)])?, [Value::ExternRef(None)]);
+    assert_eq!(only_i32(instance.invoke("grow1", &[])?)?, 2);
+    assert_eq!(instance.extern_table("t")?, &[Some(u64::MAX), None, None]);
+    assert_eq!(only_i32(instance.invoke("grow1", &[])?)?, u32::MAX);
+    assert_eq!(instance.extern_table("t")?, &[Some(u64::MAX), None, None]);
+    let mut fresh = Instance::instantiate(
+        &module,
+        vec![ImportValue::ExternTable {
+            slots: vec![Some(u64::MAX), None],
+            maximum: Some(3),
+        }],
+    )?;
+    assert_eq!(only_i32(fresh.invoke("grow2", &[])?)?, u32::MAX);
+    assert_eq!(fresh.extern_table("t")?, &[Some(u64::MAX), None]);
+
+    assert!(matches!(
+        Instance::instantiate(
+            &module,
+            vec![ImportValue::Table {
+                slots: vec![None, None],
+                maximum: Some(3),
+            }],
+        ),
+        Err(Error::Link {
+            detail: "import kind"
+        })
+    ));
+    for import in [
+        ImportValue::ExternTable {
+            slots: vec![Some(1)],
+            maximum: Some(3),
+        },
+        ImportValue::ExternTable {
+            slots: vec![Some(1), None],
+            maximum: None,
+        },
+        ImportValue::ExternTable {
+            slots: vec![Some(1), None],
+            maximum: Some(5),
+        },
+        ImportValue::ExternTable {
+            slots: vec![Some(1), None],
+            maximum: Some(1),
+        },
+    ] {
+        assert!(matches!(
+            Instance::instantiate(&module, vec![import]),
+            Err(Error::Link {
+                detail: "table import"
+            })
+        ));
+    }
+
+    let funcref = Module::parse(&module_bytes(&[section(
+        2,
+        &[1, 1, b'e', 1, b't', 0x01, 0x70, 0x00, 0],
+    )?]))?;
+    assert!(matches!(
+        Instance::instantiate(
+            &funcref,
+            vec![ImportValue::ExternTable {
+                slots: Vec::new(),
+                maximum: None,
+            }],
+        ),
+        Err(Error::Link {
+            detail: "import kind"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn table_copy_between_funcref_and_externref_is_rejected() -> Result<(), Error> {
+    for (dst, src) in [(0_u8, 1_u8), (1, 0)] {
+        let bytes = module_bytes(&[
+            section(1, &[1, 0x60, 0, 0])?,
+            func_section(&[0])?,
+            section(4, &[2, 0x70, 0x00, 1, 0x6F, 0x00, 1])?,
+            exports(&[("run", 0, 0)])?,
+            code(&[&[
+                0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0E, dst, src, 0x0b,
+            ]])?,
+        ]);
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Invalid {
+                detail: "type mismatch"
+            })
+        ));
+    }
+    let same = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[2, 0x6F, 0x00, 1, 0x6F, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0E, 0x00, 0x01, 0x0b,
+        ]])?,
+    ]);
+    assert!(Module::parse(&same).is_ok());
+    Ok(())
+}
+
+#[test]
+fn active_externref_element_writes_null_and_rejects_ref_func() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(
+            2,
+            &[
+                2, 1, b'e', 1, b't', 0x01, 0x6F, 0x00, 2, 1, b'e', 1, b'g', 0x03, 0x6F, 0x00,
+            ],
+        )?,
+        exports(&[("t", 1, 0)])?,
+        section(
+            9,
+            &[
+                1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x6F, 2, 0xD0, 0x6F, 0x0b, 0x23, 0x00, 0x0b,
+            ],
+        )?,
+    ]);
+    let instance = Instance::instantiate(
+        &Module::parse(&bytes)?,
+        vec![
+            ImportValue::ExternTable {
+                slots: vec![Some(11), Some(12)],
+                maximum: None,
+            },
+            ImportValue::Global(Value::ExternRef(Some(7))),
+        ],
+    )?;
+    assert_eq!(instance.extern_table("t")?, &[None, Some(7)]);
+
+    let ref_func = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x6F, 0x00, 1])?,
+        section(
+            9,
+            &[1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x6F, 1, 0xD2, 0x00, 0x0b],
+        )?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&ref_func),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+
+    let active_mismatches: [&[u8]; 4] = [
+        &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0],
+        &[1, 0x02, 0x00, 0x41, 0x00, 0x0b, 0x00, 1, 0],
+        &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD2, 0x00, 0x0b],
+        &[1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x70, 1, 0xD2, 0x00, 0x0b],
+    ];
+    for element in active_mismatches {
+        let bytes = module_bytes(&[
+            section(1, &[1, 0x60, 0, 0])?,
+            func_section(&[0])?,
+            section(4, &[1, 0x6F, 0x00, 1])?,
+            section(9, element)?,
+            code(&[&[0x00, 0x0b]])?,
+        ]);
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Invalid {
+                detail: "type mismatch"
+            })
+        ));
+    }
+    let extern_on_funcref = module_bytes(&[
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(
+            9,
+            &[1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x6F, 1, 0xD0, 0x6F, 0x0b],
+        )?,
+    ]);
+    assert!(matches!(
+        Module::parse(&extern_on_funcref),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+
+    let passive = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        section(2, &[1, 1, b'e', 1, b'g', 0x03, 0x6F, 0x00])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x6F, 0x00, 1])?,
+        exports(&[("t", 1, 0), ("init", 0, 0)])?,
+        section(9, &[1, 0x05, 0x6F, 1, 0x23, 0x00, 0x0b])?,
+        code(&[&[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+        ]])?,
+    ]);
+    let mut passive = Instance::instantiate(
+        &Module::parse(&passive)?,
+        vec![ImportValue::Global(Value::ExternRef(Some(7)))],
+    )?;
+    assert_eq!(passive.extern_table("t")?, &[None]);
+    passive.invoke("init", &[])?;
+    assert_eq!(passive.extern_table("t")?, &[Some(7)]);
+
+    let init = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let passive_extern_on_funcref = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("init", 0, 0)])?,
+        section(9, &[1, 0x05, 0x6F, 1, 0xD0, 0x6F, 0x0b])?,
+        code(&[init])?,
+    ]);
+    let passive_funcref_on_extern = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x6F, 0x00, 1])?,
+        exports(&[("init", 0, 0)])?,
+        section(9, &[1, 0x01, 0x00, 1, 0])?,
+        code(&[init])?,
+    ]);
+    for bytes in [passive_extern_on_funcref, passive_funcref_on_extern] {
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Invalid {
+                detail: "type mismatch"
             })
         ));
     }

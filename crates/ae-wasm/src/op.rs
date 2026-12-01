@@ -9,21 +9,22 @@
 //! `return_call_indirect` target the indexed funcref table. Integer and f32/f64 linear
 //! memory, `memory.fill`, `memory.copy`, and `memory.init` run. `data.drop`
 //! empties one segment and does not write memory. `table.size` returns the
-//! indexed funcref table's length.
-//! `table.init` copies function indices from an element segment into that
-//! table. `table.copy` copies slots within or between tables, including
-//! overlapping ranges, and does not grow it. `table.get` and `table.set` move
-//! a funcref in that table and do not grow it. `ref.null` pushes null.
+//! indexed table's length. `table.init` copies element items into a table of
+//! the same element type. `table.copy` copies slots within or between tables
+//! of one element type, including overlapping ranges, and does not grow it.
+//! `table.get` and `table.set` move that table's reference and do not grow it.
+//! `ref.null` pushes null.
 //! `ref.func` pushes a function index. `ref.is_null` returns 1 for null.
 //! `call_ref` and `return_call_ref` call the funcref on the stack. A null
 //! traps. A signature mismatch traps. Instructions after `return_call_ref`
 //! do not run. `elem.drop` empties one segment and does not write the table.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
 //! An active element segment is dropped after its instantiation copy.
-//! `table.grow` appends funcref slots and returns the old length. A negative
-//! delta, an overflow, a new length above the declared maximum, or a failed
-//! reservation returns `-1` and writes nothing. `table.fill`
-//! writes a funcref range and does not grow the table. The other bulk opcodes
+//! `table.grow` appends slots of that table's element type and returns the old
+//! length. A negative delta, an overflow, a new length above the declared
+//! maximum, or a failed reservation returns `-1` and writes nothing.
+//! `table.fill` writes a range of that element type and does not grow the table.
+//! The other bulk opcodes
 //! do not run. A nullable or non-null funcref parameter and result are
 //! allowed. A null does not satisfy a non-null parameter. Externref values carry opaque host identities.
 

@@ -11,7 +11,7 @@
 //! Element prefix `0x02` selects an existing table. Prefix `0x03` is declarative. It is not copied. `table.init` and
 //! `elem.drop` reject it. Prefix `0x04` is active on table 0. Each init
 //! expression is `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref. Prefix `0x05` is a passive
-//! segment of those expressions. Prefix `0x06` selects an existing table. Prefix `0x07` is declarative. It is not
+//! segment of those expressions or of nullable externref expressions. Prefix `0x06` selects an existing table of the same element type. Prefix `0x07` is declarative. It is not
 //! copied. `table.init` and `elem.drop` reject it. `ref.null` writes a null
 //! slot. An element offset `ref.null` stays an unsupported constant expression.
 //! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
@@ -20,22 +20,24 @@
 //! rejected. An earlier immutable global of the
 //! same type can initialize a later global and an element or data offset. A
 //! mutable global cannot. `i32.add`, `i32.sub`, `i32.mul`, and the `i64` forms
-//! may combine those constants. The arithmetic wraps. The selected funcref table
+//! may combine those constants. The arithmetic wraps. A funcref or externref table
 //! may be imported. Host slots are its initial contents, and `table.grow`
 //! stops at the host maximum.
-//! In a function body, `table.get` and `table.set` move a funcref in the selected
-//! table, `ref.null` pushes null, `ref.func` pushes a function index, and
+//! In a function body, `table.get` and `table.set` move that table's reference,
+//! `ref.null` pushes null, `ref.func` pushes a function index, and
 //! `ref.is_null` returns 1 for null. `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
 //! Instructions after `return_call_ref` do not run. `table.grow` appends
-//! funcref slots and returns the old length. A negative delta, an overflow, a
+//! slots of that table's element type and returns the old length. A negative delta, an overflow, a
 //! new length above the table maximum, or a failed reservation returns
-//! `-1` and writes nothing. `table.fill` writes a funcref range and
+//! `-1` and writes nothing. `table.fill` writes a range of that element type and
 //! does not grow the table. A nullable funcref parameter and result are
 //! allowed. A non-null funcref parameter and result are allowed. A null does
-//! not satisfy a non-null parameter. Externref tables and non-null tables stay unsupported. Funcref tables may be exported, and
+//! not satisfy a non-null parameter. Nullable externref tables store host identities.
+//! Non-null tables stay unsupported. Funcref tables may be exported, and
 //! `Instance::table` returns its slots (`None` is null, `Some` is a function
-//! index). `Instance::tag` returns an exported tag's index. An imported tag
+//! index). `Instance::extern_table` returns an exported externref table.
+//! `Instance::tag` returns an exported tag's index. An imported tag
 //! takes the next tag index, and `ImportValue::Tag` links it.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
@@ -106,13 +108,24 @@ pub(crate) struct Memory {
     pub imported: bool,
 }
 
-/// A funcref table declaration. `maximum` is the declared limit.
+/// Nullable reference stored in one homogeneous table or element segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElemKind {
+    /// Function index. Null is `None`.
+    Func,
+    /// Host identity. Null is `None`.
+    Extern,
+}
+
+/// A table declaration. `maximum` is the declared limit.
 /// An import records the host maximum at instantiation when that maximum is tighter.
+/// `kind` is nullable funcref (`0x70`) or nullable externref (`0x6F`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Table {
     pub minimum: u32,
     pub maximum: Option<u32>,
     pub imported: bool,
+    pub kind: ElemKind,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,16 +138,18 @@ pub(crate) enum ElemOffset {
 }
 
 /// One element item. `Func(Some)` is a function index. `Func(None)` is a null
-/// funcref from `ref.null`. `Global` is an immutable nullable funcref, read
-/// when the segment is copied.
+/// funcref from `ref.null`. `ExternNull` is `ref.null extern`. `Global` is an
+/// immutable global of the segment's element type, read when the segment is copied.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ElemItem {
     Func(Option<u32>),
+    ExternNull,
     Global(u32),
 }
 
-/// One element segment. Index prefixes `0x00`–`0x03` store only
-/// `Func(Some)`. Prefixes `0x04`–`0x07` also store `Func(None)` and `Global`.
+/// One element segment. Index prefixes `0x00`–`0x03` are funcref and store only
+/// `Func(Some)`. Prefixes `0x04`–`0x07` carry `kind`. A funcref segment stores
+/// `Func` and `Global`. An externref segment stores `ExternNull` and `Global`.
 /// Active items, including prefixes `0x04` and `0x06`, are copied at
 /// instantiation and then dropped. Passive prefixes `0x01` and `0x05` are
 /// stored and copied only by `table.init`. Declarative prefixes `0x03` and
@@ -142,6 +157,7 @@ pub(crate) enum ElemItem {
 #[derive(Clone, Debug)]
 pub(crate) struct ElemSegment {
     pub mode: ElemMode,
+    pub kind: ElemKind,
     pub funcs: Vec<ElemItem>,
 }
 
@@ -380,7 +396,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     // Code precedes the data section, so `memory.init` indices are checked here.
     // `table.init` element indices are checked after the element section is decoded.
     check_data_indices(&module.funcs, module.data.len())?;
-    check_elem_indices(&module.funcs, &module.elements)?;
+    check_elem_indices(&module.funcs, &module.elements, &module.tables)?;
     Ok(module)
 }
 
@@ -788,15 +804,21 @@ fn parse_tables(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Erro
         .try_reserve(count)
         .map_err(|_| Error::resource("tables"))?;
     for _ in 0..count {
-        if reader.u8()? != 0x70 {
-            return Err(Error::unsupported("table type"));
-        }
-        module.tables.push(parse_table_type(reader)?);
+        module.tables.push(parse_table(reader, false)?);
     }
     Ok(())
 }
 
-fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
+/// A table type is a reftype byte, then limits.
+///
+/// `0x70` is nullable funcref. `0x6F` is nullable externref. A non-null table
+/// (`0x64` and a heap type) stays `"table type"`.
+fn parse_table(reader: &mut Reader<'_>, imported: bool) -> Result<Table, Error> {
+    let kind = match reader.u8()? {
+        0x70 => ElemKind::Func,
+        0x6F => ElemKind::Extern,
+        _ => return Err(Error::unsupported("table type")),
+    };
     let (minimum, maximum) = match reader.u8()? {
         0x00 => (reader.u32()?, None),
         0x01 => {
@@ -812,17 +834,14 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
     Ok(Table {
         minimum,
         maximum,
-        imported: false,
+        imported,
+        kind,
     })
 }
 
-/// Spec: WebAssembly 3.0 §5.5.5 (Imports). Only nullable funcref tables are supported.
+/// Spec: WebAssembly 3.0 §5.5.5 (Imports). Nullable funcref and externref tables are supported.
 fn parse_table_import(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
-    if reader.u8()? != 0x70 {
-        return Err(Error::unsupported("table type"));
-    }
-    let mut table = parse_table_type(reader)?;
-    table.imported = true;
+    let table = parse_table(reader, true)?;
     let index = u32::try_from(module.tables.len()).map_err(|_| Error::resource("tables"))?;
     module.tables.push(table);
     module.imports.push(Import {
@@ -832,13 +851,30 @@ fn parse_table_import(reader: &mut Reader<'_>, module: &mut Module) -> Result<()
     Ok(())
 }
 
+/// The indexed table must exist and store `kind`. A missing table uses `missing`.
+fn require_table_elem(
+    module: &Module,
+    index: u32,
+    kind: ElemKind,
+    missing: &'static str,
+) -> Result<(), Error> {
+    let table = module
+        .tables
+        .get(to_index(index)?)
+        .ok_or(Error::invalid(missing))?;
+    if table.kind != kind {
+        return Err(Error::invalid("type mismatch"));
+    }
+    Ok(())
+}
+
 /// Prefix `0x00` is active on table 0. Prefix `0x01` is passive funcref and
 /// does not require a table. It is stored and copied only by `table.init`.
 /// Prefix `0x02` selects an existing table.
 /// Prefix `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
 /// reject it. Prefix `0x04` is active on table 0. Each init expression is
 /// `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref. Prefix `0x05` is a passive segment of
-/// those expressions. Prefix `0x06` selects an existing table. Prefix `0x07` is declarative. It is not copied.
+/// those expressions or of nullable externref expressions. Prefix `0x06` selects an existing table of the same element type. Prefix `0x07` is declarative. It is not copied.
 /// `table.init` and `elem.drop` reject it. `ref.null` writes a null slot. An
 /// element offset `ref.null` stays unsupported.
 fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
@@ -867,11 +903,10 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
 fn parse_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let offset = parse_elem_offset(reader, module)?;
     let funcs = read_elem_funcs(reader, module)?;
-    if module.tables.is_empty() {
-        return Err(Error::invalid("element table"));
-    }
+    require_table_elem(module, 0, ElemKind::Func, "element table")?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active { table: 0, offset },
+        kind: ElemKind::Func,
         funcs,
     });
     Ok(())
@@ -885,6 +920,7 @@ fn parse_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<()
     let funcs = read_elem_funcs(reader, module)?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Passive,
+        kind: ElemKind::Func,
         funcs,
     });
     Ok(())
@@ -903,6 +939,7 @@ fn parse_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resul
     let funcs = read_elem_funcs(reader, module)?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Declarative,
+        kind: ElemKind::Func,
         funcs,
     });
     Ok(())
@@ -921,15 +958,13 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
         return Err(Error::malformed(kind_at, "element kind"));
     }
     let funcs = read_elem_funcs(reader, module)?;
-    let table_ok = to_index(index)? < module.tables.len();
-    if !table_ok {
-        return Err(Error::invalid("table index"));
-    }
+    require_table_elem(module, index, ElemKind::Func, "table index")?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active {
             table: index,
             offset,
         },
+        kind: ElemKind::Func,
         funcs,
     });
     Ok(())
@@ -947,12 +982,11 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
 /// The segment requires a table. An element offset `ref.null` is not an item.
 fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let offset = parse_elem_offset(reader, module)?;
-    let funcs = read_elem_ref_funcs(reader, module, false)?;
-    if module.tables.is_empty() {
-        return Err(Error::invalid("element table"));
-    }
+    let funcs = read_elem_ref_funcs(reader, module, ElemKind::Func, false)?;
+    require_table_elem(module, 0, ElemKind::Func, "element table")?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active { table: 0, offset },
+        kind: ElemKind::Func,
         funcs,
     });
     Ok(())
@@ -963,14 +997,16 @@ fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resul
 /// Spec: WebAssembly 3.0 element segment `0x05 reftype:byte init*:vec(expr)`.
 /// Passive. It is not copied at instantiation. `table.init` copies the items,
 /// including a null, and does not drop the segment. The reference type is
-/// nullable funcref `0x70` or non-null `(ref func)` `0x64 0x70`. `ref.null`
-/// does not initialize the non-null type. Externref `0x6F` and elemkind
-/// `0x00` are `"element type"`. The segment does not require a table.
+/// nullable funcref `0x70`, non-null `(ref func)` `0x64 0x70`, or nullable
+/// externref `0x6F`. `ref.null` does not initialize the non-null type.
+/// Non-null externref and elemkind `0x00` are `"element type"`. The segment
+/// does not require a table. `table.init` checks `kind` against the table.
 fn parse_expr_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
-    let nonnull = parse_elem_reftype(reader)?;
-    let funcs = read_elem_ref_funcs(reader, module, nonnull)?;
+    let (kind, nonnull) = parse_elem_reftype(reader)?;
+    let funcs = read_elem_ref_funcs(reader, module, kind, nonnull)?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Passive,
+        kind,
         funcs,
     });
     Ok(())
@@ -980,28 +1016,27 @@ fn parse_expr_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resu
 ///
 /// Spec: WebAssembly 3.0 element segment
 /// `0x06 tableidx:u32 offset:expr reftype:byte init*:vec(expr)`.
-/// The index must name an existing table.
-/// The reference type is nullable funcref `0x70`
-/// or non-null `(ref func)` `0x64 0x70`. `ref.null` does not initialize the
-/// non-null type. Externref `0x6F` and elemkind `0x00` are `"element type"`.
-/// The segment is dropped after its instantiation copy.
+/// The index must name an existing table of the same element type.
+/// The reference type is nullable funcref `0x70`, non-null `(ref func)`
+/// `0x64 0x70`, or nullable externref `0x6F`. `ref.null` does not initialize
+/// the non-null type. Non-null externref and elemkind `0x00` are
+/// `"element type"`. A funcref segment on an externref table, or the reverse,
+/// is `"type mismatch"`. The segment is dropped after its instantiation copy.
 fn parse_expr_indexed_active_elem(
     reader: &mut Reader<'_>,
     module: &mut Module,
 ) -> Result<(), Error> {
     let index = reader.u32()?;
     let offset = parse_elem_offset(reader, module)?;
-    let nonnull = parse_elem_reftype(reader)?;
-    let funcs = read_elem_ref_funcs(reader, module, nonnull)?;
-    let table_ok = to_index(index)? < module.tables.len();
-    if !table_ok {
-        return Err(Error::invalid("table index"));
-    }
+    let (kind, nonnull) = parse_elem_reftype(reader)?;
+    let funcs = read_elem_ref_funcs(reader, module, kind, nonnull)?;
+    require_table_elem(module, index, kind, "table index")?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active {
             table: index,
             offset,
         },
+        kind,
         funcs,
     });
     Ok(())
@@ -1012,14 +1047,16 @@ fn parse_expr_indexed_active_elem(
 /// Spec: WebAssembly 3.0 element segment `0x07 reftype:byte init*:vec(expr)`.
 /// Declarative, the expression form of prefix `0x03`. It is not copied at
 /// instantiation. `table.init` and `elem.drop` reject it. The reference type
-/// is nullable funcref `0x70` or non-null `(ref func)` `0x64 0x70`. `ref.null`
-/// does not initialize the non-null type. Externref `0x6F` and elemkind
-/// `0x00` are `"element type"`. The segment does not require a table.
+/// is nullable funcref `0x70`, non-null `(ref func)` `0x64 0x70`, or nullable
+/// externref `0x6F`. `ref.null` does not initialize the non-null type.
+/// Non-null externref and elemkind `0x00` are `"element type"`. The segment
+/// does not require a table.
 fn parse_expr_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
-    let nonnull = parse_elem_reftype(reader)?;
-    let funcs = read_elem_ref_funcs(reader, module, nonnull)?;
+    let (kind, nonnull) = parse_elem_reftype(reader)?;
+    let funcs = read_elem_ref_funcs(reader, module, kind, nonnull)?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Declarative,
+        kind,
         funcs,
     });
     Ok(())
@@ -1028,17 +1065,21 @@ fn parse_expr_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> 
 /// `ref.func`, nullable `ref.null`, and `global.get` for prefixes `0x04`,
 /// `0x05`, `0x06`, and `0x07`.
 ///
-/// `0xD2` stores `Func(Some(index))`. `0xD0` with heap type `-16` (byte `0x70`)
-/// stores `Func(None)` only for a nullable segment. A non-null segment rejects
-/// `ref.null`. `0x23` stores `Global` when that global is immutable and has
-/// the segment's exact funcref type. A mutable global, the other funcref
-/// type, a numeric global, and a missing global are `"constant global"`. Any
-/// other opcode, and any other heap, is `"constant expression"`. Prefix
-/// `0x04` is always nullable. An element offset still uses
-/// `parse_elem_offset`, so `ref.null` there stays `"constant expression"`.
+/// `0xD2` stores `Func(Some(index))` on a funcref segment and is rejected on
+/// an externref segment. `0xD0` with heap type `-16` (byte `0x70`) stores
+/// `Func(None)` only for a nullable funcref segment. `0xD0` with heap type
+/// `-17` (byte `0x6F`) stores `ExternNull` on an externref segment. A non-null
+/// segment rejects `ref.null`. `0x23` stores `Global` when that global is
+/// immutable and has the segment's exact reference type. A mutable global,
+/// the other reference type, a numeric global, and a missing global are
+/// `"constant global"`. Any other opcode, and any other heap, is
+/// `"constant expression"`. Prefix `0x04` is always nullable funcref. An
+/// element offset still uses `parse_elem_offset`, so `ref.null` there stays
+/// `"constant expression"`.
 fn read_elem_ref_funcs(
     reader: &mut Reader<'_>,
     module: &Module,
+    kind: ElemKind,
     nonnull: bool,
 ) -> Result<Vec<ElemItem>, Error> {
     let count = reader.vec_len()?;
@@ -1049,29 +1090,30 @@ fn read_elem_ref_funcs(
     for _ in 0..count {
         let item = match reader.u8()? {
             0xD2 => {
+                if kind != ElemKind::Func {
+                    return Err(Error::unsupported("constant expression"));
+                }
                 let index = reader.u32()?;
                 if to_index(index)? >= module.funcs.len() {
                     return Err(Error::invalid("function index"));
                 }
                 ElemItem::Func(Some(index))
             }
-            0xD0 => {
-                let heap = reader.s33()?;
-                if nonnull || heap != -16 {
-                    return Err(Error::unsupported("constant expression"));
-                }
-                ElemItem::Func(None)
-            }
+            0xD0 => match (kind, reader.s33()?) {
+                (ElemKind::Func, -16) if !nonnull => ElemItem::Func(None),
+                (ElemKind::Extern, -17) => ElemItem::ExternNull,
+                _ => return Err(Error::unsupported("constant expression")),
+            },
             0x23 => {
                 let index = reader.u32()?;
                 let global = module
                     .globals
                     .get(to_index(index)?)
                     .ok_or(Error::invalid("constant global"))?;
-                let matches_ty = if nonnull {
-                    global.ty.ty.is_nonnull_funcref()
-                } else {
-                    global.ty.ty.is_nullable_funcref()
+                let matches_ty = match kind {
+                    ElemKind::Func if nonnull => global.ty.ty.is_nonnull_funcref(),
+                    ElemKind::Func => global.ty.ty.is_nullable_funcref(),
+                    ElemKind::Extern => global.ty.ty.is_nullable_externref(),
                 };
                 if global.ty.mutable || !matches_ty {
                     return Err(Error::invalid("constant global"));
@@ -1089,17 +1131,19 @@ fn read_elem_ref_funcs(
 /// Same end byte as `parse_global_init`. `0x0B` closes the expression.
 /// Another constant opcode is an extended constant expression. Anything else
 /// is an invalid constant expression. A missing byte is truncated.
-/// `false` is nullable funcref `0x70`. `true` is non-null `(ref func)`,
-/// bytes `0x64 0x70`. Externref and any other heap are `"element type"`.
-fn parse_elem_reftype(reader: &mut Reader<'_>) -> Result<bool, Error> {
+/// Nullable funcref `0x70` is `(Func, false)`. Non-null `(ref func)`, bytes
+/// `0x64 0x70`, is `(Func, true)`. Nullable externref `0x6F` is `(Extern, false)`.
+/// A non-null externref and any other heap are `"element type"`.
+fn parse_elem_reftype(reader: &mut Reader<'_>) -> Result<(ElemKind, bool), Error> {
     match reader.u8()? {
-        0x70 => Ok(false),
+        0x70 => Ok((ElemKind::Func, false)),
+        0x6F => Ok((ElemKind::Extern, false)),
         0x64 => {
             let heap = reader.s33()?;
             if heap != -16 {
                 return Err(Error::unsupported("element type"));
             }
-            Ok(true)
+            Ok((ElemKind::Func, true))
         }
         _ => Err(Error::unsupported("element type")),
     }
@@ -1482,7 +1526,7 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
             &module.types,
             &module.funcs,
             module.memories.len(),
-            module.tables.len(),
+            &module.tables,
             &module.globals,
             &module.tags,
             type_index,

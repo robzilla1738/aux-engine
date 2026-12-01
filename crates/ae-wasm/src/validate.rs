@@ -9,20 +9,21 @@
 //! `memory.fill`, `memory.copy`, and `memory.init` are checked here.
 //! `data.drop` empties one segment and does not write memory. `elem.drop`
 //! empties one element segment and does not write the table. `table.size`
-//! returns the selected funcref table's length. `table.init` copies function
-//! indices from an element segment. `table.copy` copies slots within or between
-//! tables, including an overlapping range, and does not grow it. Passive
+//! returns the selected table's length. `table.init` copies element items into
+//! a table of the same element type. `table.copy` copies slots within or between
+//! tables of one element type, including an overlapping range, and does not grow it. Passive
 //! element prefix `0x01` is stored and copied only by `table.init`. Prefix
 //! `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
 //! reject it. Prefix `0x04` is active on table 0 when every init expression
-//! is `ref.func`. Prefix `0x05` is a passive `ref.func` segment. Prefix `0x06`
-//! selects an existing table when every init expression is `ref.func`. Prefix `0x07` is declarative `ref.func`.
-//! It is not copied. `table.init` and `elem.drop` reject it. `ref.null` in an
-//! element segment stays unsupported. An active element segment is dropped
-//! after its instantiation copy. `table.grow` appends funcref slots and
+//! is `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref.
+//! Prefix `0x05` is a passive segment of those expressions or of nullable externref
+//! expressions. Prefix `0x06` selects an existing table of the same element type.
+//! Prefix `0x07` is declarative. It is not copied. `table.init` and `elem.drop`
+//! reject it. `ref.null` writes a null slot of that element type. An active element segment is dropped
+//! after its instantiation copy. `table.grow` appends slots of that table's element type and
 //! returns the old length. A negative delta, an overflow, a new length above
 //! the declared maximum, or a failed reservation returns `-1` and writes
-//! nothing. `table.fill` writes a funcref range and does not grow
+//! nothing. `table.fill` writes a range of that table's element type and does not grow
 //! the table. Any other `0xFC` immediate is unsupported.
 //! `call_indirect` targets the selected funcref table. `return_call` replaces the
 //! current frame: the callee's results must match this function, and the
@@ -30,13 +31,15 @@
 //! same through that table. `call_ref` and `return_call_ref` call the funcref
 //! on the stack. A null traps. A signature mismatch traps. `return_call_ref`
 //! replaces the current frame the same way, and instructions after it do not
-//! run. `table.get` and `table.set` move a funcref in the selected table.
+//! run. `table.get` and `table.set` move that table's reference.
 //! `ref.null` pushes null. `ref.func` pushes a function index. `ref.is_null`
 //! returns 1 for null. Vectors stay unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
-use crate::module::{ElemMode, ElemSegment, Func, FuncKind, Global, parse_valtype, to_index};
+use crate::module::{
+    ElemKind, ElemMode, ElemSegment, Func, FuncKind, Global, Table, parse_valtype, to_index,
+};
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{AbstractHeap, Composite, DefType, FuncType, HeapType, RefType, ValType};
 
@@ -110,7 +113,7 @@ struct Checker<'a> {
     types: &'a [DefType],
     funcs: &'a [Func],
     memories: usize,
-    tables: usize,
+    tables: &'a [Table],
     globals: &'a [Global],
     tags: &'a [u32],
     params: Vec<ValType>,
@@ -126,7 +129,7 @@ pub(crate) fn compile(
     types: &[DefType],
     funcs: &[Func],
     memories: usize,
-    tables: usize,
+    tables: &[Table],
     globals: &[Global],
     tags: &[u32],
     type_index: u32,
@@ -214,15 +217,21 @@ pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<()
 /// `ElemMode::Active` and `ElemMode::Passive` are valid, including an active
 /// segment that instantiation will drop. `ElemMode::Declarative` is
 /// `Error::invalid("passive element")`. `elem.drop` empties one segment and
-/// does not write the table.
-pub(crate) fn check_elem_indices(funcs: &[Func], elements: &[ElemSegment]) -> Result<(), Error> {
+/// does not write the table. `table.init` also requires the segment's element
+/// type to match the table. A mismatch is `"type mismatch"` and writes nothing.
+pub(crate) fn check_elem_indices(
+    funcs: &[Func],
+    elements: &[ElemSegment],
+    tables: &[Table],
+) -> Result<(), Error> {
     for func in funcs {
         let FuncKind::Defined(body) = &func.kind else {
             continue;
         };
         for op in &body.ops {
-            let elem = match op {
-                Op::TableInit { elem, .. } | Op::ElemDrop { elem } => elem,
+            let (elem, table) = match op {
+                Op::TableInit { elem, table } => (elem, Some(*table)),
+                Op::ElemDrop { elem } => (elem, None),
                 _ => continue,
             };
             let Ok(index) = usize::try_from(*elem) else {
@@ -234,6 +243,16 @@ pub(crate) fn check_elem_indices(funcs: &[Func], elements: &[ElemSegment]) -> Re
             match segment.mode {
                 ElemMode::Active { .. } | ElemMode::Passive => {}
                 ElemMode::Declarative => return Err(Error::invalid("passive element")),
+            }
+            let Some(table) = table else {
+                continue;
+            };
+            let kind = tables
+                .get(to_index(table)?)
+                .map(|table| table.kind)
+                .ok_or(Error::invalid("table index"))?;
+            if kind != segment.kind {
+                return Err(Error::invalid("type mismatch"));
             }
         }
     }
@@ -1034,8 +1053,8 @@ impl Checker<'_> {
     }
 
     fn call_indirect(&mut self, type_index: u32, table_index: u32) -> Result<(), Error> {
-        if to_index(table_index)? >= self.tables {
-            return Err(Error::invalid("table index"));
+        if self.elem_kind(table_index)? != ElemKind::Func {
+            return Err(Error::invalid("type mismatch"));
         }
         let sig = func_type(self.types, type_index)?;
         if sig
@@ -1059,8 +1078,8 @@ impl Checker<'_> {
     }
 
     fn return_call_indirect(&mut self, type_index: u32, table_index: u32) -> Result<(), Error> {
-        if to_index(table_index)? >= self.tables {
-            return Err(Error::invalid("table index"));
+        if self.elem_kind(table_index)? != ElemKind::Func {
+            return Err(Error::invalid("type mismatch"));
         }
         let sig = func_type(self.types, type_index)?;
         if sig
@@ -1446,12 +1465,13 @@ impl Checker<'_> {
     /// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`),
     /// `memory.fill` (`0x0B`), `table.init` (`0x0C`), `elem.drop` (`0x0D`),
     /// `table.copy` (`0x0E`), `table.grow` (`0x0F`), `table.size` (`0x10`),
-    /// and `table.fill` (`0x11`). `table.size` returns the selected funcref table's
-    /// length and does not pop the stack. `table.grow` appends funcref slots
-    /// and returns the old length. A negative delta, an overflow, a new length
-    /// above the declared maximum, or a failed reservation returns `-1` and
-    /// writes nothing. `table.fill` writes a funcref range and does
-    /// not grow the table. `table.init` pops three `i32`s and pushes nothing.
+    /// and `table.fill` (`0x11`). `table.size` returns the selected table's
+    /// length and does not pop the stack. `table.grow` appends slots of that
+    /// table's element type and returns the old length. A negative delta, an
+    /// overflow, a new length above the declared maximum, or a failed
+    /// reservation returns `-1` and writes nothing. `table.fill` writes a range
+    /// of that element type and does not grow the table. `table.init` pops three
+    /// `i32`s and pushes nothing.
     /// `table.copy` copies slots within or between tables, including an overlapping
     /// range, and does not grow it. It pops three `i32`s and pushes nothing.
     /// `elem.drop` empties one segment and does not write the table. It does
@@ -1459,8 +1479,9 @@ impl Checker<'_> {
     /// copied only by `table.init`. Prefix `0x03` is declarative. It is not
     /// copied. `table.init` and `elem.drop` reject it. Prefix `0x04` is active
     /// on table 0. Each init expression is `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref.
-    /// Prefix `0x05` is a passive segment of those expressions. Prefix `0x06`
-    /// selects an existing table. Prefix
+    /// Prefix `0x05` is a passive segment of those expressions or of nullable
+    /// externref expressions. Prefix `0x06` selects an existing table of the
+    /// same element type. Prefix
     /// `0x07` is declarative. It is not copied. `table.init` and `elem.drop`
     /// reject it. `ref.null` writes a null slot. An element offset `ref.null`
     /// stays unsupported. An active element segment is dropped after its
@@ -1501,9 +1522,7 @@ impl Checker<'_> {
     fn table_init(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let elem = reader.u32()?;
         let table = reader.u32()?;
-        if to_index(table)? >= self.tables {
-            return Err(Error::invalid("table index"));
-        }
+        self.elem_kind(table)?;
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ValType::I32)?;
@@ -1525,13 +1544,14 @@ impl Checker<'_> {
     /// `table.copy`: destination table, then source table. Stack is `n`, `src`, `dest`.
     ///
     /// Spec: WebAssembly 3.0 §3.3.6 (`table.copy`).
-    /// Both tables must exist. The copy may overlap within one table and
-    /// does not grow either table. Nothing is pushed.
+    /// Both tables must exist and have the same element type. A funcref table
+    /// and an externref table are `"type mismatch"` and write nothing. The copy
+    /// may overlap within one table and does not grow either table. Nothing is pushed.
     fn table_copy(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let dst = reader.u32()?;
         let src = reader.u32()?;
-        if to_index(dst)? >= self.tables || to_index(src)? >= self.tables {
-            return Err(Error::invalid("table index"));
+        if self.elem_kind(dst)? != self.elem_kind(src)? {
+            return Err(Error::invalid("type mismatch"));
         }
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ValType::I32)?;
@@ -1540,33 +1560,30 @@ impl Checker<'_> {
         Ok(false)
     }
 
-    /// `table.get` of the selected table. Pops an `i32` and pushes a nullable funcref.
+    /// `table.get` of the selected table. Pops an `i32` and pushes its element type.
     ///
-    /// The index must name an existing funcref table.
+    /// The index must name an existing table. A funcref table pushes a nullable
+    /// funcref. An externref table pushes a nullable externref.
     /// A missing table is `"table index"`. A null slot pushes null at run time
     /// and does not trap. The table is not grown.
     fn table_get(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
-        if to_index(index)? >= self.tables {
-            return Err(Error::invalid("table index"));
-        }
+        let ty = self.table_val(index)?;
         self.pop_expect(ValType::I32)?;
-        self.push_val(nullable_funcref())?;
+        self.push_val(ty)?;
         self.ops.push(Op::TableGet(index));
         Ok(false)
     }
 
-    /// `table.set` of the selected table. Pops a funcref, then an `i32`.
+    /// `table.set` of the selected table. Pops that table's element type, then an `i32`.
     ///
-    /// The index must name an existing funcref table.
+    /// The index must name an existing table.
     /// An index outside the table traps at run time and does not write. The
     /// table length does not change.
     fn table_set(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
-        if to_index(index)? >= self.tables {
-            return Err(Error::invalid("table index"));
-        }
-        self.pop_expect(nullable_funcref())?;
+        let ty = self.table_val(index)?;
+        self.pop_expect(ty)?;
         self.pop_expect(ValType::I32)?;
         self.ops.push(Op::TableSet(index));
         Ok(false)
@@ -1708,36 +1725,33 @@ impl Checker<'_> {
         Ok(false)
     }
 
-    /// `table.grow`: one table index. Pops the `i32` delta, then the funcref.
+    /// `table.grow`: one table index. Pops the `i32` delta, then the element value.
     ///
-    /// The index must name an existing funcref table.
+    /// The index must name an existing table. The filler matches that table:
+    /// nullable funcref or nullable externref.
     /// A missing table is `"table index"`. The result is
     /// the old length. A negative delta, an overflow, a new length above the
     /// declared maximum, or a failed reservation returns `-1`.
     fn table_grow(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
-        if to_index(index)? >= self.tables {
-            return Err(Error::invalid("table index"));
-        }
+        let ty = self.table_val(index)?;
         self.pop_expect(ValType::I32)?;
-        self.pop_expect(nullable_funcref())?;
+        self.pop_expect(ty)?;
         self.push_val(ValType::I32)?;
         self.ops.push(Op::TableGrow(index));
         Ok(false)
     }
 
-    /// `table.fill`: one table index. Pops the length, the funcref, then the destination.
+    /// `table.fill`: one table index. Pops the length, the element value, then the destination.
     ///
-    /// The index must name an existing funcref table.
+    /// The index must name an existing table. The filler matches that table.
     /// Nothing is pushed. The table is not grown. A range outside the current
     /// table traps at run time and writes nothing.
     fn table_fill(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
-        if to_index(index)? >= self.tables {
-            return Err(Error::invalid("table index"));
-        }
+        let ty = self.table_val(index)?;
         self.pop_expect(ValType::I32)?;
-        self.pop_expect(nullable_funcref())?;
+        self.pop_expect(ty)?;
         self.pop_expect(ValType::I32)?;
         self.ops.push(Op::TableFill(index));
         Ok(false)
@@ -1745,16 +1759,30 @@ impl Checker<'_> {
 
     /// `table.size`: one table index. The operand stack gains one `i32`.
     ///
-    /// The index must name an existing funcref table.
+    /// The index must name an existing funcref or externref table.
     /// The returned length is the current length of that table.
     fn table_size(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let table_index = reader.u32()?;
-        if to_index(table_index)? >= self.tables {
-            return Err(Error::invalid("table index"));
-        }
+        self.elem_kind(table_index)?;
         self.push_types(&[ValType::I32])?;
         self.ops.push(Op::TableSize(table_index));
         Ok(false)
+    }
+
+    /// Element type of table `index`, or `"table index"` when it is missing.
+    fn elem_kind(&self, index: u32) -> Result<ElemKind, Error> {
+        self.tables
+            .get(to_index(index)?)
+            .map(|table| table.kind)
+            .ok_or(Error::invalid("table index"))
+    }
+
+    /// Nullable reference type stored by table `index`.
+    fn table_val(&self, index: u32) -> Result<ValType, Error> {
+        match self.elem_kind(index)? {
+            ElemKind::Func => Ok(nullable_funcref()),
+            ElemKind::Extern => Ok(externref(true)),
+        }
     }
 
     /// `memory.init`: data index, then memory index. Stack is `n`, `src`, `dest`.

@@ -394,7 +394,8 @@ impl Instance {
     /// Tag and payload of one `catch_ref` or `catch_all_ref` exception.
     ///
     /// The index is this instance's allocation order. A `catch` or `catch_all`
-    /// does not allocate an exception. `throw_ref` stays unsupported.
+    /// does not allocate an exception. `throw_ref` rethrows one and allocates
+    /// nothing.
     ///
     /// # Errors
     /// `index` does not name an allocated exception.
@@ -707,25 +708,20 @@ impl Instance {
                 {
                     return Err(Error::broken("throw"));
                 }
-                match self.catch_depth(func_index, index, ctrls)? {
-                    Some(Caught::Tag(depth)) => {
-                        stack.extend(args);
-                        jump(depth, stack, ctrls, pc)?;
-                    }
-                    Some(Caught::Ref(depth)) => {
-                        let exn = self.store_exception(index, &args)?;
-                        stack.extend(args);
-                        stack.push(Value::ExnRef(Some(exn)));
-                        jump(depth, stack, ctrls, pc)?;
-                    }
-                    Some(Caught::All(depth)) => jump(depth, stack, ctrls, pc)?,
-                    Some(Caught::AllRef(depth)) => {
-                        let exn = self.store_exception(index, &args)?;
-                        stack.push(Value::ExnRef(Some(exn)));
-                        jump(depth, stack, ctrls, pc)?;
-                    }
-                    None => return Err(Trap::UncaughtException.into()),
-                }
+                self.dispatch_exception(func_index, index, args, None, pc, stack, ctrls)?;
+            }
+            Op::ThrowRef => {
+                let Some(exn) = pop_exnref(stack)? else {
+                    return Err(Trap::NullReference.into());
+                };
+                let (tag, args) = {
+                    let exception = self
+                        .exceptions
+                        .get(to_index(exn)?)
+                        .ok_or(Error::broken("exception"))?;
+                    (exception.tag, exception.payload.clone())
+                };
+                self.dispatch_exception(func_index, tag, args, Some(exn), pc, stack, ctrls)?;
             }
             Op::Nop | Op::Else => {
                 if matches!(op, Op::Else) {
@@ -1009,6 +1005,50 @@ impl Instance {
             }
         }
         Ok(Flow::Next)
+    }
+
+    /// Branch to the first handler for `tag` with payload `args`.
+    ///
+    /// `exn` is the exception a `throw_ref` rethrows. A `catch_ref` or
+    /// `catch_all_ref` handler then receives that same exnref. `throw`
+    /// passes `None`, and such a handler allocates one exception instead.
+    /// A `catch` or `catch_all` allocates nothing. No handler traps.
+    fn dispatch_exception(
+        &mut self,
+        func_index: usize,
+        tag: u32,
+        args: Vec<Value>,
+        exn: Option<u32>,
+        pc: &mut usize,
+        stack: &mut Vec<Value>,
+        ctrls: &mut Vec<Frame>,
+    ) -> Result<(), Error> {
+        match self.catch_depth(func_index, tag, ctrls)? {
+            Some(Caught::Tag(depth)) => {
+                stack.extend(args);
+                jump(depth, stack, ctrls, pc)?;
+            }
+            Some(Caught::Ref(depth)) => {
+                let exn = match exn {
+                    Some(exn) => exn,
+                    None => self.store_exception(tag, &args)?,
+                };
+                stack.extend(args);
+                stack.push(Value::ExnRef(Some(exn)));
+                jump(depth, stack, ctrls, pc)?;
+            }
+            Some(Caught::All(depth)) => jump(depth, stack, ctrls, pc)?,
+            Some(Caught::AllRef(depth)) => {
+                let exn = match exn {
+                    Some(exn) => exn,
+                    None => self.store_exception(tag, &args)?,
+                };
+                stack.push(Value::ExnRef(Some(exn)));
+                jump(depth, stack, ctrls, pc)?;
+            }
+            None => return Err(Trap::UncaughtException.into()),
+        }
+        Ok(())
     }
 
     /// The first handler that takes `tag`, measured from the top frame.
@@ -1879,6 +1919,15 @@ fn pop_funcref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
         Value::FuncRef(func) => Ok(func),
         Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::ExnRef(_) => {
             Err(Error::broken("funcref operand"))
+        }
+    }
+}
+
+fn pop_exnref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
+    match pop(stack)? {
+        Value::ExnRef(exn) => Ok(exn),
+        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
+            Err(Error::broken("exnref operand"))
         }
     }
 }

@@ -384,6 +384,7 @@ impl Checker<'_> {
             }
             0x05 => self.finish_else(),
             0x08 => self.throw(reader),
+            0x0A => self.throw_ref(),
             0x0B => self.finish_end(),
             0x0C => {
                 let label = reader.u32()?;
@@ -869,7 +870,7 @@ impl Checker<'_> {
     /// `throw`. Pops the tag parameters and makes the stack unreachable.
     ///
     /// A `try_table` catch handles the tag at execution. Instructions after
-    /// `throw` are validated and do not run. `throw_ref` stays unsupported.
+    /// `throw` are validated and do not run.
     fn throw(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
         let type_index = self
@@ -887,13 +888,24 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    /// `throw_ref`. Pops one exnref and makes the stack unreachable.
+    ///
+    /// A `try_table` catch handles the exception at execution. A null exnref
+    /// traps there. Instructions after `throw_ref` are validated and do
+    /// not run.
+    fn throw_ref(&mut self) -> Result<bool, Error> {
+        self.pop_expect(nullable_exnref())?;
+        self.ops.push(Op::ThrowRef);
+        self.mark_unreachable()?;
+        Ok(false)
+    }
+
     /// `try_table`. Opens a block, then reads its handlers.
     ///
     /// Label 0 is this block. A `catch` label's types must equal the tag's
     /// parameters. A `catch_ref` label's types must equal those parameters
     /// plus one non-null exnref. A `catch_all` label's types must be empty.
     /// A `catch_all_ref` label's types must be one non-null exnref.
-    /// `throw_ref` stays unsupported.
     fn try_table(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let (params, results) = self.block_type(reader)?;
         self.push_block(Kind::Try, params, results)?;
@@ -1833,5 +1845,5 @@ fn mem_op(opcode: u8) -> Option<MemOp> {
 }
 
 fn unsupported_opcode(opcode: u8) -> bool {
-    matches!(opcode, 0x0A | 0xD3 | 0xFB | 0xFD)
+    matches!(opcode, 0xD3 | 0xFB | 0xFD)
 }

@@ -51,7 +51,8 @@
 //! label with them. `catch_all` branches with no values. `catch_ref` branches
 //! with those parameters and one non-null exnref. Otherwise `throw` traps.
 //! `catch_all_ref` branches with one non-null exnref and no payload values.
-//! `throw_ref` stays unsupported.
+//! `throw_ref` pops one exnref and rethrows it. A null exnref traps. A
+//! `catch_ref` or `catch_all_ref` handler receives that same exnref.
 //! `Instance::tag` returns an exported tag's index. An imported tag takes the
 //! next tag index, and `ImportValue::Tag` links it.
 

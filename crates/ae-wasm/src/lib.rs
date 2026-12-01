@@ -89,7 +89,7 @@
 //! `ref.is_null` returns 1 for null. `ref.as_non_null` pushes the same funcref,
 //! and a null traps. `br_on_null` branches only when the funcref is null.
 //! `br_on_non_null` passes a non-null funcref to the label and falls through
-//! on null.
+//! on null. Typed `select` may choose a funcref. Untyped `select` rejects one.
 //! `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
 //! Instructions after `return_call_ref` do not run. Externref, a second table,

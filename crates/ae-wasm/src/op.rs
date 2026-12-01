@@ -19,9 +19,13 @@
 //! traps. A signature mismatch traps. Instructions after `return_call_ref`
 //! do not run. `elem.drop` empties one segment and does not write the table.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
-//! An active element segment is dropped after its instantiation copy. The
-//! other bulk opcodes do not run. Externref, `table.grow`, a second table,
-//! and a funcref function signature do not run.
+//! An active element segment is dropped after its instantiation copy.
+//! `table.grow` appends funcref slots and returns the old length. A negative
+//! delta, an overflow, a new length above the declared maximum, or a failed
+//! reservation returns `-1` and writes nothing. `table.fill`
+//! writes a funcref range and does not grow the table. The other bulk opcodes
+//! do not run. Externref, a second table, and a funcref function signature
+//! do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -279,7 +283,9 @@ pub(crate) enum Op {
     ReturnCallRef {
         type_index: u32,
     },
-    /// `table.size` of the one funcref table. The length is the declared minimum.
+    /// `table.size` of the one funcref table.
+    ///
+    /// The length starts at the declared minimum. `table.grow` can make it larger.
     TableSize,
     /// `table.init` from element segment `elem` into table `table`.
     ///
@@ -301,6 +307,17 @@ pub(crate) enum Op {
         dst: u32,
         src: u32,
     },
+    /// `table.grow` of the one funcref table.
+    ///
+    /// Appends funcref slots and returns the old length. Failure returns `-1`
+    /// and writes nothing when the delta is negative, the addition overflows,
+    /// the new length is above the declared maximum, or the reservation fails.
+    TableGrow,
+    /// `table.fill` of the one funcref table.
+    ///
+    /// Writes one funcref into each slot of a range and does not grow the
+    /// table. A range outside the table traps and writes nothing.
+    TableFill,
     /// `table.get` of table 0. Pops an `i32` and pushes a funcref.
     ///
     /// A null slot pushes null. The table is not grown.

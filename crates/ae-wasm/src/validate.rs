@@ -20,7 +20,11 @@
 //! non-zero table index is rejected. Prefix `0x07` is declarative `ref.func`.
 //! It is not copied. `table.init` and `elem.drop` reject it. `ref.null` in an
 //! element segment stays unsupported. An active element segment is dropped
-//! after its instantiation copy. Any other `0xFC` immediate is unsupported.
+//! after its instantiation copy. `table.grow` appends funcref slots and
+//! returns the old length. A negative delta, an overflow, a new length above
+//! the declared maximum, or a failed reservation returns `-1` and writes
+//! nothing. `table.fill` writes a funcref range and does not grow
+//! the table. Any other `0xFC` immediate is unsupported.
 //! `call_indirect` targets the one funcref table. `return_call` replaces the
 //! current frame: the callee's results must match this function, and the
 //! operand stack is unreachable afterward. `return_call_indirect` does the
@@ -29,8 +33,8 @@
 //! replaces the current frame the same way, and instructions after it do not
 //! run. `table.get` and `table.set` move a funcref in the one table.
 //! `ref.null` pushes null. `ref.func` pushes a function index. `ref.is_null`
-//! returns 1 for null. Externref, `table.grow`, a second table, a funcref
-//! function signature, and vectors stay unsupported.
+//! returns 1 for null. Externref, a second table, a funcref function
+//! signature, and vectors stay unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -1196,25 +1200,29 @@ impl Checker<'_> {
     /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
     /// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`),
     /// `memory.fill` (`0x0B`), `table.init` (`0x0C`), `elem.drop` (`0x0D`),
-    /// `table.copy` (`0x0E`), and `table.size` (`0x10`). `table.size` returns
-    /// the one funcref table's length and does not pop the stack. `table.init`
-    /// pops three `i32`s and pushes nothing. `table.copy` copies slots inside
-    /// the one table, including an overlapping range, and does not grow it. It
-    /// pops three `i32`s and pushes nothing. `elem.drop` empties one segment
-    /// and does not write the table. It does not pop the type stack. Passive
-    /// element prefix `0x01` is stored and copied only by `table.init`. Prefix
-    /// `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
-    /// reject it. Prefix `0x04` is active on table 0 when every init expression
-    /// is `ref.func`. Prefix `0x05` is a passive `ref.func` segment. Prefix
-    /// `0x06` is active on table 0 when every init expression is `ref.func`,
-    /// and a non-zero table index is rejected. Prefix `0x07` is declarative
-    /// `ref.func`. It is not copied. `table.init` and `elem.drop` reject it.
-    /// An element-segment `ref.null` stays unsupported. An active element
-    /// segment is dropped after its instantiation copy.
-    /// `data.drop` empties one segment and does not write memory. `table.grow`
-    /// (`0x0F`) and any other immediate stay unsupported. A missing immediate,
-    /// or a missing `table.size`, `table.init`, `elem.drop`, or `table.copy`
-    /// index, is malformed.
+    /// `table.copy` (`0x0E`), `table.grow` (`0x0F`), `table.size` (`0x10`),
+    /// and `table.fill` (`0x11`). `table.size` returns the one funcref table's
+    /// length and does not pop the stack. `table.grow` appends funcref slots
+    /// and returns the old length. A negative delta, an overflow, a new length
+    /// above the declared maximum, or a failed reservation returns `-1` and
+    /// writes nothing. `table.fill` writes a funcref range and does
+    /// not grow the table. `table.init` pops three `i32`s and pushes nothing.
+    /// `table.copy` copies slots inside the one table, including an overlapping
+    /// range, and does not grow it. It pops three `i32`s and pushes nothing.
+    /// `elem.drop` empties one segment and does not write the table. It does
+    /// not pop the type stack. Passive element prefix `0x01` is stored and
+    /// copied only by `table.init`. Prefix `0x03` is declarative. It is not
+    /// copied. `table.init` and `elem.drop` reject it. Prefix `0x04` is active
+    /// on table 0 when every init expression is `ref.func`. Prefix `0x05` is a
+    /// passive `ref.func` segment. Prefix `0x06` is active on table 0 when
+    /// every init expression is `ref.func`, and a non-zero table index is
+    /// rejected. Prefix `0x07` is declarative `ref.func`. It is not copied.
+    /// `table.init` and `elem.drop` reject it. An element-segment `ref.null`
+    /// stays unsupported. An active element segment is dropped after its
+    /// instantiation copy. `data.drop` empties one segment and does not write
+    /// memory. Any other immediate stays unsupported. A missing immediate, or
+    /// a missing `table.size`, `table.init`, `elem.drop`, `table.copy`,
+    /// `table.grow`, or `table.fill` index, is malformed.
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
             0x00 => self.cvt(Cvt::I32TruncSatF32S),
@@ -1232,7 +1240,9 @@ impl Checker<'_> {
             0x0C => self.table_init(reader),
             0x0D => self.elem_drop(reader),
             0x0E => self.table_copy(reader),
+            0x0F => self.table_grow(reader),
             0x10 => self.table_size(reader),
+            0x11 => self.table_fill(reader),
             _ => Err(Error::unsupported("instruction")),
         }
     }
@@ -1352,10 +1362,45 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    /// `table.grow`: one table index. Pops the `i32` delta, then the funcref.
+    ///
+    /// The index must be 0 and the module must declare the one funcref table.
+    /// A missing table or any other index is `"table index"`. The result is
+    /// the old length. A negative delta, an overflow, a new length above the
+    /// declared maximum, or a failed reservation returns `-1`.
+    fn table_grow(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let index = reader.u32()?;
+        if index != 0 || self.tables != 1 {
+            return Err(Error::invalid("table index"));
+        }
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(nullable_funcref())?;
+        self.push_val(ValType::I32)?;
+        self.ops.push(Op::TableGrow);
+        Ok(false)
+    }
+
+    /// `table.fill`: one table index. Pops the length, the funcref, then the destination.
+    ///
+    /// The index must be 0 and the module must declare the one funcref table.
+    /// Nothing is pushed. The table is not grown. A range outside the current
+    /// table traps at run time and writes nothing.
+    fn table_fill(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let index = reader.u32()?;
+        if index != 0 || self.tables != 1 {
+            return Err(Error::invalid("table index"));
+        }
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(nullable_funcref())?;
+        self.pop_expect(ValType::I32)?;
+        self.ops.push(Op::TableFill);
+        Ok(false)
+    }
+
     /// `table.size`: one table index. The operand stack gains one `i32`.
     ///
     /// The index must be 0 and the module must declare the one funcref table.
-    /// The returned length is that table's declared minimum.
+    /// The returned length is the current length of that table.
     fn table_size(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let table_index = reader.u32()?;
         if table_index != 0 || self.tables != 1 {

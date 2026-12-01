@@ -35,8 +35,8 @@
 //! funcref. Untyped `select` rejects one. A funcref local starts null.
 //! A non-null funcref local is rejected. A nullable funcref global is
 //! `ref.null` or `ref.func`. A non-null funcref global is rejected. A nullable
-//! funcref parameter and result are allowed. A non-null funcref signature is
-//! rejected.
+//! funcref parameter and result are allowed. A non-null funcref parameter and
+//! result are allowed. A null does not satisfy a non-null parameter.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a
@@ -1179,7 +1179,8 @@ fn fits(value: Value, ty: ValType) -> bool {
         Value::I64(_) => ty == ValType::I64,
         Value::F32(_) => ty == ValType::F32,
         Value::F64(_) => ty == ValType::F64,
-        Value::FuncRef(_) => ty.is_nullable_funcref(),
+        Value::FuncRef(None) => ty.is_nullable_funcref(),
+        Value::FuncRef(Some(_)) => ty.is_funcref(),
     }
 }
 

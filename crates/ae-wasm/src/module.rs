@@ -27,7 +27,8 @@
 //! new length above the declared maximum, or a failed reservation returns
 //! `-1` and writes nothing. `table.fill` writes a funcref range and
 //! does not grow the table. A nullable funcref parameter and result are
-//! allowed. A non-null funcref signature is rejected. Externref and a second
+//! allowed. A non-null funcref parameter and result are allowed. A null does
+//! not satisfy a non-null parameter. Externref and a second
 //! table stay unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
@@ -580,7 +581,7 @@ fn require_executable_func(types: &[DefType], index: u32) -> Result<(), Error> {
         .params
         .iter()
         .chain(func.results.iter())
-        .any(|ty| !(ty.is_num() || ty.is_nullable_funcref()))
+        .any(|ty| !(ty.is_num() || ty.is_funcref()))
     {
         return Err(Error::unsupported("non-integer function"));
     }

@@ -24,8 +24,9 @@
 //! delta, an overflow, a new length above the declared maximum, or a failed
 //! reservation returns `-1` and writes nothing. `table.fill`
 //! writes a funcref range and does not grow the table. The other bulk opcodes
-//! do not run. A nullable funcref parameter and result are allowed. A non-null
-//! funcref signature is rejected. Externref and a second table do not run.
+//! do not run. A nullable or non-null funcref parameter and result are
+//! allowed. A null does not satisfy a non-null parameter. Externref and a
+//! second table do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {

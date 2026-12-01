@@ -96,7 +96,8 @@
 //! `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
 //! Instructions after `return_call_ref` do not run. A nullable funcref
-//! parameter and result are allowed. A non-null funcref signature is rejected.
+//! parameter and result are allowed. A non-null funcref parameter and result
+//! are allowed. A null does not satisfy a non-null parameter.
 //! Externref and a second table stay unsupported.
 //! Spec: SPEC.md §15.
 //!

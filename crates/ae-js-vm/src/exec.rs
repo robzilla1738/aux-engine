@@ -378,6 +378,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("map.proto", &boot.map_proto),
         ("set.proto", &boot.set_proto),
         ("weak.map.proto", &boot.weak_map_proto),
+        ("weak.set.proto", &boot.weak_set_proto),
         (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
     ];
     for (name, root) in pairs {
@@ -676,6 +677,7 @@ pub(crate) struct Interp<'gc> {
     map_proto: Gc<'gc, JsCell>,
     set_proto: Gc<'gc, JsCell>,
     weak_map_proto: Gc<'gc, JsCell>,
+    weak_set_proto: Gc<'gc, JsCell>,
     pub(crate) error_proto: Gc<'gc, JsCell>,
     pub(crate) type_error_proto: Gc<'gc, JsCell>,
     pub(crate) reference_error_proto: Gc<'gc, JsCell>,

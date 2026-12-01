@@ -20,7 +20,7 @@ use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY,
     ITER_SET_VALUE, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION,
     KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_WEAK_BOX,
-    KIND_WEAKMAP, Key, MapEntry, Prop, Slot,
+    KIND_WEAKMAP, KIND_WEAKSET, Key, MapEntry, Prop, Slot,
 };
 use crate::native::{
     self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES, WEAK_SYMBOL_KEYS,
@@ -528,6 +528,7 @@ impl<'gc> Interp<'gc> {
             KIND_MAP => "Map",
             KIND_SET => "Set",
             KIND_WEAKMAP => "WeakMap",
+            KIND_WEAKSET => "WeakSet",
             _ => "Object",
         }
         .to_owned())
@@ -1830,6 +1831,65 @@ impl<'gc> Interp<'gc> {
         let value = self.call_value(callback, Val::undef(), &[key], CallMode::Call)?;
         self.weak_store(map, key_cell, value)?;
         Ok(value)
+    }
+
+    fn require_weak_set(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("WeakSet method called on an incompatible receiver"));
+        };
+        if self.kind(cell)? != KIND_WEAKSET {
+            return Err(self.type_error("WeakSet method called on an incompatible receiver"));
+        }
+        Ok(cell)
+    }
+
+    /// `WeakSet.prototype.add` (ECMA-262 §24.4.3.1).
+    ///
+    /// The ephemeron value is the member. A live member marks only itself, and a
+    /// dead member is swept with its key.
+    pub(crate) fn weak_set_add(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_weak_set(this)?;
+        let member = self.weak_key_cell(value, true)?.ok_or_else(|| {
+            self.type_error("WeakSet value must be an object or an unregistered symbol")
+        })?;
+        let map = self.weak_map_id(cell)?;
+        let held = member.erase();
+        self.scope.ephemeron_set(map, held, held);
+        Ok(this)
+    }
+
+    /// `WeakSet.prototype.has` (ECMA-262 §24.4.3.3).
+    pub(crate) fn weak_set_has(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_weak_set(this)?;
+        let Some(member) = self.weak_key_cell(value, false)? else {
+            return Ok(Val::bool(false));
+        };
+        let map = self.weak_map_id(cell)?;
+        Ok(Val::bool(
+            self.scope.ephemeron_get(map, member.erase()).is_some(),
+        ))
+    }
+
+    /// `WeakSet.prototype.delete` (ECMA-262 §24.4.3.2).
+    pub(crate) fn weak_set_delete(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_weak_set(this)?;
+        let Some(member) = self.weak_key_cell(value, false)? else {
+            return Ok(Val::bool(false));
+        };
+        let map = self.weak_map_id(cell)?;
+        Ok(Val::bool(self.scope.ephemeron_delete(map, member.erase())))
     }
 
     fn map_live_count(&self, cell: Gc<'gc, JsCell>) -> Result<f64, Fail<'gc>> {

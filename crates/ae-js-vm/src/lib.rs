@@ -53,7 +53,7 @@
 //! Values are NaN-boxed. Objects live in the `ae-gc` cage; a slot's compressed
 //! bits are rebuilt from its [`ae_gc::GcField`] after a moving collection.
 //!
-//! Absent from this tier: modules, `async`, generators, `Proxy`, `WeakSet`,
+//! Absent from this tier: modules, `async`, generators, `Proxy`,
 //! typed arrays, `Intl`, `Promise`, `Temporal`, `Date`,
 //! direct `eval` into the caller environment, and an x86-64 or executing JIT.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
@@ -848,6 +848,140 @@ mod tests {
             eval(
                 &mut realm,
                 "let again = new WeakMap(); again.set(key, 4); again.get(key) === 4 && wm.get(key) === 99n && other.get(key) === 5 && wm.get(box).n === 7",
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weak_set_constructor_methods_and_symbols() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §24.4.1–§24.4.3.
+        for source in [
+            "typeof WeakSet === 'function'",
+            "WeakSet.length === 0",
+            "WeakSet.prototype.add.length === 1",
+            "WeakSet.prototype.delete.length === 1",
+            "WeakSet.prototype.has.length === 1",
+            "WeakSet.prototype[Symbol.toStringTag] === 'WeakSet'",
+            "Object.getPrototypeOf(WeakSet.prototype) === Object.prototype",
+            "WeakSet.prototype.constructor === WeakSet",
+            "Object.getPrototypeOf(new WeakSet()) === WeakSet.prototype",
+            "new WeakSet(null).has({}) === false",
+            "new WeakSet(undefined).delete({}) === false",
+            "var empty = new WeakSet(); empty.size === undefined && empty.clear === undefined && empty.forEach === undefined && empty[Symbol.iterator] === undefined",
+            "var a = {}; var b = {}; var ws = new WeakSet(); ws.add(a) === ws && ws.add(a).add(b) === ws && ws.has(a) && ws.has(b) && ws.has({}) === false",
+            "ws.delete(a) === true && ws.delete(a) === false && ws.has(a) === false && ws.has(b)",
+            "var boxed = new String('a'); var strings = new WeakSet(); strings.add(boxed); strings.has(boxed) && strings.has('a') === false && strings.has(new String('a')) === false",
+            "var shared = {}; var left = new WeakSet(); var right = new WeakSet(); var map = new WeakMap(); left.add(shared); right.add(shared); map.set(shared, 1); left.delete(shared); left.has(shared) === false && right.has(shared) && map.get(shared) === 1",
+            "var one = {}; var two = {}; var seeded = new WeakSet([one, one, two]); seeded.has(one) && seeded.has(two)",
+            "var sym = Symbol('a'); var symbols = new WeakSet(); symbols.add(sym); symbols.add(Symbol.iterator); symbols.has(sym) && symbols.has(Symbol('a')) === false && symbols.has(Symbol.iterator) && symbols.delete(sym) === true && symbols.has(sym) === false && symbols.has(Symbol.iterator)",
+            "var held = {}; var plain = new WeakSet(); plain.has(1) === false && plain.has('a') === false && plain.delete(null) === false && plain.delete(undefined) === false && plain.has(Symbol.for('reg')) === false && plain.delete(Symbol.for('reg')) === false && plain.has(held) === false",
+            "class Sub extends WeakSet {} var subKey = {}; var sub = new Sub([subKey]); sub instanceof Sub && sub instanceof WeakSet && sub.has(subKey) && Object.getPrototypeOf(sub) === Sub.prototype",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_eq!(
+            eval(&mut realm, "Object.prototype.toString.call(new WeakSet())")?,
+            "[object WeakSet]"
+        );
+        for source in [
+            "WeakSet()",
+            "new WeakSet([1])",
+            "var ws = new WeakSet(); ws.add(1)",
+            "var ws = new WeakSet(); ws.add(Symbol.for('no'))",
+            "WeakSet.prototype.add.call({}, {})",
+            "WeakSet.prototype.add.call(1, {})",
+            "WeakSet.prototype.has.call(1, 1)",
+            "WeakSet.prototype.delete.call(1, 1)",
+            "WeakSet.prototype.add.call(null, {})",
+            "WeakSet.prototype.has.call(undefined, {})",
+            "WeakSet.prototype.delete.call(new Map(), {})",
+            "WeakSet.prototype.add.call('x', {})",
+        ] {
+            assert_throws(&mut realm, source, "TypeError")?;
+        }
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var closed = false; var src = {}; src[Symbol.iterator] = function() { return { next: function() { return { done: false, value: 1 }; }, return: function() { closed = true; return { done: true }; } }; }; var threw = false; try { new WeakSet(src); } catch (e) { threw = e instanceof TypeError; } threw && closed",
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var closed = false; var src = {}; src[Symbol.iterator] = function() { return { next: function() { return { done: false, value: {} }; }, return: function() { closed = true; return { done: true }; } }; }; class Bad extends WeakSet { add() { throw new TypeError('adder'); } } var threw = false; try { new Bad(src); } catch (e) { threw = e instanceof TypeError; } threw && closed",
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weak_set_collects_dead_values() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var ws = new WeakSet(); var keep = {id: 'keep'}; ws.add(keep);",
+        )?;
+        eval(
+            &mut realm,
+            "for (var i = 0; i < 30; i++) { var dead = {i: i}; ws.add(dead); } dead = null;",
+        )?;
+        let with_dead = realm.live_cell_count();
+        // Bootstrap fills the nursery, so these members are old-space. Minor GC does not sweep them.
+        realm.collect_major()?;
+        let after = realm.live_cell_count();
+        let dropped = with_dead.saturating_sub(after);
+        assert!(
+            dropped >= 30,
+            "dead WeakSet values stayed allocated: {with_dead} -> {after}"
+        );
+        assert_eq!(
+            eval(&mut realm, "ws.has(keep) && keep.id === 'keep'")?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weak_set_snapshot_restores_members_and_separate_sets() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(&mut realm, "let plain = {a: 1}; let n = 41n;")?;
+        let before = realm.snapshot()?;
+        eval(&mut realm, "plain = {a: 2}; n = 1n;")?;
+        realm.restore(&before)?;
+        assert_eq!(eval(&mut realm, "plain.a")?, "1");
+        assert_eq!(eval(&mut realm, "n + 1n")?, "42");
+        assert_eq!(eval(&mut realm, "typeof WeakSet")?, "function");
+        assert_eq!(eval(&mut realm, "new WeakSet().has({})")?, "false");
+
+        eval(
+            &mut realm,
+            "let key = {id: 'k'}; let sym = Symbol('s'); let ws = new WeakSet(); let other = new WeakSet(); ws.add(key); ws.add(sym); ws.add(Symbol.iterator); other.add(key);",
+        )?;
+        let saved = realm.snapshot()?;
+        eval(
+            &mut realm,
+            "ws.delete(key); ws.delete(sym); key = {}; other = new WeakSet();",
+        )?;
+        realm.restore(&saved)?;
+        realm.collect_minor()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "ws.has(key) && key.id === 'k' && other.has(key)"
+            )?,
+            "true"
+        );
+        assert_eq!(eval(&mut realm, "ws.has(sym)")?, "true");
+        assert_eq!(eval(&mut realm, "ws.has(Symbol.iterator)")?, "true");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "let again = new WeakSet(); again.add(key); again.has(key) && ws.has(key) && other.has(key) && ws.has(sym)",
             )?,
             "true"
         );

@@ -15,6 +15,7 @@ use crate::bigint::BigInt;
 use crate::cell::{
     JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FUNCTION,
     KIND_MAP, KIND_NUMBER, KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_WEAKMAP,
+    KIND_WEAKSET,
 };
 use crate::native::SYM_TO_PRIMITIVE;
 use crate::value::{
@@ -819,6 +820,20 @@ impl<'gc> Interp<'gc> {
         let proto = self.weak_map_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_WEAKMAP);
+            cell.proto = token.field(proto);
+            cell.primitive_id = id;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// Empty WeakSet (ECMA-262 §24.4.1.1). The id selects one ephemeron table.
+    pub(crate) fn new_weak_set(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let raw = self.scope.create_ephemeron_map().0;
+        let id = u32::try_from(raw).map_err(|_| host("WeakSet id exhausted"))?;
+        let proto = self.weak_set_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_WEAKSET);
             cell.proto = token.field(proto);
             cell.primitive_id = id;
             cell

@@ -17,7 +17,9 @@
 //! copied. `table.init` and `elem.drop` reject it. `ref.null` writes a null
 //! slot. An element offset `ref.null` stays an unsupported constant expression.
 //! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
-//! non-null funcref global is rejected. An earlier immutable global of the
+//! non-null funcref global is `ref.func` or an earlier immutable non-null
+//! funcref. `ref.null` does not initialize it. A non-null funcref local is
+//! rejected. An earlier immutable global of the
 //! same type can initialize a later global and an element or data offset. A
 //! mutable global cannot.
 //! In a function body, `table.get` and `table.set` move a funcref in the one
@@ -566,9 +568,10 @@ fn parse_globaltype(reader: &mut Reader<'_>) -> Result<GlobalType, Error> {
         Mutability::Var => true,
         Mutability::Const => false,
     };
-    // Instantiation fills every global with `zero_of` before the initializer
-    // runs. A non-null funcref has no null zero, so it stays rejected.
-    if !ty.is_num() && !ty.is_nullable_funcref() {
+    // Numbers and either funcref form. Externref stays rejected. A non-null
+    // funcref is not defaultable. Its import or initializer is written before
+    // the global can be read.
+    if !ty.is_num() && !ty.is_funcref() {
         return Err(Error::unsupported("non-integer global"));
     }
     Ok(GlobalType { mutable, ty })
@@ -1073,7 +1076,7 @@ fn parse_global_init(
             }
             GlobalInit::FuncRef(None)
         }
-        (0xD2, ty) if ty.is_nullable_funcref() => {
+        (0xD2, ty) if ty.is_funcref() => {
             let index = reader.u32()?;
             if to_index(index)? >= module.funcs.len() {
                 return Err(Error::invalid("function index"));

@@ -2786,8 +2786,8 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
     let nonnull = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0B])?]);
     assert!(matches!(
         Module::parse(&nonnull),
-        Err(Error::Unsupported {
-            detail: "non-integer global"
+        Err(Error::Invalid {
+            detail: "function index"
         })
     ));
     let externref = module_bytes(&[section(6, &[1, 0x6f, 0x00, 0xD0, 0x6f, 0x0B])?]);
@@ -2816,6 +2816,204 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
         Module::parse(&missing),
         Err(Error::Invalid {
             detail: "function index"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let nine: &[u8] = &[0x00, 0x41, 0x09, 0x0b];
+    let call_g: &[u8] = &[0x00, 0x23, 0x00, 0x14, 0x00, 0x0b];
+    let call_copy: &[u8] = &[0x00, 0x23, 0x01, 0x14, 0x00, 0x0b];
+    let call_slot: &[u8] = &[0x00, 0x23, 0x02, 0x14, 0x00, 0x0b];
+    let set_nn: &[u8] = &[0x00, 0xD2, 0x01, 0xD4, 0x24, 0x02, 0x23, 0x03, 0x0b];
+    let set_back: &[u8] = &[0x00, 0x23, 0x00, 0x24, 0x02, 0x23, 0x03, 0x0b];
+    let trap_set: &[u8] = &[0x00, 0xD0, 0x70, 0xD4, 0x24, 0x02, 0x0b];
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 0, 0, 0, 0, 0, 1])?,
+        section(
+            6,
+            &[
+                4, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0b, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0b, 0x64,
+                0x70, 0x01, 0xD2, 0x00, 0x0b, 0x7f, 0x00, 0x41, 0x05, 0x0b,
+            ],
+        )?,
+        exports(&[
+            ("g", 3, 0),
+            ("copy", 3, 1),
+            ("slot", 3, 2),
+            ("num", 3, 3),
+            ("call", 0, 2),
+            ("via", 0, 3),
+            ("read", 0, 4),
+            ("set", 0, 5),
+            ("back", 0, 6),
+            ("trap", 0, 7),
+        ])?,
+        code(&[
+            seven, nine, call_g, call_copy, call_slot, set_nn, set_back, trap_set,
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.global("g")?, Value::FuncRef(Some(0)));
+    assert_eq!(instance.global("copy")?, Value::FuncRef(Some(0)));
+    assert_eq!(instance.global("slot")?, Value::FuncRef(Some(0)));
+    assert_eq!(instance.global("num")?, Value::I32(5));
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("via", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("read", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("set", &[])?)?, 5);
+    assert_eq!(instance.global("slot")?, Value::FuncRef(Some(1)));
+    assert_eq!(instance.global("g")?, Value::FuncRef(Some(0)));
+    assert_eq!(instance.global("num")?, Value::I32(5));
+    assert_eq!(only_i32(instance.invoke("read", &[])?)?, 9);
+    expect_trap(instance.invoke("trap", &[]), Trap::NullReference)?;
+    assert_eq!(instance.global("slot")?, Value::FuncRef(Some(1)));
+    assert_eq!(instance.global("num")?, Value::I32(5));
+    assert_eq!(only_i32(instance.invoke("back", &[])?)?, 5);
+    assert_eq!(instance.global("slot")?, Value::FuncRef(Some(0)));
+    assert_eq!(only_i32(instance.invoke("read", &[])?)?, 7);
+    assert_eq!(instance.global("copy")?, Value::FuncRef(Some(0)));
+    assert_eq!(instance.global("num")?, Value::I32(5));
+
+    let null_init = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0xD0, 0x70, 0x0B])?]);
+    assert!(matches!(
+        Module::parse(&null_init),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let numeric_init = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0x41, 0x00, 0x0B])?]);
+    assert!(matches!(
+        Module::parse(&numeric_init),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let from_null = module_bytes(&[section(
+        6,
+        &[
+            2, 0x70, 0x00, 0xD0, 0x70, 0x0B, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0B,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&from_null),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let into_null = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(
+            6,
+            &[
+                2, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0B, 0x70, 0x00, 0x23, 0x00, 0x0B,
+            ],
+        )?,
+    ]);
+    assert!(matches!(
+        Module::parse(&into_null),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let mutable_source = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(
+            6,
+            &[
+                2, 0x64, 0x70, 0x01, 0xD2, 0x00, 0x0B, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0B,
+            ],
+        )?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mutable_source),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let itself = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0B])?]);
+    assert!(matches!(
+        Module::parse(&itself),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let forward = module_bytes(&[section(
+        6,
+        &[
+            2, 0x64, 0x70, 0x00, 0x23, 0x01, 0x0B, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0B,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&forward),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let bare_set = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(6, &[1, 0x64, 0x70, 0x01, 0xD2, 0x00, 0x0B])?,
+        code(&[&[0x00, 0xD2, 0x00, 0x24, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bare_set),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let number_set = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(6, &[1, 0x64, 0x70, 0x01, 0xD2, 0x00, 0x0B])?,
+        code(&[&[0x00, 0x41, 0x00, 0x24, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&number_set),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let local = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x64, 0x70, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&local),
+        Err(Error::Unsupported {
+            detail: "non-integer value"
+        })
+    ));
+
+    let imported = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(2, &[0x01, 0x01, b'e', 0x01, b'g', 0x03, 0x64, 0x70, 0x00])?,
+        func_section(&[0, 0])?,
+        section(6, &[1, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0B])?,
+        exports(&[("call", 0, 1), ("copy", 3, 1)])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x23, 0x01, 0x14, 0x00, 0x0b],
+        ])?,
+    ]);
+    let module = Module::parse(&imported)?;
+    let mut live =
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::FuncRef(Some(0)))])?;
+    assert_eq!(live.global("copy")?, Value::FuncRef(Some(0)));
+    assert_eq!(only_i32(live.invoke("call", &[])?)?, 7);
+    assert!(matches!(
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::FuncRef(None))]),
+        Err(Error::Link {
+            detail: "global import"
+        })
+    ));
+    assert!(matches!(
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::I32(0))]),
+        Err(Error::Link {
+            detail: "global import"
         })
     ));
     Ok(())

@@ -34,8 +34,9 @@
 //! branch value, and a null falls through. Typed `select` may choose a
 //! funcref. Untyped `select` rejects one. A funcref local starts null.
 //! A non-null funcref local is rejected. A nullable funcref global is
-//! `ref.null` or `ref.func`. A non-null funcref global is rejected. A nullable
-//! funcref parameter and result are allowed. A non-null funcref parameter and
+//! `ref.null` or `ref.func`. A non-null funcref global is `ref.func` or an
+//! earlier immutable non-null funcref. `ref.null` does not initialize it.
+//! A nullable funcref parameter and result are allowed. A non-null funcref parameter and
 //! result are allowed. A null does not satisfy a non-null parameter.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
@@ -214,7 +215,15 @@ impl Instance {
             .try_reserve(module.globals.len())
             .map_err(|_| Error::resource("globals"))?;
         for global in &module.globals {
-            globals.push(zero_of(global.ty.ty)?);
+            // A non-null funcref has no default. This null does not fit that
+            // type. The import or initializer overwrites it, and the check
+            // below refuses to publish a value that still does not fit.
+            let value = if global.ty.ty.is_nonnull_funcref() {
+                Value::FuncRef(None)
+            } else {
+                zero_of(global.ty.ty)?
+            };
+            globals.push(value);
         }
         let mut hosts = Vec::new();
         hosts
@@ -282,6 +291,11 @@ impl Instance {
                 .get_mut(index)
                 .ok_or(Error::broken("global initializer"))?;
             *slot = value;
+        }
+        for (global, value) in module.globals.iter().zip(&globals) {
+            if !fits(*value, global.ty.ty) {
+                return Err(Error::broken("global initializer"));
+            }
         }
 
         let mut owned = module.clone();

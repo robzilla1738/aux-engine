@@ -1,14 +1,15 @@
-//! Control-stack validator for the integer instruction subset.
+//! Control-stack validator for the implemented numeric instruction subset.
 //!
 //! Spec: WebAssembly 3.0 §3.2 (Types) and §3.4 (Instructions). After
 //! `unreachable`, the operand stack is polymorphic down to the current
 //! block height. A branch to a loop carries the loop parameters; a branch
-//! to a block, if, or function carries the results.
+//! to a block, if, or function carries the results. f32 and f64 are numeric
+//! types. References, vectors, and the remaining float opcodes are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
 use crate::module::{Func, Global, parse_valtype, to_index};
-use crate::op::{Bin, Cmp, Cvt, MemOp, Op, Un, Width};
+use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{Composite, DefType, FuncType, ValType};
 
 #[derive(Clone, Debug)]
@@ -28,6 +29,8 @@ pub(crate) struct LocalGroup {
 enum Stk {
     I32,
     I64,
+    F32,
+    F64,
     Unknown,
 }
 
@@ -72,7 +75,7 @@ pub(crate) fn compile(
 ) -> Result<Body, Error> {
     let func = func_type(types, type_index)?;
     for ty in func.params.iter().chain(func.results.iter()) {
-        require_int(*ty)?;
+        require_num(*ty)?;
     }
     let mut checker = Checker {
         types,
@@ -121,8 +124,8 @@ fn func_type(types: &[DefType], index: u32) -> Result<&FuncType, Error> {
     }
 }
 
-fn require_int(ty: ValType) -> Result<(), Error> {
-    if ty.is_int() {
+fn require_num(ty: ValType) -> Result<(), Error> {
+    if ty.is_num() {
         Ok(())
     } else {
         Err(Error::unsupported("non-integer value"))
@@ -133,6 +136,8 @@ fn stk_of(ty: ValType) -> Result<Stk, Error> {
     match ty {
         ValType::I32 => Ok(Stk::I32),
         ValType::I64 => Ok(Stk::I64),
+        ValType::F32 => Ok(Stk::F32),
+        ValType::F64 => Ok(Stk::F64),
         _ => Err(Error::unsupported("non-integer value")),
     }
 }
@@ -141,6 +146,8 @@ fn ty_of(stk: Stk) -> Option<ValType> {
     match stk {
         Stk::I32 => Some(ValType::I32),
         Stk::I64 => Some(ValType::I64),
+        Stk::F32 => Some(ValType::F32),
+        Stk::F64 => Some(ValType::F64),
         Stk::Unknown => None,
     }
 }
@@ -155,7 +162,7 @@ impl Checker<'_> {
         for _ in 0..count {
             let group = reader.u32()?;
             let ty = parse_valtype(reader)?;
-            require_int(ty)?;
+            require_num(ty)?;
             total = total
                 .checked_add(group)
                 .ok_or(Error::resource("too many locals"))?;
@@ -311,6 +318,18 @@ impl Checker<'_> {
                     .push(Op::I64Const(u64::from_ne_bytes(value.to_ne_bytes())));
                 Ok(false)
             }
+            0x43 => {
+                let bits = reader.f32_bits()?;
+                self.push_val(ValType::F32)?;
+                self.ops.push(Op::F32Const(bits));
+                Ok(false)
+            }
+            0x44 => {
+                let bits = reader.f64_bits()?;
+                self.push_val(ValType::F64)?;
+                self.ops.push(Op::F64Const(bits));
+                Ok(false)
+            }
             0x45 => self.un(Width::I32, Un::Eqz),
             0x46 => self.cmp(Width::I32, Cmp::Eq),
             0x47 => self.cmp(Width::I32, Cmp::Ne),
@@ -333,6 +352,18 @@ impl Checker<'_> {
             0x58 => self.cmp(Width::I64, Cmp::LeU),
             0x59 => self.cmp(Width::I64, Cmp::GeS),
             0x5A => self.cmp(Width::I64, Cmp::GeU),
+            0x5B => self.fcmp(FloatWidth::F32, FloatCmp::Eq),
+            0x5C => self.fcmp(FloatWidth::F32, FloatCmp::Ne),
+            0x5D => self.fcmp(FloatWidth::F32, FloatCmp::Lt),
+            0x5E => self.fcmp(FloatWidth::F32, FloatCmp::Gt),
+            0x5F => self.fcmp(FloatWidth::F32, FloatCmp::Le),
+            0x60 => self.fcmp(FloatWidth::F32, FloatCmp::Ge),
+            0x61 => self.fcmp(FloatWidth::F64, FloatCmp::Eq),
+            0x62 => self.fcmp(FloatWidth::F64, FloatCmp::Ne),
+            0x63 => self.fcmp(FloatWidth::F64, FloatCmp::Lt),
+            0x64 => self.fcmp(FloatWidth::F64, FloatCmp::Gt),
+            0x65 => self.fcmp(FloatWidth::F64, FloatCmp::Le),
+            0x66 => self.fcmp(FloatWidth::F64, FloatCmp::Ge),
             0x67 => self.un(Width::I32, Un::Clz),
             0x68 => self.un(Width::I32, Un::Ctz),
             0x69 => self.un(Width::I32, Un::Popcnt),
@@ -369,6 +400,14 @@ impl Checker<'_> {
             0x88 => self.bin(Width::I64, Bin::ShrU),
             0x89 => self.bin(Width::I64, Bin::Rotl),
             0x8A => self.bin(Width::I64, Bin::Rotr),
+            0x92 => self.fbin(FloatWidth::F32, FloatBin::Add),
+            0x93 => self.fbin(FloatWidth::F32, FloatBin::Sub),
+            0x94 => self.fbin(FloatWidth::F32, FloatBin::Mul),
+            0x95 => self.fbin(FloatWidth::F32, FloatBin::Div),
+            0xA0 => self.fbin(FloatWidth::F64, FloatBin::Add),
+            0xA1 => self.fbin(FloatWidth::F64, FloatBin::Sub),
+            0xA2 => self.fbin(FloatWidth::F64, FloatBin::Mul),
+            0xA3 => self.fbin(FloatWidth::F64, FloatBin::Div),
             0xA7 => self.cvt(Cvt::WrapI64),
             0xAC => self.cvt(Cvt::ExtendI32S),
             0xAD => self.cvt(Cvt::ExtendI32U),
@@ -389,7 +428,7 @@ impl Checker<'_> {
             let index = u32::try_from(value).map_err(|_| Error::malformed(offset, "block type"))?;
             let func = func_type(self.types, index)?;
             for ty in func.params.iter().chain(func.results.iter()) {
-                require_int(*ty)?;
+                require_num(*ty)?;
             }
             return Ok((func.params.clone(), func.results.clone()));
         }
@@ -397,7 +436,7 @@ impl Checker<'_> {
             return Ok((Vec::new(), Vec::new()));
         }
         let ty = block_value(value).ok_or(Error::malformed(offset, "block type"))?;
-        require_int(ty)?;
+        require_num(ty)?;
         Ok((Vec::new(), vec![ty]))
     }
 
@@ -568,7 +607,7 @@ impl Checker<'_> {
         let params = sig.params.clone();
         let results = sig.results.clone();
         for ty in params.iter().chain(results.iter()) {
-            require_int(*ty)?;
+            require_num(*ty)?;
         }
         self.pop_types(&params)?;
         self.push_types(&results)?;
@@ -599,7 +638,7 @@ impl Checker<'_> {
             return Err(Error::invalid("select type"));
         }
         let ty = parse_valtype(reader)?;
-        require_int(ty)?;
+        require_num(ty)?;
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ty)?;
         self.pop_expect(ty)?;
@@ -808,6 +847,24 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    fn fbin(&mut self, width: FloatWidth, op: FloatBin) -> Result<bool, Error> {
+        let ty = float_ty(width);
+        self.pop_expect(ty)?;
+        self.pop_expect(ty)?;
+        self.push_val(ty)?;
+        self.ops.push(Op::FloatBinary(width, op));
+        Ok(false)
+    }
+
+    fn fcmp(&mut self, width: FloatWidth, op: FloatCmp) -> Result<bool, Error> {
+        let ty = float_ty(width);
+        self.pop_expect(ty)?;
+        self.pop_expect(ty)?;
+        self.push_val(ValType::I32)?;
+        self.ops.push(Op::FloatCompare(width, op));
+        Ok(false)
+    }
+
     fn cvt(&mut self, op: Cvt) -> Result<bool, Error> {
         let (from, to) = match op {
             Cvt::WrapI64 => (ValType::I64, ValType::I32),
@@ -828,6 +885,13 @@ fn width_ty(width: Width) -> ValType {
     match width {
         Width::I32 => ValType::I32,
         Width::I64 => ValType::I64,
+    }
+}
+
+fn float_ty(width: FloatWidth) -> ValType {
+    match width {
+        FloatWidth::F32 => ValType::F32,
+        FloatWidth::F64 => ValType::F64,
     }
 }
 
@@ -925,10 +989,9 @@ fn unsupported_opcode(opcode: u8) -> bool {
             | 0x2B
             | 0x38
             | 0x39
-            | 0x43
-            | 0x44
-            | 0x5B..=0x66
-            | 0x8B..=0xA6
+            | 0x8B..=0x91
+            | 0x96..=0x9F
+            | 0xA4..=0xA6
             | 0xA8..=0xAB
             | 0xAE..=0xBF
             | 0xD0..=0xD6

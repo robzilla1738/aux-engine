@@ -105,9 +105,33 @@ fn i64(value: i64) -> Value {
     Value::I64(u64::from_ne_bytes(value.to_ne_bytes()))
 }
 
+fn push_f32(body: &mut Vec<u8>, value: f32) {
+    body.push(0x43);
+    body.extend(value.to_le_bytes());
+}
+
+fn push_f64(body: &mut Vec<u8>, value: f64) {
+    body.push(0x44);
+    body.extend(value.to_le_bytes());
+}
+
 fn only_i32(values: Vec<Value>) -> Result<u32, Error> {
     match values.as_slice() {
         [Value::I32(bits)] => Ok(*bits),
+        _ => Err(Error::invalid("result")),
+    }
+}
+
+fn only_f32_bits(values: Vec<Value>) -> Result<u32, Error> {
+    match values.as_slice() {
+        [Value::F32(bits)] => Ok(*bits),
+        _ => Err(Error::invalid("result")),
+    }
+}
+
+fn only_f64_bits(values: Vec<Value>) -> Result<u64, Error> {
+    match values.as_slice() {
+        [Value::F64(bits)] => Ok(*bits),
         _ => Err(Error::invalid("result")),
     }
 }
@@ -311,6 +335,74 @@ fn deep_recursion_returns() -> Result<(), Error> {
     )?;
     assert_eq!(only_i32(invoke(&rec, "rec", &[i32(10)])?)?, 1);
     assert_eq!(only_i32(invoke(&rec, "rec", &[i32(10_000)])?)?, 1);
+    Ok(())
+}
+
+#[test]
+fn float_arithmetic_comparisons_and_div_by_zero() -> Result<(), Error> {
+    let mut add = vec![0x00];
+    push_f64(&mut add, 20.5);
+    push_f64(&mut add, 21.5);
+    add.extend([0xA0, 0x0B]);
+    let add = single(&[1, 0x60, 0, 1, 0x7C], "run", &add)?;
+    assert_eq!(only_f64_bits(invoke(&add, "run", &[])?)?, 42.0f64.to_bits());
+
+    let mut scaled = vec![0x00];
+    push_f64(&mut scaled, 20.5);
+    push_f64(&mut scaled, 21.5);
+    scaled.push(0xA0);
+    push_f64(&mut scaled, 2.0);
+    scaled.push(0xA2);
+    push_f64(&mut scaled, 4.0);
+    scaled.extend([0xA1, 0x0B]);
+    let scaled = single(&[1, 0x60, 0, 1, 0x7C], "run", &scaled)?;
+    assert_eq!(
+        only_f64_bits(invoke(&scaled, "run", &[])?)?,
+        80.0f64.to_bits()
+    );
+
+    let mut div = vec![0x00];
+    push_f64(&mut div, 1.0);
+    push_f64(&mut div, 0.0);
+    div.extend([0xA3, 0x0B]);
+    let div = single(&[1, 0x60, 0, 1, 0x7C], "run", &div)?;
+    assert_eq!(
+        only_f64_bits(invoke(&div, "run", &[])?)?,
+        f64::INFINITY.to_bits()
+    );
+
+    let mut eq = vec![0x00];
+    push_f64(&mut eq, f64::NAN);
+    push_f64(&mut eq, f64::NAN);
+    eq.extend([0x61, 0x0B]);
+    let eq = single(&[1, 0x60, 0, 1, 0x7F], "run", &eq)?;
+    assert_eq!(only_i32(invoke(&eq, "run", &[])?)?, 0);
+
+    let mut ne = vec![0x00];
+    push_f64(&mut ne, f64::NAN);
+    push_f64(&mut ne, f64::NAN);
+    ne.extend([0x62, 0x0B]);
+    let ne = single(&[1, 0x60, 0, 1, 0x7F], "run", &ne)?;
+    assert_eq!(only_i32(invoke(&ne, "run", &[])?)?, 1);
+
+    let mut add32 = vec![0x00];
+    push_f32(&mut add32, 1.5);
+    push_f32(&mut add32, 2.5);
+    add32.extend([0x92, 0x0B]);
+    let add32 = single(&[1, 0x60, 0, 1, 0x7D], "run", &add32)?;
+    assert_eq!(
+        only_f32_bits(invoke(&add32, "run", &[])?)?,
+        4.0f32.to_bits()
+    );
+
+    let mut abs = vec![0x00];
+    push_f32(&mut abs, 1.5);
+    abs.extend([0x8B, 0x0B]);
+    let abs = single(&[1, 0x60, 0, 1, 0x7D], "run", &abs)?;
+    assert!(matches!(
+        Module::parse(&abs),
+        Err(Error::Unsupported { .. })
+    ));
     Ok(())
 }
 

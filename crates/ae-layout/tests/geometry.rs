@@ -1200,6 +1200,27 @@ fn absolute_in_relative_table_row_is_unsupported() -> Result<(), String> {
 }
 
 #[test]
+fn absolute_root_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "100px"),
+        ("height", "40px"),
+    ]);
+    let root = element(&root_style, Vec::new());
+    match layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)) {
+        Err(LayoutError::Unsupported { property, value })
+            if property == "position" && value == "absolute" =>
+        {
+            Ok(())
+        }
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
 fn absolute_auto_offsets_are_unsupported() -> Result<(), String> {
     let root_style = styles(&[("display", "block"), ("height", "100px")]);
     let abs_style = styles(&[("position", "absolute"), ("top", "0px"), ("height", "10px")]);

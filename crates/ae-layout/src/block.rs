@@ -93,6 +93,10 @@ pub(crate) fn layout_block(
     if style.display == Display::None {
         return Ok(empty_box());
     }
+    // The root is the initial containing block. Its own absolute insets are not solved.
+    if ctx.role == Role::Root && style.position == Position::Absolute {
+        return Err(LayoutError::unsupported("position", "absolute"));
+    }
     if style.display == Display::Inline {
         return Err(LayoutError::unsupported("display", "inline"));
     }

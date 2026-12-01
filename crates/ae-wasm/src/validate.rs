@@ -247,11 +247,10 @@ pub(crate) fn check_elem_indices(
             let Some(table) = table else {
                 continue;
             };
-            let kind = tables
+            let table_ty = tables
                 .get(to_index(table)?)
-                .map(|table| table.kind)
                 .ok_or(Error::invalid("table index"))?;
-            if kind != segment.kind {
+            if table_ty.kind != segment.kind || (!table_ty.nullable && segment.nullable) {
                 return Err(Error::invalid("type mismatch"));
             }
         }
@@ -1544,13 +1543,24 @@ impl Checker<'_> {
     /// `table.copy`: destination table, then source table. Stack is `n`, `src`, `dest`.
     ///
     /// Spec: WebAssembly 3.0 §3.3.6 (`table.copy`).
-    /// Both tables must exist and have the same element type. A funcref table
-    /// and an externref table are `"type mismatch"` and write nothing. The copy
-    /// may overlap within one table and does not grow either table. Nothing is pushed.
+    /// Both tables must exist. The source reference type must match the
+    /// destination: a non-null table may copy into the nullable table of the
+    /// same heap, and a nullable table does not match a non-null table. A
+    /// funcref table and an externref table are `"type mismatch"` and write
+    /// nothing. The copy may overlap within one table and does not grow either
+    /// table. Nothing is pushed.
     fn table_copy(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let dst = reader.u32()?;
         let src = reader.u32()?;
-        if self.elem_kind(dst)? != self.elem_kind(src)? {
+        let dst_table = self
+            .tables
+            .get(to_index(dst)?)
+            .ok_or(Error::invalid("table index"))?;
+        let src_table = self
+            .tables
+            .get(to_index(src)?)
+            .ok_or(Error::invalid("table index"))?;
+        if dst_table.kind != src_table.kind || (!dst_table.nullable && src_table.nullable) {
             return Err(Error::invalid("type mismatch"));
         }
         self.pop_expect(ValType::I32)?;
@@ -1562,8 +1572,8 @@ impl Checker<'_> {
 
     /// `table.get` of the selected table. Pops an `i32` and pushes its element type.
     ///
-    /// The index must name an existing table. A funcref table pushes a nullable
-    /// funcref. An externref table pushes a nullable externref.
+    /// The index must name an existing table. The result is that table's element
+    /// type: nullable or non-null funcref, or nullable or non-null externref.
     /// A missing table is `"table index"`. A null slot pushes null at run time
     /// and does not trap. The table is not grown.
     fn table_get(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
@@ -1727,8 +1737,8 @@ impl Checker<'_> {
 
     /// `table.grow`: one table index. Pops the `i32` delta, then the element value.
     ///
-    /// The index must name an existing table. The filler matches that table:
-    /// nullable funcref or nullable externref.
+    /// The index must name an existing table. The filler matches that table,
+    /// including nullability. A null does not match a non-null table.
     /// A missing table is `"table index"`. The result is
     /// the old length. A negative delta, an overflow, a new length above the
     /// declared maximum, or a failed reservation returns `-1`.
@@ -1777,12 +1787,17 @@ impl Checker<'_> {
             .ok_or(Error::invalid("table index"))
     }
 
-    /// Nullable reference type stored by table `index`.
+    /// Reference type stored by table `index`, including nullability.
     fn table_val(&self, index: u32) -> Result<ValType, Error> {
-        match self.elem_kind(index)? {
-            ElemKind::Func => Ok(nullable_funcref()),
-            ElemKind::Extern => Ok(externref(true)),
-        }
+        let table = self
+            .tables
+            .get(to_index(index)?)
+            .ok_or(Error::invalid("table index"))?;
+        Ok(match table.kind {
+            ElemKind::Func if table.nullable => nullable_funcref(),
+            ElemKind::Func => nonnull_funcref(),
+            ElemKind::Extern => externref(table.nullable),
+        })
     }
 
     /// `memory.init`: data index, then memory index. Stack is `n`, `src`, `dest`.

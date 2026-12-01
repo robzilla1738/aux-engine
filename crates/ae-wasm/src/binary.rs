@@ -66,6 +66,20 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
+    /// Little-endian IEEE-754 binary32. The bits are not canonicalized.
+    pub(crate) fn f32_bits(&mut self) -> Result<u32, Error> {
+        let bytes = self.take(4)?;
+        let buf = <[u8; 4]>::try_from(bytes).map_err(|_| Error::broken("f32"))?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    /// Little-endian IEEE-754 binary64. The bits are not canonicalized.
+    pub(crate) fn f64_bits(&mut self) -> Result<u64, Error> {
+        let bytes = self.take(8)?;
+        let buf = <[u8; 8]>::try_from(bytes).map_err(|_| Error::broken("f64"))?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
     pub(crate) fn split(&mut self, len: usize) -> Result<Reader<'a>, Error> {
         let start = self.abs();
         let bytes = self.take(len)?;

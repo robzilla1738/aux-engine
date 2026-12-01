@@ -56,6 +56,8 @@ pub(crate) enum GlobalInit {
     Import,
     I32(u32),
     I64(u64),
+    F32(u32),
+    F64(u64),
     /// Immutable imported global, copied at instantiation.
     GlobalGet(u32),
 }
@@ -433,7 +435,7 @@ fn parse_globaltype(reader: &mut Reader<'_>) -> Result<GlobalType, Error> {
         Mutability::Var => true,
         Mutability::Const => false,
     };
-    if !ty.is_int() {
+    if !ty.is_num() {
         return Err(Error::unsupported("non-integer global"));
     }
     Ok(GlobalType { mutable, ty })
@@ -450,7 +452,7 @@ fn require_executable_func(types: &[DefType], index: u32) -> Result<(), Error> {
         .params
         .iter()
         .chain(func.results.iter())
-        .any(|ty| !ty.is_int())
+        .any(|ty| !ty.is_num())
     {
         return Err(Error::unsupported("non-integer function"));
     }
@@ -565,6 +567,8 @@ fn parse_global_init(
             let value = reader.s64()?;
             GlobalInit::I64(u64::from_ne_bytes(value.to_ne_bytes()))
         }
+        (0x43, ValType::F32) => GlobalInit::F32(reader.f32_bits()?),
+        (0x44, ValType::F64) => GlobalInit::F64(reader.f64_bits()?),
         (0x23, _) => {
             let index = reader.u32()?;
             let global = module

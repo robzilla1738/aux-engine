@@ -1,7 +1,8 @@
-//! Integer opcodes this interpreter executes.
+//! Numeric opcodes this interpreter executes.
 //!
 //! Spec: WebAssembly 3.0 §5.4 (Binary Format — Instructions), limited to i32
-//! and i64 numeric instructions, structured control, calls, and linear memory.
+//! and i64 numeric instructions, f32/f64 constants, add/sub/mul/div, and
+//! comparisons, plus structured control, calls, and linear memory.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -48,6 +49,30 @@ pub(crate) enum Cmp {
     LeU,
     GeS,
     GeU,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloatWidth {
+    F32,
+    F64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloatBin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloatCmp {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,8 +197,12 @@ pub(crate) enum Op {
     MemoryGrow(u32),
     I32Const(u32),
     I64Const(u64),
+    F32Const(u32),
+    F64Const(u64),
     Unary(Width, Un),
     Binary(Width, Bin),
     Compare(Width, Cmp),
+    FloatBinary(FloatWidth, FloatBin),
+    FloatCompare(FloatWidth, FloatCmp),
     Convert(Cvt),
 }

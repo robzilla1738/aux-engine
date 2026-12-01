@@ -48,8 +48,8 @@ pub(crate) enum ValType {
 }
 
 impl ValType {
-    pub(crate) const fn is_int(self) -> bool {
-        matches!(self, Self::I32 | Self::I64)
+    pub(crate) const fn is_num(self) -> bool {
+        matches!(self, Self::I32 | Self::I64 | Self::F32 | Self::F64)
     }
 }
 

@@ -329,7 +329,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium confidence (WebRTC + WebGPU + hardware video surface integration).
 
 ### N16 — M9 Complete WebAssembly + Unified GC + JS↔Wasm Cross-Inlining
-- **State**: `verified` (checkpoint merged from `lane/n16-wasm` @ `952e4b3`. Integer interpreter runs arithmetic, control flow, calls, memory load/store, and host imports. GC structs allocate through `ae-gc`. A 10000-frame countdown returns. The baseline compiler, floats, GC opcodes, SIMD, threads, and the spec suite were not built. No WPT pass rate.)
+- **State**: `verified` (checkpoints merged from `lane/n16-wasm` @ `952e4b3` and `lane/n16-floats` @ `5cd921e`. Integer arithmetic, control flow, calls, memory load/store, host imports, and f32/f64 const, add, sub, mul, div, and comparisons run. Division by zero yields an infinity. GC structs allocate through `ae-gc`. A 10000-frame countdown returns. Float abs, sqrt, min, max, conversions, float load/store, the baseline compiler, GC opcodes, SIMD, threads, and the spec suite were not built. No WPT pass rate.)
 - **Requirements covered**: §15 (`ae-wasm`: IPInt interpreter, baseline, `ae-codegen` peak tier with JS↔Wasm & Wasm↔DOM cross-inlining, Wasm GC on `ae-gc`, SIMD/relaxed SIMD, threads, exceptions, tail calls, memory64, JSPI, Component Model)
 - **Implementation prerequisites**: `N07` (`ae-gc`), `N13` (`ae-codegen`)
 - **Scope**: `crates/ae-wasm`.

@@ -1,27 +1,32 @@
-//! Integer interpreter.
+//! Numeric interpreter.
 //!
 //! Spec: WebAssembly 3.0 §4.4 (Execution). Operand and control stacks are
-//! per call. `memory.grow` failure pushes -1. Signed division of `MIN` by
-//! -1 traps; the corresponding remainder is 0. Addresses wrap modulo 2^32
-//! and then the access must fall inside the memory.
+//! per call. `memory.grow` failure pushes -1. Signed integer division of
+//! `MIN` by -1 traps; the corresponding remainder is 0. Floating-point
+//! division by zero yields an IEEE infinity and does not trap. Addresses
+//! wrap modulo 2^32 and then the access must fall inside the memory.
 
 use std::fmt;
 
 use crate::error::{Error, Trap};
 use crate::module::{ExportKind, FuncKind, GlobalInit, ImportKind, Module, to_index};
-use crate::op::{Bin, Cmp, Cvt, MemOp, Op, Un, Width};
+use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{FuncType, MAX_I32_PAGES, MemType, ValType};
 use crate::validate::{Body, LocalGroup};
 
 const PAGE: u64 = 65_536;
 
-/// Runtime integer value.
+/// Runtime numeric value. Floats are IEEE-754 bit patterns, not canonicalized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     /// i32 bit pattern.
     I32(u32),
     /// i64 bit pattern.
     I64(u64),
+    /// f32 bit pattern.
+    F32(u32),
+    /// f64 bit pattern.
+    F64(u64),
 }
 
 /// Host function invoked for one imported function. It cannot re-enter the instance.
@@ -184,6 +189,8 @@ impl Instance {
             let value = match global.init {
                 GlobalInit::I32(bits) => Value::I32(bits),
                 GlobalInit::I64(bits) => Value::I64(bits),
+                GlobalInit::F32(bits) => Value::F32(bits),
+                GlobalInit::F64(bits) => Value::F64(bits),
                 GlobalInit::GlobalGet(src) => *globals
                     .get(to_index(src)?)
                     .ok_or(Error::broken("global initializer"))?,
@@ -543,6 +550,8 @@ impl Instance {
             }
             Op::I32Const(bits) => stack.push(Value::I32(bits)),
             Op::I64Const(bits) => stack.push(Value::I64(bits)),
+            Op::F32Const(bits) => stack.push(Value::F32(bits)),
+            Op::F64Const(bits) => stack.push(Value::F64(bits)),
             Op::Unary(width, op) => {
                 let value = pop(stack)?;
                 stack.push(unary(width, op, value)?);
@@ -556,6 +565,16 @@ impl Instance {
                 let right = pop(stack)?;
                 let left = pop(stack)?;
                 stack.push(Value::I32(compare(width, op, left, right)?));
+            }
+            Op::FloatBinary(width, op) => {
+                let right = pop(stack)?;
+                let left = pop(stack)?;
+                stack.push(float_binary(width, op, left, right)?);
+            }
+            Op::FloatCompare(width, op) => {
+                let right = pop(stack)?;
+                let left = pop(stack)?;
+                stack.push(Value::I32(float_compare(width, op, left, right)?));
             }
             Op::Convert(op) => {
                 let value = pop(stack)?;
@@ -622,6 +641,7 @@ impl Instance {
             let bits = match value {
                 Value::I32(bits) => u64::from(bits),
                 Value::I64(bits) => bits,
+                Value::F32(_) | Value::F64(_) => return Err(Error::broken("store")),
             };
             let raw = bits.to_le_bytes();
             let src = raw.get(..size).ok_or(Error::broken("store"))?;
@@ -650,7 +670,10 @@ impl Instance {
 fn fits(value: Value, ty: ValType) -> bool {
     matches!(
         (value, ty),
-        (Value::I32(_), ValType::I32) | (Value::I64(_), ValType::I64)
+        (Value::I32(_), ValType::I32)
+            | (Value::I64(_), ValType::I64)
+            | (Value::F32(_), ValType::F32)
+            | (Value::F64(_), ValType::F64)
     )
 }
 
@@ -658,6 +681,8 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
     match ty {
         ValType::I32 => Ok(Value::I32(0)),
         ValType::I64 => Ok(Value::I64(0)),
+        ValType::F32 => Ok(Value::F32(0)),
+        ValType::F64 => Ok(Value::F64(0)),
         _ => Err(Error::broken("value type")),
     }
 }
@@ -827,7 +852,7 @@ fn pop(stack: &mut Vec<Value>) -> Result<Value, Error> {
 fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
     match pop(stack)? {
         Value::I32(bits) => Ok(bits),
-        Value::I64(_) => Err(Error::broken("i32 operand")),
+        Value::I64(_) | Value::F32(_) | Value::F64(_) => Err(Error::broken("i32 operand")),
     }
 }
 
@@ -1067,6 +1092,84 @@ fn shr_s64(left: u64, shift: u32) -> u64 {
     u64::from_ne_bytes(signed.wrapping_shr(shift).to_ne_bytes())
 }
 
+/// Spec: WebAssembly 3.0 §4.3 (`fadd`, `fsub`, `fmul`, `fdiv`).
+/// Division by zero is an IEEE infinity, not a trap. NaN payloads are
+/// whatever the Rust operator returns.
+fn float_binary(
+    width: FloatWidth,
+    op: FloatBin,
+    left: Value,
+    right: Value,
+) -> Result<Value, Error> {
+    match (width, left, right) {
+        (FloatWidth::F32, Value::F32(lhs), Value::F32(rhs)) => Ok(Value::F32(
+            bin_f32(op, f32::from_bits(lhs), f32::from_bits(rhs)).to_bits(),
+        )),
+        (FloatWidth::F64, Value::F64(lhs), Value::F64(rhs)) => Ok(Value::F64(
+            bin_f64(op, f64::from_bits(lhs), f64::from_bits(rhs)).to_bits(),
+        )),
+        _ => Err(Error::broken("float binary")),
+    }
+}
+
+fn bin_f32(op: FloatBin, left: f32, right: f32) -> f32 {
+    match op {
+        FloatBin::Add => left + right,
+        FloatBin::Sub => left - right,
+        FloatBin::Mul => left * right,
+        FloatBin::Div => left / right,
+    }
+}
+
+fn bin_f64(op: FloatBin, left: f64, right: f64) -> f64 {
+    match op {
+        FloatBin::Add => left + right,
+        FloatBin::Sub => left - right,
+        FloatBin::Mul => left * right,
+        FloatBin::Div => left / right,
+    }
+}
+
+/// Spec: WebAssembly 3.0 §4.3 (`feq`, `fne`, `flt`, `fgt`, `fle`, `fge`).
+/// Equality is false when either operand is NaN; inequality is true.
+/// `-0` compares equal to `+0`.
+fn float_compare(width: FloatWidth, op: FloatCmp, left: Value, right: Value) -> Result<u32, Error> {
+    let cond = match (width, left, right) {
+        (FloatWidth::F32, Value::F32(lhs), Value::F32(rhs)) => {
+            cmp_f32(op, f32::from_bits(lhs), f32::from_bits(rhs))
+        }
+        (FloatWidth::F64, Value::F64(lhs), Value::F64(rhs)) => {
+            cmp_f64(op, f64::from_bits(lhs), f64::from_bits(rhs))
+        }
+        _ => return Err(Error::broken("float compare")),
+    };
+    Ok(u32::from(cond))
+}
+
+#[allow(clippy::float_cmp)]
+fn cmp_f32(op: FloatCmp, left: f32, right: f32) -> bool {
+    match op {
+        FloatCmp::Eq => left == right,
+        FloatCmp::Ne => left != right,
+        FloatCmp::Lt => left < right,
+        FloatCmp::Gt => left > right,
+        FloatCmp::Le => left <= right,
+        FloatCmp::Ge => left >= right,
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn cmp_f64(op: FloatCmp, left: f64, right: f64) -> bool {
+    match op {
+        FloatCmp::Eq => left == right,
+        FloatCmp::Ne => left != right,
+        FloatCmp::Lt => left < right,
+        FloatCmp::Gt => left > right,
+        FloatCmp::Le => left <= right,
+        FloatCmp::Ge => left >= right,
+    }
+}
+
 fn compare(width: Width, op: Cmp, left: Value, right: Value) -> Result<u32, Error> {
     let cond = match (width, left, right) {
         (Width::I32, Value::I32(lhs), Value::I32(rhs)) => cmp_u32(op, lhs, rhs),
@@ -1155,13 +1258,13 @@ fn convert(op: Cvt, value: Value) -> Result<Value, Error> {
 fn i32_bits(value: Value) -> Result<u32, Error> {
     match value {
         Value::I32(bits) => Ok(bits),
-        Value::I64(_) => Err(Error::broken("convert")),
+        Value::I64(_) | Value::F32(_) | Value::F64(_) => Err(Error::broken("convert")),
     }
 }
 
 fn i64_bits(value: Value) -> Result<u64, Error> {
     match value {
         Value::I64(bits) => Ok(bits),
-        Value::I32(_) => Err(Error::broken("convert")),
+        Value::I32(_) | Value::F32(_) | Value::F64(_) => Err(Error::broken("convert")),
     }
 }

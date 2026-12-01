@@ -40,11 +40,12 @@
     clippy::range_plus_one
 )]
 
-//! Integer WebAssembly interpreter and Wasm GC struct allocator.
+//! Numeric WebAssembly interpreter and Wasm GC struct allocator.
 //!
 //! Spec: WebAssembly 3.0 §5 (binary format), §3 (validation), and §4
 //! (execution) for types, imports, functions, memories, globals, exports,
-//! and integer code. Spec: SPEC.md §15.
+//! integer code, and f32/f64 constants, add/sub/mul/div, and comparisons.
+//! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.
 //! Array values, GC opcodes, and machine code are outside this slice.

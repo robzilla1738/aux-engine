@@ -60,6 +60,8 @@ pub(crate) enum Catch {
     Ref { tag: u32, label: u32 },
     /// `catch_all`. The label receives no values.
     All { label: u32 },
+    /// `catch_all_ref`. The label receives one exnref and no payload values.
+    AllRef { label: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -890,7 +892,8 @@ impl Checker<'_> {
     /// Label 0 is this block. A `catch` label's types must equal the tag's
     /// parameters. A `catch_ref` label's types must equal those parameters
     /// plus one non-null exnref. A `catch_all` label's types must be empty.
-    /// `catch_all_ref` (`0x03`) stays unsupported.
+    /// A `catch_all_ref` label's types must be one non-null exnref.
+    /// `throw_ref` stays unsupported.
     fn try_table(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let (params, results) = self.block_type(reader)?;
         self.push_block(Kind::Try, params, results)?;
@@ -928,7 +931,13 @@ impl Checker<'_> {
                     }
                     self.catches.push(Catch::All { label });
                 }
-                0x03 => return Err(Error::unsupported("catch")),
+                0x03 => {
+                    let label = reader.u32()?;
+                    if self.label_types(label)?.as_slice() != [nonnull_exnref()] {
+                        return Err(Error::invalid("catch type"));
+                    }
+                    self.catches.push(Catch::AllRef { label });
+                }
                 _ => return Err(Error::malformed(offset, "catch")),
             }
         }

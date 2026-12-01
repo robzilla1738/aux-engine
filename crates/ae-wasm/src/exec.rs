@@ -391,7 +391,7 @@ impl Instance {
         Ok(self.table.as_slice())
     }
 
-    /// Tag and payload of one `catch_ref` exception.
+    /// Tag and payload of one `catch_ref` or `catch_all_ref` exception.
     ///
     /// The index is this instance's allocation order. A `catch` or `catch_all`
     /// does not allocate an exception. `throw_ref` stays unsupported.
@@ -719,6 +719,11 @@ impl Instance {
                         jump(depth, stack, ctrls, pc)?;
                     }
                     Some(Caught::All(depth)) => jump(depth, stack, ctrls, pc)?,
+                    Some(Caught::AllRef(depth)) => {
+                        let exn = self.store_exception(index, &args)?;
+                        stack.push(Value::ExnRef(Some(exn)));
+                        jump(depth, stack, ctrls, pc)?;
+                    }
                     None => return Err(Trap::UncaughtException.into()),
                 }
             }
@@ -1010,8 +1015,9 @@ impl Instance {
     ///
     /// Inner frames are searched first. Within one `try_table`, source order
     /// wins. A `catch_all` matches every tag and passes no values. A
-    /// `catch_ref` passes the parameters and one exnref. The stored label is
-    /// relative to that `try_table`.
+    /// `catch_ref` passes the parameters and one exnref. A `catch_all_ref`
+    /// matches every tag and passes one exnref. The stored label is relative
+    /// to that `try_table`.
     fn catch_depth(&self, func: usize, tag: u32, ctrls: &[Frame]) -> Result<Option<Caught>, Error> {
         let body = self.body(func)?;
         for (offset, frame) in ctrls.iter().rev().enumerate() {
@@ -1032,6 +1038,9 @@ impl Instance {
                     }
                     Catch::All { label } => {
                         return Ok(Some(Caught::All(handler_depth(offset, label)?)));
+                    }
+                    Catch::AllRef { label } => {
+                        return Ok(Some(Caught::AllRef(handler_depth(offset, label)?)));
                     }
                     Catch::Tag { .. } | Catch::Ref { .. } => {}
                 }
@@ -1797,6 +1806,8 @@ enum Caught {
     Ref(u32),
     /// `catch_all`. The depth's label receives nothing.
     All(u32),
+    /// `catch_all_ref`. The depth's label receives one exnref.
+    AllRef(u32),
 }
 
 fn handler_depth(offset: usize, label: u32) -> Result<u32, Error> {

@@ -1056,6 +1056,150 @@ fn fixed_and_sticky_position_are_unsupported() -> Result<(), String> {
 }
 
 #[test]
+fn absolute_in_relative_inline_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let inline_style = styles(&[("position", "relative")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let inline = element(
+        &inline_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(inline)]);
+    match layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)) {
+        Err(LayoutError::Unsupported { property, value })
+            if property == "position" && value == "absolute" =>
+        {
+            Ok(())
+        }
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
+fn absolute_in_relative_flex_item_uses_the_item() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "flex-start"),
+        ("padding-top", "8px"),
+        ("padding-left", "15px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "inline"),
+        ("position", "relative"),
+        ("width", "80px"),
+        ("height", "40px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "20px"),
+        ("width", "30px"),
+        ("height", "15px"),
+    ]);
+    let item = element(
+        &item_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(item)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let item = find_box(&tree.fragment_tree.root, 80.0, 40.0)?;
+    near("item x", item.rect.x, 15.0)?;
+    near("item y", item.rect.y, 8.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 30.0, 15.0)?;
+    near("abs x", abs.rect.x, 35.0)?;
+    near("abs y", abs.rect.y, 18.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_in_relative_table_cell_uses_the_cell() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "200px"),
+        ("border-spacing", "10px"),
+    ]);
+    let row = styles(&[("display", "table-row")]);
+    let cell = styles(&[
+        ("display", "inline"),
+        ("position", "relative"),
+        ("width", "80px"),
+        ("height", "40px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "20px"),
+        ("width", "30px"),
+        ("height", "15px"),
+    ]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![Node::Element(element(
+                &cell,
+                vec![Node::Element(element(&abs_style, Vec::new()))],
+            ))],
+        ))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 30.0, 15.0)?;
+    near("abs x", abs.rect.x, 30.0)?;
+    near("abs y", abs.rect.y, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_in_relative_table_row_is_unsupported() -> Result<(), String> {
+    let table = styles(&[
+        ("display", "table"),
+        ("table-layout", "fixed"),
+        ("width", "100px"),
+        ("border-spacing", "0px"),
+    ]);
+    let row = styles(&[("display", "table-row"), ("position", "relative")]);
+    let cell = styles(&[
+        ("display", "table-cell"),
+        ("width", "40px"),
+        ("height", "20px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "10px"),
+        ("height", "10px"),
+    ]);
+    let root = element(
+        &table,
+        vec![Node::Element(element(
+            &row,
+            vec![
+                Node::Element(element(&cell, Vec::new())),
+                Node::Element(element(&abs_style, Vec::new())),
+            ],
+        ))],
+    );
+    match layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)) {
+        Err(LayoutError::Unsupported { property, value })
+            if property == "position" && value == "absolute" =>
+        {
+            Ok(())
+        }
+        other => Err(format!("{other:?}")),
+    }
+}
+
+#[test]
 fn absolute_auto_offsets_are_unsupported() -> Result<(), String> {
     let root_style = styles(&[("display", "block"), ("height", "100px")]);
     let abs_style = styles(&[("position", "absolute"), ("top", "0px"), ("height", "10px")]);

@@ -953,7 +953,7 @@ fn place_absolutes(
     };
     for (index, child) in element.children.iter().enumerate() {
         walk.path.push(index);
-        place_abs_descendant(child, &inherited, &mut walk)?;
+        place_abs_descendant(child, &inherited, style.display, &mut walk)?;
         walk.path.pop();
     }
     Ok(())
@@ -971,6 +971,7 @@ struct AbsWalk<'a> {
 fn place_abs_descendant(
     node: &Node<'_>,
     inherited: &Inherited,
+    parent_display: Display,
     walk: &mut AbsWalk<'_>,
 ) -> Result<(), LayoutError> {
     let Node::Element(element) = node else {
@@ -992,15 +993,90 @@ fn place_abs_descendant(
         return Ok(());
     }
     if used.position != Position::Static {
+        // This box already ran `place_absolutes` inside `layout_block`.
+        // An inline or table-row containing block (CSS 2.2 §10.1.4) did not.
+        let next = inherited.child(&used);
+        if !laid_out_as_box(parent_display, &used)
+            && contains_unplaced_absolute(element, &next, used.display)?
+        {
+            return Err(LayoutError::unsupported("position", "absolute"));
+        }
         return Ok(());
     }
     let next = inherited.child(&used);
     for (index, child) in element.children.iter().enumerate() {
         walk.path.push(index);
-        place_abs_descendant(child, &next, walk)?;
+        place_abs_descendant(child, &next, used.display, walk)?;
         walk.path.pop();
     }
     Ok(())
+}
+
+/// True when layout built this child with `layout_block`.
+///
+/// Flex and grid items, and table cells, are principal boxes even if `display`
+/// is inline. A table row is not, and neither is an inline box.
+fn laid_out_as_box(parent: Display, used: &UsedStyle) -> bool {
+    if used.float_side.is_some() {
+        return true;
+    }
+    match parent {
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => true,
+        Display::Table
+        | Display::InlineTable
+        | Display::TableRow
+        | Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup => table_lays_out_cell(used.display),
+        Display::None
+        | Display::Block
+        | Display::Inline
+        | Display::InlineBlock
+        | Display::FlowRoot
+        | Display::TableCell
+        | Display::TableCaption
+        | Display::TableColumn
+        | Display::TableColumnGroup => is_block_level(used.display),
+    }
+}
+
+fn table_lays_out_cell(display: Display) -> bool {
+    !matches!(
+        display,
+        Display::TableCaption
+            | Display::TableColumn
+            | Display::TableColumnGroup
+            | Display::TableRow
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+    )
+}
+
+fn contains_unplaced_absolute(
+    element: &ElementNode<'_>,
+    inherited: &Inherited,
+    display: Display,
+) -> Result<bool, LayoutError> {
+    for child in &element.children {
+        let Node::Element(child) = child else {
+            continue;
+        };
+        let used = resolve(child.style, inherited)?;
+        if used.display == Display::None {
+            continue;
+        }
+        if used.position == Position::Absolute {
+            return Ok(true);
+        }
+        if laid_out_as_box(display, &used) && used.position != Position::Static {
+            continue;
+        }
+        if contains_unplaced_absolute(child, &inherited.child(&used), used.display)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn prepend_path(containers: &mut [LaidQueryContainer], path: &[usize]) {

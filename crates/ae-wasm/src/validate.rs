@@ -4,9 +4,9 @@
 //! `unreachable`, the operand stack is polymorphic down to the current
 //! block height. A branch to a loop carries the loop parameters; a branch
 //! to a block, if, or function carries the results. f32 and f64 are numeric
-//! types. Non-trapping conversions, reinterpret, and non-saturating
-//! truncating float-to-int conversions are checked here. Saturating trunc,
-//! references, and vectors are unsupported.
+//! types. Non-trapping conversions, reinterpret, non-saturating truncating
+//! float-to-int conversions, and saturating truncations are checked here.
+//! References and vectors are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -460,6 +460,7 @@ impl Checker<'_> {
             0xC2 => self.cvt(Cvt::I64Extend8S),
             0xC3 => self.cvt(Cvt::I64Extend16S),
             0xC4 => self.cvt(Cvt::I64Extend32S),
+            0xFC => self.trunc_sat(reader),
             byte if unsupported_opcode(byte) => Err(Error::unsupported("instruction")),
             _ => Err(Error::malformed(offset, "opcode")),
         }
@@ -916,15 +917,41 @@ impl Checker<'_> {
             Cvt::F64PromoteF32 => (ValType::F32, ValType::F64),
             Cvt::I32ReinterpretF32 => (ValType::F32, ValType::I32),
             Cvt::I64ReinterpretF64 => (ValType::F64, ValType::I64),
-            Cvt::I32TruncF32S | Cvt::I32TruncF32U => (ValType::F32, ValType::I32),
-            Cvt::I32TruncF64S | Cvt::I32TruncF64U => (ValType::F64, ValType::I32),
-            Cvt::I64TruncF32S | Cvt::I64TruncF32U => (ValType::F32, ValType::I64),
-            Cvt::I64TruncF64S | Cvt::I64TruncF64U => (ValType::F64, ValType::I64),
+            Cvt::I32TruncF32S | Cvt::I32TruncF32U | Cvt::I32TruncSatF32S | Cvt::I32TruncSatF32U => {
+                (ValType::F32, ValType::I32)
+            }
+            Cvt::I32TruncF64S | Cvt::I32TruncF64U | Cvt::I32TruncSatF64S | Cvt::I32TruncSatF64U => {
+                (ValType::F64, ValType::I32)
+            }
+            Cvt::I64TruncF32S | Cvt::I64TruncF32U | Cvt::I64TruncSatF32S | Cvt::I64TruncSatF32U => {
+                (ValType::F32, ValType::I64)
+            }
+            Cvt::I64TruncF64S | Cvt::I64TruncF64U | Cvt::I64TruncSatF64S | Cvt::I64TruncSatF64U => {
+                (ValType::F64, ValType::I64)
+            }
         };
         self.pop_expect(from)?;
         self.push_val(to)?;
         self.ops.push(Op::Convert(op));
         Ok(false)
+    }
+
+    /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`).
+    /// Any other immediate, including bulk memory, stays unsupported. A missing
+    /// immediate is malformed.
+    fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let op = match reader.u32()? {
+            0x00 => Cvt::I32TruncSatF32S,
+            0x01 => Cvt::I32TruncSatF32U,
+            0x02 => Cvt::I32TruncSatF64S,
+            0x03 => Cvt::I32TruncSatF64U,
+            0x04 => Cvt::I64TruncSatF32S,
+            0x05 => Cvt::I64TruncSatF32U,
+            0x06 => Cvt::I64TruncSatF64S,
+            0x07 => Cvt::I64TruncSatF64U,
+            _ => return Err(Error::unsupported("instruction")),
+        };
+        self.cvt(op)
     }
 }
 
@@ -1064,7 +1091,6 @@ fn unsupported_opcode(opcode: u8) -> bool {
             | 0x26
             | 0xD0..=0xD6
             | 0xFB
-            | 0xFC
             | 0xFD
     )
 }

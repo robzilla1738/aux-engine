@@ -3,9 +3,9 @@
 //! Spec: WebAssembly 3.0 §5.4 (Binary Format — Instructions), limited to i32
 //! and i64 numeric instructions and f32/f64 constants, arithmetic, comparisons,
 //! unary operators, min, max, copysign, non-trapping conversions, reinterpret,
-//! and non-saturating truncating float-to-int conversions, plus structured
-//! control, calls, and integer and f32/f64 linear memory. Saturating trunc
-//! is not included.
+//! non-saturating truncating float-to-int conversions, and saturating
+//! truncations, plus structured control, calls, and integer and f32/f64
+//! linear memory.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -120,6 +120,14 @@ pub(crate) enum Cvt {
     I64TruncF32U,
     I64TruncF64S,
     I64TruncF64U,
+    I32TruncSatF32S,
+    I32TruncSatF32U,
+    I32TruncSatF64S,
+    I32TruncSatF64U,
+    I64TruncSatF32S,
+    I64TruncSatF32U,
+    I64TruncSatF64S,
+    I64TruncSatF64U,
     I32ReinterpretF32,
     I64ReinterpretF64,
     F32ReinterpretI32,

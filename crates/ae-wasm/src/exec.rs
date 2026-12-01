@@ -10,7 +10,7 @@
 //! canonicalize NaN. Non-trapping conversions and reinterpret are implemented.
 //! Reinterpret copies bits and does not canonicalize a NaN. Non-saturating
 //! truncating float-to-int conversions trap when the truncated value is NaN,
-//! infinite, or out of range.
+//! infinite, or out of range. Saturating truncations do not trap.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -1315,12 +1315,13 @@ fn cmp_u64(op: Cmp, left: u64, right: u64) -> bool {
     }
 }
 
-/// Spec: WebAssembly 3.0 §4.3 (`convert`, `demote`, `promote`, `reinterpret`)
-/// and numeric `trunc_s` / `trunc_u`.
+/// Spec: WebAssembly 3.0 §4.3 (`convert`, `demote`, `promote`, `reinterpret`),
+/// numeric `trunc_s` / `trunc_u`, and `trunc_sat_s` / `trunc_sat_u`.
 /// Integer-to-float conversion is a Rust `as` cast (IEEE roundTiesToEven) and
 /// does not trap. Unsigned conversions read the bits as `u32` or `u64`.
 /// Reinterpret copies IEEE-754 bits with `from_bits` and `to_bits` and does
-/// not canonicalize a NaN. `trunc_s` and `trunc_u` are partial.
+/// not canonicalize a NaN. `trunc_s` and `trunc_u` are partial. `trunc_sat_s`
+/// and `trunc_sat_u` use a saturating `as` cast and do not trap.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_lossless,
@@ -1415,6 +1416,14 @@ fn convert(op: Cvt, value: Value) -> Result<Value, Error> {
         Cvt::I64TruncF64U => Ok(Value::I64(trunc_i64_u(finite_trunc_f64(f64_bits(
             value,
         )?)?)?)),
+        Cvt::I32TruncSatF32S => Ok(Value::I32(sat_f32_i32_s(f32_bits(value)?))),
+        Cvt::I32TruncSatF32U => Ok(Value::I32(sat_f32_i32_u(f32_bits(value)?))),
+        Cvt::I32TruncSatF64S => Ok(Value::I32(sat_f64_i32_s(f64_bits(value)?))),
+        Cvt::I32TruncSatF64U => Ok(Value::I32(sat_f64_i32_u(f64_bits(value)?))),
+        Cvt::I64TruncSatF32S => Ok(Value::I64(sat_f32_i64_s(f32_bits(value)?))),
+        Cvt::I64TruncSatF32U => Ok(Value::I64(sat_f32_i64_u(f32_bits(value)?))),
+        Cvt::I64TruncSatF64S => Ok(Value::I64(sat_f64_i64_s(f64_bits(value)?))),
+        Cvt::I64TruncSatF64U => Ok(Value::I64(sat_f64_i64_u(f64_bits(value)?))),
         Cvt::I32ReinterpretF32 => Ok(Value::I32(f32::from_bits(f32_bits(value)?).to_bits())),
         Cvt::I64ReinterpretF64 => Ok(Value::I64(f64::from_bits(f64_bits(value)?).to_bits())),
         Cvt::F32ReinterpretI32 => Ok(Value::F32(f32::from_bits(i32_bits(value)?).to_bits())),
@@ -1465,6 +1474,7 @@ const I64_U_MAX: f64 = 18_446_744_073_709_551_616.0;
 /// Spec: WebAssembly 3.0 numeric `trunc_s` and `trunc_u`. Toward zero.
 /// NaN and infinity trap here. The integer conversion traps out of range
 /// before `as`, which would otherwise saturate and turn NaN into 0.
+/// Saturating trunc must not call this.
 fn finite_trunc_f32(bits: u32) -> Result<f64, Trap> {
     let value = f32::from_bits(bits);
     if !value.is_finite() {
@@ -1513,4 +1523,52 @@ fn trunc_i64_u(truncated: f64) -> Result<u64, Trap> {
         return Err(Trap::InvalidConversionToInteger);
     }
     Ok(truncated as u64)
+}
+
+/// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u`. Toward zero.
+/// NaN is 0. Out-of-range values, including infinities, saturate. These do
+/// not trap. A Rust float-to-int `as` matches this operator and must not be
+/// used for non-saturating trunc.
+#[allow(clippy::cast_possible_truncation)]
+fn sat_f32_i32_s(bits: u32) -> u32 {
+    let signed = f32::from_bits(bits) as i32;
+    u32::from_ne_bytes(signed.to_ne_bytes())
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn sat_f32_i32_u(bits: u32) -> u32 {
+    f32::from_bits(bits) as u32
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn sat_f64_i32_s(bits: u64) -> u32 {
+    let signed = f64::from_bits(bits) as i32;
+    u32::from_ne_bytes(signed.to_ne_bytes())
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn sat_f64_i32_u(bits: u64) -> u32 {
+    f64::from_bits(bits) as u32
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn sat_f32_i64_s(bits: u32) -> u64 {
+    let signed = f32::from_bits(bits) as i64;
+    u64::from_ne_bytes(signed.to_ne_bytes())
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn sat_f32_i64_u(bits: u32) -> u64 {
+    f32::from_bits(bits) as u64
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn sat_f64_i64_s(bits: u64) -> u64 {
+    let signed = f64::from_bits(bits) as i64;
+    u64::from_ne_bytes(signed.to_ne_bytes())
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn sat_f64_i64_u(bits: u64) -> u64 {
+    f64::from_bits(bits) as u64
 }

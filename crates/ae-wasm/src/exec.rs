@@ -28,6 +28,8 @@
 //! table. A negative `i32` index is out of bounds. `ref.null` pushes null.
 //! `ref.func` pushes a function index. `ref.is_null` pushes 1 for null.
 //! `ref.as_non_null` pushes the same funcref. A null traps and pushes nothing.
+//! `br_on_null` branches when that funcref is null and keeps the values under
+//! it. A non-null funcref stays on the stack and the following instruction runs.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a
@@ -621,6 +623,10 @@ impl Instance {
                     jump(label, stack, ctrls, pc)?;
                 }
             }
+            Op::BrOnNull(label) => match pop_funcref(stack)? {
+                None => jump(label, stack, ctrls, pc)?,
+                Some(index) => stack.push(Value::FuncRef(Some(index))),
+            },
             Op::BrTable {
                 start,
                 len,

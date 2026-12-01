@@ -1990,8 +1990,8 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     ]);
     assert!(matches!(
         Module::parse(&href),
-        Err(Error::Unsupported {
-            detail: "non-integer function"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let limits = module_bytes(&[section(4, &[1, 0x70, 0x04, 1])?]);
@@ -2702,9 +2702,102 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
             detail: "function index"
         })
     ));
-    let signature = module_bytes(&[section(1, &[1, 0x60, 1, 0x70, 0])?, func_section(&[0])?]);
+    let signature = module_bytes(&[
+        section(1, &[1, 0x60, 1, 0x64, 0x70, 0])?,
+        func_section(&[0])?,
+    ]);
     assert!(matches!(
         Module::parse(&signature),
+        Err(Error::Unsupported {
+            detail: "non-integer function"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn funcref_param_and_result_round_trip() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                3, 0x60, 2, 0x7f, 0x70, 1, 0x7f, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x70,
+            ],
+        )?,
+        func_section(&[0, 1, 1, 1, 2, 1, 1, 1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[
+            ("sum", 0, 0),
+            ("nullish", 0, 1),
+            ("called", 0, 2),
+            ("byref", 0, 3),
+            ("made", 0, 4),
+            ("used", 0, 5),
+            ("indirect", 0, 6),
+            ("tail", 0, 7),
+        ])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0])?,
+        code(&[
+            &[0x00, 0x20, 0x00, 0x20, 0x01, 0xD1, 0x6A, 0x0b],
+            &[0x00, 0x41, 0x05, 0xD0, 0x70, 0x10, 0x00, 0x0b],
+            &[0x00, 0x41, 0x05, 0xD2, 0x00, 0xD4, 0x10, 0x00, 0x0b],
+            &[0x00, 0x41, 0x05, 0xD0, 0x70, 0xD2, 0x00, 0x14, 0x00, 0x0b],
+            &[0x00, 0xD2, 0x00, 0x0b],
+            &[0x00, 0x10, 0x04, 0xD1, 0x0b],
+            &[
+                0x00, 0x41, 0x05, 0xD0, 0x70, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b,
+            ],
+            &[0x00, 0x41, 0x05, 0xD2, 0x00, 0x12, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(
+        only_i32(instance.invoke("sum", &[i32(5), Value::FuncRef(None)])?)?,
+        6
+    );
+    assert_eq!(
+        only_i32(instance.invoke("sum", &[i32(5), Value::FuncRef(Some(0))])?)?,
+        5
+    );
+    assert_eq!(only_i32(instance.invoke("nullish", &[])?)?, 6);
+    assert_eq!(only_i32(instance.invoke("called", &[])?)?, 5);
+    assert_eq!(only_i32(instance.invoke("byref", &[])?)?, 6);
+    assert_eq!(instance.invoke("made", &[])?, vec![Value::FuncRef(Some(0))]);
+    assert_eq!(only_i32(instance.invoke("used", &[])?)?, 0);
+    assert_eq!(only_i32(instance.invoke("indirect", &[])?)?, 6);
+    assert_eq!(only_i32(instance.invoke("tail", &[])?)?, 5);
+    assert!(matches!(
+        instance.invoke("sum", &[i32(5), i32(0)]),
+        Err(Error::Invalid {
+            detail: "argument type"
+        })
+    ));
+
+    let stored = module_bytes(&[
+        section(1, &[1, 0x60, 1, 0x70, 0])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x41, 0x00, 0x21, 0x00]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&stored),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let nonnull = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x64, 0x70])?,
+        func_section(&[0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&nonnull),
+        Err(Error::Unsupported {
+            detail: "non-integer function"
+        })
+    ));
+    let externref = module_bytes(&[section(1, &[1, 0x60, 1, 0x6f, 0])?, func_section(&[0])?]);
+    assert!(matches!(
+        Module::parse(&externref),
         Err(Error::Unsupported {
             detail: "non-integer function"
         })

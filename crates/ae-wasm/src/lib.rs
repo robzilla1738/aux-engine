@@ -95,8 +95,9 @@
 //! non-null funcref global is rejected.
 //! `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
-//! Instructions after `return_call_ref` do not run. Externref, a second table,
-//! and a funcref function signature stay unsupported.
+//! Instructions after `return_call_ref` do not run. A nullable funcref
+//! parameter and result are allowed. A non-null funcref signature is rejected.
+//! Externref and a second table stay unsupported.
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.

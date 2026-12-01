@@ -79,7 +79,10 @@
 //! `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref. Prefix `0x05` is a passive segment of
 //! those expressions. Prefix `0x06` is active on table 0, and a non-zero table
 //! index is rejected. Prefix `0x07` is declarative. It is not copied.
-//! `table.init` and `elem.drop` reject it. `ref.null` writes a null slot. An
+//! `table.init` and `elem.drop` reject it. Prefixes `0x05`, `0x06`, and `0x07`
+//! may be non-null `(ref func)`. `ref.null` does not initialize that segment.
+//! `global.get` must be an immutable global of that exact type. `ref.null`
+//! writes a null slot on a nullable segment. An
 //! element offset `ref.null` stays an unsupported constant expression.
 //! An active element segment is dropped after its instantiation copy.
 //! The start function runs once after element and data initialization.

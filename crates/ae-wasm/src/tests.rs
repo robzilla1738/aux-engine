@@ -1703,6 +1703,172 @@ fn element_item_global_get_writes_the_funcref() -> Result<(), Error> {
 }
 
 #[test]
+fn nonnull_element_segment_copies_a_function() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let nine: &[u8] = &[0x00, 0x41, 0x09, 0x0b];
+    let call0: &[u8] = &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let call1: &[u8] = &[0x00, 0x41, 0x01, 0x11, 0x00, 0x00, 0x0b];
+    let init_both: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x02, 0xFC, 0x0C, 0x00, 0x00, 0x41, 0x01, 0x0b,
+    ];
+    let passive = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x01, 0x0b])?,
+        exports(&[("call0", 0, 2), ("call1", 0, 3), ("init", 0, 4)])?,
+        section(
+            9,
+            &[1, 0x05, 0x64, 0x70, 2, 0xD2, 0x00, 0x0b, 0x23, 0x00, 0x0b],
+        )?,
+        code(&[seven, nine, call0, call1, init_both])?,
+    ]);
+    let mut passive_instance = instantiate(&passive)?;
+    expect_trap(
+        passive_instance.invoke("call0", &[]),
+        Trap::UninitializedElement,
+    )?;
+    assert_eq!(only_i32(passive_instance.invoke("init", &[])?)?, 1);
+    assert_eq!(only_i32(passive_instance.invoke("call0", &[])?)?, 7);
+    assert_eq!(only_i32(passive_instance.invoke("call1", &[])?)?, 9);
+    assert_eq!(only_i32(passive_instance.invoke("init", &[])?)?, 1);
+    assert_eq!(only_i32(passive_instance.invoke("call0", &[])?)?, 7);
+    assert_eq!(only_i32(passive_instance.invoke("call1", &[])?)?, 9);
+
+    let active = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x01, 0x0b])?,
+        exports(&[("call", 0, 2)])?,
+        section(
+            9,
+            &[
+                1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x64, 0x70, 1, 0x23, 0x00, 0x0b,
+            ],
+        )?,
+        code(&[seven, nine, call0])?,
+    ]);
+    let mut active_instance = instantiate(&active)?;
+    assert_eq!(only_i32(active_instance.invoke("call", &[])?)?, 9);
+
+    let declarative = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0b])?,
+        exports(&[("call", 0, 1)])?,
+        section(9, &[1, 0x07, 0x64, 0x70, 1, 0x23, 0x00, 0x0b])?,
+        code(&[seven, call0])?,
+    ]);
+    let mut declarative_instance = instantiate(&declarative)?;
+    expect_trap(
+        declarative_instance.invoke("call", &[]),
+        Trap::UninitializedElement,
+    )?;
+    let init_declarative = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0b])?,
+        section(9, &[1, 0x07, 0x64, 0x70, 1, 0xD2, 0x00, 0x0b])?,
+        code(&[&[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+        ]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&init_declarative),
+        Err(Error::Invalid {
+            detail: "passive element"
+        })
+    ));
+
+    let null_item = module_bytes(&[section(9, &[1, 0x05, 0x64, 0x70, 1, 0xD0, 0x70, 0x0b])?]);
+    assert!(matches!(
+        Module::parse(&null_item),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let from_nullable = module_bytes(&[
+        section(6, &[1, 0x70, 0x00, 0xD0, 0x70, 0x0b])?,
+        section(9, &[1, 0x05, 0x64, 0x70, 1, 0x23, 0x00, 0x0b])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&from_nullable),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let into_nullable = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0b])?,
+        section(9, &[1, 0x05, 0x70, 1, 0x23, 0x00, 0x0b])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&into_nullable),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let mutable = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(6, &[1, 0x64, 0x70, 0x01, 0xD2, 0x00, 0x0b])?,
+        section(9, &[1, 0x05, 0x64, 0x70, 1, 0x23, 0x00, 0x0b])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mutable),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let wrong_heap = module_bytes(&[section(9, &[1, 0x05, 0x64, 0x6F])?]);
+    assert!(matches!(
+        Module::parse(&wrong_heap),
+        Err(Error::Unsupported {
+            detail: "element type"
+        })
+    ));
+    let externref = module_bytes(&[section(9, &[1, 0x05, 0x6F])?]);
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "element type"
+        })
+    ));
+
+    let imported = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(2, &[0x01, 0x01, b'e', 0x01, b'g', 0x03, 0x64, 0x70, 0x00])?,
+        func_section(&[0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("call", 0, 1), ("init", 0, 2)])?,
+        section(9, &[1, 0x05, 0x64, 0x70, 1, 0x23, 0x00, 0x0b])?,
+        code(&[
+            seven,
+            call0,
+            &[
+                0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x41, 0x01, 0x0b,
+            ],
+        ])?,
+    ]);
+    let module = Module::parse(&imported)?;
+    let mut live =
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::FuncRef(Some(0)))])?;
+    assert_eq!(only_i32(live.invoke("init", &[])?)?, 1);
+    assert_eq!(only_i32(live.invoke("call", &[])?)?, 7);
+    assert!(matches!(
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::FuncRef(None))]),
+        Err(Error::Link {
+            detail: "global import"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn elem_drop_empties_the_segment() -> Result<(), Error> {
     let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
     let size: &[u8] = &[0x00, 0xFC, 0x10, 0x00, 0x0b];

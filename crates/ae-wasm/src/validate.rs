@@ -285,7 +285,9 @@ impl Checker<'_> {
         for _ in 0..count {
             let group = reader.u32()?;
             let ty = parse_valtype(reader)?;
-            require_num(ty)?;
+            if ty != nullable_funcref() {
+                require_num(ty)?;
+            }
             total = total
                 .checked_add(group)
                 .ok_or(Error::resource("too many locals"))?;

@@ -235,6 +235,11 @@ pub(crate) enum Op {
     /// with those parameters and one exnref. `catch_all_ref` branches with
     /// one exnref and no payload values. Otherwise this traps.
     Throw(u32),
+    /// `throw_ref`. Pops one exnref and rethrows that exception.
+    ///
+    /// A null exnref traps. Handler dispatch matches `throw`, and a
+    /// `catch_ref` or `catch_all_ref` handler receives this same exnref.
+    ThrowRef,
     Nop,
     Block {
         params: u32,

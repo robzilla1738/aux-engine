@@ -5774,8 +5774,8 @@ fn uncaught_throw_traps() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&throw_ref),
-        Err(Error::Unsupported {
-            detail: "instruction"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let bare_try = module_bytes(&[
@@ -6339,6 +6339,87 @@ fn try_table_catch_all_ref_returns_the_exception() -> Result<(), Error> {
         Module::parse(&mismatch),
         Err(Error::Invalid {
             detail: "catch type"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn throw_ref_rethrows_the_caught_exception() -> Result<(), Error> {
+    // Tag 0 takes an i32. `rethrow` catches it with `catch_ref`, then
+    // `throw_ref` rethrows it to an outer `catch`, which returns the thrown
+    // i32. `rethrow_ref` rethrows to an outer `catch_ref`, which receives
+    // the same exnref and allocates nothing. `null` rethrows a null exnref
+    // local and traps. `miss` rethrows with no handler left and traps.
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 1, 0x7f, 0, 0x60, 0, 2, 0x7f, 0x64, 0x69, 0x60, 0, 1, 0x7f, 0x60, 0, 0,
+            ],
+        )?,
+        func_section(&[2, 1, 3, 3])?,
+        section(13, &[1, 0x00, 0])?,
+        exports(&[
+            ("rethrow", 0, 0),
+            ("rethrow_ref", 0, 1),
+            ("null", 0, 2),
+            ("miss", 0, 3),
+        ])?,
+        code(&[
+            &[
+                0x00, 0x02, 0x7F, 0x1F, 0x40, 0x01, 0x00, 0x00, 0x01, 0x02, 0x01, 0x1F, 0x01, 0x01,
+                0x01, 0x00, 0x01, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0B, 0x0A, 0x0B, 0x41, 0x01, 0x0B,
+                0x0B,
+            ],
+            &[
+                0x00, 0x02, 0x01, 0x1F, 0x40, 0x01, 0x01, 0x00, 0x01, 0x02, 0x01, 0x1F, 0x01, 0x01,
+                0x01, 0x00, 0x01, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0B, 0x0A, 0x0B, 0x00, 0x0B, 0x0B,
+            ],
+            &[0x01, 0x01, 0x69, 0x20, 0x00, 0x0A, 0x0B],
+            &[
+                0x00, 0x02, 0x01, 0x1F, 0x01, 0x01, 0x01, 0x00, 0x01, 0x41, 0x07, 0x08, 0x00, 0x0B,
+                0x0B, 0x0A, 0x0B,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("rethrow", &[])?)?, 7);
+    let (tag, values) = instance.exception(0)?;
+    assert_eq!(tag, 0);
+    assert_eq!(values, &[Value::I32(7)]);
+    assert!(matches!(
+        instance.exception(1),
+        Err(Error::Invalid {
+            detail: "exception"
+        })
+    ));
+
+    let mut instance = instantiate(&bytes)?;
+    let stored = instance.invoke("rethrow_ref", &[])?;
+    assert_eq!(stored, vec![Value::I32(7), Value::ExnRef(Some(0))]);
+    let (tag, values) = instance.exception(0)?;
+    assert_eq!(tag, 0);
+    assert_eq!(values, &[Value::I32(7)]);
+    assert!(matches!(
+        instance.exception(1),
+        Err(Error::Invalid {
+            detail: "exception"
+        })
+    ));
+    expect_trap(instance.invoke("null", &[]), Trap::NullReference)?;
+    expect_trap(instance.invoke("miss", &[]), Trap::UncaughtException)?;
+
+    let operand = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x41, 0x00, 0x0A, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&operand),
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     Ok(())

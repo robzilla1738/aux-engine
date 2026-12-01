@@ -71,7 +71,8 @@ pub(crate) struct ElemSegment {
 }
 
 /// One data segment. Active bytes are copied at instantiation and then dropped.
-/// Passive bytes stay until `memory.init`.
+/// Passive bytes stay until `memory.init` or `data.drop`. `data.drop` empties
+/// one segment and does not write memory.
 #[derive(Clone, Debug)]
 pub(crate) struct DataSegment {
     pub mode: DataMode,

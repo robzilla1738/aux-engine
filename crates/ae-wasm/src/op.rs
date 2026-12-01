@@ -6,8 +6,8 @@
 //! non-saturating truncating float-to-int conversions, and saturating
 //! truncations, plus structured control, calls, `call_indirect` through one
 //! funcref table, integer and f32/f64 linear memory, `memory.fill`,
-//! `memory.copy`, and `memory.init`. `data.drop` and the other bulk opcodes
-//! do not run.
+//! `memory.copy`, and `memory.init`. `data.drop` empties one segment and does
+//! not write memory. The other bulk opcodes do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -267,6 +267,10 @@ pub(crate) enum Op {
     MemoryInit {
         data: u32,
         mem: u32,
+    },
+    /// `data.drop` empties data segment `data` and does not write memory.
+    DataDrop {
+        data: u32,
     },
     I32Const(u32),
     I64Const(u64),

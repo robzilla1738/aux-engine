@@ -60,7 +60,7 @@ pub enum Trap {
     InvalidConversionToInteger,
     /// A load, store, fill, copy, init, or active data segment fell outside linear memory.
     OutOfBoundsMemory,
-    /// A table index fell outside the funcref table.
+    /// An index fell outside the funcref table or an element segment.
     OutOfBoundsTable,
     /// A table slot does not hold a function.
     UninitializedElement,

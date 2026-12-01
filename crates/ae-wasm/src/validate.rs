@@ -8,10 +8,12 @@
 //! float-to-int conversions, and saturating truncations are checked here.
 //! `memory.fill`, `memory.copy`, and `memory.init` are checked here.
 //! `data.drop` empties one segment and does not write memory. `table.size`
-//! returns the one funcref table's length. Any other `0xFC` immediate is
-//! unsupported. `call_indirect` targets the one funcref table. References,
-//! vectors, `table.get`, `table.set`, `ref.null`, and `call_ref` are
-//! unsupported.
+//! returns the one funcref table's length. `table.init` copies function
+//! indices from an element segment. Passive element prefix `0x01` is stored
+//! and copied only by `table.init`. An active element segment is dropped
+//! after its instantiation copy. Any other `0xFC` immediate is unsupported.
+//! `call_indirect` targets the one funcref table. References, vectors,
+//! `table.get`, `table.set`, `ref.null`, and `call_ref` are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -145,6 +147,31 @@ pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<()
             };
             if index >= data_count {
                 return Err(Error::invalid("data index"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `table.init` element indices refer to segments in the element section.
+///
+/// The check runs after that section has been decoded. A missing or
+/// out-of-range index is invalid. An in-range active segment is valid even
+/// though instantiation drops its function indices.
+pub(crate) fn check_elem_indices(funcs: &[Func], elem_count: usize) -> Result<(), Error> {
+    for func in funcs {
+        let FuncKind::Defined(body) = &func.kind else {
+            continue;
+        };
+        for op in &body.ops {
+            let Op::TableInit { elem, .. } = op else {
+                continue;
+            };
+            let Ok(index) = usize::try_from(*elem) else {
+                return Err(Error::invalid("element index"));
+            };
+            if index >= elem_count {
+                return Err(Error::invalid("element index"));
             }
         }
     }
@@ -999,10 +1026,13 @@ impl Checker<'_> {
 
     /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
     /// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`),
-    /// `memory.fill` (`0x0B`), and `table.size` (`0x10`). `table.size` returns
-    /// the one funcref table's length and does not pop the stack. `data.drop`
-    /// empties one segment and does not write memory. Any other immediate stays
-    /// unsupported. A missing immediate, or a missing `table.size` index, is
+    /// `memory.fill` (`0x0B`), `table.init` (`0x0C`), and `table.size` (`0x10`).
+    /// `table.size` returns the one funcref table's length and does not pop the
+    /// stack. `table.init` pops three `i32`s and pushes nothing. Passive element
+    /// prefix `0x01` is stored and copied only by `table.init`. An active element
+    /// segment is dropped after its instantiation copy. `data.drop` empties one
+    /// segment and does not write memory. Any other immediate stays unsupported.
+    /// A missing immediate, or a missing `table.size` or `table.init` index, is
     /// malformed.
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
@@ -1018,9 +1048,28 @@ impl Checker<'_> {
             0x09 => self.data_drop(reader),
             0x0A => self.memory_copy(reader),
             0x0B => self.memory_fill(reader),
+            0x0C => self.table_init(reader),
             0x10 => self.table_size(reader),
             _ => Err(Error::unsupported("instruction")),
         }
+    }
+
+    /// `table.init`: element index, then table index. Stack is `n`, `src`, `dest`.
+    ///
+    /// The table index must be 0 and the module must declare the one funcref
+    /// table. The element index is checked after the element section is decoded.
+    /// An in-range active segment is valid. Nothing is pushed.
+    fn table_init(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let elem = reader.u32()?;
+        let table = reader.u32()?;
+        if table != 0 || self.tables != 1 {
+            return Err(Error::invalid("table index"));
+        }
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.ops.push(Op::TableInit { elem, table });
+        Ok(false)
     }
 
     /// `table.size`: one table index. The operand stack gains one `i32`.

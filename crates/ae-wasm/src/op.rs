@@ -8,7 +8,10 @@
 //! funcref table, integer and f32/f64 linear memory, `memory.fill`,
 //! `memory.copy`, and `memory.init`. `data.drop` empties one segment and does
 //! not write memory. `table.size` returns the one funcref table's length.
-//! The other bulk opcodes do not run.
+//! `table.init` copies function indices from an element segment into that
+//! table. Passive element prefix `0x01` is stored and copied only by
+//! `table.init`. An active element segment is dropped after its instantiation
+//! copy. The other bulk opcodes do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -245,6 +248,14 @@ pub(crate) enum Op {
     },
     /// `table.size` of the one funcref table. The length is the declared minimum.
     TableSize,
+    /// `table.init` from element segment `elem` into table `table`.
+    ///
+    /// Passive prefix `0x01` is stored and copied only by this instruction.
+    /// An active segment is dropped after its instantiation copy.
+    TableInit {
+        elem: u32,
+        table: u32,
+    },
     Drop,
     Select,
     LocalGet(u32),

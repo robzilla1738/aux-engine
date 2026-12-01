@@ -2297,7 +2297,7 @@ fn absolute_shrink_without_static_position_is_unsupported() -> Result<(), String
 }
 
 #[test]
-fn absolute_auto_height_stays_unsupported_when_width_shrinks() -> Result<(), String> {
+fn absolute_auto_height_shrinks_empty_block_to_zero() -> Result<(), String> {
     let abs_style = styles(&[
         ("position", "absolute"),
         ("display", "block"),
@@ -2311,11 +2311,12 @@ fn absolute_auto_height_stays_unsupported_when_width_shrinks() -> Result<(), Str
         &root_style,
         vec![Node::Element(element(&abs_style, Vec::new()))],
     );
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "height",
-        "auto",
-    )
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let abs = find_box(&tree.fragment_tree.root, 0.0, 0.0)?;
+    near("abs x", abs.rect.x, 200.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
 }
 
 #[test]
@@ -2334,4 +2335,129 @@ fn absolute_shrink_auto_margins_become_zero() -> Result<(), String> {
     let abs = find_box(&tree.fragment_tree.root, 0.0, 10.0)?;
     near("abs x", abs.rect.x, 200.0)?;
     Ok(())
+}
+
+#[test]
+fn absolute_block_shrink_fits_child_height_from_bottom() -> Result<(), String> {
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("left", "0px"),
+        ("width", "50px"),
+        ("bottom", "0px"),
+        ("height", "auto"),
+    ]);
+    let child_style = styles(&[("display", "block"), ("height", "30px")]);
+    let tree = lay_absolute(
+        &[],
+        &abs_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+        200.0,
+    )?;
+    let abs = find_box(&tree.fragment_tree.root, 50.0, 30.0)?;
+    near("abs height", abs.rect.height, 30.0)?;
+    near("abs y", abs.rect.y, 10.0)?;
+    near("bottom edge", abs.rect.y + abs.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_block_shrink_clamps_to_available_height() -> Result<(), String> {
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("left", "0px"),
+        ("width", "50px"),
+        ("top", "0px"),
+        ("height", "auto"),
+    ]);
+    let child_style = styles(&[("display", "block"), ("height", "100px")]);
+    let tree = lay_absolute(
+        &[],
+        &abs_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+        200.0,
+    )?;
+    let abs = find_box(&tree.fragment_tree.root, 50.0, 40.0)?;
+    near("abs height", abs.rect.height, 40.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_block_shrink_min_and_max_height_clamp() -> Result<(), String> {
+    // Max is applied first, then min, so min wins over max.
+    let cases: [(&[(&str, &str)], f64); 3] = [
+        (&[("max-height", "20px")], 20.0),
+        (&[("min-height", "50px")], 50.0),
+        (&[("max-height", "20px"), ("min-height", "35px")], 35.0),
+    ];
+    let child_style = styles(&[("display", "block"), ("height", "30px")]);
+    for (limits, expected) in cases {
+        let mut pairs = vec![
+            ("position", "absolute"),
+            ("display", "block"),
+            ("left", "0px"),
+            ("width", "50px"),
+            ("top", "0px"),
+            ("height", "auto"),
+        ];
+        pairs.extend_from_slice(limits);
+        let abs_style = styles(&pairs);
+        let tree = lay_absolute(
+            &[],
+            &abs_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+            200.0,
+        )?;
+        let abs = find_box(&tree.fragment_tree.root, 50.0, expected)?;
+        near("abs height", abs.rect.height, expected)?;
+        near("abs y", abs.rect.y, 0.0)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_block_shrink_fits_child_height() -> Result<(), String> {
+    let fixed_style = styles(&[
+        ("position", "fixed"),
+        ("display", "block"),
+        ("left", "0px"),
+        ("width", "50px"),
+        ("bottom", "0px"),
+        ("height", "auto"),
+    ]);
+    let child_style = styles(&[("display", "block"), ("height", "30px")]);
+    let tree = lay_absolute(
+        &[],
+        &fixed_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+        200.0,
+    )?;
+    let fixed = find_box(&tree.fragment_tree.root, 50.0, 30.0)?;
+    near("fixed height", fixed.rect.height, 30.0)?;
+    near("fixed y", fixed.rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_block_shrink_flex_stays_unsupported() -> Result<(), String> {
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "flex"),
+        ("left", "0px"),
+        ("width", "50px"),
+        ("top", "0px"),
+        ("height", "auto"),
+    ]);
+    let root_style = styles(&[("display", "block"), ("height", "40px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "height",
+        "auto",
+    )
 }

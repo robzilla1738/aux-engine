@@ -251,6 +251,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-storage"
+version = "0.1.0"
+dependencies = [
+ "ae-base",
+ "ae-storage-kv",
+ "aws-lc-rs",
+]
+
+[[package]]
+name = "ae-storage-kv"
+version = "0.1.0"
+
+[[package]]
 name = "ae-style"
 version = "0.1.0"
 dependencies = [
@@ -308,6 +321,10 @@ version = "0.1.0"
 
 [[package]]
 name = "ae-webrtc"
+version = "0.1.0"
+
+[[package]]
+name = "ae-workers"
 version = "0.1.0"
 
 [[package]]

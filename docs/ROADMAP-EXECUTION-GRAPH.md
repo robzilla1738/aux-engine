@@ -311,7 +311,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium confidence (peak JIT tuning + formal verification).
 
 ### N14 — M7 Pure-Rust MVCC Storage, Workers, BFCache & Full Device APIs
-- **State**: `active` (Wave 3 on `lane/n14-storage`, based on the current main. Device APIs stay out of `ae-kernel` and `ae-dom` while N12 owns those crates.)
+- **State**: `verified` (checkpoint merged from `lane/n14-storage` @ `b39364c`. In-memory MVCC B+ tree, IndexedDB-shaped stores, an OPFS-shaped file map, Cache API quotas, SHA-256, HMAC-SHA-256, AES-GCM, a software WebAuthn ceremony, and in-process dedicated, shared, service-worker, and worklet mailboxes. Disk durability, structured clone, BFCache, the Navigation API, FedCM, and device APIs were not built. No WPT pass rate.)
 - **Requirements covered**: §8 (Navigation API, BFCache, Speculation Rules prerender), §17 (`ae-storage-kv` pure-Rust MVCC B-tree with CoW overlays, `ae-storage` IndexedDB/OPFS/Cache API/File System Access, `ae-workers` Dedicated/Shared/Service Workers & Worklets, WebAuthn, FedCM, WebCrypto, full device APIs)
 - **Implementation prerequisites**: `N02` (`ae-net`), `N09` (`ae-runtime`/`ae-dom`)
 - **Scope**: `crates/ae-storage-kv`, `crates/ae-storage`, `crates/ae-workers`, device/crypto modules in `crates/ae-dom`/`crates/ae-kernel`.

@@ -1,0 +1,15 @@
+[package]
+name = "ae-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ae-base.workspace = true
+ae-storage-kv.workspace = true
+aws-lc-rs.workspace = true
+
+[lints]
+workspace = true

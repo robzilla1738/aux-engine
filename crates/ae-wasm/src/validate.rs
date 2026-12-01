@@ -4,8 +4,9 @@
 //! `unreachable`, the operand stack is polymorphic down to the current
 //! block height. A branch to a loop carries the loop parameters; a branch
 //! to a block, if, or function carries the results. f32 and f64 are numeric
-//! types. Non-trapping conversions and reinterpret are checked here.
-//! Truncating float-to-int conversions, references, and vectors are unsupported.
+//! types. Non-trapping conversions, reinterpret, and non-saturating
+//! truncating float-to-int conversions are checked here. Saturating trunc,
+//! references, and vectors are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -430,8 +431,16 @@ impl Checker<'_> {
             0xA5 => self.fbin(FloatWidth::F64, FloatBin::Max),
             0xA6 => self.fbin(FloatWidth::F64, FloatBin::CopySign),
             0xA7 => self.cvt(Cvt::WrapI64),
+            0xA8 => self.cvt(Cvt::I32TruncF32S),
+            0xA9 => self.cvt(Cvt::I32TruncF32U),
+            0xAA => self.cvt(Cvt::I32TruncF64S),
+            0xAB => self.cvt(Cvt::I32TruncF64U),
             0xAC => self.cvt(Cvt::ExtendI32S),
             0xAD => self.cvt(Cvt::ExtendI32U),
+            0xAE => self.cvt(Cvt::I64TruncF32S),
+            0xAF => self.cvt(Cvt::I64TruncF32U),
+            0xB0 => self.cvt(Cvt::I64TruncF64S),
+            0xB1 => self.cvt(Cvt::I64TruncF64U),
             0xB2 => self.cvt(Cvt::F32ConvertI32S),
             0xB3 => self.cvt(Cvt::F32ConvertI32U),
             0xB4 => self.cvt(Cvt::F32ConvertI64S),
@@ -907,6 +916,10 @@ impl Checker<'_> {
             Cvt::F64PromoteF32 => (ValType::F32, ValType::F64),
             Cvt::I32ReinterpretF32 => (ValType::F32, ValType::I32),
             Cvt::I64ReinterpretF64 => (ValType::F64, ValType::I64),
+            Cvt::I32TruncF32S | Cvt::I32TruncF32U => (ValType::F32, ValType::I32),
+            Cvt::I32TruncF64S | Cvt::I32TruncF64U => (ValType::F64, ValType::I32),
+            Cvt::I64TruncF32S | Cvt::I64TruncF32U => (ValType::F32, ValType::I64),
+            Cvt::I64TruncF64S | Cvt::I64TruncF64U => (ValType::F64, ValType::I64),
         };
         self.pop_expect(from)?;
         self.push_val(to)?;
@@ -1049,8 +1062,6 @@ fn unsupported_opcode(opcode: u8) -> bool {
             | 0x1F
             | 0x25
             | 0x26
-            | 0xA8..=0xAB
-            | 0xAE..=0xB1
             | 0xD0..=0xD6
             | 0xFB
             | 0xFC

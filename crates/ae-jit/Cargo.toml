@@ -1,0 +1,17 @@
+[package]
+name = "ae-jit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ae-codegen = { workspace = true }
+ae-gc = { workspace = true }
+ae-js-bytecode = { workspace = true }
+ae-js-syntax = { workspace = true }
+ae-js-vm = { workspace = true }
+
+[lints]
+workspace = true

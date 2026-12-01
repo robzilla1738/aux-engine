@@ -3,13 +3,14 @@
 //! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
 //! Custom sections may sit between them. One funcref table, active element
 //! segments (prefix `0x00`), passive element segments (prefix `0x01`), active
-//! data segments (prefix `0x00`, §5.5.14), and passive data segments (prefix
-//! `0x01`) are decoded. Passive element prefix `0x01` is stored and copied
-//! only by `table.init`. An active element segment is dropped after its
-//! instantiation copy. The start section (§5.5.11) is one function index. That
-//! function runs once after element and data initialization, and its type has
-//! no parameters and no results. Data count and tag sections are recognized
-//! and rejected. Memory-indexed data segments (prefix `0x02`) are not executed.
+//! data segments (prefix `0x00`, §5.5.14), passive data segments (prefix
+//! `0x01`), and memory-indexed active data (prefix `0x02`) are decoded.
+//! Passive element prefix `0x01` is stored and copied only by `table.init`.
+//! An active element segment is dropped after its instantiation copy. The
+//! start section (§5.5.11) is one function index. That function runs once
+//! after element and data initialization, and its type has no parameters and
+//! no results. Prefix `0x02` is active on memory 0, and a non-zero memory
+//! index is rejected. Data count and tag stay unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -704,7 +705,7 @@ fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<u32>,
 
 /// Spec: WebAssembly 3.0 §5.5.14. Prefix `0x00` is active on memory 0.
 /// Prefix `0x01` is passive and does not require a memory. Prefix `0x02`
-/// is recognized and rejected.
+/// is active on memory 0. A non-zero memory index is rejected.
 fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     module
@@ -722,10 +723,30 @@ fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
                     bytes,
                 });
             }
-            0x02 => return Err(Error::unsupported("data segment")),
+            0x02 => parse_indexed_active_data(reader, module)?,
             _ => return Err(Error::malformed(offset, "data segment")),
         }
     }
+    Ok(())
+}
+
+/// Prefix `0x02`: `memidx`, then the same offset and bytes as prefix `0x00`.
+///
+/// Only memory 0 is copied. The index is valid when `to_index(index)` is
+/// inside `module.memories`, and only index 0 is accepted. A second memory
+/// is not a data target. No memory, and any other index, is `"memory index"`.
+fn parse_indexed_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let index = reader.u32()?;
+    let offset = parse_elem_offset(reader, module)?;
+    let bytes = read_data_bytes(reader)?;
+    let memory_ok = to_index(index)? < module.memories.len();
+    if !memory_ok || index != 0 {
+        return Err(Error::invalid("memory index"));
+    }
+    module.data.push(DataSegment {
+        mode: DataMode::Active(offset),
+        bytes,
+    });
     Ok(())
 }
 

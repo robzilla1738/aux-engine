@@ -52,8 +52,10 @@
 //! empties one segment and does not write memory. Active data segments with
 //! prefix `0x00` initialize memory 0 at instantiation and are then dropped.
 //! Passive segments with prefix `0x01` stay until `memory.init` copies them or
-//! `data.drop` empties them. Prefix `0x02` stays unsupported. Non-saturating
-//! truncations trap when the value is NaN, infinite, or out of range.
+//! `data.drop` empties them. Prefix `0x02` is active on memory 0, and a
+//! non-zero memory index is rejected. Data count and tag stay unsupported.
+//! Non-saturating truncations trap when the value is NaN, infinite, or out of
+//! range.
 //! Saturating truncations do not trap.
 //! One defined funcref table, `call_indirect`, `return_call`,
 //! `return_call_indirect`, `table.size`, `table.init`, `elem.drop`, and

@@ -54,8 +54,10 @@
 //! Passive segments with prefix `0x01` stay until `memory.init` copies them or
 //! `data.drop` empties them. Prefix `0x02` is active on memory 0, and a
 //! non-zero memory index is rejected. The data count section is optional. A
-//! present count must equal the number of data segments. The tag section
-//! stays unsupported.
+//! present count must equal the number of data segments. A tag section sits
+//! after memory and before global. Each tag is attribute `0x00` and a function
+//! type with no results. `throw` pops those parameters and traps. `try_table`,
+//! `throw_ref`, a tag import, and a tag export stay unsupported.
 //! Non-saturating truncations trap when the value is NaN, infinite, or out of
 //! range.
 //! Saturating truncations do not trap.

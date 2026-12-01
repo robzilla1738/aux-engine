@@ -92,6 +92,7 @@ struct Checker<'a> {
     memories: usize,
     tables: usize,
     globals: &'a [Global],
+    tags: &'a [u32],
     params: Vec<ValType>,
     groups: Vec<LocalGroup>,
     stack: Vec<Stk>,
@@ -106,6 +107,7 @@ pub(crate) fn compile(
     memories: usize,
     tables: usize,
     globals: &[Global],
+    tags: &[u32],
     type_index: u32,
     reader: &mut Reader<'_>,
 ) -> Result<Body, Error> {
@@ -119,6 +121,7 @@ pub(crate) fn compile(
         memories,
         tables,
         globals,
+        tags,
         params: func.params.clone(),
         groups: Vec::new(),
         stack: Vec::new(),
@@ -156,7 +159,7 @@ pub(crate) fn compile(
 /// `memory.init` and `data.drop` data indices refer to segments in the data section.
 ///
 /// The data count section is optional. A present count must equal the number
-/// of data segments. The tag section stays unsupported. This check runs after
+/// of data segments. This check runs after
 /// both sections have been decoded and uses the segment vector, not the
 /// declared count.
 pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<(), Error> {
@@ -338,6 +341,7 @@ impl Checker<'_> {
                 Ok(false)
             }
             0x05 => self.finish_else(),
+            0x08 => self.throw(reader),
             0x0B => self.finish_end(),
             0x0C => {
                 let label = reader.u32()?;
@@ -806,6 +810,28 @@ impl Checker<'_> {
             len,
             default,
         });
+        Ok(false)
+    }
+
+    /// `throw`. Pops the tag parameters and makes the stack unreachable.
+    ///
+    /// There is no handler in this slice, so execution traps. Instructions
+    /// after `throw` are validated and do not run. `throw_ref` and `try_table`
+    /// stay unsupported.
+    fn throw(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let index = reader.u32()?;
+        let type_index = self
+            .tags
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Error::invalid("tag index"))?;
+        let params = func_type(self.types, type_index)?.params.clone();
+        for ty in &params {
+            require_executable(*ty)?;
+        }
+        self.pop_types(&params)?;
+        self.ops.push(Op::Throw(index));
+        self.mark_unreachable()?;
         Ok(false)
     }
 
@@ -1672,5 +1698,5 @@ fn mem_op(opcode: u8) -> Option<MemOp> {
 }
 
 fn unsupported_opcode(opcode: u8) -> bool {
-    matches!(opcode, 0x08 | 0x0A | 0x1F | 0xD3 | 0xFB | 0xFD)
+    matches!(opcode, 0x0A | 0x1F | 0xD3 | 0xFB | 0xFD)
 }

@@ -228,6 +228,8 @@ impl MemOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
     Unreachable,
+    /// `throw` of a tag index. Pops that tag's parameters and traps.
+    Throw(u32),
     Nop,
     Block {
         params: u32,

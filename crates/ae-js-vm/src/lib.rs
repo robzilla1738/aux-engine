@@ -53,8 +53,8 @@
 //! Values are NaN-boxed. Objects live in the `ae-gc` cage; a slot's compressed
 //! bits are rebuilt from its [`ae_gc::GcField`] after a moving collection.
 //!
-//! Absent from this tier: modules, `async`, generators, `Proxy`, `WeakMap`,
-//! `WeakSet`, typed arrays, `Intl`, `Promise`, `Temporal`, `Date`,
+//! Absent from this tier: modules, `async`, generators, `Proxy`, `WeakSet`,
+//! typed arrays, `Intl`, `Promise`, `Temporal`, `Date`,
 //! direct `eval` into the caller environment, and an x86-64 or executing JIT.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
 
@@ -685,6 +685,172 @@ mod tests {
             "var loop = [1]; loop.push(loop); loop.flat(Infinity)",
             "RangeError",
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn weak_map_constructor_methods_and_symbols() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §24.3.1–§24.3.3.
+        for source in [
+            "typeof WeakMap === 'function'",
+            "WeakMap.length === 0",
+            "WeakMap.prototype.delete.length === 1",
+            "WeakMap.prototype.get.length === 1",
+            "WeakMap.prototype.getOrInsert.length === 2",
+            "WeakMap.prototype.getOrInsertComputed.length === 2",
+            "WeakMap.prototype.has.length === 1",
+            "WeakMap.prototype.set.length === 2",
+            "WeakMap.prototype[Symbol.toStringTag] === 'WeakMap'",
+            "Object.getPrototypeOf(WeakMap.prototype) === Object.prototype",
+            "WeakMap.prototype.constructor === WeakMap",
+            "Object.getPrototypeOf(new WeakMap()) === WeakMap.prototype",
+            "new WeakMap(null).has({}) === false",
+            "new WeakMap(undefined).delete({}) === false",
+            "var empty = new WeakMap(); empty.size === undefined && empty.clear === undefined && empty.forEach === undefined && empty[Symbol.iterator] === undefined",
+            "var key = {}; var other = {}; var payload = {n: 4}; var wm = new WeakMap(); wm.set(key, payload) === wm && wm.get(key) === payload && wm.get(other) === undefined && wm.has(key) && wm.has(other) === false",
+            "wm.set(key, 2) === wm && wm.get(key) === 2 && wm.delete(key) === true && wm.delete(key) === false && wm.has(key) === false && wm.get(key) === undefined",
+            "var boxed = new String('a'); var strings = new WeakMap(); strings.set(boxed, 1); strings.get(boxed) === 1 && strings.get('a') === undefined && strings.get(new String('a')) === undefined",
+            "var left = new WeakMap(); var right = new WeakMap(); var shared = {}; left.set(shared, 1); right.set(shared, 2); left.get(shared) === 1 && right.get(shared) === 2",
+            "var fresh = {}; var seeded = new WeakMap([[fresh, 7], [fresh, 8]]); seeded.get(fresh) === 8",
+            "var sym = Symbol('a'); var symbols = new WeakMap(); symbols.set(sym, 1); symbols.set(Symbol.iterator, 2); symbols.get(sym) === 1 && symbols.get(Symbol('a')) === undefined && symbols.get(Symbol.iterator) === 2 && symbols.delete(sym) === true && symbols.has(sym) === false && symbols.get(Symbol.iterator) === 2",
+            "var held = {}; var plain = new WeakMap(); plain.get(1) === undefined && plain.has('a') === false && plain.delete(null) === false && plain.delete(undefined) === false && plain.get(Symbol.for('reg')) === undefined && plain.has(Symbol.for('reg')) === false && plain.delete(Symbol.for('reg')) === false && plain.has(held) === false",
+            "var inserted = {}; var map = new WeakMap(); map.getOrInsert(inserted, 'old') === 'old' && map.getOrInsert(inserted, 'new') === 'old' && map.get(inserted) === 'old'",
+            "var computed = {}; var calls = 0; var map = new WeakMap(); map.getOrInsertComputed(computed, function(key) { calls++; return key === computed ? 'computed' : 'wrong'; }) === 'computed' && calls === 1 && map.getOrInsertComputed(computed, function() { calls++; return 'no'; }) === 'computed' && calls === 1",
+            "var replaced = {}; var map = new WeakMap(); var got = map.getOrInsertComputed(replaced, function(key) { map.set(key, 'kept'); return 'computed'; }); got === 'computed' && map.get(replaced) === 'computed'",
+            "var revived = {}; var map = new WeakMap(); var got = map.getOrInsertComputed(revived, function(key) { map.set(key, 'temp'); map.delete(key); return 'fresh'; }); got === 'fresh' && map.get(revived) === 'fresh'",
+            "var inside = {}; var map = new WeakMap(); var threw = false; try { map.getOrInsertComputed(inside, function(key) { map.set(key, 'inside'); throw new TypeError('x'); }); } catch (e) { threw = e instanceof TypeError; } threw && map.get(inside) === 'inside'",
+            "var absent = {}; var map = new WeakMap(); var threw = false; try { map.getOrInsertComputed(absent, function() { throw new TypeError('x'); }); } catch (e) { threw = e instanceof TypeError; } threw && map.has(absent) === false",
+            "class Sub extends WeakMap {} var subKey = {}; var sub = new Sub([[subKey, 3]]); sub instanceof Sub && sub instanceof WeakMap && sub.get(subKey) === 3 && Object.getPrototypeOf(sub) === Sub.prototype",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_eq!(
+            eval(&mut realm, "Object.prototype.toString.call(new WeakMap())")?,
+            "[object WeakMap]"
+        );
+        for source in [
+            "WeakMap()",
+            "new WeakMap([1])",
+            "new WeakMap([[1, 2]])",
+            "new WeakMap().set(1, 2)",
+            "new WeakMap().set(Symbol.for('no'), 1)",
+            "new WeakMap().getOrInsert('a', 1)",
+            "new WeakMap().getOrInsertComputed(null, function() { return 1 })",
+            "new WeakMap().getOrInsertComputed({}, 1)",
+            "WeakMap.prototype.set.call({}, {}, 1)",
+            "WeakMap.prototype.get.call(1, {})",
+            "WeakMap.prototype.has.call(null, {})",
+            "WeakMap.prototype.delete.call(undefined, {})",
+            "WeakMap.prototype.getOrInsert.call(new Map(), {}, 1)",
+            "WeakMap.prototype.getOrInsertComputed.call('x', {}, function() { return 1 })",
+        ] {
+            assert_throws(&mut realm, source, "TypeError")?;
+        }
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var closed = false; var iterable = {}; iterable[Symbol.iterator] = function() { return { next: function() { return { done: false, value: 1 }; }, return: function() { closed = true; return { done: true }; } }; }; var threw = false; try { new WeakMap(iterable); } catch (e) { threw = e instanceof TypeError; } threw && closed",
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var closed = false; var src = {}; src[Symbol.iterator] = function() { return { next: function() { return { done: false, value: [{}, 1] }; }, return: function() { closed = true; return { done: true }; } }; }; class Bad extends WeakMap { set() { throw new TypeError('adder'); } } var threw = false; try { new Bad(src); } catch (e) { threw = e instanceof TypeError; } threw && closed",
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weak_map_collects_dead_keys_and_keeps_chains() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var wm = new WeakMap(); var keep = {id: 'keep'}; var kept = {n: 1}; wm.set(keep, kept);",
+        )?;
+        eval(
+            &mut realm,
+            "for (var i = 0; i < 30; i++) { var deadKey = {i: i}; var deadVal = {i: i}; wm.set(deadKey, deadVal); } deadKey = null; deadVal = null;",
+        )?;
+        let with_dead = realm.live_cell_count();
+        // Bootstrap fills the nursery, so these keys are old-space. Minor GC does not sweep them.
+        realm.collect_major()?;
+        let after = realm.live_cell_count();
+        let dropped = with_dead.saturating_sub(after);
+        assert!(
+            dropped >= 60,
+            "dead WeakMap keys stayed allocated: {with_dead} -> {after}"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "wm.get(keep) === kept && kept.n === 1 && wm.has(keep)"
+            )?,
+            "true"
+        );
+
+        eval(
+            &mut realm,
+            "var k1 = {id: 'k1'}; var chainA = new WeakMap(); var chainB = new WeakMap(); var k2 = {id: 'k2'}; var payload = {n: 1}; chainA.set(k1, k2); chainB.set(k2, payload); k2 = null; payload = null;",
+        )?;
+        realm.collect_major()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "chainA.get(k1).id === 'k2' && chainB.get(chainA.get(k1)).n === 1",
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weak_map_snapshot_restores_entries_and_separate_maps() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(&mut realm, "let plain = {a: 1}; let n = 41n;")?;
+        let before = realm.snapshot()?;
+        eval(&mut realm, "plain = {a: 2}; n = 1n;")?;
+        realm.restore(&before)?;
+        assert_eq!(eval(&mut realm, "plain.a")?, "1");
+        assert_eq!(eval(&mut realm, "n + 1n")?, "42");
+        assert_eq!(eval(&mut realm, "typeof WeakMap")?, "function");
+        assert_eq!(eval(&mut realm, "new WeakMap().has({})")?, "false");
+
+        eval(
+            &mut realm,
+            "let key = {id: 'k'}; let box = {id: 'box'}; let sym = Symbol('s'); let wm = new WeakMap(); let other = new WeakMap(); wm.set(key, 99n); wm.set(box, {n: 7}); wm.set(sym, 1); wm.set(Symbol.iterator, 2); other.set(key, 5);",
+        )?;
+        let saved = realm.snapshot()?;
+        eval(
+            &mut realm,
+            "wm.delete(key); wm.delete(sym); wm.delete(box); key = {}; box = {}; other = new WeakMap();",
+        )?;
+        realm.restore(&saved)?;
+        realm.collect_minor()?;
+        assert_eq!(
+            eval(&mut realm, "wm.get(key) === 99n && key.id === 'k'")?,
+            "true"
+        );
+        assert_eq!(
+            eval(&mut realm, "wm.get(box).n === 7 && box.id === 'box'")?,
+            "true"
+        );
+        assert_eq!(eval(&mut realm, "wm.get(sym) === 1")?, "true");
+        assert_eq!(eval(&mut realm, "wm.get(Symbol.iterator) === 2")?, "true");
+        assert_eq!(
+            eval(&mut realm, "other.get(key) === 5 && wm.get(key) === 99n")?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "let again = new WeakMap(); again.set(key, 4); again.get(key) === 4 && wm.get(key) === 99n && other.get(key) === 5 && wm.get(box).n === 7",
+            )?,
+            "true"
+        );
         Ok(())
     }
 }

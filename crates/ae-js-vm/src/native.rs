@@ -1,4 +1,4 @@
-//! Core builtins (ECMA-262 §19–§22, §24.1 `Map`, §24.2 `Set`, §25.4 `JSON`, Annex B.2.1–B.2.2).
+//! Core builtins (ECMA-262 §19–§22, §24.1 `Map`, §24.2 `Set`, §24.3 `WeakMap`, §25.4 `JSON`, Annex B.2.1–B.2.2).
 //!
 //! Native ids are stable: they are stored on function cells and restored with the heap.
 //! `0` is a bytecode function. Class `[[Call]]` for a base constructor is the one gap
@@ -83,6 +83,16 @@ pub(crate) const N_ARR_EVERY: u32 = 128;
 pub(crate) const N_ARR_AT: u32 = 129;
 pub(crate) const N_ARR_FLAT: u32 = 130;
 pub(crate) const N_ARR_FLAT_MAP: u32 = 131;
+pub(crate) const N_WEAKMAP: u32 = 132;
+pub(crate) const N_WEAKMAP_DELETE: u32 = 133;
+pub(crate) const N_WEAKMAP_GET: u32 = 134;
+pub(crate) const N_WEAKMAP_GET_OR_INSERT: u32 = 135;
+pub(crate) const N_WEAKMAP_GET_OR_INSERT_COMPUTED: u32 = 136;
+pub(crate) const N_WEAKMAP_HAS: u32 = 137;
+pub(crate) const N_WEAKMAP_SET: u32 = 138;
+
+/// Hidden array of canonical cells for symbol WeakMap keys.
+pub(crate) const WEAK_SYMBOL_KEYS: &str = "weak.symbol.keys";
 pub(crate) const N_ITER_NEXT: u32 = 59;
 pub(crate) const N_STR_CHAR_AT: u32 = 60;
 pub(crate) const N_STR_CHAR_CODE_AT: u32 = 61;
@@ -184,6 +194,8 @@ pub(crate) struct Boot {
     pub iter_proto: Root<JsCell>,
     pub map_proto: Root<JsCell>,
     pub set_proto: Root<JsCell>,
+    pub weak_map_proto: Root<JsCell>,
+    pub symbol_keys: Root<JsCell>,
 }
 
 pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
@@ -938,6 +950,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let set_prototype = ordinary(scope)?;
     set_proto(scope, set_prototype, object_proto)?;
     let set_ctor = install_set(scope, set_prototype, string_proto, function_proto)?;
+    let weak_map_proto = ordinary(scope)?;
+    set_proto(scope, weak_map_proto, object_proto)?;
+    let weak_map_ctor = install_weak_map(scope, weak_map_proto, string_proto, function_proto)?;
+    let symbol_keys = blank(scope, KIND_ARRAY)?;
 
     let global = ordinary(scope)?;
     set_proto(scope, global, object_proto)?;
@@ -960,6 +976,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("BigInt", bigint_ctor),
         ("Map", map_ctor),
         ("Set", set_ctor),
+        ("WeakMap", weak_map_ctor),
         ("Math", math),
         ("JSON", json),
     ];
@@ -1085,6 +1102,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         iter_proto: scope.root(iter_proto)?,
         map_proto: scope.root(map_proto)?,
         set_proto: scope.root(set_prototype)?,
+        weak_map_proto: scope.root(weak_map_proto)?,
+        symbol_keys: scope.root(symbol_keys)?,
     })
 }
 
@@ -1222,6 +1241,15 @@ pub(crate) fn call<'gc>(
         N_ARR_AT => array_at(vm, this, arg(0)),
         N_ARR_FLAT => array_flat(vm, this, arg(0)),
         N_ARR_FLAT_MAP => array_flat_map(vm, this, arg(0), arg(1)),
+        N_WEAKMAP => weak_map_ctor(vm, arg(0), construct, new_target),
+        N_WEAKMAP_DELETE => vm.weak_map_delete(this, arg(0)),
+        N_WEAKMAP_GET => vm.weak_map_get(this, arg(0)),
+        N_WEAKMAP_GET_OR_INSERT => vm.weak_map_get_or_insert(this, arg(0), arg(1)),
+        N_WEAKMAP_GET_OR_INSERT_COMPUTED => {
+            vm.weak_map_get_or_insert_computed(this, arg(0), arg(1))
+        }
+        N_WEAKMAP_HAS => vm.weak_map_has(this, arg(0)),
+        N_WEAKMAP_SET => vm.weak_map_set(this, arg(0), arg(1)),
         N_ARR_IS_ARRAY => Ok(Val::bool(vm.is_array(arg(0))?)),
         N_ARR_ITER => make_iterator(vm, this),
         N_ITER_NEXT => iter_next(vm, this),
@@ -1466,6 +1494,24 @@ fn symbol_ctor<'gc>(
         Some(vm.to_string(desc)?)
     };
     Ok(vm.new_symbol(text))
+}
+
+/// `WeakMap` (ECMA-262 §24.3.1.1). Calling it without `new` is a `TypeError`.
+fn weak_map_ctor<'gc>(
+    vm: &mut Interp<'gc>,
+    iterable: Val<'gc>,
+    construct: bool,
+    new_target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !construct {
+        return Err(vm.type_error("WeakMap constructor cannot be invoked without 'new'"));
+    }
+    let map = vm.new_weak_map()?;
+    let map = apply_new_target(vm, map, new_target)?;
+    if vm.is_nullish(iterable) {
+        return Ok(map);
+    }
+    vm.map_load_iterable(map, iterable)
 }
 
 /// `Set` (ECMA-262 §24.2.1). Calling it without `new` is a `TypeError`.
@@ -3353,6 +3399,72 @@ impl Json<'_> {
             }
         }
     }
+}
+
+/// Spec: ECMA-262 §24.3.2 and §24.3.3. No `size`, `clear`, `forEach`, or `@@iterator`.
+fn install_weak_map<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = ctor(scope, "WeakMap", 0, N_WEAKMAP, function_proto, proto)?;
+    install(
+        scope,
+        proto,
+        proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "delete",
+                id: N_WEAKMAP_DELETE,
+                length: 1,
+            },
+            Method {
+                name: "get",
+                id: N_WEAKMAP_GET,
+                length: 1,
+            },
+            Method {
+                name: "getOrInsert",
+                id: N_WEAKMAP_GET_OR_INSERT,
+                length: 2,
+            },
+            Method {
+                name: "getOrInsertComputed",
+                id: N_WEAKMAP_GET_OR_INSERT_COMPUTED,
+                length: 2,
+            },
+            Method {
+                name: "has",
+                id: N_WEAKMAP_HAS,
+                length: 1,
+            },
+            Method {
+                name: "set",
+                id: N_WEAKMAP_SET,
+                length: 2,
+            },
+        ],
+    )?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "WeakMap".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(ctor)
 }
 
 /// Spec: ECMA-262 §24.2.2 and §24.2.3. `keys`, `values`, and `@@iterator` are one function.

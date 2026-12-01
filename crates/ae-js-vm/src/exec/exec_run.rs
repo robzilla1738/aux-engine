@@ -243,6 +243,9 @@ impl<'gc> Interp<'gc> {
         let set_proto = scope
             .handle_from_named_root::<JsCell>("set.proto")
             .map_err(host_gc)?;
+        let weak_map_proto = scope
+            .handle_from_named_root::<JsCell>("weak.map.proto")
+            .map_err(host_gc)?;
         Ok(Self {
             scope,
             program,
@@ -271,6 +274,7 @@ impl<'gc> Interp<'gc> {
             iter_proto,
             map_proto,
             set_proto,
+            weak_map_proto,
             frames: Vec::new(),
             envs: Vec::new(),
             arg_stack: Vec::new(),

@@ -348,7 +348,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence.
 
 ### N18 — M11 Standalone Multi-Language Embedding SDK & Reference Shells
-- **State**: `planned` (waits on `N12`, `N17`)
+- **State**: `verified` (checkpoint merged from `lane/n18-embed` @ `87c79bb`. `ae-embed` evaluates JavaScript through CDP `Runtime.evaluate` and reads accessible names. The C ABI is version 1. The headless shell prints one eval and the reference shell prints the ABI version and names. No AppKit window, Swift, Kotlin, measured cold start, or RSS.)
 - **Requirements covered**: §21 (`ae-embed` Rust API, versioned C ABI `libaux_engine`, generated Swift/Kotlin/Python/TypeScript bindings, `ae-shell` headed reference browser, `ae-shell-headless` CLI/server)
 - **Implementation prerequisites**: `N12` (`ae-kernel`/`ae-extensions`), `N17` (`ae-a11y`/`ae-devtools`)
 - **Scope**: `crates/ae-embed`, `crates/ae-shell`, `crates/ae-shell-headless`, `bindings/{c,swift,kotlin,python,ts}/`.

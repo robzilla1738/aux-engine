@@ -67,3 +67,10 @@ tier = 1
 max_unsafe_blocks = 85
 justification = "Direct bare-metal OS GPU FFI: exact non-variadic arm64 Objective-C/Metal message sends, shared-memory copies, Linux dlopen/dlsym, and Vulkan 1.3 command/resource calls. Every occurrence is encapsulated behind validated safe HAL operations with structured SAFETY proofs."
 evidence = ["live Metal compute test", "live Metal render-pass pixel test", "live Metal CPU golden comparisons for enumerated alpha/path/fractional-clip scenes", "Linux x86_64 strict compile/Clippy only; no Vulkan runtime evidence", "SAFETY review"]
+
+[[crate]]
+name = "ae-embed-ffi"
+tier = 1
+max_unsafe_blocks = 5
+justification = "C ABI for libaux_engine. Two unsafe no_mangle exports, one validated read of the expression bytes, one write of the caller length, and one write of the result bytes. Null pointers, short buffers, and invalid UTF-8 return status codes."
+evidence = ["Rust ABI tests for version, integer eval, null, UTF-8, truncation, and length", "Python ctypes smoke test of the cdylib", "SAFETY review"]

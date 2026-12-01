@@ -56,6 +56,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-embed"
+version = "0.1.0"
+dependencies = [
+ "ae-a11y",
+ "ae-devtools",
+]
+
+[[package]]
+name = "ae-embed-ffi"
+version = "0.1.0"
+dependencies = [
+ "ae-embed",
+]
+
+[[package]]
 name = "ae-encoding"
 version = "0.1.0"
 dependencies = [
@@ -242,6 +257,21 @@ dependencies = [
 [[package]]
 name = "ae-shader"
 version = "0.1.0"
+
+[[package]]
+name = "ae-shell"
+version = "0.1.0"
+dependencies = [
+ "ae-a11y",
+ "ae-embed",
+]
+
+[[package]]
+name = "ae-shell-headless"
+version = "0.1.0"
+dependencies = [
+ "ae-embed",
+]
 
 [[package]]
 name = "ae-specgen"

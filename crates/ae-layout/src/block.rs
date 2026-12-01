@@ -14,8 +14,8 @@ use crate::constraint::ConstraintSpace;
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, ExclusionSpace};
 use crate::flow::{
-    AbsContaining, Collapse, EPS, FloatEnv, InlineSolve, SolvedInline, content_width_spec,
-    float_origin, relative_shift, shift_fragment, solve_absolute, solve_inline,
+    AbsContaining, AbsStatic, Collapse, EPS, FloatEnv, InlineSolve, SolvedInline,
+    content_width_spec, float_origin, relative_shift, shift_fragment, solve_absolute, solve_inline,
 };
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
 use crate::inline::{self, InlineBody, InlineItem, LineContext};
@@ -232,6 +232,13 @@ pub(crate) struct FlowState {
     pub placed_in_flow: bool,
     pub saw_clearance: bool,
     pub saw_line: bool,
+    /// Static positions of direct block-level absolute children, by child index.
+    static_anchors: Vec<StaticAnchor>,
+}
+
+struct StaticAnchor {
+    index: usize,
+    pos: AbsStatic,
 }
 
 impl FlowState {
@@ -247,6 +254,7 @@ impl FlowState {
             placed_in_flow: false,
             saw_clearance: false,
             saw_line: false,
+            static_anchors: Vec::new(),
         }
     }
 }
@@ -357,6 +365,7 @@ fn layout_as_ifc(
     exclusions: &mut ExclusionSpace,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
+    note_ifc_static_absolutes(element, ctx, style, metrics, exclusions, state)?;
     let items = inline_items(element, &ctx.inherited)?;
     let line_ctx = LineContext {
         block: style,
@@ -404,7 +413,9 @@ fn layout_grouped(
             continue;
         }
         match classify(child, element, &ctx.inherited)? {
-            ChildKind::Skip => {}
+            ChildKind::Skip => {
+                note_grouped_static(child, index, !run.is_empty(), env, exclusions, state)?;
+            }
             ChildKind::Float(node) => {
                 run.push(InlineItem {
                     origin: index,
@@ -990,7 +1001,15 @@ fn place_abs_descendant(
         if walk.fragmented {
             return Err(LayoutError::unsupported("position", "absolute"));
         }
-        let mut laid = layout_absolute(element, inherited, walk.cb, walk.origin, walk.ctx)?;
+        let static_pos = recorded_static(walk.state, walk.path);
+        let mut laid = layout_absolute(
+            element,
+            inherited,
+            walk.cb,
+            walk.origin,
+            walk.ctx,
+            static_pos,
+        )?;
         prepend_path(&mut laid.containers, walk.path);
         walk.state.containers.append(&mut laid.containers);
         walk.state.children.push(laid.fragment);
@@ -1091,15 +1110,148 @@ fn prepend_path(containers: &mut [LaidQueryContainer], path: &[usize]) {
     }
 }
 
+/// Records static position for block-level absolutes that precede any inline or float.
+///
+/// An inline formatting context has no block cursor. A later float, or a float
+/// already in `exclusions`, leaves the position unrecorded.
+fn note_ifc_static_absolutes(
+    element: &ElementNode<'_>,
+    ctx: &BlockContext<'_>,
+    style: &UsedStyle,
+    metrics: &BoxMetrics,
+    exclusions: &ExclusionSpace,
+    state: &mut FlowState,
+) -> Result<(), LayoutError> {
+    if !state.floats.is_empty() || !exclusions.is_empty() {
+        return Ok(());
+    }
+    let inherited = ctx.inherited.child(style);
+    for (index, child) in element.children.iter().enumerate() {
+        let Node::Element(node) = child else {
+            break;
+        };
+        let used = resolve(node.style, &inherited)?;
+        if used.display == Display::None {
+            continue;
+        }
+        if used.position != Position::Absolute {
+            break;
+        }
+        if is_block_level(used.display) {
+            push_static_anchor(index, &used, ctx, style, metrics, state);
+        }
+    }
+    Ok(())
+}
+
+/// Records a direct block-level absolute seen by the block child loop.
+///
+/// A pending inline run, a float already in this box, or a non-empty exclusion
+/// space leaves the position unrecorded. The cursor and pending margin stay put.
+fn note_grouped_static(
+    node: &Node<'_>,
+    index: usize,
+    run_pending: bool,
+    env: &BoxEnv<'_>,
+    exclusions: &ExclusionSpace,
+    state: &mut FlowState,
+) -> Result<(), LayoutError> {
+    if run_pending || !state.floats.is_empty() || !exclusions.is_empty() {
+        return Ok(());
+    }
+    let Node::Element(element) = node else {
+        return Ok(());
+    };
+    let used = resolve(element.style, &env.ctx.inherited.child(env.style))?;
+    if used.position != Position::Absolute || !is_block_level(used.display) {
+        return Ok(());
+    }
+    push_static_anchor(index, &used, env.ctx, env.style, env.metrics, state);
+    Ok(())
+}
+
+fn push_static_anchor(
+    index: usize,
+    used: &UsedStyle,
+    ctx: &BlockContext<'_>,
+    style: &UsedStyle,
+    metrics: &BoxMetrics,
+    state: &mut FlowState,
+) {
+    let inline = if style.direction == ae_text::BaseDirection::Ltr {
+        metrics.padding.left
+    } else {
+        metrics.padding.right
+    };
+    state.static_anchors.push(StaticAnchor {
+        index,
+        pos: AbsStatic {
+            inline,
+            block: static_top(used, ctx, style, metrics, state),
+        },
+    });
+}
+
+/// `hypothetical_border_y - margin-top - border-top`.
+///
+/// Spec: CSS 2.2 §10.6.4. Same adjoining rules as [`flow_border_y`], including
+/// collapse through a parent with no border-top, padding-top, or min-height.
+/// Nothing is written back onto `state`, so the margin is not exported.
+fn static_top(
+    used: &UsedStyle,
+    ctx: &BlockContext<'_>,
+    style: &UsedStyle,
+    metrics: &BoxMetrics,
+    state: &FlowState,
+) -> f64 {
+    let can_top = !establishes_bfc(style, ctx.role)
+        && style.border.top <= EPS
+        && metrics.padding.top <= EPS
+        && metrics.min_height <= EPS;
+    let margin_top = margin_px(
+        &used.margin.top,
+        used.font_size,
+        used.root_font_size,
+        metrics.solved.content,
+    )
+    .unwrap_or(0.0);
+    let collapsed = Collapse::from_margin(margin_top);
+    let tentative = state.cursor + state.pending.adjoin(collapsed).size();
+    let border_y = if !state.placed_in_flow && can_top {
+        state.cursor
+    } else {
+        tentative
+    };
+    let border_top = if ctx.resume.is_none() {
+        style.border.top
+    } else {
+        0.0
+    };
+    border_y - margin_top - border_top
+}
+
+fn recorded_static(state: &FlowState, path: &[usize]) -> Option<AbsStatic> {
+    let index = match path {
+        [index] => *index,
+        _ => return None,
+    };
+    state
+        .static_anchors
+        .iter()
+        .find(|anchor| anchor.index == index)
+        .map(|anchor| anchor.pos)
+}
+
 fn layout_absolute(
     element: &ElementNode<'_>,
     inherited: &Inherited,
     cb: &AbsContaining,
     origin: (f64, f64),
     ctx: &BlockContext<'_>,
+    static_pos: Option<AbsStatic>,
 ) -> Result<LaidBox, LayoutError> {
     let used = resolve(element.style, inherited)?;
-    let solved = solve_absolute(&used, *cb)?;
+    let solved = solve_absolute(&used, *cb, static_pos)?;
     let constraint = ConstraintSpace {
         available_inline: cb.width,
         available_block: Some(cb.height),

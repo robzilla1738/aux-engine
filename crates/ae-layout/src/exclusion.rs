@@ -69,6 +69,10 @@ impl ExclusionSpace {
         self.floats.len()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.floats.is_empty()
+    }
+
     /// Inline interval inside `[left, right]` not covered by floats overlapping
     /// `[y, y + height)`.
     #[must_use]

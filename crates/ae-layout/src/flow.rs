@@ -320,15 +320,33 @@ pub(crate) struct AbsUsed {
     pub content_height: f64,
 }
 
+/// Hypothetical static position recorded for one absolutely positioned box.
+///
+/// `inline` is static `left` in LTR and static `right` in RTL. `block` is
+/// static `top`. Both are distances from the containing block's padding edge.
+/// A missing value is not guessed as `0`.
+///
+/// Spec: CSS 2.2 §10.3.7 and §10.6.4.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AbsStatic {
+    pub inline: f64,
+    pub block: f64,
+}
+
 /// Solves an absolutely positioned non-replaced box.
 ///
-/// Static position (§10.3.7 rules that guess the hypothetical flow position)
-/// and shrink-to-fit widths are [`LayoutError::Unsupported`].
+/// `static_pos` fills an axis whose insets are both `auto` when that axis size
+/// is definite. Shrink-to-fit stays unsupported. `None` does not place at `0`.
 ///
 /// # Errors
-/// Returns [`LayoutError::Unsupported`] for static position, shrink-to-fit,
-/// or a non-initial `min-*` / `max-*` constraint.
-pub(crate) fn solve_absolute(style: &UsedStyle, cb: AbsContaining) -> Result<AbsUsed, LayoutError> {
+/// Returns [`LayoutError::Unsupported`] for a missing static position,
+/// shrink-to-fit, an auto margin on a static-position axis, or a non-initial
+/// `min-*` / `max-*` constraint.
+pub(crate) fn solve_absolute(
+    style: &UsedStyle,
+    cb: AbsContaining,
+    static_pos: Option<AbsStatic>,
+) -> Result<AbsUsed, LayoutError> {
     let font = style.font_size;
     let root = style.root_font_size;
     reject_abs_limit(
@@ -355,25 +373,66 @@ pub(crate) fn solve_absolute(style: &UsedStyle, cb: AbsContaining) -> Result<Abs
     let pad_bottom = padding_px(&style.padding.bottom, font, root, cb.width);
     let extra_x = style.border.horizontal() + pad_left + pad_right;
     let extra_y = style.border.vertical() + pad_top + pad_bottom;
+    let width_basis = Some(cb.width);
+    let mut left = definite_px(&style.inset.left, style, width_basis, "left")?;
+    let mut right = definite_px(&style.inset.right, style, width_basis, "right")?;
+    let width = definite_content(&style.width, style, width_basis, extra_x, "width")?;
+    let margin_left = definite_px(&style.margin.left, style, width_basis, "margin-left")?;
+    let margin_right = definite_px(&style.margin.right, style, width_basis, "margin-right")?;
+    let inline_margin = if cb.ltr { margin_left } else { margin_right };
+    let inline_margin_name = if cb.ltr {
+        "margin-left"
+    } else {
+        "margin-right"
+    };
+    fill_static_inset(
+        &mut left,
+        &mut right,
+        width,
+        StaticInset {
+            value: static_pos.map(|pos| pos.inline),
+            prefer_start: cb.ltr,
+            margin: inline_margin,
+            auto_size: "width",
+            margin_name: inline_margin_name,
+        },
+    )?;
     let (border_x, content_width) = solve_axis(&AbsAxis {
-        start: definite_px(&style.inset.left, style, Some(cb.width), "left")?,
-        size: definite_content(&style.width, style, Some(cb.width), extra_x, "width")?,
-        end: definite_px(&style.inset.right, style, Some(cb.width), "right")?,
-        margin_start: definite_px(&style.margin.left, style, Some(cb.width), "margin-left")?,
-        margin_end: definite_px(&style.margin.right, style, Some(cb.width), "margin-right")?,
+        start: left,
+        size: width,
+        end: right,
+        margin_start: margin_left,
+        margin_end: margin_right,
         extra: extra_x,
         containing: cb.width,
         prefer_start: cb.ltr,
         auto_start: "left",
         auto_size: "width",
     })?;
+    let mut top = definite_px(&style.inset.top, style, Some(cb.height), "top")?;
+    let mut bottom = definite_px(&style.inset.bottom, style, Some(cb.height), "bottom")?;
+    let height = definite_content(&style.height, style, Some(cb.height), extra_y, "height")?;
+    // Vertical margin percentages resolve against the containing block width.
+    let margin_top = definite_px(&style.margin.top, style, width_basis, "margin-top")?;
+    let margin_bottom = definite_px(&style.margin.bottom, style, width_basis, "margin-bottom")?;
+    fill_static_inset(
+        &mut top,
+        &mut bottom,
+        height,
+        StaticInset {
+            value: static_pos.map(|pos| pos.block),
+            prefer_start: true,
+            margin: margin_top,
+            auto_size: "height",
+            margin_name: "margin-top",
+        },
+    )?;
     let (border_y, content_height) = solve_axis(&AbsAxis {
-        start: definite_px(&style.inset.top, style, Some(cb.height), "top")?,
-        size: definite_content(&style.height, style, Some(cb.height), extra_y, "height")?,
-        end: definite_px(&style.inset.bottom, style, Some(cb.height), "bottom")?,
-        // Vertical margin percentages resolve against the containing block width.
-        margin_start: definite_px(&style.margin.top, style, Some(cb.width), "margin-top")?,
-        margin_end: definite_px(&style.margin.bottom, style, Some(cb.width), "margin-bottom")?,
+        start: top,
+        size: height,
+        end: bottom,
+        margin_start: margin_top,
+        margin_end: margin_bottom,
         extra: extra_y,
         containing: cb.height,
         prefer_start: true,
@@ -386,6 +445,45 @@ pub(crate) fn solve_absolute(style: &UsedStyle, cb: AbsContaining) -> Result<Abs
         content_width,
         content_height,
     })
+}
+
+#[derive(Clone, Copy)]
+struct StaticInset {
+    value: Option<f64>,
+    prefer_start: bool,
+    margin: Option<f64>,
+    auto_size: &'static str,
+    margin_name: &'static str,
+}
+
+/// Uses a recorded static inset when both ends are `auto`.
+///
+/// An auto size stays shrink-to-fit (`width` / `height`). An auto margin on the
+/// anchored side stays unsupported. Specified insets are left alone.
+fn fill_static_inset(
+    start: &mut Option<f64>,
+    end: &mut Option<f64>,
+    size: Option<f64>,
+    fill: StaticInset,
+) -> Result<(), LayoutError> {
+    let Some(inset) = fill.value else {
+        return Ok(());
+    };
+    if start.is_some() || end.is_some() {
+        return Ok(());
+    }
+    if size.is_none() {
+        return Err(LayoutError::unsupported(fill.auto_size, "auto"));
+    }
+    if fill.margin.is_none() {
+        return Err(LayoutError::unsupported(fill.margin_name, "auto"));
+    }
+    if fill.prefer_start {
+        *start = Some(inset);
+    } else {
+        *end = Some(inset);
+    }
+    Ok(())
 }
 
 struct AbsAxis {

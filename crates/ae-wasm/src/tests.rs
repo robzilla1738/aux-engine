@@ -2442,12 +2442,7 @@ fn br_on_non_null_passes_the_funcref_to_the_label() -> Result<(), Error> {
         exports(&[("run", 0, 0)])?,
         code(&[&[0x00, 0x41, 0x01, 0x0b]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&signature),
-        Err(Error::Unsupported {
-            detail: "non-integer function"
-        })
-    ));
+    assert!(Module::parse(&signature).is_ok());
     Ok(())
 }
 
@@ -2702,16 +2697,6 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
             detail: "function index"
         })
     ));
-    let signature = module_bytes(&[
-        section(1, &[1, 0x60, 1, 0x64, 0x70, 0])?,
-        func_section(&[0])?,
-    ]);
-    assert!(matches!(
-        Module::parse(&signature),
-        Err(Error::Unsupported {
-            detail: "non-integer function"
-        })
-    ));
     Ok(())
 }
 
@@ -2785,16 +2770,6 @@ fn funcref_param_and_result_round_trip() -> Result<(), Error> {
             detail: "type mismatch"
         })
     ));
-    let nonnull = module_bytes(&[
-        section(1, &[1, 0x60, 0, 1, 0x64, 0x70])?,
-        func_section(&[0])?,
-    ]);
-    assert!(matches!(
-        Module::parse(&nonnull),
-        Err(Error::Unsupported {
-            detail: "non-integer function"
-        })
-    ));
     let externref = module_bytes(&[section(1, &[1, 0x60, 1, 0x6f, 0])?, func_section(&[0])?]);
     assert!(matches!(
         Module::parse(&externref),
@@ -2802,6 +2777,90 @@ fn funcref_param_and_result_round_trip() -> Result<(), Error> {
             detail: "non-integer function"
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn nonnull_funcref_param_rejects_null() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x64, 0x70, 1, 0x7f, 0x60, 0, 1, 0x64, 0x70,
+            ],
+        )?,
+        func_section(&[0, 1, 2, 0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[
+            ("take", 0, 1),
+            ("made", 0, 2),
+            ("live", 0, 3),
+            ("round", 0, 4),
+            ("indirect", 0, 5),
+        ])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 1])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x20, 0x00, 0x14, 0x00, 0x0b],
+            &[0x00, 0xD2, 0x00, 0xD4, 0x0b],
+            &[0x00, 0xD2, 0x00, 0xD4, 0x10, 0x01, 0x0b],
+            &[0x00, 0x10, 0x02, 0x14, 0x00, 0x0b],
+            &[0x00, 0xD2, 0x00, 0xD4, 0x41, 0x00, 0x11, 0x01, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(
+        only_i32(instance.invoke("take", &[Value::FuncRef(Some(0))])?)?,
+        7
+    );
+    assert_eq!(instance.invoke("made", &[])?, vec![Value::FuncRef(Some(0))]);
+    assert_eq!(only_i32(instance.invoke("live", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("round", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("indirect", &[])?)?, 7);
+    assert!(matches!(
+        instance.invoke("take", &[Value::FuncRef(None)]),
+        Err(Error::Invalid {
+            detail: "argument type"
+        })
+    ));
+
+    let nullable = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x64, 0x70, 1, 0x7f])?,
+        func_section(&[0, 1, 0])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x20, 0x00, 0x14, 0x00, 0x0b],
+            &[0x00, 0xD2, 0x00, 0x10, 0x01, 0x0b],
+        ])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&nullable),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let bare = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x64, 0x70])?,
+        func_section(&[0])?,
+        code(&[&[0x00, 0xD2, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bare),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let trap = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x64, 0x70, 1, 0x7f])?,
+        func_section(&[0, 1, 0])?,
+        exports(&[("run", 0, 2)])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x20, 0x00, 0x14, 0x00, 0x0b],
+            &[0x00, 0xD0, 0x70, 0xD4, 0x10, 0x01, 0x0b],
+        ])?,
+    ]);
+    expect_trap(invoke(&trap, "run", &[]), Trap::NullReference)?;
     Ok(())
 }
 

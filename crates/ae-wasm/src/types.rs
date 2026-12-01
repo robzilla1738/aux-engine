@@ -62,6 +62,22 @@ impl ValType {
             })
         )
     }
+
+    /// `(ref func)`. Null does not satisfy it.
+    pub(crate) const fn is_nonnull_funcref(self) -> bool {
+        matches!(
+            self,
+            Self::Ref(RefType {
+                nullable: false,
+                heap: HeapType::Abstract(AbstractHeap::Func),
+            })
+        )
+    }
+
+    /// Either funcref form. Not an externref.
+    pub(crate) const fn is_funcref(self) -> bool {
+        self.is_nullable_funcref() || self.is_nonnull_funcref()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

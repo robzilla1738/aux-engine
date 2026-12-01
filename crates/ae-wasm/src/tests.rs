@@ -208,6 +208,34 @@ fn trap_trunc_f64(opcode: u8, result: u8, value: f64) -> Result<(), Error> {
     expect_trap(run_body(result, &body), Trap::InvalidConversionToInteger)
 }
 
+fn trunc_sat_f32_i32(sub: u8, value: f32) -> Result<u32, Error> {
+    let mut body = vec![0x00];
+    push_f32(&mut body, value);
+    body.extend([0xFC, sub, 0x0B]);
+    only_i32(run_body(0x7F, &body)?)
+}
+
+fn trunc_sat_f64_i32(sub: u8, value: f64) -> Result<u32, Error> {
+    let mut body = vec![0x00];
+    push_f64(&mut body, value);
+    body.extend([0xFC, sub, 0x0B]);
+    only_i32(run_body(0x7F, &body)?)
+}
+
+fn trunc_sat_f32_i64(sub: u8, value: f32) -> Result<u64, Error> {
+    let mut body = vec![0x00];
+    push_f32(&mut body, value);
+    body.extend([0xFC, sub, 0x0B]);
+    only_i64(run_body(0x7E, &body)?)
+}
+
+fn trunc_sat_f64_i64(sub: u8, value: f64) -> Result<u64, Error> {
+    let mut body = vec![0x00];
+    push_f64(&mut body, value);
+    body.extend([0xFC, sub, 0x0B]);
+    only_i64(run_body(0x7E, &body)?)
+}
+
 fn bits_i32(value: i32) -> u32 {
     u32::from_ne_bytes(value.to_ne_bytes())
 }
@@ -735,8 +763,64 @@ fn truncating_float_to_int_traps_out_of_range() -> Result<(), Error> {
     let prefix = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC])?;
     assert!(matches!(
         Module::parse(&prefix),
+        Err(Error::Malformed { .. })
+    ));
+    let memory_init = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x08])?;
+    assert!(matches!(
+        Module::parse(&memory_init),
         Err(Error::Unsupported { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn saturating_trunc_does_not_trap() -> Result<(), Error> {
+    trap_trunc_f64(0xAA, 0x7F, f64::NAN)?;
+    assert_eq!(trunc_sat_f64_i32(0x02, f64::NAN)?, 0);
+
+    trap_trunc_f64(0xAB, 0x7F, -1.0)?;
+    assert_eq!(trunc_sat_f64_i32(0x03, -1.0)?, 0);
+
+    trap_trunc_f64(0xAA, 0x7F, f64::INFINITY)?;
+    assert_eq!(trunc_sat_f64_i32(0x02, f64::INFINITY)?, bits_i32(i32::MAX));
+    assert_eq!(
+        trunc_sat_f64_i32(0x02, f64::NEG_INFINITY)?,
+        bits_i32(i32::MIN)
+    );
+    assert_eq!(trunc_sat_f64_i32(0x03, f64::INFINITY)?, u32::MAX);
+    assert_eq!(trunc_sat_f64_i32(0x03, f64::NEG_INFINITY)?, 0);
+
+    assert_eq!(trunc_sat_f64_i32(0x02, 1.9)?, 1);
+    assert_eq!(trunc_sat_f64_i32(0x02, -1.9)?, bits_i32(-1));
+    assert_eq!(trunc_sat_f64_i32(0x03, -0.9)?, 0);
+
+    let two_63 = 9_223_372_036_854_775_808.0;
+    trap_trunc_f64(0xB0, 0x7E, two_63)?;
+    assert_eq!(trunc_sat_f64_i64(0x06, two_63)?, bits_i64(i64::MAX));
+    assert_eq!(
+        trunc_sat_f64_i64(0x07, 18_446_744_073_709_551_616.0)?,
+        u64::MAX
+    );
+    assert_eq!(trunc_sat_f64_i64(0x07, two_63)?, 9_223_372_036_854_775_808);
+
+    let two_63_f32 = f32::from_bits(0x5F00_0000);
+    trap_trunc_f32(0xAE, 0x7E, two_63_f32)?;
+    assert_eq!(trunc_sat_f32_i64(0x04, two_63_f32)?, bits_i64(i64::MAX));
+
+    assert_eq!(trunc_sat_f32_i32(0x00, 1.9)?, 1);
+    assert_eq!(trunc_sat_f32_i32(0x00, -1.9)?, bits_i32(-1));
+    assert_eq!(trunc_sat_f32_i32(0x01, 1.9)?, 1);
+    assert_eq!(trunc_sat_f32_i64(0x05, 1.9)?, 1);
+
+    assert_eq!(
+        only_f64_bits(run_body(0x7C, &[0x00, 0x41, 0x7F, 0xB7, 0x0B])?)?,
+        (-1.0f64).to_bits()
+    );
+    let nan32 = 0x7F80_0001u32;
+    let mut nan_i32 = vec![0x00, 0x43];
+    nan_i32.extend(nan32.to_le_bytes());
+    nan_i32.extend([0xBC, 0x0B]);
+    assert_eq!(only_i32(run_body(0x7F, &nan_i32)?)?, nan32);
     Ok(())
 }
 

@@ -46,9 +46,10 @@
 //! (execution) for types, imports, functions, memories, globals, exports,
 //! integer code, and f32/f64 constants, arithmetic, comparisons, unary
 //! operators, min, max, copysign, little-endian f32/f64 loads and stores,
-//! non-trapping conversions, reinterpret, and non-saturating truncating
-//! float-to-int conversions. Those truncations trap when the value is NaN,
-//! infinite, or out of range. Saturating trunc is not implemented.
+//! non-trapping conversions, reinterpret, non-saturating truncating
+//! float-to-int conversions, and saturating truncations. Non-saturating
+//! truncations trap when the value is NaN, infinite, or out of range.
+//! Saturating truncations do not trap.
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.

@@ -38,7 +38,8 @@
 //! not satisfy a non-null parameter. Externref, a non-null table, and a second
 //! table stay unsupported. The one funcref table may be exported, and
 //! `Instance::table` returns its slots (`None` is null, `Some` is a function
-//! index). A tag export stays unsupported.
+//! index). `Instance::tag` returns an exported tag's index. A tag import
+//! stays unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and
@@ -48,8 +49,8 @@
 //! before global. Each tag is attribute `0x00` and a function type with no
 //! results. `throw` pops those parameters. A `try_table` catch branches to its
 //! label with them. `catch_all` branches with no values. Otherwise `throw`
-//! traps. `catch_ref`, `catch_all_ref`, `throw_ref`, a tag import, and a tag
-//! export stay unsupported.
+//! traps. `catch_ref`, `catch_all_ref`, `throw_ref`, and a tag import stay
+//! unsupported. `Instance::tag` returns an exported tag's index.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -227,6 +228,7 @@ pub(crate) enum ExportKind {
     Table,
     Memory,
     Global,
+    Tag,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1390,7 +1392,7 @@ fn parse_exports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
             0x01 => ExportKind::Table,
             0x02 => ExportKind::Memory,
             0x03 => ExportKind::Global,
-            0x04 => return Err(Error::unsupported("tag export")),
+            0x04 => ExportKind::Tag,
             _ => return Err(Error::malformed(offset, "export kind")),
         };
         let index = reader.u32()?;
@@ -1399,6 +1401,7 @@ fn parse_exports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
             ExportKind::Table => module.tables.len(),
             ExportKind::Memory => module.memories.len(),
             ExportKind::Global => module.globals.len(),
+            ExportKind::Tag => module.tags.len(),
         };
         if to_index(index)? >= len {
             return Err(Error::invalid("export index"));

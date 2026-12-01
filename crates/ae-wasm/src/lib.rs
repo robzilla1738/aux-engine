@@ -58,8 +58,8 @@
 //! after memory and before global. Each tag is attribute `0x00` and a function
 //! type with no results. `throw` pops those parameters. A `try_table` catch
 //! branches to its label with them. `catch_all` branches with no values.
-//! Otherwise `throw` traps. `catch_ref`, `catch_all_ref`, `throw_ref`, a tag
-//! import, and a tag export stay unsupported.
+//! Otherwise `throw` traps. `catch_ref`, `catch_all_ref`, `throw_ref`, and a
+//! tag import stay unsupported. `Instance::tag` returns an exported tag's index.
 //! Non-saturating truncations trap when the value is NaN, infinite, or out of
 //! range.
 //! Saturating truncations do not trap.
@@ -114,7 +114,8 @@
 //! are allowed. A null does not satisfy a non-null parameter.
 //! Externref, a non-null table, and a second table stay unsupported. The one
 //! funcref table may be exported, and `Instance::table` returns its slots
-//! (`None` is null, `Some` is a function index). A tag export stays unsupported.
+//! (`None` is null, `Some` is a function index). `Instance::tag` returns an
+//! exported tag's index. A tag import stays unsupported.
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.

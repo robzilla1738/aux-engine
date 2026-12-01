@@ -371,6 +371,21 @@ impl Instance {
         Ok(self.table.as_slice())
     }
 
+    /// Index of an exported tag.
+    ///
+    /// Two tags with the same type have different indices. The index is the
+    /// tag's position in the tag section.
+    ///
+    /// # Errors
+    /// No tag is exported under `name`.
+    pub fn tag(&self, name: &str) -> Result<u32, Error> {
+        let index = self.export_index(name, ExportKind::Tag)?;
+        if to_index(index)? >= self.module.tags.len() {
+            return Err(Error::broken("tag"));
+        }
+        Ok(index)
+    }
+
     /// Current value of an exported global.
     ///
     /// # Errors

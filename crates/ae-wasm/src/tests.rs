@@ -5585,8 +5585,8 @@ fn exported_funcref_table_returns_its_slots() -> Result<(), Error> {
     let tag = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, exports(&[("t", 4, 0)])?]);
     assert!(matches!(
         Module::parse(&tag),
-        Err(Error::Unsupported {
-            detail: "tag export"
+        Err(Error::Invalid {
+            detail: "export index"
         })
     ));
     let duplicate = module_bytes(&[
@@ -5989,6 +5989,65 @@ fn try_table_catch_all_discards_the_payload() -> Result<(), Error> {
         Module::parse(&missing),
         Err(Error::Invalid {
             detail: "unknown label"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn exported_tag_returns_its_index() -> Result<(), Error> {
+    // Both tags have the same type. The export returns the tag index, so the
+    // second tag is 1. Throwing tag 0 still returns 7.
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x7f])?,
+        func_section(&[1])?,
+        section(13, &[2, 0x00, 0, 0x00, 0])?,
+        exports(&[("run", 0, 0), ("a", 4, 0), ("b", 4, 1)])?,
+        code(&[&[
+            0x00, 0x1F, 0x7F, 0x01, 0x00, 0x00, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0B,
+        ]])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.tag("a")?, 0);
+    assert_eq!(instance.tag("b")?, 1);
+    assert_eq!(only_i32(instance.invoke("run", &[])?)?, 7);
+    assert!(matches!(
+        instance.tag("run"),
+        Err(Error::Invalid { detail: "export" })
+    ));
+    assert!(matches!(
+        instance.invoke("a", &[]),
+        Err(Error::Invalid { detail: "export" })
+    ));
+
+    let missing = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        section(13, &[2, 0x00, 0, 0x00, 0])?,
+        exports(&[("a", 4, 2)])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "export index"
+        })
+    ));
+    let none = module_bytes(&[exports(&[("a", 4, 0)])?]);
+    assert!(matches!(
+        Module::parse(&none),
+        Err(Error::Invalid {
+            detail: "export index"
+        })
+    ));
+    let bad_kind = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        section(13, &[1, 0x00, 0])?,
+        exports(&[("a", 5, 0)])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bad_kind),
+        Err(Error::Malformed {
+            detail: "export kind",
+            ..
         })
     ));
     Ok(())

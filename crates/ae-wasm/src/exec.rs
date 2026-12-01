@@ -896,6 +896,7 @@ impl Instance {
                 *slot = value;
             }
             Op::RefNull => stack.push(Value::FuncRef(None)),
+            Op::RefNullExn => stack.push(Value::ExnRef(None)),
             Op::RefIsNull => {
                 let func = pop_funcref(stack)?;
                 stack.push(Value::I32(u32::from(func.is_none())));

@@ -1539,17 +1539,19 @@ impl Checker<'_> {
         Ok(false)
     }
 
-    /// `ref.null` funcref. The heap type immediate must be `-16` (`0x70`).
+    /// `ref.null`. The heap type is `-16` (`0x70`) or `-23` (`0x69`).
     ///
-    /// Any other heap type, including externref `-17` and a type index, is
-    /// `"reference type"`. A missing immediate is malformed. Pushes null.
+    /// Func pushes a null funcref and exn pushes a null exnref. Any other
+    /// heap type, including externref `-17` and a type index, is
+    /// `"reference type"`. A missing immediate is malformed.
     fn ref_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
-        let heap = reader.s33()?;
-        if heap != -16 {
-            return Err(Error::unsupported("reference type"));
-        }
-        self.push_val(nullable_funcref())?;
-        self.ops.push(Op::RefNull);
+        let (ty, op) = match reader.s33()? {
+            -16 => (nullable_funcref(), Op::RefNull),
+            -23 => (nullable_exnref(), Op::RefNullExn),
+            _ => return Err(Error::unsupported("reference type")),
+        };
+        self.push_val(ty)?;
+        self.ops.push(op);
         Ok(false)
     }
 

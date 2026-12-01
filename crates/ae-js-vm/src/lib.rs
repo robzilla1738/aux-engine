@@ -54,8 +54,9 @@
 //! bits are rebuilt from its [`ae_gc::GcField`] after a moving collection.
 //!
 //! Absent from this tier: modules, `async`, generators, `Proxy`, `WeakMap`,
-//! typed arrays, the `BigInt` global and wrapper objects (literals and their
-//! arithmetic are present), `Promise`, `Intl`, `Temporal`, `Date`, `Map`/`Set`,
+//! typed arrays, `BigInt` wrapper objects and `BigInt.prototype` methods (the
+//! `BigInt` global, literals, and their arithmetic are present), `Promise`,
+//! `Intl`, `Temporal`, `Date`, `Map`/`Set`,
 //! direct `eval` into the caller environment, and an x86-64 or executing JIT.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
 
@@ -199,6 +200,87 @@ mod tests {
         eval(&mut realm, "kept = 1n")?;
         realm.restore(&saved)?;
         assert_eq!(eval(&mut realm, "kept + 1n")?, "42");
+        Ok(())
+    }
+
+    #[test]
+    fn bigint_global_and_fixed_width_wrapping() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §21.2.1.1 (`BigInt(value)`), §7.1.13 (`ToBigInt`),
+        // §7.1.14 (`StringToBigInt`), §21.2.2.1–2 (`asIntN` / `asUintN`).
+        assert_eq!(eval(&mut realm, "typeof BigInt")?, "function");
+        assert_eq!(eval(&mut realm, "BigInt.length")?, "1");
+        assert_eq!(eval(&mut realm, "BigInt(42) === 42n")?, "true");
+        assert_eq!(realm.eval("BigInt(42)")?.type_of, "bigint");
+        assert_eq!(eval(&mut realm, "BigInt(-7)")?, "-7");
+        assert_eq!(eval(&mut realm, "BigInt(42n) === 42n")?, "true");
+        assert_eq!(eval(&mut realm, "BigInt('0x10') === 16n")?, "true");
+        assert_eq!(eval(&mut realm, "BigInt('  -12 ') === -12n")?, "true");
+        assert_eq!(eval(&mut realm, "BigInt('') === 0n")?, "true");
+        assert_eq!(eval(&mut realm, "BigInt(true) === 1n")?, "true");
+        assert_eq!(eval(&mut realm, "BigInt(false) === 0n")?, "true");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "BigInt({ valueOf: function () { return '9' } }) === 9n"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(&mut realm, "try { BigInt('x') } catch (e) { e.name }")?,
+            "SyntaxError"
+        );
+        assert_throws(&mut realm, "BigInt(1.5)", "RangeError")?;
+        assert_throws(&mut realm, "BigInt(NaN)", "RangeError")?;
+        assert_throws(&mut realm, "BigInt(Infinity)", "RangeError")?;
+        assert_throws(&mut realm, "BigInt(-Infinity)", "RangeError")?;
+        assert_throws(&mut realm, "BigInt('x')", "SyntaxError")?;
+        assert_throws(&mut realm, "BigInt('1.5')", "SyntaxError")?;
+        assert_throws(&mut realm, "BigInt(undefined)", "TypeError")?;
+        assert_throws(&mut realm, "BigInt()", "TypeError")?;
+        assert_throws(&mut realm, "BigInt(null)", "TypeError")?;
+        assert_throws(&mut realm, "BigInt(Symbol())", "TypeError")?;
+        assert_throws(&mut realm, "new BigInt(1n)", "TypeError")?;
+        // Fixed-width wrapping, including `ToIndex` / `ToBigInt` argument
+        // conversion (a Number value converts only through `BigInt` itself).
+        assert_eq!(eval(&mut realm, "BigInt.asIntN(8, 255n) === -1n")?, "true");
+        assert_eq!(eval(&mut realm, "BigInt.asUintN(8, -1n) === 255n")?, "true");
+        assert_eq!(eval(&mut realm, "BigInt.asIntN(0, 5n) === 0n")?, "true");
+        assert_eq!(eval(&mut realm, "BigInt.asUintN(0, -5n) === 0n")?, "true");
+        assert_eq!(
+            eval(&mut realm, "BigInt.asIntN(8, 128n) === -128n")?,
+            "true"
+        );
+        assert_eq!(
+            eval(&mut realm, "BigInt.asIntN(8, -129n) === 127n")?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "BigInt.asUintN(64, -1n) === 18446744073709551615n"
+            )?,
+            "true"
+        );
+        assert_eq!(eval(&mut realm, "BigInt.asIntN(8, '255') === -1n")?, "true");
+        assert_eq!(eval(&mut realm, "BigInt.asUintN(2.9, -1n) === 3n")?, "true");
+        assert_eq!(
+            eval(&mut realm, "BigInt.asIntN(undefined, 5n) === 0n")?,
+            "true"
+        );
+        assert_throws(&mut realm, "BigInt.asIntN(-1, 1n)", "RangeError")?;
+        assert_throws(&mut realm, "BigInt.asUintN(-2, 1n)", "RangeError")?;
+        assert_throws(&mut realm, "BigInt.asIntN(8, 255)", "TypeError")?;
+        assert_throws(&mut realm, "BigInt.asIntN(8, undefined)", "TypeError")?;
+        assert_throws(&mut realm, "BigInt.asIntN(8n, 1n)", "TypeError")?;
+        assert_throws(&mut realm, "BigInt.asIntN(8, 'x')", "SyntaxError")?;
+        // The global survives a realm snapshot through its stable native ids.
+        let saved = realm.snapshot()?;
+        realm.restore(&saved)?;
+        assert_eq!(
+            eval(&mut realm, "BigInt('3') + BigInt.asUintN(4, -1n)")?,
+            "18"
+        );
         Ok(())
     }
 

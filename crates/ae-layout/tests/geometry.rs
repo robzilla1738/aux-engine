@@ -1473,7 +1473,7 @@ fn absolute_static_inline_with_specified_top() -> Result<(), String> {
 }
 
 #[test]
-fn absolute_static_shrink_to_fit_width_is_unsupported() -> Result<(), String> {
+fn absolute_static_shrinks_empty_width_to_zero() -> Result<(), String> {
     let root_style = styles(&[("display", "block"), ("height", "100px")]);
     let abs_style = styles(&[
         ("position", "absolute"),
@@ -1484,11 +1484,13 @@ fn absolute_static_shrink_to_fit_width_is_unsupported() -> Result<(), String> {
         &root_style,
         vec![Node::Element(element(&abs_style, Vec::new()))],
     );
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "width",
-        "auto",
-    )
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 100.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 0.0, 10.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
 }
 
 #[test]
@@ -1819,7 +1821,7 @@ fn absolute_zero_min_width_and_none_max_width_keep_insets() -> Result<(), String
 }
 
 #[test]
-fn absolute_min_width_does_not_place_shrink_to_fit() -> Result<(), String> {
+fn absolute_min_width_grows_shrink_to_fit() -> Result<(), String> {
     let root_style = styles(&[("display", "block"), ("height", "100px")]);
     let both_auto = styles(&[
         ("position", "absolute"),
@@ -1844,11 +1846,267 @@ fn absolute_min_width_does_not_place_shrink_to_fit() -> Result<(), String> {
             &root_style,
             vec![Node::Element(element(abs_style, Vec::new()))],
         );
-        expect_unsupported(
-            layout(&root, &fonts, &ConstraintSpace::horizontal(200.0)),
-            "width",
-            "auto",
-        )?;
+        let tree = layout(&root, &fonts, &ConstraintSpace::horizontal(200.0))
+            .map_err(|err| err.to_string())?;
+        let abs = find_box(&tree.fragment_tree.root, 40.0, 10.0)?;
+        near("abs x", abs.rect.x, 0.0)?;
+        near("abs y", abs.rect.y, 0.0)?;
     }
+    Ok(())
+}
+
+fn mono_styles(pairs: &[(&str, &str)]) -> ComputedStyle {
+    let mut all = vec![("font-family", "Aux Mono"), ("font-size", "16px")];
+    all.extend_from_slice(pairs);
+    styles(&all)
+}
+
+/// Widths of unbreakable text runs. Each equals `measure_text` for Aux Mono.
+fn mono_run_widths(parts: &[&str]) -> Result<Vec<f64>, String> {
+    let style = mono_styles(&[("display", "block")]);
+    let children = parts.iter().copied().map(Node::Text).collect();
+    let root = element(&style, children);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(800.0))
+        .map_err(|err| err.to_string())?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let widths: Vec<f64> = all
+        .into_iter()
+        .filter(|fragment| matches!(fragment.kind, FragmentKind::Text))
+        .map(|fragment| {
+            fragment
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.advance)
+                .sum::<f64>()
+        })
+        .collect();
+    if widths.len() != parts.len() {
+        return Err(format!("{} text runs, want {}", widths.len(), parts.len()));
+    }
+    Ok(widths)
+}
+
+fn lay_absolute<'a>(
+    root_pairs: &[(&str, &str)],
+    abs_style: &'a ComputedStyle,
+    children: Vec<Node<'a>>,
+    cb_width: f64,
+) -> Result<ae_layout::LayoutResult, String> {
+    let mut pairs = vec![("display", "block"), ("height", "40px")];
+    pairs.extend_from_slice(root_pairs);
+    let root_style = styles(&pairs);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(abs_style, children))],
+    );
+    layout(&root, &fonts()?, &ConstraintSpace::horizontal(cb_width)).map_err(|err| err.to_string())
+}
+
+#[test]
+fn absolute_empty_shrink_sits_on_the_right_edge() -> Result<(), String> {
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("right", "0px"),
+        ("width", "auto"),
+        ("top", "0px"),
+        ("height", "10px"),
+    ]);
+    let tree = lay_absolute(&[], &abs_style, Vec::new(), 200.0)?;
+    near("root width", tree.fragment_tree.root.rect.width, 200.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 0.0, 10.0)?;
+    near("abs width", abs.rect.width, 0.0)?;
+    near("abs x", abs.rect.x, 200.0)?;
+    near("right edge", abs.rect.x + abs.rect.width, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_shrink_uses_max_content_when_it_fits() -> Result<(), String> {
+    let widths = mono_run_widths(&["AB"])?;
+    let max_content = widths[0];
+    if max_content >= 200.0 {
+        return Err(format!(
+            "max-content {max_content} is not below the available width"
+        ));
+    }
+    let abs_style = mono_styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("right", "0px"),
+        ("width", "auto"),
+        ("top", "0px"),
+        ("height", "10px"),
+    ]);
+    let tree = lay_absolute(&[], &abs_style, vec![Node::Text("AB")], 200.0)?;
+    let abs = find_box(&tree.fragment_tree.root, max_content, 10.0)?;
+    near("content width", abs.rect.width, max_content)?;
+    near("right edge", abs.rect.x + abs.rect.width, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_shrink_uses_min_content_when_it_overflows() -> Result<(), String> {
+    let text = "ABCDEFGHIJKLMNOPQRST";
+    let widths = mono_run_widths(&[text])?;
+    let min_content = widths[0];
+    let cb = 40.0;
+    if min_content <= cb {
+        return Err(format!("min-content {min_content} does not overflow {cb}"));
+    }
+    let abs_style = mono_styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("right", "0px"),
+        ("width", "auto"),
+        ("top", "0px"),
+        ("height", "10px"),
+    ]);
+    let tree = lay_absolute(&[], &abs_style, vec![Node::Text(text)], cb)?;
+    let abs = find_box(&tree.fragment_tree.root, min_content, 10.0)?;
+    near("content width", abs.rect.width, min_content)?;
+    near("right edge", abs.rect.x + abs.rect.width, cb)?;
+    if abs.rect.x >= 0.0 {
+        return Err(format!("abs x {} does not stick out", abs.rect.x));
+    }
+    Ok(())
+}
+
+#[test]
+fn absolute_shrink_uses_available_width_between_min_and_max() -> Result<(), String> {
+    let widths = mono_run_widths(&["AAAA", "BBBB"])?;
+    let min_content = widths[0].max(widths[1]);
+    let max_content = widths[0] + widths[1];
+    let available = f64::midpoint(min_content, max_content);
+    if min_content >= available || available >= max_content {
+        return Err(format!(
+            "want min {min_content} < available {available} < max {max_content}"
+        ));
+    }
+    let abs_style = mono_styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("right", "0px"),
+        ("width", "auto"),
+        ("top", "0px"),
+        ("height", "10px"),
+    ]);
+    let tree = lay_absolute(
+        &[],
+        &abs_style,
+        vec![Node::Text("AAAA"), Node::Text("BBBB")],
+        available,
+    )?;
+    let abs = find_box(&tree.fragment_tree.root, available, 10.0)?;
+    near("content width", abs.rect.width, available)?;
+    near("right edge", abs.rect.x + abs.rect.width, available)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_min_width_grows_empty_shrink_to_fit() -> Result<(), String> {
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("right", "0px"),
+        ("width", "auto"),
+        ("top", "0px"),
+        ("height", "10px"),
+        ("min-width", "80px"),
+    ]);
+    let tree = lay_absolute(&[], &abs_style, Vec::new(), 200.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 80.0, 10.0)?;
+    near("content width", abs.rect.width, 80.0)?;
+    near("abs x", abs.rect.x, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_max_width_caps_shrink_to_fit() -> Result<(), String> {
+    let widths = mono_run_widths(&["AAAA"])?;
+    if widths[0] <= 30.0 {
+        return Err(format!("shrink width {} is not above max-width", widths[0]));
+    }
+    let abs_style = mono_styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("right", "0px"),
+        ("width", "auto"),
+        ("top", "0px"),
+        ("height", "10px"),
+        ("max-width", "30px"),
+    ]);
+    let tree = lay_absolute(&[], &abs_style, vec![Node::Text("AAAA")], 200.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 30.0, 10.0)?;
+    near("content width", abs.rect.width, 30.0)?;
+    near("right edge", abs.rect.x + abs.rect.width, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_shrink_without_static_position_is_unsupported() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("height", "80px"),
+    ]);
+    let static_child = styles(&[("display", "block"), ("height", "40px")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("width", "auto"),
+        ("top", "0px"),
+        ("height", "10px"),
+    ]);
+    let nested = element(
+        &static_child,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(nested)]);
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "left",
+        "auto",
+    )
+}
+
+#[test]
+fn absolute_auto_height_stays_unsupported_when_width_shrinks() -> Result<(), String> {
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("right", "0px"),
+        ("width", "auto"),
+        ("top", "auto"),
+        ("height", "auto"),
+    ]);
+    let root_style = styles(&[("display", "block"), ("height", "40px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    expect_unsupported(
+        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
+        "height",
+        "auto",
+    )
+}
+
+#[test]
+fn absolute_shrink_auto_margins_become_zero() -> Result<(), String> {
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("display", "block"),
+        ("right", "0px"),
+        ("width", "auto"),
+        ("top", "0px"),
+        ("height", "10px"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+    ]);
+    let tree = lay_absolute(&[], &abs_style, Vec::new(), 200.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 0.0, 10.0)?;
+    near("abs x", abs.rect.x, 200.0)?;
     Ok(())
 }

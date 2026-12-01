@@ -1251,7 +1251,8 @@ fn layout_absolute(
     static_pos: Option<AbsStatic>,
 ) -> Result<LaidBox, LayoutError> {
     let used = resolve(element.style, inherited)?;
-    let solved = solve_absolute(&used, *cb, static_pos)?;
+    let intrinsic = absolute_inline_content(element, &used, ctx.fonts, inherited)?;
+    let solved = solve_absolute(&used, *cb, static_pos, intrinsic)?;
     let constraint = ConstraintSpace {
         available_inline: cb.width,
         available_block: Some(cb.height),
@@ -1272,6 +1273,45 @@ fn layout_absolute(
         origin.1 + solved.border_y,
     );
     Ok(laid)
+}
+
+/// Min-content and max-content of an absolute's inline content.
+///
+/// Spec: CSS 2.2 §10.3.7. Text mins take the max and text maxes sum. An element
+/// child contributes the max of its own content sizes. `display: none` and
+/// absolutely positioned children are skipped. This box's border and padding
+/// stay in the absolute solver's `extra` and are not added here.
+fn absolute_inline_content(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    let mut min_content = 0.0_f64;
+    let mut max_content = 0.0_f64;
+    let child_inherited = inherited.child(used);
+    for child in &element.children {
+        match child {
+            Node::Text(text) => {
+                let (min, max) = inline::measure_text(text, used, fonts)?;
+                min_content = min_content.max(min);
+                max_content += max;
+            }
+            Node::Element(nested) => {
+                let nested_used = resolve(nested.style, &child_inherited)?;
+                if nested_used.display == Display::None
+                    || nested_used.position == Position::Absolute
+                {
+                    continue;
+                }
+                let (min, max) =
+                    absolute_inline_content(nested, &nested_used, fonts, &child_inherited)?;
+                min_content = min_content.max(min);
+                max_content = max_content.max(max);
+            }
+        }
+    }
+    Ok((min_content, max_content))
 }
 
 fn fragment_kind(style: &UsedStyle, role: Role) -> FragmentKind {

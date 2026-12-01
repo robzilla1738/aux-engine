@@ -36,6 +36,12 @@ members = [
     "crates/ae-regex",
     "crates/ae-js-vm",
     "crates/ae-jit",
+    "crates/ae-codec",
+    "crates/ae-pdf",
+    "crates/ae-audio",
+    "crates/ae-webrtc",
+    "crates/ae-webnn",
+    "crates/ae-webgpu",
     "xtask",
 ]
 
@@ -82,6 +88,12 @@ ae-jit-masm = { path = "crates/ae-jit-masm" }
 ae-regex = { path = "crates/ae-regex" }
 ae-js-vm = { path = "crates/ae-js-vm" }
 ae-jit = { path = "crates/ae-jit" }
+ae-codec = { path = "crates/ae-codec" }
+ae-pdf = { path = "crates/ae-pdf" }
+ae-audio = { path = "crates/ae-audio" }
+ae-webrtc = { path = "crates/ae-webrtc" }
+ae-webnn = { path = "crates/ae-webnn" }
+ae-webgpu = { path = "crates/ae-webgpu" }
 unicode-ident = "=1.0.27"
 encoding_rs = "0.8.44"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }

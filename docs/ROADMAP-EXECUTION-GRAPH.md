@@ -320,7 +320,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, high confidence.
 
 ### N15 — M8 Per-Site Decoders, Hardware Media, Audio, WebRTC, WebGPU, WebNN & PDF
-- **State**: `active` (Wave 3 on `lane/n15-media`, based on the current main. Do not edit `ae-gpu` or `ae-shader`.)
+- **State**: `verified` (checkpoint merged from `lane/n15-media` @ `33da3de`. PNG, one-page PDF text, in-memory audio mix, an in-process WebRTC data loopback, CPU WebNN, and one Metal compute dispatch are in. VideoToolbox, rav1d, WebCodecs, MSE, WebGL, and WPT were not run.)
 - **Requirements covered**: §5 (Vest-verified image/font/media/PDF container parsers), §16 (`ae-codec`, `ae-media` hardware VideoToolbox/VA-API + `rav1d` + MSE + WebCodecs + ClearKey/sandboxed CDM, `ae-audio` Web Audio + PCM tap, `ae-webrtc` pure Rust, Canvas 2D, WebGL 1/2, WebGPU on `ae-gpu`/`ae-shader`, `ae-webnn` CoreML/MPS/Vulkan, `ae-pdf` viewer & vector print)
 - **Implementation prerequisites**: `N02` (`ae-net`), `N06` (`ae-gpu`/`ae-shader`/`ae-raster`), `N10` (`ae-compositor`)
 - **Scope**: `crates/ae-codec`, `crates/ae-media`, `crates/ae-audio`, `crates/ae-webrtc`, `crates/ae-webnn`, `crates/ae-pdf`.

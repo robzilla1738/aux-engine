@@ -21,7 +21,8 @@
 //! funcref. `ref.null` does not initialize it. A non-null funcref local is
 //! rejected. An earlier immutable global of the
 //! same type can initialize a later global and an element or data offset. A
-//! mutable global cannot.
+//! mutable global cannot. `i32.add`, `i32.sub`, `i32.mul`, and the `i64` forms
+//! may combine those constants. The arithmetic wraps.
 //! In a function body, `table.get` and `table.set` move a funcref in the one
 //! table, `ref.null` pushes null, `ref.func` pushes a function index, and
 //! `ref.is_null` returns 1 for null. `call_ref` and `return_call_ref` call
@@ -66,6 +67,8 @@ pub struct Module {
     pub(crate) imports: Vec<Import>,
     /// Runs once after active elements and active data, or absent.
     pub(crate) start: Option<u32>,
+    /// `i32`/`i64` add, sub, and mul constant expressions, evaluated at instantiation.
+    pub(crate) const_exprs: Vec<Vec<ConstOp>>,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +103,8 @@ pub(crate) enum ElemOffset {
     I32(u32),
     /// Imported immutable i32 global.
     Global(u32),
+    /// `i32.add`, `i32.sub`, or `i32.mul` of constants and immutable i32 globals.
+    Expr(u32),
 }
 
 /// One element item. `Func(Some)` is a function index. `Func(None)` is a null
@@ -171,6 +176,29 @@ pub(crate) enum GlobalInit {
     GlobalGet(u32),
     /// `None` is `ref.null`. `Some` is an in-range `ref.func`.
     FuncRef(Option<u32>),
+    /// Index into `Module::const_exprs`. One `i32` or `i64` result.
+    Expr(u32),
+}
+
+/// One instruction in an extended numeric constant expression.
+///
+/// `i32.add`, `i32.sub`, `i32.mul`, and the `i64` forms pop two values and
+/// push one. Other opcodes in a constant expression stay a single instruction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ConstOp {
+    I32(u32),
+    I64(u64),
+    F32(u32),
+    F64(u64),
+    RefNull,
+    RefFunc(u32),
+    GlobalGet(u32),
+    I32Add,
+    I32Sub,
+    I32Mul,
+    I64Add,
+    I64Sub,
+    I64Mul,
 }
 
 #[derive(Clone, Debug)]
@@ -264,6 +292,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
         exports: Vec::new(),
         imports: Vec::new(),
         start: None,
+        const_exprs: Vec::new(),
     };
     let mut cursor = 0usize;
 
@@ -810,7 +839,8 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
 /// `ref.null` is opcode `0xD0` and heap type `-16` (byte `0x70`) and stores a
 /// null slot. Any other opcode, including `i32.const`, and any other heap is
 /// `"constant expression"`. A bad end uses the same error as
-/// `parse_elem_offset`. An extended constant expression is not accepted.
+/// `parse_elem_offset`. A second instruction in an item is rejected.
+/// The offset may be `i32.add`, `i32.sub`, or `i32.mul`.
 /// The segment requires a table. An element offset `ref.null` is not an item.
 fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let offset = parse_elem_offset(reader, module)?;
@@ -1095,7 +1125,7 @@ fn parse_globals(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
 
 fn parse_global_init(
     reader: &mut Reader<'_>,
-    module: &Module,
+    module: &mut Module,
     ty: GlobalType,
 ) -> Result<GlobalInit, Error> {
     let offset = reader.abs();
@@ -1141,16 +1171,118 @@ fn parse_global_init(
         }
         _ => return Err(Error::malformed(offset, "constant expression")),
     };
-    match reader.u8()? {
-        0x0B => Ok(init),
-        0x41 | 0x42 | 0x43 | 0x44 | 0x23 | 0xD0 | 0xD2 | 0xFB => {
-            Err(Error::unsupported("extended constant expression"))
+    finish_const_expr(reader, module, ty, init)
+}
+
+/// A following `i32`/`i64` const, `global.get`, add, sub, or mul extends the
+/// initializer. Float consts, `ref.null`, `ref.func`, and `0xFB` stay
+/// `"extended constant expression"`. The stack must end as one value of `ty`.
+fn finish_const_expr(
+    reader: &mut Reader<'_>,
+    module: &mut Module,
+    ty: GlobalType,
+    init: GlobalInit,
+) -> Result<GlobalInit, Error> {
+    let mut next = reader.u8()?;
+    if next == 0x0B {
+        return Ok(init);
+    }
+    let mut ops = Vec::new();
+    push_const(&mut ops, const_op(init)?)?;
+    let mut stack = vec![ty.ty];
+    loop {
+        match next {
+            0x0B => break,
+            0x43 | 0x44 | 0xD0 | 0xD2 | 0xFB => {
+                return Err(Error::unsupported("extended constant expression"));
+            }
+            0x41 => {
+                let value = reader.s32()?;
+                push_const(
+                    &mut ops,
+                    ConstOp::I32(u32::from_ne_bytes(value.to_ne_bytes())),
+                )?;
+                stack.push(ValType::I32);
+            }
+            0x42 => {
+                let value = reader.s64()?;
+                push_const(
+                    &mut ops,
+                    ConstOp::I64(u64::from_ne_bytes(value.to_ne_bytes())),
+                )?;
+                stack.push(ValType::I64);
+            }
+            0x23 => {
+                let index = reader.u32()?;
+                let global = module
+                    .globals
+                    .get(to_index(index)?)
+                    .ok_or(Error::invalid("constant global"))?;
+                if global.ty.mutable {
+                    return Err(Error::invalid("constant global"));
+                }
+                let global_ty = global.ty.ty;
+                push_const(&mut ops, ConstOp::GlobalGet(index))?;
+                stack.push(global_ty);
+            }
+            0x6A => push_binop(&mut ops, &mut stack, ConstOp::I32Add, ValType::I32)?,
+            0x6B => push_binop(&mut ops, &mut stack, ConstOp::I32Sub, ValType::I32)?,
+            0x6C => push_binop(&mut ops, &mut stack, ConstOp::I32Mul, ValType::I32)?,
+            0x7C => push_binop(&mut ops, &mut stack, ConstOp::I64Add, ValType::I64)?,
+            0x7D => push_binop(&mut ops, &mut stack, ConstOp::I64Sub, ValType::I64)?,
+            0x7E => push_binop(&mut ops, &mut stack, ConstOp::I64Mul, ValType::I64)?,
+            _ => return Err(Error::invalid("constant expression")),
         }
-        _ => Err(Error::invalid("constant expression")),
+        next = reader.u8()?;
+    }
+    if stack.len() != 1 || stack[0] != ty.ty {
+        return Err(Error::invalid("constant expression"));
+    }
+    let index = u32::try_from(module.const_exprs.len()).map_err(|_| Error::resource("globals"))?;
+    module
+        .const_exprs
+        .try_reserve(1)
+        .map_err(|_| Error::resource("globals"))?;
+    module.const_exprs.push(ops);
+    Ok(GlobalInit::Expr(index))
+}
+
+fn const_op(init: GlobalInit) -> Result<ConstOp, Error> {
+    match init {
+        GlobalInit::I32(bits) => Ok(ConstOp::I32(bits)),
+        GlobalInit::I64(bits) => Ok(ConstOp::I64(bits)),
+        GlobalInit::F32(bits) => Ok(ConstOp::F32(bits)),
+        GlobalInit::F64(bits) => Ok(ConstOp::F64(bits)),
+        GlobalInit::GlobalGet(index) => Ok(ConstOp::GlobalGet(index)),
+        GlobalInit::FuncRef(None) => Ok(ConstOp::RefNull),
+        GlobalInit::FuncRef(Some(index)) => Ok(ConstOp::RefFunc(index)),
+        GlobalInit::Import | GlobalInit::Expr(_) => Err(Error::broken("constant expression")),
     }
 }
 
-fn parse_elem_offset(reader: &mut Reader<'_>, module: &Module) -> Result<ElemOffset, Error> {
+fn push_const(ops: &mut Vec<ConstOp>, op: ConstOp) -> Result<(), Error> {
+    ops.try_reserve(1).map_err(|_| Error::resource("globals"))?;
+    ops.push(op);
+    Ok(())
+}
+
+fn push_binop(
+    ops: &mut Vec<ConstOp>,
+    stack: &mut Vec<ValType>,
+    op: ConstOp,
+    ty: ValType,
+) -> Result<(), Error> {
+    let right = stack.pop();
+    let left = stack.pop();
+    if right != Some(ty) || left != Some(ty) {
+        return Err(Error::invalid("constant expression"));
+    }
+    push_const(ops, op)?;
+    stack.push(ty);
+    Ok(())
+}
+
+fn parse_elem_offset(reader: &mut Reader<'_>, module: &mut Module) -> Result<ElemOffset, Error> {
     match parse_global_init(
         reader,
         module,
@@ -1161,6 +1293,7 @@ fn parse_elem_offset(reader: &mut Reader<'_>, module: &Module) -> Result<ElemOff
     )? {
         GlobalInit::I32(value) => Ok(ElemOffset::I32(value)),
         GlobalInit::GlobalGet(index) => Ok(ElemOffset::Global(index)),
+        GlobalInit::Expr(index) => Ok(ElemOffset::Expr(index)),
         GlobalInit::Import
         | GlobalInit::I64(_)
         | GlobalInit::F32(_)

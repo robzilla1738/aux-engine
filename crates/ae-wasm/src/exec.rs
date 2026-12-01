@@ -71,8 +71,8 @@ use std::fmt;
 
 use crate::error::{Error, Trap};
 use crate::module::{
-    DataMode, ElemItem, ElemMode, ElemOffset, ExportKind, FuncKind, GlobalInit, ImportKind, Module,
-    Table, to_index,
+    ConstOp, DataMode, ElemItem, ElemMode, ElemOffset, ExportKind, FuncKind, GlobalInit,
+    ImportKind, Module, Table, to_index,
 };
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{Composite, FuncType, MAX_I32_PAGES, MemType, ValType};
@@ -269,22 +269,14 @@ impl Instance {
             }
         }
 
-        for (index, global) in module.globals.iter().enumerate() {
-            if global.imported {
+        for index in 0..module.globals.len() {
+            if module.globals[index].imported {
                 continue;
             }
-            let value = match global.init {
-                GlobalInit::I32(bits) => Value::I32(bits),
-                GlobalInit::I64(bits) => Value::I64(bits),
-                GlobalInit::F32(bits) => Value::F32(bits),
-                GlobalInit::F64(bits) => Value::F64(bits),
-                GlobalInit::GlobalGet(src) => *globals
-                    .get(to_index(src)?)
-                    .ok_or(Error::broken("global initializer"))?,
-                GlobalInit::FuncRef(func) => Value::FuncRef(func),
-                GlobalInit::Import => return Err(Error::broken("global initializer")),
-            };
-            if !fits(value, global.ty.ty) {
+            let init = module.globals[index].init;
+            let ty = module.globals[index].ty.ty;
+            let value = eval_global_init(&module.const_exprs, init, &globals)?;
+            if !fits(value, ty) {
                 return Err(Error::broken("global initializer"));
             }
             let slot = globals
@@ -1243,12 +1235,13 @@ fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>
         .try_reserve(len)
         .map_err(|_| Error::resource("table"))?;
     table.resize(len, None);
-    for segment in &mut module.elements {
-        let ElemMode::Active(offset_expr) = segment.mode else {
+    for index in 0..module.elements.len() {
+        let ElemMode::Active(offset_expr) = module.elements[index].mode else {
             continue;
         };
-        let offset = elem_offset(globals, offset_expr)?;
-        let count = u64::try_from(segment.funcs.len()).map_err(|_| Error::resource("elements"))?;
+        let offset = elem_offset(&module.const_exprs, globals, offset_expr)?;
+        let count = u64::try_from(module.elements[index].funcs.len())
+            .map_err(|_| Error::resource("elements"))?;
         let end = u64::from(offset)
             .checked_add(count)
             .ok_or(Error::Trap(Trap::OutOfBoundsTable))?;
@@ -1258,13 +1251,14 @@ fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>
             return Err(Error::Trap(Trap::OutOfBoundsTable));
         }
         let start = usize::try_from(offset).map_err(|_| Error::Trap(Trap::OutOfBoundsTable))?;
-        for (delta, item) in segment.funcs.iter().enumerate() {
-            let func = elem_item(globals, *item)?;
+        for delta in 0..module.elements[index].funcs.len() {
+            let item = module.elements[index].funcs[delta];
+            let func = elem_item(globals, item)?;
             let slot = start.checked_add(delta).ok_or(Error::broken("table"))?;
             let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
             *entry = func;
         }
-        segment.funcs = Vec::new();
+        module.elements[index].funcs = Vec::new();
     }
     Ok(table)
 }
@@ -1283,20 +1277,21 @@ fn init_data(
     globals: &[Value],
     memories: &mut [LinearMemory],
 ) -> Result<(), Error> {
-    for segment in &mut module.data {
-        let DataMode::Active(offset_expr) = segment.mode else {
+    for index in 0..module.data.len() {
+        let DataMode::Active(offset_expr) = module.data[index].mode else {
             continue;
         };
-        let offset = elem_offset(globals, offset_expr)?;
-        let len = u32::try_from(segment.bytes.len()).map_err(|_| Error::broken("data"))?;
+        let offset = elem_offset(&module.const_exprs, globals, offset_expr)?;
+        let len =
+            u32::try_from(module.data[index].bytes.len()).map_err(|_| Error::broken("data"))?;
         let memory = memories.first_mut().ok_or(Error::invalid("data memory"))?;
         range_fits(offset, len, memory.bytes.len())?;
         let start = usize::try_from(offset).map_err(|_| Error::broken("memory"))?;
         let end = start
-            .checked_add(segment.bytes.len())
+            .checked_add(module.data[index].bytes.len())
             .ok_or(Error::broken("memory"))?;
-        copy_bytes(&mut memory.bytes, start, end, &segment.bytes)?;
-        segment.bytes = Vec::new();
+        copy_bytes(&mut memory.bytes, start, end, &module.data[index].bytes)?;
+        module.data[index].bytes = Vec::new();
     }
     Ok(())
 }
@@ -1318,7 +1313,91 @@ fn check_table_limits(table: Table) -> Result<(), Error> {
     }
 }
 
-fn elem_offset(globals: &[Value], offset: ElemOffset) -> Result<u32, Error> {
+fn eval_global_init(
+    exprs: &[Vec<ConstOp>],
+    init: GlobalInit,
+    globals: &[Value],
+) -> Result<Value, Error> {
+    match init {
+        GlobalInit::I32(bits) => Ok(Value::I32(bits)),
+        GlobalInit::I64(bits) => Ok(Value::I64(bits)),
+        GlobalInit::F32(bits) => Ok(Value::F32(bits)),
+        GlobalInit::F64(bits) => Ok(Value::F64(bits)),
+        GlobalInit::GlobalGet(src) => globals
+            .get(to_index(src)?)
+            .copied()
+            .ok_or(Error::broken("global initializer")),
+        GlobalInit::FuncRef(func) => Ok(Value::FuncRef(func)),
+        GlobalInit::Expr(index) => {
+            let ops = exprs
+                .get(to_index(index)?)
+                .ok_or(Error::broken("global initializer"))?;
+            eval_const(ops, globals)
+        }
+        GlobalInit::Import => Err(Error::broken("global initializer")),
+    }
+}
+
+/// Evaluate `i32`/`i64` add, sub, and mul. Operands are wrapping.
+/// A stack underflow is a broken constant expression because parse rejected it.
+fn eval_const(ops: &[ConstOp], globals: &[Value]) -> Result<Value, Error> {
+    let mut stack = Vec::new();
+    for op in ops {
+        match *op {
+            ConstOp::I32(bits) => stack.push(Value::I32(bits)),
+            ConstOp::I64(bits) => stack.push(Value::I64(bits)),
+            ConstOp::F32(bits) => stack.push(Value::F32(bits)),
+            ConstOp::F64(bits) => stack.push(Value::F64(bits)),
+            ConstOp::RefNull => stack.push(Value::FuncRef(None)),
+            ConstOp::RefFunc(index) => stack.push(Value::FuncRef(Some(index))),
+            ConstOp::GlobalGet(index) => {
+                let value = globals
+                    .get(to_index(index)?)
+                    .copied()
+                    .ok_or(Error::broken("constant expression"))?;
+                stack.push(value);
+            }
+            ConstOp::I32Add => push_i32(&mut stack, u32::wrapping_add)?,
+            ConstOp::I32Sub => push_i32(&mut stack, u32::wrapping_sub)?,
+            ConstOp::I32Mul => push_i32(&mut stack, u32::wrapping_mul)?,
+            ConstOp::I64Add => push_i64(&mut stack, u64::wrapping_add)?,
+            ConstOp::I64Sub => push_i64(&mut stack, u64::wrapping_sub)?,
+            ConstOp::I64Mul => push_i64(&mut stack, u64::wrapping_mul)?,
+        }
+    }
+    if stack.len() != 1 {
+        return Err(Error::broken("constant expression"));
+    }
+    stack.pop().ok_or(Error::broken("constant expression"))
+}
+
+fn push_i32(stack: &mut Vec<Value>, op: fn(u32, u32) -> u32) -> Result<(), Error> {
+    let Some(Value::I32(right)) = stack.pop() else {
+        return Err(Error::broken("constant expression"));
+    };
+    let Some(Value::I32(left)) = stack.pop() else {
+        return Err(Error::broken("constant expression"));
+    };
+    stack.push(Value::I32(op(left, right)));
+    Ok(())
+}
+
+fn push_i64(stack: &mut Vec<Value>, op: fn(u64, u64) -> u64) -> Result<(), Error> {
+    let Some(Value::I64(right)) = stack.pop() else {
+        return Err(Error::broken("constant expression"));
+    };
+    let Some(Value::I64(left)) = stack.pop() else {
+        return Err(Error::broken("constant expression"));
+    };
+    stack.push(Value::I64(op(left, right)));
+    Ok(())
+}
+
+fn elem_offset(
+    exprs: &[Vec<ConstOp>],
+    globals: &[Value],
+    offset: ElemOffset,
+) -> Result<u32, Error> {
     match offset {
         ElemOffset::I32(bits) => Ok(bits),
         ElemOffset::Global(index) => match globals.get(to_index(index)?) {
@@ -1327,6 +1406,17 @@ fn elem_offset(globals: &[Value], offset: ElemOffset) -> Result<u32, Error> {
                 Err(Error::broken("element offset"))
             }
         },
+        ElemOffset::Expr(index) => {
+            let ops = exprs
+                .get(to_index(index)?)
+                .ok_or(Error::broken("element offset"))?;
+            match eval_const(ops, globals)? {
+                Value::I32(bits) => Ok(bits),
+                Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
+                    Err(Error::broken("element offset"))
+                }
+            }
+        }
     }
 }
 

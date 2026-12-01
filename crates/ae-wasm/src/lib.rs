@@ -98,7 +98,9 @@
 //! non-null funcref global is `ref.func` or an earlier immutable non-null
 //! funcref. `ref.null` does not initialize it. An earlier immutable global of the
 //! same type can initialize a later global and an element or data offset. A
-//! mutable global cannot.
+//! mutable global cannot. `i32.add`, `i32.sub`, `i32.mul`, and the `i64` forms
+//! may combine those constants. The arithmetic wraps. A float const, `ref.null`,
+//! `ref.func`, or `0xFB` after the first instruction stays unsupported.
 //! `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
 //! Instructions after `return_call_ref` do not run. A nullable funcref

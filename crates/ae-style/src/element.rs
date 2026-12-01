@@ -13,6 +13,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::container::ContainerBox;
+
 /// Maximum element-tree recursion depth for style resolution. Hostile or corrupt trees
 /// deeper than this budget resolve with default styles rather than overflowing the stack.
 pub const MAX_TREE_DEPTH: u32 = 512;
@@ -149,6 +151,13 @@ pub trait Element: Clone + PartialEq {
     fn is_defined_custom(&self) -> bool {
         false
     }
+
+    /// Content box of this element when layout has marked it as a size query container.
+    ///
+    /// The default is `None`: a size query stays false until layout records the box.
+    fn query_container_box(&self) -> Option<ContainerBox> {
+        None
+    }
 }
 
 /// In-memory tree used by tests, the resolver harness, and embedders prototyping DOM backends.
@@ -170,6 +179,7 @@ struct TestNode {
     state: ElementState,
     lang: Option<String>,
     dir: String,
+    query_container: Option<ContainerBox>,
 }
 
 impl Default for TestTree {
@@ -203,6 +213,7 @@ impl TestTree {
             state: ElementState::default(),
             lang: None,
             dir: "ltr".to_owned(),
+            query_container: None,
         });
         if let Some(p) = parent
             && let Some(pnode) = nodes.get_mut(p)
@@ -274,6 +285,11 @@ impl TestElement {
     /// Sets content language.
     pub fn set_lang(&self, lang: &str) {
         self.tree.nodes.borrow_mut()[self.idx].lang = Some(lang.to_owned());
+    }
+
+    /// Records the laid-out query-container box used by `@container` size queries.
+    pub fn set_query_container(&self, size: Option<ContainerBox>) {
+        self.tree.nodes.borrow_mut()[self.idx].query_container = size;
     }
 }
 
@@ -377,5 +393,9 @@ impl Element for TestElement {
 
     fn style_attribute(&self) -> Option<String> {
         self.attribute("style")
+    }
+
+    fn query_container_box(&self) -> Option<ContainerBox> {
+        self.tree.nodes.borrow()[self.idx].query_container.clone()
     }
 }

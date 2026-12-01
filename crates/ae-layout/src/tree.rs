@@ -4,7 +4,7 @@
 //!
 //! Spec: CSS Display 3 §2 (box tree) and CSS 2.2 §9.4 (normal flow).
 
-use ae_style::ComputedStyle;
+use ae_style::{ComputedStyle, ContainerBox};
 use ae_text::FontSet;
 
 use crate::block::{self, BlockContext};
@@ -14,6 +14,15 @@ use crate::exclusion::ExclusionSpace;
 use crate::fragment::FragmentTree;
 use crate::token::BreakToken;
 use crate::used::{Inherited, Role};
+
+/// A size query container recorded after the box was laid out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaidQueryContainer {
+    /// Child indexes from the laid-out root down to the container. Empty is the root.
+    pub path: Vec<usize>,
+    /// Content box the next style pass should match against.
+    pub size: ContainerBox,
+}
 
 /// One element and the computed style the formatters read.
 #[derive(Debug, Clone)]
@@ -40,6 +49,8 @@ pub struct LayoutResult {
     pub fragment_tree: FragmentTree,
     /// Resume point for the next fragment, if the box broke.
     pub break_token: Option<BreakToken>,
+    /// Size query containers produced by this fragment, paths relative to `root`.
+    pub query_containers: Vec<LaidQueryContainer>,
 }
 
 /// Lays out `root` in `constraint`.
@@ -66,13 +77,13 @@ pub fn layout_with_break(
     constraint: &ConstraintSpace,
     break_token: Option<&BreakToken>,
 ) -> Result<LayoutResult, LayoutError> {
-    let ctx = BlockContext {
+    let ctx = BlockContext::new(
         fonts,
         constraint,
-        role: Role::Root,
-        resume: break_token,
-        inherited: &Inherited::root(),
-    };
+        Role::Root,
+        break_token,
+        Inherited::root(),
+    );
     let mut exclusions = ExclusionSpace::new();
     let laid = block::layout_block(root, &ctx, &mut exclusions)?;
     Ok(LayoutResult {
@@ -80,5 +91,6 @@ pub fn layout_with_break(
             root: laid.fragment,
         },
         break_token: laid.break_token,
+        query_containers: laid.containers,
     })
 }

@@ -52,6 +52,10 @@ pub(crate) fn near(left: f64, right: f64) -> bool {
     (left - right).abs() <= EPS
 }
 
+pub(crate) fn unit_px(count: usize) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SolvedInline {
     pub margin_left: f64,

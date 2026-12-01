@@ -284,7 +284,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, medium-high confidence.
 
 ### N11 — M4 Parallel Style, Modern CSS, Full LayoutNG & Unified Fragmentation
-- **State**: `active` (Wave 3 on `lane/n11-layout`, based on `d14824e`)
+- **State**: `verified` (checkpoint merged from `lane/n11-layout` @ `5f2fc5e`. Flex, explicit grid, fixed and auto tables, a size container query, and a two-fragmentainer break are in. Block, inline, and float formatting remain. Absolute positioning, subgrid, multicol, ruby, MathML, and WPT parity are still absent.)
 - **Requirements covered**: §10 (parallel Stylo-class restyle, `:has`, container queries, anchor positioning, CSS Color 4/5, View Transitions, Scroll-Driven animations, Oklch Auto Dark Mode), §11 (Flex, Grid+Subgrid+Grid Lanes, Tables, Multicol, Ruby, MathML Core, native SVG, logical writing modes, unified `BreakToken` fragmentation, `content-visibility: auto`)
 - **Implementation prerequisites**: `N04`, `N05`, `N09`
 - **Scope**: Full parallel `crates/ae-style` and full `crates/ae-layout`.

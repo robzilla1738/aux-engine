@@ -50,6 +50,9 @@ pub(crate) enum Role {
     InFlow,
     Float,
     Anonymous,
+    FlexItem,
+    GridItem,
+    TableCell,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +62,27 @@ pub(crate) enum Display {
     Inline,
     InlineBlock,
     FlowRoot,
+    Flex,
+    InlineFlex,
+    Grid,
+    InlineGrid,
+    Table,
+    InlineTable,
+    TableRow,
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableCell,
+    TableCaption,
+    TableColumn,
+    TableColumnGroup,
+}
+
+/// `container-type` values that establish a size query container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContainerKind {
+    Size,
+    InlineSize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +197,8 @@ pub(crate) struct UsedStyle {
     pub break_after: BreakMode,
     pub break_inside: BreakMode,
     pub tab_size: f64,
+    pub container: Option<ContainerKind>,
+    pub container_names: Vec<String>,
 }
 
 pub(crate) fn resolve(
@@ -243,6 +269,8 @@ pub(crate) fn resolve(
         break_after: break_mode(style, "break-after", "page-break-after")?,
         break_inside: break_mode(style, "break-inside", "page-break-inside")?,
         tab_size: tab_size_of(style, font_size, inherited.root_font_size)?,
+        container: container_kind_of(style)?,
+        container_names: container_names_of(style)?,
         font,
         font_size,
         root_font_size: inherited.root_font_size,
@@ -250,18 +278,79 @@ pub(crate) fn resolve(
 }
 
 pub(crate) fn blockify(display: Display, role: Role) -> Display {
-    let forced = matches!(role, Role::Root | Role::Float);
-    if forced && matches!(display, Display::Inline | Display::InlineBlock) {
-        Display::Block
-    } else {
-        display
+    let forced = matches!(
+        role,
+        Role::Root | Role::Float | Role::FlexItem | Role::GridItem | Role::TableCell
+    );
+    if !forced {
+        return display;
+    }
+    match display {
+        Display::InlineFlex => Display::Flex,
+        Display::InlineGrid => Display::Grid,
+        Display::InlineTable => Display::Table,
+        Display::Inline
+        | Display::InlineBlock
+        | Display::TableRow
+        | Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup
+        | Display::TableCell
+        | Display::TableCaption
+        | Display::TableColumn
+        | Display::TableColumnGroup => Display::Block,
+        other => other,
     }
 }
 
+pub(crate) fn is_block_level(display: Display) -> bool {
+    matches!(
+        display,
+        Display::Block
+            | Display::FlowRoot
+            | Display::Flex
+            | Display::Grid
+            | Display::Table
+            | Display::TableRow
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableCell
+            | Display::TableCaption
+            | Display::TableColumn
+            | Display::TableColumnGroup
+    )
+}
+
+pub(crate) fn is_atomic_inline(display: Display) -> bool {
+    matches!(
+        display,
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+    )
+}
+
+pub(crate) fn is_table_internal(display: Display) -> bool {
+    matches!(
+        display,
+        Display::TableRow
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableCell
+            | Display::TableCaption
+            | Display::TableColumn
+            | Display::TableColumnGroup
+    )
+}
+
 pub(crate) fn establishes_bfc(style: &UsedStyle, role: Role) -> bool {
-    matches!(role, Role::Root | Role::Float)
-        || matches!(style.display, Display::FlowRoot | Display::InlineBlock)
-        || style.float_side.is_some()
+    matches!(
+        role,
+        Role::Root | Role::Float | Role::FlexItem | Role::GridItem | Role::TableCell
+    ) || matches!(
+        style.display,
+        Display::FlowRoot | Display::InlineBlock | Display::Flex | Display::Grid | Display::Table
+    ) || style.float_side.is_some()
         || style.overflow == OverflowAxes::NotVisible
 }
 
@@ -367,6 +456,75 @@ pub(crate) fn margin_px(spec: &Specified, font_size: f64, root: f64, basis: f64)
     }
 }
 
+pub(crate) fn gap_px(
+    style: &ComputedStyle,
+    name: &str,
+    font_size: f64,
+    root: f64,
+    basis: Option<f64>,
+) -> Result<f64, LayoutError> {
+    match style.get(name) {
+        None => Ok(0.0),
+        Some(PropertyValue::Keyword(keyword)) if keyword == "normal" => Ok(0.0),
+        Some(PropertyValue::LengthPercentage(length)) => {
+            Ok(resolve_length(length, font_size, root, basis)
+                .unwrap_or(0.0)
+                .max(0.0))
+        }
+        Some(PropertyValue::Percentage(percent)) => {
+            Ok(basis.map_or(0.0, |width| (width * percent / 100.0).max(0.0)))
+        }
+        Some(other) => Err(LayoutError::unsupported(name, &other.serialize())),
+    }
+}
+
+pub(crate) fn keyword_of(
+    style: &ComputedStyle,
+    name: &str,
+    fallback: &str,
+) -> Result<String, LayoutError> {
+    keyword_or(style, name, fallback)
+}
+
+pub(crate) fn number_of(
+    style: &ComputedStyle,
+    name: &str,
+    default: f64,
+) -> Result<f64, LayoutError> {
+    match style.get(name) {
+        None => Ok(default),
+        Some(PropertyValue::Number(value)) if value.is_finite() && *value >= 0.0 => Ok(*value),
+        Some(other) => Err(LayoutError::unsupported(name, &other.serialize())),
+    }
+}
+
+pub(crate) fn integer_of(
+    style: &ComputedStyle,
+    name: &str,
+    default: i32,
+) -> Result<i32, LayoutError> {
+    match style.get(name) {
+        None => Ok(default),
+        Some(PropertyValue::Number(value)) => {
+            finite_integer(*value).ok_or_else(|| LayoutError::unsupported(name, &value.to_string()))
+        }
+        Some(other) => Err(LayoutError::unsupported(name, &other.serialize())),
+    }
+}
+
+fn finite_integer(value: f64) -> Option<i32> {
+    if !value.is_finite() {
+        return None;
+    }
+    let rounded = value.round();
+    if (rounded - value).abs() > 0.01
+        || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded)
+    {
+        return None;
+    }
+    format!("{rounded:.0}").parse().ok()
+}
+
 fn zero_len() -> LengthPercentage {
     LengthPercentage::Length(0.0, LengthUnit::Px)
 }
@@ -392,7 +550,7 @@ fn max_size(style: &ComputedStyle, name: &str) -> Result<Specified, LayoutError>
     })
 }
 
-fn specified_from(
+pub(crate) fn specified_from(
     value: &PropertyValue,
     allow_none: bool,
     name: &str,
@@ -491,15 +649,92 @@ fn display_of(style: &ComputedStyle) -> Result<Display, LayoutError> {
         style,
         "display",
         "inline",
-        &["inline", "block", "inline-block", "flow-root", "none"],
+        &[
+            "inline",
+            "block",
+            "inline-block",
+            "flow-root",
+            "none",
+            "flex",
+            "inline-flex",
+            "grid",
+            "inline-grid",
+            "table",
+            "inline-table",
+            "table-row",
+            "table-row-group",
+            "table-header-group",
+            "table-footer-group",
+            "table-cell",
+            "table-caption",
+            "table-column",
+            "table-column-group",
+        ],
     )?;
     Ok(match value.as_str() {
         "none" => Display::None,
         "block" => Display::Block,
         "inline-block" => Display::InlineBlock,
         "flow-root" => Display::FlowRoot,
+        "flex" => Display::Flex,
+        "inline-flex" => Display::InlineFlex,
+        "grid" => Display::Grid,
+        "inline-grid" => Display::InlineGrid,
+        "table" => Display::Table,
+        "inline-table" => Display::InlineTable,
+        "table-row" => Display::TableRow,
+        "table-row-group" => Display::TableRowGroup,
+        "table-header-group" => Display::TableHeaderGroup,
+        "table-footer-group" => Display::TableFooterGroup,
+        "table-cell" => Display::TableCell,
+        "table-caption" => Display::TableCaption,
+        "table-column" => Display::TableColumn,
+        "table-column-group" => Display::TableColumnGroup,
         _ => Display::Inline,
     })
+}
+
+fn container_kind_of(style: &ComputedStyle) -> Result<Option<ContainerKind>, LayoutError> {
+    match keyword_or(style, "container-type", "normal")?.as_str() {
+        "normal" | "scroll-state" => Ok(None),
+        "size" => Ok(Some(ContainerKind::Size)),
+        "inline-size" => Ok(Some(ContainerKind::InlineSize)),
+        other => Err(LayoutError::unsupported("container-type", other)),
+    }
+}
+
+fn container_names_of(style: &ComputedStyle) -> Result<Vec<String>, LayoutError> {
+    let Some(value) = style.get("container-name") else {
+        return Ok(Vec::new());
+    };
+    match value {
+        PropertyValue::Keyword(keyword) if keyword == "none" => Ok(Vec::new()),
+        PropertyValue::Keyword(keyword) => Ok(vec![keyword.to_ascii_lowercase()]),
+        PropertyValue::Tokens(values) => {
+            let mut names = Vec::new();
+            for value in values {
+                match value {
+                    ComponentValue::PreservedToken(Token::Whitespace) => {}
+                    ComponentValue::PreservedToken(Token::Ident(ident)) if ident != "none" => {
+                        names.push(ident.to_ascii_lowercase());
+                    }
+                    other => {
+                        return Err(LayoutError::unsupported(
+                            "container-name",
+                            &ae_css::parser::serialize_component_values(std::slice::from_ref(
+                                other,
+                            )),
+                        ));
+                    }
+                }
+            }
+            Ok(names)
+        }
+        other => Err(LayoutError::unsupported(
+            "container-name",
+            &other.serialize(),
+        )),
+    }
 }
 
 fn relative_of(style: &ComputedStyle) -> Result<bool, LayoutError> {

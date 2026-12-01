@@ -6,6 +6,7 @@
 //! §9.5 and §9.5.2 (floats and clearance), §10.3.3, §10.3.5, §10.6.3, §10.6.7;
 //! CSS Display 3 §2.7 (blockification); CSS Fragmentation 3 §4 (break tokens).
 
+use ae_style::ContainerBox;
 use ae_text::FontSet;
 
 use crate::constraint::ConstraintSpace;
@@ -18,10 +19,11 @@ use crate::flow::{
 use crate::fragment::{Fragment, FragmentKind, PhysicalRect};
 use crate::inline::{self, InlineBody, InlineItem, LineContext};
 use crate::token::BreakToken;
-use crate::tree::{ElementNode, Node};
+use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
-    BreakMode, Display, Edges, Inherited, Role, SpecifiedPx, UsedStyle, anonymous_style, blockify,
-    establishes_bfc, margin_px, padding_px, resolve, resolve_specified,
+    BreakMode, ContainerKind, Display, Edges, Inherited, Role, SpecifiedPx, UsedStyle,
+    anonymous_style, blockify, establishes_bfc, is_atomic_inline, is_block_level,
+    is_table_internal, margin_px, padding_px, resolve, resolve_specified,
 };
 
 pub(crate) struct BlockContext<'a> {
@@ -29,7 +31,29 @@ pub(crate) struct BlockContext<'a> {
     pub constraint: &'a ConstraintSpace,
     pub role: Role,
     pub resume: Option<&'a BreakToken>,
-    pub inherited: &'a Inherited,
+    pub inherited: Inherited,
+    pub forced_content_width: Option<f64>,
+    pub forced_content_height: Option<f64>,
+}
+
+impl<'a> BlockContext<'a> {
+    pub(crate) fn new(
+        fonts: &'a FontSet,
+        constraint: &'a ConstraintSpace,
+        role: Role,
+        resume: Option<&'a BreakToken>,
+        inherited: Inherited,
+    ) -> Self {
+        Self {
+            fonts,
+            constraint,
+            role,
+            resume,
+            inherited,
+            forced_content_width: None,
+            forced_content_height: None,
+        }
+    }
 }
 
 pub(crate) struct LaidBox {
@@ -41,6 +65,7 @@ pub(crate) struct LaidBox {
     pub through: bool,
     pub floats: Vec<Fragment>,
     pub break_token: Option<BreakToken>,
+    pub containers: Vec<LaidQueryContainer>,
 }
 
 pub(crate) struct FloatPlace<'a> {
@@ -58,7 +83,7 @@ pub(crate) fn layout_block(
     ctx: &BlockContext<'_>,
     exclusions: &mut ExclusionSpace,
 ) -> Result<LaidBox, LayoutError> {
-    let mut style = resolve(element.style, ctx.inherited)?;
+    let mut style = resolve(element.style, &ctx.inherited)?;
     style.display = blockify(style.display, ctx.role);
     if style.display == Display::None {
         return Ok(empty_box());
@@ -66,8 +91,14 @@ pub(crate) fn layout_block(
     if style.display == Display::Inline {
         return Err(LayoutError::unsupported("display", "inline"));
     }
+    if is_table_internal(style.display) {
+        return Err(LayoutError::unsupported("display", "table-internal"));
+    }
     let is_bfc = establishes_bfc(&style, ctx.role);
-    let box_metrics = solve_box(&style, ctx, element)?;
+    let mut box_metrics = solve_box(&style, ctx, element)?;
+    if style.display == Display::Table {
+        crate::table::assign_auto_width(element, &style, ctx, &mut box_metrics)?;
+    }
     let content_y = top_inset(&style, &box_metrics, ctx.resume.is_none());
     let mut own = ExclusionSpace::new();
     let flow_exclusions = if is_bfc { &mut own } else { exclusions };
@@ -86,17 +117,41 @@ pub(crate) fn layout_block(
         metrics: &box_metrics,
         bfc_origin,
     };
-    if element_is_ifc(element, ctx.inherited)? {
-        layout_as_ifc(
-            element,
-            ctx,
-            &style,
-            &box_metrics,
-            flow_exclusions,
-            &mut state,
-        )?;
-    } else {
-        layout_grouped(element, &env, flow_exclusions, &mut state)?;
+    match style.display {
+        Display::Flex => crate::flex::layout(element, &env, &mut state)?,
+        Display::Grid => crate::grid::layout(element, &env, &mut state)?,
+        Display::Table => crate::table::layout(element, &env, &mut state)?,
+        Display::Block
+        | Display::FlowRoot
+        | Display::InlineBlock
+        | Display::InlineFlex
+        | Display::InlineGrid
+        | Display::InlineTable => {
+            if element_is_ifc(element, &ctx.inherited)? {
+                layout_as_ifc(
+                    element,
+                    ctx,
+                    &style,
+                    &box_metrics,
+                    flow_exclusions,
+                    &mut state,
+                )?;
+            } else {
+                layout_grouped(element, &env, flow_exclusions, &mut state)?;
+            }
+        }
+        Display::None
+        | Display::Inline
+        | Display::TableRow
+        | Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup
+        | Display::TableCell
+        | Display::TableCaption
+        | Display::TableColumn
+        | Display::TableColumnGroup => {
+            return Err(LayoutError::unsupported("display", "table-internal"));
+        }
     }
     Ok(finish_box(&env, is_bfc, flow_exclusions, state))
 }
@@ -115,13 +170,13 @@ pub(crate) fn place_floated(
         bfc_block_offset: 0.0,
         fragmentainer_block_size: None,
     };
-    let ctx = BlockContext {
-        fonts: place.fonts,
-        constraint: &constraint,
-        role: Role::Float,
-        resume: None,
-        inherited: place.inherited,
-    };
+    let ctx = BlockContext::new(
+        place.fonts,
+        &constraint,
+        Role::Float,
+        None,
+        *place.inherited,
+    );
     let mut inner = ExclusionSpace::new();
     let mut laid = layout_block(element, &ctx, &mut inner)?;
     let used = resolve(element.style, place.inherited)?;
@@ -148,24 +203,25 @@ pub(crate) fn place_floated(
     Ok(laid.fragment)
 }
 
-struct BoxMetrics {
-    solved: SolvedInline,
-    padding: Edges<f64>,
-    content_height: Option<f64>,
-    min_height: f64,
-    max_height: Option<f64>,
+pub(crate) struct BoxMetrics {
+    pub solved: SolvedInline,
+    pub padding: Edges<f64>,
+    pub content_height: Option<f64>,
+    pub min_height: f64,
+    pub max_height: Option<f64>,
 }
 
-struct FlowState {
-    children: Vec<Fragment>,
-    floats: Vec<Fragment>,
-    cursor: f64,
-    pending: Collapse,
-    exported_top: Option<Collapse>,
-    break_token: Option<BreakToken>,
-    placed_in_flow: bool,
-    saw_clearance: bool,
-    saw_line: bool,
+pub(crate) struct FlowState {
+    pub children: Vec<Fragment>,
+    pub floats: Vec<Fragment>,
+    pub containers: Vec<LaidQueryContainer>,
+    pub cursor: f64,
+    pub pending: Collapse,
+    pub exported_top: Option<Collapse>,
+    pub break_token: Option<BreakToken>,
+    pub placed_in_flow: bool,
+    pub saw_clearance: bool,
+    pub saw_line: bool,
 }
 
 impl FlowState {
@@ -173,6 +229,7 @@ impl FlowState {
         Self {
             children: Vec::new(),
             floats: Vec::new(),
+            containers: Vec::new(),
             cursor,
             pending: Collapse::zero(),
             exported_top: None,
@@ -201,9 +258,10 @@ fn solve_box(
     let extra = style.border.horizontal() + padding.horizontal();
     let specified = resolve_specified(&style.width, font, root, Some(basis));
     let width = content_width_spec(specified, style.box_sizing, extra);
-    let shrink = ctx.role == Role::Float && width.is_none();
+    // Table shrink-to-fit is owned by `table::assign_auto_width`, not float intrinsics.
+    let shrink = ctx.role == Role::Float && width.is_none() && style.display != Display::Table;
     let (min_content, max_content) = if shrink {
-        intrinsic_inline(element, ctx.fonts, ctx.inherited)?
+        intrinsic_inline(element, ctx.fonts, &ctx.inherited)?
     } else {
         (0.0, 0.0)
     };
@@ -212,7 +270,7 @@ fn solve_box(
         SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
     };
     let max_width = resolve_specified(&style.max_width, font, root, Some(basis)).px();
-    let solved = solve_inline(&InlineSolve {
+    let mut solved = solve_inline(&InlineSolve {
         containing: ctx.constraint.available_inline,
         width,
         margin_left: margin_px(&style.margin.left, font, root, basis),
@@ -226,10 +284,18 @@ fn solve_box(
         float_box: ctx.role == Role::Float,
         ltr: style.direction == ae_text::BaseDirection::Ltr,
     });
+    if let Some(content) = ctx.forced_content_width {
+        let content = content.max(0.0);
+        solved.content = content;
+        solved.border_box = content + extra;
+    }
     let block_basis = ctx.constraint.percentage_block_basis;
     let height_spec = resolve_specified(&style.height, font, root, block_basis);
     let vertical_extra = style.border.vertical() + padding.vertical();
-    let content_height = content_width_spec(height_spec, style.box_sizing, vertical_extra);
+    let mut content_height = content_width_spec(height_spec, style.box_sizing, vertical_extra);
+    if let Some(height) = ctx.forced_content_height {
+        content_height = Some(height.max(0.0));
+    }
     let min_height = match resolve_specified(&style.min_height, font, root, block_basis) {
         SpecifiedPx::Px(value) => value.max(0.0),
         SpecifiedPx::Auto | SpecifiedPx::None => 0.0,
@@ -267,7 +333,7 @@ fn is_in_flow_block(node: &Node<'_>, inherited: &Inherited) -> Result<bool, Layo
     if used.display == Display::None || used.float_side.is_some() {
         return Ok(false);
     }
-    Ok(matches!(used.display, Display::Block | Display::FlowRoot))
+    Ok(is_block_level(used.display))
 }
 
 fn layout_as_ifc(
@@ -278,12 +344,12 @@ fn layout_as_ifc(
     exclusions: &mut ExclusionSpace,
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
-    let items = inline_items(element, ctx.inherited)?;
+    let items = inline_items(element, &ctx.inherited)?;
     let line_ctx = LineContext {
         block: style,
         constraint: ctx.constraint,
         fonts: ctx.fonts,
-        inherited: ctx.inherited,
+        inherited: &ctx.inherited,
         content_width: metrics.solved.content,
         content_x: style.border.left + metrics.padding.left,
         content_y: state.cursor,
@@ -303,11 +369,11 @@ fn layout_as_ifc(
     Ok(())
 }
 
-struct BoxEnv<'a> {
-    ctx: &'a BlockContext<'a>,
-    style: &'a UsedStyle,
-    metrics: &'a BoxMetrics,
-    bfc_origin: (f64, f64),
+pub(crate) struct BoxEnv<'a> {
+    pub ctx: &'a BlockContext<'a>,
+    pub style: &'a UsedStyle,
+    pub metrics: &'a BoxMetrics,
+    pub bfc_origin: (f64, f64),
 }
 
 fn layout_grouped(
@@ -324,7 +390,7 @@ fn layout_grouped(
         if index < start {
             continue;
         }
-        match classify(child, element, ctx.inherited)? {
+        match classify(child, element, &ctx.inherited)? {
             ChildKind::Skip => {}
             ChildKind::Float(node) => {
                 run.push(InlineItem {
@@ -334,7 +400,7 @@ fn layout_grouped(
             }
             ChildKind::Inline(node) => {
                 run_has_inline = true;
-                push_inline(node, index, ctx.inherited, &mut run)?;
+                push_inline(node, index, &ctx.inherited, &mut run)?;
             }
             ChildKind::Text(text) => {
                 run_has_inline = true;
@@ -343,7 +409,7 @@ fn layout_grouped(
                     body: InlineBody::Text {
                         text,
                         style: element.style,
-                        inherited: *ctx.inherited,
+                        inherited: ctx.inherited,
                     },
                 });
             }
@@ -380,16 +446,29 @@ fn classify<'a>(
         Node::Text(text) => Ok(ChildKind::Text(text)),
         Node::Element(element) => {
             let used = resolve(element.style, inherited)?;
-            if used.display == Display::None {
-                return Ok(ChildKind::Skip);
-            }
-            if used.float_side.is_some() {
+            if used.float_side.is_some() && used.display != Display::None {
                 return Ok(ChildKind::Float(element));
             }
             match used.display {
                 Display::None => Ok(ChildKind::Skip),
-                Display::Block | Display::FlowRoot => Ok(ChildKind::Block(element)),
-                Display::Inline | Display::InlineBlock => Ok(ChildKind::Inline(element)),
+                Display::Block
+                | Display::FlowRoot
+                | Display::Flex
+                | Display::Grid
+                | Display::Table
+                | Display::TableRow
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableCell
+                | Display::TableCaption
+                | Display::TableColumn
+                | Display::TableColumnGroup => Ok(ChildKind::Block(element)),
+                Display::Inline
+                | Display::InlineBlock
+                | Display::InlineFlex
+                | Display::InlineGrid
+                | Display::InlineTable => Ok(ChildKind::Inline(element)),
             }
         }
     }
@@ -409,14 +488,14 @@ fn push_inline<'a>(
         });
         return Ok(());
     }
-    if used.display == Display::InlineBlock {
+    if is_atomic_inline(used.display) {
         items.push(InlineItem {
             origin,
             body: InlineBody::Atomic(element),
         });
         return Ok(());
     }
-    if matches!(used.display, Display::Block | Display::FlowRoot) {
+    if is_block_level(used.display) {
         return Err(LayoutError::unsupported("display", "block"));
     }
     let next = inherited.child(&used);
@@ -480,7 +559,7 @@ fn flush_run(
         children,
     };
     let laid = layout_child(&anon, env, exclusions, state, Role::Anonymous, None)?;
-    adopt_child(laid, Clear::None, env, exclusions, state);
+    adopt_child(laid, None, Clear::None, env, exclusions, state);
     Ok(())
 }
 
@@ -523,14 +602,14 @@ fn place_block_child(
     }
     if laid.break_token.is_some() {
         let token = laid.break_token.clone();
-        adopt_child(laid, used.clear, env, exclusions, state);
+        adopt_child(laid, Some(index), used.clear, env, exclusions, state);
         state.break_token = Some(BreakToken::Block {
             child_index: index,
             inner: token.map(Box::new),
         });
         return Ok(());
     }
-    adopt_child(laid, used.clear, env, exclusions, state);
+    adopt_child(laid, Some(index), used.clear, env, exclusions, state);
     // CSS Break 3: a forced break-after ends this fragmentainer after the box.
     if used.break_after == BreakMode::Forced && ctx.constraint.fragmentainer_block_size.is_some() {
         state.break_token = Some(BreakToken::Block {
@@ -589,9 +668,10 @@ fn place_float_at(
     state: &mut FlowState,
 ) -> Result<(), LayoutError> {
     let content_left = bfc_origin.0 + style.border.left + metrics.padding.left;
+    let child_inherited = ctx.inherited.child(style);
     let place = FloatPlace {
         fonts: ctx.fonts,
-        inherited: &ctx.inherited.child(style),
+        inherited: &child_inherited,
         cb_width: metrics.solved.content,
         percentage_block: ctx.constraint.percentage_block_basis,
         content_left,
@@ -630,17 +710,17 @@ fn layout_child(
             .fragmentainer_block_size
             .map(|limit| (limit - state.cursor).max(0.0)),
     };
-    let child_ctx = BlockContext {
-        fonts: ctx.fonts,
-        constraint: &constraint,
+    let child_ctx = BlockContext::new(
+        ctx.fonts,
+        &constraint,
         role,
         resume,
-        inherited: &ctx.inherited.child(style),
-    };
+        ctx.inherited.child(style),
+    );
     if role == Role::Anonymous {
         return layout_block(element, &child_ctx, exclusions);
     }
-    let used = resolve(element.style, child_ctx.inherited)?;
+    let used = resolve(element.style, &child_ctx.inherited)?;
     if establishes_bfc(&used, Role::InFlow) {
         let mut fresh = ExclusionSpace::new();
         layout_block(element, &child_ctx, &mut fresh)
@@ -651,11 +731,18 @@ fn layout_child(
 
 fn adopt_child(
     mut laid: LaidBox,
+    child_index: Option<usize>,
     clear: crate::exclusion::Clear,
     env: &BoxEnv<'_>,
     exclusions: &ExclusionSpace,
     state: &mut FlowState,
 ) {
+    if let Some(index) = child_index {
+        for container in &mut laid.containers {
+            container.path.insert(0, index);
+        }
+    }
+    state.containers.append(&mut laid.containers);
     let style = env.style;
     let metrics = env.metrics;
     let role = env.ctx.role;
@@ -762,15 +849,7 @@ fn finish_box(
     } else {
         state.exported_top.unwrap_or(margin_top)
     };
-    let kind = match ctx.role {
-        Role::Anonymous => FragmentKind::AnonymousBlock,
-        Role::Float => FragmentKind::Float {
-            side: style
-                .float_side
-                .unwrap_or(crate::exclusion::FloatSide::Left),
-        },
-        Role::Root | Role::InFlow => FragmentKind::Block,
-    };
+    let kind = fragment_kind(style, ctx.role);
     if is_bfc {
         state.children.append(&mut state.floats);
     }
@@ -790,6 +869,14 @@ fn finish_box(
         ctx.constraint.percentage_block_basis,
     );
     shift_fragment(&mut fragment, dx, dy);
+    record_query_container(
+        env,
+        fragment.rect.height,
+        first,
+        state.break_token.is_some(),
+        through,
+        &mut state.containers,
+    );
     LaidBox {
         fragment,
         margin_top: exported_top,
@@ -803,7 +890,85 @@ fn finish_box(
         through,
         floats: if is_bfc { Vec::new() } else { state.floats },
         break_token: state.break_token,
+        containers: state.containers,
     }
+}
+
+fn fragment_kind(style: &UsedStyle, role: Role) -> FragmentKind {
+    match style.display {
+        Display::Flex => FragmentKind::Flex,
+        Display::Grid => FragmentKind::Grid,
+        Display::Table => FragmentKind::Table,
+        Display::None
+        | Display::Block
+        | Display::Inline
+        | Display::InlineBlock
+        | Display::FlowRoot
+        | Display::InlineFlex
+        | Display::InlineGrid
+        | Display::InlineTable
+        | Display::TableRow
+        | Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup
+        | Display::TableCell
+        | Display::TableCaption
+        | Display::TableColumn
+        | Display::TableColumnGroup => match role {
+            Role::Anonymous => FragmentKind::AnonymousBlock,
+            Role::Float => FragmentKind::Float {
+                side: style
+                    .float_side
+                    .unwrap_or(crate::exclusion::FloatSide::Left),
+            },
+            Role::TableCell => FragmentKind::TableCell,
+            Role::Root | Role::InFlow | Role::FlexItem | Role::GridItem => FragmentKind::Block,
+        },
+    }
+}
+
+fn record_query_container(
+    env: &BoxEnv<'_>,
+    fragment_height: f64,
+    first: bool,
+    open_end: bool,
+    through: bool,
+    containers: &mut Vec<LaidQueryContainer>,
+) {
+    let Some(kind) = env.style.container else {
+        return;
+    };
+    let block = if through {
+        0.0
+    } else {
+        let border_top = if first { env.style.border.top } else { 0.0 };
+        let border_bottom = if open_end {
+            0.0
+        } else {
+            env.style.border.bottom
+        };
+        let pad_top = if first { env.metrics.padding.top } else { 0.0 };
+        let pad_bottom = if open_end {
+            0.0
+        } else {
+            env.metrics.padding.bottom
+        };
+        (fragment_height - border_top - border_bottom - pad_top - pad_bottom).max(0.0)
+    };
+    containers.insert(
+        0,
+        LaidQueryContainer {
+            path: Vec::new(),
+            size: ContainerBox {
+                names: env.style.container_names.clone(),
+                inline_size: env.metrics.solved.content,
+                block_size: match kind {
+                    ContainerKind::Size => Some(block),
+                    ContainerKind::InlineSize => None,
+                },
+            },
+        },
+    );
 }
 
 fn border_box_height(
@@ -830,7 +995,13 @@ fn border_box_height(
             + border_bottom
             + (if first { metrics.padding.top } else { 0.0 })
             + padding_bottom;
-        height = content + edges;
+        let specified = content + edges;
+        // CSS 2.2 §17.5.3: a table height is a minimum.
+        height = if style.display == Display::Table {
+            height.max(specified)
+        } else {
+            specified
+        };
     }
     let min_border = metrics.min_height + style.border.vertical() + metrics.padding.vertical();
     height = height.max(min_border);
@@ -928,5 +1099,123 @@ fn empty_box() -> LaidBox {
         through: true,
         floats: Vec::new(),
         break_token: None,
+        containers: Vec::new(),
     }
+}
+
+pub(crate) fn layout_in_context(
+    element: &ElementNode<'_>,
+    env: &BoxEnv<'_>,
+    inherited: &Inherited,
+    role: Role,
+    forced_width: Option<f64>,
+    forced_height: Option<f64>,
+) -> Result<LaidBox, LayoutError> {
+    let constraint = ConstraintSpace {
+        available_inline: env.metrics.solved.content,
+        available_block: env.metrics.content_height,
+        percentage_inline_basis: env.metrics.solved.content,
+        percentage_block_basis: env
+            .metrics
+            .content_height
+            .or(env.ctx.constraint.percentage_block_basis),
+        bfc_inline_offset: 0.0,
+        bfc_block_offset: 0.0,
+        fragmentainer_block_size: None,
+    };
+    let mut ctx = BlockContext::new(env.ctx.fonts, &constraint, role, None, *inherited);
+    ctx.forced_content_width = forced_width;
+    ctx.forced_content_height = forced_height;
+    let mut exclusions = ExclusionSpace::new();
+    layout_block(element, &ctx, &mut exclusions)
+}
+
+pub(crate) fn content_intrinsic(
+    element: &ElementNode<'_>,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    if element.children.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+    let used = resolve(element.style, inherited)?;
+    let next = inherited.child(&used);
+    let mut block_min = 0.0_f64;
+    let mut block_max = 0.0_f64;
+    let mut inline_min = 0.0_f64;
+    let mut inline_max = 0.0_f64;
+    let mut saw_block = false;
+    for child in &element.children {
+        match child {
+            Node::Text(text) => {
+                let (min, max) = inline::measure_text(text, &used, fonts)?;
+                inline_min = inline_min.max(min);
+                inline_max += max;
+            }
+            Node::Element(nested) => {
+                let nested_used = resolve(nested.style, &next)?;
+                if nested_used.display == Display::None {
+                    continue;
+                }
+                let (min, max) = margin_box_intrinsic(nested, &nested_used, fonts, &next)?;
+                if nested_used.float_side.is_none() && is_block_level(nested_used.display) {
+                    saw_block = true;
+                    block_min = block_min.max(min);
+                    block_max = block_max.max(max);
+                } else {
+                    inline_min = inline_min.max(min);
+                    inline_max += max;
+                }
+            }
+        }
+    }
+    if saw_block {
+        Ok((block_min.max(inline_min), block_max.max(inline_max)))
+    } else {
+        Ok((inline_min, inline_max))
+    }
+}
+
+fn margin_box_intrinsic(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<(f64, f64), LayoutError> {
+    let extra = horizontal_margin_box_extra(used);
+    if let Some(content) = definite_content_width(used, None) {
+        let outer = content + extra;
+        return Ok((outer, outer));
+    }
+    let (min, max) = content_intrinsic(element, fonts, inherited)?;
+    Ok((min + extra, max + extra))
+}
+
+pub(crate) fn definite_content_width(used: &UsedStyle, basis: Option<f64>) -> Option<f64> {
+    let spec = resolve_specified(&used.width, used.font_size, used.root_font_size, basis);
+    let pad_basis = basis.unwrap_or(0.0);
+    let extra = used.border.horizontal()
+        + padding_px(
+            &used.padding.left,
+            used.font_size,
+            used.root_font_size,
+            pad_basis,
+        )
+        + padding_px(
+            &used.padding.right,
+            used.font_size,
+            used.root_font_size,
+            pad_basis,
+        );
+    content_width_spec(spec, used.box_sizing, extra)
+}
+
+fn horizontal_margin_box_extra(used: &UsedStyle) -> f64 {
+    let font = used.font_size;
+    let root = used.root_font_size;
+    used.border.horizontal()
+        + padding_px(&used.padding.left, font, root, 0.0)
+        + padding_px(&used.padding.right, font, root, 0.0)
+        + margin_px(&used.margin.left, font, root, 0.0).unwrap_or(0.0)
+        + margin_px(&used.margin.right, font, root, 0.0).unwrap_or(0.0)
 }

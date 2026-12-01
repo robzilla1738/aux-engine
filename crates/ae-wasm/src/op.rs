@@ -296,7 +296,8 @@ pub(crate) enum Op {
     },
     /// `table.size` of the one funcref table.
     ///
-    /// The length starts at the declared minimum. `table.grow` can make it larger.
+    /// The length starts at the declared minimum, or the host length when the
+    /// table is imported. `table.grow` can make it larger.
     TableSize,
     /// `table.init` from element segment `elem` into table `table`.
     ///

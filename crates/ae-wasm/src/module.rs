@@ -22,18 +22,20 @@
 //! rejected. An earlier immutable global of the
 //! same type can initialize a later global and an element or data offset. A
 //! mutable global cannot. `i32.add`, `i32.sub`, `i32.mul`, and the `i64` forms
-//! may combine those constants. The arithmetic wraps.
+//! may combine those constants. The arithmetic wraps. The one funcref table
+//! may be imported. Host slots are its initial contents, and `table.grow`
+//! stops at the host maximum.
 //! In a function body, `table.get` and `table.set` move a funcref in the one
 //! table, `ref.null` pushes null, `ref.func` pushes a function index, and
 //! `ref.is_null` returns 1 for null. `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
 //! Instructions after `return_call_ref` do not run. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a
-//! new length above the declared maximum, or a failed reservation returns
+//! new length above the table maximum, or a failed reservation returns
 //! `-1` and writes nothing. `table.fill` writes a funcref range and
 //! does not grow the table. A nullable funcref parameter and result are
 //! allowed. A non-null funcref parameter and result are allowed. A null does
-//! not satisfy a non-null parameter. Externref and a second
+//! not satisfy a non-null parameter. Externref, a non-null table, and a second
 //! table stay unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
@@ -92,10 +94,12 @@ pub(crate) struct Memory {
 }
 
 /// One funcref table. `maximum` is the declared limit and is not increased.
+/// An import records the host maximum at instantiation when that maximum is tighter.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Table {
     pub minimum: u32,
     pub maximum: Option<u32>,
+    pub imported: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -224,6 +228,7 @@ pub(crate) struct Import {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ImportKind {
     Func,
+    Table,
     Memory,
     Global,
 }
@@ -654,7 +659,7 @@ fn parse_imports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
                     index,
                 });
             }
-            0x01 => return Err(Error::unsupported("table import")),
+            0x01 => parse_table_import(reader, module)?,
             0x02 => {
                 let ty = parse_memtype(reader)?;
                 let index = u32::try_from(module.memories.len())
@@ -726,7 +731,29 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
         }
         _ => return Err(Error::unsupported("table limits")),
     };
-    Ok(Table { minimum, maximum })
+    Ok(Table {
+        minimum,
+        maximum,
+        imported: false,
+    })
+}
+
+/// One imported funcref table. A second table, and any type other than `0x70`, is rejected.
+fn parse_table_import(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    if !module.tables.is_empty() {
+        return Err(Error::unsupported("multiple tables"));
+    }
+    if reader.u8()? != 0x70 {
+        return Err(Error::unsupported("table type"));
+    }
+    let mut table = parse_table_type(reader)?;
+    table.imported = true;
+    module.tables.push(table);
+    module.imports.push(Import {
+        kind: ImportKind::Table,
+        index: 0,
+    });
+    Ok(())
 }
 
 /// Prefix `0x00` is active on table 0. Prefix `0x01` is passive funcref and

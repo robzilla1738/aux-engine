@@ -2399,6 +2399,248 @@ fn table_grow_and_fill_the_funcref_table() -> Result<(), Error> {
 }
 
 #[test]
+fn imported_funcref_table_keeps_host_slots() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(2, &[1, 1, b'e', 1, b't', 0x01, 0x70, 0x01, 2, 4])?,
+        func_section(&[0, 0, 0, 0, 0, 0])?,
+        exports(&[
+            ("call", 0, 1),
+            ("miss", 0, 2),
+            ("grow1", 0, 3),
+            ("grow2", 0, 4),
+            ("size", 0, 5),
+        ])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+            &[0x00, 0x41, 0x01, 0x11, 0x00, 0x00, 0x0b],
+            &[0x00, 0xD2, 0x00, 0x41, 0x01, 0xFC, 0x0F, 0x00, 0x0b],
+            &[0x00, 0xD2, 0x00, 0x41, 0x02, 0xFC, 0x0F, 0x00, 0x0b],
+            &[0x00, 0xFC, 0x10, 0x00, 0x0b],
+        ])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let mut instance = Instance::instantiate(
+        &module,
+        vec![ImportValue::Table {
+            slots: vec![Some(0), None],
+            maximum: Some(3),
+        }],
+    )?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    expect_trap(instance.invoke("miss", &[]), Trap::UninitializedElement)?;
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("grow1", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("size", &[])?)?, 3);
+    let mut fresh = Instance::instantiate(
+        &module,
+        vec![ImportValue::Table {
+            slots: vec![Some(0), None],
+            maximum: Some(3),
+        }],
+    )?;
+    assert_eq!(only_i32(fresh.invoke("grow2", &[])?)?, u32::MAX);
+    assert_eq!(only_i32(fresh.invoke("size", &[])?)?, 2);
+
+    assert!(matches!(
+        Instance::instantiate(
+            &module,
+            vec![ImportValue::Table {
+                slots: vec![Some(0)],
+                maximum: Some(3),
+            }],
+        ),
+        Err(Error::Link {
+            detail: "table import"
+        })
+    ));
+    assert!(matches!(
+        Instance::instantiate(
+            &module,
+            vec![ImportValue::Table {
+                slots: vec![Some(9), None],
+                maximum: Some(3),
+            }],
+        ),
+        Err(Error::Link {
+            detail: "table import"
+        })
+    ));
+    assert!(matches!(
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::I32(0))]),
+        Err(Error::Link {
+            detail: "import kind"
+        })
+    ));
+    assert!(matches!(
+        Instance::instantiate(
+            &module,
+            vec![ImportValue::Table {
+                slots: vec![Some(0), None],
+                maximum: None,
+            }],
+        ),
+        Err(Error::Link {
+            detail: "table import"
+        })
+    ));
+    assert!(matches!(
+        Instance::instantiate(
+            &module,
+            vec![ImportValue::Table {
+                slots: vec![Some(0), None],
+                maximum: Some(5),
+            }],
+        ),
+        Err(Error::Link {
+            detail: "table import"
+        })
+    ));
+    assert!(matches!(
+        Instance::instantiate(
+            &module,
+            vec![ImportValue::Table {
+                slots: vec![Some(0), None],
+                maximum: Some(1),
+            }],
+        ),
+        Err(Error::Link {
+            detail: "table import"
+        })
+    ));
+
+    let one = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(2, &[1, 1, b'e', 1, b't', 0x01, 0x70, 0x01, 1, 1])?,
+        func_section(&[0])?,
+        code(&[&[0x00, 0x41, 0x07, 0x0b]])?,
+    ]);
+    let one = Module::parse(&one)?;
+    assert!(matches!(
+        Instance::instantiate(
+            &one,
+            vec![ImportValue::Table {
+                slots: vec![Some(9)],
+                maximum: Some(1),
+            }],
+        ),
+        Err(Error::Link {
+            detail: "table import"
+        })
+    ));
+
+    let copied = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(2, &[1, 1, b'e', 1, b't', 0x01, 0x70, 0x01, 1, 4])?,
+        func_section(&[0, 0, 0, 0, 0])?,
+        exports(&[("call0", 0, 2), ("call1", 0, 3), ("size", 0, 4)])?,
+        section(9, &[1, 0x00, 0x41, 0x01, 0x0b, 1, 1])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x41, 0x09, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+            &[0x00, 0x41, 0x01, 0x11, 0x00, 0x00, 0x0b],
+            &[0x00, 0xFC, 0x10, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut copied = Instance::instantiate(
+        &Module::parse(&copied)?,
+        vec![ImportValue::Table {
+            slots: vec![Some(0), None],
+            maximum: Some(4),
+        }],
+    )?;
+    assert_eq!(only_i32(copied.invoke("size", &[])?)?, 2);
+    assert_eq!(only_i32(copied.invoke("call0", &[])?)?, 7);
+    assert_eq!(only_i32(copied.invoke("call1", &[])?)?, 9);
+
+    let oob = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        section(2, &[1, 1, b'e', 1, b't', 0x01, 0x70, 0x01, 1, 4])?,
+        func_section(&[0])?,
+        section(9, &[1, 0x00, 0x41, 0x02, 0x0b, 1, 0])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Instance::instantiate(
+            &Module::parse(&oob)?,
+            vec![ImportValue::Table {
+                slots: vec![Some(0), None],
+                maximum: Some(4),
+            }],
+        ),
+        Err(Error::Trap(Trap::OutOfBoundsTable))
+    ));
+
+    let uncapped = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(2, &[1, 1, b'e', 1, b't', 0x01, 0x70, 0x00, 0])?,
+        func_section(&[0, 0, 0])?,
+        exports(&[("grow1", 0, 0), ("grow2", 0, 1), ("size", 0, 2)])?,
+        code(&[
+            &[0x00, 0xD0, 0x70, 0x41, 0x01, 0xFC, 0x0F, 0x00, 0x0b],
+            &[0x00, 0xD0, 0x70, 0x41, 0x02, 0xFC, 0x0F, 0x00, 0x0b],
+            &[0x00, 0xFC, 0x10, 0x00, 0x0b],
+        ])?,
+    ]);
+    let uncapped = Module::parse(&uncapped)?;
+    let mut capped = Instance::instantiate(
+        &uncapped,
+        vec![ImportValue::Table {
+            slots: Vec::new(),
+            maximum: Some(1),
+        }],
+    )?;
+    assert_eq!(only_i32(capped.invoke("grow2", &[])?)?, u32::MAX);
+    assert_eq!(only_i32(capped.invoke("size", &[])?)?, 0);
+    assert_eq!(only_i32(capped.invoke("grow1", &[])?)?, 0);
+    assert_eq!(only_i32(capped.invoke("size", &[])?)?, 1);
+    assert_eq!(only_i32(capped.invoke("grow1", &[])?)?, u32::MAX);
+
+    let externref = module_bytes(&[section(2, &[1, 1, b'e', 1, b't', 0x01, 0x6f, 0x00, 1])?]);
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "table type"
+        })
+    ));
+    let non_null = module_bytes(&[section(
+        2,
+        &[1, 1, b'e', 1, b't', 0x01, 0x64, 0x70, 0x00, 1],
+    )?]);
+    assert!(matches!(
+        Module::parse(&non_null),
+        Err(Error::Unsupported {
+            detail: "table type"
+        })
+    ));
+    let second = module_bytes(&[
+        section(2, &[1, 1, b'e', 1, b't', 0x01, 0x70, 0x00, 1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&second),
+        Err(Error::Unsupported {
+            detail: "multiple tables"
+        })
+    ));
+    let two_imports = module_bytes(&[section(
+        2,
+        &[
+            2, 1, b'e', 1, b't', 0x01, 0x70, 0x00, 1, 1, b'e', 1, b'u', 0x01, 0x70, 0x00, 1,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&two_imports),
+        Err(Error::Unsupported {
+            detail: "multiple tables"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), Error> {
     let direct = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,

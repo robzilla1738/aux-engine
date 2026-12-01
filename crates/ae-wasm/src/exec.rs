@@ -41,8 +41,9 @@
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a
-//! new length above the declared maximum, or a failed reservation returns
-//! `-1` and writes nothing. `table.fill` writes a funcref range and
+//! new length above the table maximum, or a failed reservation returns
+//! `-1` and writes nothing. An imported table starts as the host slots, and
+//! that maximum is the host's. `table.fill` writes a funcref range and
 //! does not grow the table. `table.init` copies
 //! function indices from an element segment into that table and does not grow
 //! it. Both ranges are checked with `u64` addition before any write. `n == 0`
@@ -115,6 +116,13 @@ pub enum ImportValue {
     },
     /// Initial global value.
     Global(Value),
+    /// One funcref table. `None` is null. `Some` is a function index in this module.
+    Table {
+        /// Current slots. The length is the table's current size.
+        slots: Vec<Option<u32>>,
+        /// Host maximum. Instantiation keeps this when it is within the declared limit.
+        maximum: Option<u32>,
+    },
 }
 
 impl fmt::Debug for ImportValue {
@@ -127,6 +135,11 @@ impl fmt::Debug for ImportValue {
                 .field("maximum", maximum)
                 .finish(),
             Self::Global(value) => formatter.debug_tuple("Global").field(value).finish(),
+            Self::Table { slots, maximum } => formatter
+                .debug_struct("Table")
+                .field("slots", &slots.len())
+                .field("maximum", maximum)
+                .finish(),
         }
     }
 }
@@ -225,6 +238,7 @@ impl Instance {
             };
             globals.push(value);
         }
+        let mut imported_table: Option<(Vec<Option<u32>>, Option<u32>)> = None;
         let mut hosts = Vec::new();
         hosts
             .try_reserve(module.funcs.len())
@@ -250,6 +264,13 @@ impl Instance {
                         .get_mut(to_index(import.index)?)
                         .ok_or(Error::link("memory import"))?;
                     *slot = memory;
+                }
+                (ImportKind::Table, ImportValue::Table { slots, maximum }) => {
+                    if imported_table.is_some() {
+                        return Err(Error::link("table import"));
+                    }
+                    link_table(module, import.index, &slots, maximum)?;
+                    imported_table = Some((slots, maximum));
                 }
                 (ImportKind::Global, ImportValue::Global(value)) => {
                     let declared = module
@@ -291,7 +312,7 @@ impl Instance {
         }
 
         let mut owned = module.clone();
-        let table = init_table(&mut owned, &globals)?;
+        let table = init_table(&mut owned, &globals, imported_table)?;
         init_data(&mut owned, &globals, &mut memories)?;
         let mut instance = Self {
             module: owned,
@@ -1101,7 +1122,7 @@ impl Instance {
     /// Append `delta` copies of `filler`, or return `u32::MAX` without writing.
     ///
     /// A negative `delta` fails. A non-negative delta fails only when
-    /// `checked_add` overflows, the new length is above the declared maximum,
+    /// `checked_add` overflows, the new length is above the table maximum,
     /// or `try_reserve` fails. There is no element cap. `Ok(u32::MAX)` is the
     /// grow failure result, which is also a legal length when delta is 0 and
     /// the table is already that long.
@@ -1208,7 +1229,9 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
 
 /// Copy active element segments into the one funcref table.
 ///
-/// Passive and declarative segments are skipped and do not require a table.
+/// A defined table starts as `minimum` nulls. An imported table starts as the
+/// host slots, and its maximum becomes the host maximum. Passive and
+/// declarative segments are skipped and do not require a table.
 /// Declarative indices are not cleared. An active segment with no table is
 /// invalid. The end offset is `u64` addition, checked before any write.
 /// `len == 0` at `offset == table.len()` writes nothing and succeeds. Out of
@@ -1217,7 +1240,11 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
 /// global's funcref. After a successful copy,
 /// `segment.funcs` is emptied. The table is not grown. A later failure drops
 /// this table and returns no instance.
-fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Error> {
+fn init_table(
+    module: &mut Module,
+    globals: &[Value],
+    imported: Option<(Vec<Option<u32>>, Option<u32>)>,
+) -> Result<Vec<Option<u32>>, Error> {
     let Some(declared) = module.tables.first().copied() else {
         if module
             .elements
@@ -1226,15 +1253,34 @@ fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>
         {
             return Err(Error::invalid("element table"));
         }
+        if imported.is_some() {
+            return Err(Error::broken("table"));
+        }
         return Ok(Vec::new());
     };
-    check_table_limits(declared)?;
-    let len = usize::try_from(declared.minimum).map_err(|_| Error::resource("table"))?;
-    let mut table = Vec::new();
-    table
-        .try_reserve(len)
-        .map_err(|_| Error::resource("table"))?;
-    table.resize(len, None);
+    let mut table = match (declared.imported, imported) {
+        (true, Some((slots, maximum))) => {
+            let slot = module.tables.first_mut().ok_or(Error::broken("table"))?;
+            slot.maximum = maximum;
+            slots
+        }
+        (false, None) => {
+            let len = usize::try_from(declared.minimum).map_err(|_| Error::resource("table"))?;
+            let mut slots = Vec::new();
+            slots
+                .try_reserve(len)
+                .map_err(|_| Error::resource("table"))?;
+            slots.resize(len, None);
+            slots
+        }
+        (true, None) | (false, Some(_)) => return Err(Error::broken("table import")),
+    };
+    let limits = module
+        .tables
+        .first()
+        .copied()
+        .ok_or(Error::broken("table"))?;
+    check_table_limits(limits)?;
     for index in 0..module.elements.len() {
         let ElemMode::Active(offset_expr) = module.elements[index].mode else {
             continue;
@@ -1432,6 +1478,45 @@ fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
         pages: ty.minimum,
         maximum: ty.maximum,
     })
+}
+
+/// The host length must fit in `u32` and be at least the declared minimum.
+/// When the host maximum is set, the length must not exceed it. A declared
+/// maximum requires a host maximum no larger than that declaration. Each
+/// `Some` slot must be a function index in this module.
+fn link_table(
+    module: &Module,
+    index: u32,
+    slots: &[Option<u32>],
+    maximum: Option<u32>,
+) -> Result<(), Error> {
+    let declared = module
+        .tables
+        .get(to_index(index)?)
+        .copied()
+        .ok_or(Error::link("table import"))?;
+    if !declared.imported {
+        return Err(Error::link("table import"));
+    }
+    let len = u32::try_from(slots.len()).map_err(|_| Error::link("table import"))?;
+    if maximum.is_some_and(|max| len > max) || len < declared.minimum {
+        return Err(Error::link("table import"));
+    }
+    let maximum_fits = match declared.maximum {
+        None => true,
+        Some(max) => matches!(maximum, Some(host) if host <= max),
+    };
+    if !maximum_fits {
+        return Err(Error::link("table import"));
+    }
+    let functions = u32::try_from(module.funcs.len()).map_err(|_| Error::link("table import"))?;
+    if slots
+        .iter()
+        .any(|slot| slot.is_some_and(|func| func >= functions))
+    {
+        return Err(Error::link("table import"));
+    }
+    Ok(())
 }
 
 fn import_memory(

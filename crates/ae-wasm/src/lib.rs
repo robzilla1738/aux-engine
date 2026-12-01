@@ -59,15 +59,17 @@
 //! Non-saturating truncations trap when the value is NaN, infinite, or out of
 //! range.
 //! Saturating truncations do not trap.
-//! One defined funcref table, `call_indirect`, `return_call`,
+//! One funcref table, `call_indirect`, `return_call`,
 //! `return_call_indirect`, `call_ref`, `return_call_ref`, `table.size`,
 //! `table.grow`, `table.fill`, `table.init`, `elem.drop`, and `table.copy` run.
 //! `return_call` and `return_call_ref` replace the current frame. Instructions
 //! after the tail
 //! call do not run. `table.size` returns that table's length and does not
 //! grow it. `table.grow` appends funcref slots and returns the old length. A
-//! negative delta, an overflow, a new length above the declared maximum, or a
-//! failed reservation returns `-1` and writes nothing.
+//! negative delta, an overflow, a new length above the table maximum, or a
+//! failed reservation returns `-1` and writes nothing. An imported table
+//! starts as the host slots. `None` is null and `Some` is a function index.
+//! `table.grow` stops at the host maximum.
 //! `table.fill` writes a funcref range and does not grow the table.
 //! `table.copy` copies slots inside that one table,
 //! including an overlapping range, and does not grow it. `elem.drop` empties
@@ -106,7 +108,7 @@
 //! Instructions after `return_call_ref` do not run. A nullable funcref
 //! parameter and result are allowed. A non-null funcref parameter and result
 //! are allowed. A null does not satisfy a non-null parameter.
-//! Externref and a second table stay unsupported.
+//! Externref, a non-null table, and a second table stay unsupported.
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.

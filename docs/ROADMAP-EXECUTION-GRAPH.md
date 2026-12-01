@@ -338,7 +338,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence (reuses `ae-codegen` + `ae-gc`).
 
 ### N17 — M10 Owned Native Accessibility & Native Aux Engine DevTools
-- **State**: `active` (Wave 3 on `lane/n17-a11y`, based on the current main. Full acceptance still waits on `N11` and `N12`. Do not edit `ae-dom`.)
+- **State**: `verified` (checkpoint merged from `lane/n17-a11y` @ `b23a298`. AccName covers button, link, heading, textbox, and image, including one-hop `aria-labelledby`, and a CDP/BiDi session evaluates through `ae-js-vm`. A 2048-node chain is named. NSAccessibility, AT-SPI, VoiceOver, Orca, OOPIF stitching, and the rest of CDP/BiDi were not run.)
 - **Requirements covered**: §19 (`ae-a11y`: renderer a11y tree, AccName/AAM, OOPIF stitching, owned `NSAccessibility` & `AT-SPI` bridges), §20 (`ae-devtools`: CDP, WebDriver BiDi & Classic, Perfetto tracing, owned native DevTools UI in `devtools-ui/` linted with Oxlint + `anti-slop`)
 - **Implementation prerequisites**: `N10` (`ae-dom`/`ae-compositor`)
 - **Acceptance prerequisites**: `N11` (full `FragmentTree`), `N12` (OOPIFs)

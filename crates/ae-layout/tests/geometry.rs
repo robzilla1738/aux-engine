@@ -1255,9 +1255,14 @@ fn fixed_in_relative_inline_is_unsupported() -> Result<(), String> {
 }
 
 #[test]
-fn fixed_static_nested_under_static_parent_is_unsupported() -> Result<(), String> {
+fn fixed_static_uses_the_flow_position_inside_a_static_parent() -> Result<(), String> {
     let root_style = styles(&[("display", "block"), ("height", "80px")]);
-    let static_child = styles(&[("display", "block"), ("height", "40px")]);
+    let static_child = styles(&[
+        ("display", "block"),
+        ("height", "40px"),
+        ("padding-top", "5px"),
+        ("padding-left", "12px"),
+    ]);
     let fixed_style = styles(&[
         ("position", "fixed"),
         ("display", "block"),
@@ -1269,11 +1274,11 @@ fn fixed_static_nested_under_static_parent_is_unsupported() -> Result<(), String
         vec![Node::Element(element(&fixed_style, Vec::new()))],
     );
     let root = element(&root_style, vec![Node::Element(nested)]);
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "left",
-        "auto",
-    )
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    let fixed = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+    near("fixed x", fixed.rect.x, 12.0)?;
+    near("fixed y", fixed.rect.y, 5.0)
 }
 
 #[test]
@@ -1719,24 +1724,56 @@ fn absolute_static_shrinks_empty_width_to_zero() -> Result<(), String> {
 }
 
 #[test]
-fn absolute_static_nested_under_static_parent_is_unsupported() -> Result<(), String> {
+fn absolute_static_uses_nested_block_offsets_and_parent_direction() -> Result<(), String> {
     let root_style = styles(&[
         ("display", "block"),
         ("position", "relative"),
+        ("width", "200px"),
         ("height", "80px"),
+        ("border-left-width", "3px"),
+        ("border-left-style", "solid"),
+        ("border-top-width", "2px"),
+        ("border-top-style", "solid"),
+        ("padding-left", "17px"),
+        ("padding-top", "13px"),
     ]);
-    let static_child = styles(&[("display", "block"), ("height", "40px")]);
+    let spacer_style = styles(&[("display", "block"), ("height", "20px")]);
+    let child_spacer_style = styles(&[("display", "block"), ("height", "9px")]);
     let abs_style = definite_absolute(&[]);
-    let nested = element(
-        &static_child,
-        vec![Node::Element(element(&abs_style, Vec::new()))],
-    );
-    let root = element(&root_style, vec![Node::Element(nested)]);
-    expect_unsupported(
-        layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)),
-        "left",
-        "auto",
-    )
+    let font_set = fonts()?;
+    for (direction, expected_x) in [("ltr", 39.0), ("rtl", 129.0)] {
+        let static_child = styles(&[
+            ("display", "block"),
+            ("direction", direction),
+            ("width", "100px"),
+            ("height", "40px"),
+            ("margin-left", "11px"),
+            ("margin-right", "81px"),
+            ("margin-top", "7px"),
+            ("padding-left", "8px"),
+            ("padding-top", "5px"),
+        ]);
+        let nested = element(
+            &static_child,
+            vec![
+                Node::Element(element(&child_spacer_style, Vec::new())),
+                Node::Element(element(&abs_style, Vec::new())),
+            ],
+        );
+        let root = element(
+            &root_style,
+            vec![
+                Node::Element(element(&spacer_style, Vec::new())),
+                Node::Element(nested),
+            ],
+        );
+        let tree = layout(&root, &font_set, &ConstraintSpace::horizontal(240.0))
+            .map_err(|err| err.to_string())?;
+        let abs = find_box(&tree.fragment_tree.root, 10.0, 10.0)?;
+        near("abs x", abs.rect.x, expected_x)?;
+        near("abs y", abs.rect.y, 56.0)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -2286,7 +2323,10 @@ fn absolute_shrink_without_static_position_is_unsupported() -> Result<(), String
     ]);
     let nested = element(
         &static_child,
-        vec![Node::Element(element(&abs_style, Vec::new()))],
+        vec![
+            Node::Text("text"),
+            Node::Element(element(&abs_style, Vec::new())),
+        ],
     );
     let root = element(&root_style, vec![Node::Element(nested)]);
     expect_unsupported(

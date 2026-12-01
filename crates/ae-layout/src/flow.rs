@@ -322,7 +322,8 @@ pub(crate) struct AbsUsed {
 
 /// Hypothetical static position recorded for one absolutely positioned box.
 ///
-/// `inline` is static `left` in LTR and static `right` in RTL. `block` is
+/// `inline` is static `left` in LTR and static `right` in RTL according to the
+/// direction of the hypothetical box’s containing block. `block` is
 /// static `top`. Both are distances from the containing block's padding edge.
 /// A missing value is not guessed as `0`.
 ///
@@ -331,6 +332,7 @@ pub(crate) struct AbsUsed {
 pub(crate) struct AbsStatic {
     pub inline: f64,
     pub block: f64,
+    pub ltr: bool,
 }
 
 /// Solves an absolutely positioned non-replaced box.
@@ -367,6 +369,7 @@ pub(crate) fn solve_absolute(
     let extra_y = style.border.vertical()
         + padding_px(&style.padding.top, font, root, cb.width)
         + padding_px(&style.padding.bottom, font, root, cb.width);
+    let static_ltr = static_pos.map_or(cb.ltr, |pos| pos.ltr);
     let (border_x, content_width) = solve_abs_axis(
         style,
         &AbsAxisSpec {
@@ -375,7 +378,7 @@ pub(crate) fn solve_absolute(
             size: &style.width,
             margin_start: &style.margin.left,
             margin_end: &style.margin.right,
-            static_margin: if cb.ltr {
+            static_margin: if static_ltr {
                 &style.margin.left
             } else {
                 &style.margin.right
@@ -388,7 +391,7 @@ pub(crate) fn solve_absolute(
                 size: "width",
                 margin_start: "margin-left",
                 margin_end: "margin-right",
-                static_margin: if cb.ltr {
+                static_margin: if static_ltr {
                     "margin-left"
                 } else {
                     "margin-right"
@@ -397,6 +400,7 @@ pub(crate) fn solve_absolute(
                 max: "max-width",
             },
             static_inset: static_pos.map(|pos| pos.inline),
+            static_start: static_ltr,
             prefer_start: cb.ltr,
             size_basis: width_basis,
             margin_basis: width_basis,
@@ -427,6 +431,7 @@ pub(crate) fn solve_absolute(
                 max: "max-height",
             },
             static_inset: static_pos.map(|pos| pos.block),
+            static_start: true,
             prefer_start: true,
             size_basis: height_basis,
             // Vertical margin percentages resolve against the containing block width.
@@ -468,6 +473,7 @@ struct AbsAxisSpec<'a> {
     max: &'a Specified,
     names: AbsNames,
     static_inset: Option<f64>,
+    static_start: bool,
     prefer_start: bool,
     size_basis: Option<f64>,
     margin_basis: Option<f64>,
@@ -515,7 +521,7 @@ fn solve_abs_axis(style: &UsedStyle, spec: &AbsAxisSpec<'_>) -> Result<(f64, f64
         size,
         StaticInset {
             value: spec.static_inset,
-            prefer_start: spec.prefer_start,
+            prefer_start: spec.static_start,
             margin: static_margin,
             auto_size: spec.names.size,
             margin_name: spec.names.static_margin,
@@ -635,7 +641,7 @@ fn shrink_auto_axis(
         let Some(inset) = spec.static_inset else {
             return;
         };
-        if spec.prefer_start {
+        if spec.static_start {
             *start = Some(inset);
         } else {
             *end = Some(inset);

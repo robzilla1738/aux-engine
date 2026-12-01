@@ -1781,8 +1781,8 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     let ret_call_ref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x15, 0x00, 0x0b])?;
     assert!(matches!(
         Module::parse(&ret_call_ref),
-        Err(Error::Unsupported {
-            detail: "instruction"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let ref_null = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xd0, 0x0b])?;
@@ -2016,8 +2016,57 @@ fn return_call_replaces_the_frame() -> Result<(), Error> {
     let call_ref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x14, 0x00, 0x0b])?;
     assert!(matches!(
         Module::parse(&call_ref),
-        Err(Error::Unsupported {
-            detail: "instruction"
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn call_ref_invokes_the_funcref() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 0, 0, 0])?,
+        exports(&[
+            ("call", 0, 1),
+            ("null", 0, 2),
+            ("mismatch", 0, 3),
+            ("tail", 0, 4),
+        ])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0xD2, 0x00, 0x14, 0x00, 0x0b],
+            &[0x00, 0xD0, 0x70, 0x14, 0x00, 0x0b],
+            &[0x00, 0xD2, 0x00, 0x14, 0x01, 0x41, 0x01, 0x0b],
+            &[0x00, 0xD2, 0x00, 0x15, 0x00, 0x41, 0x01, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    expect_trap(instance.invoke("null", &[]), Trap::UninitializedElement)?;
+    expect_trap(
+        instance.invoke("mismatch", &[]),
+        Trap::IndirectCallTypeMismatch,
+    )?;
+    assert_eq!(only_i32(instance.invoke("tail", &[])?)?, 7);
+
+    let missing = single(&[1, 0x60, 0, 1, 0x7f], "run", &[0x00, 0x14, 0x01, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "type index"
+        })
+    ));
+    let not_ref = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[0x00, 0x41, 0x00, 0x14, 0x00, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&not_ref),
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     Ok(())

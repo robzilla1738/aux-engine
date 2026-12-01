@@ -18,9 +18,10 @@
 //! An element-segment `ref.null` stays an unsupported constant expression.
 //! In a function body, `table.get` and `table.set` move a funcref in the one
 //! table, `ref.null` pushes null, `ref.func` pushes a function index, and
-//! `ref.is_null` returns 1 for null. Externref, `call_ref`, `return_call_ref`,
-//! `table.grow`, a second table, and a funcref function signature stay
-//! unsupported.
+//! `ref.is_null` returns 1 for null. `call_ref` and `return_call_ref` call
+//! the funcref on the stack. A null traps. A signature mismatch traps.
+//! Instructions after `return_call_ref` do not run. Externref, `table.grow`,
+//! a second table, and a funcref function signature stay unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and

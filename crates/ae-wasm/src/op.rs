@@ -15,11 +15,13 @@
 //! overlapping range, and does not grow it. `table.get` and `table.set` move
 //! a funcref in that table and do not grow it. `ref.null` pushes null.
 //! `ref.func` pushes a function index. `ref.is_null` returns 1 for null.
-//! `elem.drop` empties one segment and does not write the table. Passive
-//! element prefix `0x01` is stored and copied only by `table.init`. An active
-//! element segment is dropped after its instantiation copy. The other bulk
-//! opcodes, `call_ref`, and `return_call_ref` do not run. Externref,
-//! `table.grow`, a second table, and a funcref function signature do not run.
+//! `call_ref` and `return_call_ref` call the funcref on the stack. A null
+//! traps. A signature mismatch traps. Instructions after `return_call_ref`
+//! do not run. `elem.drop` empties one segment and does not write the table.
+//! Passive element prefix `0x01` is stored and copied only by `table.init`.
+//! An active element segment is dropped after its instantiation copy. The
+//! other bulk opcodes do not run. Externref, `table.grow`, a second table,
+//! and a funcref function signature do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -261,6 +263,20 @@ pub(crate) enum Op {
     /// Replaces the current frame. An empty slot traps. A slot whose type
     /// does not match `type_index` traps.
     ReturnCallIndirect {
+        type_index: u32,
+    },
+    /// `call_ref` of `type_index`. The funcref sits on the stack.
+    ///
+    /// A null traps and does not call. A signature that differs from
+    /// `type_index` traps and does not call. The table is not read.
+    CallRef {
+        type_index: u32,
+    },
+    /// `return_call_ref` of `type_index`. Replaces the current frame.
+    ///
+    /// A null traps. A signature that differs from `type_index` traps.
+    /// Instructions after this do not run. The table is not read.
+    ReturnCallRef {
         type_index: u32,
     },
     /// `table.size` of the one funcref table. The length is the declared minimum.

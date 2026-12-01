@@ -16,7 +16,7 @@
 //! instantiation. A segment that does not fit traps before it writes.
 //! `data.drop` empties one segment and does not write memory. Dropping a
 //! segment that is already empty succeeds.
-//! `call_indirect` indexes one funcref table and traps when the slot is
+//! `call_indirect` indexes the selected funcref table and traps when the slot is
 //! missing, empty, or a different numeric type. `return_call` and
 //! `return_call_indirect` replace the current frame. Instructions after the
 //! tail call do not run. `call_ref` and `return_call_ref` call the funcref on
@@ -59,7 +59,7 @@
 //! `elem.drop` empties one segment and does not
 //! write the table. A later `table.init` of a non-zero length traps and the
 //! slots already written stay. Dropping a segment that is already empty
-//! succeeds. `table.copy` copies slots inside that one table, including an
+//! succeeds. `table.copy` copies slots within or between tables, including an
 //! overlapping range, and does not grow it. Both of its ranges are checked
 //! with `u64` addition before any write. `n == 0` at either end writes
 //! nothing and succeeds. `n == 0` past either end traps and writes nothing.
@@ -168,6 +168,12 @@ struct LinearMemory {
     maximum: Option<u32>,
 }
 
+#[derive(Debug)]
+struct TableInstance {
+    slots: Vec<Option<u32>>,
+    maximum: Option<u32>,
+}
+
 struct Frame {
     base: usize,
     branch: u32,
@@ -208,8 +214,8 @@ pub struct Instance {
     memories: Vec<LinearMemory>,
     globals: Vec<Value>,
     hosts: Vec<Option<HostFn>>,
-    /// Funcref slots for the one table. `None` is an uninitialized element.
-    table: Vec<Option<u32>>,
+    /// Each table owns its slots and effective maximum.
+    tables: Vec<TableInstance>,
     /// Exceptions allocated by `catch_ref`, in allocation order.
     exceptions: Vec<Exception>,
 }
@@ -258,7 +264,25 @@ impl Instance {
             };
             globals.push(value);
         }
-        let mut imported_table: Option<(Vec<Option<u32>>, Option<u32>)> = None;
+        let mut tables = Vec::new();
+        tables
+            .try_reserve(module.tables.len())
+            .map_err(|_| Error::resource("tables"))?;
+        for declared in &module.tables {
+            check_table_limits(*declared)?;
+            let mut slots = Vec::new();
+            if !declared.imported {
+                let len = to_index(declared.minimum)?;
+                slots
+                    .try_reserve(len)
+                    .map_err(|_| Error::resource("table"))?;
+                slots.resize(len, None);
+            }
+            tables.push(TableInstance {
+                slots,
+                maximum: declared.maximum,
+            });
+        }
         let mut hosts = Vec::new();
         hosts
             .try_reserve(module.funcs.len())
@@ -286,11 +310,11 @@ impl Instance {
                     *slot = memory;
                 }
                 (ImportKind::Table, ImportValue::Table { slots, maximum }) => {
-                    if imported_table.is_some() {
-                        return Err(Error::link("table import"));
-                    }
                     link_table(module, import.index, &slots, maximum)?;
-                    imported_table = Some((slots, maximum));
+                    let table = tables
+                        .get_mut(to_index(import.index)?)
+                        .ok_or(Error::link("table import"))?;
+                    *table = TableInstance { slots, maximum };
                 }
                 (ImportKind::Tag, ImportValue::Tag) => {
                     if to_index(import.index)? >= module.tags.len() {
@@ -337,14 +361,14 @@ impl Instance {
         }
 
         let mut owned = module.clone();
-        let table = init_table(&mut owned, &globals, imported_table)?;
+        init_elements(&mut owned, &globals, &mut tables)?;
         init_data(&mut owned, &globals, &mut memories)?;
         let mut instance = Self {
             module: owned,
             memories,
             globals,
             hosts,
-            table,
+            tables,
             exceptions: Vec::new(),
         };
         if let Some(index) = instance.module.start {
@@ -386,13 +410,10 @@ impl Instance {
     /// Slots of an exported funcref table. `None` is null. `Some` is a function index.
     ///
     /// # Errors
-    /// No table is exported under `name`, or the export is not table 0.
+    /// No table is exported under `name`.
     pub fn table(&self, name: &str) -> Result<&[Option<u32>], Error> {
         let index = self.export_index(name, ExportKind::Table)?;
-        if index != 0 {
-            return Err(Error::invalid("table export"));
-        }
-        Ok(self.table.as_slice())
+        Ok(self.table_instance(index)?.slots.as_slice())
     }
 
     /// Tag and payload of one `catch_ref` or `catch_all_ref` exception.
@@ -503,39 +524,38 @@ impl Instance {
         Ok((index, args))
     }
 
-    fn table_func(&self, index: u32) -> Result<u32, Error> {
-        let Ok(index) = usize::try_from(index) else {
-            return Err(Trap::OutOfBoundsTable.into());
-        };
-        match self.table.get(index) {
-            None => Err(Trap::OutOfBoundsTable.into()),
-            Some(None) => Err(Trap::UninitializedElement.into()),
-            Some(Some(func)) => Ok(*func),
-        }
+    fn table_instance(&self, index: u32) -> Result<&TableInstance, Error> {
+        self.tables
+            .get(to_index(index)?)
+            .ok_or(Error::broken("table"))
     }
 
-    /// Funcref in slot `index`. The `i32` bit pattern is the table offset.
-    ///
-    /// A negative index does not fit and traps. The table is not grown.
-    fn table_at(&self, index: u32) -> Result<Option<u32>, Error> {
-        let Ok(slot) = usize::try_from(index) else {
-            return Err(Trap::OutOfBoundsTable.into());
-        };
-        match self.table.get(slot) {
-            Some(func) => Ok(*func),
-            None => Err(Trap::OutOfBoundsTable.into()),
-        }
+    fn table_instance_mut(&mut self, index: u32) -> Result<&mut TableInstance, Error> {
+        self.tables
+            .get_mut(to_index(index)?)
+            .ok_or(Error::broken("table"))
     }
 
-    /// Mutable slot `index`. Out of range traps and does not write.
-    fn table_slot_mut(&mut self, index: u32) -> Result<&mut Option<u32>, Error> {
-        let Ok(slot) = usize::try_from(index) else {
-            return Err(Trap::OutOfBoundsTable.into());
-        };
-        match self.table.get_mut(slot) {
-            Some(func) => Ok(func),
-            None => Err(Trap::OutOfBoundsTable.into()),
-        }
+    fn table_func(&self, table: u32, index: u32) -> Result<u32, Error> {
+        self.table_at(table, index)?
+            .ok_or(Trap::UninitializedElement.into())
+    }
+
+    /// Spec: WebAssembly 3.0 §4.4.6 (`table.get`).
+    fn table_at(&self, table: u32, index: u32) -> Result<Option<u32>, Error> {
+        self.table_instance(table)?
+            .slots
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Trap::OutOfBoundsTable.into())
+    }
+
+    /// Spec: WebAssembly 3.0 §4.4.6 (`table.set`).
+    fn table_slot_mut(&mut self, table: u32, index: u32) -> Result<&mut Option<u32>, Error> {
+        self.table_instance_mut(table)?
+            .slots
+            .get_mut(to_index(index)?)
+            .ok_or(Trap::OutOfBoundsTable.into())
     }
 
     /// Wasm frames live on `activations`, not the Rust call stack, so a deep
@@ -838,7 +858,10 @@ impl Instance {
                 }
                 return Ok(Flow::ReturnCall(index, args));
             }
-            Op::CallIndirect { type_index } => {
+            Op::CallIndirect {
+                type_index,
+                table_index,
+            } => {
                 let index = pop_i32(stack)?;
                 let expected = self.func_type_at(type_index)?;
                 let args = pop_args(stack, expected.params.len())?;
@@ -849,14 +872,17 @@ impl Instance {
                 {
                     return Err(Error::broken("call"));
                 }
-                let func = self.table_func(index)?;
+                let func = self.table_func(table_index, index)?;
                 let actual = self.signature(to_index(func)?)?;
                 if actual.params != expected.params || actual.results != expected.results {
                     return Err(Trap::IndirectCallTypeMismatch.into());
                 }
                 return Ok(Flow::Call(func, args));
             }
-            Op::ReturnCallIndirect { type_index } => {
+            Op::ReturnCallIndirect {
+                type_index,
+                table_index,
+            } => {
                 let index = pop_i32(stack)?;
                 let expected = self.func_type_at(type_index)?;
                 let args = pop_args(stack, expected.params.len())?;
@@ -867,7 +893,7 @@ impl Instance {
                 {
                     return Err(Error::broken("call"));
                 }
-                let func = self.table_func(index)?;
+                let func = self.table_func(table_index, index)?;
                 let actual = self.signature(to_index(func)?)?;
                 if actual.params != expected.params || actual.results != expected.results {
                     return Err(Trap::IndirectCallTypeMismatch.into());
@@ -882,22 +908,23 @@ impl Instance {
                 let (func, args) = self.resolve_call_ref(stack, type_index)?;
                 return Ok(Flow::ReturnCall(func, args));
             }
-            Op::TableSize => {
-                let len = u32::try_from(self.table.len()).map_err(|_| Error::broken("table"))?;
+            Op::TableSize(table) => {
+                let len = u32::try_from(self.table_instance(table)?.slots.len())
+                    .map_err(|_| Error::broken("table"))?;
                 stack.push(Value::I32(len));
             }
             Op::TableInit { elem, table } => self.table_init(stack, elem, table)?,
             Op::TableCopy { dst, src } => self.table_copy(stack, dst, src)?,
-            Op::TableGrow => self.table_grow(stack)?,
-            Op::TableFill => self.table_fill(stack)?,
-            Op::TableGet => {
+            Op::TableGrow(table) => self.table_grow(stack, table)?,
+            Op::TableFill(table) => self.table_fill(stack, table)?,
+            Op::TableGet(table) => {
                 let index = pop_i32(stack)?;
-                stack.push(Value::FuncRef(self.table_at(index)?));
+                stack.push(Value::FuncRef(self.table_at(table, index)?));
             }
-            Op::TableSet => {
+            Op::TableSet(table) => {
                 let value = pop_funcref(stack)?;
                 let index = pop_i32(stack)?;
-                let slot = self.table_slot_mut(index)?;
+                let slot = self.table_slot_mut(table, index)?;
                 *slot = value;
             }
             Op::RefNull => stack.push(Value::FuncRef(None)),
@@ -1269,11 +1296,8 @@ impl Instance {
         let len = pop_i32(stack)?;
         let src = pop_i32(stack)?;
         let dest = pop_i32(stack)?;
-        if table != 0 {
-            return Err(Error::broken("table"));
-        }
         let elem_at = to_index(elem)?;
-        let table_len = self.table.len();
+        let table_len = self.table_instance(table)?.slots.len();
         let seg_len = self
             .module
             .elements
@@ -1288,7 +1312,7 @@ impl Instance {
         let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
         let Instance {
             module,
-            table,
+            tables,
             globals,
             ..
         } = self;
@@ -1298,10 +1322,16 @@ impl Instance {
             .ok_or(Error::broken("element"))?
             .funcs
             .as_slice();
-        copy_from_elems(table, funcs, globals, start, from, count)
+        let slots = &mut tables
+            .get_mut(to_index(table)?)
+            .ok_or(Error::broken("table"))?
+            .slots;
+        copy_from_elems(slots, funcs, globals, start, from, count)
     }
 
-    /// Copy `n` funcref slots from `src` to `dest` inside the one table.
+    /// Copy `n` funcref slots from `src` to `dest` within or between tables.
+    ///
+    /// Spec: WebAssembly 3.0 §4.4.6 (`table.copy`).
     ///
     /// Both ranges are checked with `u64` addition before any write. The trap
     /// is `OutOfBoundsTable`. `n == 0` at either end succeeds and writes
@@ -1312,27 +1342,41 @@ impl Instance {
         let len = pop_i32(stack)?;
         let src_index = pop_i32(stack)?;
         let dest_index = pop_i32(stack)?;
-        if dst != src {
-            return Err(Error::broken("table"));
+        table_range_fits(dest_index, len, self.table_instance(dst)?.slots.len())?;
+        table_range_fits(src_index, len, self.table_instance(src)?.slots.len())?;
+        if dst == src {
+            return copy_within_table(
+                &mut self.table_instance_mut(dst)?.slots,
+                dest_index,
+                src_index,
+                len,
+            );
         }
-        let table_len = self.table.len();
-        table_range_fits(dest_index, len, table_len)?;
-        table_range_fits(src_index, len, table_len)?;
-        copy_within_table(&mut self.table, dest_index, src_index, len)
+        let [dest, source] = self
+            .tables
+            .get_disjoint_mut([to_index(dst)?, to_index(src)?])
+            .map_err(|_| Error::broken("table"))?;
+        let dest_index = to_index(dest_index)?;
+        let src_index = to_index(src_index)?;
+        let len = to_index(len)?;
+        dest.slots[dest_index..dest_index + len]
+            .copy_from_slice(&source.slots[src_index..src_index + len]);
+        Ok(())
     }
 
-    /// `table.grow` of the one funcref table.
+    /// Spec: WebAssembly 3.0 §4.4.6 (`table.grow`).
     ///
     /// Pops the `i32` delta, then the funcref filler, and appends that many
     /// slots. The old length is pushed. A negative delta, overflow, a new
-    /// length above `tables[0].maximum`, or a failed `try_reserve` pushes
+    /// length above the selected table maximum, or a failed `try_reserve` pushes
     /// `u32::MAX` and leaves the table unchanged. Delta 0 pushes the current
     /// length and writes nothing. A null filler appends `None`.
-    fn table_grow(&mut self, stack: &mut Vec<Value>) -> Result<(), Error> {
+    fn table_grow(&mut self, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
         let delta = pop_i32(stack)?;
         let filler = pop_funcref(stack)?;
-        let old = u32::try_from(self.table.len()).map_err(|_| Error::broken("table"))?;
-        let grown = self.append_funcrefs(old, delta, filler)?;
+        let old = u32::try_from(self.table_instance(table)?.slots.len())
+            .map_err(|_| Error::broken("table"))?;
+        let grown = self.append_funcrefs(table, old, delta, filler)?;
         stack.push(Value::I32(grown));
         Ok(())
     }
@@ -1344,20 +1388,21 @@ impl Instance {
     /// or `try_reserve` fails. There is no element cap. `Ok(u32::MAX)` is the
     /// grow failure result, which is also a legal length when delta is 0 and
     /// the table is already that long.
-    fn append_funcrefs(&mut self, old: u32, delta: u32, filler: Option<u32>) -> Result<u32, Error> {
+    fn append_funcrefs(
+        &mut self,
+        table: u32,
+        old: u32,
+        delta: u32,
+        filler: Option<u32>,
+    ) -> Result<u32, Error> {
         if i32::from_ne_bytes(delta.to_ne_bytes()) < 0 {
             return Ok(u32::MAX);
         }
         let Some(new_len) = old.checked_add(delta) else {
             return Ok(u32::MAX);
         };
-        let maximum = self
-            .module
-            .tables
-            .first()
-            .copied()
-            .ok_or(Error::broken("table"))?
-            .maximum;
+        let table = self.table_instance_mut(table)?;
+        let maximum = table.maximum;
         if maximum.is_some_and(|max| new_len > max) {
             return Ok(u32::MAX);
         }
@@ -1370,30 +1415,31 @@ impl Instance {
         let Ok(slots) = usize::try_from(new_len) else {
             return Ok(u32::MAX);
         };
-        if self.table.try_reserve(extra).is_err() {
+        if table.slots.try_reserve(extra).is_err() {
             return Ok(u32::MAX);
         }
-        self.table.resize(slots, filler);
+        table.slots.resize(slots, filler);
         Ok(old)
     }
 
-    /// `table.fill` of the one funcref table.
+    /// Spec: WebAssembly 3.0 §4.4.6 (`table.fill`).
     ///
     /// Pops the `i32` length, the funcref filler, then the `i32` destination.
     /// The end is `u64` addition, checked before any write. `n == 0` at
     /// `dest == table.len()` writes nothing and succeeds. `n == 0` past the
     /// end, and any other range outside the table, traps with
     /// `OutOfBoundsTable` and writes nothing. The table is not grown.
-    fn table_fill(&mut self, stack: &mut Vec<Value>) -> Result<(), Error> {
+    fn table_fill(&mut self, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let filler = pop_funcref(stack)?;
         let dest = pop_i32(stack)?;
-        table_range_fits(dest, len, self.table.len())?;
+        table_range_fits(dest, len, self.table_instance(table)?.slots.len())?;
         let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
         let end = start.checked_add(count).ok_or(Error::broken("table"))?;
         let region = self
-            .table
+            .table_instance_mut(table)?
+            .slots
             .get_mut(start..end)
             .ok_or(Error::broken("table"))?;
         region.fill(filler);
@@ -1448,7 +1494,9 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
     }
 }
 
-/// Copy active element segments into the one funcref table.
+/// Copy active element segments into their indexed funcref tables.
+///
+/// Spec: WebAssembly 3.0 §4.5.4 (Instantiation).
 ///
 /// A defined table starts as `minimum` nulls. An imported table starts as the
 /// host slots, and its maximum becomes the host maximum. Passive and
@@ -1461,51 +1509,23 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
 /// global's funcref. After a successful copy,
 /// `segment.funcs` is emptied. The table is not grown. A later failure drops
 /// this table and returns no instance.
-fn init_table(
+fn init_elements(
     module: &mut Module,
     globals: &[Value],
-    imported: Option<(Vec<Option<u32>>, Option<u32>)>,
-) -> Result<Vec<Option<u32>>, Error> {
-    let Some(declared) = module.tables.first().copied() else {
-        if module
-            .elements
-            .iter()
-            .any(|segment| matches!(segment.mode, ElemMode::Active(_)))
-        {
-            return Err(Error::invalid("element table"));
-        }
-        if imported.is_some() {
-            return Err(Error::broken("table"));
-        }
-        return Ok(Vec::new());
-    };
-    let mut table = match (declared.imported, imported) {
-        (true, Some((slots, maximum))) => {
-            let slot = module.tables.first_mut().ok_or(Error::broken("table"))?;
-            slot.maximum = maximum;
-            slots
-        }
-        (false, None) => {
-            let len = usize::try_from(declared.minimum).map_err(|_| Error::resource("table"))?;
-            let mut slots = Vec::new();
-            slots
-                .try_reserve(len)
-                .map_err(|_| Error::resource("table"))?;
-            slots.resize(len, None);
-            slots
-        }
-        (true, None) | (false, Some(_)) => return Err(Error::broken("table import")),
-    };
-    let limits = module
-        .tables
-        .first()
-        .copied()
-        .ok_or(Error::broken("table"))?;
-    check_table_limits(limits)?;
+    tables: &mut [TableInstance],
+) -> Result<(), Error> {
     for index in 0..module.elements.len() {
-        let ElemMode::Active(offset_expr) = module.elements[index].mode else {
+        let ElemMode::Active {
+            table,
+            offset: offset_expr,
+        } = module.elements[index].mode
+        else {
             continue;
         };
+        let table = &mut tables
+            .get_mut(to_index(table)?)
+            .ok_or(Error::invalid("element table"))?
+            .slots;
         let offset = elem_offset(&module.const_exprs, globals, offset_expr)?;
         let count = u64::try_from(module.elements[index].funcs.len())
             .map_err(|_| Error::resource("elements"))?;
@@ -1527,7 +1547,7 @@ fn init_table(
         }
         module.elements[index].funcs = Vec::new();
     }
-    Ok(table)
+    Ok(())
 }
 
 /// Copy active data into memory 0 after globals have been evaluated.

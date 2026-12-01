@@ -68,7 +68,7 @@
 //! Non-saturating truncations trap when the value is NaN, infinite, or out of
 //! range.
 //! Saturating truncations do not trap.
-//! One funcref table, `call_indirect`, `return_call`,
+//! Funcref tables, `call_indirect`, `return_call`,
 //! `return_call_indirect`, `call_ref`, `return_call_ref`, `table.size`,
 //! `table.grow`, `table.fill`, `table.init`, `elem.drop`, and `table.copy` run.
 //! `return_call` and `return_call_ref` replace the current frame. Instructions
@@ -80,16 +80,15 @@
 //! starts as the host slots. `None` is null and `Some` is a function index.
 //! `table.grow` stops at the host maximum.
 //! `table.fill` writes a funcref range and does not grow the table.
-//! `table.copy` copies slots inside that one table,
+//! `table.copy` copies slots within or between tables,
 //! including an overlapping range, and does not grow it. `elem.drop` empties
 //! one segment and does not write the table.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
-//! Prefix `0x02` is active on table 0, and a non-zero table index is rejected.
+//! Prefix `0x02` selects an existing table.
 //! Prefix `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
 //! reject it. Prefix `0x04` is active on table 0. Each init expression is
 //! `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref. Prefix `0x05` is a passive segment of
-//! those expressions. Prefix `0x06` is active on table 0, and a non-zero table
-//! index is rejected. Prefix `0x07` is declarative. It is not copied.
+//! those expressions. Prefix `0x06` selects an existing table. Prefix `0x07` is declarative. It is not copied.
 //! `table.init` and `elem.drop` reject it. Prefixes `0x05`, `0x06`, and `0x07`
 //! may be non-null `(ref func)`. `ref.null` does not initialize that segment.
 //! `global.get` must be an immutable global of that exact type. `ref.null`
@@ -98,7 +97,7 @@
 //! An active element segment is dropped after its instantiation copy.
 //! The start function runs once after element and data initialization.
 //! A trap during that call fails instantiation.
-//! `table.get` and `table.set` move a funcref in the one table and do not
+//! `table.get` and `table.set` move a funcref in the selected table and do not
 //! grow it. `ref.null` pushes null. `ref.func` pushes a function index.
 //! `ref.is_null` returns 1 for a null funcref or a null exnref.
 //! `ref.as_non_null` pushes that same reference, and a null traps.
@@ -126,8 +125,7 @@
 //! A nullable exnref parameter and result round-trip through `call`,
 //! `call_ref`, `call_indirect`, and `return_call`. A null does not satisfy
 //! a non-null exnref parameter or result.
-//! Externref, a non-null table, and a second table stay unsupported. The one
-//! funcref table may be exported, and `Instance::table` returns its slots
+//! Externref and non-null tables stay unsupported. Funcref tables may be exported, and `Instance::table` returns its slots
 //! (`None` is null, `Some` is a function index). `Instance::tag` returns an
 //! exported tag's index. An imported tag takes the next tag index, and
 //! `ImportValue::Tag` links it.

@@ -2619,24 +2619,14 @@ fn imported_funcref_table_keeps_host_slots() -> Result<(), Error> {
         section(2, &[1, 1, b'e', 1, b't', 0x01, 0x70, 0x00, 1])?,
         section(4, &[1, 0x70, 0x00, 1])?,
     ]);
-    assert!(matches!(
-        Module::parse(&second),
-        Err(Error::Unsupported {
-            detail: "multiple tables"
-        })
-    ));
+    assert!(Module::parse(&second).is_ok());
     let two_imports = module_bytes(&[section(
         2,
         &[
             2, 1, b'e', 1, b't', 0x01, 0x70, 0x00, 1, 1, b'e', 1, b'u', 0x01, 0x70, 0x00, 1,
         ],
     )?]);
-    assert!(matches!(
-        Module::parse(&two_imports),
-        Err(Error::Unsupported {
-            detail: "multiple tables"
-        })
-    ));
+    assert!(Module::parse(&two_imports).is_ok());
     Ok(())
 }
 
@@ -2673,12 +2663,7 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
         })
     ));
     let second = module_bytes(&[section(4, &[2, 0x70, 0x00, 1, 0x70, 0x00, 1])?]);
-    assert!(matches!(
-        Module::parse(&second),
-        Err(Error::Unsupported {
-            detail: "multiple tables"
-        })
-    ));
+    assert!(Module::parse(&second).is_ok());
     let passive = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x01])?]);
     assert!(matches!(
         Module::parse(&passive),
@@ -7076,5 +7061,233 @@ fn exnref_param_and_result_round_trip() -> Result<(), Error> {
             detail: "type mismatch"
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn multiple_tables_keep_slots_and_limits_separate() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0, 0x60, 3, 0x7f, 0x7f, 0x7f,
+                0,
+            ],
+        )?,
+        func_section(&[0, 0, 1, 1, 1, 2, 0, 0, 0, 0, 2, 3, 3, 2])?,
+        section(4, &[2, 0x70, 1, 2, 2, 0x70, 1, 3, 4])?,
+        exports(&[
+            ("a", 1, 0),
+            ("b", 1, 1),
+            ("call_a", 0, 2),
+            ("call_b", 0, 3),
+            ("tail_b", 0, 4),
+            ("set_b", 0, 5),
+            ("get_b", 0, 6),
+            ("grow_b", 0, 7),
+            ("size_a", 0, 8),
+            ("size_b", 0, 9),
+            ("fill_b", 0, 10),
+            ("copy_to_a", 0, 11),
+            ("copy_to_b", 0, 12),
+            ("init_b", 0, 13),
+        ])?,
+        section(
+            9,
+            &[
+                3, 0x02, 0, 0x41, 0, 0x0b, 0, 1, 0, 0x06, 1, 0x41, 0, 0x0b, 0x70, 3, 0xD2, 1, 0x0b,
+                0xD0, 0x70, 0x0b, 0xD2, 5, 0x0b, 0x01, 0, 2, 0, 1,
+            ],
+        )?,
+        code(&[
+            &[0, 0x41, 7, 0x0b],
+            &[0, 0x41, 9, 0x0b],
+            &[0, 0x20, 0, 0x11, 0, 0, 0x0b],
+            &[0, 0x20, 0, 0x11, 0, 1, 0x0b],
+            &[0, 0x20, 0, 0x13, 0, 1, 0x00, 0x0b],
+            &[0, 0x41, 1, 0xD2, 0, 0x26, 1, 0x0b],
+            &[0, 0x41, 1, 0x25, 1, 0x14, 0, 0x0b],
+            &[0, 0xD0, 0x70, 0x41, 1, 0xFC, 0x0F, 1, 0x0b],
+            &[0, 0xFC, 0x10, 0, 0x0b],
+            &[0, 0xFC, 0x10, 1, 0x0b],
+            &[0, 0x41, 0, 0xD0, 0x70, 0x41, 2, 0xFC, 0x11, 1, 0x0b],
+            &[0, 0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 0x0E, 0, 1, 0x0b],
+            &[0, 0x20, 0, 0x20, 1, 0x20, 2, 0xFC, 0x0E, 1, 0, 0x0b],
+            &[0, 0x41, 0, 0x41, 0, 0x41, 2, 0xFC, 0x0C, 2, 1, 0x0b],
+        ])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let mut instance = Instance::instantiate(&module, Vec::new())?;
+    assert_eq!(instance.table("a")?, &[Some(0), None]);
+    assert_eq!(instance.table("b")?, &[Some(1), None, Some(5)]);
+    assert_eq!(only_i32(instance.invoke("call_a", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("call_b", &[i32(0)])?)?, 9);
+    assert_eq!(only_i32(instance.invoke("tail_b", &[i32(0)])?)?, 9);
+    expect_trap(
+        instance.invoke("call_b", &[i32(1)]),
+        Trap::UninitializedElement,
+    )?;
+    expect_trap(
+        instance.invoke("tail_b", &[i32(2)]),
+        Trap::IndirectCallTypeMismatch,
+    )?;
+    expect_trap(
+        instance.invoke("call_b", &[i32(-1)]),
+        Trap::OutOfBoundsTable,
+    )?;
+    instance.invoke("set_b", &[])?;
+    assert_eq!(only_i32(instance.invoke("get_b", &[])?)?, 7);
+    assert_eq!(instance.table("a")?, &[Some(0), None]);
+    assert_eq!(only_i32(instance.invoke("grow_b", &[])?)?, 3);
+    assert_eq!(only_i32(instance.invoke("grow_b", &[])?)?, u32::MAX);
+    assert_eq!(only_i32(instance.invoke("size_a", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("size_b", &[])?)?, 4);
+    instance.invoke("copy_to_a", &[i32(0), i32(0), i32(2)])?;
+    assert_eq!(instance.table("a")?, &[Some(1), Some(0)]);
+    instance.invoke("fill_b", &[])?;
+    assert_eq!(instance.table("b")?, &[None, None, Some(5), None]);
+    instance.invoke("copy_to_b", &[i32(1), i32(0), i32(2)])?;
+    assert_eq!(instance.table("b")?, &[None, Some(1), Some(0), None]);
+    instance.invoke("init_b", &[])?;
+    assert_eq!(instance.table("b")?, &[Some(0), Some(1), Some(0), None]);
+    // Invalid source and destination ranges must leave both tables untouched.
+    for args in [[1, 0, 2], [0, 3, 2], [0, -1, 1], [3, 0, 0], [0, 5, 0]] {
+        expect_trap(
+            instance.invoke("copy_to_a", &args.map(i32)),
+            Trap::OutOfBoundsTable,
+        )?;
+        assert_eq!(instance.table("a")?, &[Some(1), Some(0)]);
+        assert_eq!(instance.table("b")?, &[Some(0), Some(1), Some(0), None]);
+    }
+    instance.invoke("copy_to_a", &[i32(2), i32(4), i32(0)])?;
+    instance.invoke("copy_to_b", &[i32(0), i32(1), i32(1)])?;
+    assert_eq!(instance.table("b")?, &[Some(0), Some(1), Some(0), None]);
+    instance.invoke("copy_to_a", &[i32(1), i32(3), i32(1)])?;
+    assert_eq!(instance.table("a")?, &[Some(1), None]);
+    let fresh = Instance::instantiate(&module, Vec::new())?;
+    assert_eq!(fresh.table("a")?, &[Some(0), None]);
+    assert_eq!(fresh.table("b")?, &[Some(1), None, Some(5)]);
+    Ok(())
+}
+
+#[test]
+fn multiple_table_imports_precede_defined_tables() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(
+            2,
+            &[
+                2, 1, b'e', 1, b'a', 1, 0x70, 1, 1, 3, 1, b'e', 1, b'b', 1, 0x70, 1, 2, 5,
+            ],
+        )?,
+        func_section(&[0, 0, 0, 0, 0])?,
+        section(4, &[1, 0x70, 1, 1, 1])?,
+        exports(&[
+            ("a", 1, 0),
+            ("b", 1, 1),
+            ("c", 1, 2),
+            ("call", 0, 2),
+            ("grow_b", 0, 3),
+            ("grow_c", 0, 4),
+        ])?,
+        section(9, &[1, 2, 2, 0x41, 0, 0x0b, 0, 1, 0])?,
+        code(&[
+            &[0, 0x41, 7, 0x0b],
+            &[0, 0x41, 9, 0x0b],
+            &[0, 0x41, 0, 0x11, 0, 1, 0x0b],
+            &[0, 0xD0, 0x70, 0x41, 1, 0xFC, 0x0F, 1, 0x0b],
+            &[0, 0xD0, 0x70, 0x41, 1, 0xFC, 0x0F, 2, 0x0b],
+        ])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let mut instance = Instance::instantiate(
+        &module,
+        vec![
+            ImportValue::Table {
+                slots: vec![Some(0)],
+                maximum: Some(1),
+            },
+            ImportValue::Table {
+                slots: vec![Some(1), None],
+                maximum: Some(3),
+            },
+        ],
+    )?;
+    assert_eq!(instance.table("a")?, &[Some(0)]);
+    assert_eq!(instance.table("b")?, &[Some(1), None]);
+    assert_eq!(instance.table("c")?, &[Some(0)]);
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 9);
+    assert_eq!(only_i32(instance.invoke("grow_b", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("grow_b", &[])?)?, u32::MAX);
+    assert_eq!(only_i32(instance.invoke("grow_c", &[])?)?, u32::MAX);
+    assert_eq!(instance.table("a")?, &[Some(0)]);
+    assert_eq!(instance.table("b")?, &[Some(1), None, None]);
+    assert_eq!(instance.table("c")?, &[Some(0)]);
+    assert!(matches!(
+        Instance::instantiate(
+            &module,
+            vec![
+                ImportValue::Table {
+                    slots: vec![None],
+                    maximum: Some(1)
+                },
+                ImportValue::Table {
+                    slots: vec![None],
+                    maximum: Some(3)
+                },
+            ]
+        ),
+        Err(Error::Link {
+            detail: "table import"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn multiple_tables_reject_missing_indices() -> Result<(), Error> {
+    for instruction in [
+        &[0x11, 0, 2][..],
+        &[0x13, 0, 2],
+        &[0x25, 2],
+        &[0x26, 2],
+        &[0xFC, 0x0C, 0, 2],
+        &[0xFC, 0x0E, 2, 0],
+        &[0xFC, 0x0E, 0, 2],
+        &[0xFC, 0x0F, 2],
+        &[0xFC, 0x10, 2],
+        &[0xFC, 0x11, 2],
+    ] {
+        let mut body = vec![0, 0x00];
+        body.extend(instruction);
+        body.push(0x0b);
+        let bytes = module_bytes(&[
+            section(1, &[1, 0x60, 0, 0])?,
+            func_section(&[0])?,
+            section(4, &[2, 0x70, 0, 1, 0x70, 0, 1])?,
+            code(&[&body])?,
+        ]);
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Invalid {
+                detail: "table index"
+            })
+        ));
+    }
+    for segment in [
+        &[1, 2, 2, 0x41, 0, 0x0b, 0, 0][..],
+        &[1, 6, 2, 0x41, 0, 0x0b, 0x70, 0],
+    ] {
+        let bytes = module_bytes(&[
+            section(4, &[2, 0x70, 0, 1, 0x70, 0, 1])?,
+            section(9, segment)?,
+        ]);
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Invalid {
+                detail: "table index"
+            })
+        ));
+    }
     Ok(())
 }

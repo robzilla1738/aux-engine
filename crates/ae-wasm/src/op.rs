@@ -6,13 +6,13 @@
 //! non-saturating truncating float-to-int conversions, and saturating
 //! truncations, plus structured control, calls, and `return_call`.
 //! `return_call` replaces the current frame. `call_indirect` and
-//! `return_call_indirect` target one funcref table. Integer and f32/f64 linear
+//! `return_call_indirect` target the indexed funcref table. Integer and f32/f64 linear
 //! memory, `memory.fill`, `memory.copy`, and `memory.init` run. `data.drop`
 //! empties one segment and does not write memory. `table.size` returns the
-//! one funcref table's length.
+//! indexed funcref table's length.
 //! `table.init` copies function indices from an element segment into that
-//! table. `table.copy` copies slots inside the one table, including an
-//! overlapping range, and does not grow it. `table.get` and `table.set` move
+//! table. `table.copy` copies slots within or between tables, including
+//! overlapping ranges, and does not grow it. `table.get` and `table.set` move
 //! a funcref in that table and do not grow it. `ref.null` pushes null.
 //! `ref.func` pushes a function index. `ref.is_null` returns 1 for null.
 //! `call_ref` and `return_call_ref` call the funcref on the stack. A null
@@ -25,8 +25,7 @@
 //! reservation returns `-1` and writes nothing. `table.fill`
 //! writes a funcref range and does not grow the table. The other bulk opcodes
 //! do not run. A nullable or non-null funcref parameter and result are
-//! allowed. A null does not satisfy a non-null parameter. Externref and a
-//! second table do not run.
+//! allowed. A null does not satisfy a non-null parameter. Externref does not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -295,16 +294,18 @@ pub(crate) enum Op {
     Call(u32),
     /// `return_call` of a function index. Replaces the current frame.
     ReturnCall(u32),
-    /// `call_indirect` of `type_index`. The table index is 0.
+    /// `call_indirect` of `type_index`. The table index selects a funcref table.
     CallIndirect {
         type_index: u32,
+        table_index: u32,
     },
-    /// `return_call_indirect` of `type_index`. The table index is 0.
+    /// `return_call_indirect` of `type_index`. The table index selects a funcref table.
     ///
     /// Replaces the current frame. An empty slot traps. A slot whose type
     /// does not match `type_index` traps.
     ReturnCallIndirect {
         type_index: u32,
+        table_index: u32,
     },
     /// `call_ref` of `type_index`. The funcref sits on the stack.
     ///
@@ -320,11 +321,11 @@ pub(crate) enum Op {
     ReturnCallRef {
         type_index: u32,
     },
-    /// `table.size` of the one funcref table.
+    /// `table.size` of the selected funcref table.
     ///
     /// The length starts at the declared minimum, or the host length when the
     /// table is imported. `table.grow` can make it larger.
-    TableSize,
+    TableSize(u32),
     /// `table.init` from element segment `elem` into table `table`.
     ///
     /// Passive prefix `0x01` is stored and copied only by this instruction.
@@ -339,31 +340,30 @@ pub(crate) enum Op {
     },
     /// `table.copy` from table `src` into table `dst`.
     ///
-    /// Copies funcref slots inside the one table, including an overlapping
-    /// range. The table is not grown.
+    /// Copies funcref slots between tables or within an overlapping range. The table is not grown.
     TableCopy {
         dst: u32,
         src: u32,
     },
-    /// `table.grow` of the one funcref table.
+    /// `table.grow` of the selected funcref table.
     ///
     /// Appends funcref slots and returns the old length. Failure returns `-1`
     /// and writes nothing when the delta is negative, the addition overflows,
     /// the new length is above the declared maximum, or the reservation fails.
-    TableGrow,
-    /// `table.fill` of the one funcref table.
+    TableGrow(u32),
+    /// `table.fill` of the selected funcref table.
     ///
     /// Writes one funcref into each slot of a range and does not grow the
     /// table. A range outside the table traps and writes nothing.
-    TableFill,
-    /// `table.get` of table 0. Pops an `i32` and pushes a funcref.
+    TableFill(u32),
+    /// `table.get` of the selected table. Pops an `i32` and pushes a funcref.
     ///
     /// A null slot pushes null. The table is not grown.
-    TableGet,
-    /// `table.set` of table 0. Pops a funcref, then an `i32`.
+    TableGet(u32),
+    /// `table.set` of the selected table. Pops a funcref, then an `i32`.
     ///
     /// A null writes an empty slot. The table length does not change.
-    TableSet,
+    TableSet(u32),
     /// `ref.null` funcref. Pushes a null funcref.
     RefNull,
     /// `ref.null` exn. Pushes a null exnref.

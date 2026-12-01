@@ -1,19 +1,17 @@
 //! WebAssembly 3.0 binary module parser.
 //!
 //! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
-//! Custom sections may sit between them. One funcref table, active element
-//! segments (prefix `0x00`, table-0 prefix `0x02`, and `ref.func` prefixes
+//! Custom sections may sit between them. Funcref tables, active element
+//! segments (prefix `0x00`, indexed prefix `0x02`, and `ref.func` prefixes
 //! `0x04` and `0x06`), passive element segments (prefixes `0x01` and `0x05`),
 //! declarative element segments (prefixes `0x03` and `0x07`), active data
 //! segments (prefix `0x00`, §5.5.14), passive data segments (prefix `0x01`),
 //! and memory-indexed active data (prefix `0x02`) are decoded.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
-//! Element prefix `0x02` is active on table 0, and a non-zero table index is
-//! rejected. Prefix `0x03` is declarative. It is not copied. `table.init` and
+//! Element prefix `0x02` selects an existing table. Prefix `0x03` is declarative. It is not copied. `table.init` and
 //! `elem.drop` reject it. Prefix `0x04` is active on table 0. Each init
 //! expression is `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref. Prefix `0x05` is a passive
-//! segment of those expressions. Prefix `0x06` is active on table 0, and a
-//! non-zero table index is rejected. Prefix `0x07` is declarative. It is not
+//! segment of those expressions. Prefix `0x06` selects an existing table. Prefix `0x07` is declarative. It is not
 //! copied. `table.init` and `elem.drop` reject it. `ref.null` writes a null
 //! slot. An element offset `ref.null` stays an unsupported constant expression.
 //! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
@@ -22,10 +20,10 @@
 //! rejected. An earlier immutable global of the
 //! same type can initialize a later global and an element or data offset. A
 //! mutable global cannot. `i32.add`, `i32.sub`, `i32.mul`, and the `i64` forms
-//! may combine those constants. The arithmetic wraps. The one funcref table
+//! may combine those constants. The arithmetic wraps. The selected funcref table
 //! may be imported. Host slots are its initial contents, and `table.grow`
 //! stops at the host maximum.
-//! In a function body, `table.get` and `table.set` move a funcref in the one
+//! In a function body, `table.get` and `table.set` move a funcref in the selected
 //! table, `ref.null` pushes null, `ref.func` pushes a function index, and
 //! `ref.is_null` returns 1 for null. `call_ref` and `return_call_ref` call
 //! the funcref on the stack. A null traps. A signature mismatch traps.
@@ -35,8 +33,7 @@
 //! `-1` and writes nothing. `table.fill` writes a funcref range and
 //! does not grow the table. A nullable funcref parameter and result are
 //! allowed. A non-null funcref parameter and result are allowed. A null does
-//! not satisfy a non-null parameter. Externref, a non-null table, and a second
-//! table stay unsupported. The one funcref table may be exported, and
+//! not satisfy a non-null parameter. Externref and non-null tables stay unsupported. Funcref tables may be exported, and
 //! `Instance::table` returns its slots (`None` is null, `Some` is a function
 //! index). `Instance::tag` returns an exported tag's index. An imported tag
 //! takes the next tag index, and `ImportValue::Tag` links it.
@@ -109,7 +106,7 @@ pub(crate) struct Memory {
     pub imported: bool,
 }
 
-/// One funcref table. `maximum` is the declared limit and is not increased.
+/// A funcref table declaration. `maximum` is the declared limit.
 /// An import records the host maximum at instantiation when that maximum is tighter.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Table {
@@ -148,12 +145,12 @@ pub(crate) struct ElemSegment {
     pub funcs: Vec<ElemItem>,
 }
 
-/// Active on table 0, passive, or declarative. Passive and declarative do not
+/// Active on an indexed table, passive, or declarative. Passive and declarative do not
 /// require a table.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ElemMode {
     /// Constant i32 offset, copied at instantiation and then dropped.
-    Active(ElemOffset),
+    Active { table: u32, offset: ElemOffset },
     /// Not copied at instantiation. `table.init` copies these indices.
     Passive,
     /// Prefixes `0x03` and `0x07`. Not copied. `table.init` and `elem.drop` reject it.
@@ -785,10 +782,11 @@ fn parse_functions(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), E
 
 fn parse_tables(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
+    module
+        .tables
+        .try_reserve(count)
+        .map_err(|_| Error::resource("tables"))?;
     for _ in 0..count {
-        if !module.tables.is_empty() {
-            return Err(Error::unsupported("multiple tables"));
-        }
         if reader.u8()? != 0x70 {
             return Err(Error::unsupported("table type"));
         }
@@ -817,32 +815,29 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
     })
 }
 
-/// One imported funcref table. A second table, and any type other than `0x70`, is rejected.
+/// Spec: WebAssembly 3.0 §5.5.5 (Imports). Only nullable funcref tables are supported.
 fn parse_table_import(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
-    if !module.tables.is_empty() {
-        return Err(Error::unsupported("multiple tables"));
-    }
     if reader.u8()? != 0x70 {
         return Err(Error::unsupported("table type"));
     }
     let mut table = parse_table_type(reader)?;
     table.imported = true;
+    let index = u32::try_from(module.tables.len()).map_err(|_| Error::resource("tables"))?;
     module.tables.push(table);
     module.imports.push(Import {
         kind: ImportKind::Table,
-        index: 0,
+        index,
     });
     Ok(())
 }
 
 /// Prefix `0x00` is active on table 0. Prefix `0x01` is passive funcref and
 /// does not require a table. It is stored and copied only by `table.init`.
-/// Prefix `0x02` is active on table 0. A non-zero table index is rejected.
+/// Prefix `0x02` selects an existing table.
 /// Prefix `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
 /// reject it. Prefix `0x04` is active on table 0. Each init expression is
 /// `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref. Prefix `0x05` is a passive segment of
-/// those expressions. Prefix `0x06` is active on table 0, and a non-zero table
-/// index is rejected. Prefix `0x07` is declarative. It is not copied.
+/// those expressions. Prefix `0x06` selects an existing table. Prefix `0x07` is declarative. It is not copied.
 /// `table.init` and `elem.drop` reject it. `ref.null` writes a null slot. An
 /// element offset `ref.null` stays unsupported.
 fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
@@ -875,7 +870,7 @@ fn parse_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(),
         return Err(Error::invalid("element table"));
     }
     module.elements.push(ElemSegment {
-        mode: ElemMode::Active(offset),
+        mode: ElemMode::Active { table: 0, offset },
         funcs,
     });
     Ok(())
@@ -915,10 +910,8 @@ fn parse_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resul
 /// Prefix `0x02`: `tableidx`, then the same offset as prefix `0x00`, then
 /// elemkind and function indices.
 ///
-/// Spec: WebAssembly 3.0 §5.5.12. Only table 0 is copied. The index is valid
-/// when `to_index(index)` is inside `module.tables`, and only index 0 is
-/// accepted. A second table is not an element target. No table, and any other
-/// index, is `"table index"`. Elemkind other than `0x00` is `"element kind"`.
+/// Spec: WebAssembly 3.0 §5.5.12. The index must name an existing table.
+/// Elemkind other than `0x00` is `"element kind"`.
 fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let index = reader.u32()?;
     let offset = parse_elem_offset(reader, module)?;
@@ -928,11 +921,14 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
     }
     let funcs = read_elem_funcs(reader, module)?;
     let table_ok = to_index(index)? < module.tables.len();
-    if !table_ok || index != 0 {
+    if !table_ok {
         return Err(Error::invalid("table index"));
     }
     module.elements.push(ElemSegment {
-        mode: ElemMode::Active(offset),
+        mode: ElemMode::Active {
+            table: index,
+            offset,
+        },
         funcs,
     });
     Ok(())
@@ -955,7 +951,7 @@ fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resul
         return Err(Error::invalid("element table"));
     }
     module.elements.push(ElemSegment {
-        mode: ElemMode::Active(offset),
+        mode: ElemMode::Active { table: 0, offset },
         funcs,
     });
     Ok(())
@@ -983,9 +979,8 @@ fn parse_expr_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resu
 ///
 /// Spec: WebAssembly 3.0 element segment
 /// `0x06 tableidx:u32 offset:expr reftype:byte init*:vec(expr)`.
-/// Active on table 0. The index is valid when `to_index(index)` is inside
-/// `module.tables`, and only index 0 is accepted. No table, and any other
-/// index, is `"table index"`. The reference type is nullable funcref `0x70`
+/// The index must name an existing table.
+/// The reference type is nullable funcref `0x70`
 /// or non-null `(ref func)` `0x64 0x70`. `ref.null` does not initialize the
 /// non-null type. Externref `0x6F` and elemkind `0x00` are `"element type"`.
 /// The segment is dropped after its instantiation copy.
@@ -998,11 +993,14 @@ fn parse_expr_indexed_active_elem(
     let nonnull = parse_elem_reftype(reader)?;
     let funcs = read_elem_ref_funcs(reader, module, nonnull)?;
     let table_ok = to_index(index)? < module.tables.len();
-    if !table_ok || index != 0 {
+    if !table_ok {
         return Err(Error::invalid("table index"));
     }
     module.elements.push(ElemSegment {
-        mode: ElemMode::Active(offset),
+        mode: ElemMode::Active {
+            table: index,
+            offset,
+        },
         funcs,
     });
     Ok(())

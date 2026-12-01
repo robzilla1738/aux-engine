@@ -26,16 +26,20 @@
 //! slot pushes null and does not trap. `table.set` writes a funcref into one
 //! slot. An index outside the table traps and does not write or grow the
 //! table. A negative `i32` index is out of bounds. `ref.null` pushes null.
-//! `ref.func` pushes a function index. `ref.is_null` pushes 1 for null.
-//! `ref.as_non_null` pushes the same funcref. A null traps and pushes nothing.
-//! `br_on_null` branches when that funcref is null and keeps the values under
-//! it. A non-null funcref stays on the stack and the following instruction runs.
-//! `br_on_non_null` does the opposite: a non-null funcref is the label's last
-//! branch value, and a null falls through. Typed `select` may choose a
+//! `ref.func` pushes a function index. `ref.is_null` pushes 1 for a null funcref or a null exnref.
+//! `ref.as_non_null` pushes the same reference. A null traps and pushes nothing.
+//! `br_on_null` branches when that reference is null and keeps the values under
+//! it. A non-null reference stays on the stack and the following instruction runs.
+//! `br_on_non_null` does the opposite: a non-null reference of the same heap is
+//! the label's last branch value, and a null falls through. A funcref does not
+//! satisfy an exnref operand. Typed `select` may choose a
 //! funcref or an exnref. Untyped `select` rejects one. A funcref local starts null.
-//! A non-null funcref local is rejected. A nullable funcref global is
+//! A nullable exnref local starts null. A non-null funcref local and a non-null
+//! exnref local are rejected. A nullable funcref global is
 //! `ref.null` or `ref.func`. A non-null funcref global is `ref.func` or an
 //! earlier immutable non-null funcref. `ref.null` does not initialize it.
+//! A nullable exnref global is `ref.null exn` or an earlier immutable nullable
+//! exnref. A non-null exnref global stays rejected.
 //! A nullable funcref parameter and result are allowed. A non-null funcref parameter and
 //! result are allowed. A null does not satisfy a non-null parameter.
 //! `table.size` returns that
@@ -785,16 +789,17 @@ impl Instance {
                     jump(label, stack, ctrls, pc)?;
                 }
             }
-            Op::BrOnNull(label) => match pop_funcref(stack)? {
-                None => jump(label, stack, ctrls, pc)?,
-                Some(index) => stack.push(Value::FuncRef(Some(index))),
+            Op::BrOnNull(label) => match pop_heap_ref(stack)? {
+                HeapRef::Func(None) | HeapRef::Exn(None) => jump(label, stack, ctrls, pc)?,
+                other => push_heap_ref(stack, other),
             },
-            Op::BrOnNonNull(label) => {
-                if let Some(index) = pop_funcref(stack)? {
-                    stack.push(Value::FuncRef(Some(index)));
+            Op::BrOnNonNull(label) => match pop_heap_ref(stack)? {
+                HeapRef::Func(None) | HeapRef::Exn(None) => {}
+                other => {
+                    push_heap_ref(stack, other);
                     jump(label, stack, ctrls, pc)?;
                 }
-            }
+            },
             Op::BrTable {
                 start,
                 len,
@@ -898,15 +903,18 @@ impl Instance {
             Op::RefNull => stack.push(Value::FuncRef(None)),
             Op::RefNullExn => stack.push(Value::ExnRef(None)),
             Op::RefIsNull => {
-                let func = pop_funcref(stack)?;
-                stack.push(Value::I32(u32::from(func.is_none())));
-            }
-            Op::RefAsNonNull => {
-                let Some(index) = pop_funcref(stack)? else {
-                    return Err(Trap::NullReference.into());
+                let null = match pop_heap_ref(stack)? {
+                    HeapRef::Func(func) => func.is_none(),
+                    HeapRef::Exn(exn) => exn.is_none(),
                 };
-                stack.push(Value::FuncRef(Some(index)));
+                stack.push(Value::I32(u32::from(null)));
             }
+            Op::RefAsNonNull => match pop_heap_ref(stack)? {
+                HeapRef::Func(None) | HeapRef::Exn(None) => {
+                    return Err(Trap::NullReference.into());
+                }
+                other => push_heap_ref(stack, other),
+            },
             Op::RefFunc(index) => stack.push(Value::FuncRef(Some(index))),
             Op::Drop => {
                 pop(stack)?;
@@ -1587,6 +1595,7 @@ fn eval_global_init(
             .copied()
             .ok_or(Error::broken("global initializer")),
         GlobalInit::FuncRef(func) => Ok(Value::FuncRef(func)),
+        GlobalInit::ExnRef => Ok(Value::ExnRef(None)),
         GlobalInit::Expr(index) => {
             let ops = exprs
                 .get(to_index(index)?)
@@ -1608,6 +1617,7 @@ fn eval_const(ops: &[ConstOp], globals: &[Value]) -> Result<Value, Error> {
             ConstOp::F32(bits) => stack.push(Value::F32(bits)),
             ConstOp::F64(bits) => stack.push(Value::F64(bits)),
             ConstOp::RefNull => stack.push(Value::FuncRef(None)),
+            ConstOp::RefNullExn => stack.push(Value::ExnRef(None)),
             ConstOp::RefFunc(index) => stack.push(Value::FuncRef(Some(index))),
             ConstOp::GlobalGet(index) => {
                 let value = globals
@@ -1912,6 +1922,28 @@ fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
         Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) | Value::ExnRef(_) => {
             Err(Error::broken("i32 operand"))
         }
+    }
+}
+
+enum HeapRef {
+    Func(Option<u32>),
+    Exn(Option<u32>),
+}
+
+fn pop_heap_ref(stack: &mut Vec<Value>) -> Result<HeapRef, Error> {
+    match pop(stack)? {
+        Value::FuncRef(func) => Ok(HeapRef::Func(func)),
+        Value::ExnRef(exn) => Ok(HeapRef::Exn(exn)),
+        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) => {
+            Err(Error::broken("reference operand"))
+        }
+    }
+}
+
+fn push_heap_ref(stack: &mut Vec<Value>, value: HeapRef) {
+    match value {
+        HeapRef::Func(func) => stack.push(Value::FuncRef(func)),
+        HeapRef::Exn(exn) => stack.push(Value::ExnRef(exn)),
     }
 }
 

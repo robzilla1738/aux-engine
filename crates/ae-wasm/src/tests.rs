@@ -6573,3 +6573,508 @@ fn ref_null_exn_pushes_a_null_exnref() -> Result<(), Error> {
     ));
     Ok(())
 }
+
+fn exn_id(value: Value) -> Result<u32, Error> {
+    match value {
+        Value::ExnRef(Some(id)) => Ok(id),
+        Value::ExnRef(None)
+        | Value::I32(_)
+        | Value::I64(_)
+        | Value::F32(_)
+        | Value::F64(_)
+        | Value::FuncRef(_) => Err(Error::broken("exception")),
+    }
+}
+
+fn mem_i32(bytes: &[u8]) -> Result<u32, Error> {
+    let raw = bytes.get(..4).ok_or(Error::broken("memory"))?;
+    let mut bits = [0; 4];
+    bits.copy_from_slice(raw);
+    Ok(u32::from_le_bytes(bits))
+}
+
+#[test]
+fn exnref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
+    // Local 0 starts null. `keep` stores a caught exnref beside an i32 and
+    // writes that i32 to memory. `tee` does the same through `local.tee`.
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x69, 0x60, 0, 1, 0x64, 0x69,
+            ],
+        )?,
+        func_section(&[2, 1, 2, 2])?,
+        section(5, &[1, 0x00, 1])?,
+        section(13, &[1, 0x00, 0])?,
+        exports(&[
+            ("bare", 0, 0),
+            ("fresh", 0, 1),
+            ("keep", 0, 2),
+            ("tee", 0, 3),
+            ("mem", 2, 0),
+        ])?,
+        code(&[
+            &[0x01, 0x01, 0x69, 0x20, 0x00, 0x0b],
+            &[0x01, 0x01, 0x69, 0x20, 0x00, 0xD1, 0x0b],
+            &[
+                0x02, 0x01, 0x7f, 0x01, 0x69, 0x41, 0x09, 0x21, 0x00, 0x1F, 0x03, 0x01, 0x03, 0x00,
+                0x41, 0x07, 0x08, 0x00, 0x0B, 0x21, 0x01, 0x41, 0x00, 0x20, 0x00, 0x36, 0x02, 0x00,
+                0x20, 0x01, 0x0b,
+            ],
+            &[
+                0x02, 0x01, 0x7f, 0x01, 0x69, 0x41, 0x04, 0x21, 0x00, 0x1F, 0x03, 0x01, 0x03, 0x00,
+                0x41, 0x07, 0x08, 0x00, 0x0B, 0x22, 0x01, 0x1A, 0x41, 0x00, 0x20, 0x00, 0x36, 0x02,
+                0x00, 0x20, 0x01, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.invoke("bare", &[])?, vec![Value::ExnRef(None)]);
+    assert_eq!(only_i32(instance.invoke("fresh", &[])?)?, 1);
+    let kept = exn_id(
+        instance
+            .invoke("keep", &[])?
+            .pop()
+            .ok_or(Error::broken("exception"))?,
+    )?;
+    assert_eq!(mem_i32(instance.memory("mem")?)?, 9);
+    assert_eq!(instance.exception(kept)?, (0, &[Value::I32(7)][..]));
+    let teed = exn_id(
+        instance
+            .invoke("tee", &[])?
+            .pop()
+            .ok_or(Error::broken("exception"))?,
+    )?;
+    assert_eq!(mem_i32(instance.memory("mem")?)?, 4);
+    assert_eq!(instance.exception(teed)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(kept)?, (0, &[Value::I32(7)][..]));
+
+    let number = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[0x01, 0x01, 0x69, 0x41, 0x00, 0x21, 0x00],
+    )?;
+    assert!(matches!(
+        Module::parse(&number),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let nonnull = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x64, 0x69, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&nonnull),
+        Err(Error::Unsupported {
+            detail: "non-integer value"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn exnref_global_keeps_a_caught_exception() -> Result<(), Error> {
+    // `n` is `ref.null exn`. `copy` reads that immutable global. `slot` stores
+    // a caught exnref. The i32 global beside it stays 5.
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x69, 0x60, 0, 1, 0x64, 0x69,
+            ],
+        )?,
+        func_section(&[1, 1])?,
+        section(5, &[1, 0x00, 1])?,
+        section(13, &[1, 0x00, 0])?,
+        section(
+            6,
+            &[
+                4, 0x69, 0x00, 0xD0, 0x69, 0x0B, 0x69, 0x00, 0x23, 0x00, 0x0B, 0x7f, 0x01, 0x41,
+                0x05, 0x0B, 0x69, 0x01, 0xD0, 0x69, 0x0B,
+            ],
+        )?,
+        exports(&[
+            ("store", 0, 0),
+            ("replace", 0, 1),
+            ("n", 3, 0),
+            ("copy", 3, 1),
+            ("num", 3, 2),
+            ("slot", 3, 3),
+        ])?,
+        code(&[
+            &[
+                0x00, 0x1F, 0x03, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x24, 0x03, 0x23,
+                0x02, 0x0b,
+            ],
+            &[
+                0x00, 0x1F, 0x03, 0x01, 0x03, 0x00, 0x41, 0x09, 0x08, 0x00, 0x0B, 0x24, 0x03, 0x23,
+                0x02, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.global("n")?, Value::ExnRef(None));
+    assert_eq!(instance.global("copy")?, Value::ExnRef(None));
+    assert_eq!(instance.global("num")?, Value::I32(5));
+    assert_eq!(instance.global("slot")?, Value::ExnRef(None));
+    assert_eq!(only_i32(instance.invoke("store", &[])?)?, 5);
+    let first = exn_id(instance.global("slot")?)?;
+    assert_eq!(instance.exception(first)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.global("num")?, Value::I32(5));
+    assert_eq!(only_i32(instance.invoke("replace", &[])?)?, 5);
+    let second = exn_id(instance.global("slot")?)?;
+    assert_ne!(first, second);
+    assert_eq!(instance.exception(second)?, (0, &[Value::I32(9)][..]));
+    assert_eq!(instance.exception(first)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.global("num")?, Value::I32(5));
+    assert_eq!(instance.global("n")?, Value::ExnRef(None));
+
+    let imported = module_bytes(&[
+        section(2, &[1, 1, b'e', 1, b'g', 0x03, 0x69, 0x00])?,
+        section(6, &[1, 0x69, 0x00, 0x23, 0x00, 0x0B])?,
+        exports(&[("copy", 3, 1)])?,
+    ]);
+    let module = Module::parse(&imported)?;
+    let live = Instance::instantiate(&module, vec![ImportValue::Global(Value::ExnRef(None))])?;
+    assert_eq!(live.global("copy")?, Value::ExnRef(None));
+    assert!(matches!(
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::FuncRef(None))]),
+        Err(Error::Link {
+            detail: "global import"
+        })
+    ));
+    assert!(matches!(
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::I32(0))]),
+        Err(Error::Link {
+            detail: "global import"
+        })
+    ));
+
+    let nonnull = module_bytes(&[section(6, &[1, 0x64, 0x69, 0x00, 0xD0, 0x69, 0x0B])?]);
+    assert!(matches!(
+        Module::parse(&nonnull),
+        Err(Error::Unsupported {
+            detail: "non-integer global"
+        })
+    ));
+    let externref = module_bytes(&[section(6, &[1, 0x6f, 0x00, 0xD0, 0x6f, 0x0B])?]);
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "non-integer global"
+        })
+    ));
+    let immutable = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(6, &[1, 0x69, 0x00, 0xD0, 0x69, 0x0B])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xD0, 0x69, 0x24, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&immutable),
+        Err(Error::Invalid {
+            detail: "immutable global"
+        })
+    ));
+    let numeric = module_bytes(&[section(6, &[1, 0x69, 0x00, 0x41, 0x00, 0x0B])?]);
+    assert!(matches!(
+        Module::parse(&numeric),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let funcref = module_bytes(&[section(6, &[1, 0x69, 0x00, 0xD0, 0x70, 0x0B])?]);
+    assert!(matches!(
+        Module::parse(&funcref),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let from_func = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(6, &[1, 0x69, 0x00, 0xD2, 0x00, 0x0B])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&from_func),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    let from_funcref = module_bytes(&[section(
+        6,
+        &[
+            2, 0x70, 0x00, 0xD0, 0x70, 0x0B, 0x69, 0x00, 0x23, 0x00, 0x0B,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&from_funcref),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let mutable_src = module_bytes(&[section(
+        6,
+        &[
+            2, 0x69, 0x01, 0xD0, 0x69, 0x0B, 0x69, 0x00, 0x23, 0x00, 0x0B,
+        ],
+    )?]);
+    assert!(matches!(
+        Module::parse(&mutable_src),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let set_func = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(6, &[1, 0x69, 0x01, 0xD0, 0x69, 0x0B])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xD0, 0x70, 0x24, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&set_func),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn exnref_null_tests_follow_the_reference() -> Result<(), Error> {
+    // `brlive` null-tests the caught exnref after `br_on_null` and drops that
+    // i32. The block result stays the i32 under the reference.
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x64, 0x69, 0x60, 0, 2, 0x7f,
+                0x64, 0x69,
+            ],
+        )?,
+        func_section(&[1, 1, 1, 1, 1, 1, 1, 1])?,
+        section(13, &[1, 0x00, 0])?,
+        section(6, &[1, 0x69, 0x01, 0xD0, 0x69, 0x0B])?,
+        exports(&[
+            ("isnull", 0, 0),
+            ("live", 0, 1),
+            ("aslive", 0, 2),
+            ("astrap", 0, 3),
+            ("brnull", 0, 4),
+            ("brlive", 0, 5),
+            ("brnn", 0, 6),
+            ("brfall", 0, 7),
+            ("slot", 3, 0),
+        ])?,
+        code(&[
+            &[0x00, 0xD0, 0x69, 0xD1, 0x0b],
+            &[
+                0x00, 0x1F, 0x02, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0xD1, 0x0b,
+            ],
+            &[
+                0x00, 0x1F, 0x02, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0xD4, 0xD1, 0x0b,
+            ],
+            &[0x00, 0xD0, 0x69, 0xD4, 0x1A, 0x41, 0x01, 0x0b],
+            &[
+                0x00, 0x02, 0x7f, 0x41, 0x07, 0xD0, 0x69, 0xD5, 0x00, 0x1A, 0x1A, 0x41, 0x01, 0x0b,
+                0x0b,
+            ],
+            &[
+                0x00, 0x02, 0x7f, 0x41, 0x09, 0x1F, 0x02, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00,
+                0x0B, 0xD5, 0x00, 0xD1, 0x1A, 0x0b, 0x0b,
+            ],
+            &[
+                0x00, 0x02, 0x03, 0x41, 0x04, 0x1F, 0x02, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00,
+                0x0B, 0xD6, 0x00, 0x1A, 0x41, 0x01, 0xD0, 0x69, 0xD4, 0x0b, 0x24, 0x00, 0x0b,
+            ],
+            &[
+                0x00, 0x02, 0x03, 0x41, 0x04, 0xD0, 0x69, 0xD6, 0x00, 0x1A, 0x41, 0x03, 0x0F, 0x0b,
+                0x1A, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("live", &[])?)?, 0);
+    assert_eq!(only_i32(instance.invoke("aslive", &[])?)?, 0);
+    expect_trap(instance.invoke("astrap", &[]), Trap::NullReference)?;
+    assert_eq!(only_i32(instance.invoke("brnull", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("brlive", &[])?)?, 9);
+    assert_eq!(only_i32(instance.invoke("brnn", &[])?)?, 4);
+    let branched = exn_id(instance.global("slot")?)?;
+    assert_eq!(instance.exception(branched)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(only_i32(instance.invoke("brfall", &[])?)?, 3);
+    assert_eq!(exn_id(instance.global("slot")?)?, branched);
+
+    let func_on_exn = module_bytes(&[
+        section(1, &[2, 0x60, 0, 0, 0x60, 0, 1, 0x64, 0x69])?,
+        func_section(&[0])?,
+        code(&[&[0x00, 0x02, 0x01, 0xD0, 0x70, 0xD6, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&func_on_exn),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let exn_on_func = module_bytes(&[
+        section(1, &[2, 0x60, 0, 0, 0x60, 0, 1, 0x64, 0x70])?,
+        func_section(&[0])?,
+        code(&[&[0x00, 0x02, 0x01, 0xD0, 0x69, 0xD6, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&exn_on_func),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn exnref_param_and_result_round_trip() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                7, 0x60, 2, 0x7f, 0x69, 1, 0x7f, 0x60, 1, 0x69, 1, 0x69, 0x60, 1, 0x64, 0x69, 1,
+                0x7f, 0x60, 0, 1, 0x64, 0x69, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x69,
+            ],
+        )?,
+        func_section(&[0, 1, 2, 3, 5, 5, 5, 5, 5, 5, 6])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(5, &[1, 0x00, 1])?,
+        section(13, &[1, 0x00, 4])?,
+        section(6, &[1, 0x69, 0x01, 0xD0, 0x69, 0x0B])?,
+        exports(&[
+            ("sum", 0, 0),
+            ("take", 0, 2),
+            ("make", 0, 3),
+            ("nullish", 0, 4),
+            ("live", 0, 5),
+            ("byref", 0, 6),
+            ("indirect", 0, 7),
+            ("tail", 0, 8),
+            ("pass", 0, 9),
+            ("round", 0, 10),
+            ("mem", 2, 0),
+            ("slot", 3, 0),
+        ])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0])?,
+        code(&[
+            &[
+                0x00, 0x41, 0x00, 0x20, 0x00, 0x36, 0x02, 0x00, 0x20, 0x01, 0x24, 0x00, 0x20, 0x00,
+                0x0b,
+            ],
+            &[0x00, 0x20, 0x00, 0x0b],
+            &[0x00, 0x20, 0x00, 0xD1, 0x0b],
+            &[
+                0x00, 0x1F, 0x03, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0b,
+            ],
+            &[0x00, 0x41, 0x05, 0xD0, 0x69, 0x10, 0x00, 0x0b],
+            &[
+                0x00, 0x41, 0x05, 0x1F, 0x03, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x10,
+                0x00, 0x0b,
+            ],
+            &[0x00, 0x41, 0x05, 0xD0, 0x69, 0xD2, 0x00, 0x14, 0x00, 0x0b],
+            &[
+                0x00, 0x41, 0x05, 0xD0, 0x69, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b,
+            ],
+            &[
+                0x00, 0x41, 0x05, 0xD0, 0x69, 0x12, 0x00, 0x41, 0x00, 0x41, 0x63, 0x36, 0x02, 0x00,
+                0x41, 0x01, 0x0b,
+            ],
+            &[
+                0x00, 0x1F, 0x03, 0x01, 0x03, 0x00, 0x41, 0x09, 0x08, 0x00, 0x0B, 0x10, 0x02, 0x0b,
+            ],
+            &[
+                0x00, 0x1F, 0x03, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x10, 0x01, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(
+        only_i32(instance.invoke("sum", &[i32(5), Value::ExnRef(None)])?)?,
+        5
+    );
+    assert_eq!(mem_i32(instance.memory("mem")?)?, 5);
+    assert_eq!(instance.global("slot")?, Value::ExnRef(None));
+    assert_eq!(only_i32(instance.invoke("nullish", &[])?)?, 5);
+    assert_eq!(only_i32(instance.invoke("live", &[])?)?, 5);
+    let live = exn_id(instance.global("slot")?)?;
+    assert_eq!(instance.exception(live)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(mem_i32(instance.memory("mem")?)?, 5);
+    assert_eq!(only_i32(instance.invoke("byref", &[])?)?, 5);
+    assert_eq!(instance.global("slot")?, Value::ExnRef(None));
+    assert_eq!(only_i32(instance.invoke("indirect", &[])?)?, 5);
+    assert_eq!(only_i32(instance.invoke("tail", &[])?)?, 5);
+    assert_eq!(mem_i32(instance.memory("mem")?)?, 5);
+    assert_eq!(instance.global("slot")?, Value::ExnRef(None));
+    assert_eq!(instance.exception(live)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(only_i32(instance.invoke("pass", &[])?)?, 0);
+    let made = exn_id(
+        instance
+            .invoke("make", &[])?
+            .pop()
+            .ok_or(Error::broken("exception"))?,
+    )?;
+    assert_eq!(instance.exception(made)?, (0, &[Value::I32(7)][..]));
+    let rounded = exn_id(
+        instance
+            .invoke("round", &[])?
+            .pop()
+            .ok_or(Error::broken("exception"))?,
+    )?;
+    assert_eq!(instance.exception(rounded)?, (0, &[Value::I32(7)][..]));
+    assert!(matches!(
+        instance.invoke("take", &[Value::ExnRef(None)]),
+        Err(Error::Invalid {
+            detail: "argument type"
+        })
+    ));
+    assert!(matches!(
+        instance.invoke("sum", &[i32(5), Value::FuncRef(None)]),
+        Err(Error::Invalid {
+            detail: "argument type"
+        })
+    ));
+
+    let null_param = module_bytes(&[
+        section(1, &[2, 0x60, 0, 0, 0x60, 1, 0x64, 0x69, 1, 0x7f])?,
+        func_section(&[1, 0])?,
+        code(&[
+            &[0x00, 0x20, 0x00, 0xD1, 0x0b],
+            &[0x00, 0xD0, 0x69, 0x10, 0x00, 0x0b],
+        ])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&null_param),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let null_result = single(
+        &[1, 0x60, 0, 1, 0x64, 0x69],
+        "run",
+        &[0x00, 0xD0, 0x69, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&null_result),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let exn_as_func = module_bytes(&[
+        section(1, &[1, 0x60, 2, 0x7f, 0x69, 1, 0x7f])?,
+        func_section(&[0])?,
+        code(&[&[0x00, 0x41, 0x05, 0xD0, 0x69, 0xD0, 0x69, 0x14, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&exn_as_func),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}

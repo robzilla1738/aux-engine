@@ -16,15 +16,18 @@
 //! use the codegen mask (six bits) only when that result is the JavaScript
 //! result. A wide integer immediate that would need a blinding key is refused
 //! and interpreted, so this crate never publishes an unblinded constant.
-//! Multi-lane `f64` bit patterns are blinded with [`FLOAT_BLINDING_KEY`].
+//! Each float compile blinds multi-lane `f64` bit patterns with a fresh
+//! non-zero key from [`ae_codegen::random_blinding_key`]. Integer leaves keep
+//! a zero key.
 //!
 //! Not in this slice: DOMJIT, loop OSR, value guards, Tier 2,
-//! Tier 3 JS lowering, deopt back into a live frame, and random blinding-key
-//! publication.
+//! Tier 3 JS lowering, and deopt back into a live frame.
 
 use std::fmt;
 
-use ae_codegen::{CodegenError, CompileOptions, Function, Opcode, Value, number_remainder};
+use ae_codegen::{
+    CodegenError, CompileOptions, Function, Opcode, Value, number_remainder, random_blinding_key,
+};
 use ae_gc::GcConfig;
 use ae_js_bytecode::{
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_MUL, BIN_REM, BIN_SHL, BIN_SHR,
@@ -95,12 +98,6 @@ pub enum Outcome {
     },
 }
 
-/// Blinding key for multi-lane `f64` bit patterns.
-///
-/// Integer leaves keep a zero key and deopt rather than publish a wide immediate.
-/// A random per-compilation key is still open.
-const FLOAT_BLINDING_KEY: u64 = 0xA5A5_A5A5_A5A5_A5A5;
-
 /// Lowers `func` when it is a straight-line exact integer or `f64` computation.
 ///
 /// Constants that are exact integers stay on the integer opcodes. Each add,
@@ -116,8 +113,10 @@ const FLOAT_BLINDING_KEY: u64 = 0xA5A5_A5A5_A5A5_A5A5;
 /// [`Baseline::Deopt`].
 ///
 /// # Errors
-/// Returns [`BaselineError::Codegen`] when a leaf that should publish is rejected
-/// for a reason other than a missing blinding key.
+/// Returns [`BaselineError::Codegen`] when a float leaf cannot read a blinding
+/// key from [`random_blinding_key`], or when codegen rejects a leaf for a
+/// reason other than a missing blinding key. A missing key on an integer leaf
+/// is a deopt, not an error.
 #[must_use = "a deopt must be interpreted"]
 pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, BaselineError> {
     let Some(leaf) = lower(func, constants) else {
@@ -125,7 +124,7 @@ pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, Base
     };
     let options = if leaf.floats {
         CompileOptions {
-            blinding_key: FLOAT_BLINDING_KEY,
+            blinding_key: random_blinding_key()?,
         }
     } else {
         CompileOptions::default()
@@ -1053,40 +1052,23 @@ mod tests {
         ])
     }
 
-    fn reference_float(
-        op: Opcode,
-        left: f64,
-        right: f64,
-    ) -> Result<ae_codegen::CompiledCode, BaselineError> {
-        let mut func = Function::new(0)?;
-        let lhs = func.iconst(left.to_bits().cast_signed())?;
-        let rhs = func.iconst(right.to_bits().cast_signed())?;
-        let value = func.binary(op, lhs, rhs)?;
-        func.set_return(value)?;
-        Ok(ae_codegen::compile(
-            &func,
-            &CompileOptions {
-                blinding_key: super::FLOAT_BLINDING_KEY,
-            },
-        )?)
-    }
-
     #[test]
     fn emitted_f64_add_matches_the_interpreter() -> Result<(), BaselineError> {
         let source = "1.5 + 1.25";
         let interpreted = super::interpret(source)?;
         assert_eq!(interpreted, "2.75");
-        match eval(source)? {
-            Outcome::Emitted { value, code } => {
-                assert_eq!(value, 2.75_f64.to_bits());
-                assert_eq!(fp_count(code.bytes(), 0x1E60_2800), 1, "fadd missing");
-                assert!(!has_fcvtzs(code.bytes()));
-                assert_eq!(run(&code, &[])?, value);
-                let expected = reference_float(Opcode::FAdd, 1.5, 1.25)?;
-                assert_eq!(code.bytes(), expected.bytes());
-            }
-            Outcome::Deoptimized { value } => {
-                return Err(BaselineError::Bytecode(format!("interpreted {value}")));
+        let bits = 2.75_f64.to_bits();
+        for _ in 0..2 {
+            match eval(source)? {
+                Outcome::Emitted { value, code } => {
+                    assert_eq!(value, bits);
+                    assert_eq!(fp_count(code.bytes(), 0x1E60_2800), 1, "fadd missing");
+                    assert!(!has_fcvtzs(code.bytes()));
+                    assert_eq!(run(&code, &[])?, bits);
+                }
+                Outcome::Deoptimized { value } => {
+                    return Err(BaselineError::Bytecode(format!("interpreted {value}")));
+                }
             }
         }
         Ok(())
@@ -1104,23 +1086,6 @@ mod tests {
                 assert!(fp_count(code.bytes(), 0x1E60_3800) >= 1, "fsub missing");
                 assert!(has_fcvtzs(code.bytes()), "integer return was not fcvtzs");
                 assert_eq!(run(&code, &[])?, 80);
-                let mut expected = Function::new(0)?;
-                let left = expected.iconst(20.5_f64.to_bits().cast_signed())?;
-                let right = expected.iconst(21.5_f64.to_bits().cast_signed())?;
-                let sum = expected.binary(Opcode::FAdd, left, right)?;
-                let two = expected.iconst(2.0_f64.to_bits().cast_signed())?;
-                let product = expected.binary(Opcode::FMul, sum, two)?;
-                let four = expected.iconst(4.0_f64.to_bits().cast_signed())?;
-                let diff = expected.binary(Opcode::FSub, product, four)?;
-                let integer = expected.float_to_int(diff)?;
-                expected.set_return(integer)?;
-                let expected = ae_codegen::compile(
-                    &expected,
-                    &CompileOptions {
-                        blinding_key: super::FLOAT_BLINDING_KEY,
-                    },
-                )?;
-                assert_eq!(code.bytes(), expected.bytes());
             }
             Outcome::Deoptimized { value } => {
                 return Err(BaselineError::Bytecode(format!("interpreted {value}")));
@@ -1172,9 +1137,9 @@ mod tests {
 
     #[test]
     fn emitted_f64_division_contains_fdiv() -> Result<(), BaselineError> {
-        assert_div("1.5 / 0.5", 1.5, 0.5, 3, true)?;
-        assert_div("1 / 0", 1.0, 0.0, f64::INFINITY.to_bits(), false)?;
-        assert_div("-1 / 0", -1.0, 0.0, f64::NEG_INFINITY.to_bits(), false)?;
+        assert_div("1.5 / 0.5", 3, true)?;
+        assert_div("1 / 0", f64::INFINITY.to_bits(), false)?;
+        assert_div("-1 / 0", f64::NEG_INFINITY.to_bits(), false)?;
         assert_eq!(super::interpret("1 / 0")?, "Infinity");
         assert_eq!(super::interpret("-1 / 0")?, "-Infinity");
         match eval("0 / 0")? {
@@ -1186,15 +1151,14 @@ mod tests {
                 let executed = run(&code, &[])?;
                 assert!(f64::from_bits(executed).is_nan());
                 assert_eq!(executed, value);
-                assert_eq!(code.bytes(), reference_div(0.0, 0.0, false)?.bytes());
             }
             Outcome::Deoptimized { value } => {
                 return Err(BaselineError::Bytecode(format!("0/0 interpreted {value}")));
             }
         }
-        assert_div("1/2", 1.0, 2.0, 0.5_f64.to_bits(), false)?;
-        assert_div("1.5/2", 1.5, 2.0, 0.75_f64.to_bits(), false)?;
-        assert_div("(1.5/0.5)/0.5", 1.5, 0.5, 6, true)?;
+        assert_div("1/2", 0.5_f64.to_bits(), false)?;
+        assert_div("1.5/2", 0.75_f64.to_bits(), false)?;
+        assert_div("(1.5/0.5)/0.5", 6, true)?;
         match eval("(1/0)/2")? {
             Outcome::Emitted { value, code } => {
                 assert_eq!(value, f64::INFINITY.to_bits());
@@ -1210,13 +1174,7 @@ mod tests {
         Ok(())
     }
 
-    fn assert_div(
-        source: &str,
-        left: f64,
-        right: f64,
-        expected: u64,
-        integer: bool,
-    ) -> Result<(), BaselineError> {
+    fn assert_div(source: &str, expected: u64, integer: bool) -> Result<(), BaselineError> {
         match eval(source)? {
             Outcome::Emitted { value, code } => {
                 assert_eq!(value, expected, "{source}");
@@ -1227,9 +1185,6 @@ mod tests {
                 );
                 assert_eq!(has_fcvtzs(code.bytes()), integer, "{source}");
                 assert_eq!(run(&code, &[])?, expected, "{source}");
-                if fp_count(code.bytes(), FDIV) == 1 {
-                    assert_eq!(code.bytes(), reference_div(left, right, integer)?.bytes());
-                }
                 Ok(())
             }
             Outcome::Deoptimized { value } => Err(BaselineError::Bytecode(format!(
@@ -1238,37 +1193,14 @@ mod tests {
         }
     }
 
-    fn reference_div(
-        left: f64,
-        right: f64,
-        integer: bool,
-    ) -> Result<ae_codegen::CompiledCode, BaselineError> {
-        let mut func = Function::new(0)?;
-        let lhs = func.iconst(left.to_bits().cast_signed())?;
-        let rhs = func.iconst(right.to_bits().cast_signed())?;
-        let quotient = func.binary(Opcode::FDiv, lhs, rhs)?;
-        let value = if integer {
-            func.float_to_int(quotient)?
-        } else {
-            quotient
-        };
-        func.set_return(value)?;
-        Ok(ae_codegen::compile(
-            &func,
-            &CompileOptions {
-                blinding_key: super::FLOAT_BLINDING_KEY,
-            },
-        )?)
-    }
-
     /// Scalar `FRINTZ` (double): `word & 0xFFFF_FC00 == 0x1E65_C000`.
     const FRINTZ: u32 = 0x1E65_C000;
 
     #[test]
     fn emitted_f64_remainder_contains_fdiv() -> Result<(), BaselineError> {
-        assert_rem("5 % 2", 5.0, 2.0, 1, true)?;
-        assert_rem("5%2", 5.0, 2.0, 1, true)?;
-        assert_rem("-5 % 2", -5.0, 2.0, (-1_i64).cast_unsigned(), true)?;
+        assert_rem("5 % 2", 1, true)?;
+        assert_rem("5%2", 1, true)?;
+        assert_rem("-5 % 2", (-1_i64).cast_unsigned(), true)?;
         match eval("1 % 0")? {
             Outcome::Emitted { value, code } => {
                 assert!(f64::from_bits(value).is_nan(), "1 % 0 was not NaN");
@@ -1279,7 +1211,6 @@ mod tests {
                 let executed = run(&code, &[])?;
                 assert!(f64::from_bits(executed).is_nan());
                 assert_eq!(executed, value);
-                assert_eq!(code.bytes(), reference_rem(1.0, 0.0, false)?.bytes());
             }
             Outcome::Deoptimized { value } => {
                 return Err(BaselineError::Bytecode(format!(
@@ -1287,8 +1218,8 @@ mod tests {
                 )));
             }
         }
-        assert_rem("-4 % 2", -4.0, 2.0, (-0.0_f64).to_bits(), false)?;
-        assert_rem("5%(1/0)", 5.0, f64::INFINITY, 5, true)?;
+        assert_rem("-4 % 2", (-0.0_f64).to_bits(), false)?;
+        assert_rem("5%(1/0)", 5, true)?;
         match eval("(1/0)%2")? {
             Outcome::Emitted { value, code } => {
                 assert!(f64::from_bits(value).is_nan(), "(1/0)%2 was not NaN");
@@ -1304,13 +1235,7 @@ mod tests {
         Ok(())
     }
 
-    fn assert_rem(
-        source: &str,
-        left: f64,
-        right: f64,
-        expected: u64,
-        integer: bool,
-    ) -> Result<(), BaselineError> {
+    fn assert_rem(source: &str, expected: u64, integer: bool) -> Result<(), BaselineError> {
         match eval(source)? {
             Outcome::Emitted { value, code } => {
                 assert_eq!(value, expected, "{source}");
@@ -1322,9 +1247,6 @@ mod tests {
                 assert!(has_frintz(code.bytes()), "{source} frintz missing");
                 assert_eq!(has_fcvtzs(code.bytes()), integer, "{source}");
                 assert_eq!(run(&code, &[])?, expected, "{source}");
-                if fp_count(code.bytes(), FDIV) == 1 {
-                    assert_eq!(code.bytes(), reference_rem(left, right, integer)?.bytes());
-                }
                 Ok(())
             }
             Outcome::Deoptimized { value } => Err(BaselineError::Bytecode(format!(
@@ -1337,29 +1259,6 @@ mod tests {
         bytes
             .chunks(4)
             .any(|word| word_bits(word) & 0xFFFF_FC00 == FRINTZ)
-    }
-
-    fn reference_rem(
-        left: f64,
-        right: f64,
-        integer: bool,
-    ) -> Result<ae_codegen::CompiledCode, BaselineError> {
-        let mut func = Function::new(0)?;
-        let lhs = func.iconst(left.to_bits().cast_signed())?;
-        let rhs = func.iconst(right.to_bits().cast_signed())?;
-        let remainder = func.binary(Opcode::FRem, lhs, rhs)?;
-        let value = if integer {
-            func.float_to_int(remainder)?
-        } else {
-            remainder
-        };
-        func.set_return(value)?;
-        Ok(ae_codegen::compile(
-            &func,
-            &CompileOptions {
-                blinding_key: super::FLOAT_BLINDING_KEY,
-            },
-        )?)
     }
 
     #[test]

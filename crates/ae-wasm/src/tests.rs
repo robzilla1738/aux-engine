@@ -1068,6 +1068,99 @@ fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
     let prefix = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x05])?]);
     assert!(matches!(
         Module::parse(&prefix),
+        Err(Error::Malformed { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn passive_element_prefix_05_copies_ref_func() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let call: &[u8] = &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let init_n0: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let init: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 1, 1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("call", 0, 1), ("init_n0", 0, 2), ("init", 0, 3)])?,
+        section(9, &[1, 0x05, 0x70, 1, 0xD2, 0x00, 0x0b])?,
+        code(&[seven, call, init_n0, init])?,
+    ]);
+    assert!(Module::parse(&bytes).is_ok());
+    let mut instance = instantiate(&bytes)?;
+    expect_trap(instance.invoke("call", &[]), Trap::UninitializedElement)?;
+    assert_eq!(instance.invoke("init_n0", &[])?, Vec::<Value>::new());
+    expect_trap(instance.invoke("call", &[]), Trap::UninitializedElement)?;
+    assert_eq!(instance.invoke("init", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    assert_eq!(instance.invoke("init", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+
+    let externref = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x05, 0x6F, 1, 0xD2, 0x00, 0x0b])?,
+        code(&[seven])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "element type"
+        })
+    ));
+
+    let elemkind = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x05, 0x00])?,
+        code(&[seven])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&elemkind),
+        Err(Error::Unsupported {
+            detail: "element type"
+        })
+    ));
+
+    let null_ref = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x05, 0x70, 1, 0xD0, 0x70, 0x0b])?,
+        code(&[seven])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&null_ref),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+
+    let no_table = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(9, &[1, 0x05, 0x70, 1, 0xD2, 0x00, 0x0b])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(Module::parse(&no_table).is_ok());
+
+    let prefix_06 = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x06])?]);
+    assert!(matches!(
+        Module::parse(&prefix_06),
+        Err(Error::Unsupported {
+            detail: "element segment"
+        })
+    ));
+    let prefix_07 = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x07])?]);
+    assert!(matches!(
+        Module::parse(&prefix_07),
         Err(Error::Unsupported {
             detail: "element segment"
         })

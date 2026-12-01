@@ -34,7 +34,9 @@
 //! does not grow the table. A nullable funcref parameter and result are
 //! allowed. A non-null funcref parameter and result are allowed. A null does
 //! not satisfy a non-null parameter. Externref and a second
-//! table stay unsupported.
+//! table stay unsupported. The one funcref table may be exported, and
+//! `Instance::table` returns its slots (`None` is null, `Some` is a function
+//! index). A tag export stays unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and
@@ -211,6 +213,7 @@ pub(crate) struct Export {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExportKind {
     Func,
+    Table,
     Memory,
     Global,
 }
@@ -1312,14 +1315,16 @@ fn parse_exports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
         let offset = reader.abs();
         let kind = match reader.u8()? {
             0x00 => ExportKind::Func,
+            0x01 => ExportKind::Table,
             0x02 => ExportKind::Memory,
             0x03 => ExportKind::Global,
-            0x01 | 0x04 => return Err(Error::unsupported("table or tag export")),
+            0x04 => return Err(Error::unsupported("tag export")),
             _ => return Err(Error::malformed(offset, "export kind")),
         };
         let index = reader.u32()?;
         let len = match kind {
             ExportKind::Func => module.funcs.len(),
+            ExportKind::Table => module.tables.len(),
             ExportKind::Memory => module.memories.len(),
             ExportKind::Global => module.globals.len(),
         };

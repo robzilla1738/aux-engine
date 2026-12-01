@@ -5313,3 +5313,67 @@ fn structs_allocate_through_gc_and_survive_collection() -> Result<(), Error> {
     ));
     Ok(())
 }
+
+#[test]
+fn exported_funcref_table_returns_its_slots() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        exports(&[("set", 0, 1), ("call", 0, 2), ("t", 1, 0)])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x41, 0x00, 0xD2, 0x00, 0x26, 0x00, 0x41, 0x00, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.table("t")?, &[None, None]);
+    instance.invoke("set", &[])?;
+    assert_eq!(instance.table("t")?, &[Some(0), None]);
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    assert!(matches!(
+        instance.memory("t"),
+        Err(Error::Invalid { detail: "export" })
+    ));
+    assert!(matches!(
+        instance.global("t"),
+        Err(Error::Invalid { detail: "export" })
+    ));
+
+    let index_one = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, exports(&[("t", 1, 1)])?]);
+    assert!(matches!(
+        Module::parse(&index_one),
+        Err(Error::Invalid {
+            detail: "export index"
+        })
+    ));
+    let no_table = module_bytes(&[exports(&[("t", 1, 0)])?]);
+    assert!(matches!(
+        Module::parse(&no_table),
+        Err(Error::Invalid {
+            detail: "export index"
+        })
+    ));
+    let tag = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, exports(&[("t", 4, 0)])?]);
+    assert!(matches!(
+        Module::parse(&tag),
+        Err(Error::Unsupported {
+            detail: "tag export"
+        })
+    ));
+    let duplicate = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("t", 0, 0), ("t", 1, 0)])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&duplicate),
+        Err(Error::Invalid {
+            detail: "duplicate export"
+        })
+    ));
+    Ok(())
+}

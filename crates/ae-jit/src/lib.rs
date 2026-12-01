@@ -22,11 +22,13 @@
 //! result. Unsigned right shift lowers to the existing logical shift when both
 //! operands are known integers and the six-bit result equals the JavaScript
 //! five-bit `ToUint32` result. Otherwise it deopts, and there is no new opcode.
-//! A wide integer immediate that would need a blinding key is refused
-//! and interpreted, so this crate never publishes an unblinded constant.
-//! Each float compile blinds multi-lane `f64` bit patterns with a fresh
-//! non-zero key from [`ae_codegen::random_blinding_key`]. Integer leaves keep
-//! a zero key.
+//! A wide integer immediate (more than one non-zero 16-bit move-wide lane)
+//! is materialized by `ae-codegen` as a `movz`/`movk` sequence, blinded with
+//! a fresh non-zero key from [`ae_codegen::random_blinding_key`], so this
+//! crate never publishes an unblinded wide constant. Each float compile
+//! blinds multi-lane `f64` bit patterns the same way. Integer leaves start
+//! with a zero key and recompile once with a fresh key when codegen reports
+//! a wide immediate, including one produced by folding or reassociation.
 //!
 //! Not in this slice: DOMJIT, loop OSR, value guards, Tier 2,
 //! Tier 3 JS lowering, and deopt back into a live frame.
@@ -129,10 +131,10 @@ pub enum Outcome {
 /// and are not value-guarded. Any other opcode refuses with [`Baseline::Deopt`].
 ///
 /// # Errors
-/// Returns [`BaselineError::Codegen`] when a float leaf cannot read a blinding
+/// Returns [`BaselineError::Codegen`] when a leaf cannot read a blinding
 /// key from [`random_blinding_key`], or when codegen rejects a leaf for a
-/// reason other than a missing blinding key. A missing key on an integer leaf
-/// is a deopt, not an error.
+/// reason other than a missing blinding key. A missing key on a leaf that
+/// started with a zero key is retried once with a fresh key, not a deopt.
 #[must_use = "a deopt must be interpreted"]
 pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, BaselineError> {
     let Some(leaf) = lower(func, constants) else {
@@ -147,7 +149,19 @@ pub fn compile(func: &ByteFunc, constants: &[Constant]) -> Result<Baseline, Base
     };
     match ae_codegen::compile(&leaf.func, &options) {
         Ok(code) => Ok(Baseline::Code(code)),
-        Err(CodegenError::BlindingKeyRequired) => Ok(Baseline::Deopt),
+        Err(CodegenError::BlindingKeyRequired) => {
+            // A wide integer immediate, possibly folded or reassociated from
+            // narrow operands in codegen. Recompile with a fresh key so it is
+            // materialized blinded (`movz`/`movk` of the blinded value xor the
+            // key), never as a plain recognizable constant.
+            let options = CompileOptions {
+                blinding_key: random_blinding_key()?,
+            };
+            match ae_codegen::compile(&leaf.func, &options) {
+                Ok(code) => Ok(Baseline::Code(code)),
+                Err(error) => Err(error.into()),
+            }
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -1253,6 +1267,87 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn wide_integer_leaves_emit_blinded() -> Result<(), BaselineError> {
+        // The old limit was one non-zero 16-bit move-wide lane (`movz`):
+        // `65535 + 1` is `65536`, still one lane, while `65535 + 2` is
+        // `65537` (`0x1_0001`, two lanes) and used to deopt.
+        let cases = [
+            ("65535+1", 65_536_u64),
+            ("65535+2", 65_537),
+            ("1000000+1", 1_000_001),
+            ("100000+100000", 200_000),
+            ("-1000000+1", (-999_999_i64).cast_unsigned()),
+            ("8-30", (-22_i64).cast_unsigned()),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(emitted_value(source)?, expected, "{source}");
+        }
+        // A runtime argument plus a wide immediate is not folded away, so
+        // the wide constant itself must be materialized, blinded.
+        let func = ByteFunc {
+            name: None,
+            length: 1,
+            ops: vec![
+                Op::LoadArg { dst: 0, index: 0 },
+                Op::LoadConst { dst: 1, idx: 0 },
+                Op::Bin {
+                    dst: 2,
+                    op: BIN_ADD,
+                    left: 0,
+                    right: 1,
+                },
+                Op::Return { src: 2 },
+            ],
+            registers: 3,
+            strict: true,
+            arrow: true,
+            derived: false,
+            construct: false,
+            script: false,
+            field_inits: Vec::new(),
+        };
+        let constants = [Constant::Number(1_000_000.0)];
+        let code = require_code(&func, &constants)?;
+        assert_eq!(run(&code, &[1])?, 1_000_001);
+        assert_eq!(run(&code, &[41])?, 1_000_041);
+        assert!(
+            !materialized_values(code.bytes()).contains(&1_000_000),
+            "wide immediate published plain in {:?}",
+            code.bytes()
+        );
+        let other = require_code(&func, &constants)?;
+        assert_ne!(code.bytes(), other.bytes(), "wide leaf was not re-blinded");
+        assert_eq!(run(&other, &[1])?, 1_000_001);
+        Ok(())
+    }
+
+    /// Values built by each `movz`/`movk` in `bytes`, per destination register.
+    fn materialized_values(bytes: &[u8]) -> Vec<u64> {
+        let mut regs = [0_u64; 32];
+        let mut values = Vec::new();
+        for chunk in bytes.chunks(4) {
+            let word = word_bits(chunk);
+            let family = word & 0xFF80_0000;
+            if family != 0xD280_0000 && family != 0xF280_0000 {
+                continue;
+            }
+            let dest = (word & 31) as usize;
+            let lane = u64::from((word >> 5) & 0xFFFF) << (((word >> 21) & 3) * 16);
+            let Some(reg) = regs.get_mut(dest) else {
+                continue;
+            };
+            if family == 0xD280_0000 {
+                *reg = lane;
+            } else {
+                let mask = 0xFFFF_u64 << (((word >> 21) & 3) * 16);
+                *reg = (*reg & !mask) | lane;
+            }
+            values.push(*reg);
+        }
+        values
+    }
+
     fn fp_count(bytes: &[u8], opcode: u32) -> usize {
         bytes
             .chunks(4)
@@ -1629,7 +1724,6 @@ mod tests {
             ("'x'+1", "x1"),
             ("9007199254740991+2", "9007199254740992"),
             ("(9007199254740991+2)-2", "9007199254740990"),
-            ("100000+100000", "200000"),
             ("1.5+'a'", "1.5a"),
             ("'a'+1.5", "a1.5"),
             ("1.5<<1", "2"),
@@ -1637,7 +1731,6 @@ mod tests {
             ("1<<31", "-2147483648"),
             ("2147483648&2147483648", "-2147483648"),
             ("(0-8)>>1", "-4"),
-            ("8-30", "-22"),
             ("9223372036854775808&1", "0"),
             ("(0-1)>>>1", "2147483647"),
         ];

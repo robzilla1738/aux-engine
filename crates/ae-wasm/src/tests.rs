@@ -1060,8 +1060,8 @@ fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
     let in_body = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD2, 0x00, 0x0b])?;
     assert!(matches!(
         Module::parse(&in_body),
-        Err(Error::Unsupported {
-            detail: "instruction"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
 
@@ -1672,6 +1672,102 @@ fn table_copy_moves_slots_including_overlap() -> Result<(), Error> {
 }
 
 #[test]
+fn table_get_and_set_move_funcrefs() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 1, 1, 0, 1, 1, 1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[
+            ("isnull", 0, 1),
+            ("setnull", 0, 2),
+            ("setfunc", 0, 3),
+            ("call", 0, 4),
+            ("getoob", 0, 5),
+            ("setoob", 0, 6),
+            ("getneg", 0, 7),
+        ])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0x41, 0x00, 0x25, 0x00, 0xD1, 0x0b],
+            &[0x00, 0x41, 0x00, 0xD0, 0x70, 0x26, 0x00, 0x0b],
+            &[0x00, 0x41, 0x00, 0xD2, 0x00, 0x26, 0x00, 0x0b],
+            &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
+            &[0x00, 0x41, 0x01, 0x25, 0x00, 0x1A, 0x0b],
+            &[0x00, 0x41, 0x01, 0xD2, 0x00, 0x26, 0x00, 0x0b],
+            &[0x00, 0x41, 0x7F, 0x25, 0x00, 0x1A, 0x0b],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 1);
+    expect_trap(instance.invoke("call", &[]), Trap::UninitializedElement)?;
+    instance.invoke("setfunc", &[])?;
+    assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 0);
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    instance.invoke("setnull", &[])?;
+    assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 1);
+    expect_trap(instance.invoke("call", &[]), Trap::UninitializedElement)?;
+    expect_trap(instance.invoke("getoob", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 1);
+    expect_trap(instance.invoke("setoob", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 1);
+    expect_trap(instance.invoke("getneg", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 1);
+
+    let externref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD0, 0x6F, 0x1A, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "reference type"
+        })
+    ));
+    let wrong_table = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x41, 0x00, 0x25, 0x01, 0x1A, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&wrong_table),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+    let no_table = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[0x00, 0x41, 0x00, 0x25, 0x00, 0x1A, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&no_table),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+    let past = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD2, 0x01, 0x1A, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&past),
+        Err(Error::Invalid {
+            detail: "function index"
+        })
+    ));
+    let selected = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xD0, 0x70, 0xD0, 0x70, 0x41, 0x01, 0x1B, 0x1A, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&selected),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), Error> {
     let direct = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
@@ -1693,7 +1789,7 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     assert!(matches!(
         Module::parse(&ref_null),
         Err(Error::Unsupported {
-            detail: "instruction"
+            detail: "reference type"
         })
     ));
     let externref = module_bytes(&[section(4, &[1, 0x6f, 0x00, 1])?]);

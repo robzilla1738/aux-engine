@@ -19,7 +19,12 @@
 //! `call_indirect` indexes one funcref table and traps when the slot is
 //! missing, empty, or a different numeric type. `return_call` and
 //! `return_call_indirect` replace the current frame. Instructions after the
-//! tail call do not run. `table.size` returns that
+//! tail call do not run. `table.get` pushes the funcref in one slot. A null
+//! slot pushes null and does not trap. `table.set` writes a funcref into one
+//! slot. An index outside the table traps and does not write or grow the
+//! table. A negative `i32` index is out of bounds. `ref.null` pushes null.
+//! `ref.func` pushes a function index. `ref.is_null` pushes 1 for null.
+//! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.init` copies
 //! function indices from an element segment into that table and does not grow
 //! it. Both ranges are checked with `u64` addition before any write. `n == 0`
@@ -59,7 +64,9 @@ const PAGE: u64 = 65_536;
 const F32_SIGN: u32 = 0x8000_0000;
 const F64_SIGN: u64 = 0x8000_0000_0000_0000;
 
-/// Runtime numeric value. Floats are IEEE-754 bit patterns, not canonicalized.
+/// Runtime value. Floats are IEEE-754 bit patterns, not canonicalized.
+///
+/// A funcref is not a numeric operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     /// i32 bit pattern.
@@ -70,6 +77,8 @@ pub enum Value {
     F32(u32),
     /// f64 bit pattern.
     F64(u64),
+    /// Null is `None`. `Some` is a function index in this module.
+    FuncRef(Option<u32>),
 }
 
 /// Host function invoked for one imported function. It cannot re-enter the instance.
@@ -349,6 +358,30 @@ impl Instance {
             None => Err(Trap::OutOfBoundsTable.into()),
             Some(None) => Err(Trap::UninitializedElement.into()),
             Some(Some(func)) => Ok(*func),
+        }
+    }
+
+    /// Funcref in slot `index`. The `i32` bit pattern is the table offset.
+    ///
+    /// A negative index does not fit and traps. The table is not grown.
+    fn table_at(&self, index: u32) -> Result<Option<u32>, Error> {
+        let Ok(slot) = usize::try_from(index) else {
+            return Err(Trap::OutOfBoundsTable.into());
+        };
+        match self.table.get(slot) {
+            Some(func) => Ok(*func),
+            None => Err(Trap::OutOfBoundsTable.into()),
+        }
+    }
+
+    /// Mutable slot `index`. Out of range traps and does not write.
+    fn table_slot_mut(&mut self, index: u32) -> Result<&mut Option<u32>, Error> {
+        let Ok(slot) = usize::try_from(index) else {
+            return Err(Trap::OutOfBoundsTable.into());
+        };
+        match self.table.get_mut(slot) {
+            Some(func) => Ok(func),
+            None => Err(Trap::OutOfBoundsTable.into()),
         }
     }
 
@@ -634,6 +667,22 @@ impl Instance {
             }
             Op::TableInit { elem, table } => self.table_init(stack, elem, table)?,
             Op::TableCopy { dst, src } => self.table_copy(stack, dst, src)?,
+            Op::TableGet => {
+                let index = pop_i32(stack)?;
+                stack.push(Value::FuncRef(self.table_at(index)?));
+            }
+            Op::TableSet => {
+                let value = pop_funcref(stack)?;
+                let index = pop_i32(stack)?;
+                let slot = self.table_slot_mut(index)?;
+                *slot = value;
+            }
+            Op::RefNull => stack.push(Value::FuncRef(None)),
+            Op::RefIsNull => {
+                let func = pop_funcref(stack)?;
+                stack.push(Value::I32(u32::from(func.is_none())));
+            }
+            Op::RefFunc(index) => stack.push(Value::FuncRef(Some(index))),
             Op::Drop => {
                 pop(stack)?;
             }
@@ -1101,7 +1150,9 @@ fn elem_offset(globals: &[Value], offset: ElemOffset) -> Result<u32, Error> {
         ElemOffset::I32(bits) => Ok(bits),
         ElemOffset::Global(index) => match globals.get(to_index(index)?) {
             Some(Value::I32(bits)) => Ok(*bits),
-            _ => Err(Error::broken("element offset")),
+            Some(Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_)) | None => {
+                Err(Error::broken("element offset"))
+            }
         },
     }
 }
@@ -1271,7 +1322,18 @@ fn pop(stack: &mut Vec<Value>) -> Result<Value, Error> {
 fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
     match pop(stack)? {
         Value::I32(bits) => Ok(bits),
-        Value::I64(_) | Value::F32(_) | Value::F64(_) => Err(Error::broken("i32 operand")),
+        Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
+            Err(Error::broken("i32 operand"))
+        }
+    }
+}
+
+fn pop_funcref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
+    match pop(stack)? {
+        Value::FuncRef(func) => Ok(func),
+        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) => {
+            Err(Error::broken("funcref operand"))
+        }
     }
 }
 
@@ -1994,28 +2056,36 @@ fn convert(op: Cvt, value: Value) -> Result<Value, Error> {
 fn i32_bits(value: Value) -> Result<u32, Error> {
     match value {
         Value::I32(bits) => Ok(bits),
-        Value::I64(_) | Value::F32(_) | Value::F64(_) => Err(Error::broken("convert")),
+        Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
+            Err(Error::broken("convert"))
+        }
     }
 }
 
 fn i64_bits(value: Value) -> Result<u64, Error> {
     match value {
         Value::I64(bits) => Ok(bits),
-        Value::I32(_) | Value::F32(_) | Value::F64(_) => Err(Error::broken("convert")),
+        Value::I32(_) | Value::F32(_) | Value::F64(_) | Value::FuncRef(_) => {
+            Err(Error::broken("convert"))
+        }
     }
 }
 
 fn f32_bits(value: Value) -> Result<u32, Error> {
     match value {
         Value::F32(bits) => Ok(bits),
-        Value::I32(_) | Value::I64(_) | Value::F64(_) => Err(Error::broken("convert")),
+        Value::I32(_) | Value::I64(_) | Value::F64(_) | Value::FuncRef(_) => {
+            Err(Error::broken("convert"))
+        }
     }
 }
 
 fn f64_bits(value: Value) -> Result<u64, Error> {
     match value {
         Value::F64(bits) => Ok(bits),
-        Value::I32(_) | Value::I64(_) | Value::F32(_) => Err(Error::broken("convert")),
+        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::FuncRef(_) => {
+            Err(Error::broken("convert"))
+        }
     }
 }
 

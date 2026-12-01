@@ -12,11 +12,14 @@
 //! one funcref table's length.
 //! `table.init` copies function indices from an element segment into that
 //! table. `table.copy` copies slots inside the one table, including an
-//! overlapping range, and does not grow it. `elem.drop` empties one segment
-//! and does not write the table. Passive element prefix `0x01` is stored and
-//! copied only by `table.init`. An active element segment is dropped after
-//! its instantiation copy. The other bulk opcodes, `call_ref`, and
-//! `return_call_ref` do not run.
+//! overlapping range, and does not grow it. `table.get` and `table.set` move
+//! a funcref in that table and do not grow it. `ref.null` pushes null.
+//! `ref.func` pushes a function index. `ref.is_null` returns 1 for null.
+//! `elem.drop` empties one segment and does not write the table. Passive
+//! element prefix `0x01` is stored and copied only by `table.init`. An active
+//! element segment is dropped after its instantiation copy. The other bulk
+//! opcodes, `call_ref`, and `return_call_ref` do not run. Externref,
+//! `table.grow`, a second table, and a funcref function signature do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -282,6 +285,20 @@ pub(crate) enum Op {
         dst: u32,
         src: u32,
     },
+    /// `table.get` of table 0. Pops an `i32` and pushes a funcref.
+    ///
+    /// A null slot pushes null. The table is not grown.
+    TableGet,
+    /// `table.set` of table 0. Pops a funcref, then an `i32`.
+    ///
+    /// A null writes an empty slot. The table length does not change.
+    TableSet,
+    /// `ref.null` funcref. Pushes a null funcref.
+    RefNull,
+    /// `ref.is_null`. Pops a funcref and pushes `i32` 1 when it is null.
+    RefIsNull,
+    /// `ref.func` of a function index in this module.
+    RefFunc(u32),
     Drop,
     Select,
     LocalGet(u32),

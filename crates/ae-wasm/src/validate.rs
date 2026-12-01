@@ -18,20 +18,23 @@
 //! is `ref.func`. Prefix `0x05` is a passive `ref.func` segment. Prefix `0x06`
 //! is active on table 0 when every init expression is `ref.func`, and a
 //! non-zero table index is rejected. Prefix `0x07` is declarative `ref.func`.
-//! It is not copied. `table.init` and `elem.drop` reject it. `ref.null` stays
-//! unsupported. An active element segment is dropped after its
-//! instantiation copy. Any other `0xFC` immediate is unsupported.
+//! It is not copied. `table.init` and `elem.drop` reject it. `ref.null` in an
+//! element segment stays unsupported. An active element segment is dropped
+//! after its instantiation copy. Any other `0xFC` immediate is unsupported.
 //! `call_indirect` targets the one funcref table. `return_call` replaces the
 //! current frame: the callee's results must match this function, and the
 //! operand stack is unreachable afterward. `return_call_indirect` does the
-//! same through that table. References, vectors, `table.get`, `table.set`,
-//! `ref.null`, `call_ref`, and `return_call_ref` are unsupported.
+//! same through that table. `table.get` and `table.set` move a funcref in the
+//! one table. `ref.null` pushes null. `ref.func` pushes a function index.
+//! `ref.is_null` returns 1 for null. Externref, `call_ref`, `return_call_ref`,
+//! `table.grow`, a second table, a funcref function signature, and vectors
+//! stay unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
 use crate::module::{ElemMode, ElemSegment, Func, FuncKind, Global, parse_valtype, to_index};
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
-use crate::types::{Composite, DefType, FuncType, ValType};
+use crate::types::{AbstractHeap, Composite, DefType, FuncType, HeapType, RefType, ValType};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Body {
@@ -52,6 +55,7 @@ enum Stk {
     I64,
     F32,
     F64,
+    FuncRef,
     Unknown,
 }
 
@@ -217,12 +221,20 @@ fn require_num(ty: ValType) -> Result<(), Error> {
     }
 }
 
+fn nullable_funcref() -> ValType {
+    ValType::Ref(RefType {
+        nullable: true,
+        heap: HeapType::Abstract(AbstractHeap::Func),
+    })
+}
+
 fn stk_of(ty: ValType) -> Result<Stk, Error> {
     match ty {
         ValType::I32 => Ok(Stk::I32),
         ValType::I64 => Ok(Stk::I64),
         ValType::F32 => Ok(Stk::F32),
         ValType::F64 => Ok(Stk::F64),
+        ValType::Ref(_) if ty == nullable_funcref() => Ok(Stk::FuncRef),
         _ => Err(Error::unsupported("non-integer value")),
     }
 }
@@ -233,6 +245,7 @@ fn ty_of(stk: Stk) -> Option<ValType> {
         Stk::I64 => Some(ValType::I64),
         Stk::F32 => Some(ValType::F32),
         Stk::F64 => Some(ValType::F64),
+        Stk::FuncRef => Some(nullable_funcref()),
         Stk::Unknown => None,
     }
 }
@@ -390,6 +403,8 @@ impl Checker<'_> {
                 self.ops.push(Op::GlobalSet(index));
                 Ok(false)
             }
+            0x25 => self.table_get(reader),
+            0x26 => self.table_set(reader),
             0x28..=0x3E => self.memory(reader, opcode),
             0x3F => {
                 let index = reader.u32()?;
@@ -560,6 +575,9 @@ impl Checker<'_> {
             0xC2 => self.cvt(Cvt::I64Extend8S),
             0xC3 => self.cvt(Cvt::I64Extend16S),
             0xC4 => self.cvt(Cvt::I64Extend32S),
+            0xD0 => self.ref_null(reader),
+            0xD1 => self.ref_is_null(),
+            0xD2 => self.ref_func(reader),
             0xFC => self.trunc_sat(reader),
             byte if unsupported_opcode(byte) => Err(Error::unsupported("instruction")),
             _ => Err(Error::malformed(offset, "opcode")),
@@ -841,6 +859,9 @@ impl Checker<'_> {
         self.pop_expect(ValType::I32)?;
         let left = self.pop_stk()?;
         let right = self.pop_stk()?;
+        if left == Stk::FuncRef || right == Stk::FuncRef {
+            return Err(Error::invalid("type mismatch"));
+        }
         let result = match (left, right) {
             (Stk::Unknown, other) | (other, Stk::Unknown) => other,
             (left, right) if left == right => left,
@@ -1129,8 +1150,8 @@ impl Checker<'_> {
     /// `0x06` is active on table 0 when every init expression is `ref.func`,
     /// and a non-zero table index is rejected. Prefix `0x07` is declarative
     /// `ref.func`. It is not copied. `table.init` and `elem.drop` reject it.
-    /// `ref.null` stays unsupported. An active element segment is dropped
-    /// after its instantiation copy.
+    /// An element-segment `ref.null` stays unsupported. An active element
+    /// segment is dropped after its instantiation copy.
     /// `data.drop` empties one segment and does not write memory. `table.grow`
     /// (`0x0F`) and any other immediate stay unsupported. A missing immediate,
     /// or a missing `table.size`, `table.init`, `elem.drop`, or `table.copy`
@@ -1202,6 +1223,73 @@ impl Checker<'_> {
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ValType::I32)?;
         self.ops.push(Op::TableCopy { dst, src });
+        Ok(false)
+    }
+
+    /// `table.get` of table 0. Pops an `i32` and pushes a nullable funcref.
+    ///
+    /// The index must be 0 and the module must declare the one funcref table.
+    /// A missing table is `"table index"`. A null slot pushes null at run time
+    /// and does not trap. The table is not grown.
+    fn table_get(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let index = reader.u32()?;
+        if index != 0 || self.tables != 1 {
+            return Err(Error::invalid("table index"));
+        }
+        self.pop_expect(ValType::I32)?;
+        self.push_val(nullable_funcref())?;
+        self.ops.push(Op::TableGet);
+        Ok(false)
+    }
+
+    /// `table.set` of table 0. Pops a funcref, then an `i32`.
+    ///
+    /// The index must be 0 and the module must declare the one funcref table.
+    /// An index outside the table traps at run time and does not write. The
+    /// table length does not change.
+    fn table_set(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let index = reader.u32()?;
+        if index != 0 || self.tables != 1 {
+            return Err(Error::invalid("table index"));
+        }
+        self.pop_expect(nullable_funcref())?;
+        self.pop_expect(ValType::I32)?;
+        self.ops.push(Op::TableSet);
+        Ok(false)
+    }
+
+    /// `ref.null` funcref. The heap type immediate must be `-16` (`0x70`).
+    ///
+    /// Any other heap type, including externref `-17` and a type index, is
+    /// `"reference type"`. A missing immediate is malformed. Pushes null.
+    fn ref_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let heap = reader.s33()?;
+        if heap != -16 {
+            return Err(Error::unsupported("reference type"));
+        }
+        self.push_val(nullable_funcref())?;
+        self.ops.push(Op::RefNull);
+        Ok(false)
+    }
+
+    /// `ref.is_null`. Pops one funcref and pushes `i32` 1 when it is null.
+    fn ref_is_null(&mut self) -> Result<bool, Error> {
+        self.pop_expect(nullable_funcref())?;
+        self.push_val(ValType::I32)?;
+        self.ops.push(Op::RefIsNull);
+        Ok(false)
+    }
+
+    /// `ref.func`. The index must be inside the function section.
+    ///
+    /// The result is a nullable funcref. This is a function-body instruction.
+    fn ref_func(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let index = reader.u32()?;
+        if to_index(index)? >= self.funcs.len() {
+            return Err(Error::invalid("function index"));
+        }
+        self.push_val(nullable_funcref())?;
+        self.ops.push(Op::RefFunc(index));
         Ok(false)
     }
 
@@ -1400,9 +1488,7 @@ fn unsupported_opcode(opcode: u8) -> bool {
         0x08 | 0x0A
             | 0x14..=0x15
             | 0x1F
-            | 0x25
-            | 0x26
-            | 0xD0..=0xD6
+            | 0xD3..=0xD6
             | 0xFB
             | 0xFD
     )

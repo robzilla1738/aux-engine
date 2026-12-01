@@ -1832,9 +1832,7 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
     ));
     assert!(matches!(
         Module::parse(&module_bytes(&[section(12, &[0])?])),
-        Err(Error::Unsupported {
-            detail: "data count section"
-        })
+        Ok(_)
     ));
     assert!(matches!(
         Module::parse(&module_bytes(&[section(13, &[0])?])),
@@ -1987,8 +1985,87 @@ fn start_function_runs_after_initialization() -> Result<(), Error> {
 
     assert!(matches!(
         Module::parse(&module_bytes(&[section(12, &[0])?])),
+        Ok(_)
+    ));
+    assert!(matches!(
+        Module::parse(&module_bytes(&[section(13, &[0])?])),
         Err(Error::Unsupported {
-            detail: "data count section"
+            detail: "tag section"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn data_count_matches_data_segments() -> Result<(), Error> {
+    // Prefix 0x00, i32.const 0, one byte 0x11, one memory page.
+    let segment: &[u8] = &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0x11];
+    let bytes = module_bytes(&[
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("mem", 2, 0)])?,
+        section(12, &[1])?,
+        section(11, segment)?,
+    ]);
+    let instance = instantiate(&bytes)?;
+    assert_eq!(instance.memory("mem")?[0], 0x11);
+
+    let count_zero = module_bytes(&[
+        section(5, &[1, 0x00, 1])?,
+        section(12, &[0])?,
+        section(11, segment)?,
+    ]);
+    assert!(matches!(
+        Module::parse(&count_zero),
+        Err(Error::Invalid {
+            detail: "data count"
+        })
+    ));
+
+    let no_data = module_bytes(&[section(12, &[1])?]);
+    assert!(matches!(
+        Module::parse(&no_data),
+        Err(Error::Invalid {
+            detail: "data count"
+        })
+    ));
+
+    let count_two = module_bytes(&[
+        section(5, &[1, 0x00, 1])?,
+        section(12, &[2])?,
+        section(11, segment)?,
+    ]);
+    assert!(matches!(
+        Module::parse(&count_two),
+        Err(Error::Invalid {
+            detail: "data count"
+        })
+    ));
+
+    let omitted = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, segment)?]);
+    assert!(Module::parse(&omitted).is_ok());
+
+    // No section 12. memory.init still copies the passive byte.
+    let init: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x08, 0x00, 0x00, 0x0B,
+    ];
+    let passive = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("init", 0, 0), ("mem", 2, 0)])?,
+        code(&[init])?,
+        section(11, &[1, 0x01, 1, 0x11])?,
+    ]);
+    let mut instance = instantiate(&passive)?;
+    assert_eq!(instance.memory("mem")?[0], 0);
+    assert_eq!(instance.invoke("init", &[])?, Vec::<Value>::new());
+    assert_eq!(instance.memory("mem")?[0], 0x11);
+
+    assert!(matches!(
+        Module::parse(&module_bytes(&[section(12, &[0, 0])?])),
+        Err(Error::Malformed {
+            detail: "trailing bytes",
+            ..
         })
     ));
     assert!(matches!(

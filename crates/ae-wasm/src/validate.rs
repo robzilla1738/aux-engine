@@ -136,8 +136,10 @@ pub(crate) fn compile(
 
 /// `memory.init` and `data.drop` data indices refer to segments in the data section.
 ///
-/// That section follows code, and the data count section stays unsupported,
-/// so the check runs after both sections have been decoded.
+/// The data count section is optional. A present count must equal the number
+/// of data segments. The tag section stays unsupported. This check runs after
+/// both sections have been decoded and uses the segment vector, not the
+/// declared count.
 pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<(), Error> {
     for func in funcs {
         let FuncKind::Defined(body) = &func.kind else {

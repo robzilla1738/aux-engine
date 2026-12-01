@@ -53,7 +53,9 @@
 //! prefix `0x00` initialize memory 0 at instantiation and are then dropped.
 //! Passive segments with prefix `0x01` stay until `memory.init` copies them or
 //! `data.drop` empties them. Prefix `0x02` is active on memory 0, and a
-//! non-zero memory index is rejected. Data count and tag stay unsupported.
+//! non-zero memory index is rejected. The data count section is optional. A
+//! present count must equal the number of data segments. The tag section
+//! stays unsupported.
 //! Non-saturating truncations trap when the value is NaN, infinite, or out of
 //! range.
 //! Saturating truncations do not trap.

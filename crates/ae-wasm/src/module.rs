@@ -13,7 +13,8 @@
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and
 //! no results. Prefix `0x02` is active on memory 0, and a non-zero memory
-//! index is rejected. Data count and tag stay unsupported.
+//! index is rejected. The data count section is optional. A present count
+//! must equal the number of data segments. The tag section stays unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -34,6 +35,8 @@ pub struct Module {
     pub(crate) globals: Vec<Global>,
     pub(crate) elements: Vec<ElemSegment>,
     pub(crate) data: Vec<DataSegment>,
+    /// Segment count from section 12, or absent when that section is omitted.
+    pub(crate) data_count: Option<u32>,
     pub(crate) exports: Vec<Export>,
     pub(crate) imports: Vec<Import>,
     /// Runs once after active elements and active data, or absent.
@@ -215,6 +218,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
         globals: Vec::new(),
         elements: Vec::new(),
         data: Vec::new(),
+        data_count: None,
         exports: Vec::new(),
         imports: Vec::new(),
         start: None,
@@ -252,7 +256,8 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
             9 => parse_elements(&mut body, &mut module)?,
             10 => parse_code(&mut body, &mut module)?,
             11 => parse_data(&mut body, &mut module)?,
-            12 | 13 => return Err(unsupported_section(id)),
+            12 => parse_data_count(&mut body, &mut module)?,
+            13 => return Err(Error::unsupported("tag section")),
             _ => return Err(Error::malformed(offset, "section id")),
         }
         body.expect_empty()?;
@@ -265,6 +270,13 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     {
         return Err(Error::invalid("function body count"));
     }
+    // Section 12 is optional. Compare only a present count, after data is decoded.
+    // No data section leaves `data` empty, so a declared 0 matches and 1 does not.
+    if let Some(declared) = module.data_count {
+        if to_index(declared)? != module.data.len() {
+            return Err(Error::invalid("data count"));
+        }
+    }
     // Code precedes the data section, so `memory.init` indices are checked here.
     // `table.init` element indices are checked after the element section is decoded.
     check_data_indices(&module.funcs, module.data.len())?;
@@ -272,13 +284,13 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     Ok(module)
 }
 
-fn unsupported_section(id: u8) -> Error {
-    let detail = match id {
-        12 => "data count section",
-        13 => "tag section",
-        _ => "section",
-    };
-    Error::unsupported(detail)
+/// Spec: WebAssembly 3.0 §5.5.15. The payload is one `u32`, the number of
+/// data segments.
+///
+/// The section is optional. Bytes after that integer are left for `expect_empty`.
+fn parse_data_count(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    module.data_count = Some(reader.u32()?);
+    Ok(())
 }
 
 /// Spec: WebAssembly 3.0 §5.5.11. The payload is one function index.

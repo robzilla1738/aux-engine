@@ -338,20 +338,21 @@ pub(crate) struct AbsStatic {
 /// Solves an absolutely positioned non-replaced box.
 ///
 /// `static_pos` fills an axis whose insets are both `auto` when that axis size
-/// is definite. An auto inline size shrink-to-fits from `inline_content`
-/// (CSS 2.2 §10.3.7), and an auto block size shrink-to-fits from
-/// `block_content` (CSS 2.2 §10.6.4). `block_content` is the max-content
+/// is definite. Auto margins on that axis become `0`; a specified margin stays
+/// (CSS 2.2 §10.3.7 and §10.6.4). An auto inline size shrink-to-fits from
+/// `inline_content` (CSS 2.2 §10.3.7), and an auto block size shrink-to-fits
+/// from `block_content` (CSS 2.2 §10.6.4). `block_content` is the max-content
 /// block size, or `None` for a box kind with no block intrinsic; that kind
 /// stays unsupported rather than sized at `0`. A missing static position
 /// does not place at `0`. After the tentative size, a definite `min-*` /
 /// `max-*` constrains it (CSS 2.2 §10.4 and §10.7). `min` wins when it is
-/// greater than `max`.
+/// greater than `max`. The stored margin `0` is not solved again as an
+/// equal-margin split.
 ///
 /// # Errors
 /// Returns [`LayoutError::Unsupported`] for a missing static position, an
-/// auto block size with no block intrinsic that is not a stretch, an auto
-/// margin on a definite-size static-position axis, or a percentage size or
-/// limit that has no basis.
+/// auto block size with no block intrinsic that is not a stretch, or a
+/// percentage size or limit that has no basis.
 pub(crate) fn solve_absolute(
     style: &UsedStyle,
     cb: AbsContaining,
@@ -378,11 +379,6 @@ pub(crate) fn solve_absolute(
             size: &style.width,
             margin_start: &style.margin.left,
             margin_end: &style.margin.right,
-            static_margin: if static_ltr {
-                &style.margin.left
-            } else {
-                &style.margin.right
-            },
             min: &style.min_width,
             max: &style.max_width,
             names: AbsNames {
@@ -391,11 +387,6 @@ pub(crate) fn solve_absolute(
                 size: "width",
                 margin_start: "margin-left",
                 margin_end: "margin-right",
-                static_margin: if static_ltr {
-                    "margin-left"
-                } else {
-                    "margin-right"
-                },
                 min: "min-width",
                 max: "max-width",
             },
@@ -417,7 +408,6 @@ pub(crate) fn solve_absolute(
             size: &style.height,
             margin_start: &style.margin.top,
             margin_end: &style.margin.bottom,
-            static_margin: &style.margin.top,
             min: &style.min_height,
             max: &style.max_height,
             names: AbsNames {
@@ -426,7 +416,6 @@ pub(crate) fn solve_absolute(
                 size: "height",
                 margin_start: "margin-top",
                 margin_end: "margin-bottom",
-                static_margin: "margin-top",
                 min: "min-height",
                 max: "max-height",
             },
@@ -457,7 +446,6 @@ struct AbsNames {
     size: &'static str,
     margin_start: &'static str,
     margin_end: &'static str,
-    static_margin: &'static str,
     min: &'static str,
     max: &'static str,
 }
@@ -468,7 +456,6 @@ struct AbsAxisSpec<'a> {
     size: &'a Specified,
     margin_start: &'a Specified,
     margin_end: &'a Specified,
-    static_margin: &'a Specified,
     min: &'a Specified,
     max: &'a Specified,
     names: AbsNames,
@@ -509,12 +496,6 @@ fn solve_abs_axis(style: &UsedStyle, spec: &AbsAxisSpec<'_>) -> Result<(f64, f64
         spec.margin_basis,
         spec.names.margin_end,
     )?;
-    let static_margin = definite_px(
-        spec.static_margin,
-        style,
-        spec.margin_basis,
-        spec.names.static_margin,
-    )?;
     fill_static_inset(
         &mut start,
         &mut end,
@@ -522,9 +503,9 @@ fn solve_abs_axis(style: &UsedStyle, spec: &AbsAxisSpec<'_>) -> Result<(f64, f64
         StaticInset {
             value: spec.static_inset,
             prefer_start: spec.static_start,
-            margin: static_margin,
+            margin_start: &mut margin_start,
+            margin_end: &mut margin_end,
             auto_size: spec.names.size,
-            margin_name: spec.names.static_margin,
         },
         spec.shrink.is_some(),
     )?;
@@ -572,29 +553,37 @@ fn solve_abs_axis(style: &UsedStyle, spec: &AbsAxisSpec<'_>) -> Result<(f64, f64
     constrain_solved_axis(&axis, border, content, min, max)
 }
 
-#[derive(Clone, Copy)]
-struct StaticInset {
+struct StaticInset<'a> {
     value: Option<f64>,
     prefer_start: bool,
-    margin: Option<f64>,
+    margin_start: &'a mut Option<f64>,
+    margin_end: &'a mut Option<f64>,
     auto_size: &'static str,
-    margin_name: &'static str,
 }
 
 /// Uses a recorded static inset when both ends are `auto` and the size is definite.
 ///
-/// An auto size with a shrink-to-fit intrinsic is left for shrink-to-fit.
-/// An auto block size with no block intrinsic stays unsupported. An auto
-/// margin on a definite-size static-position axis stays unsupported.
-/// Specified insets are left alone.
+/// Spec: CSS 2.2 §10.3.7 and §10.6.4. An auto size with a shrink-to-fit
+/// intrinsic is left for shrink-to-fit. An auto block size with no block
+/// intrinsic stays unsupported. Auto margins become `0` and that used value is
+/// stored; a specified margin stays. A later min or max re-solve must not
+/// split those zeros while one inset is still the unknown. A missing static
+/// position is not filled. Specified insets are left alone.
 fn fill_static_inset(
     start: &mut Option<f64>,
     end: &mut Option<f64>,
     size: Option<f64>,
-    fill: StaticInset,
+    fill: StaticInset<'_>,
     defer_auto_size: bool,
 ) -> Result<(), LayoutError> {
-    let Some(inset) = fill.value else {
+    let StaticInset {
+        value,
+        prefer_start,
+        margin_start,
+        margin_end,
+        auto_size,
+    } = fill;
+    let Some(inset) = value else {
         return Ok(());
     };
     if start.is_some() || end.is_some() {
@@ -604,12 +593,15 @@ fn fill_static_inset(
         return Ok(());
     }
     if size.is_none() {
-        return Err(LayoutError::unsupported(fill.auto_size, "auto"));
+        return Err(LayoutError::unsupported(auto_size, "auto"));
     }
-    if fill.margin.is_none() {
-        return Err(LayoutError::unsupported(fill.margin_name, "auto"));
+    if margin_start.is_none() {
+        *margin_start = Some(0.0);
     }
-    if fill.prefer_start {
+    if margin_end.is_none() {
+        *margin_end = Some(0.0);
+    }
+    if prefer_start {
         *start = Some(inset);
     } else {
         *end = Some(inset);
@@ -777,9 +769,11 @@ enum AxisBound {
 /// Re-solves one axis after the tentative used content size is known.
 ///
 /// Spec: CSS 2.2 §10.4 and §10.7. Start, end, and margins stay as they were
-/// after the static-position fill, so auto margins remain `None`. Max is
-/// applied first. Min then replaces that result, and wins when it is greater
-/// than max.
+/// after the static-position fill. A definite-size static position has already
+/// stored auto margins as `0` (CSS 2.2 §10.3.7 and §10.6.4), so min and max do
+/// not split them while one inset is still unknown. An over-constrained axis
+/// leaves auto margins as `None` and solves them again. Max is applied first.
+/// Min then replaces that result, and wins when it is greater than max.
 fn constrain_solved_axis(
     axis: &AbsAxis,
     mut border: f64,

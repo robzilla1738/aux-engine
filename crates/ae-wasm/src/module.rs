@@ -6,8 +6,10 @@
 //! data segments (prefix `0x00`, §5.5.14), and passive data segments (prefix
 //! `0x01`) are decoded. Passive element prefix `0x01` is stored and copied
 //! only by `table.init`. An active element segment is dropped after its
-//! instantiation copy. Start, data count, and tag sections are recognized and
-//! rejected. Memory-indexed data segments (prefix `0x02`) are not executed.
+//! instantiation copy. The start section (§5.5.11) is one function index. That
+//! function runs once after element and data initialization, and its type has
+//! no parameters and no results. Data count and tag sections are recognized
+//! and rejected. Memory-indexed data segments (prefix `0x02`) are not executed.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -30,6 +32,8 @@ pub struct Module {
     pub(crate) data: Vec<DataSegment>,
     pub(crate) exports: Vec<Export>,
     pub(crate) imports: Vec<Import>,
+    /// Runs once after active elements and active data, or absent.
+    pub(crate) start: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -209,6 +213,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
         data: Vec::new(),
         exports: Vec::new(),
         imports: Vec::new(),
+        start: None,
     };
     let mut cursor = 0usize;
 
@@ -239,10 +244,11 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
             5 => parse_memories(&mut body, &mut module)?,
             6 => parse_globals(&mut body, &mut module)?,
             7 => parse_exports(&mut body, &mut module)?,
+            8 => parse_start(&mut body, &mut module)?,
             9 => parse_elements(&mut body, &mut module)?,
             10 => parse_code(&mut body, &mut module)?,
             11 => parse_data(&mut body, &mut module)?,
-            8 | 12 | 13 => return Err(unsupported_section(id)),
+            12 | 13 => return Err(unsupported_section(id)),
             _ => return Err(Error::malformed(offset, "section id")),
         }
         body.expect_empty()?;
@@ -264,12 +270,25 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
 
 fn unsupported_section(id: u8) -> Error {
     let detail = match id {
-        8 => "start section",
         12 => "data count section",
         13 => "tag section",
         _ => "section",
     };
     Error::unsupported(detail)
+}
+
+/// Spec: WebAssembly 3.0 §5.5.11. The payload is one function index.
+///
+/// The index must name a function whose type has no parameters and no results.
+/// Bytes after that index are left for `expect_empty`.
+fn parse_start(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let index = reader.u32()?;
+    let func = module.func_type(index)?;
+    if !func.params.is_empty() || !func.results.is_empty() {
+        return Err(Error::invalid("start function"));
+    }
+    module.start = Some(index);
+    Ok(())
 }
 
 fn parse_types(reader: &mut Reader<'_>, types: &mut Vec<DefType>) -> Result<(), Error> {

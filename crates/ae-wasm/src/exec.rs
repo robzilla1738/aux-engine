@@ -26,7 +26,9 @@
 //! at either end writes nothing and succeeds. `n == 0` past either end traps
 //! with `OutOfBoundsTable` and writes nothing. Passive element prefix `0x01`
 //! is stored and copied only by `table.init`. An active segment is dropped
-//! after its instantiation copy. `elem.drop` empties one segment and does not
+//! after its instantiation copy. The start function runs once after element
+//! and data initialization. A trap during that call fails instantiation.
+//! `elem.drop` empties one segment and does not
 //! write the table. A later `table.init` of a non-zero length traps and the
 //! slots already written stay. Dropping a segment that is already empty
 //! succeeds. `table.copy` copies slots inside that one table, including an
@@ -155,10 +157,13 @@ pub struct Instance {
 impl Instance {
     /// Link `imports` in section order and evaluate global initializers.
     ///
+    /// Active elements and active data are applied first. The start function,
+    /// when present, then runs once. Spec: WebAssembly 3.0 §4.7.
+    ///
     /// # Errors
     /// The import vector does not match the module, a memory or table cannot
-    /// be reserved, an active element does not fit in the table, or an active
-    /// data segment does not fit in memory.
+    /// be reserved, an active element does not fit in the table, an active
+    /// data segment does not fit in memory, or the start function traps.
     pub fn instantiate(module: &Module, imports: Vec<ImportValue>) -> Result<Self, Error> {
         if imports.len() != module.imports.len() {
             return Err(Error::link("import count"));
@@ -255,13 +260,17 @@ impl Instance {
         let mut owned = module.clone();
         let table = init_table(&mut owned, &globals)?;
         init_data(&mut owned, &globals, &mut memories)?;
-        Ok(Self {
+        let mut instance = Self {
             module: owned,
             memories,
             globals,
             hosts,
             table,
-        })
+        };
+        if let Some(index) = instance.module.start {
+            instance.call(index, Vec::new())?;
+        }
+        Ok(instance)
     }
 
     /// Call an exported function.

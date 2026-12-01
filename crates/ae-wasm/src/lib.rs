@@ -64,6 +64,8 @@
 //! one segment and does not write the table.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
 //! An active element segment is dropped after its instantiation copy.
+//! The start function runs once after element and data initialization.
+//! A trap during that call fails instantiation.
 //! `table.get`, `table.set`, `ref.null`, `table.grow`, `call_ref`,
 //! `return_call_ref`, and a second table do not.
 //! Spec: SPEC.md §15.

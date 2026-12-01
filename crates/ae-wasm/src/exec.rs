@@ -5,7 +5,9 @@
 //! Signed integer division of `MIN` by -1 traps; the corresponding remainder
 //! is 0. Floating-point division by zero yields an IEEE infinity and does not
 //! trap. `sqrt` of a negative number is a NaN and does not trap. Addresses
-//! wrap modulo 2^32 and then the access must fall inside the memory. f32 and
+//! wrap modulo 2^32 and then the access must fall inside the memory.
+//! `call_indirect` indexes one funcref table and traps when the slot is
+//! missing, empty, or a different numeric type. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
 //! canonicalize NaN. Non-trapping conversions and reinterpret are implemented.
 //! Reinterpret copies bits and does not canonicalize a NaN. Non-saturating
@@ -16,9 +18,11 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::error::{Error, Trap};
-use crate::module::{ExportKind, FuncKind, GlobalInit, ImportKind, Module, to_index};
+use crate::module::{
+    ElemOffset, ExportKind, FuncKind, GlobalInit, ImportKind, Module, Table, to_index,
+};
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
-use crate::types::{FuncType, MAX_I32_PAGES, MemType, ValType};
+use crate::types::{Composite, FuncType, MAX_I32_PAGES, MemType, ValType};
 use crate::validate::{Body, LocalGroup};
 
 const PAGE: u64 = 65_536;
@@ -114,13 +118,16 @@ pub struct Instance {
     memories: Vec<LinearMemory>,
     globals: Vec<Value>,
     hosts: Vec<Option<HostFn>>,
+    /// Funcref slots for the one table. `None` is an uninitialized element.
+    table: Vec<Option<u32>>,
 }
 
 impl Instance {
     /// Link `imports` in section order and evaluate global initializers.
     ///
     /// # Errors
-    /// The import vector does not match the module, or a memory cannot be reserved.
+    /// The import vector does not match the module, a memory or table cannot
+    /// be reserved, or an active element does not fit in the table.
     pub fn instantiate(module: &Module, imports: Vec<ImportValue>) -> Result<Self, Error> {
         if imports.len() != module.imports.len() {
             return Err(Error::link("import count"));
@@ -214,11 +221,13 @@ impl Instance {
             *slot = value;
         }
 
+        let table = init_table(module, &globals)?;
         Ok(Self {
             module: module.clone(),
             memories,
             globals,
             hosts,
+            table,
         })
     }
 
@@ -276,6 +285,29 @@ impl Instance {
     fn signature(&self, index: usize) -> Result<FuncType, Error> {
         let index = u32::try_from(index).map_err(|_| Error::broken("function"))?;
         self.module.func_type(index).cloned()
+    }
+
+    fn func_type_at(&self, index: u32) -> Result<FuncType, Error> {
+        match self
+            .module
+            .types
+            .get(to_index(index)?)
+            .map(|ty| &ty.composite)
+        {
+            Some(Composite::Func(func)) => Ok(func.clone()),
+            _ => Err(Error::broken("call_indirect")),
+        }
+    }
+
+    fn table_func(&self, index: u32) -> Result<u32, Error> {
+        let Ok(index) = usize::try_from(index) else {
+            return Err(Trap::OutOfBoundsTable.into());
+        };
+        match self.table.get(index) {
+            None => Err(Trap::OutOfBoundsTable.into()),
+            Some(None) => Err(Trap::UninitializedElement.into()),
+            Some(Some(func)) => Ok(*func),
+        }
     }
 
     /// Wasm frames live on `activations`, not the Rust call stack, so a deep
@@ -502,6 +534,24 @@ impl Instance {
                 }
                 return Ok(Flow::Call(index, args));
             }
+            Op::CallIndirect { type_index } => {
+                let index = pop_i32(stack)?;
+                let expected = self.func_type_at(type_index)?;
+                let args = pop_args(stack, expected.params.len())?;
+                if args
+                    .iter()
+                    .zip(&expected.params)
+                    .any(|(value, ty)| !fits(*value, *ty))
+                {
+                    return Err(Error::broken("call"));
+                }
+                let func = self.table_func(index)?;
+                let actual = self.signature(to_index(func)?)?;
+                if actual.params != expected.params || actual.results != expected.results {
+                    return Err(Trap::IndirectCallTypeMismatch.into());
+                }
+                return Ok(Flow::Call(func, args));
+            }
             Op::Drop => {
                 pop(stack)?;
             }
@@ -693,6 +743,59 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
         ValType::F32 => Ok(Value::F32(0)),
         ValType::F64 => Ok(Value::F64(0)),
         _ => Err(Error::broken("value type")),
+    }
+}
+
+fn init_table(module: &Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Error> {
+    let Some(declared) = module.tables.first().copied() else {
+        if module.elements.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(Error::invalid("element table"));
+    };
+    check_table_limits(declared)?;
+    let len = usize::try_from(declared.minimum).map_err(|_| Error::resource("table"))?;
+    let mut table = Vec::new();
+    table
+        .try_reserve(len)
+        .map_err(|_| Error::resource("table"))?;
+    table.resize(len, None);
+    for segment in &module.elements {
+        let offset = elem_offset(globals, segment.offset)?;
+        let count = u64::try_from(segment.funcs.len()).map_err(|_| Error::resource("elements"))?;
+        let end = u64::from(offset)
+            .checked_add(count)
+            .ok_or(Error::Trap(Trap::OutOfBoundsTable))?;
+        let table_len = u64::try_from(table.len()).map_err(|_| Error::resource("table"))?;
+        // A zero-length segment may end exactly at the table length.
+        if end > table_len {
+            return Err(Error::Trap(Trap::OutOfBoundsTable));
+        }
+        let start = usize::try_from(offset).map_err(|_| Error::Trap(Trap::OutOfBoundsTable))?;
+        for (delta, func) in segment.funcs.iter().enumerate() {
+            let slot = start.checked_add(delta).ok_or(Error::broken("table"))?;
+            let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
+            *entry = Some(*func);
+        }
+    }
+    Ok(table)
+}
+
+fn check_table_limits(table: Table) -> Result<(), Error> {
+    if table.maximum.is_some_and(|max| table.minimum > max) {
+        Err(Error::broken("table limits"))
+    } else {
+        Ok(())
+    }
+}
+
+fn elem_offset(globals: &[Value], offset: ElemOffset) -> Result<u32, Error> {
+    match offset {
+        ElemOffset::I32(bits) => Ok(bits),
+        ElemOffset::Global(index) => match globals.get(to_index(index)?) {
+            Some(Value::I32(bits)) => Ok(*bits),
+            _ => Err(Error::broken("element offset")),
+        },
     }
 }
 

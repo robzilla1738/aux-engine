@@ -6,7 +6,8 @@
 //! to a block, if, or function carries the results. f32 and f64 are numeric
 //! types. Non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, and saturating truncations are checked here.
-//! References and vectors are unsupported.
+//! `call_indirect` targets the one funcref table. References, vectors,
+//! `table.get`, `table.set`, `ref.null`, and `call_ref` are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -58,6 +59,7 @@ struct Checker<'a> {
     types: &'a [DefType],
     funcs: &'a [Func],
     memories: usize,
+    tables: usize,
     globals: &'a [Global],
     params: Vec<ValType>,
     groups: Vec<LocalGroup>,
@@ -71,6 +73,7 @@ pub(crate) fn compile(
     types: &[DefType],
     funcs: &[Func],
     memories: usize,
+    tables: usize,
     globals: &[Global],
     type_index: u32,
     reader: &mut Reader<'_>,
@@ -83,6 +86,7 @@ pub(crate) fn compile(
         types,
         funcs,
         memories,
+        tables,
         globals,
         params: func.params.clone(),
         groups: Vec::new(),
@@ -233,6 +237,12 @@ impl Checker<'_> {
             0x10 => {
                 let index = reader.u32()?;
                 self.call(index)?;
+                Ok(false)
+            }
+            0x11 => {
+                let type_index = reader.u32()?;
+                let table_index = reader.u32()?;
+                self.call_indirect(type_index, table_index)?;
                 Ok(false)
             }
             0x1A => {
@@ -657,6 +667,28 @@ impl Checker<'_> {
         self.pop_types(&params)?;
         self.push_types(&results)?;
         self.ops.push(Op::Call(index));
+        Ok(())
+    }
+
+    fn call_indirect(&mut self, type_index: u32, table_index: u32) -> Result<(), Error> {
+        if table_index != 0 || self.tables != 1 {
+            return Err(Error::invalid("table index"));
+        }
+        let sig = func_type(self.types, type_index)?;
+        if sig
+            .params
+            .iter()
+            .chain(sig.results.iter())
+            .any(|ty| !ty.is_num())
+        {
+            return Err(Error::unsupported("non-integer function"));
+        }
+        let params = sig.params.clone();
+        let results = sig.results.clone();
+        self.pop_expect(ValType::I32)?;
+        self.pop_types(&params)?;
+        self.push_types(&results)?;
+        self.ops.push(Op::CallIndirect { type_index });
         Ok(())
     }
 
@@ -1085,7 +1117,7 @@ fn unsupported_opcode(opcode: u8) -> bool {
     matches!(
         opcode,
         0x08 | 0x0A
-            | 0x11..=0x15
+            | 0x12..=0x15
             | 0x1F
             | 0x25
             | 0x26

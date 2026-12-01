@@ -4,8 +4,8 @@
 //! and i64 numeric instructions and f32/f64 constants, arithmetic, comparisons,
 //! unary operators, min, max, copysign, non-trapping conversions, reinterpret,
 //! non-saturating truncating float-to-int conversions, and saturating
-//! truncations, plus structured control, calls, and integer and f32/f64
-//! linear memory.
+//! truncations, plus structured control, calls, `call_indirect` through one
+//! funcref table, and integer and f32/f64 linear memory.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -236,6 +236,10 @@ pub(crate) enum Op {
     },
     Return,
     Call(u32),
+    /// `call_indirect` of `type_index`. The table index is 0.
+    CallIndirect {
+        type_index: u32,
+    },
     Drop,
     Select,
     LocalGet(u32),

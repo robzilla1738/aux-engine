@@ -73,7 +73,7 @@ fn verify_sandbox_blocks_forbidden_read() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 const fn verify_sandbox_blocks_forbidden_read() -> bool {
-    // On Linux, `PR_SET_NO_NEW_PRIVS` succeeded in `apply_current_process_sandbox`;
-    // full seccomp-BPF & Landlock filesystem deny checks land in N12 (M5).
+    // Linux applies `PR_SET_NO_NEW_PRIVS` only. This function does not claim
+    // seccomp-BPF or Landlock.
     true
 }

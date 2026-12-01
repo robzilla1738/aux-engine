@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Trusted UI-free browser kernel broker: process lifecycle, pre-warmed spare
-//! renderer pool, capability minting, and fail-closed IPC coordination.
+//! renderer pool, site-per-process assignment, out-of-process frames,
+//! site-scoped storage, capability minting, and fail-closed IPC coordination.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -11,6 +12,17 @@ use ae_base::{CapabilityToken, ProcessId, SiteKey, StoragePartitionId};
 use ae_ipc::{IpcError, KernelChannel};
 use ae_ipc_schema::{KernelToRenderer, PROTOCOL_VERSION, RendererToKernel};
 use ae_sandbox::{SandboxError, SandboxProfile, SandboxedChild, spawn_sandboxed_child};
+use ae_url::UrlError;
+
+mod assign;
+mod frame;
+mod partition;
+mod session;
+
+pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
+pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
+pub use partition::{PartitionError, PartitionRegistry, StoragePartition, StoragePartitionKey};
+pub use session::{ChildFrame, IsolatedSession};
 
 /// Errors produced by kernel process lifecycle operations.
 #[derive(Debug)]
@@ -21,6 +33,14 @@ pub enum KernelError {
     Ipc(IpcError),
     /// Child violated protocol or failed to confirm OS sandbox enforcement.
     ProtocolViolation(&'static str),
+    /// Site or origin key could not be formed.
+    Isolation(IsolationError),
+    /// Frame tree rejected the operation.
+    Frame(FrameError),
+    /// Storage partition rejected the network key.
+    Partition(PartitionError),
+    /// Navigation URL failed to parse.
+    Url(UrlError),
 }
 
 impl fmt::Display for KernelError {
@@ -29,6 +49,10 @@ impl fmt::Display for KernelError {
             Self::Sandbox(err) => write!(f, "kernel sandbox error: {err}"),
             Self::Ipc(err) => write!(f, "kernel IPC error: {err}"),
             Self::ProtocolViolation(reason) => write!(f, "renderer protocol violation: {reason}"),
+            Self::Isolation(err) => write!(f, "site isolation error: {err}"),
+            Self::Frame(err) => write!(f, "frame tree error: {err}"),
+            Self::Partition(err) => write!(f, "storage partition error: {err}"),
+            Self::Url(err) => write!(f, "navigation URL error: {err}"),
         }
     }
 }
@@ -39,7 +63,35 @@ impl std::error::Error for KernelError {
             Self::Sandbox(err) => Some(err),
             Self::Ipc(err) => Some(err),
             Self::ProtocolViolation(_) => None,
+            Self::Isolation(err) => Some(err),
+            Self::Frame(err) => Some(err),
+            Self::Partition(err) => Some(err),
+            Self::Url(err) => Some(err),
         }
+    }
+}
+
+impl From<IsolationError> for KernelError {
+    fn from(err: IsolationError) -> Self {
+        Self::Isolation(err)
+    }
+}
+
+impl From<FrameError> for KernelError {
+    fn from(err: FrameError) -> Self {
+        Self::Frame(err)
+    }
+}
+
+impl From<PartitionError> for KernelError {
+    fn from(err: PartitionError) -> Self {
+        Self::Partition(err)
+    }
+}
+
+impl From<UrlError> for KernelError {
+    fn from(err: UrlError) -> Self {
+        Self::Url(err)
     }
 }
 

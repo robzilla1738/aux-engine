@@ -55,3 +55,72 @@ fn kernel_launches_sandboxed_renderer_via_spare_pool() -> Result<(), Box<dyn std
     );
     Ok(())
 }
+
+#[test]
+fn cross_site_frame_gets_its_own_process_and_coordinates() -> Result<(), Box<dyn std::error::Error>>
+{
+    let renderer_bin = locate_renderer_binary()?;
+    let mut session = ae_kernel::IsolatedSession::new(
+        renderer_bin,
+        StoragePartitionId::new(1),
+        "https://a.example.com/",
+        ae_kernel::IsolationMode::Site,
+    )?;
+    let root = session.root_process()?;
+    let same_site =
+        session.process_for_url("https://b.example.com/app", ae_kernel::IsolationMode::Site)?;
+    assert_eq!(same_site, root);
+
+    let cross = session.open_child(
+        session.root_frame(),
+        "https://other.test/widget",
+        ae_kernel::IsolationMode::Site,
+        ae_kernel::FrameBox::new(10.0, 20.0, 100.0, 50.0)?,
+    )?;
+    assert_ne!(cross.process_id, root);
+    let same_child = session.open_child(
+        session.root_frame(),
+        "https://b.example.com/embed",
+        ae_kernel::IsolationMode::Site,
+        ae_kernel::FrameBox::new(200.0, 20.0, 40.0, 40.0)?,
+    )?;
+    assert_eq!(same_child.process_id, root);
+
+    let origin_left = session.process_for_url(
+        "https://a.example.com/isolated",
+        ae_kernel::IsolationMode::Origin,
+    )?;
+    let origin_right = session.process_for_url(
+        "https://b.example.com/isolated",
+        ae_kernel::IsolationMode::Origin,
+    )?;
+    assert_ne!(origin_left, origin_right);
+    assert_ne!(origin_left, root);
+    assert_ne!(origin_right, root);
+    assert_eq!(
+        session.process_for_url(
+            "https://a.example.com/again",
+            ae_kernel::IsolationMode::Origin,
+        )?,
+        origin_left
+    );
+
+    let hit = session.hit_test(15.0, 25.0)?;
+    assert_eq!(hit.process_id, cross.process_id);
+    assert_eq!(hit.viewport_x.to_bits(), 5.0_f32.to_bits());
+    assert_eq!(hit.viewport_y.to_bits(), 5.0_f32.to_bits());
+    assert_eq!(hit.content_x.to_bits(), 5.0_f32.to_bits());
+    assert_eq!(hit.content_y.to_bits(), 5.0_f32.to_bits());
+    assert_eq!(session.hit_test(0.0, 0.0)?.process_id, root);
+    let viewport = session.viewport_from_root(cross.frame_id, 15.0, 25.0)?;
+    assert_eq!(viewport.x.to_bits(), 5.0_f32.to_bits());
+    assert_eq!(viewport.y.to_bits(), 5.0_f32.to_bits());
+    let scrolled = session.scroll_frame_at(15.0, 25.0, 4.0, 0.0)?;
+    assert_eq!(scrolled.process_id, cross.process_id);
+    assert_eq!(scrolled.viewport_x.to_bits(), 5.0_f32.to_bits());
+    assert_eq!(scrolled.content_x.to_bits(), 9.0_f32.to_bits());
+    let focused = session.focus_next()?;
+    assert_eq!(focused.process_id, cross.process_id);
+    session.shutdown()?;
+    Ok(())
+}

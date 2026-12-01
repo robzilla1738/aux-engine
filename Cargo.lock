@@ -42,6 +42,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-extensions"
+version = "0.1.0"
+dependencies = [
+ "ae-gc",
+ "ae-js-vm",
+]
+
+[[package]]
 name = "ae-gc"
 version = "0.1.0"
 dependencies = [
@@ -114,7 +122,9 @@ dependencies = [
  "ae-base",
  "ae-ipc",
  "ae-ipc-schema",
+ "ae-net",
  "ae-sandbox",
+ "ae-url",
 ]
 
 [[package]]

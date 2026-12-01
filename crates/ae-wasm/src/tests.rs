@@ -5890,7 +5890,9 @@ fn try_table_catch_returns_the_thrown_i32() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&catch_all_ref),
-        Err(Error::Unsupported { detail: "catch" })
+        Err(Error::Invalid {
+            detail: "unknown label"
+        })
     ));
     let bad_kind = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
@@ -6239,6 +6241,104 @@ fn try_table_catch_ref_returns_the_exception() -> Result<(), Error> {
         Module::parse(&nonnull),
         Err(Error::Unsupported {
             detail: "non-integer value"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn try_table_catch_all_ref_returns_the_exception() -> Result<(), Error> {
+    // Tag 0 and tag 1 take an i32. `all_ref` catches either tag with one
+    // exnref and does not push the payload. The store after `throw` does not
+    // run. `plain` is `catch_all` and allocates nothing. An earlier `catch`
+    // wins over `catch_all_ref`.
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x64, 0x69, 0x60, 0, 1, 0x7f, 0x60, 0, 0,
+            ],
+        )?,
+        func_section(&[1, 1, 3, 2])?,
+        section(5, &[1, 0x00, 1])?,
+        section(13, &[2, 0x00, 0, 0x00, 0])?,
+        exports(&[
+            ("all_ref", 0, 0),
+            ("all_other", 0, 1),
+            ("plain", 0, 2),
+            ("earlier", 0, 3),
+            ("mem", 2, 0),
+        ])?,
+        code(&[
+            &[
+                0x00, 0x41, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x1F, 0x01, 0x01, 0x03, 0x00, 0x41,
+                0x04, 0x41, 0x02, 0x36, 0x02, 0x00, 0x41, 0x07, 0x08, 0x00, 0x41, 0x08, 0x41, 0x03,
+                0x36, 0x02, 0x00, 0x0B, 0x41, 0x0C, 0x41, 0x04, 0x36, 0x02, 0x00, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x01, 0x01, 0x03, 0x00, 0x41, 0x09, 0x08, 0x01, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x40, 0x01, 0x02, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x02, 0x7F, 0x1F, 0x01, 0x02, 0x00, 0x00, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08,
+                0x00, 0x0B, 0x1A, 0x41, 0x01, 0x0B, 0x0B,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    let stored = instance.invoke("all_ref", &[])?;
+    let first = match stored.as_slice() {
+        [Value::ExnRef(Some(id))] => *id,
+        _ => return Err(Error::broken("exception")),
+    };
+    assert_eq!(instance.memory("mem")?[0], 1);
+    assert_eq!(instance.memory("mem")?[4], 2);
+    assert_eq!(instance.memory("mem")?[8], 0);
+    assert_eq!(instance.memory("mem")?[12], 4);
+    let other = instance.invoke("all_other", &[])?;
+    let second = match other.as_slice() {
+        [Value::ExnRef(Some(id))] => *id,
+        _ => return Err(Error::broken("exception")),
+    };
+    assert_ne!(first, second);
+    let (tag, values) = instance.exception(first)?;
+    assert_eq!(tag, 0);
+    assert_eq!(values, &[Value::I32(7)]);
+    let (tag, values) = instance.exception(second)?;
+    assert_eq!(tag, 1);
+    assert_eq!(values, &[Value::I32(9)]);
+    let (tag, values) = instance.exception(first)?;
+    assert_eq!(tag, 0);
+    assert_eq!(values, &[Value::I32(7)]);
+
+    let mut plain = instantiate(&bytes)?;
+    assert_eq!(plain.invoke("plain", &[])?, Vec::<Value>::new());
+    assert!(matches!(
+        plain.exception(0),
+        Err(Error::Invalid {
+            detail: "exception"
+        })
+    ));
+    assert_eq!(only_i32(plain.invoke("earlier", &[])?)?, 7);
+    assert!(matches!(
+        plain.exception(0),
+        Err(Error::Invalid {
+            detail: "exception"
+        })
+    ));
+
+    let mismatch = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x1F, 0x40, 0x01, 0x03, 0x00, 0x0B, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mismatch),
+        Err(Error::Invalid {
+            detail: "catch type"
         })
     ));
     Ok(())

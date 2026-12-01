@@ -232,7 +232,8 @@ pub(crate) enum Op {
     ///
     /// A `try_table` catch for this tag branches to its label with those
     /// parameters. `catch_all` branches with no values. `catch_ref` branches
-    /// with those parameters and one exnref. Otherwise this traps.
+    /// with those parameters and one exnref. `catch_all_ref` branches with
+    /// one exnref and no payload values. Otherwise this traps.
     Throw(u32),
     Nop,
     Block {
@@ -257,6 +258,7 @@ pub(crate) enum Op {
     /// `catch_start` and `catch_len` index [`crate::validate::Body::catches`].
     /// Each label depth is measured from this block. `catch_all` carries no
     /// tag. `catch_ref` carries the tag and the branch receives one exnref.
+    /// `catch_all_ref` carries no tag and the branch receives one exnref.
     TryTable {
         params: u32,
         results: u32,

@@ -50,7 +50,8 @@
 //! results. `throw` pops those parameters. A `try_table` catch branches to its
 //! label with them. `catch_all` branches with no values. `catch_ref` branches
 //! with those parameters and one non-null exnref. Otherwise `throw` traps.
-//! `catch_all_ref` and `throw_ref` stay unsupported.
+//! `catch_all_ref` branches with one non-null exnref and no payload values.
+//! `throw_ref` stays unsupported.
 //! `Instance::tag` returns an exported tag's index. An imported tag takes the
 //! next tag index, and `ImportValue::Tag` links it.
 

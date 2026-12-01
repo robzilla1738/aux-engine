@@ -498,6 +498,89 @@ fn table_of_100_000_funcrefs_instantiates() -> Result<(), Error> {
 }
 
 #[test]
+fn table_size_returns_the_declared_length() -> Result<(), Error> {
+    let one = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xFC, 0x10, 0x00, 0x0B]])?,
+    ]);
+    assert_eq!(only_i32(invoke(&one, "run", &[])?)?, 1);
+
+    let zero = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xFC, 0x10, 0x00, 0x0B]])?,
+    ]);
+    assert_eq!(only_i32(invoke(&zero, "run", &[])?)?, 0);
+
+    let with_elem = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        exports(&[("run", 0, 0)])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0])?,
+        code(&[&[0x00, 0xFC, 0x10, 0x00, 0x0B]])?,
+    ]);
+    assert_eq!(only_i32(invoke(&with_elem, "run", &[])?)?, 2);
+
+    let mut limits = vec![1, 0x70, 0x00];
+    limits.extend(leb(100_000));
+    let big = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &limits)?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xFC, 0x10, 0x00, 0x0B]])?,
+    ]);
+    assert_eq!(only_i32(invoke(&big, "run", &[])?)?, 100_000);
+
+    let wrong_table = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xFC, 0x10, 0x01, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&wrong_table),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+
+    let no_table = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[0x00, 0xFC, 0x10, 0x00, 0x0B],
+    )?;
+    assert!(matches!(
+        Module::parse(&no_table),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+
+    let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x10])?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Malformed { .. })
+    ));
+
+    let table_init = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0C])?;
+    assert!(matches!(
+        Module::parse(&table_init),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), Error> {
     let direct = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,

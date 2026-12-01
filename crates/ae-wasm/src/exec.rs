@@ -17,7 +17,8 @@
 //! `data.drop` empties one segment and does not write memory. Dropping a
 //! segment that is already empty succeeds.
 //! `call_indirect` indexes one funcref table and traps when the slot is
-//! missing, empty, or a different numeric type. f32 and
+//! missing, empty, or a different numeric type. `table.size` returns that
+//! table's length and does not grow it or write a slot. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
 //! canonicalize NaN. Non-trapping conversions and reinterpret are implemented.
 //! Reinterpret copies bits and does not canonicalize a NaN. Non-saturating
@@ -564,6 +565,10 @@ impl Instance {
                     return Err(Trap::IndirectCallTypeMismatch.into());
                 }
                 return Ok(Flow::Call(func, args));
+            }
+            Op::TableSize => {
+                let len = u32::try_from(self.table.len()).map_err(|_| Error::broken("table"))?;
+                stack.push(Value::I32(len));
             }
             Op::Drop => {
                 pop(stack)?;

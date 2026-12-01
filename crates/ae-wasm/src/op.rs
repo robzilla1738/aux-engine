@@ -7,7 +7,8 @@
 //! truncations, plus structured control, calls, `call_indirect` through one
 //! funcref table, integer and f32/f64 linear memory, `memory.fill`,
 //! `memory.copy`, and `memory.init`. `data.drop` empties one segment and does
-//! not write memory. The other bulk opcodes do not run.
+//! not write memory. `table.size` returns the one funcref table's length.
+//! The other bulk opcodes do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -242,6 +243,8 @@ pub(crate) enum Op {
     CallIndirect {
         type_index: u32,
     },
+    /// `table.size` of the one funcref table. The length is the declared minimum.
+    TableSize,
     Drop,
     Select,
     LocalGet(u32),

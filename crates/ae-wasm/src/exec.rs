@@ -997,12 +997,13 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
 
 /// Copy active element segments into the one funcref table.
 ///
-/// Passive segments are skipped and do not require a table. An active segment
-/// with no table is invalid. The end offset is `u64` addition, checked before
-/// any write. `len == 0` at `offset == table.len()` writes nothing and
-/// succeeds. Out of range is `Trap::OutOfBoundsTable` and that segment writes
-/// nothing. After a successful copy, `segment.funcs` is emptied. The table is
-/// not grown. A later failure drops this table and returns no instance.
+/// Passive and declarative segments are skipped and do not require a table.
+/// Declarative indices are not cleared. An active segment with no table is
+/// invalid. The end offset is `u64` addition, checked before any write.
+/// `len == 0` at `offset == table.len()` writes nothing and succeeds. Out of
+/// range is `Trap::OutOfBoundsTable` and that segment writes nothing. After a
+/// successful copy, `segment.funcs` is emptied. The table is not grown. A
+/// later failure drops this table and returns no instance.
 fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Error> {
     let Some(declared) = module.tables.first().copied() else {
         if module

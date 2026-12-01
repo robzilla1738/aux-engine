@@ -12,7 +12,9 @@
 //! returns the one funcref table's length. `table.init` copies function
 //! indices from an element segment. `table.copy` copies slots inside the one
 //! table, including an overlapping range, and does not grow it. Passive
-//! element prefix `0x01` is stored and copied only by `table.init`. An active
+//! element prefix `0x01` is stored and copied only by `table.init`. Prefix
+//! `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
+//! reject it. Prefixes `0x04` through `0x07` stay unsupported. An active
 //! element segment is dropped after its instantiation copy. Any other `0xFC`
 //! immediate is unsupported.
 //! `call_indirect` targets the one funcref table. `return_call` replaces the
@@ -23,7 +25,7 @@
 
 use crate::binary::Reader;
 use crate::error::Error;
-use crate::module::{Func, FuncKind, Global, parse_valtype, to_index};
+use crate::module::{ElemMode, ElemSegment, Func, FuncKind, Global, parse_valtype, to_index};
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{Composite, DefType, FuncType, ValType};
 
@@ -165,10 +167,12 @@ pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<()
 /// element section.
 ///
 /// The check runs after that section has been decoded. A missing or
-/// out-of-range index is invalid. An in-range active segment is valid even
-/// though instantiation drops its function indices. `elem.drop` empties one
-/// segment and does not write the table.
-pub(crate) fn check_elem_indices(funcs: &[Func], elem_count: usize) -> Result<(), Error> {
+/// out-of-range index is invalid. The range is checked before the mode.
+/// `ElemMode::Active` and `ElemMode::Passive` are valid, including an active
+/// segment that instantiation will drop. `ElemMode::Declarative` is
+/// `Error::invalid("passive element")`. `elem.drop` empties one segment and
+/// does not write the table.
+pub(crate) fn check_elem_indices(funcs: &[Func], elements: &[ElemSegment]) -> Result<(), Error> {
     for func in funcs {
         let FuncKind::Defined(body) = &func.kind else {
             continue;
@@ -181,8 +185,12 @@ pub(crate) fn check_elem_indices(funcs: &[Func], elem_count: usize) -> Result<()
             let Ok(index) = usize::try_from(*elem) else {
                 return Err(Error::invalid("element index"));
             };
-            if index >= elem_count {
+            let Some(segment) = elements.get(index) else {
                 return Err(Error::invalid("element index"));
+            };
+            match segment.mode {
+                ElemMode::Active(_) | ElemMode::Passive => {}
+                ElemMode::Declarative => return Err(Error::invalid("passive element")),
             }
         }
     }
@@ -1110,8 +1118,10 @@ impl Checker<'_> {
     /// the one table, including an overlapping range, and does not grow it. It
     /// pops three `i32`s and pushes nothing. `elem.drop` empties one segment
     /// and does not write the table. It does not pop the type stack. Passive
-    /// element prefix `0x01` is stored and copied only by `table.init`. An
-    /// active element segment is dropped after its instantiation copy.
+    /// element prefix `0x01` is stored and copied only by `table.init`. Prefix
+    /// `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
+    /// reject it. Prefixes `0x04` through `0x07` stay unsupported. An active
+    /// element segment is dropped after its instantiation copy.
     /// `data.drop` empties one segment and does not write memory. `table.grow`
     /// (`0x0F`) and any other immediate stay unsupported. A missing immediate,
     /// or a missing `table.size`, `table.init`, `elem.drop`, or `table.copy`
@@ -1142,7 +1152,8 @@ impl Checker<'_> {
     ///
     /// The table index must be 0 and the module must declare the one funcref
     /// table. The element index is checked after the element section is decoded.
-    /// An in-range active segment is valid. Nothing is pushed.
+    /// An in-range active or passive segment is valid. A declarative segment is
+    /// rejected there. Nothing is pushed.
     fn table_init(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let elem = reader.u32()?;
         let table = reader.u32()?;
@@ -1159,7 +1170,8 @@ impl Checker<'_> {
     /// `elem.drop`: one element index. The type stack is unchanged and the table is not written.
     ///
     /// The element index is checked after the element section is decoded. An
-    /// in-range active segment is valid. Nothing is pushed.
+    /// in-range active or passive segment is valid. A declarative segment is
+    /// rejected there. Nothing is pushed.
     fn elem_drop(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let elem = reader.u32()?;
         self.ops.push(Op::ElemDrop { elem });

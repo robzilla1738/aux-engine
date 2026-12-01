@@ -3257,6 +3257,117 @@ fn typed_select_chooses_a_funcref() -> Result<(), Error> {
 }
 
 #[test]
+fn typed_select_chooses_an_exnref() -> Result<(), Error> {
+    // Tag 0 takes an i32. Each `try_table` catches it with `catch_all_ref`
+    // and pushes a non-null exnref. `pick` selects that exnref over
+    // `ref.null exn` and `skip` selects the null. `tight` selects the
+    // second of two caught exnrefs under a non-null annotation. `wide`
+    // selects the first under a nullable annotation.
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                3, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x64, 0x69, 0x60, 0, 1, 0x69,
+            ],
+        )?,
+        func_section(&[2, 2, 1, 2])?,
+        section(13, &[1, 0x00, 0])?,
+        exports(&[
+            ("pick", 0, 0),
+            ("skip", 0, 1),
+            ("tight", 0, 2),
+            ("wide", 0, 3),
+        ])?,
+        code(&[
+            &[
+                0x00, 0x1F, 0x01, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0xD0, 0x69, 0x41,
+                0x01, 0x1C, 0x01, 0x69, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x01, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0xD0, 0x69, 0x41,
+                0x00, 0x1C, 0x01, 0x69, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x01, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x1F, 0x01, 0x01,
+                0x03, 0x00, 0x41, 0x09, 0x08, 0x00, 0x0B, 0x41, 0x00, 0x1C, 0x01, 0x64, 0x69, 0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x01, 0x01, 0x03, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x1F, 0x01, 0x01,
+                0x03, 0x00, 0x41, 0x09, 0x08, 0x00, 0x0B, 0x41, 0x01, 0x1C, 0x01, 0x69, 0x0B,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.invoke("pick", &[])?, vec![Value::ExnRef(Some(0))]);
+    let (tag, values) = instance.exception(0)?;
+    assert_eq!(tag, 0);
+    assert_eq!(values, &[Value::I32(7)]);
+
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.invoke("skip", &[])?, vec![Value::ExnRef(None)]);
+
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.invoke("tight", &[])?, vec![Value::ExnRef(Some(1))]);
+    let (tag, values) = instance.exception(1)?;
+    assert_eq!(tag, 0);
+    assert_eq!(values, &[Value::I32(9)]);
+
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.invoke("wide", &[])?, vec![Value::ExnRef(Some(0))]);
+    let (tag, values) = instance.exception(0)?;
+    assert_eq!(tag, 0);
+    assert_eq!(values, &[Value::I32(7)]);
+
+    let loose = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[
+            0x00, 0xD0, 0x69, 0xD0, 0x69, 0x41, 0x01, 0x1C, 0x01, 0x64, 0x69,
+        ],
+    )?;
+    assert!(matches!(
+        Module::parse(&loose),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let untyped = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[0x00, 0xD0, 0x69, 0xD0, 0x69, 0x41, 0x01, 0x1B],
+    )?;
+    assert!(matches!(
+        Module::parse(&untyped),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let func_mix = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[0x00, 0xD0, 0x70, 0xD0, 0x69, 0x41, 0x01, 0x1C, 0x01, 0x69],
+    )?;
+    assert!(matches!(
+        Module::parse(&func_mix),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let num_mix = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[0x00, 0x41, 0x03, 0xD0, 0x69, 0x41, 0x01, 0x1C, 0x01, 0x69],
+    )?;
+    assert!(matches!(
+        Module::parse(&num_mix),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn funcref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
     let bytes = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,

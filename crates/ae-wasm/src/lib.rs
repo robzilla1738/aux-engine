@@ -103,7 +103,8 @@
 //! `ref.is_null` returns 1 for null. `ref.as_non_null` pushes the same funcref,
 //! and a null traps. `br_on_null` branches only when the funcref is null.
 //! `br_on_non_null` passes a non-null funcref to the label and falls through
-//! on null. Typed `select` may choose a funcref. Untyped `select` rejects one.
+//! on null. Typed `select` may choose a funcref or an exnref. Untyped
+//! `select` rejects one.
 //! A funcref local starts null. A non-null funcref local is rejected.
 //! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
 //! non-null funcref global is `ref.func` or an earlier immutable non-null

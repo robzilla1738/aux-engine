@@ -5,7 +5,8 @@
 //! unary operators, min, max, copysign, non-trapping conversions, reinterpret,
 //! non-saturating truncating float-to-int conversions, and saturating
 //! truncations, plus structured control, calls, `call_indirect` through one
-//! funcref table, and integer and f32/f64 linear memory.
+//! funcref table, integer and f32/f64 linear memory, `memory.fill`, and
+//! `memory.copy`. `memory.init` and the other bulk opcodes do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -254,6 +255,13 @@ pub(crate) enum Op {
     },
     MemorySize(u32),
     MemoryGrow(u32),
+    /// `memory.fill` of memory `index`.
+    MemoryFill(u32),
+    /// `memory.copy` from memory `src` to memory `dst`.
+    MemoryCopy {
+        dst: u32,
+        src: u32,
+    },
     I32Const(u32),
     I64Const(u64),
     F32Const(u32),

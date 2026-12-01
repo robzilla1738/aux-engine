@@ -741,6 +741,174 @@ fn arithmetic_control_memory_and_globals() -> Result<(), Error> {
 }
 
 #[test]
+fn memory_fill_and_copy() -> Result<(), Error> {
+    let fill: &[u8] = &[
+        0x00, 0x41, 0x01, 0x41, 0xAB, 0x03, 0x41, 0x03, 0xFC, 0x0B, 0x00, 0x0B,
+    ];
+    let fill_len0: &[u8] = &[
+        0x00, 0x41, 0x80, 0x80, 0x04, 0x41, 0x7F, 0x41, 0x00, 0xFC, 0x0B, 0x00, 0x0B,
+    ];
+    let fill_len1: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x11, 0x3A, 0x00, 0x00, 0x41, 0x80, 0x80, 0x04, 0x41, 0x7F, 0x41,
+        0x01, 0xFC, 0x0B, 0x00, 0x0B,
+    ];
+    let fill_max: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x22, 0x3A, 0x00, 0x00, 0x41, 0x7F, 0x41, 0x7F, 0x41, 0x01, 0xFC,
+        0x0B, 0x00, 0x0B,
+    ];
+    let fill_zero_hi: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0xC4, 0x00, 0x3A, 0x00, 0x00, 0x41, 0x81, 0x80, 0x04, 0x41, 0x7F,
+        0x41, 0x00, 0xFC, 0x0B, 0x00, 0x0B,
+    ];
+    let copy_same: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x81, 0x84, 0x8C, 0x20, 0x36, 0x02, 0x00, 0x41, 0x00, 0x41, 0x00,
+        0x41, 0x03, 0xFC, 0x0A, 0x00, 0x00, 0x0B,
+    ];
+    let copy_up: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x81, 0x84, 0x8C, 0x20, 0x36, 0x02, 0x00, 0x41, 0x01, 0x41, 0x00,
+        0x41, 0x03, 0xFC, 0x0A, 0x00, 0x00, 0x0B,
+    ];
+    let copy_down: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x81, 0x84, 0x8C, 0x20, 0x36, 0x02, 0x00, 0x41, 0x00, 0x41, 0x01,
+        0x41, 0x03, 0xFC, 0x0A, 0x00, 0x00, 0x0B,
+    ];
+    let copy_oob: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x11, 0x3A, 0x00, 0x00, 0x41, 0x01, 0x41, 0x22, 0x3A, 0x00, 0x00,
+        0x41, 0x02, 0x41, 0x33, 0x3A, 0x00, 0x00, 0x41, 0x00, 0x41, 0xFE, 0xFF, 0x03, 0x41, 0x03,
+        0xFC, 0x0A, 0x00, 0x00, 0x0B,
+    ];
+    let module = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0, 0, 0, 0, 0, 0, 0, 0, 0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[
+            ("fill", 0, 0),
+            ("fill_len0", 0, 1),
+            ("fill_len1", 0, 2),
+            ("fill_max", 0, 3),
+            ("fill_zero_hi", 0, 4),
+            ("copy_same", 0, 5),
+            ("copy_up", 0, 6),
+            ("copy_down", 0, 7),
+            ("copy_oob", 0, 8),
+            ("mem", 2, 0),
+        ])?,
+        code(&[
+            fill,
+            fill_len0,
+            fill_len1,
+            fill_max,
+            fill_zero_hi,
+            copy_same,
+            copy_up,
+            copy_down,
+            copy_oob,
+        ])?,
+    ]);
+    let mut instance = instantiate(&module)?;
+    assert_eq!(instance.invoke("fill", &[])?, Vec::<Value>::new());
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0xAB, 0xAB, 0xAB, 0x00]
+    );
+    assert_eq!(instance.invoke("fill_len0", &[])?, Vec::<Value>::new());
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0xAB, 0xAB, 0xAB, 0x00]
+    );
+    expect_trap(instance.invoke("fill_len1", &[]), Trap::OutOfBoundsMemory)?;
+    assert_eq!(instance.memory("mem")?.first().copied(), Some(0x11));
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    expect_trap(instance.invoke("fill_max", &[]), Trap::OutOfBoundsMemory)?;
+    assert_eq!(instance.memory("mem")?.first().copied(), Some(0x22));
+    expect_trap(
+        instance.invoke("fill_zero_hi", &[]),
+        Trap::OutOfBoundsMemory,
+    )?;
+    assert_eq!(instance.memory("mem")?.first().copied(), Some(0x44));
+    assert_eq!(instance.invoke("copy_same", &[])?, Vec::<Value>::new());
+    assert_eq!(&instance.memory("mem")?[..4], &[0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(instance.invoke("copy_up", &[])?, Vec::<Value>::new());
+    assert_eq!(&instance.memory("mem")?[..4], &[0x01, 0x01, 0x02, 0x03]);
+    assert_eq!(instance.invoke("copy_down", &[])?, Vec::<Value>::new());
+    assert_eq!(&instance.memory("mem")?[..4], &[0x02, 0x03, 0x04, 0x04]);
+    expect_trap(instance.invoke("copy_oob", &[]), Trap::OutOfBoundsMemory)?;
+    assert_eq!(&instance.memory("mem")?[..3], &[0x11, 0x22, 0x33]);
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+
+    assert_eq!(trunc_sat_f32_i32(0x00, 1.9)?, 1);
+    let bare = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC])?;
+    assert!(matches!(Module::parse(&bare), Err(Error::Malformed { .. })));
+    let memory_init = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x08])?;
+    assert!(matches!(
+        Module::parse(&memory_init),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+    let data_drop = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x09])?;
+    assert!(matches!(
+        Module::parse(&data_drop),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+    let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0B, 0x00, 0x0B])?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
+    ));
+    let bad_fill = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xFC, 0x0B, 0x01, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bad_fill),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
+    ));
+    let bad_copy = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xFC, 0x0A, 0x00, 0x01, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bad_copy),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
+    ));
+    let bad_copy_dst = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xFC, 0x0A, 0x01, 0x00, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bad_copy_dst),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
+    ));
+    let truncated = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0A, 0x80])?;
+    assert!(matches!(
+        Module::parse(&truncated),
+        Err(Error::Malformed { .. })
+    ));
+    Ok(())
+}
+
+#[test]
 fn deep_recursion_returns() -> Result<(), Error> {
     let rec = single(
         &[1, 0x60, 1, 0x7f, 1, 0x7f],

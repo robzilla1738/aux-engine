@@ -6,7 +6,9 @@
 //! to a block, if, or function carries the results. f32 and f64 are numeric
 //! types. Non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, and saturating truncations are checked here.
-//! `call_indirect` targets the one funcref table. References, vectors,
+//! `memory.fill` and `memory.copy` are checked here. Any other `0xFC`
+//! immediate, including `memory.init`, is unsupported. `call_indirect`
+//! targets the one funcref table. References, vectors,
 //! `table.get`, `table.set`, `ref.null`, and `call_ref` are unsupported.
 
 use crate::binary::Reader;
@@ -968,22 +970,48 @@ impl Checker<'_> {
         Ok(false)
     }
 
-    /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`).
-    /// Any other immediate, including bulk memory, stays unsupported. A missing
-    /// immediate is malformed.
+    /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
+    /// `memory.copy` (`0x0A`), and `memory.fill` (`0x0B`). Any other immediate,
+    /// including `memory.init` (`0x08`), stays unsupported. A missing immediate
+    /// is malformed.
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
-        let op = match reader.u32()? {
-            0x00 => Cvt::I32TruncSatF32S,
-            0x01 => Cvt::I32TruncSatF32U,
-            0x02 => Cvt::I32TruncSatF64S,
-            0x03 => Cvt::I32TruncSatF64U,
-            0x04 => Cvt::I64TruncSatF32S,
-            0x05 => Cvt::I64TruncSatF32U,
-            0x06 => Cvt::I64TruncSatF64S,
-            0x07 => Cvt::I64TruncSatF64U,
-            _ => return Err(Error::unsupported("instruction")),
-        };
-        self.cvt(op)
+        match reader.u32()? {
+            0x00 => self.cvt(Cvt::I32TruncSatF32S),
+            0x01 => self.cvt(Cvt::I32TruncSatF32U),
+            0x02 => self.cvt(Cvt::I32TruncSatF64S),
+            0x03 => self.cvt(Cvt::I32TruncSatF64U),
+            0x04 => self.cvt(Cvt::I64TruncSatF32S),
+            0x05 => self.cvt(Cvt::I64TruncSatF32U),
+            0x06 => self.cvt(Cvt::I64TruncSatF64S),
+            0x07 => self.cvt(Cvt::I64TruncSatF64U),
+            0x0A => self.memory_copy(reader),
+            0x0B => self.memory_fill(reader),
+            _ => Err(Error::unsupported("instruction")),
+        }
+    }
+
+    /// `memory.fill`: one memory index, then `n`, `value`, and `dest` on the stack.
+    fn memory_fill(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let index = reader.u32()?;
+        self.memory_index(index)?;
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.ops.push(Op::MemoryFill(index));
+        Ok(false)
+    }
+
+    /// `memory.copy`: destination memory, then source memory. Stack is `n`, `src`, `dest`.
+    fn memory_copy(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let dst = reader.u32()?;
+        let src = reader.u32()?;
+        self.memory_index(dst)?;
+        self.memory_index(src)?;
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::I32)?;
+        self.ops.push(Op::MemoryCopy { dst, src });
+        Ok(false)
     }
 }
 

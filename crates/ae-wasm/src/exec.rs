@@ -4,8 +4,11 @@
 //! Operand and control stacks are per call. `memory.grow` failure pushes -1.
 //! Signed integer division of `MIN` by -1 traps; the corresponding remainder
 //! is 0. Floating-point division by zero yields an IEEE infinity and does not
-//! trap. `sqrt` of a negative number is a NaN and does not trap. Addresses
-//! wrap modulo 2^32 and then the access must fall inside the memory.
+//! trap. `sqrt` of a negative number is a NaN and does not trap. Load and
+//! store addresses wrap modulo 2^32 and then the access must fall inside the
+//! memory. `memory.fill` and `memory.copy` do not wrap: the unsigned address
+//! and length are added in `u64`, and an out-of-range access traps before a
+//! write. An overlapping copy moves bytes inside that one memory.
 //! `call_indirect` indexes one funcref table and traps when the slot is
 //! missing, empty, or a different numeric type. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
@@ -607,6 +610,8 @@ impl Instance {
                     .ok_or(Error::broken("memory"))?;
                 stack.push(Value::I32(grow(memory, delta)));
             }
+            Op::MemoryFill(index) => self.memory_fill(stack, index)?,
+            Op::MemoryCopy { dst, src } => self.memory_copy(stack, dst, src)?,
             Op::I32Const(bits) => stack.push(Value::I32(bits)),
             Op::I64Const(bits) => stack.push(Value::I64(bits)),
             Op::F32Const(bits) => stack.push(Value::F32(bits)),
@@ -723,6 +728,43 @@ impl Instance {
             .ok_or(Error::broken("load"))?;
         stack.push(load_value(op, bytes)?);
         Ok(())
+    }
+
+    fn memory_fill(&mut self, stack: &mut Vec<Value>, index: u32) -> Result<(), Error> {
+        let len = pop_i32(stack)?;
+        let value = pop_i32(stack)?;
+        let dest = pop_i32(stack)?;
+        let memory = self
+            .memories
+            .get_mut(to_index(index)?)
+            .ok_or(Error::broken("memory"))?;
+        range_fits(dest, len, memory.bytes.len())?;
+        let start = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
+        let count = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
+        let end = start.checked_add(count).ok_or(Error::broken("memory"))?;
+        let region = memory
+            .bytes
+            .get_mut(start..end)
+            .ok_or(Error::broken("memory"))?;
+        let [byte, _, _, _] = value.to_le_bytes();
+        region.fill(byte);
+        Ok(())
+    }
+
+    fn memory_copy(&mut self, stack: &mut Vec<Value>, dst: u32, src: u32) -> Result<(), Error> {
+        let len = pop_i32(stack)?;
+        let src_addr = pop_i32(stack)?;
+        let dest_addr = pop_i32(stack)?;
+        if dst != src {
+            return Err(Error::broken("memory"));
+        }
+        let memory = self
+            .memories
+            .get_mut(to_index(dst)?)
+            .ok_or(Error::broken("memory"))?;
+        range_fits(dest_addr, len, memory.bytes.len())?;
+        range_fits(src_addr, len, memory.bytes.len())?;
+        copy_within_memory(&mut memory.bytes, dest_addr, src_addr, len)
     }
 }
 
@@ -983,6 +1025,54 @@ fn address(addr: u32, offset: u32, size: usize, len: usize) -> Result<usize, Tra
     } else {
         Ok(start)
     }
+}
+
+/// Traps when `offset + len` does not fit in `memory_len`.
+///
+/// The sum is `u64` addition, not wrapping `u32` addition. `len == 0` and
+/// `offset == memory_len` fits and writes nothing. `len == 0` and
+/// `offset > memory_len` traps.
+fn range_fits(offset: u32, len: u32, memory_len: usize) -> Result<(), Error> {
+    let bytes = u64::try_from(memory_len).map_err(|_| Error::broken("memory"))?;
+    if u64::from(offset) + u64::from(len) > bytes {
+        Err(Trap::OutOfBoundsMemory.into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Move `len` bytes inside one memory, like `memmove`.
+///
+/// Copy forward when `dest <= src` and backward when `dest > src`. Callers
+/// reject an out-of-range access before this runs, so a trap writes nothing.
+fn copy_within_memory(bytes: &mut [u8], dest: u32, src: u32, len: u32) -> Result<(), Error> {
+    let dest = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
+    let src = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
+    let len = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
+    if dest <= src {
+        let mut index = 0usize;
+        while index < len {
+            let from = src.checked_add(index).ok_or(Error::broken("memory"))?;
+            let to = dest.checked_add(index).ok_or(Error::broken("memory"))?;
+            move_byte(bytes, to, from)?;
+            index = index.checked_add(1).ok_or(Error::broken("memory"))?;
+        }
+    } else {
+        let mut index = len;
+        while index > 0 {
+            index = index.checked_sub(1).ok_or(Error::broken("memory"))?;
+            let from = src.checked_add(index).ok_or(Error::broken("memory"))?;
+            let to = dest.checked_add(index).ok_or(Error::broken("memory"))?;
+            move_byte(bytes, to, from)?;
+        }
+    }
+    Ok(())
+}
+
+fn move_byte(bytes: &mut [u8], dest: usize, src: usize) -> Result<(), Error> {
+    let byte = *bytes.get(src).ok_or(Error::broken("memory"))?;
+    *bytes.get_mut(dest).ok_or(Error::broken("memory"))? = byte;
+    Ok(())
 }
 
 fn store_bits(op: MemOp, value: Value) -> Result<u64, Error> {

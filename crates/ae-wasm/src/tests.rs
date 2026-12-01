@@ -706,9 +706,7 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     let prefix = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x02])?]);
     assert!(matches!(
         Module::parse(&prefix),
-        Err(Error::Unsupported {
-            detail: "element segment"
-        })
+        Err(Error::Malformed { .. })
     ));
     let kind = module_bytes(&[section(9, &[1, 0x01, 0x01])?]);
     assert!(matches!(
@@ -806,6 +804,73 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
         Module::parse(&table_grow),
         Err(Error::Unsupported {
             detail: "instruction"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn active_element_prefix_02_initializes_table_0() -> Result<(), Error> {
+    // No start section. table.init of the dropped segment: n=1 traps, n=0 does not.
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let call: &[u8] = &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let init: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let zero: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 1, 1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("call", 0, 1), ("init", 0, 2), ("zero", 0, 3)])?,
+        section(9, &[1, 0x02, 0x00, 0x41, 0x00, 0x0b, 0x00, 1, 0])?,
+        code(&[seven, call, init, zero])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    expect_trap(instance.invoke("init", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    assert_eq!(instance.invoke("zero", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+
+    let rejected = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x02, 0x01, 0x41, 0x00, 0x0b, 0x00, 1, 0])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&rejected),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+
+    let no_table = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(9, &[1, 0x02, 0x00, 0x41, 0x00, 0x0b, 0x00, 1, 0])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&no_table),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+
+    let kind = module_bytes(&[
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x02, 0x00, 0x41, 0x00, 0x0b, 0x01])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&kind),
+        Err(Error::Malformed {
+            detail: "element kind",
+            ..
         })
     ));
     Ok(())

@@ -799,9 +799,7 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     let table_copy = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0E])?;
     assert!(matches!(
         Module::parse(&table_copy),
-        Err(Error::Unsupported {
-            detail: "instruction"
-        })
+        Err(Error::Malformed { .. })
     ));
     let table_grow = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0F])?;
     assert!(matches!(
@@ -906,9 +904,208 @@ fn elem_drop_empties_the_segment() -> Result<(), Error> {
     let table_copy = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0E])?;
     assert!(matches!(
         Module::parse(&table_copy),
+        Err(Error::Malformed { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn table_copy_moves_slots_including_overlap() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let nine: &[u8] = &[0x00, 0x41, 0x09, 0x0b];
+    let call: &[u8] = &[0x00, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let size: &[u8] = &[0x00, 0xFC, 0x10, 0x00, 0x0b];
+    let copy: &[u8] = &[
+        0x00, 0x41, 0x02, 0x41, 0x00, 0x41, 0x02, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+    ];
+    let overlap: &[u8] = &[
+        0x00, 0x41, 0x01, 0x41, 0x00, 0x41, 0x02, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+    ];
+    let forward: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x01, 0x41, 0x02, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+    ];
+    let zero_end: &[u8] = &[
+        0x00, 0x41, 0x04, 0x41, 0x04, 0x41, 0x00, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+    ];
+    let zero_past_dest: &[u8] = &[
+        0x00, 0x41, 0x05, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+    ];
+    let zero_past_src: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x05, 0x41, 0x00, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+    ];
+    let oob_dest: &[u8] = &[
+        0x00, 0x41, 0x04, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+    ];
+    let oob_src: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x7f, 0x41, 0x01, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+    ];
+    let module = module_bytes(&[
+        section(
+            1,
+            &[3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0],
+        )?,
+        func_section(&[0, 0, 1, 0, 2, 2, 2, 2, 2, 2, 2, 2])?,
+        section(4, &[1, 0x70, 0x00, 4])?,
+        exports(&[
+            ("call", 0, 2),
+            ("size", 0, 3),
+            ("copy", 0, 4),
+            ("overlap", 0, 5),
+            ("forward", 0, 6),
+            ("zero_end", 0, 7),
+            ("zero_past_dest", 0, 8),
+            ("zero_past_src", 0, 9),
+            ("oob_dest", 0, 10),
+            ("oob_src", 0, 11),
+        ])?,
+        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 2, 0, 1])?,
+        code(&[
+            seven,
+            nine,
+            call,
+            size,
+            copy,
+            overlap,
+            forward,
+            zero_end,
+            zero_past_dest,
+            zero_past_src,
+            oob_dest,
+            oob_src,
+        ])?,
+    ]);
+
+    let mut copied = instantiate(&module)?;
+    assert_eq!(only_i32(copied.invoke("call", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(copied.invoke("call", &[i32(1)])?)?, 9);
+    expect_trap(copied.invoke("call", &[i32(2)]), Trap::UninitializedElement)?;
+    expect_trap(copied.invoke("call", &[i32(3)]), Trap::UninitializedElement)?;
+    assert_eq!(only_i32(copied.invoke("size", &[])?)?, 4);
+    assert_eq!(copied.invoke("copy", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(copied.invoke("call", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(copied.invoke("call", &[i32(1)])?)?, 9);
+    assert_eq!(only_i32(copied.invoke("call", &[i32(2)])?)?, 7);
+    assert_eq!(only_i32(copied.invoke("call", &[i32(3)])?)?, 9);
+    assert_eq!(only_i32(copied.invoke("size", &[])?)?, 4);
+
+    let mut overlapped = instantiate(&module)?;
+    assert_eq!(only_i32(overlapped.invoke("call", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(overlapped.invoke("call", &[i32(1)])?)?, 9);
+    assert_eq!(overlapped.invoke("overlap", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(overlapped.invoke("call", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(overlapped.invoke("call", &[i32(1)])?)?, 7);
+    // A forward copy would return 7 from index 2.
+    let at_two = only_i32(overlapped.invoke("call", &[i32(2)])?)?;
+    assert_ne!(at_two, 7);
+    assert_eq!(at_two, 9);
+    expect_trap(
+        overlapped.invoke("call", &[i32(3)]),
+        Trap::UninitializedElement,
+    )?;
+    assert_eq!(only_i32(overlapped.invoke("size", &[])?)?, 4);
+
+    let mut downward = instantiate(&module)?;
+    assert_eq!(downward.invoke("forward", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(downward.invoke("call", &[i32(0)])?)?, 9);
+    expect_trap(
+        downward.invoke("call", &[i32(1)]),
+        Trap::UninitializedElement,
+    )?;
+    expect_trap(
+        downward.invoke("call", &[i32(2)]),
+        Trap::UninitializedElement,
+    )?;
+    assert_eq!(only_i32(downward.invoke("size", &[])?)?, 4);
+
+    let mut bounds = instantiate(&module)?;
+    assert_eq!(bounds.invoke("zero_end", &[])?, Vec::<Value>::new());
+    assert_eq!(only_i32(bounds.invoke("call", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(bounds.invoke("size", &[])?)?, 4);
+    expect_trap(bounds.invoke("zero_past_dest", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(bounds.invoke("call", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(bounds.invoke("size", &[])?)?, 4);
+    expect_trap(bounds.invoke("zero_past_src", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(bounds.invoke("call", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(bounds.invoke("size", &[])?)?, 4);
+    expect_trap(bounds.invoke("oob_dest", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(bounds.invoke("call", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(bounds.invoke("size", &[])?)?, 4);
+    expect_trap(bounds.invoke("oob_src", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(bounds.invoke("call", &[i32(0)])?)?, 7);
+    assert_eq!(only_i32(bounds.invoke("size", &[])?)?, 4);
+
+    let bad_dst = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 4])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0E, 0x01, 0x00, 0x0b,
+        ]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bad_dst),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+    let bad_src = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 4])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0E, 0x00, 0x01, 0x0b,
+        ]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bad_src),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+    let no_table = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0E, 0x00, 0x00, 0x0b,
+        ],
+    )?;
+    assert!(matches!(
+        Module::parse(&no_table),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+    let short_stack = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 4])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0E, 0x00, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&short_stack),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let table_grow = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0F])?;
+    assert!(matches!(
+        Module::parse(&table_grow),
         Err(Error::Unsupported {
             detail: "instruction"
         })
+    ));
+    let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0E])?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Malformed { .. })
+    ));
+    let missing_src = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0E, 0x00])?;
+    assert!(matches!(
+        Module::parse(&missing_src),
+        Err(Error::Malformed { .. })
     ));
     Ok(())
 }

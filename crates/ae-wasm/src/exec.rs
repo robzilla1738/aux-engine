@@ -3,18 +3,22 @@
 //! Spec: WebAssembly 3.0 §4.4 (Execution). Operand and control stacks are
 //! per call. `memory.grow` failure pushes -1. Signed integer division of
 //! `MIN` by -1 traps; the corresponding remainder is 0. Floating-point
-//! division by zero yields an IEEE infinity and does not trap. Addresses
-//! wrap modulo 2^32 and then the access must fall inside the memory.
+//! division by zero yields an IEEE infinity and does not trap. `sqrt` of a
+//! negative number is a NaN and does not trap. Addresses wrap modulo 2^32
+//! and then the access must fall inside the memory.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use crate::error::{Error, Trap};
 use crate::module::{ExportKind, FuncKind, GlobalInit, ImportKind, Module, to_index};
-use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatWidth, MemOp, Op, Un, Width};
+use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{FuncType, MAX_I32_PAGES, MemType, ValType};
 use crate::validate::{Body, LocalGroup};
 
 const PAGE: u64 = 65_536;
+const F32_SIGN: u32 = 0x8000_0000;
+const F64_SIGN: u64 = 0x8000_0000_0000_0000;
 
 /// Runtime numeric value. Floats are IEEE-754 bit patterns, not canonicalized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -566,6 +570,10 @@ impl Instance {
                 let left = pop(stack)?;
                 stack.push(Value::I32(compare(width, op, left, right)?));
             }
+            Op::FloatUnary(width, op) => {
+                let value = pop(stack)?;
+                stack.push(float_unary(width, op, value)?);
+            }
             Op::FloatBinary(width, op) => {
                 let right = pop(stack)?;
                 let left = pop(stack)?;
@@ -1092,9 +1100,51 @@ fn shr_s64(left: u64, shift: u32) -> u64 {
     u64::from_ne_bytes(signed.wrapping_shr(shift).to_ne_bytes())
 }
 
-/// Spec: WebAssembly 3.0 §4.3 (`fadd`, `fsub`, `fmul`, `fdiv`).
-/// Division by zero is an IEEE infinity, not a trap. NaN payloads are
-/// whatever the Rust operator returns.
+/// Spec: WebAssembly 3.0 §4.3 (`fabs`, `fneg`, `fceil`, `ffloor`, `ftrunc`,
+/// `fnearest`, `fsqrt`). `abs` clears the sign bit and `neg` flips it; both
+/// keep a NaN payload. `nearest` is `round_ties_even` (IEEE roundTiesToEven).
+/// `sqrt` of a negative non-zero number is a NaN and does not trap.
+/// `sqrt(-0)` is `-0`.
+fn float_unary(width: FloatWidth, op: FloatUn, value: Value) -> Result<Value, Error> {
+    match (width, value) {
+        (FloatWidth::F32, Value::F32(bits)) => Ok(Value::F32(un_f32(op, bits))),
+        (FloatWidth::F64, Value::F64(bits)) => Ok(Value::F64(un_f64(op, bits))),
+        _ => Err(Error::broken("float unary")),
+    }
+}
+
+fn un_f32(op: FloatUn, bits: u32) -> u32 {
+    match op {
+        FloatUn::Abs => bits & !F32_SIGN,
+        FloatUn::Neg => bits ^ F32_SIGN,
+        FloatUn::Ceil => f32::from_bits(bits).ceil().to_bits(),
+        FloatUn::Floor => f32::from_bits(bits).floor().to_bits(),
+        FloatUn::Trunc => f32::from_bits(bits).trunc().to_bits(),
+        FloatUn::Nearest => f32::from_bits(bits).round_ties_even().to_bits(),
+        FloatUn::Sqrt => f32::from_bits(bits).sqrt().to_bits(),
+    }
+}
+
+fn un_f64(op: FloatUn, bits: u64) -> u64 {
+    match op {
+        FloatUn::Abs => bits & !F64_SIGN,
+        FloatUn::Neg => bits ^ F64_SIGN,
+        FloatUn::Ceil => f64::from_bits(bits).ceil().to_bits(),
+        FloatUn::Floor => f64::from_bits(bits).floor().to_bits(),
+        FloatUn::Trunc => f64::from_bits(bits).trunc().to_bits(),
+        FloatUn::Nearest => f64::from_bits(bits).round_ties_even().to_bits(),
+        FloatUn::Sqrt => f64::from_bits(bits).sqrt().to_bits(),
+    }
+}
+
+/// Spec: WebAssembly 3.0 §4.3 (`fadd`, `fsub`, `fmul`, `fdiv`, `fmin`, `fmax`,
+/// `fcopysign`). Division by zero is an IEEE infinity, not a trap. Add, sub,
+/// mul, and div keep whatever NaN payload the Rust operator returns. `min`
+/// returns the other operand's bits when one is NaN, either NaN when both
+/// are NaN, and `-0` when the values compare equal and either is `-0`. `max`
+/// uses that NaN rule and returns `+0` when the values compare equal and
+/// either is `+0`. `copysign` keeps the magnitude bits, including a NaN
+/// payload, and copies only the sign bit.
 fn float_binary(
     width: FloatWidth,
     op: FloatBin,
@@ -1102,32 +1152,64 @@ fn float_binary(
     right: Value,
 ) -> Result<Value, Error> {
     match (width, left, right) {
-        (FloatWidth::F32, Value::F32(lhs), Value::F32(rhs)) => Ok(Value::F32(
-            bin_f32(op, f32::from_bits(lhs), f32::from_bits(rhs)).to_bits(),
-        )),
-        (FloatWidth::F64, Value::F64(lhs), Value::F64(rhs)) => Ok(Value::F64(
-            bin_f64(op, f64::from_bits(lhs), f64::from_bits(rhs)).to_bits(),
-        )),
+        (FloatWidth::F32, Value::F32(lhs), Value::F32(rhs)) => {
+            Ok(Value::F32(bin_f32(op, lhs, rhs)))
+        }
+        (FloatWidth::F64, Value::F64(lhs), Value::F64(rhs)) => {
+            Ok(Value::F64(bin_f64(op, lhs, rhs)))
+        }
         _ => Err(Error::broken("float binary")),
     }
 }
 
-fn bin_f32(op: FloatBin, left: f32, right: f32) -> f32 {
+fn bin_f32(op: FloatBin, left: u32, right: u32) -> u32 {
+    let lhs = f32::from_bits(left);
+    let rhs = f32::from_bits(right);
     match op {
-        FloatBin::Add => left + right,
-        FloatBin::Sub => left - right,
-        FloatBin::Mul => left * right,
-        FloatBin::Div => left / right,
+        FloatBin::Add => (lhs + rhs).to_bits(),
+        FloatBin::Sub => (lhs - rhs).to_bits(),
+        FloatBin::Mul => (lhs * rhs).to_bits(),
+        FloatBin::Div => (lhs / rhs).to_bits(),
+        FloatBin::Min => pick_min(lhs.is_nan(), rhs.is_nan(), lhs.total_cmp(&rhs), left, right),
+        FloatBin::Max => pick_max(lhs.is_nan(), rhs.is_nan(), lhs.total_cmp(&rhs), left, right),
+        FloatBin::CopySign => (left & !F32_SIGN) | (right & F32_SIGN),
     }
 }
 
-fn bin_f64(op: FloatBin, left: f64, right: f64) -> f64 {
+fn bin_f64(op: FloatBin, left: u64, right: u64) -> u64 {
+    let lhs = f64::from_bits(left);
+    let rhs = f64::from_bits(right);
     match op {
-        FloatBin::Add => left + right,
-        FloatBin::Sub => left - right,
-        FloatBin::Mul => left * right,
-        FloatBin::Div => left / right,
+        FloatBin::Add => (lhs + rhs).to_bits(),
+        FloatBin::Sub => (lhs - rhs).to_bits(),
+        FloatBin::Mul => (lhs * rhs).to_bits(),
+        FloatBin::Div => (lhs / rhs).to_bits(),
+        FloatBin::Min => pick_min(lhs.is_nan(), rhs.is_nan(), lhs.total_cmp(&rhs), left, right),
+        FloatBin::Max => pick_max(lhs.is_nan(), rhs.is_nan(), lhs.total_cmp(&rhs), left, right),
+        FloatBin::CopySign => (left & !F64_SIGN) | (right & F64_SIGN),
     }
+}
+
+/// A NaN loses to the other operand. `-0` sorts before `+0`, so min of those zeros is `-0`.
+fn pick_min<T>(left_nan: bool, right_nan: bool, order: Ordering, left: T, right: T) -> T {
+    if left_nan {
+        return right;
+    }
+    if right_nan || matches!(order, Ordering::Less | Ordering::Equal) {
+        return left;
+    }
+    right
+}
+
+/// A NaN loses to the other operand. `+0` sorts after `-0`, so max of those zeros is `+0`.
+fn pick_max<T>(left_nan: bool, right_nan: bool, order: Ordering, left: T, right: T) -> T {
+    if left_nan {
+        return right;
+    }
+    if right_nan || matches!(order, Ordering::Greater | Ordering::Equal) {
+        return left;
+    }
+    right
 }
 
 /// Spec: WebAssembly 3.0 §4.3 (`feq`, `fne`, `flt`, `fgt`, `fle`, `fge`).

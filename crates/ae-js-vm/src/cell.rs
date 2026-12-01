@@ -45,6 +45,9 @@ pub(crate) const KIND_SET: u8 = 14;
 pub(crate) const KIND_WEAKMAP: u8 = 15;
 /// Value box for one WeakMap entry. Only the ephemeron table keeps it alive.
 pub(crate) const KIND_WEAK_BOX: u8 = 16;
+/// WeakSet exotic object (ECMA-262 §24.4). `primitive_id` is the ephemeron map id.
+/// The value cell is the member itself, so membership is not a strong edge.
+pub(crate) const KIND_WEAKSET: u8 = 17;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

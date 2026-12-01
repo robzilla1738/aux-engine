@@ -1,4 +1,4 @@
-//! Core builtins (ECMA-262 §19–§22, §24.1 `Map`, §24.2 `Set`, §24.3 `WeakMap`, §25.4 `JSON`, Annex B.2.1–B.2.2).
+//! Core builtins (ECMA-262 §19–§22, §24.1 `Map`, §24.2 `Set`, §24.3 `WeakMap`, §24.4 `WeakSet`, §25.4 `JSON`, Annex B.2.1–B.2.2).
 //!
 //! Native ids are stable: they are stored on function cells and restored with the heap.
 //! `0` is a bytecode function. Class `[[Call]]` for a base constructor is the one gap
@@ -90,6 +90,10 @@ pub(crate) const N_WEAKMAP_GET_OR_INSERT: u32 = 135;
 pub(crate) const N_WEAKMAP_GET_OR_INSERT_COMPUTED: u32 = 136;
 pub(crate) const N_WEAKMAP_HAS: u32 = 137;
 pub(crate) const N_WEAKMAP_SET: u32 = 138;
+pub(crate) const N_WEAKSET: u32 = 139;
+pub(crate) const N_WEAKSET_ADD: u32 = 140;
+pub(crate) const N_WEAKSET_DELETE: u32 = 141;
+pub(crate) const N_WEAKSET_HAS: u32 = 142;
 
 /// Hidden array of canonical cells for symbol WeakMap keys.
 pub(crate) const WEAK_SYMBOL_KEYS: &str = "weak.symbol.keys";
@@ -195,6 +199,7 @@ pub(crate) struct Boot {
     pub map_proto: Root<JsCell>,
     pub set_proto: Root<JsCell>,
     pub weak_map_proto: Root<JsCell>,
+    pub weak_set_proto: Root<JsCell>,
     pub symbol_keys: Root<JsCell>,
 }
 
@@ -953,6 +958,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let weak_map_proto = ordinary(scope)?;
     set_proto(scope, weak_map_proto, object_proto)?;
     let weak_map_ctor = install_weak_map(scope, weak_map_proto, string_proto, function_proto)?;
+    let weak_set_proto = ordinary(scope)?;
+    set_proto(scope, weak_set_proto, object_proto)?;
+    let weak_set_ctor = install_weak_set(scope, weak_set_proto, string_proto, function_proto)?;
     let symbol_keys = blank(scope, KIND_ARRAY)?;
 
     let global = ordinary(scope)?;
@@ -977,6 +985,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Map", map_ctor),
         ("Set", set_ctor),
         ("WeakMap", weak_map_ctor),
+        ("WeakSet", weak_set_ctor),
         ("Math", math),
         ("JSON", json),
     ];
@@ -1103,6 +1112,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         map_proto: scope.root(map_proto)?,
         set_proto: scope.root(set_prototype)?,
         weak_map_proto: scope.root(weak_map_proto)?,
+        weak_set_proto: scope.root(weak_set_proto)?,
         symbol_keys: scope.root(symbol_keys)?,
     })
 }
@@ -1250,6 +1260,10 @@ pub(crate) fn call<'gc>(
         }
         N_WEAKMAP_HAS => vm.weak_map_has(this, arg(0)),
         N_WEAKMAP_SET => vm.weak_map_set(this, arg(0), arg(1)),
+        N_WEAKSET => weak_set_ctor(vm, arg(0), construct, new_target),
+        N_WEAKSET_ADD => vm.weak_set_add(this, arg(0)),
+        N_WEAKSET_DELETE => vm.weak_set_delete(this, arg(0)),
+        N_WEAKSET_HAS => vm.weak_set_has(this, arg(0)),
         N_ARR_IS_ARRAY => Ok(Val::bool(vm.is_array(arg(0))?)),
         N_ARR_ITER => make_iterator(vm, this),
         N_ITER_NEXT => iter_next(vm, this),
@@ -1494,6 +1508,24 @@ fn symbol_ctor<'gc>(
         Some(vm.to_string(desc)?)
     };
     Ok(vm.new_symbol(text))
+}
+
+/// `WeakSet` (ECMA-262 §24.4.1.1). Calling it without `new` is a `TypeError`.
+fn weak_set_ctor<'gc>(
+    vm: &mut Interp<'gc>,
+    iterable: Val<'gc>,
+    construct: bool,
+    new_target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !construct {
+        return Err(vm.type_error("WeakSet constructor cannot be invoked without 'new'"));
+    }
+    let set = vm.new_weak_set()?;
+    let set = apply_new_target(vm, set, new_target)?;
+    if vm.is_nullish(iterable) {
+        return Ok(set);
+    }
+    vm.set_load_iterable(set, iterable)
 }
 
 /// `WeakMap` (ECMA-262 §24.3.1.1). Calling it without `new` is a `TypeError`.
@@ -3399,6 +3431,57 @@ impl Json<'_> {
             }
         }
     }
+}
+
+/// Spec: ECMA-262 §24.4.2 and §24.4.3. No `size`, `clear`, `forEach`, or `@@iterator`.
+fn install_weak_set<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = ctor(scope, "WeakSet", 0, N_WEAKSET, function_proto, proto)?;
+    install(
+        scope,
+        proto,
+        proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "add",
+                id: N_WEAKSET_ADD,
+                length: 1,
+            },
+            Method {
+                name: "delete",
+                id: N_WEAKSET_DELETE,
+                length: 1,
+            },
+            Method {
+                name: "has",
+                id: N_WEAKSET_HAS,
+                length: 1,
+            },
+        ],
+    )?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "WeakSet".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(ctor)
 }
 
 /// Spec: ECMA-262 §24.3.2 and §24.3.3. No `size`, `clear`, `forEach`, or `@@iterator`.

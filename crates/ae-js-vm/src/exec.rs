@@ -361,6 +361,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("regexp.proto", &boot.regexp_proto),
         ("iter.proto", &boot.iter_proto),
         ("map.proto", &boot.map_proto),
+        ("set.proto", &boot.set_proto),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
@@ -648,6 +649,7 @@ pub(crate) struct Interp<'gc> {
     boolean_proto: Gc<'gc, JsCell>,
     bigint_proto: Gc<'gc, JsCell>,
     map_proto: Gc<'gc, JsCell>,
+    set_proto: Gc<'gc, JsCell>,
     pub(crate) error_proto: Gc<'gc, JsCell>,
     pub(crate) type_error_proto: Gc<'gc, JsCell>,
     pub(crate) reference_error_proto: Gc<'gc, JsCell>,

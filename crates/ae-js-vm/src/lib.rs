@@ -54,8 +54,7 @@
 //! bits are rebuilt from its [`ae_gc::GcField`] after a moving collection.
 //!
 //! Absent from this tier: modules, `async`, generators, `Proxy`, `WeakMap`,
-//! typed arrays, `Intl`, `Promise`,
-//! `Intl`, `Temporal`, `Date`, `Set`,
+//! `WeakSet`, typed arrays, `Intl`, `Promise`, `Temporal`, `Date`,
 //! direct `eval` into the caller environment, and an x86-64 or executing JIT.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
 
@@ -526,6 +525,96 @@ mod tests {
             eval(&mut realm, "Object.prototype.toString.call(m)")?,
             "[object Map]"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn set_constructor_methods_and_iteration() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §24.2.1–§24.2.3.
+        for source in [
+            "typeof Set === 'function'",
+            "Set.length === 1",
+            "new Set().size === 0",
+            "new Set(null).size === 0",
+            "new Set(undefined).size === 0",
+            "new Set([]).size === 0",
+            "new Set([1, 1, 2]).size === 2",
+            "new Set().add(1).add(1).has(1)",
+            "Set.prototype.keys === Set.prototype.values",
+            "Set.prototype[Symbol.iterator] === Set.prototype.values",
+            "Object.getPrototypeOf(Set.prototype) === Object.prototype",
+            "Set.prototype.constructor === Set",
+            "Object.getPrototypeOf(new Set()) === Set.prototype",
+            "Set.prototype[Symbol.toStringTag] === 'Set'",
+            "new Set([0, -0]).size === 1",
+            "1 / new Set([-0]).values().next().value === Infinity",
+            "1 / new Map([[-0, 1]]).keys().next().value === Infinity",
+            "new Set([NaN, NaN]).size === 1",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_eq!(
+            eval(&mut realm, "Object.prototype.toString.call(new Set())")?,
+            "[object Set]"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var s = new Set(); s.add('b'); s.add('a'); s.add('b'); \
+                 var order = []; for (const v of s) order.push(v); order.join(',')",
+            )?,
+            "b,a"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var box = {tag: 7}; var seen = []; s.forEach(function(v, k, set) { seen.push(v + ':' + k + ':' + (set === s) + ':' + (this.tag === 7)); }, box); seen.join('|')",
+            )?,
+            "b:b:true:true|a:a:true:true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var pairs = []; for (const e of s.entries()) pairs.push(e.join('=')); pairs.join(',')"
+            )?,
+            "b=b,a=a"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var a = {}; var b = {}; var held = new Set([a]); held.has(a) && !held.has(b) && held.delete(a) && held.size === 0",
+            )?,
+            "true"
+        );
+        assert_throws(&mut realm, "Set()", "TypeError")?;
+        assert_throws(&mut realm, "Set.prototype.add(1)", "TypeError")?;
+        assert_throws(
+            &mut realm,
+            "Set.prototype.has.call(new Map(), 1)",
+            "TypeError",
+        )?;
+        assert_throws(&mut realm, "new Set().forEach(1)", "TypeError")?;
+
+        eval(&mut realm, "let plain = {a: 1}; let n = 41n;")?;
+        let before = realm.snapshot()?;
+        eval(&mut realm, "plain = {a: 2};")?;
+        realm.restore(&before)?;
+        assert_eq!(eval(&mut realm, "plain.a")?, "1");
+        assert_eq!(eval(&mut realm, "n + 1n")?, "42");
+        assert_eq!(eval(&mut realm, "new Set().size")?, "0");
+
+        eval(
+            &mut realm,
+            "let key = {id: 'k'}; let live = new Set([key, 99n]);",
+        )?;
+        let saved = realm.snapshot()?;
+        eval(&mut realm, "live.clear(); key = {};")?;
+        realm.restore(&saved)?;
+        realm.collect_minor()?;
+        assert_eq!(eval(&mut realm, "live.has(key) && live.has(99n)")?, "true");
+        assert_eq!(eval(&mut realm, "live.size")?, "2");
+        assert_eq!(eval(&mut realm, "key.id")?, "k");
         Ok(())
     }
 }

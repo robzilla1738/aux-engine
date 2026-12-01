@@ -27,6 +27,7 @@ use super::{
     CallMode, Fail, Hint, Interp, Meta, PKey, Pending, Phase, TryView, Val, VmError, host,
 };
 
+mod buffer_ops;
 mod exec_ops;
 
 impl<'gc> Interp<'gc> {

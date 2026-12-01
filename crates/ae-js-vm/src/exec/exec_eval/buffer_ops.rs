@@ -1,0 +1,1530 @@
+//! `ArrayBuffer`, `DataView`, and typed arrays.
+//!
+//! Spec: ECMA-262 §6.2.9 (Data Blocks), §7.1.23 (`CanonicalNumericIndexString`),
+//! §23.2 (typed arrays), §25.1 (`ArrayBuffer`), and §25.3 (`DataView`).
+//! `@@species` is not consulted: `slice` and `subarray` use the intrinsic
+//! constructor of the same element type. `SharedArrayBuffer` and `Atomics` are absent.
+
+use ae_gc::{ExternalHandle, ExternalTypeTag, Gc};
+
+use crate::bigint::BigInt;
+use crate::buffer::{
+    self, EL_BIGINT64, element_is_bigint, element_name, element_size, is_auto_length,
+};
+use crate::cell::{JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_TYPED_ARRAY};
+use crate::native::{self, SYM_ITERATOR};
+
+use super::super::exec_run::{canonical_numeric_index, fail_gc};
+use super::super::{CallMode, Fail, Interp, PKey, Val};
+
+const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
+
+struct Buf<'gc> {
+    cell: Gc<'gc, JsCell>,
+    handle: ExternalHandle,
+    len: u64,
+    resizable: bool,
+    max: u64,
+}
+
+struct View<'gc> {
+    buffer: Gc<'gc, JsCell>,
+    kind: u32,
+    offset: u64,
+    stored: f64,
+}
+
+struct ViewSlots<'gc> {
+    buffer: Option<Gc<'gc, JsCell>>,
+    offset: u64,
+    stored: f64,
+    kind: u32,
+}
+
+enum Raw {
+    Number(f64),
+    Big(BigInt),
+}
+
+impl<'gc> Interp<'gc> {
+    pub(crate) fn buffer_native(
+        &mut self,
+        id: u32,
+        callee: Val<'gc>,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
+        match id {
+            native::N_ARRAY_BUFFER => {
+                self.array_buffer_ctor(arg(0), arg(1), args.len() >= 2, new_target, construct)
+            }
+            native::N_ARRAY_BUFFER_IS_VIEW => Ok(Val::bool(self.is_buffer_view(arg(0))?)),
+            native::N_AB_BYTE_LENGTH => self.ab_byte_length(this),
+            native::N_AB_MAX_BYTE_LENGTH => self.ab_max_byte_length(this),
+            native::N_AB_RESIZABLE => self.ab_resizable(this),
+            native::N_AB_DETACHED => self.ab_detached(this),
+            native::N_AB_SLICE => self.ab_slice(this, arg(0), arg(1), args.len() >= 2),
+            native::N_AB_RESIZE => self.ab_resize(this, arg(0)),
+            native::N_AB_TRANSFER => self.ab_transfer(this, arg(0), !args.is_empty(), false),
+            native::N_AB_TRANSFER_FIXED => self.ab_transfer(this, arg(0), !args.is_empty(), true),
+            native::N_TYPED_ARRAY => self.typed_ctor(callee, args, new_target, construct),
+            native::N_TA_BUFFER => self.ta_buffer(this),
+            native::N_TA_BYTE_LENGTH => self.ta_byte_length(this),
+            native::N_TA_BYTE_OFFSET => self.ta_byte_offset(this),
+            native::N_TA_LENGTH => self.ta_length(this),
+            native::N_TA_AT => self.ta_at(this, arg(0)),
+            native::N_TA_SET => self.ta_set(this, arg(0), arg(1)),
+            native::N_TA_SUBARRAY => self.ta_subarray(this, arg(0), arg(1), args.len() >= 2),
+            native::N_TA_SLICE => self.ta_slice(this, arg(0), arg(1), args.len() >= 2),
+            native::N_TA_FILL => self.ta_fill(this, arg(0), arg(1), arg(2), args.len() >= 3),
+            native::N_TA_JOIN => self.ta_join(this, arg(0)),
+            native::N_TA_REVERSE => self.ta_reverse(this),
+            native::N_TA_INDEX_OF => self.ta_search(this, arg(0), arg(1), false),
+            native::N_TA_INCLUDES => self.ta_search(this, arg(0), arg(1), true),
+            native::N_TA_FOR_EACH => self.ta_for_each(this, arg(0), arg(1)),
+            native::N_TA_VALUES => self.ta_values(this),
+            native::N_DATA_VIEW => {
+                self.data_view_ctor(arg(0), arg(1), arg(2), args.len(), new_target, construct)
+            }
+            native::N_DV_BUFFER => self.dv_buffer(this),
+            native::N_DV_BYTE_LENGTH => self.dv_byte_length(this),
+            native::N_DV_BYTE_OFFSET => self.dv_byte_offset(this),
+            native::N_DV_GET => self.data_view_op(callee, this, arg(0), None, arg(1)),
+            native::N_DV_SET => self.data_view_op(callee, this, arg(0), Some(arg(1)), arg(2)),
+            _ => Err(super::super::host(format!("unknown buffer native {id}"))),
+        }
+    }
+
+    pub(super) fn typed_numeric_index(&self, key: &PKey) -> Option<f64> {
+        match key {
+            PKey::Index(index) => Some(f64::from(*index)),
+            PKey::Str(text) => canonical_numeric_index(text),
+            PKey::Sym(_) => None,
+        }
+    }
+
+    pub(crate) fn typed_array_get(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: f64,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        let exposed = self.exposed_count(&view)?;
+        let Some(index) = finite_index(index) else {
+            return Ok(Val::undef());
+        };
+        if index >= exposed {
+            return Ok(Val::undef());
+        }
+        self.load_value(&view, index)
+    }
+
+    pub(crate) fn typed_array_set(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: f64,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let kind = self.cell_u32(cell)?;
+        let raw = self.convert_raw(kind, value)?;
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        let exposed = self.exposed_count(&view)?;
+        let Some(index) = finite_index(index) else {
+            return Ok(());
+        };
+        if index >= exposed {
+            return Ok(());
+        }
+        self.store_raw(&view, index, &raw)
+    }
+
+    pub(crate) fn typed_array_has_index(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: f64,
+    ) -> Result<bool, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(false);
+        }
+        let exposed = self.exposed_count(&view)?;
+        Ok(finite_index(index).is_some_and(|index| index < exposed))
+    }
+
+    pub(crate) fn typed_array_length_value(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<f64, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        Ok(self.exposed_count(&view)? as f64)
+    }
+
+    /// Index count for `[[OwnPropertyKeys]]`. Detached and out-of-bounds views contribute none.
+    pub(crate) fn typed_array_key_count(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<u64, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(0);
+        }
+        self.exposed_count(&view)
+    }
+
+    pub(crate) fn define_typed_index(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        index: f64,
+        desc: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        if self.desc_flag(desc, "configurable")? == Some(false)
+            || self.desc_flag(desc, "enumerable")? == Some(false)
+            || self.desc_flag(desc, "writable")? == Some(false)
+        {
+            return Err(self.type_error("Cannot redefine typed array index"));
+        }
+        let accessor = self.own_has(desc, &PKey::Str("get".to_owned()))?
+            || self.own_has(desc, &PKey::Str("set".to_owned()))?;
+        if accessor {
+            return Err(self.type_error("Cannot redefine typed array index"));
+        }
+        if !self.typed_array_has_index(cell, index)? {
+            return Err(self.type_error("Cannot define an invalid typed array index"));
+        }
+        if self.own_has(desc, &PKey::Str("value".to_owned()))? {
+            let value = self.get_str(desc, "value")?;
+            self.typed_array_set(cell, index, value)?;
+        }
+        Ok(())
+    }
+
+    fn array_buffer_ctor(
+        &mut self,
+        length: Val<'gc>,
+        options: Val<'gc>,
+        has_options: bool,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("ArrayBuffer must be called with new"));
+        }
+        let byte_len = if self.is_undefined(length) {
+            0
+        } else {
+            self.to_index(length)?
+        };
+        let mut max = None;
+        if has_options && !self.is_undefined(options) {
+            if !self.is_object(options)? {
+                return Err(self.type_error("ArrayBuffer options must be an object"));
+            }
+            let raw = self.get_str(options, "maxByteLength")?;
+            if !self.is_undefined(raw) {
+                let limit = self.to_index(raw)?;
+                if limit < byte_len {
+                    return Err(self.range_error("maxByteLength is less than byteLength"));
+                }
+                max = Some(limit);
+            }
+        }
+        let cell = self.alloc_buffer(byte_len, max, None)?;
+        native::apply_new_target(self, Val::from_cell(cell), new_target)
+    }
+
+    fn typed_ctor(
+        &mut self,
+        callee: Val<'gc>,
+        args: &[Val<'gc>],
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let kind = self.callee_kind(callee)?;
+        if !construct {
+            let message = format!("{} must be called with new", element_name(kind));
+            return Err(self.type_error(&message));
+        }
+        let first = args.first().copied().unwrap_or_else(Val::undef);
+        if args.is_empty() || self.is_undefined(first) {
+            return self.alloc_typed_len(kind, 0, new_target);
+        }
+        if self.is_object(first)? {
+            if self.cell_kind(first)? == Some(KIND_TYPED_ARRAY) {
+                return self.typed_from_typed(kind, first, new_target);
+            }
+            if self.cell_kind(first)? == Some(KIND_ARRAY_BUFFER) {
+                return self.typed_from_buffer(kind, first, args, new_target);
+            }
+            let method = self.get(first, PKey::Sym(SYM_ITERATOR), first)?;
+            if !self.is_undefined(method) {
+                return self.typed_from_iter(kind, first, new_target);
+            }
+            return self.typed_from_list(kind, first, new_target);
+        }
+        let len = self.to_index(first)?;
+        self.alloc_typed_len(kind, len, new_target)
+    }
+
+    fn data_view_ctor(
+        &mut self,
+        buffer: Val<'gc>,
+        offset: Val<'gc>,
+        length: Val<'gc>,
+        argc: usize,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("DataView must be called with new"));
+        }
+        let Some(buf) = self.kind_cell(buffer, KIND_ARRAY_BUFFER)? else {
+            return Err(self.type_error("DataView expects an ArrayBuffer"));
+        };
+        let byte_offset = if argc >= 2 && !self.is_undefined(offset) {
+            self.to_index(offset)?
+        } else {
+            0
+        };
+        let explicit = if argc >= 3 && !self.is_undefined(length) {
+            Some(self.to_index(length)?)
+        } else {
+            None
+        };
+        let info = self.buf_of(buf)?;
+        if byte_offset > info.limit() {
+            return Err(self.range_error("DataView offset is out of range"));
+        }
+        let stored = match explicit {
+            Some(len) => {
+                let end = byte_offset
+                    .checked_add(len)
+                    .ok_or_else(|| self.range_error("DataView length is out of range"))?;
+                if end > info.limit() {
+                    return Err(self.range_error("DataView length is out of range"));
+                }
+                len as f64
+            }
+            None if info.resizable => f64::NAN,
+            None => {
+                if byte_offset > info.len {
+                    return Err(self.range_error("DataView offset is out of range"));
+                }
+                (info.len - byte_offset) as f64
+            }
+        };
+        let proto = self.data_view_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_DATA_VIEW);
+            cell.proto = token.field(proto);
+            cell.number = byte_offset as f64;
+            cell.length = stored;
+            cell.target = token.field(buf);
+            cell
+        })?;
+        native::apply_new_target(self, Val::from_cell(cell), new_target)
+    }
+
+    fn alloc_typed_len(
+        &mut self,
+        kind: u32,
+        len: u64,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let bytes = len
+            .checked_mul(element_size(kind) as u64)
+            .ok_or_else(|| self.range_error("Invalid typed array length"))?;
+        let buffer = self.alloc_buffer(bytes, None, None)?;
+        let stored = self.exact_len(len)?;
+        self.make_typed(kind, buffer, 0, stored, new_target)
+    }
+
+    fn typed_from_typed(
+        &mut self,
+        kind: u32,
+        source: Val<'gc>,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let src = source
+            .cell
+            .ok_or_else(|| self.type_error("TypedArray source is invalid"))?;
+        let src_kind = self.cell_u32(src)?;
+        if element_is_bigint(kind) != element_is_bigint(src_kind) {
+            return Err(
+                self.type_error("Source and target typed arrays must have the same content type")
+            );
+        }
+        let src_view = self.typed_view(src)?;
+        self.require_attached(src_view.buffer)?;
+        let len = self.exposed_count(&src_view)?;
+        let dest = self.alloc_typed_len(kind, len, new_target)?;
+        let Some(dest_cell) = dest.cell else {
+            return Ok(dest);
+        };
+        if kind == src_kind {
+            let dest_view = self.typed_view(dest_cell)?;
+            self.copy_bytes(&src_view, &dest_view, len)?;
+        } else {
+            for index in 0..len {
+                let value = self.load_value(&src_view, index)?;
+                self.typed_array_set(dest_cell, index as f64, value)?;
+            }
+        }
+        Ok(dest)
+    }
+
+    fn typed_from_buffer(
+        &mut self,
+        kind: u32,
+        buffer: Val<'gc>,
+        args: &[Val<'gc>],
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(buf) = buffer.cell else {
+            return Err(self.type_error("TypedArray expects an ArrayBuffer"));
+        };
+        let offset = if args.len() >= 2 && !self.is_undefined(args[1]) {
+            self.to_index(args[1])?
+        } else {
+            0
+        };
+        let explicit = if args.len() >= 3 && !self.is_undefined(args[2]) {
+            Some(self.to_index(args[2])?)
+        } else {
+            None
+        };
+        let info = self.buf_of(buf)?;
+        let size = element_size(kind) as u64;
+        if size == 0 || offset % size != 0 {
+            return Err(self.range_error("TypedArray offset is not aligned"));
+        }
+        if offset > info.limit() {
+            return Err(self.range_error("TypedArray offset is out of range"));
+        }
+        let stored = match explicit {
+            Some(len) => {
+                let bytes = len
+                    .checked_mul(size)
+                    .and_then(|bytes| offset.checked_add(bytes))
+                    .ok_or_else(|| self.range_error("TypedArray length is out of range"))?;
+                if bytes > info.limit() {
+                    return Err(self.range_error("TypedArray length is out of range"));
+                }
+                self.exact_len(len)?
+            }
+            None if info.resizable => f64::NAN,
+            None => {
+                if offset > info.len || (info.len - offset) % size != 0 {
+                    return Err(self.range_error("TypedArray length is not aligned"));
+                }
+                self.exact_len((info.len - offset) / size)?
+            }
+        };
+        self.make_typed(kind, buf, offset, stored, new_target)
+    }
+
+    fn typed_from_iter(
+        &mut self,
+        kind: u32,
+        source: Val<'gc>,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let values = self.collect_iter(source)?;
+        let len = u64::try_from(values.len())
+            .map_err(|_| self.range_error("Invalid typed array length"))?;
+        let dest = self.alloc_typed_len(kind, len, new_target)?;
+        let Some(cell) = dest.cell else {
+            return Ok(dest);
+        };
+        for (index, value) in values.into_iter().enumerate() {
+            let Ok(index) = u64::try_from(index) else {
+                break;
+            };
+            self.typed_array_set(cell, index as f64, value)?;
+        }
+        Ok(dest)
+    }
+
+    fn typed_from_list(
+        &mut self,
+        kind: u32,
+        source: Val<'gc>,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let length = self.get_str(source, "length")?;
+        let integer = self.to_integer(length)?;
+        let len = self.list_len(integer)?;
+        let dest = self.alloc_typed_len(kind, len, new_target)?;
+        let Some(cell) = dest.cell else {
+            return Ok(dest);
+        };
+        for index in 0..len {
+            let value = self.value_at(source, index)?;
+            self.typed_array_set(cell, index as f64, value)?;
+        }
+        Ok(dest)
+    }
+
+    fn collect_iter(&mut self, source: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+        let iter = self.get_iterator(source)?;
+        let mut values = Vec::new();
+        loop {
+            let next = match self.get_str(iter, "next") {
+                Ok(next) => next,
+                Err(fail) => {
+                    let _ = self.iter_close(iter);
+                    return Err(fail);
+                }
+            };
+            let result = match self.call_value(next, iter, &[], CallMode::Call) {
+                Ok(result) => result,
+                Err(fail) => {
+                    let _ = self.iter_close(iter);
+                    return Err(fail);
+                }
+            };
+            if !self.is_object(result)? {
+                let _ = self.iter_close(iter);
+                return Err(self.type_error("Iterator result is not an object"));
+            }
+            let done = match self.get_str(result, "done") {
+                Ok(done) => done,
+                Err(fail) => {
+                    let _ = self.iter_close(iter);
+                    return Err(fail);
+                }
+            };
+            if self.to_boolean(done)? {
+                return Ok(values);
+            }
+            match self.get_str(result, "value") {
+                Ok(value) => values.push(value),
+                Err(fail) => {
+                    let _ = self.iter_close(iter);
+                    return Err(fail);
+                }
+            }
+        }
+    }
+
+    fn make_typed(
+        &mut self,
+        kind: u32,
+        buffer: Gc<'gc, JsCell>,
+        offset: u64,
+        stored: f64,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self
+            .typed_protos
+            .get(usize::try_from(kind).unwrap_or(usize::MAX))
+            .copied()
+            .ok_or_else(|| self.type_error("bad typed array kind"))?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_TYPED_ARRAY);
+            cell.proto = token.field(proto);
+            cell.primitive_id = kind;
+            cell.number = offset as f64;
+            cell.length = stored;
+            cell.target = token.field(buffer);
+            cell
+        })?;
+        native::apply_new_target(self, Val::from_cell(cell), new_target)
+    }
+
+    fn alloc_buffer(
+        &mut self,
+        len: u64,
+        max: Option<u64>,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let bytes = match bytes {
+            Some(bytes) => bytes,
+            None => {
+                let size = usize::try_from(len)
+                    .map_err(|_| self.range_error("Invalid array buffer length"))?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(size)
+                    .map_err(|_| self.range_error("Array buffer allocation failed"))?;
+                bytes.resize(size, 0);
+                bytes
+            }
+        };
+        let handle = self
+            .scope
+            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
+            .map_err(fail_gc)?;
+        let proto = self.array_buffer_proto;
+        let resizable = max.is_some();
+        let max_n = max.unwrap_or(0) as f64;
+        let len_n = len as f64;
+        let cell = match self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
+            cell.proto = token.field(proto);
+            cell.primitive_id = handle.raw();
+            cell.strict = resizable;
+            cell.number = max_n;
+            cell.length = len_n;
+            cell
+        }) {
+            Ok(cell) => cell,
+            Err(fail) => {
+                let _ = self
+                    .scope
+                    .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
+                return Err(fail);
+            }
+        };
+        self.scope.finalization_register(
+            self.buffer_registry,
+            cell.erase(),
+            u64::from(handle.raw()),
+            None,
+            Some(u64::from(handle.raw())),
+        );
+        Ok(cell)
+    }
+
+    fn ab_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let info = self.buffer_receiver(this)?;
+        Ok(Val::number(info.len as f64))
+    }
+
+    fn ab_max_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let info = self.buffer_receiver(this)?;
+        Ok(Val::number(
+            if info.resizable { info.max } else { info.len } as f64,
+        ))
+    }
+
+    fn ab_resizable(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let info = self.buffer_receiver(this)?;
+        Ok(Val::bool(info.resizable))
+    }
+
+    fn ab_detached(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.buffer_cell(this)?;
+        Ok(Val::bool(self.is_detached(cell)?))
+    }
+
+    fn ab_resize(&mut self, this: Val<'gc>, length: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let info = self.buffer_receiver(this)?;
+        if !info.resizable {
+            return Err(self.type_error("ArrayBuffer is not resizable"));
+        }
+        let new_len = self.to_index(length)?;
+        if new_len > info.max {
+            return Err(self.range_error("ArrayBuffer resize exceeds maxByteLength"));
+        }
+        self.resize_store(info.handle, new_len)?;
+        self.scope
+            .mutate_cell(info.cell, |cell, _| cell.length = new_len as f64)
+            .map_err(fail_gc)?;
+        Ok(Val::undef())
+    }
+
+    fn ab_slice(
+        &mut self,
+        this: Val<'gc>,
+        start: Val<'gc>,
+        end: Val<'gc>,
+        has_end: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let info = self.buffer_receiver(this)?;
+        let from = clamp_byte(info.len, self.to_integer(start)?);
+        let to = if has_end {
+            clamp_byte(info.len, self.to_integer(end)?)
+        } else {
+            info.len
+        };
+        let to = to.max(from);
+        let bytes = self.read_span(info.handle, from, to - from)?;
+        let len = bytes.len() as u64;
+        let cell = self.alloc_buffer(len, None, Some(bytes))?;
+        Ok(Val::from_cell(cell))
+    }
+
+    fn ab_transfer(
+        &mut self,
+        this: Val<'gc>,
+        length: Val<'gc>,
+        has_length: bool,
+        fixed: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let info = self.buffer_receiver(this)?;
+        let new_len = if has_length && !self.is_undefined(length) {
+            self.to_index(length)?
+        } else {
+            info.len
+        };
+        let keep_resizable = info.resizable && !fixed;
+        if keep_resizable && new_len > info.max {
+            return Err(self.range_error("ArrayBuffer transfer exceeds maxByteLength"));
+        }
+        self.resize_store(info.handle, new_len)?;
+        let token = u64::from(info.handle.raw());
+        self.scope
+            .finalization_unregister(self.buffer_registry, token);
+        self.scope
+            .mutate_cell(info.cell, |cell, _| cell.primitive_id = 0)
+            .map_err(fail_gc)?;
+        let proto = self.array_buffer_proto;
+        let max_n = if keep_resizable { info.max as f64 } else { 0.0 };
+        let cell = match self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ARRAY_BUFFER);
+            cell.proto = token.field(proto);
+            cell.primitive_id = info.handle.raw();
+            cell.strict = keep_resizable;
+            cell.number = max_n;
+            cell.length = new_len as f64;
+            cell
+        }) {
+            Ok(cell) => cell,
+            Err(fail) => {
+                let _ = self.scope.mutate_cell(info.cell, |cell, _| {
+                    cell.primitive_id = info.handle.raw();
+                    cell.length = new_len as f64;
+                });
+                self.scope.finalization_register(
+                    self.buffer_registry,
+                    info.cell.erase(),
+                    token,
+                    None,
+                    Some(token),
+                );
+                return Err(fail);
+            }
+        };
+        self.scope.finalization_register(
+            self.buffer_registry,
+            cell.erase(),
+            token,
+            None,
+            Some(token),
+        );
+        Ok(Val::from_cell(cell))
+    }
+
+    fn ta_buffer(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let view = self.typed_receiver(this)?;
+        self.require_attached(view.buffer)?;
+        Ok(Val::from_cell(view.buffer))
+    }
+
+    fn ta_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        Ok(Val::number(self.typed_array_length_value(cell)?))
+    }
+
+    fn ta_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let view = self.typed_receiver(this)?;
+        self.require_attached(view.buffer)?;
+        if self.view_oob(&view)? {
+            return Ok(Val::number(0.0));
+        }
+        Ok(Val::number(
+            (self.exposed_count(&view)? * element_size(view.kind) as u64) as f64,
+        ))
+    }
+
+    fn ta_byte_offset(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let view = self.typed_receiver(this)?;
+        self.require_attached(view.buffer)?;
+        if self.view_oob(&view)? {
+            return Ok(Val::number(0.0));
+        }
+        Ok(Val::number(view.offset as f64))
+    }
+
+    fn ta_values(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        self.make_iterator(this)
+    }
+
+    fn ta_at(&mut self, this: Val<'gc>, index: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.typed_array_length_value(cell)?;
+        let mut k = self.to_integer(index)?;
+        if k.is_finite() && k < 0.0 {
+            k += len;
+        }
+        if !(0.0..len).contains(&k) {
+            return Ok(Val::undef());
+        }
+        self.typed_array_get(cell, k)
+    }
+
+    fn ta_set(
+        &mut self,
+        this: Val<'gc>,
+        source: Val<'gc>,
+        offset: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        let target_len = self.exposed_count(&view)?;
+        let start = self.element_offset(offset)?;
+        if self.cell_kind(source)? == Some(KIND_TYPED_ARRAY) {
+            let src = source
+                .cell
+                .ok_or_else(|| self.type_error("TypedArray source is invalid"))?;
+            let src_kind = self.cell_u32(src)?;
+            if element_is_bigint(view.kind) != element_is_bigint(src_kind) {
+                return Err(self
+                    .type_error("Source and target typed arrays must have the same content type"));
+            }
+            let src_view = self.typed_view(src)?;
+            self.require_attached(src_view.buffer)?;
+            let src_len = self.exposed_count(&src_view)?;
+            self.fit(start, src_len, target_len)?;
+            if view.kind == src_kind {
+                self.copy_bytes_at(&src_view, &view, src_len, start)?;
+            } else {
+                let mut values = Vec::new();
+                for index in 0..src_len {
+                    values.push(self.load_value(&src_view, index)?);
+                }
+                for (index, value) in values.into_iter().enumerate() {
+                    self.typed_array_set(cell, (start + index as u64) as f64, value)?;
+                }
+            }
+            return Ok(Val::undef());
+        }
+        let list = self.to_object(source)?;
+        let length = self.get_str(list, "length")?;
+        let integer = self.to_integer(length)?;
+        let src_len = self.list_len(integer)?;
+        self.fit(start, src_len, target_len)?;
+        let mut values = Vec::new();
+        for index in 0..src_len {
+            values.push(self.value_at(list, index)?);
+        }
+        for (index, value) in values.into_iter().enumerate() {
+            self.typed_array_set(cell, (start + index as u64) as f64, value)?;
+        }
+        Ok(Val::undef())
+    }
+
+    fn ta_subarray(
+        &mut self,
+        this: Val<'gc>,
+        start: Val<'gc>,
+        end: Val<'gc>,
+        has_end: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        let len = self.exposed_count(&view)?;
+        let (from, to) = self.element_range(len, start, end, has_end)?;
+        let size = element_size(view.kind) as u64;
+        let offset = view.offset + from * size;
+        let stored = self.exact_len(to - from)?;
+        self.make_typed(view.kind, view.buffer, offset, stored, Val::undef())
+    }
+
+    fn ta_slice(
+        &mut self,
+        this: Val<'gc>,
+        start: Val<'gc>,
+        end: Val<'gc>,
+        has_end: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        let len = self.exposed_count(&view)?;
+        let (from, to) = self.element_range(len, start, end, has_end)?;
+        let count = to - from;
+        let dest = self.alloc_typed_len(view.kind, count, Val::undef())?;
+        let Some(dest_cell) = dest.cell else {
+            return Ok(dest);
+        };
+        let dest_view = self.typed_view(dest_cell)?;
+        let shifted = View {
+            offset: view.offset + from * element_size(view.kind) as u64,
+            ..view
+        };
+        self.copy_bytes(&shifted, &dest_view, count)?;
+        Ok(dest)
+    }
+
+    fn ta_fill(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+        start: Val<'gc>,
+        end: Val<'gc>,
+        has_end: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        let raw = self.convert_raw(view.kind, value)?;
+        let len = self.exposed_count(&view)?;
+        let (from, to) = self.element_range(len, start, end, has_end)?;
+        for index in from..to {
+            self.store_raw(&view, index, &raw)?;
+        }
+        Ok(this)
+    }
+
+    fn ta_reverse(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        let len = self.exposed_count(&view)?;
+        let mut values = Vec::new();
+        for index in 0..len {
+            values.push(self.load_raw(&view, index)?);
+        }
+        for (index, raw) in values.into_iter().rev().enumerate() {
+            let Ok(index) = u64::try_from(index) else {
+                break;
+            };
+            self.store_raw(&view, index, &raw)?;
+        }
+        Ok(this)
+    }
+
+    fn ta_join(&mut self, this: Val<'gc>, separator: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.typed_array_length_value(cell)?;
+        let sep = if self.is_undefined(separator) {
+            ",".to_owned()
+        } else {
+            self.to_string(separator)?
+        };
+        let mut out = String::new();
+        let count = len as u64;
+        for index in 0..count {
+            if index > 0 {
+                out.push_str(&sep);
+            }
+            let value = self.typed_array_get(cell, index as f64)?;
+            out.push_str(&self.to_string(value)?);
+        }
+        self.new_string(&out)
+    }
+
+    fn ta_search(
+        &mut self,
+        this: Val<'gc>,
+        search: Val<'gc>,
+        from: Val<'gc>,
+        includes: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.typed_array_length_value(cell)? as u64;
+        if len == 0 {
+            return Ok(if includes {
+                Val::bool(false)
+            } else {
+                Val::number(-1.0)
+            });
+        }
+        let start = if self.is_undefined(from) {
+            0
+        } else {
+            clamp_byte(len, self.to_integer(from)?)
+        };
+        if start >= len && !includes {
+            return Ok(Val::number(-1.0));
+        }
+        for index in start..len {
+            let value = self.typed_array_get(cell, index as f64)?;
+            let found = if includes {
+                self.same_value_zero(value, search)?
+            } else {
+                self.strict_eq(value, search)?
+            };
+            if found {
+                return Ok(if includes {
+                    Val::bool(true)
+                } else {
+                    Val::number(index as f64)
+                });
+            }
+        }
+        Ok(if includes {
+            Val::bool(false)
+        } else {
+            Val::number(-1.0)
+        })
+    }
+
+    fn ta_for_each(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        this_arg: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("TypedArray forEach callback is not a function"));
+        }
+        let len = self.typed_array_length_value(cell)?;
+        for index in 0..len as u64 {
+            let value = self.typed_array_get(cell, index as f64)?;
+            self.call_value(
+                callback,
+                this_arg,
+                &[value, Val::number(index as f64), this],
+                CallMode::Call,
+            )?;
+        }
+        Ok(Val::undef())
+    }
+
+    fn dv_buffer(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let view = self.data_receiver(this)?;
+        self.require_attached(view.buffer)?;
+        Ok(Val::from_cell(view.buffer))
+    }
+
+    fn dv_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let view = self.data_receiver(this)?;
+        self.require_attached(view.buffer)?;
+        Ok(Val::number(self.data_len(&view)? as f64))
+    }
+
+    fn dv_byte_offset(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let view = self.data_receiver(this)?;
+        self.require_attached(view.buffer)?;
+        Ok(Val::number(view.offset as f64))
+    }
+
+    fn data_view_op(
+        &mut self,
+        callee: Val<'gc>,
+        this: Val<'gc>,
+        offset: Val<'gc>,
+        value: Option<Val<'gc>>,
+        endian: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let kind = self.callee_kind(callee)?;
+        let view = self.data_receiver(this)?;
+        let width = element_size(kind);
+        let at = self.to_index(offset)?;
+        let raw = match &value {
+            Some(value) => Some(self.convert_raw(kind, *value)?),
+            None => None,
+        };
+        let little = width > 1 && self.to_boolean(endian)?;
+        self.require_attached(view.buffer)?;
+        let available = self.data_len(&view)?;
+        let end = at
+            .checked_add(width as u64)
+            .ok_or_else(|| self.range_error("DataView offset is out of range"))?;
+        if end > available {
+            return Err(self.range_error("DataView offset is out of range"));
+        }
+        let abs = view.offset + at;
+        let info = self.buf_of(view.buffer)?;
+        if let Some(raw) = raw {
+            let packed = pack_raw(kind, &raw, little);
+            self.write_span(info.handle, abs, &packed[..width])?;
+            Ok(Val::undef())
+        } else {
+            let bytes = self.read_span(info.handle, abs, width as u64)?;
+            unpack_raw(kind, &bytes, little, self)
+        }
+    }
+
+    fn is_buffer_view(&self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        Ok(matches!(
+            self.cell_kind(value)?,
+            Some(KIND_TYPED_ARRAY | KIND_DATA_VIEW)
+        ))
+    }
+
+    fn buffer_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        self.kind_cell(this, KIND_ARRAY_BUFFER)?
+            .ok_or_else(|| self.type_error("ArrayBuffer method called on incompatible receiver"))
+    }
+
+    fn buffer_receiver(&mut self, this: Val<'gc>) -> Result<Buf<'gc>, Fail<'gc>> {
+        let cell = self.buffer_cell(this)?;
+        self.buf_of(cell)
+    }
+
+    fn typed_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        self.kind_cell(this, KIND_TYPED_ARRAY)?
+            .ok_or_else(|| self.type_error("TypedArray method called on incompatible receiver"))
+    }
+
+    fn typed_receiver(&mut self, this: Val<'gc>) -> Result<View<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        self.typed_view(cell)
+    }
+
+    fn data_receiver(&mut self, this: Val<'gc>) -> Result<View<'gc>, Fail<'gc>> {
+        let cell = self
+            .kind_cell(this, KIND_DATA_VIEW)?
+            .ok_or_else(|| self.type_error("DataView method called on incompatible receiver"))?;
+        let slots = self.view_slots(cell)?;
+        let buffer = slots
+            .buffer
+            .ok_or_else(|| self.type_error("DataView has no buffer"))?;
+        Ok(View {
+            buffer,
+            kind: 0,
+            offset: slots.offset,
+            stored: slots.stored,
+        })
+    }
+
+    fn buf_of(&mut self, cell: Gc<'gc, JsCell>) -> Result<Buf<'gc>, Fail<'gc>> {
+        let (id, resizable, max_n) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (object.primitive_id, object.strict, object.number)
+        };
+        if id == 0 {
+            return Err(self.type_error("ArrayBuffer is detached"));
+        }
+        let handle = ExternalHandle::from_raw(id);
+        let len = {
+            let store = self
+                .scope
+                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .map_err(fail_gc)?;
+            u64::try_from(store.len()).unwrap_or(0)
+        };
+        let max = if resizable {
+            finite_index(max_n).unwrap_or(len)
+        } else {
+            len
+        };
+        Ok(Buf {
+            cell,
+            handle,
+            len,
+            resizable,
+            max,
+        })
+    }
+
+    fn typed_view(&mut self, cell: Gc<'gc, JsCell>) -> Result<View<'gc>, Fail<'gc>> {
+        let slots = self.view_slots(cell)?;
+        let buffer = slots
+            .buffer
+            .ok_or_else(|| self.type_error("TypedArray has no buffer"))?;
+        Ok(View {
+            buffer,
+            kind: slots.kind,
+            offset: slots.offset,
+            stored: slots.stored,
+        })
+    }
+
+    fn view_slots(&self, cell: Gc<'gc, JsCell>) -> Result<ViewSlots<'gc>, Fail<'gc>> {
+        let (kind, offset_n, stored) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (object.primitive_id, object.number, object.length)
+        };
+        let buffer = self
+            .scope
+            .read_field(cell, |object| &object.target)
+            .map_err(fail_gc)?;
+        let offset = finite_index(offset_n).unwrap_or(0);
+        Ok(ViewSlots {
+            buffer,
+            offset,
+            stored,
+            kind,
+        })
+    }
+
+    fn is_detached(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id == 0)
+    }
+
+    fn require_attached(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        if self.is_detached(cell)? {
+            Err(self.type_error("ArrayBuffer is detached"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn exposed_count(&mut self, view: &View<'gc>) -> Result<u64, Fail<'gc>> {
+        let info = self.buf_of(view.buffer)?;
+        Ok(exposed_elements(view, info.len))
+    }
+
+    fn view_oob(&mut self, view: &View<'gc>) -> Result<bool, Fail<'gc>> {
+        let info = self.buf_of(view.buffer)?;
+        Ok(view_is_oob(view, info.len))
+    }
+
+    fn data_len(&mut self, view: &View<'gc>) -> Result<u64, Fail<'gc>> {
+        let info = self.buf_of(view.buffer)?;
+        Ok(exposed_bytes(view.offset, view.stored, info.len))
+    }
+
+    fn convert_raw(&mut self, kind: u32, value: Val<'gc>) -> Result<Raw, Fail<'gc>> {
+        if element_is_bigint(kind) {
+            Ok(Raw::Big(self.to_bigint(value)?))
+        } else {
+            Ok(Raw::Number(self.to_number(value)?))
+        }
+    }
+
+    fn load_value(&mut self, view: &View<'gc>, index: u64) -> Result<Val<'gc>, Fail<'gc>> {
+        match self.load_raw(view, index)? {
+            Raw::Number(number) => Ok(Val::number(number)),
+            Raw::Big(bigint) => Ok(self.new_bigint(bigint)),
+        }
+    }
+
+    fn load_raw(&mut self, view: &View<'gc>, index: u64) -> Result<Raw, Fail<'gc>> {
+        let info = self.buf_of(view.buffer)?;
+        let width = element_size(view.kind);
+        let at = view.offset + index * width as u64;
+        let bytes = self.read_span(info.handle, at, width as u64)?;
+        let bits = buffer::unpack_uint(&bytes, true);
+        if element_is_bigint(view.kind) {
+            let bigint = if view.kind == EL_BIGINT64 {
+                BigInt::from_i64(bits as i64)
+            } else {
+                BigInt::from_u64(bits)
+            };
+            Ok(Raw::Big(bigint))
+        } else {
+            Ok(Raw::Number(buffer::number_from_bits(view.kind, bits)))
+        }
+    }
+
+    fn store_raw(&mut self, view: &View<'gc>, index: u64, raw: &Raw) -> Result<(), Fail<'gc>> {
+        let info = self.buf_of(view.buffer)?;
+        let width = element_size(view.kind);
+        let packed = pack_raw(view.kind, raw, true);
+        let at = view.offset + index * width as u64;
+        self.write_span(info.handle, at, &packed[..width])
+    }
+
+    fn copy_bytes(
+        &mut self,
+        src: &View<'gc>,
+        dest: &View<'gc>,
+        count: u64,
+    ) -> Result<(), Fail<'gc>> {
+        self.copy_bytes_at(src, dest, count, 0)
+    }
+
+    fn copy_bytes_at(
+        &mut self,
+        src: &View<'gc>,
+        dest: &View<'gc>,
+        count: u64,
+        dest_index: u64,
+    ) -> Result<(), Fail<'gc>> {
+        let width = element_size(src.kind) as u64;
+        let nbytes = count * width;
+        let src_info = self.buf_of(src.buffer)?;
+        let bytes = self.read_span(src_info.handle, src.offset, nbytes)?;
+        let dest_info = self.buf_of(dest.buffer)?;
+        self.write_span(dest_info.handle, dest.offset + dest_index * width, &bytes)
+    }
+
+    fn read_span(
+        &mut self,
+        handle: ExternalHandle,
+        at: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, Fail<'gc>> {
+        let start = usize::try_from(at).unwrap_or(usize::MAX);
+        let len = usize::try_from(len).unwrap_or(0);
+        let copied = {
+            let store = self
+                .scope
+                .external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .map_err(fail_gc)?;
+            let end = start.saturating_add(len);
+            if start > store.len() || end > store.len() {
+                None
+            } else {
+                Some(store[start..end].to_vec())
+            }
+        };
+        copied.ok_or_else(|| self.range_error("ArrayBuffer access is out of range"))
+    }
+
+    fn write_span(
+        &mut self,
+        handle: ExternalHandle,
+        at: u64,
+        bytes: &[u8],
+    ) -> Result<(), Fail<'gc>> {
+        let start = usize::try_from(at).unwrap_or(usize::MAX);
+        let wrote = {
+            let store = self
+                .scope
+                .external_mut::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .map_err(fail_gc)?;
+            let end = start.saturating_add(bytes.len());
+            if start > store.len() || end > store.len() {
+                false
+            } else {
+                store[start..end].copy_from_slice(bytes);
+                true
+            }
+        };
+        if wrote {
+            Ok(())
+        } else {
+            Err(self.range_error("ArrayBuffer access is out of range"))
+        }
+    }
+
+    fn resize_store(&mut self, handle: ExternalHandle, new_len: u64) -> Result<(), Fail<'gc>> {
+        let new_len = usize::try_from(new_len)
+            .map_err(|_| self.range_error("Invalid array buffer length"))?;
+        let reserved = {
+            let store = self
+                .scope
+                .external_mut::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+                .map_err(fail_gc)?;
+            if new_len > store.len() {
+                let extra = new_len - store.len();
+                store.try_reserve_exact(extra).is_ok()
+            } else {
+                true
+            }
+        };
+        if !reserved {
+            return Err(self.range_error("Array buffer allocation failed"));
+        }
+        let store = self
+            .scope
+            .external_mut::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE)
+            .map_err(fail_gc)?;
+        store.resize(new_len, 0);
+        Ok(())
+    }
+
+    fn element_offset(&mut self, offset: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        if self.is_undefined(offset) {
+            return Ok(0);
+        }
+        let value = self.to_integer(offset)?;
+        if !value.is_finite() || value < 0.0 {
+            return Err(self.range_error("Offset is out of bounds"));
+        }
+        finite_index(value).ok_or_else(|| self.range_error("Offset is out of bounds"))
+    }
+
+    fn element_range(
+        &mut self,
+        len: u64,
+        start: Val<'gc>,
+        end: Val<'gc>,
+        has_end: bool,
+    ) -> Result<(u64, u64), Fail<'gc>> {
+        let from = clamp_byte(len, self.to_integer(start)?);
+        let to = if has_end {
+            clamp_byte(len, self.to_integer(end)?)
+        } else {
+            len
+        };
+        Ok((from, to.max(from)))
+    }
+
+    fn fit(&mut self, start: u64, count: u64, len: u64) -> Result<(), Fail<'gc>> {
+        if start.checked_add(count).is_none_or(|end| end > len) {
+            Err(self.range_error("Offset is out of bounds"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn desc_flag(&mut self, desc: Val<'gc>, name: &str) -> Result<Option<bool>, Fail<'gc>> {
+        if !self.own_has(desc, &PKey::Str(name.to_owned()))? {
+            return Ok(None);
+        }
+        let bit = self.get_str(desc, name)?;
+        Ok(Some(self.to_boolean(bit)?))
+    }
+
+    fn callee_kind(&mut self, callee: Val<'gc>) -> Result<u32, Fail<'gc>> {
+        let Some(cell) = callee.cell else {
+            return Err(self.type_error("bad typed array constructor"));
+        };
+        self.cell_u32(cell)
+    }
+
+    fn cell_u32(&self, cell: Gc<'gc, JsCell>) -> Result<u32, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id)
+    }
+
+    fn cell_kind(&self, value: Val<'gc>) -> Result<Option<u8>, Fail<'gc>> {
+        let Some(cell) = value.cell else {
+            return Ok(None);
+        };
+        if !self.is_object(value)? {
+            return Ok(None);
+        }
+        Ok(Some(self.kind(cell)?))
+    }
+
+    fn kind_cell(&self, value: Val<'gc>, kind: u8) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(cell) = value.cell else {
+            return Ok(None);
+        };
+        if !self.is_object(value)? || self.kind(cell)? != kind {
+            return Ok(None);
+        }
+        Ok(Some(cell))
+    }
+
+    fn exact_len(&mut self, len: u64) -> Result<f64, Fail<'gc>> {
+        let value = len as f64;
+        if value > MAX_INDEX || value as u64 != len {
+            Err(self.range_error("Invalid typed array length"))
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn list_len(&mut self, value: f64) -> Result<u64, Fail<'gc>> {
+        if !value.is_finite() || value <= 0.0 {
+            return Ok(0);
+        }
+        finite_index(value).ok_or_else(|| self.range_error("Invalid array-like length"))
+    }
+
+    fn value_at(&mut self, obj: Val<'gc>, index: u64) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Ok(index) = u32::try_from(index) {
+            self.get_index(obj, index)
+        } else {
+            self.get(obj, PKey::Str(index.to_string()), obj)
+        }
+    }
+}
+
+impl Buf<'_> {
+    fn limit(&self) -> u64 {
+        if self.resizable { self.max } else { self.len }
+    }
+}
+
+fn finite_index(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > MAX_INDEX {
+        return None;
+    }
+    if value == 0.0 && value.is_sign_negative() {
+        return None;
+    }
+    Some(value as u64)
+}
+
+fn clamp_byte(len: u64, value: f64) -> u64 {
+    let len_f = len as f64;
+    let value = if value.is_nan() {
+        0.0
+    } else if value == f64::INFINITY {
+        len_f
+    } else if value == f64::NEG_INFINITY {
+        0.0
+    } else {
+        value
+    };
+    let value = if value < 0.0 {
+        (len_f + value).max(0.0)
+    } else {
+        value
+    };
+    if value <= 0.0 {
+        0
+    } else if value >= len_f {
+        len
+    } else {
+        value as u64
+    }
+}
+
+fn exposed_elements(view: &View<'_>, buf_len: u64) -> u64 {
+    if view_is_oob(view, buf_len) {
+        return 0;
+    }
+    if is_auto_length(view.stored) {
+        let size = element_size(view.kind) as u64;
+        if size == 0 || buf_len < view.offset {
+            return 0;
+        }
+        (buf_len - view.offset) / size
+    } else {
+        finite_index(view.stored).unwrap_or(0)
+    }
+}
+
+fn view_is_oob(view: &View<'_>, buf_len: u64) -> bool {
+    let size = element_size(view.kind) as u64;
+    if size == 0 || view.offset > buf_len {
+        return true;
+    }
+    if is_auto_length(view.stored) {
+        return !(buf_len - view.offset).is_multiple_of(size);
+    }
+    let Some(len) = finite_index(view.stored) else {
+        return true;
+    };
+    view.offset
+        .checked_add(len.saturating_mul(size))
+        .is_none_or(|end| end > buf_len)
+}
+
+fn exposed_bytes(offset: u64, stored: f64, buf_len: u64) -> u64 {
+    if is_auto_length(stored) {
+        buf_len.saturating_sub(offset)
+    } else {
+        let Some(len) = finite_index(stored) else {
+            return 0;
+        };
+        if offset.checked_add(len).is_none_or(|end| end > buf_len) {
+            0
+        } else {
+            len
+        }
+    }
+}
+
+fn pack_raw(kind: u32, raw: &Raw, little_endian: bool) -> [u8; 8] {
+    let bits = match raw {
+        Raw::Number(number) => buffer::bits_from_number(kind, *number),
+        Raw::Big(bigint) => bigint
+            .as_uint_n(64)
+            .ok()
+            .and_then(|value| value.to_u64())
+            .unwrap_or(0),
+    };
+    buffer::pack_uint(element_size(kind), bits, little_endian)
+}
+
+fn unpack_raw<'gc>(
+    kind: u32,
+    bytes: &[u8],
+    little_endian: bool,
+    vm: &mut Interp<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let bits = buffer::unpack_uint(bytes, little_endian);
+    if element_is_bigint(kind) {
+        let bigint = if kind == EL_BIGINT64 {
+            BigInt::from_i64(bits as i64)
+        } else {
+            BigInt::from_u64(bits)
+        };
+        Ok(vm.new_bigint(bigint))
+    } else {
+        Ok(Val::number(buffer::number_from_bits(kind, bits)))
+    }
+}

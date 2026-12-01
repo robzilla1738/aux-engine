@@ -54,11 +54,15 @@
 //! bits are rebuilt from its [`ae_gc::GcField`] after a moving collection.
 //!
 //! Absent from this tier: modules, `async`, generators, `Proxy`,
-//! typed arrays, `Intl`, `Promise`, `Temporal`, `Date`,
-//! direct `eval` into the caller environment, and an x86-64 or executing JIT.
+//! `Intl`, `Promise`, `Temporal`, `Date`, `SharedArrayBuffer`, `Atomics`,
+//! `@@species`, and `TypedArray` `from`, `of`, `map`, `filter`, `reduce`,
+//! `sort`, `find`, `keys`, and `entries`. `DataView` and the eleven typed-array
+//! kinds, including `BigInt64Array` and `BigUint64Array`, are present.
+//! Direct `eval` into the caller environment, and an x86-64 or executing JIT, are absent.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
 
 mod bigint;
+mod buffer;
 mod cell;
 mod exec;
 mod native;
@@ -985,6 +989,182 @@ mod tests {
             )?,
             "true"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn typed_arrays_cover_endian_bigint_clamp_and_views() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §23.2 and §25.1. Typed arrays are little-endian.
+        for source in [
+            "typeof Uint8Array === 'function' && Uint8Array.BYTES_PER_ELEMENT === 1 && BigInt64Array.BYTES_PER_ELEMENT === 8",
+            "Uint8Array.prototype.BYTES_PER_ELEMENT === 1 && Object.getPrototypeOf(Uint8Array.prototype) !== Object.prototype",
+            "Uint8Array.prototype.map === undefined && Uint8Array.prototype.filter === undefined && Uint8Array.prototype.reduce === undefined && Uint8Array.prototype.sort === undefined && Uint8Array.prototype.find === undefined && Uint8Array.prototype.keys === undefined && Uint8Array.prototype.entries === undefined && Uint8Array.from === undefined && Uint8Array.of === undefined",
+            "typeof SharedArrayBuffer === 'undefined' && typeof Atomics === 'undefined'",
+            "Array.isArray(new Uint8Array(1)) === false && Array.isArray([])",
+            "var u32 = new Uint32Array([0x04030201]); var bytes = new Uint8Array(u32.buffer); bytes[0] === 1 && bytes[1] === 2 && bytes[2] === 3 && bytes[3] === 4",
+            "var shared = new ArrayBuffer(4); var left = new Uint8Array(shared); var right = new Uint8Array(shared); left[0] = 7; right[0] === 7",
+            "var original = new Uint8Array([1, 2, 3, 4]); var view = original.subarray(1, 3); view[0] = 9; var copy = original.slice(1, 3); copy[0] = 1; original[1] === 9 && copy[0] === 1 && copy.buffer !== original.buffer",
+            "var filled = new Uint8Array(4); filled.set([1, 2], 1); filled[0] === 0 && filled[1] === 1 && filled[2] === 2 && filled[3] === 0",
+            "var overlap = new Uint8Array([1, 2, 3, 4]); overlap.set(overlap.subarray(1), 0); overlap[0] === 2 && overlap[1] === 3 && overlap[2] === 4 && overlap[3] === 4",
+            "var clamped = new Uint8ClampedArray(4); clamped[0] = 300; clamped[1] = -5; clamped[2] = 1.5; clamped[3] = 2.5; clamped[0] === 255 && clamped[1] === 0 && clamped[2] === 2 && clamped[3] === 2",
+            "var nan = new Float64Array([NaN, 1, 0]); nan.indexOf(NaN) === -1 && nan.includes(NaN) && nan.indexOf(-0) === 2 && nan.includes(-0)",
+            "new Uint8Array([1, 2, 3]).join('-') === '1-2-3' && new Uint8Array([1, 2, 3]).at(-1) === 3",
+            "var reversed = new Uint8Array([1, 2, 3]); reversed.reverse() === reversed && reversed[0] === 3 && reversed[2] === 1",
+            "var summed = 0; new Uint8Array([1, 2, 3]).forEach(function(value) { summed += value; }); summed === 6",
+            "var cursor = new Uint8Array([4, 5]).values(); cursor.next().value === 4 && cursor.next().value === 5 && cursor.next().done === true",
+            "new Uint8Array([4, 5])[Symbol.iterator] === Uint8Array.prototype.values",
+            "var listed = { 0: 4, 1: 5, length: 2 }; var fromList = new Uint8Array(listed); fromList[0] === 4 && fromList[1] === 5 && fromList.length === 2",
+            "var walked = 0; var iterable = {}; iterable[Symbol.iterator] = function() { var data = [9, 8]; return { next: function() { if (walked >= data.length) return { done: true }; return { done: false, value: data[walked++] }; } }; }; var fromIter = new Uint8Array(iterable); fromIter[0] === 9 && fromIter[1] === 8 && fromIter.length === 2",
+            "var indexed = new Uint8Array([1]); indexed[0] === 1 && indexed['-0'] === undefined && indexed.hasOwnProperty('-0') === false && ('1.5' in indexed) === false",
+            "indexed['1.5'] = 3; indexed.hasOwnProperty('1.5') === false && indexed[1] === undefined",
+            "delete indexed[0] === false && indexed[0] === 1 && delete indexed[3] === true",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Object.prototype.toString.call(new Uint8Array())"
+            )?,
+            "[object Uint8Array]"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Object.prototype.toString.call(new ArrayBuffer(1))"
+            )?,
+            "[object ArrayBuffer]"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Object.prototype.toString.call(new DataView(new ArrayBuffer(1)))"
+            )?,
+            "[object DataView]"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "new BigUint64Array(new BigInt64Array([-1n]).buffer)[0]"
+            )?,
+            "18446744073709551615"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "new BigInt64Array(new BigUint64Array([9223372036854775808n]).buffer)[0]"
+            )?,
+            "-9223372036854775808"
+        );
+        for source in [
+            "ArrayBuffer(8)",
+            "Uint8Array(8)",
+            "DataView(new ArrayBuffer(8))",
+            "new Uint8Array(new BigInt64Array(1))",
+            "new BigInt64Array(new Uint8Array(8))",
+            "var detached = new ArrayBuffer(4); var view = new Uint8Array(detached); detached.transfer(); view[0]",
+            "var detached = new ArrayBuffer(4); var view = new Uint8Array(detached); detached.transfer(); view.byteLength",
+            "var wide = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 16 }), 0, 8); wide[0] = 1n",
+            "'use strict'; delete new Uint8Array([1])[0]",
+        ] {
+            assert_throws(&mut realm, source, "TypeError")?;
+        }
+        for source in [
+            "new Int16Array(new ArrayBuffer(4), 1)",
+            "new Uint8Array(new ArrayBuffer(4, { maxByteLength: 16 }), 0, 17)",
+        ] {
+            assert_throws(&mut realm, source, "RangeError")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resizable_buffers_data_view_and_transfer() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §25.1.2 (resizable ArrayBuffer) and §25.3 (DataView).
+        for source in [
+            "var buffer = new ArrayBuffer(4, { maxByteLength: 16 }); buffer.byteLength === 4 && buffer.maxByteLength === 16 && buffer.resizable === true && buffer.detached === false",
+            "var auto = new Uint8Array(buffer); var fixed = new Uint8Array(buffer, 0, 2); auto.length === 4 && fixed.length === 2 && fixed.byteOffset === 0",
+            "buffer.resize(8); auto.length === 8 && fixed.length === 2 && auto.byteLength === 8 && fixed.byteLength === 2",
+            "buffer.resize(2); auto.length === 2 && fixed.length === 2",
+            "buffer.resize(0); auto.length === 0 && fixed.length === 0 && fixed.byteOffset === 0",
+            "buffer.resize(4); fixed.length === 2 && fixed.byteOffset === 0 && auto.length === 4",
+            "var oob = new Uint8Array(buffer, 0, 8); oob.length === 0; oob[0] = 1; buffer.resize(8); oob.length === 8 && oob[0] === 0",
+            "var raw = new ArrayBuffer(4); var view = new DataView(raw); view.setUint32(0, 0x04030201); var big = new Uint8Array(raw); big[0] === 4 && big[1] === 3 && big[2] === 2 && big[3] === 1",
+            "view.setUint32(0, 0x04030201, true); big[0] === 1 && big[1] === 2 && big[2] === 3 && big[3] === 4 && view.getUint32(0, true) === 0x04030201",
+            "var growable = new ArrayBuffer(4, { maxByteLength: 16 }); var data = new DataView(growable, 8); data.byteLength === 0 && data.byteOffset === 8; growable.resize(12); data.byteLength === 4 && data.byteOffset === 8",
+            "ArrayBuffer.isView(new Uint8Array(raw)) && ArrayBuffer.isView(view) && ArrayBuffer.isView(raw) === false && ArrayBuffer.isView([]) === false",
+            "var source = new ArrayBuffer(4); var old = new Uint8Array(source); old[0] = 9; var moved = source.transfer(); source.detached === true && new Uint8Array(moved)[0] === 9 && moved.byteLength === 4",
+            "new ArrayBuffer(4).transfer(8).byteLength === 8",
+            "new ArrayBuffer(4).transferToFixedLength().resizable === false",
+            "new ArrayBuffer(4).slice(1, 3).byteLength === 2 && new ArrayBuffer(4).slice(1, 3).resizable === false",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_throws(
+            &mut realm,
+            "var source = new ArrayBuffer(4); var old = new Uint8Array(source); source.transfer(); source.byteLength",
+            "TypeError",
+        )?;
+        assert_throws(&mut realm, "new ArrayBuffer(4).resize(1)", "TypeError")?;
+        assert_throws(
+            &mut realm,
+            "var growable = new ArrayBuffer(4, { maxByteLength: 8 }); var data = new DataView(growable, 8); data.getUint8(0)",
+            "RangeError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn array_buffer_snapshot_and_collection() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let before = realm.snapshot()?;
+        realm.restore(&before)?;
+        assert_eq!(eval(&mut realm, "typeof Uint8Array")?, "function");
+        assert_eq!(eval(&mut realm, "new Uint8Array([1, 2])[1]")?, "2");
+
+        eval(
+            &mut realm,
+            "let buffer = new ArrayBuffer(4, { maxByteLength: 16 }); let auto = new Uint8Array(buffer); auto[0] = 3; buffer.resize(6); let words = new Uint32Array([0x04030201]);",
+        )?;
+        let saved = realm.snapshot()?;
+        eval(
+            &mut realm,
+            "buffer.resize(0); auto = null; words = new Uint32Array([0]);",
+        )?;
+        realm.restore(&saved)?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "buffer.byteLength === 6 && buffer.maxByteLength === 16 && buffer.resizable === true && auto.length === 6 && auto[0] === 3"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "buffer.resize(8); auto.length === 8 && auto[0] === 3"
+            )?,
+            "true"
+        );
+        assert_eq!(eval(&mut realm, "new Uint8Array(words.buffer)[0]")?, "1");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "let extra = new Uint8Array([9]); extra[0] === 9 && auto[0] === 3 && extra.buffer !== auto.buffer"
+            )?,
+            "true"
+        );
+
+        let mut fresh = Realm::with_config(super::test_config())?;
+        eval(
+            &mut fresh,
+            "var keep = new Uint8Array(8); keep[0] = 7; for (var i = 0; i < 30; i++) { var dead = new Uint8Array(8); } dead = null;",
+        )?;
+        fresh.collect_major()?;
+        assert_eq!(fresh.external_handle_count(), 1);
+        assert_eq!(eval(&mut fresh, "keep[0]")?, "7");
         Ok(())
     }
 }

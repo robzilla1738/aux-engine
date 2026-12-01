@@ -8,14 +8,18 @@
 
 use std::fmt;
 
+use ae_gc::cage::CompressedPtr;
 use ae_gc::snapshot::SnapshotTypeRegistry;
-use ae_gc::{Gc, GcConfig, GcError, GcHeap, GcScope, HeapSnapshot};
+use ae_gc::{
+    ExternalHandle, ExternalTypeTag, FinalizationRegistryId, Gc, GcConfig, GcError, GcHeap,
+    GcScope, HeapSnapshot,
+};
 use ae_jit_masm::thread_dispatch;
 use ae_js_bytecode::{Program, compile_script, rebase};
 use ae_js_syntax::parse_script;
 
 use crate::bigint::BigInt;
-use crate::cell::JsCell;
+use crate::cell::{JsCell, KIND_ARRAY_BUFFER};
 use crate::native;
 use crate::value;
 
@@ -88,6 +92,7 @@ pub struct Realm {
     prng: u64,
     dispatch: Vec<u8>,
     dispatch_offsets: Vec<u32>,
+    buffer_registry: FinalizationRegistryId,
 }
 
 impl fmt::Debug for Realm {
@@ -118,6 +123,7 @@ impl Realm {
         let image = thread_dispatch(61).map_err(|err| VmError::Host(err.to_string()))?;
         let boot = heap.mutate(|mut scope| native::bootstrap(&mut scope).map_err(host_gc))?;
         register_roots(&mut heap, &boot)?;
+        let buffer_registry = heap.mutate(|mut scope| scope.create_finalization_registry());
         Ok(Self {
             heap,
             registry,
@@ -139,6 +145,7 @@ impl Realm {
             prng: 0xA5A5_5A5A_0123_4567,
             dispatch: image.code,
             dispatch_offsets: image.handler_offsets,
+            buffer_registry,
         })
     }
 
@@ -157,6 +164,7 @@ impl Realm {
         let bigints = std::mem::take(&mut self.bigints);
         let regexp_statics = std::mem::take(&mut self.regexp_statics);
         let prng = self.prng;
+        let buffer_registry = self.buffer_registry;
         let program = self.program.clone();
         let packed = self.heap.mutate(|scope| {
             let mut vm = match Interp::boot(
@@ -167,6 +175,7 @@ impl Realm {
                 bigints,
                 regexp_statics,
                 prng,
+                buffer_registry,
             ) {
                 Ok(vm) => vm,
                 Err(err) => return Err(err),
@@ -233,6 +242,12 @@ impl Realm {
         push_u32(&mut bytes, u32_len(self.bigints.len())?);
         for bigint in &self.bigints {
             push_bytes(&mut bytes, bigint.to_signed_decimal().as_bytes())?;
+        }
+        let buffers = array_buffer_entries(&self.heap)?;
+        push_u32(&mut bytes, u32_len(buffers.len())?);
+        for (raw, data) in &buffers {
+            push_u32(&mut bytes, *raw);
+            push_bytes(&mut bytes, data)?;
         }
         Ok(RealmSnapshot { bytes })
     }
@@ -308,6 +323,14 @@ impl Realm {
                 bigints.push(value);
             }
         }
+        let mut buffers = Vec::new();
+        if cur.index < cur.bytes.len() {
+            let buffer_len = cur.u32()?;
+            for _ in 0..buffer_len {
+                let raw = cur.u32()?;
+                buffers.push((raw, cur.bytes_owned()?));
+            }
+        }
         if cur.index != cur.bytes.len() {
             return Err(VmError::Host("trailing realm snapshot bytes".to_owned()));
         }
@@ -318,6 +341,7 @@ impl Realm {
             heap.register_named_root(native::BIGINT_PROTO_ROOT, &proto)
                 .map_err(host_gc)?;
         }
+        let buffer_registry = rehydrate_buffers(&mut heap, buffers)?;
         self.heap = heap;
         self.program = program;
         self.symbols = symbols;
@@ -327,6 +351,7 @@ impl Realm {
         self.prng = prng;
         self.dispatch = dispatch;
         self.dispatch_offsets = dispatch_offsets;
+        self.buffer_registry = buffer_registry;
         Ok(())
     }
 
@@ -336,6 +361,7 @@ impl Realm {
     /// The collector rejected the safepoint.
     pub fn collect_minor(&mut self) -> Result<(), VmError> {
         self.heap.collect_minor().map_err(host_gc)?;
+        self.release_dead_buffers();
         Ok(())
     }
 
@@ -345,6 +371,7 @@ impl Realm {
     /// The collector rejected a mark or sweep phase.
     pub fn collect_major(&mut self) -> Result<(), VmError> {
         let _stats = self.heap.collect_major().map_err(host_gc)?;
+        self.release_dead_buffers();
         Ok(())
     }
 
@@ -352,6 +379,25 @@ impl Realm {
     #[must_use]
     pub fn live_cell_count(&self) -> usize {
         self.heap.stats().live_cells
+    }
+
+    /// Live out-of-cage resources. ArrayBuffer backing stores are the only entries today.
+    #[must_use]
+    pub fn external_handle_count(&self) -> usize {
+        self.heap.stats().external_handles
+    }
+
+    fn release_dead_buffers(&mut self) {
+        let records = self.heap.drain_finalization_registry(self.buffer_registry);
+        for record in records {
+            let Ok(raw) = u32::try_from(record.held_value) else {
+                continue;
+            };
+            let _removed = self.heap.remove_external::<Vec<u8>>(
+                ExternalHandle::from_raw(raw),
+                ExternalTypeTag::BACKING_STORE,
+            );
+        }
     }
 }
 
@@ -379,12 +425,93 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("set.proto", &boot.set_proto),
         ("weak.map.proto", &boot.weak_map_proto),
         ("weak.set.proto", &boot.weak_set_proto),
+        ("array.buffer.proto", &boot.array_buffer_proto),
+        ("data.view.proto", &boot.data_view_proto),
+        ("typed.array.proto", &boot.typed_array_proto),
         (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
     }
+    for element in crate::buffer::ELEMENTS {
+        let root = boot
+            .typed_protos
+            .get(element.kind as usize)
+            .ok_or_else(|| VmError::Host("bad typed array prototype".to_owned()))?;
+        heap.register_named_root(element.proto_root, root)
+            .map_err(host_gc)?;
+    }
     Ok(())
+}
+
+fn array_buffer_entries(heap: &GcHeap) -> Result<Vec<(u32, Vec<u8>)>, VmError> {
+    let mut entries = Vec::new();
+    for ptr in heap.cells_of::<JsCell>() {
+        let (kind, handle_raw) = {
+            let cell = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?;
+            (cell.kind, cell.primitive_id)
+        };
+        if kind != KIND_ARRAY_BUFFER || handle_raw == 0 {
+            continue;
+        }
+        let bytes = heap
+            .external::<Vec<u8>>(
+                ExternalHandle::from_raw(handle_raw),
+                ExternalTypeTag::BACKING_STORE,
+            )
+            .map_err(host_gc)?
+            .clone();
+        entries.push((ptr.raw(), bytes));
+    }
+    Ok(entries)
+}
+
+fn rehydrate_buffers(
+    heap: &mut GcHeap,
+    entries: Vec<(u32, Vec<u8>)>,
+) -> Result<FinalizationRegistryId, VmError> {
+    for ptr in heap.cells_of::<JsCell>() {
+        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind;
+        if kind == KIND_ARRAY_BUFFER {
+            heap.write_cell(ptr, |cell: &mut JsCell| cell.primitive_id = 0)
+                .map_err(host_gc)?;
+        }
+    }
+    for (raw, bytes) in entries {
+        let ptr = CompressedPtr::from_raw(raw);
+        let kind = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?.kind;
+        if kind != KIND_ARRAY_BUFFER {
+            return Err(VmError::Host(
+                "snapshot buffer is not an ArrayBuffer".to_owned(),
+            ));
+        }
+        let handle = heap
+            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
+            .map_err(host_gc)?;
+        heap.write_cell(ptr, |cell: &mut JsCell| {
+            cell.primitive_id = handle.raw();
+        })
+        .map_err(host_gc)?;
+    }
+    let mut attached = Vec::new();
+    for ptr in heap.cells_of::<JsCell>() {
+        let (kind, handle) = {
+            let cell = heap.read_cell::<JsCell>(ptr).map_err(host_gc)?;
+            (cell.kind, cell.primitive_id)
+        };
+        if kind == KIND_ARRAY_BUFFER && handle != 0 {
+            attached.push((ptr, handle));
+        }
+    }
+    heap.mutate(|mut scope| {
+        let id = scope.create_finalization_registry();
+        for (ptr, handle) in attached {
+            let cell = scope.handle_from_live::<JsCell>(ptr).map_err(host_gc)?;
+            let token = u64::from(handle);
+            scope.finalization_register(id, cell.erase(), token, None, Some(token));
+        }
+        Ok(id)
+    })
 }
 
 fn link(into: &mut Program, extra: Program) -> Result<u32, VmError> {
@@ -678,6 +805,10 @@ pub(crate) struct Interp<'gc> {
     set_proto: Gc<'gc, JsCell>,
     weak_map_proto: Gc<'gc, JsCell>,
     weak_set_proto: Gc<'gc, JsCell>,
+    array_buffer_proto: Gc<'gc, JsCell>,
+    data_view_proto: Gc<'gc, JsCell>,
+    typed_protos: [Gc<'gc, JsCell>; 11],
+    buffer_registry: ae_gc::FinalizationRegistryId,
     pub(crate) error_proto: Gc<'gc, JsCell>,
     pub(crate) type_error_proto: Gc<'gc, JsCell>,
     pub(crate) reference_error_proto: Gc<'gc, JsCell>,

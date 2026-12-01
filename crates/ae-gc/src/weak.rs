@@ -431,6 +431,23 @@ impl FinalizationTable {
         std::mem::take(&mut self.pending)
     }
 
+    /// Removes pending records for `registry` and leaves every other registry queued.
+    pub(crate) fn drain_registry(
+        &mut self,
+        registry: FinalizationRegistryId,
+    ) -> Vec<FinalizationRecord> {
+        let mut matched = Vec::new();
+        self.pending.retain(|record| {
+            if record.registry == registry {
+                matched.push(*record);
+                false
+            } else {
+                true
+            }
+        });
+        matched
+    }
+
     pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
     }

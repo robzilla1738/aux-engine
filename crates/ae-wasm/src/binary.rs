@@ -44,11 +44,15 @@ impl<'a> Reader<'a> {
         Error::malformed(self.abs(), detail)
     }
 
-    pub(crate) fn u8(&mut self) -> Result<u8, Error> {
-        let byte = *self
-            .bytes
+    pub(crate) fn peek(&self) -> Result<u8, Error> {
+        self.bytes
             .get(self.pos)
-            .ok_or_else(|| self.malformed("truncated"))?;
+            .copied()
+            .ok_or_else(|| self.malformed("truncated"))
+    }
+
+    pub(crate) fn u8(&mut self) -> Result<u8, Error> {
+        let byte = self.peek()?;
         self.pos += 1;
         Ok(byte)
     }

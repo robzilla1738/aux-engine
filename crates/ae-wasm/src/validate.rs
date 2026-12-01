@@ -32,7 +32,7 @@
 //! replaces the current frame the same way, and instructions after it do not
 //! run. `table.get` and `table.set` move a funcref in the selected table.
 //! `ref.null` pushes null. `ref.func` pushes a function index. `ref.is_null`
-//! returns 1 for null. Externref and vectors stay unsupported.
+//! returns 1 for null. Vectors stay unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -82,6 +82,8 @@ enum Stk {
     ExnRef,
     /// Non-null exnref. This is a subtype of [`Stk::ExnRef`].
     NonNullExnRef,
+    ExternRef,
+    NonNullExternRef,
     Unknown,
 }
 
@@ -291,6 +293,13 @@ fn nonnull_exnref() -> ValType {
     })
 }
 
+fn externref(nullable: bool) -> ValType {
+    ValType::Ref(RefType {
+        nullable,
+        heap: HeapType::Abstract(AbstractHeap::Extern),
+    })
+}
+
 fn stk_of(ty: ValType) -> Result<Stk, Error> {
     match ty {
         ValType::I32 => Ok(Stk::I32),
@@ -301,6 +310,8 @@ fn stk_of(ty: ValType) -> Result<Stk, Error> {
         ValType::Ref(_) if ty == nonnull_funcref() => Ok(Stk::NonNullFuncRef),
         ValType::Ref(_) if ty == nullable_exnref() => Ok(Stk::ExnRef),
         ValType::Ref(_) if ty == nonnull_exnref() => Ok(Stk::NonNullExnRef),
+        ValType::Ref(_) if ty == externref(true) => Ok(Stk::ExternRef),
+        ValType::Ref(_) if ty == externref(false) => Ok(Stk::NonNullExternRef),
         _ => Err(Error::unsupported("non-integer value")),
     }
 }
@@ -315,6 +326,8 @@ fn ty_of(stk: Stk) -> Option<ValType> {
         Stk::NonNullFuncRef => Some(nonnull_funcref()),
         Stk::ExnRef => Some(nullable_exnref()),
         Stk::NonNullExnRef => Some(nonnull_exnref()),
+        Stk::ExternRef => Some(externref(true)),
+        Stk::NonNullExternRef => Some(externref(false)),
         Stk::Unknown => None,
     }
 }
@@ -325,6 +338,7 @@ fn accepts(actual: Stk, expected: Stk) -> bool {
         || actual == expected
         || (actual == Stk::NonNullFuncRef && expected == Stk::FuncRef)
         || (actual == Stk::NonNullExnRef && expected == Stk::ExnRef)
+        || (actual == Stk::NonNullExternRef && expected == Stk::ExternRef)
 }
 
 impl Checker<'_> {
@@ -337,7 +351,7 @@ impl Checker<'_> {
         for _ in 0..count {
             let group = reader.u32()?;
             let ty = parse_valtype(reader)?;
-            if ty != nullable_funcref() && ty != nullable_exnref() {
+            if ty != nullable_funcref() && ty != nullable_exnref() && !ty.is_nullable_externref() {
                 require_num(ty)?;
             }
             total = total
@@ -679,23 +693,29 @@ impl Checker<'_> {
         }
     }
 
+    /// Spec: WebAssembly 3.0 §5.4.2 (Control Instructions, block types).
     fn block_type(&self, reader: &mut Reader<'_>) -> Result<(Vec<ValType>, Vec<ValType>), Error> {
         let offset = reader.abs();
-        let value = reader.s33()?;
-        if value >= 0 {
-            let index = u32::try_from(value).map_err(|_| Error::malformed(offset, "block type"))?;
-            let func = func_type(self.types, index)?;
-            for ty in func.params.iter().chain(func.results.iter()) {
-                stk_of(*ty)?;
+        match reader.peek()? {
+            0x40 => {
+                reader.u8()?;
+                Ok((Vec::new(), Vec::new()))
             }
-            return Ok((func.params.clone(), func.results.clone()));
+            0x63 | 0x64 | 0x69..=0x74 | 0x7B..=0x7F => {
+                let ty = parse_valtype(reader)?;
+                require_executable(ty)?;
+                Ok((Vec::new(), vec![ty]))
+            }
+            _ => {
+                let index = u32::try_from(reader.s33()?)
+                    .map_err(|_| Error::malformed(offset, "block type"))?;
+                let func = func_type(self.types, index)?;
+                for ty in func.params.iter().chain(func.results.iter()) {
+                    stk_of(*ty)?;
+                }
+                Ok((func.params.clone(), func.results.clone()))
+            }
         }
-        if value == -64 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let ty = block_value(value).ok_or(Error::malformed(offset, "block type"))?;
-        require_num(ty)?;
-        Ok((Vec::new(), vec![ty]))
     }
 
     fn push_block(
@@ -1066,8 +1086,7 @@ impl Checker<'_> {
 
     /// `call_ref`. Pops a nullable funcref, then the parameters, and pushes the results.
     ///
-    /// There is no table index. A missing type is `"type index"`. An externref
-    /// or other non-funcref signature is `"non-integer function"`.
+    /// There is no table index. The signature must use executable value types.
     fn call_ref(&mut self, type_index: u32) -> Result<(), Error> {
         let sig = func_type(self.types, type_index)?;
         if sig
@@ -1130,10 +1149,20 @@ impl Checker<'_> {
         let right = self.pop_stk()?;
         if matches!(
             left,
-            Stk::FuncRef | Stk::NonNullFuncRef | Stk::ExnRef | Stk::NonNullExnRef
+            Stk::FuncRef
+                | Stk::NonNullFuncRef
+                | Stk::ExnRef
+                | Stk::NonNullExnRef
+                | Stk::ExternRef
+                | Stk::NonNullExternRef
         ) || matches!(
             right,
-            Stk::FuncRef | Stk::NonNullFuncRef | Stk::ExnRef | Stk::NonNullExnRef
+            Stk::FuncRef
+                | Stk::NonNullFuncRef
+                | Stk::ExnRef
+                | Stk::NonNullExnRef
+                | Stk::ExternRef
+                | Stk::NonNullExternRef
         ) {
             return Err(Error::invalid("type mismatch"));
         }
@@ -1543,14 +1572,12 @@ impl Checker<'_> {
         Ok(false)
     }
 
-    /// `ref.null`. The heap type is `-16` (`0x70`) or `-23` (`0x69`).
-    ///
-    /// Func pushes a null funcref and exn pushes a null exnref. Any other
-    /// heap type, including externref `-17` and a type index, is
-    /// `"reference type"`. A missing immediate is malformed.
+    /// Spec: WebAssembly 3.0 §3.3.4 (Reference Instructions).
+    /// Push a null of the decoded reference heap.
     fn ref_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let (ty, op) = match reader.s33()? {
             -16 => (nullable_funcref(), Op::RefNull),
+            -17 => (externref(true), Op::RefNullExtern),
             -23 => (nullable_exnref(), Op::RefNullExn),
             _ => return Err(Error::unsupported("reference type")),
         };
@@ -1559,12 +1586,18 @@ impl Checker<'_> {
         Ok(false)
     }
 
-    /// Pop one funcref or exnref. A number is a type mismatch.
+    /// Pop a value from a supported reference heap.
     fn pop_ref(&mut self) -> Result<Stk, Error> {
         let actual = self.pop_stk()?;
         if matches!(
             actual,
-            Stk::FuncRef | Stk::NonNullFuncRef | Stk::ExnRef | Stk::NonNullExnRef | Stk::Unknown
+            Stk::FuncRef
+                | Stk::NonNullFuncRef
+                | Stk::ExnRef
+                | Stk::NonNullExnRef
+                | Stk::ExternRef
+                | Stk::NonNullExternRef
+                | Stk::Unknown
         ) {
             Ok(actual)
         } else {
@@ -1577,6 +1610,7 @@ impl Checker<'_> {
         let stk = match actual {
             Stk::FuncRef | Stk::NonNullFuncRef => Stk::NonNullFuncRef,
             Stk::ExnRef | Stk::NonNullExnRef => Stk::NonNullExnRef,
+            Stk::ExternRef | Stk::NonNullExternRef => Stk::NonNullExternRef,
             Stk::Unknown => Stk::Unknown,
             _ => return Err(Error::invalid("type mismatch")),
         };
@@ -1593,17 +1627,18 @@ impl Checker<'_> {
             return false;
         };
         match actual {
-            Stk::Unknown => matches!(expected, Stk::NonNullFuncRef | Stk::NonNullExnRef),
+            Stk::Unknown => matches!(
+                expected,
+                Stk::NonNullFuncRef | Stk::NonNullExnRef | Stk::NonNullExternRef
+            ),
             Stk::FuncRef | Stk::NonNullFuncRef => expected == Stk::NonNullFuncRef,
             Stk::ExnRef | Stk::NonNullExnRef => expected == Stk::NonNullExnRef,
+            Stk::ExternRef | Stk::NonNullExternRef => expected == Stk::NonNullExternRef,
             _ => false,
         }
     }
 
-    /// `ref.is_null`. Pops one funcref or exnref and pushes `i32` 1 when it is null.
-    ///
-    /// A funcref does not change an exnref check. The operand is the value on
-    /// the stack.
+    /// `ref.is_null` pushes `i32` 1 for a null reference.
     fn ref_is_null(&mut self) -> Result<bool, Error> {
         self.pop_ref()?;
         self.push_val(ValType::I32)?;
@@ -1787,51 +1822,6 @@ fn float_ty(width: FloatWidth) -> ValType {
 
 fn count_u32(len: usize) -> Result<u32, Error> {
     u32::try_from(len).map_err(|_| Error::resource("function length"))
-}
-
-fn block_value(value: i64) -> Option<ValType> {
-    Some(match value {
-        -1 => ValType::I32,
-        -2 => ValType::I64,
-        -3 => ValType::F32,
-        -4 => ValType::F64,
-        -5 => ValType::V128,
-        -12 => ref_null(0x74)?,
-        -13 => ref_null(0x73)?,
-        -14 => ref_null(0x72)?,
-        -15 => ref_null(0x71)?,
-        -16 => ref_null(0x70)?,
-        -17 => ref_null(0x6F)?,
-        -18 => ref_null(0x6E)?,
-        -19 => ref_null(0x6D)?,
-        -20 => ref_null(0x6C)?,
-        -21 => ref_null(0x6B)?,
-        -22 => ref_null(0x6A)?,
-        -23 => ref_null(0x69)?,
-        _ => return None,
-    })
-}
-
-fn ref_null(tag: u8) -> Option<ValType> {
-    let heap = match tag {
-        0x69 => crate::types::AbstractHeap::Exn,
-        0x6A => crate::types::AbstractHeap::Array,
-        0x6B => crate::types::AbstractHeap::Struct,
-        0x6C => crate::types::AbstractHeap::I31,
-        0x6D => crate::types::AbstractHeap::Eq,
-        0x6E => crate::types::AbstractHeap::Any,
-        0x6F => crate::types::AbstractHeap::Extern,
-        0x70 => crate::types::AbstractHeap::Func,
-        0x71 => crate::types::AbstractHeap::None,
-        0x72 => crate::types::AbstractHeap::NoExtern,
-        0x73 => crate::types::AbstractHeap::NoFunc,
-        0x74 => crate::types::AbstractHeap::NoExn,
-        _ => return None,
-    };
-    Some(ValType::Ref(crate::types::RefType {
-        nullable: true,
-        heap: crate::types::HeapType::Abstract(heap),
-    }))
 }
 
 fn alignment_ok(align: u32, size: u32) -> bool {

@@ -125,7 +125,9 @@
 //! A nullable exnref parameter and result round-trip through `call`,
 //! `call_ref`, `call_indirect`, and `return_call`. A null does not satisfy
 //! a non-null exnref parameter or result.
-//! Externref and non-null tables stay unsupported. Funcref tables may be exported, and `Instance::table` returns its slots
+//! Nullable externref values can cross host calls and be stored in locals and
+//! globals. Non-null externref parameters, results, and globals are supported.
+//! Externref tables and non-null tables stay unsupported. Funcref tables may be exported, and `Instance::table` returns its slots
 //! (`None` is null, `Some` is a function index). `Instance::tag` returns an
 //! exported tag's index. An imported tag takes the next tag index, and
 //! `ImportValue::Tag` links it.

@@ -1154,10 +1154,109 @@ fn passive_element_prefix_05_copies_ref_func() -> Result<(), Error> {
     let prefix_06 = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x06])?]);
     assert!(matches!(
         Module::parse(&prefix_06),
+        Err(Error::Malformed { .. })
+    ));
+    let prefix_07 = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x07])?]);
+    assert!(matches!(
+        Module::parse(&prefix_07),
         Err(Error::Unsupported {
             detail: "element segment"
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn active_element_prefix_06_copies_ref_func() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let call: &[u8] = &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let init: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("call", 0, 1), ("init", 0, 2)])?,
+        section(
+            9,
+            &[1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x70, 1, 0xD2, 0x00, 0x0b],
+        )?,
+        code(&[seven, call, init])?,
+    ]);
+    assert!(Module::parse(&bytes).is_ok());
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    expect_trap(instance.invoke("init", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+
+    let table_one = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(
+            9,
+            &[1, 0x06, 0x01, 0x41, 0x00, 0x0b, 0x70, 1, 0xD2, 0x00, 0x0b],
+        )?,
+        code(&[seven])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&table_one),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+
+    let no_table = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(
+            9,
+            &[1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x70, 1, 0xD2, 0x00, 0x0b],
+        )?,
+        code(&[seven])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&no_table),
+        Err(Error::Invalid {
+            detail: "table index"
+        })
+    ));
+
+    let externref = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(
+            9,
+            &[1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x6F, 1, 0xD2, 0x00, 0x0b],
+        )?,
+        code(&[seven])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "element type"
+        })
+    ));
+
+    let null_ref = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(
+            9,
+            &[1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x70, 1, 0xD0, 0x70, 0x0b],
+        )?,
+        code(&[seven])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&null_ref),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+
     let prefix_07 = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x07])?]);
     assert!(matches!(
         Module::parse(&prefix_07),

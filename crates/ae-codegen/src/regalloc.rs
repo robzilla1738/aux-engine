@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::arm64::{ArithImm, COND_LO, PInst, XZR, fits_arith_imm};
+use crate::arm64::{ArithImm, COND_EQ, COND_LO, COND_NE, PInst, XZR, fits_arith_imm};
 use crate::error::CodegenError;
 use crate::ir::Opcode;
 use crate::lower::{LInst, operands};
@@ -18,6 +18,14 @@ const SCRATCH_B: u8 = 15;
 /// Caller-saved scalar doubles. `d8`–`d15` are callee-saved and stay untouched.
 const FP_A: u8 = 30;
 const FP_B: u8 = 31;
+/// Extra caller-saved doubles used only while expanding remainder.
+const FP_RAW: u8 = 29;
+const FP_PARK: u8 = 28;
+const FP_MARK: u8 = 27;
+/// `(±Infinity) << 1`, held in the top move-wide lane.
+const INF_SHIFT_LANE: u16 = 0xFFE0;
+/// Sign bit of a binary64 value, held in the top move-wide lane.
+const SIGN_LANE: u16 = 0x8000;
 
 /// Colors `insts` and expands spills into `sp`-relative loads and stores.
 pub(crate) fn allocate(insts: &[LInst]) -> Result<Vec<PInst>, CodegenError> {
@@ -354,6 +362,10 @@ impl Emitter {
     ) -> Result<(), CodegenError> {
         let (left_phys, right_phys) = self.read_two(left, right)?;
         let phys = self.dest_phys(dst, &[(left, left_phys), (right, right_phys)])?;
+        if op == Opcode::FRem {
+            emit_remainder(&mut self.code, left_phys, right_phys, phys);
+            return self.store(dst, phys);
+        }
         self.code.push(PInst::FmovToD {
             dest: FP_A,
             src: left_phys,
@@ -383,6 +395,9 @@ impl Emitter {
                 left: FP_A,
                 right: FP_B,
             },
+            Opcode::FRem => {
+                return Err(CodegenError::Internal("remainder is expanded before match"));
+            }
             Opcode::Add
             | Opcode::Sub
             | Opcode::Mul
@@ -577,6 +592,210 @@ fn free_scratch(reserved: &[u8]) -> Result<u8, CodegenError> {
     Err(CodegenError::RegisterAllocation)
 }
 
+/// ECMAScript remainder. Arm64 has no `frem`.
+///
+/// The finite case is `fdiv`, `frintz` (toward zero), `fmul`, and `fsub`.
+/// An infinite divisor selects a finite dividend. A zero result keeps the
+/// dividend's sign. `x14` and `x15` are free after the operands are in `d30`
+/// and `d31`, including when a spill reload used them.
+fn emit_remainder(code: &mut Vec<PInst>, dividend: u8, divisor: u8, dest: u8) {
+    emit_raw_remainder(code, dividend, divisor);
+    select_finite_over_infinite_divisor(code);
+    apply_zero_sign(code, dest);
+}
+
+fn emit_raw_remainder(code: &mut Vec<PInst>, dividend: u8, divisor: u8) {
+    code.push(PInst::FmovToD {
+        dest: FP_A,
+        src: dividend,
+    });
+    code.push(PInst::FmovToD {
+        dest: FP_B,
+        src: divisor,
+    });
+    code.push(PInst::Fdiv {
+        dest: FP_RAW,
+        left: FP_A,
+        right: FP_B,
+    });
+    code.push(PInst::Frintz {
+        dest: FP_RAW,
+        src: FP_RAW,
+    });
+    code.push(PInst::Fmul {
+        dest: FP_RAW,
+        left: FP_B,
+        right: FP_RAW,
+    });
+    code.push(PInst::Fsub {
+        dest: FP_RAW,
+        left: FP_A,
+        right: FP_RAW,
+    });
+}
+
+fn select_finite_over_infinite_divisor(code: &mut Vec<PInst>) {
+    // `d` is ±∞ when `(bits << 1) == 0xffe0 << 48`.
+    movz_hi(code, SCRATCH_A, INF_SHIFT_LANE);
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_B,
+        src: FP_B,
+    });
+    code.push(PInst::FmovToD {
+        dest: FP_PARK,
+        src: SCRATCH_A,
+    });
+    code.push(PInst::MovZ {
+        dest: SCRATCH_A,
+        imm16: 1,
+        shift_hw: 0,
+    });
+    code.push(PInst::Lsl {
+        dest: SCRATCH_B,
+        left: SCRATCH_B,
+        right: SCRATCH_A,
+    });
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_A,
+        src: FP_PARK,
+    });
+    code.push(PInst::Cmp {
+        left: SCRATCH_B,
+        right: SCRATCH_A,
+    });
+    code.push(PInst::Csel {
+        dest: SCRATCH_B,
+        left: SCRATCH_A,
+        right: XZR,
+        cond: COND_EQ,
+    });
+    code.push(PInst::FmovToD {
+        dest: FP_MARK,
+        src: SCRATCH_B,
+    });
+    // `n` is finite when `(bits << 1)` is unsigned-lower than that pattern.
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_B,
+        src: FP_A,
+    });
+    code.push(PInst::MovZ {
+        dest: SCRATCH_A,
+        imm16: 1,
+        shift_hw: 0,
+    });
+    code.push(PInst::Lsl {
+        dest: SCRATCH_B,
+        left: SCRATCH_B,
+        right: SCRATCH_A,
+    });
+    movz_hi(code, SCRATCH_A, INF_SHIFT_LANE);
+    code.push(PInst::Cmp {
+        left: SCRATCH_B,
+        right: SCRATCH_A,
+    });
+    code.push(PInst::Csel {
+        dest: SCRATCH_B,
+        left: SCRATCH_A,
+        right: XZR,
+        cond: COND_LO,
+    });
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_A,
+        src: FP_MARK,
+    });
+    code.push(PInst::AndReg {
+        dest: SCRATCH_A,
+        left: SCRATCH_A,
+        right: SCRATCH_B,
+    });
+    code.push(PInst::Cmp {
+        left: SCRATCH_A,
+        right: XZR,
+    });
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_A,
+        src: FP_A,
+    });
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_B,
+        src: FP_RAW,
+    });
+    code.push(PInst::Csel {
+        dest: SCRATCH_A,
+        left: SCRATCH_A,
+        right: SCRATCH_B,
+        cond: COND_NE,
+    });
+}
+
+fn apply_zero_sign(code: &mut Vec<PInst>, dest: u8) {
+    // A ±0 result takes the dividend's sign bit. `SCRATCH_A` holds the chosen bits.
+    code.push(PInst::FmovToD {
+        dest: FP_PARK,
+        src: SCRATCH_A,
+    });
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_B,
+        src: FP_A,
+    });
+    movz_hi(code, SCRATCH_A, SIGN_LANE);
+    code.push(PInst::AndReg {
+        dest: SCRATCH_B,
+        left: SCRATCH_B,
+        right: SCRATCH_A,
+    });
+    code.push(PInst::FmovToD {
+        dest: FP_MARK,
+        src: SCRATCH_B,
+    });
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_A,
+        src: FP_PARK,
+    });
+    code.push(PInst::MovZ {
+        dest: SCRATCH_B,
+        imm16: 1,
+        shift_hw: 0,
+    });
+    code.push(PInst::Lsl {
+        dest: SCRATCH_A,
+        left: SCRATCH_A,
+        right: SCRATCH_B,
+    });
+    code.push(PInst::Cmp {
+        left: SCRATCH_A,
+        right: XZR,
+    });
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_A,
+        src: FP_MARK,
+    });
+    code.push(PInst::FmovToX {
+        dest: SCRATCH_B,
+        src: FP_PARK,
+    });
+    code.push(PInst::Csel {
+        dest: SCRATCH_A,
+        left: SCRATCH_A,
+        right: SCRATCH_B,
+        cond: COND_EQ,
+    });
+    if dest != SCRATCH_A {
+        code.push(PInst::MovReg {
+            dest,
+            src: SCRATCH_A,
+        });
+    }
+}
+
+fn movz_hi(code: &mut Vec<PInst>, dest: u8, imm16: u16) {
+    code.push(PInst::MovZ {
+        dest,
+        imm16,
+        shift_hw: 3,
+    });
+}
+
 fn binary_inst(op: Opcode, dest: u8, left: u8, right: u8) -> Result<PInst, CodegenError> {
     Ok(match op {
         Opcode::Add => PInst::AddReg { dest, left, right },
@@ -587,7 +806,7 @@ fn binary_inst(op: Opcode, dest: u8, left: u8, right: u8) -> Result<PInst, Codeg
         Opcode::Mul => PInst::Mul { dest, left, right },
         Opcode::Shl => PInst::Lsl { dest, left, right },
         Opcode::Shr => PInst::Lsr { dest, left, right },
-        Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv => {
+        Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv | Opcode::FRem => {
             return Err(CodegenError::Internal("integer encoder saw a float op"));
         }
     })

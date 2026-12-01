@@ -1,9 +1,11 @@
 //! Codegen core: equality saturation, an ISLE lowering table, and arm64 emission.
 //!
-//! Integer opcodes are wrapping `u64` math. `fadd`, `fsub`, `fmul`, and `fdiv`
-//! publish IEEE-754 binary64 results as bit patterns in `x0`, or as a signed
-//! integer after `fcvtzs` when the caller asks for that conversion. Division by
-//! zero publishes `Infinity` or `NaN` and does not trap.
+//! Integer opcodes are wrapping `u64` math. `fadd`, `fsub`, `fmul`, `fdiv`, and
+//! `frem` publish IEEE-754 binary64 results as bit patterns in `x0`, or as a
+//! signed integer after `fcvtzs` when the caller asks for that conversion.
+//! Division by zero publishes `Infinity` or `NaN` and does not trap. `frem` is
+//! ECMAScript remainder: the finite case is `fdiv`, a toward-zero round, `fmul`,
+//! and `fsub`.
 //!
 //! Spec: SPEC.md §4 (strict W^X, constant blinding, speculative bounds-check masking)
 //! and §14 (`ae-codegen`).
@@ -27,7 +29,7 @@ mod wx;
 
 pub use blind::random_blinding_key;
 pub use error::CodegenError;
-pub use ir::{Function, Opcode, Value, interpret};
+pub use ir::{Function, Opcode, Value, interpret, number_remainder};
 
 /// Knobs for [`compile`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -301,6 +303,65 @@ mod tests {
     }
 
     #[test]
+    fn frem_emits_fdiv_and_matches_number_remainder() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let remainder = func.binary(Opcode::FRem, func.arg(0)?, func.arg(1)?)?;
+        func.set_return(remainder)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        assert!(has_fp(code.bytes(), 0x1E60_1800), "fdiv missing");
+        assert!(
+            has_word(code.bytes(), 0x1E65_C000, 0xFFFF_FC00),
+            "frintz missing"
+        );
+        assert!(has_fp(code.bytes(), 0x1E60_0800), "fmul missing");
+        assert!(has_fp(code.bytes(), 0x1E60_3800), "fsub missing");
+        let cases: [(f64, f64, u64); 14] = [
+            (5.0, 2.0, 1.0_f64.to_bits()),
+            (-5.0, 2.0, (-1.0_f64).to_bits()),
+            (-4.0, 2.0, (-0.0_f64).to_bits()),
+            (0.0, 2.0, 0.0_f64.to_bits()),
+            (-0.0, 2.0, (-0.0_f64).to_bits()),
+            (5.0, f64::INFINITY, 5.0_f64.to_bits()),
+            (-5.0, f64::NEG_INFINITY, (-5.0_f64).to_bits()),
+            (0.0, f64::INFINITY, 0.0_f64.to_bits()),
+            (-0.0, f64::INFINITY, (-0.0_f64).to_bits()),
+            (1.5, 0.5, 0.0_f64.to_bits()),
+            (-1.5, 0.5, (-0.0_f64).to_bits()),
+            (5.5, 2.0, 1.5_f64.to_bits()),
+            (-5.5, -2.0, (-1.5_f64).to_bits()),
+            (8.0, -3.0, 2.0_f64.to_bits()),
+        ];
+        for (left, right, expected) in cases {
+            let args = [left.to_bits(), right.to_bits()];
+            assert_eq!(interpret(&func, &args)?, expected, "{left} % {right}");
+            agree(&func, &args, 0)?;
+        }
+        let nan_cases: [(f64, f64); 8] = [
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (0.0, 0.0),
+            (f64::INFINITY, 2.0),
+            (f64::NEG_INFINITY, 2.0),
+            (f64::NAN, 2.0),
+            (2.0, f64::NAN),
+            (f64::INFINITY, f64::INFINITY),
+        ];
+        for (left, right) in nan_cases {
+            let args = [left.to_bits(), right.to_bits()];
+            assert!(
+                f64::from_bits(interpret(&func, &args)?).is_nan(),
+                "{left} % {right}"
+            );
+            agree(&func, &args, 0)?;
+        }
+        let big = [1e16_f64.to_bits(), 3.0_f64.to_bits()];
+        let formula = 1e16_f64 - 3.0 * (1e16_f64 / 3.0).trunc();
+        assert_eq!(interpret(&func, &big)?, formula.to_bits());
+        agree(&func, &big, 0)?;
+        Ok(())
+    }
+
+    #[test]
     fn float_chain_converts_an_exact_integer_with_fcvtzs() -> Result<(), CodegenError> {
         const KEY: u64 = 0xA5A5_A5A5_A5A5_A5A5;
         let mut func = Function::new(0)?;
@@ -542,6 +603,7 @@ mod tests {
             | PInst::Fsub { .. }
             | PInst::Fmul { .. }
             | PInst::Fdiv { .. }
+            | PInst::Frintz { .. }
             | PInst::FmovToD { .. } => None,
         }
     }

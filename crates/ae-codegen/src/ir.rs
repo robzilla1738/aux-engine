@@ -13,7 +13,8 @@ const ARG_BIT: u32 = 0x8000_0000;
 /// Operator supported by the codegen core.
 ///
 /// Integer opcodes use wrapping `u64` math. [`Self::FAdd`], [`Self::FSub`],
-/// [`Self::FMul`], and [`Self::FDiv`] read and write IEEE-754 binary64 bit patterns.
+/// [`Self::FMul`], [`Self::FDiv`], and [`Self::FRem`] read and write IEEE-754
+/// binary64 bit patterns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Opcode {
     /// Wrapping `u64` add.
@@ -42,6 +43,11 @@ pub enum Opcode {
     ///
     /// Division by zero is a result (`Infinity` or `NaN`), not a trap.
     FDiv,
+    /// ECMAScript `Number::remainder`. Operands and the result are `f64` bit patterns.
+    ///
+    /// See [`number_remainder`]. The finite case lowers through division, a
+    /// toward-zero round, multiply, and subtract. It does not trap.
+    FRem,
 }
 
 impl Opcode {
@@ -59,11 +65,15 @@ impl Opcode {
             Self::FSub => "fsub",
             Self::FMul => "fmul",
             Self::FDiv => "fdiv",
+            Self::FRem => "frem",
         }
     }
 
     pub(crate) const fn is_float(self) -> bool {
-        matches!(self, Self::FAdd | Self::FSub | Self::FMul | Self::FDiv)
+        matches!(
+            self,
+            Self::FAdd | Self::FSub | Self::FMul | Self::FDiv | Self::FRem
+        )
     }
 
     pub(crate) fn apply(self, left: u64, right: u64) -> u64 {
@@ -80,12 +90,38 @@ impl Opcode {
             Self::FSub => float_bits(f64::from_bits(left) - f64::from_bits(right)),
             Self::FMul => float_bits(f64::from_bits(left) * f64::from_bits(right)),
             Self::FDiv => float_bits(f64::from_bits(left) / f64::from_bits(right)),
+            Self::FRem => number_remainder(left, right),
         }
     }
 }
 
 fn float_bits(value: f64) -> u64 {
     value.to_bits()
+}
+
+/// ECMAScript `Number::remainder` on IEEE-754 binary64 bit patterns.
+///
+/// A NaN operand, an infinite dividend, or a zero divisor produces NaN. A zero
+/// dividend or an infinite divisor produces the dividend. Otherwise the result
+/// is `n - d * trunc(n / d)` toward zero, and a zero result keeps the dividend's sign.
+#[must_use]
+pub fn number_remainder(dividend: u64, divisor: u64) -> u64 {
+    let n = f64::from_bits(dividend);
+    let d = f64::from_bits(divisor);
+    let quotient = (n / d).trunc();
+    let raw = (n - d * quotient).to_bits();
+    let chosen = if d.is_infinite() && n.is_finite() {
+        dividend
+    } else {
+        raw
+    };
+    // `±0` is the only pattern whose low 63 bits are clear. The dividend's sign
+    // replaces that pattern, so `-4 % 2` is `-0`.
+    if chosen.trailing_zeros() >= 63 {
+        dividend & 0x8000_0000_0000_0000
+    } else {
+        chosen
+    }
 }
 
 /// `FCVTZS Xd, Dn`: round a binary64 value toward zero and saturate to `i64`.

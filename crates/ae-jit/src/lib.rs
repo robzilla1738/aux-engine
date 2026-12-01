@@ -6,11 +6,11 @@
 //! whose result is a straight-line chain of exact integer add, subtract,
 //! multiply, bitwise and/or/xor, or shift is lowered into [`ae_codegen`] SSA
 //! and emitted as arm64. A straight-line chain of finite `f64` add, subtract,
-//! and multiply, and straight-line `f64` division, is emitted the same way.
-//! Division publishes `Infinity` and `NaN`. Add, subtract, and multiply still
-//! deopt when the result is not finite. [`eval`] publishes that leaf with the
-//! existing W^X path. Every other function deopts to the Tier 0 interpreter
-//! in [`ae_js_vm`].
+//! and multiply, and straight-line `f64` division and remainder, is emitted the
+//! same way. Division publishes `Infinity` and `NaN`. Remainder follows
+//! `Number::remainder`. Add, subtract, and multiply still deopt when the result
+//! is not finite. [`eval`] publishes that leaf with the existing W^X path.
+//! Every other function deopts to the Tier 0 interpreter in [`ae_js_vm`].
 //!
 //! An operation on known integers is compiled only when its ECMAScript number
 //! result is an exact `i64` equal to the mathematical integer operation. Shifts
@@ -19,17 +19,17 @@
 //! and interpreted, so this crate never publishes an unblinded constant.
 //! Multi-lane `f64` bit patterns are blinded with [`FLOAT_BLINDING_KEY`].
 //!
-//! Not in this slice: DOMJIT, loop OSR, remainder, value guards, Tier 2,
+//! Not in this slice: DOMJIT, loop OSR, value guards, Tier 2,
 //! Tier 3 JS lowering, deopt back into a live frame, and random blinding-key
 //! publication.
 
 use std::fmt;
 
-use ae_codegen::{CodegenError, CompileOptions, Function, Opcode, Value};
+use ae_codegen::{CodegenError, CompileOptions, Function, Opcode, Value, number_remainder};
 use ae_gc::GcConfig;
 use ae_js_bytecode::{
-    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_MUL, BIN_SHL, BIN_SHR, BIN_SUB,
-    ByteFunc, Constant, Op, Program, UN_MINUS, compile_script,
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_MUL, BIN_REM, BIN_SHL, BIN_SHR,
+    BIN_SUB, ByteFunc, Constant, Op, Program, UN_MINUS, compile_script,
 };
 use ae_js_syntax::parse_script;
 use ae_js_vm::{Realm, VmError};
@@ -111,9 +111,9 @@ const FLOAT_BLINDING_KEY: u64 = 0xA5A5_A5A5_A5A5_A5A5;
 /// matches JavaScript. Finite numbers that are not that integer case lower to
 /// `fadd`, `fsub`, and `fmul`. Those three deopt when the result is not finite.
 /// Division lowers to `fdiv` for integer or finite inputs, including a
-/// non-finite result (`Infinity` or `NaN`). Arguments are the `ae-codegen`
-/// integer ABI and are not value-guarded. Remainder and any other opcode
-/// refuse with [`Baseline::Deopt`].
+/// non-finite result (`Infinity` or `NaN`). Remainder lowers to `frem` for the
+/// same inputs. Arguments are the `ae-codegen` integer ABI and are not
+/// value-guarded. Any other opcode refuses with [`Baseline::Deopt`].
 ///
 /// # Errors
 /// Returns [`BaselineError::Codegen`] when a leaf that should publish is rejected
@@ -204,7 +204,7 @@ enum Sym {
 enum Fact {
     Int(i64),
     /// IEEE-754 bits. Add, subtract, and multiply store only finite values.
-    /// Division may store `Infinity` or `NaN`.
+    /// Division may store `Infinity` or `NaN`. Remainder may store `NaN`.
     Num(u64),
     /// Argument, or an op that depends on one. Integer ABI, no value guard.
     Runtime,
@@ -222,6 +222,7 @@ enum FloatOp {
     Sub,
     Mul,
     Div,
+    Rem,
 }
 
 struct Node {
@@ -361,12 +362,13 @@ impl Shape {
             return self.push_node(dst, node);
         }
         // Two integer-domain values that miss the integer rule stay interpreted,
-        // except division, which is IEEE-754 even when both inputs are integers.
-        // Falling through would turn `9007199254740991+2` into a float add.
+        // except division and remainder, which stay on IEEE-754 even when both
+        // inputs are integers. Falling through would turn `9007199254740991+2`
+        // into a float add.
         let floated = float_op(op);
         let integer_pair = matches!(left_fact, Fact::Int(_) | Fact::Runtime)
             && matches!(right_fact, Fact::Int(_) | Fact::Runtime);
-        if integer_pair && !matches!(floated, Some(FloatOp::Div)) {
+        if integer_pair && !matches!(floated, Some(FloatOp::Div | FloatOp::Rem)) {
             return false;
         }
         let Some(float_op) = floated else {
@@ -626,14 +628,15 @@ fn integer_domain(fact: Fact) -> bool {
     matches!(fact, Fact::Int(_) | Fact::Runtime)
 }
 
-/// Add, subtract, and multiply require finite inputs. Division accepts a
-/// non-finite input so a later `/` can keep a straight-line `Infinity` or `NaN`.
+/// Add, subtract, and multiply require finite inputs. Division and remainder
+/// accept a non-finite input so a later operator can keep a straight-line
+/// `Infinity` or `NaN`.
 fn float_input(op: FloatOp, fact: Fact) -> Option<f64> {
     match fact {
         Fact::Int(value) => Some(i64_to_f64(value)),
         Fact::Num(bits) => {
             let value = f64::from_bits(bits);
-            if matches!(op, FloatOp::Div) || value.is_finite() {
+            if matches!(op, FloatOp::Div | FloatOp::Rem) || value.is_finite() {
                 Some(value)
             } else {
                 None
@@ -661,6 +664,7 @@ fn float_op(op: u8) -> Option<FloatOp> {
         BIN_SUB => Some(FloatOp::Sub),
         BIN_MUL => Some(FloatOp::Mul),
         BIN_DIV => Some(FloatOp::Div),
+        BIN_REM => Some(FloatOp::Rem),
         _ => None,
     }
 }
@@ -671,6 +675,7 @@ fn float_opcode(op: FloatOp) -> Opcode {
         FloatOp::Sub => Opcode::FSub,
         FloatOp::Mul => Opcode::FMul,
         FloatOp::Div => Opcode::FDiv,
+        FloatOp::Rem => Opcode::FRem,
     }
 }
 
@@ -681,6 +686,7 @@ impl FloatOp {
             Self::Sub => left - right,
             Self::Mul => left * right,
             Self::Div => left / right,
+            Self::Rem => return Some(number_remainder(left.to_bits(), right.to_bits())),
         };
         if matches!(self, Self::Div) || value.is_finite() {
             Some(value.to_bits())
@@ -737,7 +743,7 @@ fn js_f64(op: Opcode, left: i64, right: i64) -> Option<f64> {
         Opcode::Shr => Some(i64_to_f64(i64::from(
             to_int32(left)?.wrapping_shr(js_shift_count(right)?),
         ))),
-        Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv => None,
+        Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv | Opcode::FRem => None,
     }
 }
 
@@ -749,7 +755,7 @@ fn math_i128(op: Opcode, left: i64, right: i64) -> Option<i128> {
         Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Shl | Opcode::Shr => {
             codegen_i64(op, left, right).map(i128::from)
         }
-        Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv => None,
+        Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv | Opcode::FRem => None,
     }
 }
 
@@ -765,7 +771,7 @@ fn codegen_i64(op: Opcode, left: i64, right: i64) -> Option<i64> {
         Opcode::Xor => left ^ right,
         Opcode::Shl => left.wrapping_shl(masked_shift(right)?),
         Opcode::Shr => left.wrapping_shr(masked_shift(right)?),
-        Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv => return None,
+        Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv | Opcode::FRem => return None,
     };
     Some(bits.cast_signed())
 }
@@ -1261,6 +1267,107 @@ mod tests {
         )?)
     }
 
+    /// Scalar `FRINTZ` (double): `word & 0xFFFF_FC00 == 0x1E65_C000`.
+    const FRINTZ: u32 = 0x1E65_C000;
+
+    #[test]
+    fn emitted_f64_remainder_contains_fdiv() -> Result<(), BaselineError> {
+        assert_rem("5 % 2", 5.0, 2.0, 1, true)?;
+        assert_rem("5%2", 5.0, 2.0, 1, true)?;
+        assert_rem("-5 % 2", -5.0, 2.0, (-1_i64).cast_unsigned(), true)?;
+        match eval("1 % 0")? {
+            Outcome::Emitted { value, code } => {
+                assert!(f64::from_bits(value).is_nan(), "1 % 0 was not NaN");
+                assert!(fp_count(code.bytes(), FDIV) >= 1, "fdiv missing");
+                assert!(has_frintz(code.bytes()), "frintz missing");
+                assert!(!has_fcvtzs(code.bytes()));
+                assert_eq!(super::interpret("1 % 0")?, "NaN");
+                let executed = run(&code, &[])?;
+                assert!(f64::from_bits(executed).is_nan());
+                assert_eq!(executed, value);
+                assert_eq!(code.bytes(), reference_rem(1.0, 0.0, false)?.bytes());
+            }
+            Outcome::Deoptimized { value } => {
+                return Err(BaselineError::Bytecode(format!(
+                    "1 % 0 interpreted {value}"
+                )));
+            }
+        }
+        assert_rem("-4 % 2", -4.0, 2.0, (-0.0_f64).to_bits(), false)?;
+        assert_rem("5%(1/0)", 5.0, f64::INFINITY, 5, true)?;
+        match eval("(1/0)%2")? {
+            Outcome::Emitted { value, code } => {
+                assert!(f64::from_bits(value).is_nan(), "(1/0)%2 was not NaN");
+                assert!(fp_count(code.bytes(), FDIV) >= 1, "fdiv missing");
+                assert_eq!(run(&code, &[])?, value);
+            }
+            Outcome::Deoptimized { value } => {
+                return Err(BaselineError::Bytecode(format!(
+                    "(1/0)%2 interpreted {value}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_rem(
+        source: &str,
+        left: f64,
+        right: f64,
+        expected: u64,
+        integer: bool,
+    ) -> Result<(), BaselineError> {
+        match eval(source)? {
+            Outcome::Emitted { value, code } => {
+                assert_eq!(value, expected, "{source}");
+                assert!(
+                    fp_count(code.bytes(), FDIV) >= 1,
+                    "{source} fdiv missing in {:?}",
+                    code.bytes()
+                );
+                assert!(has_frintz(code.bytes()), "{source} frintz missing");
+                assert_eq!(has_fcvtzs(code.bytes()), integer, "{source}");
+                assert_eq!(run(&code, &[])?, expected, "{source}");
+                if fp_count(code.bytes(), FDIV) == 1 {
+                    assert_eq!(code.bytes(), reference_rem(left, right, integer)?.bytes());
+                }
+                Ok(())
+            }
+            Outcome::Deoptimized { value } => Err(BaselineError::Bytecode(format!(
+                "{source} interpreted {value}"
+            ))),
+        }
+    }
+
+    fn has_frintz(bytes: &[u8]) -> bool {
+        bytes
+            .chunks(4)
+            .any(|word| word_bits(word) & 0xFFFF_FC00 == FRINTZ)
+    }
+
+    fn reference_rem(
+        left: f64,
+        right: f64,
+        integer: bool,
+    ) -> Result<ae_codegen::CompiledCode, BaselineError> {
+        let mut func = Function::new(0)?;
+        let lhs = func.iconst(left.to_bits().cast_signed())?;
+        let rhs = func.iconst(right.to_bits().cast_signed())?;
+        let remainder = func.binary(Opcode::FRem, lhs, rhs)?;
+        let value = if integer {
+            func.float_to_int(remainder)?
+        } else {
+            remainder
+        };
+        func.set_return(value)?;
+        Ok(ae_codegen::compile(
+            &func,
+            &CompileOptions {
+                blinding_key: super::FLOAT_BLINDING_KEY,
+            },
+        )?)
+    }
+
     #[test]
     fn unsupported_bytecode_deopts_to_the_interpreter() -> Result<(), BaselineError> {
         let cases = [
@@ -1268,7 +1375,6 @@ mod tests {
             ("9007199254740991+2", "9007199254740992"),
             ("(9007199254740991+2)-2", "9007199254740990"),
             ("100000+100000", "200000"),
-            ("5%2", "1"),
             ("(1/0)+1", "Infinity"),
             ("1.5+'a'", "1.5a"),
             ("'a'+1.5", "a1.5"),

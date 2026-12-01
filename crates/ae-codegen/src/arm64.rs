@@ -157,6 +157,11 @@ pub(crate) enum PInst {
         left: u8,
         right: u8,
     },
+    /// `FRINTZ Dd, Dn`. Round a scalar double toward zero. The result stays `f64`.
+    Frintz {
+        dest: u8,
+        src: u8,
+    },
     /// `FMOV Dd, Xn`. Copies integer bits into a double register.
     FmovToD {
         dest: u8,
@@ -174,6 +179,8 @@ pub(crate) enum PInst {
     },
 }
 
+pub(crate) const COND_EQ: u8 = 0;
+pub(crate) const COND_NE: u8 = 1;
 pub(crate) const COND_LO: u8 = 3;
 pub(crate) const XZR: u8 = 31;
 
@@ -238,6 +245,7 @@ fn encode_word(inst: PInst) -> Result<u32, CodegenError> {
         PInst::Fsub { dest, left, right } => logical3(0x1E60_3800, dest, left, right)?,
         PInst::Fmul { dest, left, right } => logical3(0x1E60_0800, dest, left, right)?,
         PInst::Fdiv { dest, left, right } => logical3(0x1E60_1800, dest, left, right)?,
+        PInst::Frintz { dest, src } => logical3(0x1E65_C000, dest, src, 0)?,
         PInst::FmovToD { dest, src } => logical3(0x9E67_0000, dest, src, 0)?,
         PInst::FmovToX { dest, src } => logical3(0x9E66_0000, dest, src, 0)?,
         PInst::Fcvtzs { dest, src } => logical3(0x9E78_0000, dest, src, 0)?,
@@ -298,6 +306,7 @@ fn decode_fp(word: u32) -> Result<Option<PInst>, CodegenError> {
         0x9E67_0000 => Some(PInst::FmovToD { dest, src: left }),
         0x9E66_0000 => Some(PInst::FmovToX { dest, src: left }),
         0x9E78_0000 => Some(PInst::Fcvtzs { dest, src: left }),
+        0x1E65_C000 => Some(PInst::Frintz { dest, src: left }),
         _ => None,
     };
     Ok(move_or_cvt)
@@ -680,6 +689,8 @@ mod tests {
                 },
                 0x1E62_1820,
             ),
+            (PInst::Frintz { dest: 0, src: 1 }, 0x1E65_C020),
+            (PInst::Frintz { dest: 30, src: 29 }, 0x1E65_C3BE),
             (PInst::FmovToX { dest: 0, src: 0 }, 0x9E66_0000),
             (PInst::FmovToD { dest: 30, src: 1 }, 0x9E67_003E),
             (PInst::Fcvtzs { dest: 2, src: 30 }, 0x9E78_03C2),

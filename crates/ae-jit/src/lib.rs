@@ -1,22 +1,30 @@
 #![forbid(unsafe_code)]
 
-//! Baseline JIT for one integer add.
+//! Baseline JIT for straight-line integer arithmetic.
 //!
-//! Spec: SPEC.md §14 (Tier 1 baseline) and §4 (JIT W^X). A bytecode function that
-//! adds two integers is lowered into [`ae_codegen`] SSA and emitted as arm64.
-//! [`eval`] publishes that leaf with the existing W^X path. Every other function
-//! deopts to the Tier 0 interpreter in [`ae_js_vm`].
+//! Spec: SPEC.md §14 (Tier 1 baseline) and §4 (JIT W^X). A bytecode function
+//! whose result is a straight-line chain of exact integer add, subtract,
+//! multiply, bitwise and/or/xor, or shift is lowered into [`ae_codegen`] SSA
+//! and emitted as arm64. [`eval`] publishes that leaf with the existing W^X
+//! path. Every other function deopts to the Tier 0 interpreter in [`ae_js_vm`].
+//!
+//! An operation on known integers is compiled only when its ECMAScript number
+//! result is an exact `i64` equal to the mathematical integer operation. Shifts
+//! use the codegen mask (six bits) only when that result is the JavaScript
+//! result. A wide immediate that would need a blinding key is refused and
+//! interpreted, so this crate never publishes an unblinded constant.
 //!
 //! Not in this slice: DOMJIT, loop OSR, floats, value guards, Tier 2, Tier 3 JS
-//! lowering, and deopt back into a live frame. A wide immediate that would need a
-//! blinding key is refused and interpreted, so this crate never publishes an
-//! unblinded constant.
+//! lowering, deopt back into a live frame, and blinding-key publication.
 
 use std::fmt;
 
-use ae_codegen::{CodegenError, CompileOptions, Function, Opcode};
+use ae_codegen::{CodegenError, CompileOptions, Function, Opcode, Value};
 use ae_gc::GcConfig;
-use ae_js_bytecode::{BIN_ADD, ByteFunc, Constant, Op, Program, compile_script};
+use ae_js_bytecode::{
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_MUL, BIN_SHL, BIN_SHR, BIN_SUB, ByteFunc,
+    Constant, Op, Program, compile_script,
+};
 use ae_js_syntax::parse_script;
 use ae_js_vm::{Realm, VmError};
 
@@ -55,9 +63,9 @@ impl From<CodegenError> for BaselineError {
 /// Result of trying to compile one bytecode function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Baseline {
-    /// Arm64 for an integer add. Argument count is the leaf's `x0` upward count.
+    /// Arm64 for a straight-line integer leaf. Argument count is the leaf's `x0` upward count.
     Code(ae_codegen::CompiledCode),
-    /// The function is not the integer-add leaf. The interpreter must run it.
+    /// The function is outside this integer subset. The interpreter must run it.
     Deopt,
 }
 
@@ -78,11 +86,14 @@ pub enum Outcome {
     },
 }
 
-/// Lowers `func` when it adds two integers and returns that sum.
+/// Lowers `func` when it is a straight-line exact integer computation.
 ///
-/// Constants must be exact integers whose mathematical sum matches ECMAScript `+`.
-/// Arguments are the `ae-codegen` integer ABI, with no value guard. Any other
-/// opcode, a second add, or a wide immediate refuses with [`Baseline::Deopt`].
+/// Constants must be exact integers. Each add, subtract, multiply, bitwise
+/// and/or/xor, or shift on known integers is compiled only when the ECMAScript
+/// result is an exact `i64` equal to the mathematical operation. Shifts follow
+/// the codegen count mask (six bits) only when that matches JavaScript.
+/// Arguments are the `ae-codegen` integer ABI and are not value-guarded. Any
+/// other opcode refuses with [`Baseline::Deopt`].
 ///
 /// # Errors
 /// Returns [`BaselineError::Codegen`] when a leaf that should publish is rejected
@@ -149,60 +160,74 @@ fn interpreter_cage() -> GcConfig {
     }
 }
 
+/// A register holding an exact integer input or a compiled integer op.
 #[derive(Clone, Copy)]
-enum Cell {
-    Value(Operand),
-    Sum,
-}
-
-#[derive(Clone, Copy)]
-enum Operand {
+enum Sym {
     Imm(i64),
     Arg(u8),
+    /// Index into [`Shape::nodes`].
+    Bin(u32),
+}
+
+/// Compile-time knowledge of an integer symbol.
+#[derive(Clone, Copy)]
+enum Fact {
+    Exact(i64),
+    /// Argument, or an op that depends on one. Integer ABI, no value guard.
+    Runtime,
+}
+
+struct Node {
+    op: Opcode,
+    left: Sym,
+    right: Sym,
+    /// Exact result when both inputs are known and the op matches JavaScript.
+    /// `None` is an argument-dependent integer-ABI value.
+    known: Option<i64>,
 }
 
 struct Shape {
-    cells: Vec<Option<Cell>>,
-    sum: Option<(Operand, Operand)>,
-    completion: bool,
-    returned: bool,
+    cells: Vec<Option<Sym>>,
+    nodes: Vec<Node>,
+    completion: Option<Sym>,
+    returned: Option<Sym>,
+    /// Largest register index that can belong to this opcode stream.
+    op_count: usize,
 }
 
 fn lower(func: &ByteFunc, constants: &[Constant]) -> Option<Function> {
-    let registers = usize::try_from(func.registers).ok()?;
-    // This slice only publishes a straight-line add, so a large frame is not it.
-    if registers > 32 {
-        return None;
-    }
     let mut shape = Shape {
-        cells: vec![None; registers],
-        sum: None,
-        completion: false,
-        returned: false,
+        cells: Vec::new(),
+        nodes: Vec::new(),
+        completion: None,
+        returned: None,
+        op_count: func.ops.len(),
     };
     for op in &func.ops {
-        if shape.returned || !shape.record(op, constants) {
+        if shape.returned.is_some() || !shape.record(op, constants) {
             return None;
         }
     }
-    let (left, right) = shape.sum?;
-    if !shape.returned {
+    let ret = shape.returned?;
+    if !matches!(ret, Sym::Bin(_)) {
         return None;
     }
-    build(left, right)
+    shape.build(ret)
 }
 
 impl Shape {
     fn record(&mut self, op: &Op, constants: &[Constant]) -> bool {
         match *op {
+            Op::Nop => true,
             Op::LoadConst { dst, idx } => self.load_const(dst, idx, constants),
             Op::LoadArg { dst, index } => self.load_arg(dst, index),
+            Op::Move { dst, src } => self.copy(dst, src),
             Op::Bin {
                 dst,
                 op,
                 left,
                 right,
-            } => self.add(dst, op, left, right),
+            } => self.binary(dst, op, left, right),
             Op::SetCompletion { src } => self.set_completion(src),
             Op::LoadCompletion { dst } => self.load_completion(dst),
             Op::Return { src } => self.finish(src),
@@ -220,109 +245,278 @@ impl Shape {
         let Some(integer) = exact_i64(*value) else {
             return false;
         };
-        self.write(dst, Cell::Value(Operand::Imm(integer)))
+        self.write(dst, Sym::Imm(integer))
     }
 
     fn load_arg(&mut self, dst: u32, index: u32) -> bool {
         let Ok(index) = u8::try_from(index) else {
             return false;
         };
-        self.write(dst, Cell::Value(Operand::Arg(index)))
+        self.write(dst, Sym::Arg(index))
     }
 
-    fn add(&mut self, dst: u32, op: u8, left: u32, right: u32) -> bool {
-        if op != BIN_ADD || self.sum.is_some() {
-            return false;
-        }
-        let Some(Cell::Value(lhs)) = self.read(left) else {
+    fn copy(&mut self, dst: u32, src: u32) -> bool {
+        let Some(sym) = self.read(src) else {
             return false;
         };
-        let Some(Cell::Value(rhs)) = self.read(right) else {
+        self.write(dst, sym)
+    }
+
+    fn binary(&mut self, dst: u32, op: u8, left: u32, right: u32) -> bool {
+        let Some(opcode) = integer_opcode(op) else {
             return false;
         };
-        if let (Operand::Imm(left_imm), Operand::Imm(right_imm)) = (lhs, rhs)
-            && js_sum(left_imm, right_imm).is_none()
+        let Some(lhs) = self.read(left) else {
+            return false;
+        };
+        let Some(rhs) = self.read(right) else {
+            return false;
+        };
+        let Some(left_known) = self.known(lhs) else {
+            return false;
+        };
+        let Some(right_known) = self.known(rhs) else {
+            return false;
+        };
+        let known = if let (Fact::Exact(left_value), Fact::Exact(right_value)) =
+            (left_known, right_known)
         {
+            match js_integer_op(opcode, left_value, right_value) {
+                Some(value) => Some(value),
+                None => return false,
+            }
+        } else {
+            None
+        };
+        let Some(index) = u32::try_from(self.nodes.len()).ok() else {
             return false;
-        }
-        self.sum = Some((lhs, rhs));
-        self.write(dst, Cell::Sum)
+        };
+        self.nodes.push(Node {
+            op: opcode,
+            left: lhs,
+            right: rhs,
+            known,
+        });
+        self.write(dst, Sym::Bin(index))
     }
 
     fn set_completion(&mut self, src: u32) -> bool {
-        if self.completion || !matches!(self.read(src), Some(Cell::Sum)) {
+        // Later expression statements replace the completion. Only pure integer
+        // ops reach here, so dropping an earlier result matches JavaScript.
+        let Some(sym @ Sym::Bin(_)) = self.read(src) else {
             return false;
-        }
-        self.completion = true;
+        };
+        self.completion = Some(sym);
         true
     }
 
     fn load_completion(&mut self, dst: u32) -> bool {
-        if !self.completion {
+        let Some(sym) = self.completion else {
             return false;
-        }
-        self.write(dst, Cell::Sum)
+        };
+        self.write(dst, sym)
     }
 
     fn finish(&mut self, src: u32) -> bool {
-        if !matches!(self.read(src), Some(Cell::Sum)) {
+        let Some(sym) = self.read(src) else {
             return false;
-        }
-        self.returned = true;
+        };
+        self.returned = Some(sym);
         true
     }
 
-    fn read(&self, reg: u32) -> Option<Cell> {
+    fn read(&self, reg: u32) -> Option<Sym> {
         let index = usize::try_from(reg).ok()?;
         self.cells.get(index).copied().flatten()
     }
 
-    fn write(&mut self, reg: u32, cell: Cell) -> bool {
+    /// `None` means the symbol is not a value this shape built.
+    fn known(&self, sym: Sym) -> Option<Fact> {
+        match sym {
+            Sym::Imm(value) => Some(Fact::Exact(value)),
+            Sym::Arg(_) => Some(Fact::Runtime),
+            Sym::Bin(index) => {
+                let index = usize::try_from(index).ok()?;
+                let known = self.nodes.get(index)?.known;
+                Some(match known {
+                    Some(value) => Fact::Exact(value),
+                    None => Fact::Runtime,
+                })
+            }
+        }
+    }
+
+    fn write(&mut self, reg: u32, sym: Sym) -> bool {
         let Some(index) = usize::try_from(reg).ok() else {
             return false;
         };
+        // Real frames are dense in the opcode stream. A sparse index is not
+        // this subset, and sizing the frame from it would allocate without bound.
+        if index >= self.op_count {
+            return false;
+        }
+        let Some(len) = index.checked_add(1) else {
+            return false;
+        };
+        if self.cells.len() < len {
+            self.cells.resize(len, None);
+        }
         let Some(slot) = self.cells.get_mut(index) else {
             return false;
         };
-        *slot = Some(cell);
+        *slot = Some(sym);
         true
     }
-}
 
-fn build(left: Operand, right: Operand) -> Option<Function> {
-    let mut func = Function::new(arg_count(left, right)?).ok()?;
-    let left = materialize(&mut func, left)?;
-    let right = materialize(&mut func, right)?;
-    let sum = func.binary(Opcode::Add, left, right).ok()?;
-    func.set_return(sum).ok()?;
-    Some(func)
-}
+    fn build(&self, ret: Sym) -> Option<Function> {
+        let (arg_count, live) = self.plan(ret)?;
+        let mut func = Function::new(arg_count).ok()?;
+        let mut values = vec![None; self.nodes.len()];
+        for (index, node) in self.nodes.iter().enumerate() {
+            if !*live.get(index)? {
+                continue;
+            }
+            let left = Self::materialize(&mut func, node.left, &values)?;
+            let right = Self::materialize(&mut func, node.right, &values)?;
+            let value = func.binary(node.op, left, right).ok()?;
+            *values.get_mut(index)? = Some(value);
+        }
+        let value = Self::materialize(&mut func, ret, &values)?;
+        func.set_return(value).ok()?;
+        Some(func)
+    }
 
-fn arg_count(left: Operand, right: Operand) -> Option<u8> {
-    let mut count = 0_u8;
-    for operand in [left, right] {
-        if let Operand::Arg(index) = operand {
-            count = count.max(index.checked_add(1)?);
+    fn plan(&self, ret: Sym) -> Option<(u8, Vec<bool>)> {
+        let mut live = vec![false; self.nodes.len()];
+        let mut count = 0_u8;
+        let mut stack = vec![ret];
+        while let Some(sym) = stack.pop() {
+            match sym {
+                Sym::Imm(_) => {}
+                Sym::Arg(index) => {
+                    count = count.max(index.checked_add(1)?);
+                }
+                Sym::Bin(index) => {
+                    let index = usize::try_from(index).ok()?;
+                    if live.get(index).copied()? {
+                        continue;
+                    }
+                    *live.get_mut(index)? = true;
+                    let node = self.nodes.get(index)?;
+                    stack.push(node.left);
+                    stack.push(node.right);
+                }
+            }
+        }
+        Some((count, live))
+    }
+
+    fn materialize(func: &mut Function, sym: Sym, values: &[Option<Value>]) -> Option<Value> {
+        match sym {
+            Sym::Imm(immediate) => func.iconst(immediate).ok(),
+            Sym::Arg(index) => func.arg(index).ok(),
+            Sym::Bin(index) => {
+                let index = usize::try_from(index).ok()?;
+                values.get(index).copied().flatten()
+            }
         }
     }
-    Some(count)
 }
 
-fn materialize(func: &mut Function, operand: Operand) -> Option<ae_codegen::Value> {
-    match operand {
-        Operand::Imm(value) => func.iconst(value).ok(),
-        Operand::Arg(index) => func.arg(index).ok(),
+fn integer_opcode(op: u8) -> Option<Opcode> {
+    match op {
+        BIN_ADD => Some(Opcode::Add),
+        BIN_SUB => Some(Opcode::Sub),
+        BIN_MUL => Some(Opcode::Mul),
+        BIN_BIT_AND => Some(Opcode::And),
+        BIN_BIT_OR => Some(Opcode::Or),
+        BIN_BIT_XOR => Some(Opcode::Xor),
+        BIN_SHL => Some(Opcode::Shl),
+        BIN_SHR => Some(Opcode::Shr),
+        _ => None,
     }
 }
 
-fn js_sum(left: i64, right: i64) -> Option<i64> {
-    let sum = i64_to_f64(left) + i64_to_f64(right);
-    let narrow = exact_i64(sum)?;
-    if i128::from(narrow) == i128::from(left) + i128::from(right) {
+/// JavaScript result of `op` on two exact integers, when it is that same `i64`.
+///
+/// Add, subtract, and multiply use the mathematical (non-wrapping) result.
+/// Bitwise ops use the 64-bit operation, which matches `ToInt32` only for some
+/// inputs. Shifts use the codegen mask of six bits and match JavaScript only
+/// when that equals the 32-bit, five-bit-mask result.
+fn js_integer_op(op: Opcode, left: i64, right: i64) -> Option<i64> {
+    let narrow = exact_i64(js_f64(op, left, right)?)?;
+    let math = math_i128(op, left, right)?;
+    if i128::from(narrow) != math {
+        return None;
+    }
+    if codegen_i64(op, left, right)? == narrow {
         Some(narrow)
     } else {
         None
     }
+}
+
+fn js_f64(op: Opcode, left: i64, right: i64) -> Option<f64> {
+    match op {
+        Opcode::Add => Some(i64_to_f64(left) + i64_to_f64(right)),
+        Opcode::Sub => Some(i64_to_f64(left) - i64_to_f64(right)),
+        Opcode::Mul => Some(i64_to_f64(left) * i64_to_f64(right)),
+        Opcode::And => Some(i64_to_f64(i64::from(to_int32(left)? & to_int32(right)?))),
+        Opcode::Or => Some(i64_to_f64(i64::from(to_int32(left)? | to_int32(right)?))),
+        Opcode::Xor => Some(i64_to_f64(i64::from(to_int32(left)? ^ to_int32(right)?))),
+        Opcode::Shl => Some(i64_to_f64(i64::from(
+            to_int32(left)?.wrapping_shl(js_shift_count(right)?),
+        ))),
+        Opcode::Shr => Some(i64_to_f64(i64::from(
+            to_int32(left)?.wrapping_shr(js_shift_count(right)?),
+        ))),
+    }
+}
+
+fn math_i128(op: Opcode, left: i64, right: i64) -> Option<i128> {
+    match op {
+        Opcode::Add => i128::from(left).checked_add(i128::from(right)),
+        Opcode::Sub => i128::from(left).checked_sub(i128::from(right)),
+        Opcode::Mul => i128::from(left).checked_mul(i128::from(right)),
+        Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Shl | Opcode::Shr => {
+            codegen_i64(op, left, right).map(i128::from)
+        }
+    }
+}
+
+fn codegen_i64(op: Opcode, left: i64, right: i64) -> Option<i64> {
+    let left = left.cast_unsigned();
+    let right = right.cast_unsigned();
+    let bits = match op {
+        Opcode::Add => left.wrapping_add(right),
+        Opcode::Sub => left.wrapping_sub(right),
+        Opcode::Mul => left.wrapping_mul(right),
+        Opcode::And => left & right,
+        Opcode::Or => left | right,
+        Opcode::Xor => left ^ right,
+        Opcode::Shl => left.wrapping_shl(masked_shift(right)?),
+        Opcode::Shr => left.wrapping_shr(masked_shift(right)?),
+    };
+    Some(bits.cast_signed())
+}
+
+fn masked_shift(amount: u64) -> Option<u32> {
+    u32::try_from(amount & 63).ok()
+}
+
+/// Low 32 bits of an exact integer. That is `ToInt32` / `ToUint32` for values
+/// that round-trip through `f64`.
+fn low_u32(value: i64) -> Option<u32> {
+    u32::try_from(value.cast_unsigned() & u64::from(u32::MAX)).ok()
+}
+
+fn to_int32(value: i64) -> Option<i32> {
+    let bits = low_u32(value)?;
+    Some(i32::from_ne_bytes(bits.to_ne_bytes()))
+}
+
+fn js_shift_count(value: i64) -> Option<u32> {
+    Some(low_u32(value)? & 31)
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
@@ -338,6 +532,10 @@ fn exact_i64(value: f64) -> Option<i64> {
         };
     }
     if value.fract() != 0.0 {
+        return None;
+    }
+    // `as i64` saturates. `2^63` is an exact `f64` and would become `i64::MAX`.
+    if value < i64_to_f64(i64::MIN) || value >= i64_to_f64(i64::MAX) {
         return None;
     }
     let integer = value as i64;
@@ -357,9 +555,12 @@ fn i64_to_f64(value: i64) -> f64 {
 mod tests {
     use super::{Baseline, BaselineError, Outcome, bytecode, compile, entry, eval};
     use ae_codegen::{CompileOptions, Function, Opcode};
-    use ae_js_bytecode::{BIN_ADD, ByteFunc, Constant, Op};
+    use ae_js_bytecode::{
+        BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_MUL, BIN_SHL, BIN_SHR, BIN_SUB,
+        ByteFunc, Constant, Op,
+    };
 
-    fn two_arg_add() -> ByteFunc {
+    fn two_arg(op: u8) -> ByteFunc {
         ByteFunc {
             name: None,
             length: 2,
@@ -368,7 +569,7 @@ mod tests {
                 Op::LoadArg { dst: 1, index: 1 },
                 Op::Bin {
                     dst: 2,
-                    op: BIN_ADD,
+                    op,
                     left: 0,
                     right: 1,
                 },
@@ -394,9 +595,34 @@ mod tests {
         }
     }
 
+    fn run(code: &ae_codegen::CompiledCode, args: &[u64]) -> Result<u64, BaselineError> {
+        let emulated = ae_codegen::emulate(code, args)?;
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        assert_eq!(ae_codegen::execute(code, args)?, emulated);
+        Ok(emulated)
+    }
+
+    fn emitted_value(source: &str) -> Result<u64, BaselineError> {
+        match eval(source)? {
+            Outcome::Emitted { value, code } => {
+                assert_eq!(code.arg_count(), 0, "{source}");
+                assert_eq!(run(&code, &[])?, value, "{source}");
+                Ok(value)
+            }
+            Outcome::Deoptimized { value } => {
+                let program = bytecode(source)?;
+                let func = entry(&program)?;
+                Err(BaselineError::Bytecode(format!(
+                    "{source} interpreted {value}; ops {:?}",
+                    func.ops
+                )))
+            }
+        }
+    }
+
     #[test]
     fn emitted_add_of_20_and_22_is_42() -> Result<(), BaselineError> {
-        let code = require_code(&two_arg_add(), &[])?;
+        let code = require_code(&two_arg(BIN_ADD), &[])?;
         let mut expected = Function::new(2)?;
         let sum = expected.binary(Opcode::Add, expected.arg(0)?, expected.arg(1)?)?;
         expected.set_return(sum)?;
@@ -407,8 +633,7 @@ mod tests {
             &[0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
         );
         assert_eq!(code.arg_count(), 2);
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        assert_eq!(ae_codegen::execute(&code, &[20, 22])?, 42);
+        assert_eq!(run(&code, &[20, 22])?, 42);
         Ok(())
     }
 
@@ -445,12 +670,118 @@ mod tests {
     }
 
     #[test]
+    fn emitted_integer_ops_match_codegen_and_run() -> Result<(), BaselineError> {
+        let cases = [
+            (BIN_SUB, Opcode::Sub, 50_u64, 8_u64, 42_u64),
+            (BIN_MUL, Opcode::Mul, 6, 7, 42),
+            (BIN_BIT_AND, Opcode::And, 0b1100, 0b1010, 0b1000),
+            (BIN_BIT_OR, Opcode::Or, 0b1100, 0b1010, 0b1110),
+            (BIN_BIT_XOR, Opcode::Xor, 0b1100, 0b1010, 0b0110),
+            (BIN_SHL, Opcode::Shl, 3, 2, 12),
+            (BIN_SHR, Opcode::Shr, 32, 3, 4),
+        ];
+        for (bin, opcode, left, right, expected) in cases {
+            let code = require_code(&two_arg(bin), &[])?;
+            let mut leaf = Function::new(2)?;
+            let value = leaf.binary(opcode, leaf.arg(0)?, leaf.arg(1)?)?;
+            leaf.set_return(value)?;
+            let leaf = ae_codegen::compile(&leaf, &CompileOptions::default())?;
+            assert_eq!(code.bytes(), leaf.bytes(), "{opcode:?}");
+            assert_eq!(run(&code, &[left, right])?, expected, "{opcode:?}");
+        }
+        let sub = require_code(&two_arg(BIN_SUB), &[])?;
+        assert_eq!(run(&sub, &[8, 30])?, (-22_i64).cast_unsigned());
+        Ok(())
+    }
+
+    #[test]
+    fn chained_add_mul_sub_executes() -> Result<(), BaselineError> {
+        let func = ByteFunc {
+            name: None,
+            length: 2,
+            ops: vec![
+                Op::LoadArg { dst: 0, index: 0 },
+                Op::LoadArg { dst: 1, index: 1 },
+                Op::Bin {
+                    dst: 2,
+                    op: BIN_ADD,
+                    left: 0,
+                    right: 1,
+                },
+                Op::LoadConst { dst: 3, idx: 0 },
+                Op::Bin {
+                    dst: 4,
+                    op: BIN_MUL,
+                    left: 2,
+                    right: 3,
+                },
+                Op::LoadConst { dst: 5, idx: 1 },
+                Op::Bin {
+                    dst: 6,
+                    op: BIN_SUB,
+                    left: 4,
+                    right: 5,
+                },
+                Op::Return { src: 6 },
+            ],
+            registers: 7,
+            strict: true,
+            arrow: true,
+            derived: false,
+            construct: false,
+            script: false,
+            field_inits: Vec::new(),
+        };
+        let constants = [Constant::Number(2.0), Constant::Number(4.0)];
+        let code = require_code(&func, &constants)?;
+        let mut expected = Function::new(2)?;
+        let sum = expected.binary(Opcode::Add, expected.arg(0)?, expected.arg(1)?)?;
+        let two = expected.iconst(2)?;
+        let product = expected.binary(Opcode::Mul, sum, two)?;
+        let four = expected.iconst(4)?;
+        let value = expected.binary(Opcode::Sub, product, four)?;
+        expected.set_return(value)?;
+        let expected = ae_codegen::compile(&expected, &CompileOptions::default())?;
+        assert_eq!(code.bytes(), expected.bytes());
+        assert_eq!(run(&code, &[20, 22])?, 80);
+        Ok(())
+    }
+
+    #[test]
+    fn script_integer_chains_execute_emitted_code() -> Result<(), BaselineError> {
+        let cases = [
+            ("30-8", 22_u64),
+            ("6*7", 42),
+            ("(20 + 22) * 2 - 4", 80),
+            ("1+2*3", 7),
+            ("7&3", 3),
+            ("5|2", 7),
+            ("6^3", 5),
+            ("1<<4", 16),
+            ("32>>3", 4),
+            ("(0-1)&7", 7),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(emitted_value(source)?, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unsupported_bytecode_deopts_to_the_interpreter() -> Result<(), BaselineError> {
         let cases = [
-            ("1+2*3", "7"),
             ("'x'+1", "x1"),
             ("9007199254740991+2", "9007199254740992"),
+            ("(9007199254740991+2)-2", "9007199254740990"),
             ("100000+100000", "200000"),
+            ("1/2", "0.5"),
+            ("1<<40", "256"),
+            ("1<<31", "-2147483648"),
+            ("2147483648&2147483648", "-2147483648"),
+            ("(0-8)>>1", "-4"),
+            ("8-30", "-22"),
+            ("9223372036854775808&1", "0"),
+            ("(0-1)>>>1", "2147483647"),
         ];
         for (source, expected) in cases {
             let program = bytecode(source)?;
@@ -460,7 +791,7 @@ mod tests {
                 "{source} compiled"
             );
             match eval(source)? {
-                Outcome::Deoptimized { value } => assert_eq!(value, expected),
+                Outcome::Deoptimized { value } => assert_eq!(value, expected, "{source}"),
                 Outcome::Emitted { value, .. } => {
                     return Err(BaselineError::Bytecode(format!("{source} emitted {value}")));
                 }

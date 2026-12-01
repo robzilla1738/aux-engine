@@ -70,6 +70,8 @@ pub enum Trap {
     HostSignature,
     /// `ref.as_non_null` popped a null funcref.
     NullReference,
+    /// `throw` left the function with no catching handler.
+    UncaughtException,
 }
 
 impl Error {
@@ -132,6 +134,7 @@ impl fmt::Display for Trap {
             Self::IndirectCallTypeMismatch => "indirect call type mismatch",
             Self::HostSignature => "host import signature",
             Self::NullReference => "null reference",
+            Self::UncaughtException => "uncaught exception",
         })
     }
 }

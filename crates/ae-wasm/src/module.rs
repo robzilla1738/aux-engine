@@ -44,7 +44,10 @@
 //! after element and data initialization, and its type has no parameters and
 //! no results. Prefix `0x02` is active on memory 0, and a non-zero memory
 //! index is rejected. The data count section is optional. A present count
-//! must equal the number of data segments. The tag section stays unsupported.
+//! must equal the number of data segments. A tag section sits after memory and
+//! before global. Each tag is attribute `0x00` and a function type with no
+//! results. `throw` pops those parameters and traps. `try_table`, `throw_ref`,
+//! a tag import, and a tag export stay unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -67,6 +70,8 @@ pub struct Module {
     pub(crate) data: Vec<DataSegment>,
     /// Segment count from section 12, or absent when that section is omitted.
     pub(crate) data_count: Option<u32>,
+    /// Tag section type indices. Each function type has no results.
+    pub(crate) tags: Vec<u32>,
     pub(crate) exports: Vec<Export>,
     pub(crate) imports: Vec<Import>,
     /// Runs once after active elements and active data, or absent.
@@ -275,7 +280,7 @@ pub(crate) fn to_index(index: u32) -> Result<usize, Error> {
     usize::try_from(index).map_err(|_| Error::invalid("index"))
 }
 
-const SECTION_ORDER: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 10, 11, 13];
+const SECTION_ORDER: [u8; 13] = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11];
 
 fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     let mut reader = Reader::new(bytes);
@@ -297,6 +302,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
         elements: Vec::new(),
         data: Vec::new(),
         data_count: None,
+        tags: Vec::new(),
         exports: Vec::new(),
         imports: Vec::new(),
         start: None,
@@ -329,6 +335,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
             3 => parse_functions(&mut body, &mut module)?,
             4 => parse_tables(&mut body, &mut module)?,
             5 => parse_memories(&mut body, &mut module)?,
+            13 => parse_tags(&mut body, &mut module)?,
             6 => parse_globals(&mut body, &mut module)?,
             7 => parse_exports(&mut body, &mut module)?,
             8 => parse_start(&mut body, &mut module)?,
@@ -336,7 +343,6 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
             10 => parse_code(&mut body, &mut module)?,
             11 => parse_data(&mut body, &mut module)?,
             12 => parse_data_count(&mut body, &mut module)?,
-            13 => return Err(Error::unsupported("tag section")),
             _ => return Err(Error::malformed(offset, "section id")),
         }
         body.expect_empty()?;
@@ -369,6 +375,43 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
 /// The section is optional. Bytes after that integer are left for `expect_empty`.
 fn parse_data_count(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     module.data_count = Some(reader.u32()?);
+    Ok(())
+}
+
+/// Spec: WebAssembly 3.0 tag section. Each tag is attribute `0x00` and a type
+/// index. The type is a function type with no results.
+///
+/// An empty vector is a valid section. A later section is `"section order"`.
+fn parse_tags(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    for _ in 0..count {
+        let offset = reader.abs();
+        let attribute = reader.u8()?;
+        if attribute != 0x00 {
+            return Err(Error::malformed(offset, "tag attribute"));
+        }
+        let type_index = reader.u32()?;
+        let func = match module
+            .types
+            .get(to_index(type_index)?)
+            .map(|ty| &ty.composite)
+        {
+            Some(Composite::Func(func)) => func,
+            Some(_) => return Err(Error::invalid("function type")),
+            None => return Err(Error::invalid("type index")),
+        };
+        if !func.results.is_empty() {
+            return Err(Error::invalid("tag type"));
+        }
+        if func
+            .params
+            .iter()
+            .any(|ty| !(ty.is_num() || ty.is_funcref()))
+        {
+            return Err(Error::unsupported("non-integer function"));
+        }
+        module.tags.push(type_index);
+    }
     Ok(())
 }
 
@@ -1391,6 +1434,7 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
             module.memories.len(),
             module.tables.len(),
             &module.globals,
+            &module.tags,
             type_index,
             &mut body_reader,
         )?;

@@ -4412,12 +4412,7 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
         })
     ));
     assert!(Module::parse(&module_bytes(&[section(12, &[0])?])).is_ok());
-    assert!(matches!(
-        Module::parse(&module_bytes(&[section(13, &[0])?])),
-        Err(Error::Unsupported {
-            detail: "tag section"
-        })
-    ));
+    assert!(Module::parse(&module_bytes(&[section(13, &[0])?])).is_ok());
     Ok(())
 }
 
@@ -4566,12 +4561,7 @@ fn start_function_runs_after_initialization() -> Result<(), Error> {
     ));
 
     assert!(Module::parse(&module_bytes(&[section(12, &[0])?])).is_ok());
-    assert!(matches!(
-        Module::parse(&module_bytes(&[section(13, &[0])?])),
-        Err(Error::Unsupported {
-            detail: "tag section"
-        })
-    ));
+    assert!(Module::parse(&module_bytes(&[section(13, &[0])?])).is_ok());
     Ok(())
 }
 
@@ -4647,12 +4637,7 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
             ..
         })
     ));
-    assert!(matches!(
-        Module::parse(&module_bytes(&[section(13, &[0])?])),
-        Err(Error::Unsupported {
-            detail: "tag section"
-        })
-    ));
+    assert!(Module::parse(&module_bytes(&[section(13, &[0])?])).is_ok());
     Ok(())
 }
 
@@ -5615,6 +5600,201 @@ fn exported_funcref_table_returns_its_slots() -> Result<(), Error> {
         Module::parse(&duplicate),
         Err(Error::Invalid {
             detail: "duplicate export"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn uncaught_throw_traps() -> Result<(), Error> {
+    // Tag 0 is `() -> ()`, tag 1 is `(i32) -> ()`, and tag 2 is `(i32, i64) -> ()`.
+    // `result` is `() -> i32` and only throws. That validates because `throw`
+    // makes the stack unreachable. The store after `throw` does not run.
+    let bytes = module_bytes(&[
+        section(
+            1,
+            &[
+                4, 0x60, 0, 0, 0x60, 1, 0x7f, 0, 0x60, 2, 0x7f, 0x7e, 0, 0x60, 0, 1, 0x7f,
+            ],
+        )?,
+        func_section(&[0, 0, 0, 3, 0])?,
+        section(5, &[1, 0x00, 1])?,
+        section(13, &[3, 0x00, 0, 0x00, 1, 0x00, 2])?,
+        exports(&[
+            ("bare", 0, 0),
+            ("valued", 0, 1),
+            ("pair", 0, 2),
+            ("result", 0, 3),
+            ("store", 0, 4),
+            ("mem", 2, 0),
+        ])?,
+        code(&[
+            &[0x00, 0x08, 0x00, 0x0b],
+            &[0x00, 0x41, 0x07, 0x08, 0x01, 0x0b],
+            &[0x00, 0x41, 0x01, 0x42, 0x02, 0x08, 0x02, 0x0b],
+            &[0x00, 0x08, 0x00, 0x0b],
+            &[
+                0x00, 0x41, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x08, 0x00, 0x41, 0x00, 0x41, 0x02,
+                0x36, 0x02, 0x00, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    expect_trap(instance.invoke("bare", &[]), Trap::UncaughtException)?;
+    expect_trap(instance.invoke("valued", &[]), Trap::UncaughtException)?;
+    expect_trap(instance.invoke("pair", &[]), Trap::UncaughtException)?;
+    expect_trap(instance.invoke("result", &[]), Trap::UncaughtException)?;
+    expect_trap(instance.invoke("store", &[]), Trap::UncaughtException)?;
+    assert_eq!(instance.memory("mem")?[0], 1);
+    assert_eq!(instance.memory("mem")?[1], 0);
+
+    let start = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(13, &[1, 0x00, 0])?,
+        section(8, &[0])?,
+        code(&[&[0x00, 0x08, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        instantiate(&start),
+        Err(Error::Trap(Trap::UncaughtException))
+    ));
+
+    let mismatch = module_bytes(&[
+        section(1, &[2, 0x60, 1, 0x7f, 0, 0x60, 0, 0])?,
+        func_section(&[1])?,
+        section(13, &[1, 0x00, 0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x08, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mismatch),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+
+    let swapped = module_bytes(&[
+        section(1, &[2, 0x60, 2, 0x7f, 0x7e, 0, 0x60, 0, 0])?,
+        func_section(&[1])?,
+        section(13, &[1, 0x00, 0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x42, 0x02, 0x41, 0x01, 0x08, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&swapped),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+
+    let missing = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(13, &[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x08, 0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "tag index"
+        })
+    ));
+
+    let attribute = module_bytes(&[section(13, &[1, 0x01, 0])?]);
+    assert!(matches!(
+        Module::parse(&attribute),
+        Err(Error::Malformed {
+            detail: "tag attribute",
+            ..
+        })
+    ));
+
+    let results = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(13, &[1, 0x00, 0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&results),
+        Err(Error::Invalid { detail: "tag type" })
+    ));
+    // The function's own type has no results. The tag still names the type
+    // that returns i32.
+    let results_beside_func = module_bytes(&[
+        section(1, &[2, 0x60, 0, 0, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(13, &[1, 0x00, 1])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&results_beside_func),
+        Err(Error::Invalid { detail: "tag type" })
+    ));
+    let missing_type = module_bytes(&[section(13, &[1, 0x00, 0])?]);
+    assert!(matches!(
+        Module::parse(&missing_type),
+        Err(Error::Invalid {
+            detail: "type index"
+        })
+    ));
+
+    let struct_ty = module_bytes(&[section(1, &[1, 0x5f, 0])?, section(13, &[1, 0x00, 0])?]);
+    assert!(matches!(
+        Module::parse(&struct_ty),
+        Err(Error::Invalid {
+            detail: "function type"
+        })
+    ));
+
+    let late = module_bytes(&[
+        section(6, &[1, 0x7f, 0x00, 0x41, 0x00, 0x0b])?,
+        section(13, &[0])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&late),
+        Err(Error::Malformed {
+            detail: "section order",
+            ..
+        })
+    ));
+    assert!(
+        Module::parse(&module_bytes(&[
+            section(5, &[1, 0x00, 1])?,
+            section(13, &[0])?,
+        ]))
+        .is_ok()
+    );
+
+    let throw_ref = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x0A, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&throw_ref),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+    let try_table = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x1F, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&try_table),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+    let import = module_bytes(&[section(2, &[1, 1, b'e', 1, b't', 0x04])?]);
+    assert!(matches!(
+        Module::parse(&import),
+        Err(Error::Unsupported {
+            detail: "tag import"
         })
     ));
     Ok(())

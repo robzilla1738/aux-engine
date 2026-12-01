@@ -623,6 +623,27 @@ impl Instance {
     ) -> Result<Flow, Error> {
         match op {
             Op::Unreachable => return Err(Trap::Unreachable.into()),
+            Op::Throw(index) => {
+                let type_index = self
+                    .module
+                    .tags
+                    .get(to_index(index)?)
+                    .copied()
+                    .ok_or(Error::broken("tag"))?;
+                let sig = self
+                    .module
+                    .func_type(type_index)
+                    .map_err(|_| Error::broken("tag"))?;
+                let args = pop_args(stack, sig.params.len())?;
+                if args
+                    .iter()
+                    .zip(&sig.params)
+                    .any(|(value, ty)| !fits(*value, *ty))
+                {
+                    return Err(Error::broken("throw"));
+                }
+                return Err(Trap::UncaughtException.into());
+            }
             Op::Nop | Op::Else => {
                 if matches!(op, Op::Else) {
                     let end = ctrls.last().ok_or(Error::broken("control"))?.end;

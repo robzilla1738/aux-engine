@@ -46,6 +46,7 @@ members = [
     "crates/ae-webnn",
     "crates/ae-webgpu",
     "crates/ae-a11y",
+    "crates/ae-agent",
     "crates/ae-devtools",
     "xtask",
 ]
@@ -103,6 +104,7 @@ ae-webrtc = { path = "crates/ae-webrtc" }
 ae-webnn = { path = "crates/ae-webnn" }
 ae-webgpu = { path = "crates/ae-webgpu" }
 ae-a11y = { path = "crates/ae-a11y" }
+ae-agent = { path = "crates/ae-agent" }
 ae-devtools = { path = "crates/ae-devtools" }
 unicode-ident = "=1.0.27"
 encoding_rs = "0.8.44"

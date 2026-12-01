@@ -7,6 +7,14 @@ name = "ae-a11y"
 version = "0.1.0"
 
 [[package]]
+name = "ae-agent"
+version = "0.1.0"
+dependencies = [
+ "ae-a11y",
+ "ae-storage-kv",
+]
+
+[[package]]
 name = "ae-audio"
 version = "0.1.0"
 

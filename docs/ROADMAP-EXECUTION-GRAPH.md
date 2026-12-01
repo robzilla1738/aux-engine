@@ -367,7 +367,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, high confidence.
 
 ### N20 — M13 Formal Proof Closure, PGO/BOLT/Energy Tuning & Red Team
-- **State**: `planned` (waits on `N11`–`N19`)
+- **State**: `active` (on `lane/n20-proofs`, based on `1f790d0`. Owns `proofs/` only. Execute the existing Verus URL and GC models if the toolchain can be installed without sudo. Do not edit crates, the ledger, or deny.toml.)
 - **Requirements covered**: §5 (every formal proof closed, unsafe ledger ratcheted to floor, CHERI provenance canary green), §23 (PGO, LTO, BOLT, runtime SIMD, memory <= 70% Chromium, energy <= Safari on Apple Silicon), §24 (independent external red team & bug bounty)
 - **Implementation prerequisites**: `N11`, `N12`, `N13`, `N14`, `N15`, `N16`, `N18`, `N19`
 - **Scope**: Whole-engine profiling, proof completion across `proofs/`, memory/power optimization, external red-team findings remediation.

@@ -1252,7 +1252,7 @@ impl Checker<'_> {
     /// not pop the type stack. Passive element prefix `0x01` is stored and
     /// copied only by `table.init`. Prefix `0x03` is declarative. It is not
     /// copied. `table.init` and `elem.drop` reject it. Prefix `0x04` is active
-    /// on table 0. Each init expression is `ref.func` or nullable `ref.null`.
+    /// on table 0. Each init expression is `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref.
     /// Prefix `0x05` is a passive segment of those expressions. Prefix `0x06`
     /// is active on table 0, and a non-zero table index is rejected. Prefix
     /// `0x07` is declarative. It is not copied. `table.init` and `elem.drop`

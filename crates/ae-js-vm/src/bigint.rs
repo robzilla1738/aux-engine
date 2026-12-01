@@ -131,9 +131,7 @@ impl BigInt {
         let mut mag = self.mag.clone();
         let mut chunks: Vec<u64> = Vec::new();
         while !mag.is_empty() {
-            let (next, rem) = mag_div_small(&mag, 1_000_000_000);
-            chunks.push(rem);
-            mag = next;
+            chunks.push(mag_div_small(&mut mag, 1_000_000_000));
         }
         let mut out = if self.negative {
             "-".to_owned()
@@ -150,6 +148,70 @@ impl BigInt {
             }
         }
         out
+    }
+
+    /// Spec: ECMA-262 §6.1.6.2.26 (BigInt::toString), for radices 2 through 36.
+    pub(crate) fn to_string_radix(&self, radix: u32) -> String {
+        if radix == 10 {
+            return self.to_string_radix10();
+        }
+        if self.is_zero() {
+            return "0".to_owned();
+        }
+
+        let mut digits = if radix.is_power_of_two() {
+            self.power_of_two_digits(radix)
+        } else {
+            let radix = u64::from(radix);
+            let mut divisor = radix;
+            let mut width = 1;
+            // Take as many digits as a single word-sized division yields.
+            while let Some(next) = divisor.checked_mul(radix) {
+                divisor = next;
+                width += 1;
+            }
+            let mut mag = self.mag.clone();
+            let mut digits = Vec::new();
+            while !mag.is_empty() {
+                let mut chunk = mag_div_small(&mut mag, divisor);
+                for _ in 0..width {
+                    digits.push(radix_digit(chunk % radix));
+                    chunk /= radix;
+                    if chunk == 0 && mag.is_empty() {
+                        break;
+                    }
+                }
+            }
+            digits
+        };
+        if self.negative {
+            digits.push(b'-');
+        }
+        digits.into_iter().rev().map(char::from).collect()
+    }
+
+    fn power_of_two_digits(&self, radix: u32) -> Vec<u8> {
+        let width = radix.trailing_zeros();
+        let mask = u128::from(radix - 1);
+        let mut bits = 0;
+        let mut pending = 0;
+        let mut digits = Vec::new();
+        for word in &self.mag {
+            pending |= u128::from(*word) << bits;
+            bits += u64::BITS;
+            while bits >= width {
+                digits.push(radix_digit(low_u64(pending & mask)));
+                pending >>= width;
+                bits -= width;
+            }
+        }
+        if pending != 0 {
+            digits.push(radix_digit(low_u64(pending)));
+        }
+        while digits.last() == Some(&b'0') {
+            digits.pop();
+        }
+        digits
     }
 
     /// Display, `Number::toString`-style, without the literal `n` suffix.
@@ -693,18 +755,26 @@ fn mag_add_small(mag: &[u64], addend: u64) -> Vec<u64> {
     out
 }
 
-fn mag_div_small(mag: &[u64], divisor: u64) -> (Vec<u64>, u64) {
-    let mut out = vec![0u64; mag.len()];
-    let mut rem: u128 = 0;
-    for i in (0..mag.len()).rev() {
-        let cur = (rem << 64) | u128::from(mag[i]);
-        out[i] = low_u64(cur / u128::from(divisor));
+fn radix_digit(digit: u64) -> u8 {
+    let digit = digit.to_le_bytes()[0];
+    if digit < 10 {
+        b'0' + digit
+    } else {
+        b'a' + digit - 10
+    }
+}
+
+fn mag_div_small(mag: &mut Vec<u64>, divisor: u64) -> u64 {
+    let mut rem = 0;
+    for word in mag.iter_mut().rev() {
+        let cur = (rem << 64) | u128::from(*word);
+        *word = low_u64(cur / u128::from(divisor));
         rem = cur % u128::from(divisor);
     }
-    while out.last() == Some(&0) {
-        out.pop();
+    while mag.last() == Some(&0) {
+        mag.pop();
     }
-    (out, low_u64(rem))
+    low_u64(rem)
 }
 
 /// Binary long division on magnitudes; `divisor` is nonzero.

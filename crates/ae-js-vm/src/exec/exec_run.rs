@@ -207,6 +207,9 @@ impl<'gc> Interp<'gc> {
         let boolean_proto = scope
             .handle_from_named_root::<JsCell>("boolean.proto")
             .map_err(host_gc)?;
+        let bigint_proto = scope
+            .handle_from_named_root::<JsCell>(super::native::BIGINT_PROTO_ROOT)
+            .map_err(host_gc)?;
         let error_proto = scope
             .handle_from_named_root::<JsCell>("error.proto")
             .map_err(host_gc)?;
@@ -250,6 +253,7 @@ impl<'gc> Interp<'gc> {
             string_proto,
             number_proto,
             boolean_proto,
+            bigint_proto,
             error_proto,
             type_error_proto,
             reference_error_proto,

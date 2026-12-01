@@ -104,6 +104,9 @@ impl<'gc> Interp<'gc> {
             }
             return self.walk_get(Some(self.string_proto), &key, receiver);
         }
+        if self.bigint_id(obj).is_some() {
+            return self.walk_get(Some(self.bigint_proto), &key, receiver);
+        }
         if !self.is_object(obj)? {
             let boxed = self.to_object(obj)?;
             return self.get(boxed, key, receiver);
@@ -1286,7 +1289,7 @@ impl<'gc> Interp<'gc> {
         gap: &str,
     ) -> Result<Option<String>, Fail<'gc>> {
         let mut seen = Vec::new();
-        self.json_str(value, gap, 0, &mut seen)
+        self.json_str(value, "", gap, 0, &mut seen)
     }
 
     pub(crate) fn bind_function(
@@ -2833,11 +2836,20 @@ impl<'gc> Interp<'gc> {
 
     fn json_str(
         &mut self,
-        value: Val<'gc>,
+        mut value: Val<'gc>,
+        key: &str,
         gap: &str,
         depth: usize,
         seen: &mut Vec<u32>,
     ) -> Result<Option<String>, Fail<'gc>> {
+        // Spec: ECMA-262 §25.5.2.2 (SerializeJSONProperty).
+        if self.is_object(value)? || self.bigint_id(value).is_some() {
+            let to_json = self.get_str(value, "toJSON")?;
+            if self.is_callable(to_json)? {
+                let key = self.new_string(key)?;
+                value = self.call_value(to_json, value, &[key], CallMode::Call)?;
+            }
+        }
         if let Some(cell) = value.cell {
             let kind = self.kind(cell)?;
             let derived = self.flags(cell)?.0;
@@ -2846,11 +2858,14 @@ impl<'gc> Interp<'gc> {
             }
             if kind == crate::cell::KIND_NUMBER && derived {
                 let number = self.number_of(value)?;
-                return self.json_str(Val::number(number), gap, depth, seen);
+                return self.json_str(Val::number(number), key, gap, depth, seen);
+            }
+            if kind == crate::cell::KIND_BIGINT {
+                return Err(self.type_error("Do not know how to serialize a BigInt"));
             }
             if kind == crate::cell::KIND_BOOL && derived {
                 let bit = self.bool_of(value)?;
-                return self.json_str(Val::bool(bit), gap, depth, seen);
+                return self.json_str(Val::bool(bit), key, gap, depth, seen);
             }
         }
         if self.is_callable(value)? || self.is_undefined(value) || self.symbol_id(value).is_some() {
@@ -2914,7 +2929,7 @@ impl<'gc> Interp<'gc> {
         for index in 0..len {
             let item = self.get_index(value, index)?;
             let text = self
-                .json_str(item, gap, depth + 1, seen)?
+                .json_str(item, &index.to_string(), gap, depth + 1, seen)?
                 .unwrap_or_else(|| "null".to_owned());
             parts.push(text);
         }
@@ -2932,7 +2947,7 @@ impl<'gc> Interp<'gc> {
         let mut parts = Vec::new();
         for key in keys {
             let item = self.get_str(value, &key)?;
-            let Some(text) = self.json_str(item, gap, depth + 1, seen)? else {
+            let Some(text) = self.json_str(item, &key, gap, depth + 1, seen)? else {
                 continue;
             };
             parts.push(format!(

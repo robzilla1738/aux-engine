@@ -300,7 +300,7 @@ fn arithmetic_control_memory_and_globals() -> Result<(), Error> {
 }
 
 #[test]
-fn recursion_traps_at_the_frame_limit() -> Result<(), Error> {
+fn deep_recursion_returns() -> Result<(), Error> {
     let rec = single(
         &[1, 0x60, 1, 0x7f, 1, 0x7f],
         "rec",
@@ -310,10 +310,7 @@ fn recursion_traps_at_the_frame_limit() -> Result<(), Error> {
         ],
     )?;
     assert_eq!(only_i32(invoke(&rec, "rec", &[i32(10)])?)?, 1);
-    expect_trap(
-        invoke(&rec, "rec", &[i32(10_000)]),
-        Trap::CallStackExhausted,
-    )?;
+    assert_eq!(only_i32(invoke(&rec, "rec", &[i32(10_000)])?)?, 1);
     Ok(())
 }
 

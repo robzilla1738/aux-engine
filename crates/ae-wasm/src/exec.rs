@@ -14,7 +14,6 @@ use crate::types::{FuncType, MAX_I32_PAGES, MemType, ValType};
 use crate::validate::{Body, LocalGroup};
 
 const PAGE: u64 = 65_536;
-const MAX_CALL_DEPTH: usize = 1024;
 
 /// Runtime integer value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,8 +326,6 @@ impl Instance {
                 }
                 None => Ok(Some(results)),
             }
-        } else if activations.len() >= MAX_CALL_DEPTH {
-            Err(Trap::CallStackExhausted.into())
         } else {
             activations.push(self.activation(at, args)?);
             Ok(None)

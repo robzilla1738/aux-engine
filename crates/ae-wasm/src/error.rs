@@ -58,8 +58,6 @@ pub enum Trap {
     IntegerOverflow,
     /// A load or store fell outside linear memory.
     OutOfBoundsMemory,
-    /// The call-frame limit was reached.
-    CallStackExhausted,
     /// A host import trapped or returned the wrong shape.
     HostSignature,
 }
@@ -118,7 +116,6 @@ impl fmt::Display for Trap {
             Self::IntegerDivideByZero => "integer divide by zero",
             Self::IntegerOverflow => "integer overflow",
             Self::OutOfBoundsMemory => "out of bounds memory access",
-            Self::CallStackExhausted => "call stack exhausted",
             Self::HostSignature => "host import signature",
         })
     }

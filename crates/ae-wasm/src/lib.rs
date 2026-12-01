@@ -44,7 +44,9 @@
 //!
 //! Spec: WebAssembly 3.0 §5 (binary format), §3 (validation), and §4
 //! (execution) for types, imports, functions, memories, globals, exports,
-//! integer code, and f32/f64 constants, add/sub/mul/div, and comparisons.
+//! integer code, and f32/f64 constants, arithmetic, comparisons, unary
+//! operators, min, max, and copysign. Conversions and reinterpret are not
+//! implemented.
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.

@@ -115,6 +115,16 @@ fn push_f64(body: &mut Vec<u8>, value: f64) {
     body.extend(value.to_le_bytes());
 }
 
+fn run_f64(opcode: u8, values: &[f64]) -> Result<u64, Error> {
+    let mut body = vec![0x00];
+    for value in values {
+        push_f64(&mut body, *value);
+    }
+    body.extend([opcode, 0x0B]);
+    let module = single(&[1, 0x60, 0, 1, 0x7C], "run", &body)?;
+    only_f64_bits(invoke(&module, "run", &[])?)
+}
+
 fn only_i32(values: Vec<Value>) -> Result<u32, Error> {
     match values.as_slice() {
         [Value::I32(bits)] => Ok(*bits),
@@ -394,13 +404,54 @@ fn float_arithmetic_comparisons_and_div_by_zero() -> Result<(), Error> {
         only_f32_bits(invoke(&add32, "run", &[])?)?,
         4.0f32.to_bits()
     );
+    Ok(())
+}
 
-    let mut abs = vec![0x00];
-    push_f32(&mut abs, 1.5);
-    abs.extend([0x8B, 0x0B]);
-    let abs = single(&[1, 0x60, 0, 1, 0x7D], "run", &abs)?;
+#[test]
+fn float_unary_min_max_copysign_and_convert_stays_unsupported() -> Result<(), Error> {
+    let sign = 0x8000_0000_0000_0000;
+
+    assert_eq!(run_f64(0x99, &[-1.5])?, 1.5f64.to_bits());
+    assert_eq!(run_f64(0x9F, &[4.0])?, 2.0f64.to_bits());
+    assert!(f64::from_bits(run_f64(0x9F, &[-1.0])?).is_nan());
+
+    assert_eq!(run_f64(0xA4, &[f64::NAN, 1.0])?, 1.0f64.to_bits());
+    assert_eq!(run_f64(0xA4, &[1.0, f64::NAN])?, 1.0f64.to_bits());
+
+    let min_neg_pos = run_f64(0xA4, &[-0.0, 0.0])?;
+    let min_pos_neg = run_f64(0xA4, &[0.0, -0.0])?;
+    assert_eq!(min_neg_pos & sign, sign);
+    assert_eq!(min_pos_neg & sign, sign);
+    assert_eq!(min_neg_pos & !sign, 0);
+    assert_eq!(min_pos_neg & !sign, 0);
+
+    let max_neg_pos = run_f64(0xA5, &[-0.0, 0.0])?;
+    let max_pos_neg = run_f64(0xA5, &[0.0, -0.0])?;
+    assert_eq!(max_neg_pos & sign, 0);
+    assert_eq!(max_pos_neg & sign, 0);
+    assert_eq!(max_neg_pos & !sign, 0);
+    assert_eq!(max_pos_neg & !sign, 0);
+
+    assert_eq!(run_f64(0x9E, &[0.5])?, 0.0f64.to_bits());
+    assert_eq!(run_f64(0x9E, &[1.5])?, 2.0f64.to_bits());
+
+    let mut copysign = vec![0x00];
+    push_f32(&mut copysign, 1.25);
+    push_f32(&mut copysign, -1.0);
+    copysign.extend([0x98, 0x0B]);
+    let copysign = single(&[1, 0x60, 0, 1, 0x7D], "run", &copysign)?;
+    assert_eq!(
+        only_f32_bits(invoke(&copysign, "run", &[])?)?,
+        (-1.25f32).to_bits()
+    );
+
+    let convert = single(
+        &[1, 0x60, 0, 1, 0x7D],
+        "run",
+        &[0x00, 0x41, 0x01, 0xB2, 0x0B],
+    )?;
     assert!(matches!(
-        Module::parse(&abs),
+        Module::parse(&convert),
         Err(Error::Unsupported { .. })
     ));
     Ok(())

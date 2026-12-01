@@ -4,12 +4,13 @@
 //! `unreachable`, the operand stack is polymorphic down to the current
 //! block height. A branch to a loop carries the loop parameters; a branch
 //! to a block, if, or function carries the results. f32 and f64 are numeric
-//! types. References, vectors, and the remaining float opcodes are unsupported.
+//! types. References, vectors, conversions, reinterpret, and float memory
+//! opcodes are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
 use crate::module::{Func, Global, parse_valtype, to_index};
-use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatWidth, MemOp, Op, Un, Width};
+use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{Composite, DefType, FuncType, ValType};
 
 #[derive(Clone, Debug)]
@@ -400,14 +401,34 @@ impl Checker<'_> {
             0x88 => self.bin(Width::I64, Bin::ShrU),
             0x89 => self.bin(Width::I64, Bin::Rotl),
             0x8A => self.bin(Width::I64, Bin::Rotr),
+            0x8B => self.f_un(FloatWidth::F32, FloatUn::Abs),
+            0x8C => self.f_un(FloatWidth::F32, FloatUn::Neg),
+            0x8D => self.f_un(FloatWidth::F32, FloatUn::Ceil),
+            0x8E => self.f_un(FloatWidth::F32, FloatUn::Floor),
+            0x8F => self.f_un(FloatWidth::F32, FloatUn::Trunc),
+            0x90 => self.f_un(FloatWidth::F32, FloatUn::Nearest),
+            0x91 => self.f_un(FloatWidth::F32, FloatUn::Sqrt),
             0x92 => self.fbin(FloatWidth::F32, FloatBin::Add),
             0x93 => self.fbin(FloatWidth::F32, FloatBin::Sub),
             0x94 => self.fbin(FloatWidth::F32, FloatBin::Mul),
             0x95 => self.fbin(FloatWidth::F32, FloatBin::Div),
+            0x96 => self.fbin(FloatWidth::F32, FloatBin::Min),
+            0x97 => self.fbin(FloatWidth::F32, FloatBin::Max),
+            0x98 => self.fbin(FloatWidth::F32, FloatBin::CopySign),
+            0x99 => self.f_un(FloatWidth::F64, FloatUn::Abs),
+            0x9A => self.f_un(FloatWidth::F64, FloatUn::Neg),
+            0x9B => self.f_un(FloatWidth::F64, FloatUn::Ceil),
+            0x9C => self.f_un(FloatWidth::F64, FloatUn::Floor),
+            0x9D => self.f_un(FloatWidth::F64, FloatUn::Trunc),
+            0x9E => self.f_un(FloatWidth::F64, FloatUn::Nearest),
+            0x9F => self.f_un(FloatWidth::F64, FloatUn::Sqrt),
             0xA0 => self.fbin(FloatWidth::F64, FloatBin::Add),
             0xA1 => self.fbin(FloatWidth::F64, FloatBin::Sub),
             0xA2 => self.fbin(FloatWidth::F64, FloatBin::Mul),
             0xA3 => self.fbin(FloatWidth::F64, FloatBin::Div),
+            0xA4 => self.fbin(FloatWidth::F64, FloatBin::Min),
+            0xA5 => self.fbin(FloatWidth::F64, FloatBin::Max),
+            0xA6 => self.fbin(FloatWidth::F64, FloatBin::CopySign),
             0xA7 => self.cvt(Cvt::WrapI64),
             0xAC => self.cvt(Cvt::ExtendI32S),
             0xAD => self.cvt(Cvt::ExtendI32U),
@@ -856,6 +877,14 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    fn f_un(&mut self, width: FloatWidth, op: FloatUn) -> Result<bool, Error> {
+        let ty = float_ty(width);
+        self.pop_expect(ty)?;
+        self.push_val(ty)?;
+        self.ops.push(Op::FloatUnary(width, op));
+        Ok(false)
+    }
+
     fn fcmp(&mut self, width: FloatWidth, op: FloatCmp) -> Result<bool, Error> {
         let ty = float_ty(width);
         self.pop_expect(ty)?;
@@ -989,9 +1018,6 @@ fn unsupported_opcode(opcode: u8) -> bool {
             | 0x2B
             | 0x38
             | 0x39
-            | 0x8B..=0x91
-            | 0x96..=0x9F
-            | 0xA4..=0xA6
             | 0xA8..=0xAB
             | 0xAE..=0xBF
             | 0xD0..=0xD6

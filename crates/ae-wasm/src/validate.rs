@@ -15,8 +15,11 @@
 //! element prefix `0x01` is stored and copied only by `table.init`. An active
 //! element segment is dropped after its instantiation copy. Any other `0xFC`
 //! immediate is unsupported.
-//! `call_indirect` targets the one funcref table. References, vectors,
-//! `table.get`, `table.set`, `ref.null`, and `call_ref` are unsupported.
+//! `call_indirect` targets the one funcref table. `return_call` replaces the
+//! current frame: the callee's results must match this function, and the
+//! operand stack is unreachable afterward. `return_call_indirect` does the
+//! same through that table. References, vectors, `table.get`, `table.set`,
+//! `ref.null`, `call_ref`, and `return_call_ref` are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -305,6 +308,17 @@ impl Checker<'_> {
                 let type_index = reader.u32()?;
                 let table_index = reader.u32()?;
                 self.call_indirect(type_index, table_index)?;
+                Ok(false)
+            }
+            0x12 => {
+                let index = reader.u32()?;
+                self.return_call(index)?;
+                Ok(false)
+            }
+            0x13 => {
+                let type_index = reader.u32()?;
+                let table_index = reader.u32()?;
+                self.return_call_indirect(type_index, table_index)?;
                 Ok(false)
             }
             0x1A => {
@@ -732,6 +746,25 @@ impl Checker<'_> {
         Ok(())
     }
 
+    fn return_call(&mut self, index: u32) -> Result<(), Error> {
+        let type_index = self
+            .funcs
+            .get(to_index(index)?)
+            .ok_or(Error::invalid("function index"))?
+            .type_index;
+        let sig = func_type(self.types, type_index)?;
+        for ty in sig.params.iter().chain(sig.results.iter()) {
+            require_num(*ty)?;
+        }
+        let params = sig.params.clone();
+        let results = sig.results.clone();
+        self.pop_types(&params)?;
+        self.same_func_results(&results)?;
+        self.mark_unreachable()?;
+        self.ops.push(Op::ReturnCall(index));
+        Ok(())
+    }
+
     fn call_indirect(&mut self, type_index: u32, table_index: u32) -> Result<(), Error> {
         if table_index != 0 || self.tables != 1 {
             return Err(Error::invalid("table index"));
@@ -751,6 +784,42 @@ impl Checker<'_> {
         self.pop_types(&params)?;
         self.push_types(&results)?;
         self.ops.push(Op::CallIndirect { type_index });
+        Ok(())
+    }
+
+    fn return_call_indirect(&mut self, type_index: u32, table_index: u32) -> Result<(), Error> {
+        if table_index != 0 || self.tables != 1 {
+            return Err(Error::invalid("table index"));
+        }
+        let sig = func_type(self.types, type_index)?;
+        if sig
+            .params
+            .iter()
+            .chain(sig.results.iter())
+            .any(|ty| !ty.is_num())
+        {
+            return Err(Error::unsupported("non-integer function"));
+        }
+        let params = sig.params.clone();
+        let results = sig.results.clone();
+        self.pop_expect(ValType::I32)?;
+        self.pop_types(&params)?;
+        self.same_func_results(&results)?;
+        self.mark_unreachable()?;
+        self.ops.push(Op::ReturnCallIndirect { type_index });
+        Ok(())
+    }
+
+    fn same_func_results(&self, results: &[ValType]) -> Result<(), Error> {
+        let Some(ctrl) = self.ctrls.first() else {
+            return Err(Error::broken("control"));
+        };
+        if ctrl.kind != Kind::Func {
+            return Err(Error::broken("control"));
+        }
+        if ctrl.results != results {
+            return Err(Error::invalid("type mismatch"));
+        }
         Ok(())
     }
 
@@ -1306,7 +1375,7 @@ fn unsupported_opcode(opcode: u8) -> bool {
     matches!(
         opcode,
         0x08 | 0x0A
-            | 0x12..=0x15
+            | 0x14..=0x15
             | 0x1F
             | 0x25
             | 0x26

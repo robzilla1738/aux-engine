@@ -4,16 +4,19 @@
 //! and i64 numeric instructions and f32/f64 constants, arithmetic, comparisons,
 //! unary operators, min, max, copysign, non-trapping conversions, reinterpret,
 //! non-saturating truncating float-to-int conversions, and saturating
-//! truncations, plus structured control, calls, `call_indirect` through one
-//! funcref table, integer and f32/f64 linear memory, `memory.fill`,
-//! `memory.copy`, and `memory.init`. `data.drop` empties one segment and does
-//! not write memory. `table.size` returns the one funcref table's length.
+//! truncations, plus structured control, calls, and `return_call`.
+//! `return_call` replaces the current frame. `call_indirect` and
+//! `return_call_indirect` target one funcref table. Integer and f32/f64 linear
+//! memory, `memory.fill`, `memory.copy`, and `memory.init` run. `data.drop`
+//! empties one segment and does not write memory. `table.size` returns the
+//! one funcref table's length.
 //! `table.init` copies function indices from an element segment into that
 //! table. `table.copy` copies slots inside the one table, including an
 //! overlapping range, and does not grow it. `elem.drop` empties one segment
 //! and does not write the table. Passive element prefix `0x01` is stored and
 //! copied only by `table.init`. An active element segment is dropped after
-//! its instantiation copy. The other bulk opcodes do not run.
+//! its instantiation copy. The other bulk opcodes, `call_ref`, and
+//! `return_call_ref` do not run.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -244,8 +247,17 @@ pub(crate) enum Op {
     },
     Return,
     Call(u32),
+    /// `return_call` of a function index. Replaces the current frame.
+    ReturnCall(u32),
     /// `call_indirect` of `type_index`. The table index is 0.
     CallIndirect {
+        type_index: u32,
+    },
+    /// `return_call_indirect` of `type_index`. The table index is 0.
+    ///
+    /// Replaces the current frame. An empty slot traps. A slot whose type
+    /// does not match `type_index` traps.
+    ReturnCallIndirect {
         type_index: u32,
     },
     /// `table.size` of the one funcref table. The length is the declared minimum.

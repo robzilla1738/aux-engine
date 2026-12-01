@@ -69,7 +69,9 @@
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
 //! Prefix `0x02` is active on table 0, and a non-zero table index is rejected.
 //! Prefix `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
-//! reject it. Prefixes `0x04` through `0x07` stay unsupported.
+//! reject it. Prefix `0x04` is active on table 0 when every init expression is
+//! `ref.func`. `ref.null` stays unsupported. Prefixes `0x05` through `0x07`
+//! stay unsupported.
 //! An active element segment is dropped after its instantiation copy.
 //! The start function runs once after element and data initialization.
 //! A trap during that call fails instantiation.

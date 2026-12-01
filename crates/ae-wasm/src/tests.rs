@@ -953,6 +953,129 @@ fn declarative_element_prefix_03_is_not_copied() -> Result<(), Error> {
 }
 
 #[test]
+fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let call: &[u8] = &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let init: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+    ];
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0, 1])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("call", 0, 1), ("init", 0, 2)])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD2, 0x00, 0x0b])?,
+        code(&[seven, call, init])?,
+    ]);
+    assert!(Module::parse(&bytes).is_ok());
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+    expect_trap(instance.invoke("init", &[]), Trap::OutOfBoundsTable)?;
+    assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
+
+    let null_ref = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD0, 0x70, 0x0b])?,
+        code(&[seven])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&null_ref),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+    assert!(instantiate(&null_ref).is_err());
+
+    let const_expr = module_bytes(&[
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0x41, 0x00, 0x0b])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&const_expr),
+        Err(Error::Unsupported {
+            detail: "constant expression"
+        })
+    ));
+
+    let past = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD2, 0x01, 0x0b])?,
+        code(&[seven])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&past),
+        Err(Error::Invalid {
+            detail: "function index"
+        })
+    ));
+
+    let no_table = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD2, 0x00, 0x0b])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&no_table),
+        Err(Error::Invalid {
+            detail: "element table"
+        })
+    ));
+
+    let missing_end = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD2, 0x00, 0x01])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&missing_end),
+        Err(Error::Invalid {
+            detail: "constant expression"
+        })
+    ));
+
+    let extended = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(
+            9,
+            &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD2, 0x00, 0xD2, 0x00, 0x0b],
+        )?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&extended),
+        Err(Error::Unsupported {
+            detail: "extended constant expression"
+        })
+    ));
+
+    let in_body = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD2, 0x00, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&in_body),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+
+    let prefix = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x05])?]);
+    assert!(matches!(
+        Module::parse(&prefix),
+        Err(Error::Unsupported {
+            detail: "element segment"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn elem_drop_empties_the_segment() -> Result<(), Error> {
     let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
     let size: &[u8] = &[0x00, 0xFC, 0x10, 0x00, 0x0b];
@@ -1298,9 +1421,7 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     let active_expr = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, section(9, &[1, 0x04])?]);
     assert!(matches!(
         Module::parse(&active_expr),
-        Err(Error::Unsupported {
-            detail: "element segment"
-        })
+        Err(Error::Malformed { .. })
     ));
     let legacy = module_bytes(&[
         section(4, &[1, 0x70, 0x00, 1])?,
@@ -1906,10 +2027,7 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
             detail: "function index"
         })
     ));
-    assert!(matches!(
-        Module::parse(&module_bytes(&[section(12, &[0])?])),
-        Ok(_)
-    ));
+    assert!(Module::parse(&module_bytes(&[section(12, &[0])?])).is_ok());
     assert!(matches!(
         Module::parse(&module_bytes(&[section(13, &[0])?])),
         Err(Error::Unsupported {
@@ -2059,10 +2177,7 @@ fn start_function_runs_after_initialization() -> Result<(), Error> {
         })
     ));
 
-    assert!(matches!(
-        Module::parse(&module_bytes(&[section(12, &[0])?])),
-        Ok(_)
-    ));
+    assert!(Module::parse(&module_bytes(&[section(12, &[0])?])).is_ok());
     assert!(matches!(
         Module::parse(&module_bytes(&[section(13, &[0])?])),
         Err(Error::Unsupported {

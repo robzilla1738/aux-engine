@@ -2,14 +2,17 @@
 //!
 //! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
 //! Custom sections may sit between them. One funcref table, active element
-//! segments (prefix `0x00` and table-0 prefix `0x02`), passive element
-//! segments (prefix `0x01`), declarative element segments (prefix `0x03`),
-//! active data segments (prefix `0x00`, §5.5.14), passive data segments
-//! (prefix `0x01`), and memory-indexed active data (prefix `0x02`) are decoded.
+//! segments (prefix `0x00`, table-0 prefix `0x02`, and `ref.func` prefix
+//! `0x04`), passive element segments (prefix `0x01`), declarative element
+//! segments (prefix `0x03`), active data segments (prefix `0x00`, §5.5.14),
+//! passive data segments (prefix `0x01`), and memory-indexed active data
+//! (prefix `0x02`) are decoded.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
 //! Element prefix `0x02` is active on table 0, and a non-zero table index is
 //! rejected. Prefix `0x03` is declarative. It is not copied. `table.init` and
-//! `elem.drop` reject it. Prefixes `0x04` through `0x07` stay unsupported.
+//! `elem.drop` reject it. Prefix `0x04` is active on table 0 when every init
+//! expression is `ref.func`. `ref.null` stays unsupported. Prefixes `0x05`
+//! through `0x07` stay unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and
@@ -78,9 +81,10 @@ pub(crate) enum ElemOffset {
     Global(u32),
 }
 
-/// One element segment. Active function indices are copied at instantiation
-/// and then dropped. Passive prefix `0x01` is stored and copied only by
-/// `table.init`. Declarative prefix `0x03` is not copied.
+/// One element segment. Active function indices, including prefix `0x04`
+/// `ref.func` indices, are copied at instantiation and then dropped. Passive
+/// prefix `0x01` is stored and copied only by `table.init`. Declarative
+/// prefix `0x03` is not copied.
 #[derive(Clone, Debug)]
 pub(crate) struct ElemSegment {
     pub mode: ElemMode,
@@ -663,7 +667,9 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
 /// does not require a table. It is stored and copied only by `table.init`.
 /// Prefix `0x02` is active on table 0. A non-zero table index is rejected.
 /// Prefix `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
-/// reject it. Prefixes `0x04` through `0x07` stay unsupported.
+/// reject it. Prefix `0x04` is active on table 0 when every init expression is
+/// `ref.func`. `ref.null` stays unsupported. Prefixes `0x05` through `0x07`
+/// stay unsupported.
 fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     module
@@ -677,7 +683,8 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
             0x01 => parse_passive_elem(reader, module)?,
             0x02 => parse_indexed_active_elem(reader, module)?,
             0x03 => parse_declarative_elem(reader, module)?,
-            0x04..=0x07 => return Err(Error::unsupported("element segment")),
+            0x04 => parse_expr_active_elem(reader, module)?,
+            0x05..=0x07 => return Err(Error::unsupported("element segment")),
             _ => return Err(Error::malformed(offset, "element segment")),
         }
     }
@@ -752,6 +759,61 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
         funcs,
     });
     Ok(())
+}
+
+/// Prefix `0x04`: an i32 offset, then one `ref.func` expression per item.
+///
+/// Spec: WebAssembly 3.0 element segment `0x04 offset:expr init*:vec(expr)`.
+/// Active on table 0. Each init expression is opcode `0xD2`, one function
+/// index, then `end`. Any other opcode, including `ref.null` and `i32.const`,
+/// is `"constant expression"`. A bad end uses the same error as
+/// `parse_elem_offset`. An extended constant expression is not accepted.
+/// The segment requires a table. `ref.null` is not stored as a hole.
+fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let offset = parse_elem_offset(reader, module)?;
+    let funcs = read_elem_ref_funcs(reader, module)?;
+    if module.tables.is_empty() {
+        return Err(Error::invalid("element table"));
+    }
+    module.elements.push(ElemSegment {
+        mode: ElemMode::Active(offset),
+        funcs,
+    });
+    Ok(())
+}
+
+/// `ref.func` init expressions for prefix `0x04`. Opcode `0xD2` only.
+fn read_elem_ref_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<u32>, Error> {
+    let count = reader.vec_len()?;
+    let mut funcs = Vec::new();
+    funcs
+        .try_reserve(count)
+        .map_err(|_| Error::resource("elements"))?;
+    for _ in 0..count {
+        if reader.u8()? != 0xD2 {
+            return Err(Error::unsupported("constant expression"));
+        }
+        let index = reader.u32()?;
+        if to_index(index)? >= module.funcs.len() {
+            return Err(Error::invalid("function index"));
+        }
+        expect_const_end(reader)?;
+        funcs.push(index);
+    }
+    Ok(funcs)
+}
+
+/// Same end byte as `parse_global_init`. `0x0B` closes the expression.
+/// Another constant opcode is an extended constant expression. Anything else
+/// is an invalid constant expression. A missing byte is truncated.
+fn expect_const_end(reader: &mut Reader<'_>) -> Result<(), Error> {
+    match reader.u8()? {
+        0x0B => Ok(()),
+        0x41 | 0x42 | 0x43 | 0x44 | 0x23 | 0xD0 | 0xD2 | 0xFB => {
+            Err(Error::unsupported("extended constant expression"))
+        }
+        _ => Err(Error::invalid("constant expression")),
+    }
 }
 
 fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<u32>, Error> {

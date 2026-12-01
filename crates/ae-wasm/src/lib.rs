@@ -48,10 +48,11 @@
 //! operators, min, max, copysign, little-endian f32/f64 loads and stores,
 //! non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, saturating truncations, `memory.fill`,
-//! `memory.copy`, and `memory.init` on the one linear memory. Active data
-//! segments with prefix `0x00` initialize memory 0 at instantiation and are
-//! then dropped. Passive segments with prefix `0x01` stay until `memory.init`
-//! copies them. Prefix `0x02` and `data.drop` stay unsupported. Non-saturating
+//! `memory.copy`, and `memory.init` on the one linear memory. `data.drop`
+//! empties one segment and does not write memory. Active data segments with
+//! prefix `0x00` initialize memory 0 at instantiation and are then dropped.
+//! Passive segments with prefix `0x01` stay until `memory.init` copies them or
+//! `data.drop` empties them. Prefix `0x02` stays unsupported. Non-saturating
 //! truncations trap when the value is NaN, infinite, or out of range.
 //! Saturating truncations do not trap.
 //! One defined funcref table and

@@ -7,8 +7,9 @@
 //! types. Non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, and saturating truncations are checked here.
 //! `memory.fill`, `memory.copy`, and `memory.init` are checked here.
-//! `data.drop` and any other `0xFC` immediate are unsupported. `call_indirect`
-//! targets the one funcref table. References, vectors,
+//! `data.drop` empties one segment and does not write memory. Any other
+//! `0xFC` immediate is unsupported. `call_indirect` targets the one funcref
+//! table. References, vectors,
 //! `table.get`, `table.set`, `ref.null`, and `call_ref` are unsupported.
 
 use crate::binary::Reader;
@@ -124,7 +125,7 @@ pub(crate) fn compile(
     })
 }
 
-/// `memory.init` data indices refer to segments in the data section.
+/// `memory.init` and `data.drop` data indices refer to segments in the data section.
 ///
 /// That section follows code, and the data count section stays unsupported,
 /// so the check runs after both sections have been decoded.
@@ -134,8 +135,9 @@ pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<()
             continue;
         };
         for op in &body.ops {
-            let Op::MemoryInit { data, .. } = op else {
-                continue;
+            let data = match op {
+                Op::MemoryInit { data, .. } | Op::DataDrop { data } => data,
+                _ => continue,
             };
             let Ok(index) = usize::try_from(*data) else {
                 return Err(Error::invalid("data index"));
@@ -995,9 +997,10 @@ impl Checker<'_> {
     }
 
     /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
-    /// `memory.init` (`0x08`), `memory.copy` (`0x0A`), and `memory.fill` (`0x0B`).
-    /// `data.drop` (`0x09`) and any other immediate stay unsupported. A missing
-    /// immediate is malformed.
+    /// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`), and
+    /// `memory.fill` (`0x0B`). `data.drop` empties one segment and does not write
+    /// memory. Any other immediate stays unsupported. A missing immediate is
+    /// malformed.
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
             0x00 => self.cvt(Cvt::I32TruncSatF32S),
@@ -1009,6 +1012,7 @@ impl Checker<'_> {
             0x06 => self.cvt(Cvt::I64TruncSatF64S),
             0x07 => self.cvt(Cvt::I64TruncSatF64U),
             0x08 => self.memory_init(reader),
+            0x09 => self.data_drop(reader),
             0x0A => self.memory_copy(reader),
             0x0B => self.memory_fill(reader),
             _ => Err(Error::unsupported("instruction")),
@@ -1026,6 +1030,16 @@ impl Checker<'_> {
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ValType::I32)?;
         self.ops.push(Op::MemoryInit { data, mem });
+        Ok(false)
+    }
+
+    /// `data.drop`: one data index. The type stack is unchanged and memory is not written.
+    ///
+    /// The data index is checked after the data section is decoded. An in-range
+    /// active segment is valid.
+    fn data_drop(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let data = reader.u32()?;
+        self.ops.push(Op::DataDrop { data });
         Ok(false)
     }
 

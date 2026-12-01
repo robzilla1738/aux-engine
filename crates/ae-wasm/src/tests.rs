@@ -848,9 +848,7 @@ fn memory_fill_and_copy() -> Result<(), Error> {
     let data_drop = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x09])?;
     assert!(matches!(
         Module::parse(&data_drop),
-        Err(Error::Unsupported {
-            detail: "instruction"
-        })
+        Err(Error::Malformed { .. })
     ));
     let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0B, 0x00, 0x0B])?;
     assert!(matches!(
@@ -1158,9 +1156,7 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
     let data_drop = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x09])?;
     assert!(matches!(
         Module::parse(&data_drop),
-        Err(Error::Unsupported {
-            detail: "instruction"
-        })
+        Err(Error::Malformed { .. })
     ));
     let indexed = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x02])?]);
     assert!(matches!(
@@ -1231,6 +1227,148 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
         Module::parse(&short_stack),
         Err(Error::Invalid {
             detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn data_drop_empties_the_segment() -> Result<(), Error> {
+    let init: &[u8] = &[
+        0x00, 0x41, 0x01, 0x41, 0x00, 0x41, 0x03, 0xFC, 0x08, 0x00, 0x00, 0x0B,
+    ];
+    let drop_seg: &[u8] = &[0x00, 0xFC, 0x09, 0x00, 0x0B];
+    let init_n1: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x08, 0x00, 0x00, 0x0B,
+    ];
+    let init_n0: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x08, 0x00, 0x00, 0x0B,
+    ];
+    let module = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0, 0, 0, 0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[
+            ("init", 0, 0),
+            ("drop_seg", 0, 1),
+            ("init_n1", 0, 2),
+            ("init_n0", 0, 3),
+            ("mem", 2, 0),
+        ])?,
+        code(&[init, drop_seg, init_n1, init_n0])?,
+        section(11, &[1, 0x01, 3, 0x11, 0x22, 0x33])?,
+    ]);
+    let mut instance = instantiate(&module)?;
+    assert_eq!(instance.invoke("init", &[])?, Vec::<Value>::new());
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0x11, 0x22, 0x33, 0x00]
+    );
+    assert_eq!(instance.invoke("drop_seg", &[])?, Vec::<Value>::new());
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0x11, 0x22, 0x33, 0x00]
+    );
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    assert_eq!(instance.invoke("drop_seg", &[])?, Vec::<Value>::new());
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0x11, 0x22, 0x33, 0x00]
+    );
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    expect_trap(instance.invoke("init_n1", &[]), Trap::OutOfBoundsMemory)?;
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0x11, 0x22, 0x33, 0x00]
+    );
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    assert_eq!(instance.invoke("init_n0", &[])?, Vec::<Value>::new());
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0x11, 0x22, 0x33, 0x00]
+    );
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+
+    let drop0: &[u8] = &[0x00, 0xFC, 0x09, 0x00, 0x0B];
+    let init1: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x03, 0xFC, 0x08, 0x01, 0x00, 0x0B,
+    ];
+    let init0: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x08, 0x00, 0x00, 0x0B,
+    ];
+    let two = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0, 0, 0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[
+            ("drop0", 0, 0),
+            ("init1", 0, 1),
+            ("init0", 0, 2),
+            ("mem", 2, 0),
+        ])?,
+        code(&[drop0, init1, init0])?,
+        section(
+            11,
+            &[2, 0x01, 3, 0x11, 0x22, 0x33, 0x01, 3, 0xAA, 0xBB, 0xCC],
+        )?,
+    ]);
+    let mut instance = instantiate(&two)?;
+    assert_eq!(instance.invoke("drop0", &[])?, Vec::<Value>::new());
+    assert_eq!(instance.invoke("init1", &[])?, Vec::<Value>::new());
+    assert_eq!(&instance.memory("mem")?[..3], &[0xAA, 0xBB, 0xCC]);
+    expect_trap(instance.invoke("init0", &[]), Trap::OutOfBoundsMemory)?;
+    assert_eq!(&instance.memory("mem")?[..3], &[0xAA, 0xBB, 0xCC]);
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+
+    let active = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0, 0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("drop_seg", 0, 0), ("init_n1", 0, 1), ("mem", 2, 0)])?,
+        code(&[drop_seg, init_n1])?,
+        section(11, &[1, 0x00, 0x41, 0x01, 0x0b, 3, 0x11, 0x22, 0x33])?,
+    ]);
+    let mut instance = instantiate(&active)?;
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0x11, 0x22, 0x33, 0x00]
+    );
+    assert_eq!(instance.invoke("drop_seg", &[])?, Vec::<Value>::new());
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0x11, 0x22, 0x33, 0x00]
+    );
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+    expect_trap(instance.invoke("init_n1", &[]), Trap::OutOfBoundsMemory)?;
+    assert_eq!(
+        &instance.memory("mem")?[..5],
+        &[0x00, 0x11, 0x22, 0x33, 0x00]
+    );
+
+    let bad_index = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0xFC, 0x09, 0x01, 0x0B]])?,
+        section(11, &[1, 0x01, 3, 0x11, 0x22, 0x33])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bad_index),
+        Err(Error::Invalid {
+            detail: "data index"
+        })
+    ));
+    let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x09])?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Malformed { .. })
+    ));
+    let indexed = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x02])?]);
+    assert!(matches!(
+        Module::parse(&indexed),
+        Err(Error::Unsupported {
+            detail: "data segment"
         })
     ));
     Ok(())

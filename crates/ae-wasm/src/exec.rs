@@ -14,6 +14,8 @@
 //! bound, copy into the existing memory, and do not grow it. After that copy,
 //! the active segment is dropped. Passive segments are not copied at
 //! instantiation. A segment that does not fit traps before it writes.
+//! `data.drop` empties one segment and does not write memory. Dropping a
+//! segment that is already empty succeeds.
 //! `call_indirect` indexes one funcref table and traps when the slot is
 //! missing, empty, or a different numeric type. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
@@ -621,6 +623,7 @@ impl Instance {
             Op::MemoryFill(index) => self.memory_fill(stack, index)?,
             Op::MemoryCopy { dst, src } => self.memory_copy(stack, dst, src)?,
             Op::MemoryInit { data, mem } => self.memory_init(stack, data, mem)?,
+            Op::DataDrop { data } => self.data_drop(data)?,
             Op::I32Const(bits) => stack.push(Value::I32(bits)),
             Op::I64Const(bits) => stack.push(Value::I64(bits)),
             Op::F32Const(bits) => stack.push(Value::F32(bits)),
@@ -819,6 +822,17 @@ impl Instance {
             .bytes
             .as_mut_slice();
         copy_from_segment(memory, segment, start, from, count)
+    }
+
+    /// Empty one data segment. Memory is not written. A second drop succeeds.
+    fn data_drop(&mut self, data: u32) -> Result<(), Error> {
+        let segment = self
+            .module
+            .data
+            .get_mut(to_index(data)?)
+            .ok_or(Error::broken("data"))?;
+        segment.bytes = Vec::new();
+        Ok(())
     }
 }
 

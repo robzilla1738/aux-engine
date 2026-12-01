@@ -47,6 +47,15 @@ pub(crate) struct Body {
     pub locals: Vec<LocalGroup>,
     pub ops: Vec<Op>,
     pub br_table: Vec<u32>,
+    /// `try_table` catches. Each label depth is measured from that `try_table`.
+    pub catches: Vec<Catch>,
+}
+
+/// One `catch` on a `try_table`. `label` is a depth from that block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Catch {
+    pub tag: u32,
+    pub label: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +83,7 @@ enum Kind {
     Block,
     Loop,
     If,
+    Try,
 }
 
 struct Ctrl {
@@ -99,6 +109,7 @@ struct Checker<'a> {
     ctrls: Vec<Ctrl>,
     ops: Vec<Op>,
     br_table: Vec<u32>,
+    catches: Vec<Catch>,
 }
 
 pub(crate) fn compile(
@@ -128,6 +139,7 @@ pub(crate) fn compile(
         ctrls: Vec::new(),
         ops: Vec::new(),
         br_table: Vec::new(),
+        catches: Vec::new(),
     };
     checker.ctrls.push(Ctrl {
         kind: Kind::Func,
@@ -153,6 +165,7 @@ pub(crate) fn compile(
         locals: checker.groups,
         ops: checker.ops,
         br_table: checker.br_table,
+        catches: checker.catches,
     })
 }
 
@@ -411,6 +424,7 @@ impl Checker<'_> {
                 self.select_typed(reader)?;
                 Ok(false)
             }
+            0x1F => self.try_table(reader),
             0x20 => {
                 let index = reader.u32()?;
                 let ty = self.local_ty(index)?;
@@ -685,6 +699,13 @@ impl Checker<'_> {
                 end: 0,
                 has_else: false,
             },
+            Kind::Try => Op::TryTable {
+                params: param_count,
+                results: result_count,
+                end: 0,
+                catch_start: 0,
+                catch_len: 0,
+            },
             Kind::Func => return Err(Error::broken("block")),
         };
         self.ops.push(op);
@@ -760,7 +781,10 @@ impl Checker<'_> {
         }
         match self.ops.get_mut(op_at) {
             Some(
-                Op::Block { end: slot, .. } | Op::Loop { end: slot, .. } | Op::If { end: slot, .. },
+                Op::Block { end: slot, .. }
+                | Op::Loop { end: slot, .. }
+                | Op::If { end: slot, .. }
+                | Op::TryTable { end: slot, .. },
             ) => *slot = end,
             _ => return Err(Error::broken("block")),
         }
@@ -815,9 +839,8 @@ impl Checker<'_> {
 
     /// `throw`. Pops the tag parameters and makes the stack unreachable.
     ///
-    /// There is no handler in this slice, so execution traps. Instructions
-    /// after `throw` are validated and do not run. `throw_ref` and `try_table`
-    /// stay unsupported.
+    /// A `try_table` catch handles the tag at execution. Instructions after
+    /// `throw` are validated and do not run. `throw_ref` stays unsupported.
     fn throw(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
         let type_index = self
@@ -833,6 +856,60 @@ impl Checker<'_> {
         self.ops.push(Op::Throw(index));
         self.mark_unreachable()?;
         Ok(false)
+    }
+
+    /// `try_table`. Opens a block, then reads its `catch` clauses.
+    ///
+    /// Label 0 is this block. A catch label's types must equal the tag's
+    /// parameters. `catch_ref` (`0x01`), `catch_all` (`0x02`), and
+    /// `catch_all_ref` (`0x03`) stay unsupported.
+    fn try_table(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let (params, results) = self.block_type(reader)?;
+        self.push_block(Kind::Try, params, results)?;
+        let count = reader.vec_len()?;
+        let start = count_u32(self.catches.len())?;
+        self.catches
+            .try_reserve(count)
+            .map_err(|_| Error::resource("catch"))?;
+        for _ in 0..count {
+            let offset = reader.abs();
+            match reader.u8()? {
+                0x00 => {
+                    let tag = reader.u32()?;
+                    let label = reader.u32()?;
+                    let params = self.tag_params(tag)?;
+                    if self.label_types(label)? != params {
+                        return Err(Error::invalid("catch type"));
+                    }
+                    self.catches.push(Catch { tag, label });
+                }
+                0x01..=0x03 => return Err(Error::unsupported("catch")),
+                _ => return Err(Error::malformed(offset, "catch")),
+            }
+        }
+        let len = count_u32(count)?;
+        let op_at = self.ctrls.last().ok_or(Error::broken("try_table"))?.op_at;
+        match self.ops.get_mut(op_at) {
+            Some(Op::TryTable {
+                catch_start,
+                catch_len,
+                ..
+            }) => {
+                *catch_start = start;
+                *catch_len = len;
+            }
+            _ => return Err(Error::broken("try_table")),
+        }
+        Ok(false)
+    }
+
+    fn tag_params(&self, index: u32) -> Result<Vec<ValType>, Error> {
+        let type_index = self
+            .tags
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Error::invalid("tag index"))?;
+        Ok(func_type(self.types, type_index)?.params.clone())
     }
 
     fn call(&mut self, index: u32) -> Result<(), Error> {
@@ -1698,5 +1775,5 @@ fn mem_op(opcode: u8) -> Option<MemOp> {
 }
 
 fn unsupported_opcode(opcode: u8) -> bool {
-    matches!(opcode, 0x0A | 0x1F | 0xD3 | 0xFB | 0xFD)
+    matches!(opcode, 0x0A | 0xD3 | 0xFB | 0xFD)
 }

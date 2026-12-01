@@ -5778,16 +5778,16 @@ fn uncaught_throw_traps() -> Result<(), Error> {
             detail: "instruction"
         })
     ));
-    let try_table = module_bytes(&[
+    let bare_try = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0])?,
         exports(&[("run", 0, 0)])?,
         code(&[&[0x00, 0x1F, 0x0b]])?,
     ]);
     assert!(matches!(
-        Module::parse(&try_table),
-        Err(Error::Unsupported {
-            detail: "instruction"
+        Module::parse(&bare_try),
+        Err(Error::Invalid {
+            detail: "type index"
         })
     ));
     let import = module_bytes(&[section(2, &[1, 1, b'e', 1, b't', 0x04])?]);
@@ -5795,6 +5795,115 @@ fn uncaught_throw_traps() -> Result<(), Error> {
         Module::parse(&import),
         Err(Error::Unsupported {
             detail: "tag import"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn try_table_catch_returns_the_thrown_i32() -> Result<(), Error> {
+    // Tag 0 and tag 1 take an i32. Tag 2 takes nothing. `catch_here` catches
+    // tag 0 as the try result. `catch_second` skips tag 0 and catches tag 1.
+    // `catch_outer` targets the block outside the try, so the i32 after the
+    // try does not run. `miss` has no catch and still traps. The store after
+    // `throw` does not run. The store after the try does.
+    let bytes = module_bytes(&[
+        section(1, &[3, 0x60, 1, 0x7f, 0, 0x60, 0, 0, 0x60, 0, 1, 0x7f])?,
+        func_section(&[2, 2, 2, 2, 1])?,
+        section(5, &[1, 0x00, 1])?,
+        section(13, &[3, 0x00, 0, 0x00, 0, 0x00, 1])?,
+        exports(&[
+            ("catch_here", 0, 0),
+            ("catch_second", 0, 1),
+            ("catch_outer", 0, 2),
+            ("miss", 0, 3),
+            ("store", 0, 4),
+            ("mem", 2, 0),
+        ])?,
+        code(&[
+            &[
+                0x00, 0x1F, 0x7F, 0x01, 0x00, 0x00, 0x00, 0x41, 0x07, 0x08, 0x00, 0x41, 0x09, 0x0B,
+                0x0B,
+            ],
+            &[
+                0x00, 0x1F, 0x7F, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0x05, 0x08, 0x01,
+                0x41, 0x09, 0x0B, 0x0B,
+            ],
+            &[
+                0x00, 0x02, 0x7F, 0x1F, 0x40, 0x01, 0x00, 0x00, 0x01, 0x41, 0x07, 0x08, 0x00, 0x0B,
+                0x41, 0x01, 0x0B, 0x0B,
+            ],
+            &[0x00, 0x1F, 0x7F, 0x00, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0B],
+            &[
+                0x00, 0x41, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x1F, 0x40, 0x01, 0x00, 0x02, 0x00,
+                0x41, 0x04, 0x41, 0x02, 0x36, 0x02, 0x00, 0x08, 0x02, 0x41, 0x08, 0x41, 0x03, 0x36,
+                0x02, 0x00, 0x0B, 0x41, 0x0C, 0x41, 0x04, 0x36, 0x02, 0x00, 0x0B,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("catch_here", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("catch_second", &[])?)?, 5);
+    assert_eq!(only_i32(instance.invoke("catch_outer", &[])?)?, 7);
+    expect_trap(instance.invoke("miss", &[]), Trap::UncaughtException)?;
+    assert_eq!(instance.invoke("store", &[])?, Vec::<Value>::new());
+    let memory = instance.memory("mem")?;
+    assert_eq!(memory[0], 1);
+    assert_eq!(memory[4], 2);
+    assert_eq!(memory[8], 0);
+    assert_eq!(memory[12], 4);
+
+    let mismatch = module_bytes(&[
+        section(1, &[2, 0x60, 0, 0, 0x60, 0, 1, 0x7f])?,
+        func_section(&[1])?,
+        section(13, &[1, 0x00, 0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x1F, 0x7F, 0x01, 0x00, 0x00, 0x00, 0x0B, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mismatch),
+        Err(Error::Invalid {
+            detail: "catch type"
+        })
+    ));
+
+    let missing = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(13, &[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x1F, 0x40, 0x01, 0x00, 0x00, 0x00, 0x0B, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "tag index"
+        })
+    ));
+
+    for kind in [0x01_u8, 0x02, 0x03] {
+        let caught = module_bytes(&[
+            section(1, &[1, 0x60, 0, 0])?,
+            func_section(&[0])?,
+            exports(&[("run", 0, 0)])?,
+            code(&[&[0x00, 0x1F, 0x40, 0x01, kind, 0x0B]])?,
+        ]);
+        assert!(matches!(
+            Module::parse(&caught),
+            Err(Error::Unsupported { detail: "catch" })
+        ));
+    }
+    let bad_kind = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        exports(&[("run", 0, 0)])?,
+        code(&[&[0x00, 0x1F, 0x40, 0x01, 0x04, 0x0B]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&bad_kind),
+        Err(Error::Malformed {
+            detail: "catch",
+            ..
         })
     ));
     Ok(())

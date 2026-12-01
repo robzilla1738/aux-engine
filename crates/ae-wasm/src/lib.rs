@@ -56,8 +56,9 @@
 //! non-zero memory index is rejected. The data count section is optional. A
 //! present count must equal the number of data segments. A tag section sits
 //! after memory and before global. Each tag is attribute `0x00` and a function
-//! type with no results. `throw` pops those parameters and traps. `try_table`,
-//! `throw_ref`, a tag import, and a tag export stay unsupported.
+//! type with no results. `throw` pops those parameters. A `try_table` catch
+//! branches to its label with them. Otherwise `throw` traps. `catch_ref`,
+//! `catch_all`, `throw_ref`, a tag import, and a tag export stay unsupported.
 //! Non-saturating truncations trap when the value is NaN, infinite, or out of
 //! range.
 //! Saturating truncations do not trap.

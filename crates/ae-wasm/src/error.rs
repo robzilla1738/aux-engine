@@ -58,7 +58,7 @@ pub enum Trap {
     IntegerOverflow,
     /// A truncated float is NaN, infinite, or outside the integer range.
     InvalidConversionToInteger,
-    /// A load, store, fill, copy, or active data segment fell outside linear memory.
+    /// A load, store, fill, copy, init, or active data segment fell outside linear memory.
     OutOfBoundsMemory,
     /// A table index fell outside the funcref table.
     OutOfBoundsTable,

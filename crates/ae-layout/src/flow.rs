@@ -3,11 +3,16 @@
 //! Horizontal used widths, collapsed margins, and float positions.
 //!
 //! Spec: CSS 2.2 §8.3.1 (collapsing margins), §10.3.3 (block widths),
-//! §10.3.5 (float widths), §9.5 (float placement), §9.4.3 (relative offsets).
+//! §10.3.5 (float widths), §9.5 (float placement), §9.4.3 (relative offsets),
+//! §10.3.7 and §10.6.4 (absolute non-replaced sizes).
 
+use crate::error::LayoutError;
 use crate::exclusion::{Clear, ExclusionSpace, FloatSide};
 use crate::fragment::{Fragment, translate};
-use crate::used::{BoxSizing, Edges, SpecifiedPx, UsedStyle};
+use crate::used::{
+    BoxSizing, Edges, Position, Specified, SpecifiedPx, UsedStyle, padding_px, resolve_length,
+    resolve_specified,
+};
 
 pub(crate) const EPS: f64 = 0.01;
 
@@ -265,7 +270,7 @@ pub(crate) fn relative_shift(
     inline_basis: f64,
     block_basis: Option<f64>,
 ) -> (f64, f64) {
-    if !style.relative {
+    if style.position != Position::Relative {
         return (0.0, 0.0);
     }
     let top = inset_px(&style.inset.top, style, block_basis);
@@ -292,4 +297,218 @@ fn inset_px(spec: &crate::used::Specified, style: &UsedStyle, basis: Option<f64>
 
 pub(crate) fn shift_fragment(fragment: &mut Fragment, dx: f64, dy: f64) {
     translate(fragment, dx, dy);
+}
+
+/// Padding-edge containing block for an absolutely positioned box.
+///
+/// Spec: CSS 2.2 §10.1.4. `ltr` is the containing block's `direction`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AbsContaining {
+    pub width: f64,
+    pub height: f64,
+    pub ltr: bool,
+}
+
+/// Border-box origin, relative to the containing block's padding edge, and content size.
+///
+/// Spec: CSS 2.2 §10.3.7 and §10.6.4.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AbsUsed {
+    pub border_x: f64,
+    pub border_y: f64,
+    pub content_width: f64,
+    pub content_height: f64,
+}
+
+/// Solves an absolutely positioned non-replaced box.
+///
+/// Static position (§10.3.7 rules that guess the hypothetical flow position)
+/// and shrink-to-fit widths are [`LayoutError::Unsupported`].
+///
+/// # Errors
+/// Returns [`LayoutError::Unsupported`] for static position, shrink-to-fit,
+/// or a non-initial `min-*` / `max-*` constraint.
+pub(crate) fn solve_absolute(style: &UsedStyle, cb: AbsContaining) -> Result<AbsUsed, LayoutError> {
+    let font = style.font_size;
+    let root = style.root_font_size;
+    reject_abs_limit(
+        &style.min_width,
+        &style.max_width,
+        font,
+        root,
+        Some(cb.width),
+        "min-width",
+        "max-width",
+    )?;
+    reject_abs_limit(
+        &style.min_height,
+        &style.max_height,
+        font,
+        root,
+        Some(cb.height),
+        "min-height",
+        "max-height",
+    )?;
+    let pad_left = padding_px(&style.padding.left, font, root, cb.width);
+    let pad_right = padding_px(&style.padding.right, font, root, cb.width);
+    let pad_top = padding_px(&style.padding.top, font, root, cb.width);
+    let pad_bottom = padding_px(&style.padding.bottom, font, root, cb.width);
+    let extra_x = style.border.horizontal() + pad_left + pad_right;
+    let extra_y = style.border.vertical() + pad_top + pad_bottom;
+    let (border_x, content_width) = solve_axis(&AbsAxis {
+        start: definite_px(&style.inset.left, style, Some(cb.width), "left")?,
+        size: definite_content(&style.width, style, Some(cb.width), extra_x, "width")?,
+        end: definite_px(&style.inset.right, style, Some(cb.width), "right")?,
+        margin_start: definite_px(&style.margin.left, style, Some(cb.width), "margin-left")?,
+        margin_end: definite_px(&style.margin.right, style, Some(cb.width), "margin-right")?,
+        extra: extra_x,
+        containing: cb.width,
+        prefer_start: cb.ltr,
+        auto_start: "left",
+        auto_size: "width",
+    })?;
+    let (border_y, content_height) = solve_axis(&AbsAxis {
+        start: definite_px(&style.inset.top, style, Some(cb.height), "top")?,
+        size: definite_content(&style.height, style, Some(cb.height), extra_y, "height")?,
+        end: definite_px(&style.inset.bottom, style, Some(cb.height), "bottom")?,
+        // Vertical margin percentages resolve against the containing block width.
+        margin_start: definite_px(&style.margin.top, style, Some(cb.width), "margin-top")?,
+        margin_end: definite_px(&style.margin.bottom, style, Some(cb.width), "margin-bottom")?,
+        extra: extra_y,
+        containing: cb.height,
+        prefer_start: true,
+        auto_start: "top",
+        auto_size: "height",
+    })?;
+    Ok(AbsUsed {
+        border_x,
+        border_y,
+        content_width,
+        content_height,
+    })
+}
+
+struct AbsAxis {
+    start: Option<f64>,
+    size: Option<f64>,
+    end: Option<f64>,
+    margin_start: Option<f64>,
+    margin_end: Option<f64>,
+    extra: f64,
+    containing: f64,
+    prefer_start: bool,
+    auto_start: &'static str,
+    auto_size: &'static str,
+}
+
+fn solve_axis(axis: &AbsAxis) -> Result<(f64, f64), LayoutError> {
+    let margin_start = axis.margin_start.unwrap_or(0.0);
+    let margin_end = axis.margin_end.unwrap_or(0.0);
+    match (axis.start, axis.size, axis.end) {
+        (Some(start), Some(size), Some(end)) => Ok(over_constrained(axis, start, size, end)),
+        (Some(start), None, Some(end)) => {
+            let content =
+                (axis.containing - start - margin_start - axis.extra - margin_end - end).max(0.0);
+            Ok((start + margin_start, content))
+        }
+        (Some(start), Some(size), None) => Ok((start + margin_start, size)),
+        (None, Some(size), Some(end)) => {
+            let start = axis.containing - end - margin_end - (size + axis.extra) - margin_start;
+            Ok((start + margin_start, size))
+        }
+        (None, None | Some(_), None) => Err(LayoutError::unsupported(axis.auto_start, "auto")),
+        (_, None, _) => Err(LayoutError::unsupported(axis.auto_size, "auto")),
+    }
+}
+
+fn over_constrained(axis: &AbsAxis, start: f64, size: f64, end: f64) -> (f64, f64) {
+    let border_box = size + axis.extra;
+    let slack = axis.containing - start - end - border_box;
+    match (axis.margin_start, axis.margin_end, axis.prefer_start) {
+        (None, None, _) => {
+            let margin_start = split_auto_margins(slack, axis.prefer_start).0;
+            (start + margin_start, size)
+        }
+        (None, Some(margin_end), _) => (start + (slack - margin_end), size),
+        (Some(margin_start), _, true) | (Some(margin_start), None, false) => {
+            (start + margin_start, size)
+        }
+        // Spec: CSS 2.2 §10.3.7. RTL drops `start`; margin-start cancels.
+        (Some(_), Some(margin_end), false) => {
+            (axis.containing - end - margin_end - border_box, size)
+        }
+    }
+}
+
+fn split_auto_margins(slack: f64, prefer_start: bool) -> (f64, f64) {
+    if slack >= 0.0 {
+        let half = slack / 2.0;
+        (half, slack - half)
+    } else if prefer_start {
+        (0.0, slack)
+    } else {
+        (slack, 0.0)
+    }
+}
+
+fn definite_content(
+    spec: &Specified,
+    style: &UsedStyle,
+    basis: Option<f64>,
+    extra: f64,
+    name: &str,
+) -> Result<Option<f64>, LayoutError> {
+    let Some(px) = definite_px(spec, style, basis, name)? else {
+        return Ok(None);
+    };
+    Ok(Some(match style.box_sizing {
+        BoxSizing::BorderBox => (px - extra).max(0.0),
+        BoxSizing::ContentBox => px.max(0.0),
+    }))
+}
+
+fn definite_px(
+    spec: &Specified,
+    style: &UsedStyle,
+    basis: Option<f64>,
+    name: &str,
+) -> Result<Option<f64>, LayoutError> {
+    match spec {
+        Specified::Auto => Ok(None),
+        Specified::None => Err(LayoutError::unsupported(name, "none")),
+        Specified::Length(length) => {
+            let px = resolve_length(length, style.font_size, style.root_font_size, basis)
+                .ok_or_else(|| LayoutError::unsupported(name, "%"))?;
+            if px.is_finite() {
+                Ok(Some(px))
+            } else {
+                Err(LayoutError::unsupported(name, "length"))
+            }
+        }
+    }
+}
+
+fn reject_abs_limit(
+    min: &Specified,
+    max: &Specified,
+    font: f64,
+    root: f64,
+    basis: Option<f64>,
+    min_name: &str,
+    max_name: &str,
+) -> Result<(), LayoutError> {
+    match resolve_specified(min, font, root, basis) {
+        SpecifiedPx::Px(value) if value.is_finite() && value <= EPS => {}
+        SpecifiedPx::Auto | SpecifiedPx::None => {}
+        SpecifiedPx::Px(value) => {
+            return Err(LayoutError::unsupported(min_name, &value.to_string()));
+        }
+    }
+    match resolve_specified(max, font, root, basis) {
+        SpecifiedPx::Auto | SpecifiedPx::None => {}
+        SpecifiedPx::Px(value) => {
+            return Err(LayoutError::unsupported(max_name, &value.to_string()));
+        }
+    }
+    Ok(())
 }

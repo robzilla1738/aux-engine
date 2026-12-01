@@ -9,7 +9,7 @@ use ae_css::parse_component_values_str;
 use ae_css::stylesheet::Stylesheet;
 use ae_css::{LengthPercentage, LengthUnit, MediaEnvironment};
 use ae_layout::{
-    BreakToken, ConstraintSpace, ElementNode, Fragment, FragmentKind, Node, layout,
+    BreakToken, ConstraintSpace, ElementNode, Fragment, FragmentKind, LayoutError, Node, layout,
     layout_with_break,
 };
 use ae_style::computed::{ComputedStyle, PropertyValue, compute_value};
@@ -747,4 +747,328 @@ fn fragmentainer_splits_a_nested_block_and_resumes() -> Result<(), String> {
         return Err(format!("resumed blocks {blocks}"));
     }
     Ok(())
+}
+
+fn find_box(fragment: &Fragment, width: f64, height: f64) -> Result<&Fragment, String> {
+    let mut all = Vec::new();
+    collect(fragment, &mut all);
+    all.into_iter()
+        .find(|item| {
+            (item.rect.width - width).abs() <= 0.01 && (item.rect.height - height).abs() <= 0.01
+        })
+        .ok_or_else(|| format!("missing box {width}x{height}"))
+}
+
+#[test]
+fn absolute_child_does_not_grow_auto_parent() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "20px"),
+        ("width", "30px"),
+        ("height", "40px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 0.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 30.0, 40.0)?;
+    near("abs x", abs.rect.x, 20.0)?;
+    near("abs y", abs.rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_insets_do_not_stretch_fixed_height() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "100px")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "20px"),
+        ("width", "30px"),
+        ("height", "40px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 100.0)?;
+    near("root width", tree.fragment_tree.root.rect.width, 200.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 30.0, 40.0)?;
+    near("abs x", abs.rect.x, 20.0)?;
+    near("abs y", abs.rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_width_fills_left_and_right() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "50px")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("left", "10%"),
+        ("right", "10%"),
+        ("width", "auto"),
+        ("top", "0px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 50.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 160.0, 20.0)?;
+    near("abs x", abs.rect.x, 20.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_height_fills_top_and_bottom() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "100px")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("bottom", "10px"),
+        ("height", "auto"),
+        ("left", "0px"),
+        ("width", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 100.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 20.0, 80.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_uses_relative_padding_edge() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let spacer_style = styles(&[("display", "block"), ("height", "50px")]);
+    let rel_style = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("height", "80px"),
+        ("border-top-style", "solid"),
+        ("border-top-width", "4px"),
+        ("border-left-style", "solid"),
+        ("border-left-width", "6px"),
+        ("padding-top", "8px"),
+        ("padding-left", "9px"),
+    ]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "20px"),
+        ("width", "30px"),
+        ("height", "40px"),
+    ]);
+    let rel = element(
+        &rel_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&spacer_style, Vec::new())),
+            Node::Element(rel),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 142.0)?;
+    let rel_box = find_box(&tree.fragment_tree.root, 200.0, 92.0)?;
+    near("rel x", rel_box.rect.x, 0.0)?;
+    near("rel y", rel_box.rect.y, 50.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 30.0, 40.0)?;
+    near("abs x", abs.rect.x, 26.0)?;
+    near("abs y", abs.rect.y, 64.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_static_ancestor_uses_initial_containing_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let spacer_style = styles(&[("display", "block"), ("height", "40px")]);
+    let parent_style = styles(&[("display", "block"), ("height", "100px")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "20px"),
+        ("width", "30px"),
+        ("height", "40px"),
+    ]);
+    let parent = element(
+        &parent_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&spacer_style, Vec::new())),
+            Node::Element(parent),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 140.0)?;
+    let parent_box = find_box(&tree.fragment_tree.root, 200.0, 100.0)?;
+    near("parent y", parent_box.rect.y, 40.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 30.0, 40.0)?;
+    near("abs x", abs.rect.x, 20.0)?;
+    near("abs y", abs.rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn nested_absolute_uses_inner_containing_block() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "200px")]);
+    let outer_style = styles(&[
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("left", "10px"),
+        ("width", "100px"),
+        ("height", "80px"),
+    ]);
+    let inner_style = styles(&[
+        ("position", "absolute"),
+        ("top", "5px"),
+        ("left", "7px"),
+        ("width", "20px"),
+        ("height", "15px"),
+    ]);
+    let outer = element(
+        &outer_style,
+        vec![Node::Element(element(&inner_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(outer)]);
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 200.0)?;
+    let outer_box = find_box(&tree.fragment_tree.root, 100.0, 80.0)?;
+    near("outer x", outer_box.rect.x, 10.0)?;
+    near("outer y", outer_box.rect.y, 10.0)?;
+    let inner = find_box(&tree.fragment_tree.root, 20.0, 15.0)?;
+    near("inner x", inner.rect.x, 17.0)?;
+    near("inner y", inner.rect.y, 15.0)?;
+    Ok(())
+}
+
+#[test]
+fn absolute_does_not_take_a_float_slot() -> Result<(), String> {
+    let root_style = styles(&[("font-size", "20px"), ("font-family", "Aux Mono")]);
+    let abs_style = styles(&[
+        ("position", "absolute"),
+        ("top", "0px"),
+        ("left", "0px"),
+        ("width", "80px"),
+        ("height", "40px"),
+    ]);
+    let float_style = styles(&[("float", "left"), ("width", "30px"), ("height", "20px")]);
+    let root = element(
+        &root_style,
+        vec![
+            Node::Element(element(&abs_style, Vec::new())),
+            Node::Element(element(&float_style, Vec::new())),
+            Node::Text("AB"),
+        ],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    let abs = find_box(&tree.fragment_tree.root, 80.0, 40.0)?;
+    near("abs x", abs.rect.x, 0.0)?;
+    near("abs y", abs.rect.y, 0.0)?;
+    let mut all = Vec::new();
+    collect(&tree.fragment_tree.root, &mut all);
+    let float_box = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Float { .. }))
+        .ok_or("missing float")?;
+    near("float x", float_box.rect.x, 0.0)?;
+    near("float y", float_box.rect.y, 0.0)?;
+    near("float width", float_box.rect.width, 30.0)?;
+    let line = all
+        .iter()
+        .find(|fragment| matches!(fragment.kind, FragmentKind::Line))
+        .ok_or("missing line")?;
+    near("line x", line.rect.x, 30.0)?;
+    near("line width", line.rect.width, 170.0)?;
+    Ok(())
+}
+
+#[test]
+fn relative_shift_keeps_static_flow_position() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let rel_style = styles(&[
+        ("display", "block"),
+        ("position", "relative"),
+        ("top", "10px"),
+        ("left", "5px"),
+        ("width", "30px"),
+        ("height", "20px"),
+    ]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&rel_style, Vec::new()))],
+    );
+    let tree = layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0))
+        .map_err(|err| err.to_string())?;
+    near("root height", tree.fragment_tree.root.rect.height, 20.0)?;
+    let rel = find_box(&tree.fragment_tree.root, 30.0, 20.0)?;
+    near("rel x", rel.rect.x, 5.0)?;
+    near("rel y", rel.rect.y, 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_and_sticky_position_are_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("display", "block")]);
+    let fonts = fonts()?;
+    for value in ["fixed", "sticky"] {
+        let child_style = styles(&[("position", value), ("top", "0px"), ("left", "0px")]);
+        let root = element(
+            &root_style,
+            vec![Node::Element(element(&child_style, Vec::new()))],
+        );
+        match layout(&root, &fonts, &ConstraintSpace::horizontal(200.0)) {
+            Err(LayoutError::Unsupported {
+                property,
+                value: got,
+            }) if property == "position" && got == value => {}
+            other => return Err(format!("{value}: {other:?}")),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn absolute_auto_offsets_are_unsupported() -> Result<(), String> {
+    let root_style = styles(&[("display", "block"), ("height", "100px")]);
+    let abs_style = styles(&[("position", "absolute"), ("top", "0px"), ("height", "10px")]);
+    let root = element(
+        &root_style,
+        vec![Node::Element(element(&abs_style, Vec::new()))],
+    );
+    match layout(&root, &fonts()?, &ConstraintSpace::horizontal(200.0)) {
+        Err(LayoutError::Unsupported { property, value })
+            if property == "left" && value == "auto" =>
+        {
+            Ok(())
+        }
+        other => Err(format!("{other:?}")),
+    }
 }

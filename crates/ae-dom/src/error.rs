@@ -25,6 +25,10 @@ pub enum DomError {
     NotFound,
     /// The operation is defined and this node cannot accept it.
     NotSupported,
+    /// An offset is outside the node or splits a Unicode scalar.
+    IndexSize,
+    /// The boundary points are not in the same tree.
+    WrongDocument,
     /// A `SoA` column index did not fit in `u32`.
     Capacity,
     /// The [`ae_base::SlotAllocator`] has no free index.
@@ -49,6 +53,8 @@ impl fmt::Display for DomError {
             Self::NotSupported => {
                 formatter.write_str("DOM operation is not supported on this node")
             }
+            Self::IndexSize => formatter.write_str("offset is outside the node or splits a scalar"),
+            Self::WrongDocument => formatter.write_str("boundary points are in different trees"),
             Self::Capacity => formatter.write_str("DOM table index exhausted"),
             Self::SlotsExhausted => formatter.write_str("node slot table exhausted"),
             Self::Poisoned => formatter.write_str("DOM lock poisoned"),

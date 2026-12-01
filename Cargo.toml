@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ae-base",
     "crates/ae-codegen",
+    "crates/ae-compositor",
     "crates/ae-specgen",
     "crates/ae-gc",
     "crates/ae-url",
@@ -47,6 +48,7 @@ publish = false
 [workspace.dependencies]
 ae-base = { path = "crates/ae-base" }
 ae-codegen = { path = "crates/ae-codegen" }
+ae-compositor = { path = "crates/ae-compositor" }
 ae-specgen = { path = "crates/ae-specgen" }
 ae-gc = { path = "crates/ae-gc" }
 ae-url = { path = "crates/ae-url" }

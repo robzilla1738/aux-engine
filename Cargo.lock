@@ -11,6 +11,13 @@ name = "ae-codegen"
 version = "0.1.0"
 
 [[package]]
+name = "ae-compositor"
+version = "0.1.0"
+dependencies = [
+ "ae-gpu",
+]
+
+[[package]]
 name = "ae-css"
 version = "0.1.0"
 dependencies = [

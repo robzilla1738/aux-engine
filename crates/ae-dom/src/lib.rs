@@ -9,20 +9,30 @@
 //! for the life of the [`Document`].
 //!
 //! Not implemented, and not stubbed: popover, dialog, `document.all`, slot distribution,
-//! declarative shadow adoption, focus delegation, ranges, node iterators, namespaced
+//! declarative shadow adoption, focus delegation, node iterators, namespaced
 //! attributes, `AbortSignal` listeners, `characterData` records, trusted-event legacy
 //! aliases, and running a custom element constructor as JavaScript `this`.
+//!
+//! [`forms`], [`editing`], and [`ime`] cover form controls, static ranges, and an
+//! edit session. Contenteditable, `EditContext`, constraint validation, and the
+//! `AppKit` `NSTextInputClient` binding are absent.
 
 mod custom;
 mod document;
+mod editing;
 mod error;
 mod event;
+mod forms;
+mod ime;
 mod name;
 mod observe;
 mod types;
 
 pub use document::Document;
+pub use editing::{BoundaryPoint, CollapseTo, Range, Selection};
 pub use error::DomError;
+pub use forms::{FormEntry, SelectPhase, SelectPopup};
+pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};
 pub use types::{
     CustomElementDefinition, CustomElementState, DispatchOutcome, DispatchRecord, EventInit,
     EventPhase, ListenerEffect, ListenerOptions, MutationKind, MutationRecord, ObserveOptions,

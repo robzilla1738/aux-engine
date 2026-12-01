@@ -2245,6 +2245,95 @@ fn ref_as_non_null_traps_on_null() -> Result<(), Error> {
 }
 
 #[test]
+fn br_on_null_branches_only_when_null() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0, 0, 0])?,
+        exports(&[
+            ("null", 0, 1),
+            ("live", 0, 2),
+            ("typed", 0, 3),
+            ("func", 0, 4),
+            ("restart", 0, 5),
+        ])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[
+                0x00, 0x02, 0x7f, 0x41, 0x07, 0xD0, 0x70, 0xD5, 0x00, 0x1A, 0x1A, 0x41, 0x01, 0x0b,
+                0x0b,
+            ],
+            &[
+                0x00, 0x02, 0x7f, 0x41, 0x09, 0xD2, 0x00, 0xD5, 0x00, 0x14, 0x00, 0x6A, 0x0b, 0x0b,
+            ],
+            &[
+                0x00, 0x02, 0x7f, 0x41, 0x03, 0xD2, 0x00, 0xD4, 0xD5, 0x00, 0x1A, 0x1A, 0x41, 0x04,
+                0x0b, 0x0b,
+            ],
+            &[
+                0x00, 0x41, 0x07, 0xD0, 0x70, 0xD5, 0x00, 0x1A, 0x1A, 0x41, 0x01, 0x0b,
+            ],
+            &[
+                0x01, 0x01, 0x7f, 0x03, 0x7f, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x22, 0x00, 0x41, 0x02,
+                0x4a, 0x04, 0x40, 0x41, 0x09, 0x0f, 0x0b, 0x20, 0x00, 0x41, 0x01, 0x46, 0x04, 0x40,
+                0xD0, 0x70, 0xD5, 0x01, 0x00, 0x05, 0xD2, 0x00, 0xD5, 0x01, 0x1A, 0x41, 0x06, 0x0f,
+                0x0b, 0x41, 0x00, 0x0b, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("null", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("live", &[])?)?, 16);
+    assert_eq!(only_i32(instance.invoke("typed", &[])?)?, 4);
+    assert_eq!(only_i32(instance.invoke("func", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("restart", &[])?)?, 6);
+
+    let not_ref = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[0x00, 0x41, 0x00, 0xD5, 0x00, 0x0b],
+    )?;
+    assert!(matches!(
+        Module::parse(&not_ref),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let empty = single(&[1, 0x60, 0, 1, 0x7f], "run", &[0x00, 0xD5, 0x00])?;
+    assert!(matches!(
+        Module::parse(&empty),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let unknown = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD0, 0x70, 0xD5, 0x01])?;
+    assert!(matches!(
+        Module::parse(&unknown),
+        Err(Error::Invalid {
+            detail: "unknown label"
+        })
+    ));
+    let missing = single(
+        &[1, 0x60, 0, 1, 0x7f],
+        "run",
+        &[0x00, 0x02, 0x7f, 0xD0, 0x70, 0xD5, 0x00],
+    )?;
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let on_non_null = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD6])?;
+    assert!(matches!(
+        Module::parse(&on_non_null),
+        Err(Error::Unsupported {
+            detail: "instruction"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn arithmetic_control_memory_and_globals() -> Result<(), Error> {
     let early = single(
         &[1, 0x60, 0, 1, 0x7f],

@@ -614,6 +614,7 @@ impl Checker<'_> {
             0xD1 => self.ref_is_null(),
             0xD2 => self.ref_func(reader),
             0xD4 => self.ref_as_non_null(),
+            0xD5 => self.br_on_null(reader),
             0xFC => self.trunc_sat(reader),
             byte if unsupported_opcode(byte) => Err(Error::unsupported("instruction")),
             _ => Err(Error::malformed(offset, "opcode")),
@@ -1382,6 +1383,21 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    /// `br_on_null`. Pops a nullable funcref, then checks the label.
+    ///
+    /// A null branches. The reference is consumed and is not a branch value.
+    /// A non-null funcref is pushed and both paths stay reachable.
+    fn br_on_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let label = reader.u32()?;
+        self.pop_expect(nullable_funcref())?;
+        let types = self.label_types(label)?;
+        self.pop_types(&types)?;
+        self.push_types(&types)?;
+        self.push_val(nonnull_funcref())?;
+        self.ops.push(Op::BrOnNull(label));
+        Ok(false)
+    }
+
     /// `ref.func`. The index must be inside the function section.
     ///
     /// The result is a nullable funcref. This is a function-body instruction.
@@ -1620,8 +1636,5 @@ fn mem_op(opcode: u8) -> Option<MemOp> {
 }
 
 fn unsupported_opcode(opcode: u8) -> bool {
-    matches!(
-        opcode,
-        0x08 | 0x0A | 0x1F | 0xD3 | 0xD5 | 0xD6 | 0xFB | 0xFD
-    )
+    matches!(opcode, 0x08 | 0x0A | 0x1F | 0xD3 | 0xD6 | 0xFB | 0xFD)
 }

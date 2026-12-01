@@ -11,7 +11,7 @@
 //! Element prefix `0x02` is active on table 0, and a non-zero table index is
 //! rejected. Prefix `0x03` is declarative. It is not copied. `table.init` and
 //! `elem.drop` reject it. Prefix `0x04` is active on table 0. Each init
-//! expression is `ref.func` or nullable `ref.null`. Prefix `0x05` is a passive
+//! expression is `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref. Prefix `0x05` is a passive
 //! segment of those expressions. Prefix `0x06` is active on table 0, and a
 //! non-zero table index is rejected. Prefix `0x07` is declarative. It is not
 //! copied. `table.init` and `elem.drop` reject it. `ref.null` writes a null
@@ -102,16 +102,25 @@ pub(crate) enum ElemOffset {
     Global(u32),
 }
 
-/// One element segment. `Some` is a function index. `None` is a null funcref
-/// from `ref.null` on prefixes `0x04`–`0x07`. Index prefixes `0x00`–`0x03`
-/// store only `Some`. Active items, including prefixes `0x04` and `0x06`, are
-/// copied at instantiation and then dropped. Passive prefixes `0x01` and
-/// `0x05` are stored and copied only by `table.init`. Declarative prefixes
-/// `0x03` and `0x07` are not copied.
+/// One element item. `Func(Some)` is a function index. `Func(None)` is a null
+/// funcref from `ref.null`. `Global` is an immutable nullable funcref, read
+/// when the segment is copied.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ElemItem {
+    Func(Option<u32>),
+    Global(u32),
+}
+
+/// One element segment. Index prefixes `0x00`–`0x03` store only
+/// `Func(Some)`. Prefixes `0x04`–`0x07` also store `Func(None)` and `Global`.
+/// Active items, including prefixes `0x04` and `0x06`, are copied at
+/// instantiation and then dropped. Passive prefixes `0x01` and `0x05` are
+/// stored and copied only by `table.init`. Declarative prefixes `0x03` and
+/// `0x07` are not copied.
 #[derive(Clone, Debug)]
 pub(crate) struct ElemSegment {
     pub mode: ElemMode,
-    pub funcs: Vec<Option<u32>>,
+    pub funcs: Vec<ElemItem>,
 }
 
 /// Active on table 0, passive, or declarative. Passive and declarative do not
@@ -696,7 +705,7 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
 /// Prefix `0x02` is active on table 0. A non-zero table index is rejected.
 /// Prefix `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
 /// reject it. Prefix `0x04` is active on table 0. Each init expression is
-/// `ref.func` or nullable `ref.null`. Prefix `0x05` is a passive segment of
+/// `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref. Prefix `0x05` is a passive segment of
 /// those expressions. Prefix `0x06` is active on table 0, and a non-zero table
 /// index is rejected. Prefix `0x07` is declarative. It is not copied.
 /// `table.init` and `elem.drop` reject it. `ref.null` writes a null slot. An
@@ -794,7 +803,7 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
     Ok(())
 }
 
-/// Prefix `0x04`: an i32 offset, then one `ref.func` or nullable `ref.null`.
+/// Prefix `0x04`: an i32 offset, then one `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref.
 ///
 /// Spec: WebAssembly 3.0 element segment `0x04 offset:expr init*:vec(expr)`.
 /// Active on table 0. `ref.func` is opcode `0xD2` and a function index.
@@ -816,7 +825,7 @@ fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resul
     Ok(())
 }
 
-/// Prefix `0x05`: a funcref byte, then `ref.func` or nullable `ref.null`.
+/// Prefix `0x05`: a funcref byte, then `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref.
 ///
 /// Spec: WebAssembly 3.0 element segment `0x05 reftype:byte init*:vec(expr)`.
 /// Passive. It is not copied at instantiation. `table.init` copies the items,
@@ -866,7 +875,7 @@ fn parse_expr_indexed_active_elem(
     Ok(())
 }
 
-/// Prefix `0x07`: a funcref byte, then `ref.func` or nullable `ref.null`.
+/// Prefix `0x07`: a funcref byte, then `ref.func`, nullable `ref.null`, or `global.get` of an immutable nullable funcref.
 ///
 /// Spec: WebAssembly 3.0 element segment `0x07 reftype:byte init*:vec(expr)`.
 /// Declarative, the expression form of prefix `0x03`. It is not copied at
@@ -886,16 +895,16 @@ fn parse_expr_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> 
     Ok(())
 }
 
-/// `ref.func` and nullable `ref.null` for prefixes `0x04`, `0x05`, `0x06`, and `0x07`.
+/// `ref.func`, nullable `ref.null`, and `global.get` for prefixes `0x04`,
+/// `0x05`, `0x06`, and `0x07`.
 ///
-/// `0xD2` stores `Some(index)`. `0xD0` with heap type `-16` (byte `0x70`) stores
-/// `None`. Any other opcode, and any other heap, is `"constant expression"`.
-/// An element offset still uses `parse_elem_offset`, so `ref.null` there stays
-/// `"constant expression"`.
-fn read_elem_ref_funcs(
-    reader: &mut Reader<'_>,
-    module: &Module,
-) -> Result<Vec<Option<u32>>, Error> {
+/// `0xD2` stores `Func(Some(index))`. `0xD0` with heap type `-16` (byte `0x70`)
+/// stores `Func(None)`. `0x23` stores `Global` when that global is an immutable
+/// nullable funcref. A mutable global, a non-null funcref, a numeric global,
+/// and a missing global are `"constant global"`. Any other opcode, and any
+/// other heap, is `"constant expression"`. An element offset still uses
+/// `parse_elem_offset`, so `ref.null` there stays `"constant expression"`.
+fn read_elem_ref_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<ElemItem>, Error> {
     let count = reader.vec_len()?;
     let mut funcs = Vec::new();
     funcs
@@ -908,14 +917,25 @@ fn read_elem_ref_funcs(
                 if to_index(index)? >= module.funcs.len() {
                     return Err(Error::invalid("function index"));
                 }
-                Some(index)
+                ElemItem::Func(Some(index))
             }
             0xD0 => {
                 let heap = reader.s33()?;
                 if heap != -16 {
                     return Err(Error::unsupported("constant expression"));
                 }
-                None
+                ElemItem::Func(None)
+            }
+            0x23 => {
+                let index = reader.u32()?;
+                let global = module
+                    .globals
+                    .get(to_index(index)?)
+                    .ok_or(Error::invalid("constant global"))?;
+                if global.ty.mutable || !global.ty.ty.is_nullable_funcref() {
+                    return Err(Error::invalid("constant global"));
+                }
+                ElemItem::Global(index)
             }
             _ => return Err(Error::unsupported("constant expression")),
         };
@@ -938,7 +958,7 @@ fn expect_const_end(reader: &mut Reader<'_>) -> Result<(), Error> {
     }
 }
 
-fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<Option<u32>>, Error> {
+fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<ElemItem>, Error> {
     let count = reader.vec_len()?;
     let mut funcs = Vec::new();
     funcs
@@ -949,7 +969,7 @@ fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<Optio
         if to_index(index)? >= module.funcs.len() {
             return Err(Error::invalid("function index"));
         }
-        funcs.push(Some(index));
+        funcs.push(ElemItem::Func(Some(index)));
     }
     Ok(funcs)
 }

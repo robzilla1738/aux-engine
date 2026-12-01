@@ -71,8 +71,8 @@ use std::fmt;
 
 use crate::error::{Error, Trap};
 use crate::module::{
-    DataMode, ElemMode, ElemOffset, ExportKind, FuncKind, GlobalInit, ImportKind, Module, Table,
-    to_index,
+    DataMode, ElemItem, ElemMode, ElemOffset, ExportKind, FuncKind, GlobalInit, ImportKind, Module,
+    Table, to_index,
 };
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
 use crate::types::{Composite, FuncType, MAX_I32_PAGES, MemType, ValType};
@@ -1055,14 +1055,19 @@ impl Instance {
         let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
         let from = usize::try_from(src).map_err(|_| Error::broken("table"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
-        let Instance { module, table, .. } = self;
+        let Instance {
+            module,
+            table,
+            globals,
+            ..
+        } = self;
         let funcs = module
             .elements
             .get(elem_at)
             .ok_or(Error::broken("element"))?
             .funcs
             .as_slice();
-        copy_from_elems(table, funcs, start, from, count)
+        copy_from_elems(table, funcs, globals, start, from, count)
     }
 
     /// Copy `n` funcref slots from `src` to `dest` inside the one table.
@@ -1216,7 +1221,8 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
 /// invalid. The end offset is `u64` addition, checked before any write.
 /// `len == 0` at `offset == table.len()` writes nothing and succeeds. Out of
 /// range is `Trap::OutOfBoundsTable` and that segment writes nothing. A null
-/// item writes `None` and does not trap. After a successful copy,
+/// item writes `None` and does not trap. A `global.get` item writes that
+/// global's funcref. After a successful copy,
 /// `segment.funcs` is emptied. The table is not grown. A later failure drops
 /// this table and returns no instance.
 fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>, Error> {
@@ -1252,10 +1258,11 @@ fn init_table(module: &mut Module, globals: &[Value]) -> Result<Vec<Option<u32>>
             return Err(Error::Trap(Trap::OutOfBoundsTable));
         }
         let start = usize::try_from(offset).map_err(|_| Error::Trap(Trap::OutOfBoundsTable))?;
-        for (delta, func) in segment.funcs.iter().enumerate() {
+        for (delta, item) in segment.funcs.iter().enumerate() {
+            let func = elem_item(globals, *item)?;
             let slot = start.checked_add(delta).ok_or(Error::broken("table"))?;
             let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
-            *entry = *func;
+            *entry = func;
         }
         segment.funcs = Vec::new();
     }
@@ -1554,7 +1561,8 @@ fn table_range_fits(offset: u32, len: u32, slots: usize) -> Result<(), Error> {
 /// runs, so a trap writes nothing. No second copy of `funcs` is allocated.
 fn copy_from_elems(
     table: &mut [Option<u32>],
-    funcs: &[Option<u32>],
+    funcs: &[ElemItem],
+    globals: &[Value],
     dest: usize,
     src: usize,
     len: usize,
@@ -1568,10 +1576,21 @@ fn copy_from_elems(
     if to.len() != from.len() {
         return Err(Error::broken("table"));
     }
-    for (slot, func) in to.iter_mut().zip(from) {
-        *slot = *func;
+    for (slot, item) in to.iter_mut().zip(from) {
+        *slot = elem_item(globals, *item)?;
     }
     Ok(())
+}
+
+/// `Func` is already a funcref. `Global` reads an immutable nullable funcref.
+fn elem_item(globals: &[Value], item: ElemItem) -> Result<Option<u32>, Error> {
+    match item {
+        ElemItem::Func(func) => Ok(func),
+        ElemItem::Global(index) => match globals.get(to_index(index)?).copied() {
+            Some(Value::FuncRef(func)) => Ok(func),
+            _ => Err(Error::broken("element item")),
+        },
+    }
 }
 
 /// Copy `len` bytes from `segment` into `memory`. The buffers do not alias.

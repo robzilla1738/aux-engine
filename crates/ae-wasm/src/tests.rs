@@ -1492,6 +1492,217 @@ fn element_item_ref_null_writes_a_null_slot() -> Result<(), Error> {
 }
 
 #[test]
+fn element_item_global_get_writes_the_funcref() -> Result<(), Error> {
+    let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
+    let nine: &[u8] = &[0x00, 0x41, 0x09, 0x0b];
+    let call0: &[u8] = &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b];
+    let call1: &[u8] = &[0x00, 0x41, 0x01, 0x11, 0x00, 0x00, 0x0b];
+    let call2: &[u8] = &[0x00, 0x41, 0x02, 0x11, 0x00, 0x00, 0x0b];
+    let isnull2: &[u8] = &[0x00, 0x41, 0x02, 0x25, 0x00, 0xD1, 0x0b];
+    let read: &[u8] = &[0x00, 0x23, 0x02, 0x0b];
+    let active = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0, 0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 3])?,
+        section(
+            6,
+            &[
+                3, 0x70, 0x00, 0xD2, 0x00, 0x0b, 0x70, 0x00, 0xD0, 0x70, 0x0b, 0x7f, 0x00, 0x41,
+                0x04, 0x0b,
+            ],
+        )?,
+        exports(&[
+            ("call0", 0, 2),
+            ("call1", 0, 3),
+            ("call2", 0, 4),
+            ("isnull", 0, 5),
+            ("read", 0, 6),
+        ])?,
+        section(
+            9,
+            &[
+                1, 0x04, 0x41, 0x00, 0x0b, 3, 0x23, 0x00, 0x0b, 0xD2, 0x01, 0x0b, 0x23, 0x01, 0x0b,
+            ],
+        )?,
+        code(&[seven, nine, call0, call1, call2, isnull2, read])?,
+    ]);
+    let mut instance = instantiate(&active)?;
+    assert_eq!(only_i32(instance.invoke("call0", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("call1", &[])?)?, 9);
+    assert_eq!(only_i32(instance.invoke("isnull", &[])?)?, 1);
+    expect_trap(instance.invoke("call2", &[]), Trap::UninitializedElement)?;
+    assert_eq!(only_i32(instance.invoke("read", &[])?)?, 4);
+
+    let isnull0: &[u8] = &[0x00, 0x41, 0x00, 0x25, 0x00, 0xD1, 0x0b];
+    let init_func: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x41, 0x01, 0x0b,
+    ];
+    let init_null: &[u8] = &[
+        0x00, 0x41, 0x00, 0x41, 0x01, 0x41, 0x01, 0xFC, 0x0C, 0x00, 0x00, 0x41, 0x01, 0x0b,
+    ];
+    let passive = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        section(
+            6,
+            &[
+                2, 0x70, 0x00, 0xD2, 0x00, 0x0b, 0x70, 0x00, 0xD0, 0x70, 0x0b,
+            ],
+        )?,
+        exports(&[
+            ("call0", 0, 1),
+            ("isnull", 0, 2),
+            ("initf", 0, 3),
+            ("initn", 0, 4),
+        ])?,
+        section(9, &[1, 0x05, 0x70, 2, 0x23, 0x00, 0x0b, 0x23, 0x01, 0x0b])?,
+        code(&[seven, call0, isnull0, init_func, init_null])?,
+    ]);
+    let mut passive_instance = instantiate(&passive)?;
+    expect_trap(
+        passive_instance.invoke("call0", &[]),
+        Trap::UninitializedElement,
+    )?;
+    assert_eq!(only_i32(passive_instance.invoke("isnull", &[])?)?, 1);
+    assert_eq!(only_i32(passive_instance.invoke("initf", &[])?)?, 1);
+    assert_eq!(only_i32(passive_instance.invoke("call0", &[])?)?, 7);
+    assert_eq!(only_i32(passive_instance.invoke("initn", &[])?)?, 1);
+    expect_trap(
+        passive_instance.invoke("call0", &[]),
+        Trap::UninitializedElement,
+    )?;
+    assert_eq!(only_i32(passive_instance.invoke("initf", &[])?)?, 1);
+    assert_eq!(only_i32(passive_instance.invoke("call0", &[])?)?, 7);
+
+    let indexed = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 2])?,
+        section(
+            6,
+            &[
+                2, 0x70, 0x00, 0xD2, 0x00, 0x0b, 0x70, 0x00, 0xD0, 0x70, 0x0b,
+            ],
+        )?,
+        exports(&[("call0", 0, 1), ("isnull", 0, 2)])?,
+        section(
+            9,
+            &[
+                1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x70, 2, 0x23, 0x00, 0x0b, 0x23, 0x01, 0x0b,
+            ],
+        )?,
+        code(&[seven, call0, &[0x00, 0x41, 0x01, 0x25, 0x00, 0xD1, 0x0b]])?,
+    ]);
+    let mut indexed_instance = instantiate(&indexed)?;
+    assert_eq!(only_i32(indexed_instance.invoke("call0", &[])?)?, 7);
+    assert_eq!(only_i32(indexed_instance.invoke("isnull", &[])?)?, 1);
+
+    let declarative = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(6, &[1, 0x70, 0x00, 0xD2, 0x00, 0x0b])?,
+        exports(&[("call", 0, 1)])?,
+        section(9, &[1, 0x07, 0x70, 1, 0x23, 0x00, 0x0b])?,
+        code(&[seven, call0])?,
+    ]);
+    let mut declarative_instance = instantiate(&declarative)?;
+    expect_trap(
+        declarative_instance.invoke("call", &[]),
+        Trap::UninitializedElement,
+    )?;
+    let init_declarative = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(6, &[1, 0x70, 0x00, 0xD0, 0x70, 0x0b])?,
+        section(9, &[1, 0x07, 0x70, 1, 0x23, 0x00, 0x0b])?,
+        code(&[&[
+            0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
+        ]])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&init_declarative),
+        Err(Error::Invalid {
+            detail: "passive element"
+        })
+    ));
+
+    let mutable = module_bytes(&[
+        section(6, &[1, 0x70, 0x01, 0xD0, 0x70, 0x0B])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0x23, 0x00, 0x0b])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mutable),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let numeric = module_bytes(&[
+        section(6, &[1, 0x7f, 0x00, 0x41, 0x00, 0x0b])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0x23, 0x00, 0x0b])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&numeric),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let nonnull = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0B])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0x23, 0x00, 0x0b])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&nonnull),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let missing = module_bytes(&[section(9, &[1, 0x05, 0x70, 1, 0x23, 0x00, 0x0b])?]);
+    assert!(matches!(
+        Module::parse(&missing),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+    let funcref_offset = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        section(6, &[1, 0x70, 0x00, 0xD2, 0x00, 0x0b])?,
+        section(9, &[1, 0x04, 0x23, 0x00, 0x0b, 1, 0xD2, 0x00, 0x0b])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&funcref_offset),
+        Err(Error::Invalid {
+            detail: "constant global"
+        })
+    ));
+
+    let imported = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        section(2, &[0x01, 0x01, b'e', 0x01, b'g', 0x03, 0x70, 0x00])?,
+        func_section(&[0, 0, 0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
+        exports(&[("call", 0, 1), ("isnull", 0, 2)])?,
+        section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0x23, 0x00, 0x0b])?,
+        code(&[seven, call0, isnull0])?,
+    ]);
+    let module = Module::parse(&imported)?;
+    let mut live =
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::FuncRef(Some(0)))])?;
+    assert_eq!(only_i32(live.invoke("call", &[])?)?, 7);
+    let mut empty =
+        Instance::instantiate(&module, vec![ImportValue::Global(Value::FuncRef(None))])?;
+    assert_eq!(only_i32(empty.invoke("isnull", &[])?)?, 1);
+    expect_trap(empty.invoke("call", &[]), Trap::UninitializedElement)?;
+    Ok(())
+}
+
+#[test]
 fn elem_drop_empties_the_segment() -> Result<(), Error> {
     let seven: &[u8] = &[0x00, 0x41, 0x07, 0x0b];
     let size: &[u8] = &[0x00, 0xFC, 0x10, 0x00, 0x0b];

@@ -503,6 +503,14 @@ impl<'gc> Val<'gc> {
         }
     }
 
+    /// Both values are the same heap object.
+    pub(crate) fn same_object(self, other: Self) -> bool {
+        match (self.cell, other.cell) {
+            (Some(left), Some(right)) => left.compressed().raw() == right.compressed().raw(),
+            _ => false,
+        }
+    }
+
     fn bits(bits: u64) -> Self {
         Self { bits, cell: None }
     }

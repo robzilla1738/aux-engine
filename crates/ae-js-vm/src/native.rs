@@ -81,6 +81,8 @@ pub(crate) const N_ARR_FIND_INDEX: u32 = 126;
 pub(crate) const N_ARR_SOME: u32 = 127;
 pub(crate) const N_ARR_EVERY: u32 = 128;
 pub(crate) const N_ARR_AT: u32 = 129;
+pub(crate) const N_ARR_FLAT: u32 = 130;
+pub(crate) const N_ARR_FLAT_MAP: u32 = 131;
 pub(crate) const N_ITER_NEXT: u32 = 59;
 pub(crate) const N_STR_CHAR_AT: u32 = 60;
 pub(crate) const N_STR_CHAR_CODE_AT: u32 = 61;
@@ -457,6 +459,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             Method {
                 name: "at",
                 id: N_ARR_AT,
+                length: 1,
+            },
+            Method {
+                name: "flat",
+                id: N_ARR_FLAT,
+                length: 0,
+            },
+            Method {
+                name: "flatMap",
+                id: N_ARR_FLAT_MAP,
                 length: 1,
             },
         ],
@@ -1208,6 +1220,8 @@ pub(crate) fn call<'gc>(
         N_ARR_SOME => array_scan(vm, this, arg(0), arg(1), ArrayScan::Some),
         N_ARR_EVERY => array_scan(vm, this, arg(0), arg(1), ArrayScan::Every),
         N_ARR_AT => array_at(vm, this, arg(0)),
+        N_ARR_FLAT => array_flat(vm, this, arg(0)),
+        N_ARR_FLAT_MAP => array_flat_map(vm, this, arg(0), arg(1)),
         N_ARR_IS_ARRAY => Ok(Val::bool(vm.is_array(arg(0))?)),
         N_ARR_ITER => make_iterator(vm, this),
         N_ITER_NEXT => iter_next(vm, this),
@@ -2021,6 +2035,139 @@ fn array_scan<'gc>(
         ArrayScan::Some => Val::bool(false),
         ArrayScan::Every => Val::bool(true),
     })
+}
+
+/// `Array.prototype.flat` (ECMA-262 §23.1.3.13). An omitted depth is 1.
+///
+/// A negative depth flattens nothing. Holes are skipped, so the result is dense.
+fn array_flat<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    depth: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let depth = if vm.is_undefined(depth) {
+        1.0
+    } else {
+        let number = vm.to_integer(depth)?;
+        if number < 0.0 { 0.0 } else { number }
+    };
+    let out = vm.new_array()?;
+    flatten_into(vm, out, this, len, depth, None, Val::undef())?;
+    Ok(out)
+}
+
+/// `Array.prototype.flatMap` (ECMA-262 §23.1.3.14). The mapper runs first, then one level of flattening.
+fn array_flat_map<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    mapper: Val<'gc>,
+    this_arg: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    if !vm.is_callable(mapper)? {
+        return Err(vm.type_error("Array.prototype.flatMap callback is not a function"));
+    }
+    let out = vm.new_array()?;
+    flatten_into(vm, out, this, len, 1.0, Some(mapper), this_arg)?;
+    Ok(out)
+}
+
+/// Spec: ECMA-262 §23.1.3.13.1 `FlattenIntoArray`.
+///
+/// The mapper applies only to the first source. A cyclic array at a depth that
+/// would recurse forever is a `RangeError`, which is the call-stack limit of
+/// the recursive algorithm. Nested lists use a heap stack, so a deep acyclic
+/// list is not limited by the native stack.
+fn flatten_into<'gc>(
+    vm: &mut Interp<'gc>,
+    out: Val<'gc>,
+    source: Val<'gc>,
+    len: u32,
+    depth: f64,
+    mapper: Option<Val<'gc>>,
+    this_arg: Val<'gc>,
+) -> Result<(), Fail<'gc>> {
+    struct Frame<'gc> {
+        source: Val<'gc>,
+        len: u32,
+        index: u32,
+        depth: f64,
+        map: bool,
+    }
+    let mut stack = Vec::new();
+    stack
+        .try_reserve(1)
+        .map_err(|_| vm.type_error("Invalid array length"))?;
+    stack.push(Frame {
+        source,
+        len,
+        index: 0,
+        depth,
+        map: mapper.is_some(),
+    });
+    let mut target = 0u32;
+    while !stack.is_empty() {
+        let finished = stack.last().is_some_and(|top| top.index >= top.len);
+        if finished {
+            stack.pop();
+            continue;
+        }
+        let (index, source, depth, map) = match stack.last_mut() {
+            Some(top) => {
+                let read = (top.index, top.source, top.depth, top.map);
+                top.index += 1;
+                read
+            }
+            None => break,
+        };
+        if !vm.has_index(source, index)? {
+            continue;
+        }
+        let mut element = vm.get_index(source, index)?;
+        if map {
+            let Some(mapper) = mapper else {
+                return Err(vm.type_error("Array.prototype.flatMap callback is not a function"));
+            };
+            element = vm.call_value(
+                mapper,
+                this_arg,
+                &[element, Val::number(f64::from(index)), source],
+                CallMode::Call,
+            )?;
+        }
+        if depth > 0.0 && vm.is_array(element)? {
+            // A finite depth reaches 0. Only +∞ on a cycle recurses forever.
+            if depth.is_infinite() && stack.iter().any(|frame| frame.source.same_object(element)) {
+                return Err(vm.range_error("Maximum call stack size exceeded"));
+            }
+            let child_len = value::to_uint32(vm.length_of(element)?);
+            let child_depth = if depth.is_infinite() {
+                depth
+            } else {
+                depth - 1.0
+            };
+            stack
+                .try_reserve(1)
+                .map_err(|_| vm.type_error("Invalid array length"))?;
+            stack.push(Frame {
+                source: element,
+                len: child_len,
+                index: 0,
+                depth: child_depth,
+                map: false,
+            });
+            continue;
+        }
+        let Some(next) = target.checked_add(1) else {
+            return Err(vm.type_error("Invalid array length"));
+        };
+        vm.set_index(out, target, element)?;
+        target = next;
+    }
+    vm.set_length(out, f64::from(target))
 }
 
 /// `Array.prototype.at` (ECMA-262 §23.1.3.1). A negative index counts from the end.

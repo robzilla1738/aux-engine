@@ -22,9 +22,9 @@ use crate::inline::{self, InlineBody, InlineItem, LineContext};
 use crate::token::BreakToken;
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
-    BreakMode, ContainerKind, Display, Edges, Inherited, Position, Role, SpecifiedPx, UsedStyle,
-    anonymous_style, blockify, establishes_bfc, is_atomic_inline, is_block_level,
-    is_table_internal, margin_px, padding_px, resolve, resolve_specified,
+    BreakMode, ContainerKind, Display, Edges, Inherited, Position, Role, Specified, SpecifiedPx,
+    UsedStyle, anonymous_style, blockify, establishes_bfc, is_atomic_inline, is_block_level,
+    is_table_internal, margin_px, padding_px, resolve, resolve_length, resolve_specified,
 };
 
 pub(crate) struct BlockContext<'a> {
@@ -1340,7 +1340,8 @@ fn layout_absolute(
 ) -> Result<LaidBox, LayoutError> {
     let used = resolve(element.style, inherited)?;
     let intrinsic = absolute_inline_content(element, &used, ctx.fonts, inherited)?;
-    let solved = solve_absolute(&used, *cb, static_pos, intrinsic)?;
+    let block_intrinsic = absolute_block_content(element, &used, ctx.fonts, inherited)?;
+    let solved = solve_absolute(&used, *cb, static_pos, intrinsic, block_intrinsic)?;
     let constraint = ConstraintSpace {
         available_inline: cb.width,
         available_block: Some(cb.height),
@@ -1398,6 +1399,252 @@ fn absolute_inline_content(
         }
     }
     Ok((min_content, max_content))
+}
+
+/// Max-content block size of an absolute's content, when this engine has one.
+///
+/// Spec: CSS 2.2 §10.6.4. Only a box that blockifies to a plain block
+/// container has a block intrinsic here. A flex, grid, or table absolute
+/// returns `None`, and the solver keeps its auto block size unsupported
+/// instead of sizing it at `0`. This box's border and padding stay in the
+/// absolute solver's `extra` and are not added here.
+fn absolute_block_content(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<Option<f64>, LayoutError> {
+    // Out-of-flow boxes blockify as a float does (CSS 2.2 §9.7).
+    match blockify(used.display, Role::Float) {
+        Display::Block | Display::FlowRoot => block_content_height(element, used, fonts, inherited),
+        Display::None
+        | Display::Inline
+        | Display::InlineBlock
+        | Display::Flex
+        | Display::InlineFlex
+        | Display::Grid
+        | Display::InlineGrid
+        | Display::Table
+        | Display::InlineTable
+        | Display::TableRow
+        | Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup
+        | Display::TableCell
+        | Display::TableCaption
+        | Display::TableColumn
+        | Display::TableColumnGroup => Ok(None),
+    }
+}
+
+/// Content block size of a plain block container.
+///
+/// Spec: CSS 2.2 §10.6.3 and §10.6.4. In-flow block children stack, and a
+/// run of inline content contributes one max-content line. `display: none`
+/// and out-of-flow children are skipped. A child kind with no block
+/// intrinsic (flex, grid, table, atomic inline, or a float), a cleared
+/// child, a percentage that needs a basis, or a nonzero child block margin
+/// (margin collapsing is not part of this intrinsic) returns `None`.
+fn block_content_height(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<Option<f64>, LayoutError> {
+    let child_inherited = inherited.child(used);
+    let mut total = 0.0_f64;
+    let mut run: Option<f64> = None;
+    for child in &element.children {
+        match child {
+            Node::Text(text) => {
+                if !text.trim().is_empty() {
+                    run = Some(run.unwrap_or(0.0).max(line_box_height(used, fonts)));
+                }
+            }
+            Node::Element(nested) => {
+                let nested_used = resolve(nested.style, &child_inherited)?;
+                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
+                    continue;
+                }
+                if nested_used.float_side.is_some() || nested_used.clear != Clear::None {
+                    return Ok(None);
+                }
+                if is_block_level(nested_used.display) {
+                    if let Some(height) = run.take() {
+                        total += height;
+                    }
+                    if !matches!(nested_used.display, Display::Block | Display::FlowRoot) {
+                        return Ok(None);
+                    }
+                    let Some(height) =
+                        block_child_height(nested, &nested_used, fonts, &child_inherited)?
+                    else {
+                        return Ok(None);
+                    };
+                    total += height;
+                } else if is_atomic_inline(nested_used.display) {
+                    return Ok(None);
+                } else {
+                    match inline_line_height(nested, &nested_used, fonts, &child_inherited)? {
+                        InlineLine::Unsupported => return Ok(None),
+                        InlineLine::Empty => {}
+                        InlineLine::Height(height) => {
+                            run = Some(run.unwrap_or(0.0).max(height));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(height) = run {
+        total += height;
+    }
+    Ok(Some(total))
+}
+
+/// Border-box block size of one in-flow block child in the block intrinsic.
+///
+/// Spec: CSS 2.2 §10.6.3. A definite height stands; an auto or
+/// percentage height (indefinite here) recurses into the content.
+/// `min-height` and `max-height` constrain max first, then min, as in
+/// §10.7. A nonzero block margin or a percentage padding returns `None`.
+fn block_child_height(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<Option<f64>, LayoutError> {
+    for margin in [&used.margin.top, &used.margin.bottom] {
+        match definite_intrinsic(margin, used) {
+            IntrinsicPx::MissingBasis => return Ok(None),
+            IntrinsicPx::Px(px) if px.abs() > EPS => return Ok(None),
+            IntrinsicPx::Auto | IntrinsicPx::Px(_) => {}
+        }
+    }
+    let font = used.font_size;
+    let root = used.root_font_size;
+    let Some(top) = resolve_length(&used.padding.top, font, root, None) else {
+        return Ok(None);
+    };
+    let Some(bottom) = resolve_length(&used.padding.bottom, font, root, None) else {
+        return Ok(None);
+    };
+    let extra = used.border.vertical() + top.max(0.0) + bottom.max(0.0);
+    let specified = resolve_specified(&used.height, font, root, None);
+    let mut content = if let Some(content) = content_width_spec(specified, used.box_sizing, extra) {
+        content
+    } else {
+        let Some(content) = block_content_height(element, used, fonts, inherited)? else {
+            return Ok(None);
+        };
+        content
+    };
+    let max = resolve_specified(&used.max_height, font, root, None);
+    if let Some(limit) = content_width_spec(max, used.box_sizing, extra) {
+        content = content.min(limit);
+    }
+    let min = resolve_specified(&used.min_height, font, root, None);
+    if let Some(limit) = content_width_spec(min, used.box_sizing, extra) {
+        content = content.max(limit);
+    }
+    Ok(Some(content + extra))
+}
+
+/// Inline text outcome for the block intrinsic.
+enum InlineLine {
+    /// A subtree with no block intrinsic (a block-level, atomic-inline,
+    /// cleared, or floated descendant).
+    Unsupported,
+    /// An inline subtree with no text, which opens no line.
+    Empty,
+    /// One line at this height.
+    Height(f64),
+}
+
+/// Line height of one inline element's text, for the block intrinsic.
+fn inline_line_height(
+    element: &ElementNode<'_>,
+    used: &UsedStyle,
+    fonts: &FontSet,
+    inherited: &Inherited,
+) -> Result<InlineLine, LayoutError> {
+    let child_inherited = inherited.child(used);
+    let mut height: Option<f64> = None;
+    for child in &element.children {
+        match child {
+            Node::Text(text) => {
+                if !text.trim().is_empty() {
+                    height = Some(height.unwrap_or(0.0).max(line_box_height(used, fonts)));
+                }
+            }
+            Node::Element(nested) => {
+                let nested_used = resolve(nested.style, &child_inherited)?;
+                if nested_used.display == Display::None || nested_used.position.is_out_of_flow() {
+                    continue;
+                }
+                if nested_used.float_side.is_some()
+                    || nested_used.clear != Clear::None
+                    || is_block_level(nested_used.display)
+                    || is_atomic_inline(nested_used.display)
+                {
+                    return Ok(InlineLine::Unsupported);
+                }
+                match inline_line_height(nested, &nested_used, fonts, &child_inherited)? {
+                    InlineLine::Unsupported => return Ok(InlineLine::Unsupported),
+                    InlineLine::Empty => {}
+                    InlineLine::Height(line) => {
+                        height = Some(height.unwrap_or(0.0).max(line));
+                    }
+                }
+            }
+        }
+    }
+    Ok(match height {
+        Some(height) => InlineLine::Height(height),
+        None => InlineLine::Empty,
+    })
+}
+
+/// The strut line-box height for `used`, as in `inline::strut`.
+///
+/// Spec: CSS 2.2 §10.8.1. A definite `line-height` stands; otherwise the
+/// face's ascent, descent, and line gap sum at the used font size.
+fn line_box_height(used: &UsedStyle, fonts: &FontSet) -> f64 {
+    if let Some(height) = used.line_height {
+        return height.max(0.0);
+    }
+    let index = fonts.match_family(&used.font).unwrap_or(0);
+    let Some(face) = fonts.get(index) else {
+        return used.font_size;
+    };
+    let (ascent, descent, gap) = face.line_box();
+    let ascent = face.scale_px(ascent, used.font_size);
+    let descent = face.scale_px(descent.abs(), used.font_size);
+    let gap = face.scale_px(gap, used.font_size);
+    (ascent + descent + gap).max(0.0)
+}
+
+/// A specified length outcome with no percentage basis, for the intrinsic.
+enum IntrinsicPx {
+    /// A percentage that needs a basis.
+    MissingBasis,
+    /// `auto` or `none`.
+    Auto,
+    /// A definite length in pixels.
+    Px(f64),
+}
+
+/// A specified length with no percentage basis, for the block intrinsic.
+fn definite_intrinsic(spec: &Specified, used: &UsedStyle) -> IntrinsicPx {
+    match spec {
+        Specified::Auto | Specified::None => IntrinsicPx::Auto,
+        Specified::Length(length) => {
+            match resolve_length(length, used.font_size, used.root_font_size, None) {
+                Some(px) => IntrinsicPx::Px(px),
+                None => IntrinsicPx::MissingBasis,
+            }
+        }
+    }
 }
 
 fn fragment_kind(style: &UsedStyle, role: Role) -> FragmentKind {
@@ -1509,11 +1756,12 @@ fn border_box_height(
             specified
         };
     }
-    let min_border = metrics.min_height + style.border.vertical() + metrics.padding.vertical();
-    height = height.max(min_border);
+    // Spec: CSS 2.2 §10.7. Max applies first, then min, so min wins over max.
     if let Some(max) = metrics.max_height {
         height = height.min(max + style.border.vertical() + metrics.padding.vertical());
     }
+    let min_border = metrics.min_height + style.border.vertical() + metrics.padding.vertical();
+    height = height.max(min_border);
     height
 }
 

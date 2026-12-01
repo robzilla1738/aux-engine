@@ -337,20 +337,25 @@ pub(crate) struct AbsStatic {
 ///
 /// `static_pos` fills an axis whose insets are both `auto` when that axis size
 /// is definite. An auto inline size shrink-to-fits from `inline_content`
-/// (CSS 2.2 §10.3.7). The block axis does not. A missing static position does
-/// not place at `0`. After the tentative size, a definite `min-*` / `max-*`
-/// constrains it (CSS 2.2 §10.4 and §10.7). `min` wins when it is greater
-/// than `max`.
+/// (CSS 2.2 §10.3.7), and an auto block size shrink-to-fits from
+/// `block_content` (CSS 2.2 §10.6.4). `block_content` is the max-content
+/// block size, or `None` for a box kind with no block intrinsic; that kind
+/// stays unsupported rather than sized at `0`. A missing static position
+/// does not place at `0`. After the tentative size, a definite `min-*` /
+/// `max-*` constrains it (CSS 2.2 §10.4 and §10.7). `min` wins when it is
+/// greater than `max`.
 ///
 /// # Errors
-/// Returns [`LayoutError::Unsupported`] for a missing static position, an auto
-/// block size that is not a stretch, an auto margin on a definite-size
-/// static-position axis, or a percentage size or limit that has no basis.
+/// Returns [`LayoutError::Unsupported`] for a missing static position, an
+/// auto block size with no block intrinsic that is not a stretch, an auto
+/// margin on a definite-size static-position axis, or a percentage size or
+/// limit that has no basis.
 pub(crate) fn solve_absolute(
     style: &UsedStyle,
     cb: AbsContaining,
     static_pos: Option<AbsStatic>,
     inline_content: (f64, f64),
+    block_content: Option<f64>,
 ) -> Result<AbsUsed, LayoutError> {
     let font = style.font_size;
     let root = style.root_font_size;
@@ -428,7 +433,9 @@ pub(crate) fn solve_absolute(
             margin_basis: width_basis,
             extra: extra_y,
             containing: cb.height,
-            shrink: None,
+            // Only a max-content block size exists, so the fit clamps it to
+            // the available block size: `min(max(0, available), max)`.
+            shrink: block_content.map(|max| (0.0, max)),
         },
     )?;
     Ok(AbsUsed {
@@ -466,9 +473,11 @@ struct AbsAxisSpec<'a> {
     margin_basis: Option<f64>,
     extra: f64,
     containing: f64,
-    /// Preferred minimum and maximum inline content widths.
+    /// Preferred minimum and maximum content sizes on this axis.
     ///
-    /// `None` on the block axis, which does not shrink-to-fit.
+    /// The inline axis carries its min-content and max-content widths. The
+    /// block axis carries `(0, max-content block size)`, or `None` when the
+    /// box kind has no block intrinsic.
     shrink: Option<(f64, f64)>,
 }
 
@@ -514,7 +523,7 @@ fn solve_abs_axis(style: &UsedStyle, spec: &AbsAxisSpec<'_>) -> Result<(f64, f64
         spec.shrink.is_some(),
     )?;
     if let Some(content) = spec.shrink {
-        shrink_auto_inline(
+        shrink_auto_axis(
             &mut start,
             &mut end,
             &mut size,
@@ -568,9 +577,10 @@ struct StaticInset {
 
 /// Uses a recorded static inset when both ends are `auto` and the size is definite.
 ///
-/// An auto inline size is left for shrink-to-fit. An auto block size stays
-/// unsupported. An auto margin on a definite-size static-position axis stays
-/// unsupported. Specified insets are left alone.
+/// An auto size with a shrink-to-fit intrinsic is left for shrink-to-fit.
+/// An auto block size with no block intrinsic stays unsupported. An auto
+/// margin on a definite-size static-position axis stays unsupported.
+/// Specified insets are left alone.
 fn fill_static_inset(
     start: &mut Option<f64>,
     end: &mut Option<f64>,
@@ -601,12 +611,13 @@ fn fill_static_inset(
     Ok(())
 }
 
-/// Shrink-to-fit for an auto inline size that is not the stretch case.
+/// Shrink-to-fit for an auto axis size that is not the stretch case.
 ///
-/// Spec: CSS 2.2 §10.3.7. Both definite insets stay a stretch. A definite size
-/// is left alone. Auto margins become `0`. Both insets `auto` use the static
-/// position when it was recorded; a missing static position is not `0`.
-fn shrink_auto_inline(
+/// Spec: CSS 2.2 §10.3.7 on the inline axis and §10.6.4 on the block axis.
+/// Both definite insets stay a stretch. A definite size is left alone. Auto
+/// margins become `0`. Both insets `auto` use the static position when it
+/// was recorded; a missing static position is not `0`.
+fn shrink_auto_axis(
     start: &mut Option<f64>,
     end: &mut Option<f64>,
     size: &mut Option<f64>,
@@ -642,7 +653,7 @@ fn shrink_auto_inline(
     *size = Some(fit_shrink(content.0, content.1, available));
 }
 
-/// Content width: `min(max(min-content, available), max(max-content, min-content))`.
+/// Content size: `min(max(min-content, available), max(max-content, min-content))`.
 fn fit_shrink(min_content: f64, max_content: f64, available: f64) -> f64 {
     min_content
         .max(available)

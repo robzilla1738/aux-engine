@@ -36,6 +36,15 @@ pub(crate) const KIND_ARGUMENTS: u8 = 10;
 pub(crate) const KIND_ITER: u8 = 11;
 /// Boxed BigInt.
 pub(crate) const KIND_BIGINT: u8 = 12;
+/// Map exotic object (ECMA-262 §24.1).
+pub(crate) const KIND_MAP: u8 = 13;
+
+/// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
+pub(crate) const ITER_MAP_KEY: u32 = 1;
+/// `Map.prototype.values` iterator.
+pub(crate) const ITER_MAP_VALUE: u32 = 2;
+/// `Map.prototype.entries` iterator.
+pub(crate) const ITER_MAP_ENTRY: u32 = 3;
 
 /// `var`
 pub(crate) const BIND_VAR: u8 = 0;
@@ -126,6 +135,17 @@ impl Prop {
     }
 }
 
+/// One `[[MapData]]` record (ECMA-262 §24.1.1.1). An empty record keeps its index.
+#[derive(Debug)]
+pub(crate) struct MapEntry {
+    /// Key. `undefined` when [`Self::empty`].
+    pub key: Slot,
+    /// Value. `undefined` when [`Self::empty`].
+    pub value: Slot,
+    /// Spec empty slot. Iteration skips it; the index stays put.
+    pub empty: bool,
+}
+
 /// Environment binding.
 #[derive(Debug)]
 pub(crate) struct Binding {
@@ -164,7 +184,7 @@ pub(crate) struct JsCell {
     pub native_id: u32,
     /// Bytecode function index.
     pub func_id: u32,
-    /// Index of the realm value for a boxed BigInt.
+    /// Boxed BigInt index, or a [`KIND_ITER`] cursor kind (`0`, [`ITER_MAP_KEY`]).
     pub primitive_id: u32,
     /// Iterator cursor.
     pub iter_index: u32,
@@ -204,6 +224,8 @@ pub(crate) struct JsCell {
     pub captured_target_imm: u64,
     /// Arrow-captured `new.target` object.
     pub captured_target: GcField<JsCell>,
+    /// `[[MapData]]` in insertion order. Empty on every other kind.
+    pub entries: Vec<MapEntry>,
 }
 
 impl JsCell {
@@ -247,6 +269,7 @@ impl JsCell {
             captured_this: GcField::null(),
             captured_target_imm: value::undef(),
             captured_target: GcField::null(),
+            entries: Vec::new(),
         }
     }
 }
@@ -261,7 +284,8 @@ fn update_slot(slot: &mut Slot, updater: &mut PointerUpdater<'_>) {
 
 // SAFETY: every GcField in JsCell is visited here and in update_pointers:
 // proto, each property value/getter/setter, each element slot, env, home, parent,
-// target, captured this, captured new.target, and each binding slot.
+// target, captured this, captured new.target, each binding slot, and each map
+// entry key and value.
 // String, Vec, and BTreeMap payloads own their bytes; they are not compressed pointers.
 #[allow(unsafe_code)]
 unsafe impl Trace for JsCell {
@@ -284,6 +308,10 @@ unsafe impl Trace for JsCell {
         }
         tracer.mark_field(&self.captured_this);
         tracer.mark_field(&self.captured_target);
+        for entry in &self.entries {
+            mark_slot(&entry.key, tracer);
+            mark_slot(&entry.value, tracer);
+        }
     }
 
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
@@ -305,6 +333,10 @@ unsafe impl Trace for JsCell {
         }
         updater.update_field(&mut self.captured_this);
         updater.update_field(&mut self.captured_target);
+        for entry in &mut self.entries {
+            update_slot(&mut entry.key, updater);
+            update_slot(&mut entry.value, updater);
+        }
     }
 }
 
@@ -369,6 +401,12 @@ impl SnapshotCodec for JsCell {
         push_u32(&mut out, self.captured_this.raw().raw());
         push_u64(&mut out, self.captured_target_imm);
         push_u32(&mut out, self.captured_target.raw().raw());
+        push_u32(&mut out, u32_len(self.entries.len())?);
+        for entry in &self.entries {
+            encode_slot(&mut out, &entry.key);
+            encode_slot(&mut out, &entry.value);
+            out.push(u8::from(entry.empty));
+        }
         Ok(out)
     }
 
@@ -464,6 +502,20 @@ impl SnapshotCodec for JsCell {
         cell.captured_this = edges.field(CompressedPtr::from_raw(cur.u32()?));
         cell.captured_target_imm = cur.u64()?;
         cell.captured_target = edges.field(CompressedPtr::from_raw(cur.u32()?));
+        // Map records are a tail. A snapshot that ends here has none.
+        if cur.i < cur.bytes.len() {
+            let count = cur.u32()?;
+            for _ in 0..count {
+                cell.entries.push(MapEntry {
+                    key: decode_slot(&mut cur, edges)?,
+                    value: decode_slot(&mut cur, edges)?,
+                    empty: cur.u8()? == 1,
+                });
+            }
+        }
+        if cur.i != cur.bytes.len() {
+            return Err(truncated());
+        }
         Ok(cell)
     }
 }
@@ -538,6 +590,20 @@ fn push_str(out: &mut Vec<u8>, text: &str) {
     if let Some(slice) = bytes.get(..end) {
         out.extend_from_slice(slice);
     }
+}
+
+fn encode_slot(out: &mut Vec<u8>, slot: &Slot) {
+    push_u64(out, slot.imm);
+    push_u32(out, slot.edge.raw().raw());
+}
+
+fn decode_slot(cur: &mut Cursor<'_>, edges: &SnapshotEdgeBuilder) -> Result<Slot, SnapshotError> {
+    let imm = cur.u64()?;
+    let raw = cur.u32()?;
+    Ok(Slot {
+        imm,
+        edge: edges.field(CompressedPtr::from_raw(raw)),
+    })
 }
 
 fn encode_key(out: &mut Vec<u8>, key: &Key) {

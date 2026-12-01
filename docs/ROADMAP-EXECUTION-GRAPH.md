@@ -266,7 +266,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, high confidence.
 
 ### N09 — M2 WebIDL Codegen, WHATWG Event Loop & Dual-Region SoA DOM
-- **State**: `active` (Wave 3 on `lane/n09-dom`, based on `c7439bf`)
+- **State**: `verified` (checkpoint merged from `lane/n09-dom` @ `ad4b245`. WebIDL descriptors, SoA DOM, shadow attach, custom elements, capture/bubble, mutation records, and the microtask checkpoint are in. WPT was not run. Popover, dialog, rendering updates, and HTML insertion steps are still absent.)
 - **Requirements covered**: §8 (WHATWG Event Loop, microtasks, rendering loop, `WindowProxy`), §9 (`ae-webidl` bindings + DOMJIT descriptors, `ae-dom` SoA `NodeSlot` tables, Shadow DOM, Custom Elements, Events, MutationObserver, Popover, `<dialog>`, `document.all`)
 - **Implementation prerequisites**: `N01` (`ae-specgen`), `N03` (`ae-html`), `N07` (`ae-gc`), `N08` (`ae-js-vm`)
 - **Scope**: `crates/ae-webidl`, `crates/ae-runtime`, `crates/ae-dom`.

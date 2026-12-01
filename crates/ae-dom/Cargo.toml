@@ -1,0 +1,16 @@
+[package]
+name = "ae-dom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ae-base = { workspace = true }
+ae-gc = { workspace = true }
+ae-html = { workspace = true }
+ae-webidl = { workspace = true }
+
+[lints]
+workspace = true

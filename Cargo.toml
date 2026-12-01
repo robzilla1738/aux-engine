@@ -23,6 +23,9 @@ members = [
     "crates/ae-paint",
     "crates/ae-testing",
     "crates/ae-html",
+    "crates/ae-webidl",
+    "crates/ae-dom",
+    "crates/ae-runtime",
     "crates/ae-xml",
     "crates/ae-xslt",
     "crates/ae-js-syntax",
@@ -63,6 +66,9 @@ ae-raster = { path = "crates/ae-raster" }
 ae-paint = { path = "crates/ae-paint" }
 ae-testing = { path = "crates/ae-testing" }
 ae-html = { path = "crates/ae-html" }
+ae-webidl = { path = "crates/ae-webidl" }
+ae-dom = { path = "crates/ae-dom" }
+ae-runtime = { path = "crates/ae-runtime" }
 ae-xml = { path = "crates/ae-xml" }
 ae-xslt = { path = "crates/ae-xslt" }
 ae-js-syntax = { path = "crates/ae-js-syntax" }

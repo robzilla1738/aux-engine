@@ -1,0 +1,62 @@
+#![forbid(unsafe_code)]
+
+//! Structure-of-arrays DOM for Aux Engine.
+//!
+//! Spec: WHATWG DOM §2.9 (dispatch), §4.2 (tree mutation), §4.3 (mutation observers),
+//! §4.8 (shadow trees); WHATWG HTML custom elements and the HTML event loop's reaction
+//! queue are represented as data on the document. `WebIDL` column offsets come from
+//! [`core_member_offset`]. Each node has one `GC` cell ([`ae_gc::DomNodeCell`]) rooted
+//! for the life of the [`Document`].
+//!
+//! Not implemented, and not stubbed: popover, dialog, `document.all`, slot distribution,
+//! declarative shadow adoption, focus delegation, ranges, node iterators, namespaced
+//! attributes, `AbortSignal` listeners, `characterData` records, trusted-event legacy
+//! aliases, and running a custom element constructor as JavaScript `this`.
+
+mod custom;
+mod document;
+mod error;
+mod event;
+mod name;
+mod observe;
+mod types;
+
+pub use document::Document;
+pub use error::DomError;
+pub use types::{
+    CustomElementDefinition, CustomElementState, DispatchOutcome, DispatchRecord, EventInit,
+    EventPhase, ListenerEffect, ListenerOptions, MutationKind, MutationRecord, ObserveOptions,
+    ObserverId, Reaction, ShadowOptions,
+};
+
+pub use ae_html::{Namespace, ShadowRootMode, SlotAssignmentMode};
+
+use std::sync::OnceLock;
+
+/// `DOMJIT` column offset of one pinned core DOM member.
+///
+/// The offset is [`ae_webidl::SoaField::offset`] when the member has a `SoA` column.
+/// Members without `[DOMJIT]`, and pure getters with no column, return `None`.
+///
+/// # Errors
+/// Returns [`DomError::Bindings`] when the pinned snapshot cannot be lowered.
+pub fn core_member_offset(interface: &str, member: &str) -> Result<Option<u16>, DomError> {
+    let bindings = pinned_bindings()?;
+    let Some(found) = bindings.member(interface, member) else {
+        return Ok(None);
+    };
+    Ok(found.domjit.as_ref().and_then(|domjit| domjit.field_offset))
+}
+
+fn pinned_bindings() -> Result<&'static ae_webidl::Bindings, DomError> {
+    static PINNED: OnceLock<Result<ae_webidl::Bindings, String>> = OnceLock::new();
+    let cached =
+        PINNED.get_or_init(|| ae_webidl::core_dom_bindings().map_err(|error| error.to_string()));
+    match cached {
+        Ok(bindings) => Ok(bindings),
+        Err(message) => Err(DomError::Bindings(message.clone())),
+    }
+}
+
+#[cfg(test)]
+mod tests;

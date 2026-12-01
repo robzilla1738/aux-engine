@@ -4,7 +4,8 @@
 //! `unreachable`, the operand stack is polymorphic down to the current
 //! block height. A branch to a loop carries the loop parameters; a branch
 //! to a block, if, or function carries the results. f32 and f64 are numeric
-//! types. References, vectors, conversions, and reinterpret are unsupported.
+//! types. Non-trapping conversions and reinterpret are checked here.
+//! Truncating float-to-int conversions, references, and vectors are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -431,6 +432,20 @@ impl Checker<'_> {
             0xA7 => self.cvt(Cvt::WrapI64),
             0xAC => self.cvt(Cvt::ExtendI32S),
             0xAD => self.cvt(Cvt::ExtendI32U),
+            0xB2 => self.cvt(Cvt::F32ConvertI32S),
+            0xB3 => self.cvt(Cvt::F32ConvertI32U),
+            0xB4 => self.cvt(Cvt::F32ConvertI64S),
+            0xB5 => self.cvt(Cvt::F32ConvertI64U),
+            0xB6 => self.cvt(Cvt::F32DemoteF64),
+            0xB7 => self.cvt(Cvt::F64ConvertI32S),
+            0xB8 => self.cvt(Cvt::F64ConvertI32U),
+            0xB9 => self.cvt(Cvt::F64ConvertI64S),
+            0xBA => self.cvt(Cvt::F64ConvertI64U),
+            0xBB => self.cvt(Cvt::F64PromoteF32),
+            0xBC => self.cvt(Cvt::I32ReinterpretF32),
+            0xBD => self.cvt(Cvt::I64ReinterpretF64),
+            0xBE => self.cvt(Cvt::F32ReinterpretI32),
+            0xBF => self.cvt(Cvt::F64ReinterpretI64),
             0xC0 => self.cvt(Cvt::I32Extend8S),
             0xC1 => self.cvt(Cvt::I32Extend16S),
             0xC2 => self.cvt(Cvt::I64Extend8S),
@@ -880,6 +895,18 @@ impl Checker<'_> {
             Cvt::I64Extend8S | Cvt::I64Extend16S | Cvt::I64Extend32S => {
                 (ValType::I64, ValType::I64)
             }
+            Cvt::F32ConvertI32S | Cvt::F32ConvertI32U | Cvt::F32ReinterpretI32 => {
+                (ValType::I32, ValType::F32)
+            }
+            Cvt::F32ConvertI64S | Cvt::F32ConvertI64U => (ValType::I64, ValType::F32),
+            Cvt::F32DemoteF64 => (ValType::F64, ValType::F32),
+            Cvt::F64ConvertI32S | Cvt::F64ConvertI32U => (ValType::I32, ValType::F64),
+            Cvt::F64ConvertI64S | Cvt::F64ConvertI64U | Cvt::F64ReinterpretI64 => {
+                (ValType::I64, ValType::F64)
+            }
+            Cvt::F64PromoteF32 => (ValType::F32, ValType::F64),
+            Cvt::I32ReinterpretF32 => (ValType::F32, ValType::I32),
+            Cvt::I64ReinterpretF64 => (ValType::F64, ValType::I64),
         };
         self.pop_expect(from)?;
         self.push_val(to)?;
@@ -1023,7 +1050,7 @@ fn unsupported_opcode(opcode: u8) -> bool {
             | 0x25
             | 0x26
             | 0xA8..=0xAB
-            | 0xAE..=0xBF
+            | 0xAE..=0xB1
             | 0xD0..=0xD6
             | 0xFB
             | 0xFC

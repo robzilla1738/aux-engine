@@ -7,7 +7,9 @@
 //! trap. `sqrt` of a negative number is a NaN and does not trap. Addresses
 //! wrap modulo 2^32 and then the access must fall inside the memory. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
-//! canonicalize NaN.
+//! canonicalize NaN. Non-trapping conversions and reinterpret are implemented.
+//! Reinterpret copies bits and does not canonicalize a NaN. Truncating
+//! float-to-int conversions are not implemented.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -1312,6 +1314,16 @@ fn cmp_u64(op: Cmp, left: u64, right: u64) -> bool {
     }
 }
 
+/// Spec: WebAssembly 3.0 §4.3 (`convert`, `demote`, `promote`, `reinterpret`).
+/// Integer-to-float conversion is a Rust `as` cast (IEEE roundTiesToEven) and
+/// does not trap. Unsigned conversions read the bits as `u32` or `u64`.
+/// Reinterpret copies IEEE-754 bits with `from_bits` and `to_bits` and does
+/// not canonicalize a NaN. Truncating float-to-int conversions stay unsupported.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation
+)]
 fn convert(op: Cvt, value: Value) -> Result<Value, Error> {
     match op {
         Cvt::WrapI64 => {
@@ -1351,6 +1363,36 @@ fn convert(op: Cvt, value: Value) -> Result<Value, Error> {
             let low = u32::try_from(bits & 0xFFFF_FFFF).map_err(|_| Error::broken("convert"))?;
             Ok(Value::I64(sign_i32_i64(low)))
         }
+        Cvt::F32ConvertI32S => {
+            let signed = i32::from_ne_bytes(i32_bits(value)?.to_ne_bytes());
+            Ok(Value::F32((signed as f32).to_bits()))
+        }
+        Cvt::F32ConvertI32U => Ok(Value::F32((i32_bits(value)? as f32).to_bits())),
+        Cvt::F32ConvertI64S => {
+            let signed = i64::from_ne_bytes(i64_bits(value)?.to_ne_bytes());
+            Ok(Value::F32((signed as f32).to_bits()))
+        }
+        Cvt::F32ConvertI64U => Ok(Value::F32((i64_bits(value)? as f32).to_bits())),
+        Cvt::F32DemoteF64 => Ok(Value::F32(
+            (f64::from_bits(f64_bits(value)?) as f32).to_bits(),
+        )),
+        Cvt::F64ConvertI32S => {
+            let signed = i32::from_ne_bytes(i32_bits(value)?.to_ne_bytes());
+            Ok(Value::F64((signed as f64).to_bits()))
+        }
+        Cvt::F64ConvertI32U => Ok(Value::F64((i32_bits(value)? as f64).to_bits())),
+        Cvt::F64ConvertI64S => {
+            let signed = i64::from_ne_bytes(i64_bits(value)?.to_ne_bytes());
+            Ok(Value::F64((signed as f64).to_bits()))
+        }
+        Cvt::F64ConvertI64U => Ok(Value::F64((i64_bits(value)? as f64).to_bits())),
+        Cvt::F64PromoteF32 => Ok(Value::F64(
+            (f32::from_bits(f32_bits(value)?) as f64).to_bits(),
+        )),
+        Cvt::I32ReinterpretF32 => Ok(Value::I32(f32::from_bits(f32_bits(value)?).to_bits())),
+        Cvt::I64ReinterpretF64 => Ok(Value::I64(f64::from_bits(f64_bits(value)?).to_bits())),
+        Cvt::F32ReinterpretI32 => Ok(Value::F32(f32::from_bits(i32_bits(value)?).to_bits())),
+        Cvt::F64ReinterpretI64 => Ok(Value::F64(f64::from_bits(i64_bits(value)?).to_bits())),
     }
 }
 
@@ -1365,5 +1407,19 @@ fn i64_bits(value: Value) -> Result<u64, Error> {
     match value {
         Value::I64(bits) => Ok(bits),
         Value::I32(_) | Value::F32(_) | Value::F64(_) => Err(Error::broken("convert")),
+    }
+}
+
+fn f32_bits(value: Value) -> Result<u32, Error> {
+    match value {
+        Value::F32(bits) => Ok(bits),
+        Value::I32(_) | Value::I64(_) | Value::F64(_) => Err(Error::broken("convert")),
+    }
+}
+
+fn f64_bits(value: Value) -> Result<u64, Error> {
+    match value {
+        Value::F64(bits) => Ok(bits),
+        Value::I32(_) | Value::I64(_) | Value::F32(_) => Err(Error::broken("convert")),
     }
 }

@@ -24,11 +24,13 @@
 //! `call_indirect` targets the one funcref table. `return_call` replaces the
 //! current frame: the callee's results must match this function, and the
 //! operand stack is unreachable afterward. `return_call_indirect` does the
-//! same through that table. `table.get` and `table.set` move a funcref in the
-//! one table. `ref.null` pushes null. `ref.func` pushes a function index.
-//! `ref.is_null` returns 1 for null. Externref, `call_ref`, `return_call_ref`,
-//! `table.grow`, a second table, a funcref function signature, and vectors
-//! stay unsupported.
+//! same through that table. `call_ref` and `return_call_ref` call the funcref
+//! on the stack. A null traps. A signature mismatch traps. `return_call_ref`
+//! replaces the current frame the same way, and instructions after it do not
+//! run. `table.get` and `table.set` move a funcref in the one table.
+//! `ref.null` pushes null. `ref.func` pushes a function index. `ref.is_null`
+//! returns 1 for null. Externref, `table.grow`, a second table, a funcref
+//! function signature, and vectors stay unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -346,6 +348,16 @@ impl Checker<'_> {
                 let type_index = reader.u32()?;
                 let table_index = reader.u32()?;
                 self.return_call_indirect(type_index, table_index)?;
+                Ok(false)
+            }
+            0x14 => {
+                let type_index = reader.u32()?;
+                self.call_ref(type_index)?;
+                Ok(false)
+            }
+            0x15 => {
+                let type_index = reader.u32()?;
+                self.return_call_ref(type_index)?;
                 Ok(false)
             }
             0x1A => {
@@ -839,6 +851,53 @@ impl Checker<'_> {
         self.same_func_results(&results)?;
         self.mark_unreachable()?;
         self.ops.push(Op::ReturnCallIndirect { type_index });
+        Ok(())
+    }
+
+    /// `call_ref`. Pops a nullable funcref, then the parameters, and pushes the results.
+    ///
+    /// There is no table index. A missing type is `"type index"`. A non-numeric
+    /// signature is `"non-integer function"`.
+    fn call_ref(&mut self, type_index: u32) -> Result<(), Error> {
+        let sig = func_type(self.types, type_index)?;
+        if sig
+            .params
+            .iter()
+            .chain(sig.results.iter())
+            .any(|ty| !ty.is_num())
+        {
+            return Err(Error::unsupported("non-integer function"));
+        }
+        let params = sig.params.clone();
+        let results = sig.results.clone();
+        self.pop_expect(nullable_funcref())?;
+        self.pop_types(&params)?;
+        self.push_types(&results)?;
+        self.ops.push(Op::CallRef { type_index });
+        Ok(())
+    }
+
+    /// `return_call_ref`. Pops a nullable funcref, then the parameters.
+    ///
+    /// The results must match this function. The stack is unreachable afterward,
+    /// so instructions after the tail call do not run. There is no table index.
+    fn return_call_ref(&mut self, type_index: u32) -> Result<(), Error> {
+        let sig = func_type(self.types, type_index)?;
+        if sig
+            .params
+            .iter()
+            .chain(sig.results.iter())
+            .any(|ty| !ty.is_num())
+        {
+            return Err(Error::unsupported("non-integer function"));
+        }
+        let params = sig.params.clone();
+        let results = sig.results.clone();
+        self.pop_expect(nullable_funcref())?;
+        self.pop_types(&params)?;
+        self.same_func_results(&results)?;
+        self.mark_unreachable()?;
+        self.ops.push(Op::ReturnCallRef { type_index });
         Ok(())
     }
 
@@ -1483,13 +1542,5 @@ fn mem_op(opcode: u8) -> Option<MemOp> {
 }
 
 fn unsupported_opcode(opcode: u8) -> bool {
-    matches!(
-        opcode,
-        0x08 | 0x0A
-            | 0x14..=0x15
-            | 0x1F
-            | 0xD3..=0xD6
-            | 0xFB
-            | 0xFD
-    )
+    matches!(opcode, 0x08 | 0x0A | 0x1F | 0xD3..=0xD6 | 0xFB | 0xFD)
 }

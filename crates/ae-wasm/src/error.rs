@@ -62,9 +62,9 @@ pub enum Trap {
     OutOfBoundsMemory,
     /// An index fell outside the funcref table or an element segment.
     OutOfBoundsTable,
-    /// A table slot does not hold a function.
+    /// An empty table slot, or a null funcref popped by `call_ref`.
     UninitializedElement,
-    /// The callee's type does not match the `call_indirect` type.
+    /// The callee's type does not match the `call_indirect` or `call_ref` type.
     IndirectCallTypeMismatch,
     /// A host import trapped or returned the wrong shape.
     HostSignature,

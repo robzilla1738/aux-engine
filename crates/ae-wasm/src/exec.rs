@@ -19,7 +19,10 @@
 //! `call_indirect` indexes one funcref table and traps when the slot is
 //! missing, empty, or a different numeric type. `return_call` and
 //! `return_call_indirect` replace the current frame. Instructions after the
-//! tail call do not run. `table.get` pushes the funcref in one slot. A null
+//! tail call do not run. `call_ref` and `return_call_ref` call the funcref on
+//! the stack. A null traps. A signature mismatch traps. Instructions after
+//! `return_call_ref` do not run. Neither instruction reads a table slot.
+//! `table.get` pushes the funcref in one slot. A null
 //! slot pushes null and does not trap. `table.set` writes a funcref into one
 //! slot. An index outside the table traps and does not write or grow the
 //! table. A negative `i32` index is out of bounds. `ref.null` pushes null.
@@ -350,6 +353,32 @@ impl Instance {
         }
     }
 
+    /// Pop the funcref, then its numeric arguments. Does not read the table.
+    fn resolve_call_ref(
+        &self,
+        stack: &mut Vec<Value>,
+        type_index: u32,
+    ) -> Result<(u32, Vec<Value>), Error> {
+        let func = pop_funcref(stack)?;
+        let expected = self.func_type_at(type_index)?;
+        let args = pop_args(stack, expected.params.len())?;
+        if args
+            .iter()
+            .zip(&expected.params)
+            .any(|(value, ty)| !fits(*value, *ty))
+        {
+            return Err(Error::broken("call"));
+        }
+        let Some(index) = func else {
+            return Err(Trap::UninitializedElement.into());
+        };
+        let actual = self.signature(to_index(index)?)?;
+        if actual.params != expected.params || actual.results != expected.results {
+            return Err(Trap::IndirectCallTypeMismatch.into());
+        }
+        Ok((index, args))
+    }
+
     fn table_func(&self, index: u32) -> Result<u32, Error> {
         let Ok(index) = usize::try_from(index) else {
             return Err(Trap::OutOfBoundsTable.into());
@@ -659,6 +688,14 @@ impl Instance {
                 if actual.params != expected.params || actual.results != expected.results {
                     return Err(Trap::IndirectCallTypeMismatch.into());
                 }
+                return Ok(Flow::ReturnCall(func, args));
+            }
+            Op::CallRef { type_index } => {
+                let (func, args) = self.resolve_call_ref(stack, type_index)?;
+                return Ok(Flow::Call(func, args));
+            }
+            Op::ReturnCallRef { type_index } => {
+                let (func, args) = self.resolve_call_ref(stack, type_index)?;
                 return Ok(Flow::ReturnCall(func, args));
             }
             Op::TableSize => {

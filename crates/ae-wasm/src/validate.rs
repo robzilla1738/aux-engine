@@ -51,11 +51,13 @@ pub(crate) struct Body {
     pub catches: Vec<Catch>,
 }
 
-/// One `catch` on a `try_table`. `label` is a depth from that block.
+/// One handler on a `try_table`. `label` is a depth from that block.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Catch {
-    pub tag: u32,
-    pub label: u32,
+pub(crate) enum Catch {
+    /// `catch`. The label receives this tag's parameters.
+    Tag { tag: u32, label: u32 },
+    /// `catch_all`. The label receives no values.
+    All { label: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -858,11 +860,11 @@ impl Checker<'_> {
         Ok(false)
     }
 
-    /// `try_table`. Opens a block, then reads its `catch` clauses.
+    /// `try_table`. Opens a block, then reads its handlers.
     ///
-    /// Label 0 is this block. A catch label's types must equal the tag's
-    /// parameters. `catch_ref` (`0x01`), `catch_all` (`0x02`), and
-    /// `catch_all_ref` (`0x03`) stay unsupported.
+    /// Label 0 is this block. A `catch` label's types must equal the tag's
+    /// parameters. A `catch_all` label's types must be empty. `catch_ref`
+    /// (`0x01`) and `catch_all_ref` (`0x03`) stay unsupported.
     fn try_table(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let (params, results) = self.block_type(reader)?;
         self.push_block(Kind::Try, params, results)?;
@@ -881,9 +883,16 @@ impl Checker<'_> {
                     if self.label_types(label)? != params {
                         return Err(Error::invalid("catch type"));
                     }
-                    self.catches.push(Catch { tag, label });
+                    self.catches.push(Catch::Tag { tag, label });
                 }
-                0x01..=0x03 => return Err(Error::unsupported("catch")),
+                0x02 => {
+                    let label = reader.u32()?;
+                    if !self.label_types(label)?.is_empty() {
+                        return Err(Error::invalid("catch type"));
+                    }
+                    self.catches.push(Catch::All { label });
+                }
+                0x01 | 0x03 => return Err(Error::unsupported("catch")),
                 _ => return Err(Error::malformed(offset, "catch")),
             }
         }

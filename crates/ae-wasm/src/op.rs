@@ -231,7 +231,7 @@ pub(crate) enum Op {
     /// `throw` of a tag index. Pops that tag's parameters.
     ///
     /// A `try_table` catch for this tag branches to its label with those
-    /// parameters. Otherwise this traps.
+    /// parameters. `catch_all` branches with no values. Otherwise this traps.
     Throw(u32),
     Nop,
     Block {
@@ -254,8 +254,8 @@ pub(crate) enum Op {
     /// `try_table`. A block plus `catch` clauses.
     ///
     /// `catch_start` and `catch_len` index [`crate::validate::Body::catches`].
-    /// Each label depth is measured from this block. `catch_ref` and
-    /// `catch_all` are not represented.
+    /// Each label depth is measured from this block. `catch_all` carries no
+    /// tag. `catch_ref` is not represented.
     TryTable {
         params: u32,
         results: u32,

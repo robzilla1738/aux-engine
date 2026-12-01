@@ -37,6 +37,7 @@ pub(crate) enum Op {
     FAdd,
     FSub,
     FMul,
+    FDiv,
     CheckedIndex,
     SpectreMask,
     FloatToInt,
@@ -56,6 +57,7 @@ impl Op {
             Opcode::FAdd => Self::FAdd,
             Opcode::FSub => Self::FSub,
             Opcode::FMul => Self::FMul,
+            Opcode::FDiv => Self::FDiv,
         }
     }
 
@@ -72,6 +74,7 @@ impl Op {
             Self::FAdd => Some(Opcode::FAdd),
             Self::FSub => Some(Opcode::FSub),
             Self::FMul => Some(Opcode::FMul),
+            Self::FDiv => Some(Opcode::FDiv),
             Self::Arg(_)
             | Self::Const(_)
             | Self::CheckedIndex
@@ -97,6 +100,7 @@ impl Op {
             | Self::FAdd
             | Self::FSub
             | Self::FMul
+            | Self::FDiv
             | Self::FloatToInt => 3,
         }
     }
@@ -118,6 +122,7 @@ impl Op {
             | Self::FAdd
             | Self::FSub
             | Self::FMul
+            | Self::FDiv
             | Self::FloatToInt => 1,
         }
     }
@@ -649,7 +654,8 @@ fn virtual_op(op: Op) -> Result<Option<VOp>, CodegenError> {
         | Op::Shr
         | Op::FAdd
         | Op::FSub
-        | Op::FMul => {
+        | Op::FMul
+        | Op::FDiv => {
             let binary = op.binary().ok_or(CodegenError::Internal("binary op"))?;
             Ok(Some(VOp::Binary(binary)))
         }

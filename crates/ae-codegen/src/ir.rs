@@ -1,7 +1,7 @@
 //! Straight-line SSA that later tiers lower into `ae-codegen`.
 //!
-//! Integer opcodes are wrapping `u64` math. Float add, subtract, and multiply
-//! carry IEEE-754 binary64 bit patterns in those same integer registers.
+//! Integer opcodes are wrapping `u64` math. Float add, subtract, multiply, and
+//! division carry IEEE-754 binary64 bit patterns in those same integer registers.
 //! [`interpret`] is the reference semantics of this IR. `compile` does not call it.
 
 use crate::error::CodegenError;
@@ -12,8 +12,8 @@ const ARG_BIT: u32 = 0x8000_0000;
 
 /// Operator supported by the codegen core.
 ///
-/// Integer opcodes use wrapping `u64` math. [`Self::FAdd`], [`Self::FSub`], and
-/// [`Self::FMul`] read and write IEEE-754 binary64 bit patterns.
+/// Integer opcodes use wrapping `u64` math. [`Self::FAdd`], [`Self::FSub`],
+/// [`Self::FMul`], and [`Self::FDiv`] read and write IEEE-754 binary64 bit patterns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Opcode {
     /// Wrapping `u64` add.
@@ -38,6 +38,10 @@ pub enum Opcode {
     FSub,
     /// IEEE-754 binary64 multiply. Operands and the result are `f64` bit patterns.
     FMul,
+    /// IEEE-754 binary64 division. Operands and the result are `f64` bit patterns.
+    ///
+    /// Division by zero is a result (`Infinity` or `NaN`), not a trap.
+    FDiv,
 }
 
 impl Opcode {
@@ -54,11 +58,12 @@ impl Opcode {
             Self::FAdd => "fadd",
             Self::FSub => "fsub",
             Self::FMul => "fmul",
+            Self::FDiv => "fdiv",
         }
     }
 
     pub(crate) const fn is_float(self) -> bool {
-        matches!(self, Self::FAdd | Self::FSub | Self::FMul)
+        matches!(self, Self::FAdd | Self::FSub | Self::FMul | Self::FDiv)
     }
 
     pub(crate) fn apply(self, left: u64, right: u64) -> u64 {
@@ -74,6 +79,7 @@ impl Opcode {
             Self::FAdd => float_bits(f64::from_bits(left) + f64::from_bits(right)),
             Self::FSub => float_bits(f64::from_bits(left) - f64::from_bits(right)),
             Self::FMul => float_bits(f64::from_bits(left) * f64::from_bits(right)),
+            Self::FDiv => float_bits(f64::from_bits(left) / f64::from_bits(right)),
         }
     }
 }

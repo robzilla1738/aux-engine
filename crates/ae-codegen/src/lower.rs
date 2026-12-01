@@ -137,6 +137,7 @@ enum BinKind {
     FAdd,
     FSub,
     FMul,
+    FDiv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +259,13 @@ static ISLE_RULES: &[Rule] = &[
         name: "fmul",
         pattern: Match::BinReg {
             kind: BinKind::FMul,
+        },
+        emit: Emit::BinReg,
+    },
+    Rule {
+        name: "fdiv",
+        pattern: Match::BinReg {
+            kind: BinKind::FDiv,
         },
         emit: Emit::BinReg,
     },
@@ -498,6 +506,7 @@ fn bin_kind(op: Opcode) -> BinKind {
         Opcode::FAdd => BinKind::FAdd,
         Opcode::FSub => BinKind::FSub,
         Opcode::FMul => BinKind::FMul,
+        Opcode::FDiv => BinKind::FDiv,
     }
 }
 

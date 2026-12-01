@@ -1,10 +1,10 @@
 //! Algebraic rewrites. Each rule is semantics-preserving on wrapping `u64` math.
 //!
 //! Spectre masks are opaque: these rules never match `SpectreMask` or `CheckedIndex`,
-//! so saturation cannot delete a speculation barrier. Float add, subtract, and
-//! multiply are also opaque. Folding them would delete the `fadd`/`fsub`/`fmul`
-//! the baseline JIT has to publish, and integer identities are not valid on
-//! IEEE-754 values.
+//! so saturation cannot delete a speculation barrier. Float add, subtract,
+//! multiply, and division are also opaque. Folding them would delete the
+//! `fadd`/`fsub`/`fmul`/`fdiv` the baseline JIT has to publish, and integer
+//! identities are not valid on IEEE-754 values.
 
 use crate::egraph::{ClassId, EGraph, Op};
 use crate::error::CodegenError;
@@ -223,6 +223,7 @@ fn binary_op(op: Op) -> Option<Opcode> {
         | Op::FAdd
         | Op::FSub
         | Op::FMul
+        | Op::FDiv
         | Op::FloatToInt => None,
     }
 }

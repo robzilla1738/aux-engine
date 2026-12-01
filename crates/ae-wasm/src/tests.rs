@@ -2522,6 +2522,57 @@ fn typed_select_chooses_a_funcref() -> Result<(), Error> {
 }
 
 #[test]
+fn funcref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0])?,
+        exports(&[("fresh", 0, 1), ("keep", 0, 2), ("tee", 0, 3)])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x01, 0x01, 0x70, 0x20, 0x00, 0xD1, 0x0b],
+            &[
+                0x02, 0x01, 0x7f, 0x01, 0x70, 0x41, 0x05, 0x21, 0x00, 0xD2, 0x00, 0x21, 0x01, 0x20,
+                0x01, 0x14, 0x00, 0x20, 0x00, 0x6A, 0x0b,
+            ],
+            &[
+                0x01, 0x01, 0x70, 0xD2, 0x00, 0xD4, 0x22, 0x00, 0x14, 0x00, 0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("fresh", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("keep", &[])?)?, 12);
+    assert_eq!(only_i32(instance.invoke("tee", &[])?)?, 7);
+
+    let number = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[0x01, 0x01, 0x70, 0x41, 0x00, 0x21, 0x00],
+    )?;
+    assert!(matches!(
+        Module::parse(&number),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let nonnull = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x64, 0x70, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&nonnull),
+        Err(Error::Unsupported {
+            detail: "non-integer value"
+        })
+    ));
+    let externref = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x6f, 0x0b])?;
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "non-integer value"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn arithmetic_control_memory_and_globals() -> Result<(), Error> {
     let early = single(
         &[1, 0x60, 0, 1, 0x7f],

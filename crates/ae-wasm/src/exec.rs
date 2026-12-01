@@ -32,7 +32,8 @@
 //! it. A non-null funcref stays on the stack and the following instruction runs.
 //! `br_on_non_null` does the opposite: a non-null funcref is the label's last
 //! branch value, and a null falls through. Typed `select` may choose a
-//! funcref. Untyped `select` rejects one.
+//! funcref. Untyped `select` rejects one. A funcref local starts null.
+//! A non-null funcref local is rejected.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a
@@ -70,7 +71,9 @@ use crate::module::{
     to_index,
 };
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
-use crate::types::{Composite, FuncType, MAX_I32_PAGES, MemType, ValType};
+use crate::types::{
+    AbstractHeap, Composite, FuncType, HeapType, MAX_I32_PAGES, MemType, RefType, ValType,
+};
 use crate::validate::{Body, LocalGroup};
 
 const PAGE: u64 = 65_536;
@@ -1184,6 +1187,10 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
         ValType::I64 => Ok(Value::I64(0)),
         ValType::F32 => Ok(Value::F32(0)),
         ValType::F64 => Ok(Value::F64(0)),
+        ValType::Ref(RefType {
+            nullable: true,
+            heap: HeapType::Abstract(AbstractHeap::Func),
+        }) => Ok(Value::FuncRef(None)),
         _ => Err(Error::broken("value type")),
     }
 }

@@ -1,0 +1,131 @@
+//! Decode, validation, link, and trap errors.
+//!
+//! Untrusted bytes and host results return these values. They do not panic.
+
+use std::fmt;
+
+use ae_gc::GcError;
+
+/// Failure while decoding, validating, instantiating, or running a module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The byte stream does not follow the binary grammar.
+    Malformed {
+        /// Absolute offset of the failing byte, when known.
+        offset: usize,
+        /// What the grammar rejected.
+        detail: &'static str,
+    },
+    /// The module is well-formed but fails validation.
+    Invalid {
+        /// Validation rule that failed.
+        detail: &'static str,
+    },
+    /// A recognized feature this slice does not execute.
+    Unsupported {
+        /// Feature name.
+        detail: &'static str,
+    },
+    /// An instantiation import does not match the module.
+    Link {
+        /// Link rule that failed.
+        detail: &'static str,
+    },
+    /// An implementation resource limit was hit.
+    Resource {
+        /// Which limit.
+        detail: &'static str,
+    },
+    /// A validated module trapped at run time.
+    Trap(Trap),
+    /// `ae-gc` refused an allocation or a root.
+    Gc(String),
+    /// A validator and interpreter disagreement. Not a guest trap.
+    Broken {
+        /// Invariant that failed.
+        detail: &'static str,
+    },
+}
+
+/// Spec trap from a validated instruction or a host call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trap {
+    /// `unreachable`.
+    Unreachable,
+    /// Integer division or remainder by zero.
+    IntegerDivideByZero,
+    /// Signed division overflow (`MIN / -1`).
+    IntegerOverflow,
+    /// A load or store fell outside linear memory.
+    OutOfBoundsMemory,
+    /// A host import trapped or returned the wrong shape.
+    HostSignature,
+}
+
+impl Error {
+    pub(crate) const fn malformed(offset: usize, detail: &'static str) -> Self {
+        Self::Malformed { offset, detail }
+    }
+
+    pub(crate) const fn invalid(detail: &'static str) -> Self {
+        Self::Invalid { detail }
+    }
+
+    pub(crate) const fn unsupported(detail: &'static str) -> Self {
+        Self::Unsupported { detail }
+    }
+
+    pub(crate) const fn link(detail: &'static str) -> Self {
+        Self::Link { detail }
+    }
+
+    pub(crate) const fn resource(detail: &'static str) -> Self {
+        Self::Resource { detail }
+    }
+
+    pub(crate) const fn broken(detail: &'static str) -> Self {
+        Self::Broken { detail }
+    }
+
+    pub(crate) fn gc(err: GcError) -> Self {
+        Self::Gc(err.to_string())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed { offset, detail } => {
+                write!(f, "malformed wasm at {offset}: {detail}")
+            }
+            Self::Invalid { detail } => write!(f, "invalid wasm: {detail}"),
+            Self::Unsupported { detail } => write!(f, "unsupported wasm feature: {detail}"),
+            Self::Link { detail } => write!(f, "wasm link error: {detail}"),
+            Self::Resource { detail } => write!(f, "wasm resource limit: {detail}"),
+            Self::Trap(trap) => write!(f, "wasm trap: {trap}"),
+            Self::Gc(detail) => write!(f, "wasm gc error: {detail}"),
+            Self::Broken { detail } => write!(f, "wasm interpreter invariant: {detail}"),
+        }
+    }
+}
+
+impl fmt::Display for Trap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unreachable => "unreachable",
+            Self::IntegerDivideByZero => "integer divide by zero",
+            Self::IntegerOverflow => "integer overflow",
+            Self::OutOfBoundsMemory => "out of bounds memory access",
+            Self::HostSignature => "host import signature",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+impl std::error::Error for Trap {}
+
+impl From<Trap> for Error {
+    fn from(trap: Trap) -> Self {
+        Self::Trap(trap)
+    }
+}

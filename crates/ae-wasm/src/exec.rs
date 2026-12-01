@@ -1,0 +1,1167 @@
+//! Integer interpreter.
+//!
+//! Spec: WebAssembly 3.0 §4.4 (Execution). Operand and control stacks are
+//! per call. `memory.grow` failure pushes -1. Signed division of `MIN` by
+//! -1 traps; the corresponding remainder is 0. Addresses wrap modulo 2^32
+//! and then the access must fall inside the memory.
+
+use std::fmt;
+
+use crate::error::{Error, Trap};
+use crate::module::{ExportKind, FuncKind, GlobalInit, ImportKind, Module, to_index};
+use crate::op::{Bin, Cmp, Cvt, MemOp, Op, Un, Width};
+use crate::types::{FuncType, MAX_I32_PAGES, MemType, ValType};
+use crate::validate::{Body, LocalGroup};
+
+const PAGE: u64 = 65_536;
+
+/// Runtime integer value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// i32 bit pattern.
+    I32(u32),
+    /// i64 bit pattern.
+    I64(u64),
+}
+
+/// Host function invoked for one imported function. It cannot re-enter the instance.
+pub(crate) type HostFunc = Box<dyn FnMut(&[Value]) -> Result<Vec<Value>, Trap>>;
+
+/// One instantiation import, in module order.
+pub enum ImportValue {
+    /// Host function. It cannot re-enter the instance.
+    Func(HostFunc),
+    /// Page-aligned memory image and optional maximum, in pages.
+    Memory {
+        /// Initial bytes. The length must be a multiple of 64 KiB.
+        bytes: Vec<u8>,
+        /// Maximum size in pages.
+        maximum: Option<u32>,
+    },
+    /// Initial global value.
+    Global(Value),
+}
+
+impl fmt::Debug for ImportValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Func(_) => formatter.write_str("Func(..)"),
+            Self::Memory { bytes, maximum } => formatter
+                .debug_struct("Memory")
+                .field("bytes", &bytes.len())
+                .field("maximum", maximum)
+                .finish(),
+            Self::Global(value) => formatter.debug_tuple("Global").field(value).finish(),
+        }
+    }
+}
+
+struct HostFn(HostFunc);
+
+impl fmt::Debug for HostFn {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("HostFn")
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LinearMemory {
+    bytes: Vec<u8>,
+    pages: u32,
+    maximum: Option<u32>,
+}
+
+struct Frame {
+    base: usize,
+    branch: u32,
+    results: u32,
+    end: usize,
+    restart: Option<usize>,
+}
+
+struct Activation {
+    func: usize,
+    locals: Vec<Value>,
+    stack: Vec<Value>,
+    ctrls: Vec<Frame>,
+    pc: usize,
+}
+
+enum Flow {
+    Next,
+    Done(Vec<Value>),
+    Call(u32, Vec<Value>),
+}
+
+/// Instantiated module.
+#[derive(Debug)]
+pub struct Instance {
+    module: Module,
+    memories: Vec<LinearMemory>,
+    globals: Vec<Value>,
+    hosts: Vec<Option<HostFn>>,
+}
+
+impl Instance {
+    /// Link `imports` in section order and evaluate global initializers.
+    ///
+    /// # Errors
+    /// The import vector does not match the module, or a memory cannot be reserved.
+    pub fn instantiate(module: &Module, imports: Vec<ImportValue>) -> Result<Self, Error> {
+        if imports.len() != module.imports.len() {
+            return Err(Error::link("import count"));
+        }
+        let mut memories = Vec::new();
+        memories
+            .try_reserve(module.memories.len())
+            .map_err(|_| Error::resource("memory"))?;
+        for memory in &module.memories {
+            memories.push(LinearMemory {
+                bytes: Vec::new(),
+                pages: 0,
+                maximum: None,
+            });
+            if !memory.imported {
+                let index = memories.len() - 1;
+                memories[index] = allocate_memory(memory.ty)?;
+            }
+        }
+        let mut globals = Vec::new();
+        globals
+            .try_reserve(module.globals.len())
+            .map_err(|_| Error::resource("globals"))?;
+        for global in &module.globals {
+            globals.push(zero_of(global.ty.ty)?);
+        }
+        let mut hosts = Vec::new();
+        hosts
+            .try_reserve(module.funcs.len())
+            .map_err(|_| Error::resource("functions"))?;
+        hosts.resize_with(module.funcs.len(), || None);
+
+        for (import, value) in module.imports.iter().zip(imports) {
+            match (import.kind, value) {
+                (ImportKind::Func, ImportValue::Func(func)) => {
+                    let slot = hosts
+                        .get_mut(to_index(import.index)?)
+                        .ok_or(Error::link("function import"))?;
+                    *slot = Some(HostFn(func));
+                }
+                (ImportKind::Memory, ImportValue::Memory { bytes, maximum }) => {
+                    let declared = module
+                        .memories
+                        .get(to_index(import.index)?)
+                        .ok_or(Error::link("memory import"))?
+                        .ty;
+                    let memory = import_memory(declared, bytes, maximum)?;
+                    let slot = memories
+                        .get_mut(to_index(import.index)?)
+                        .ok_or(Error::link("memory import"))?;
+                    *slot = memory;
+                }
+                (ImportKind::Global, ImportValue::Global(value)) => {
+                    let declared = module
+                        .globals
+                        .get(to_index(import.index)?)
+                        .ok_or(Error::link("global import"))?
+                        .ty;
+                    if !fits(value, declared.ty) {
+                        return Err(Error::link("global import"));
+                    }
+                    let slot = globals
+                        .get_mut(to_index(import.index)?)
+                        .ok_or(Error::link("global import"))?;
+                    *slot = value;
+                }
+                _ => return Err(Error::link("import kind")),
+            }
+        }
+
+        for (index, global) in module.globals.iter().enumerate() {
+            if global.imported {
+                continue;
+            }
+            let value = match global.init {
+                GlobalInit::I32(bits) => Value::I32(bits),
+                GlobalInit::I64(bits) => Value::I64(bits),
+                GlobalInit::GlobalGet(src) => *globals
+                    .get(to_index(src)?)
+                    .ok_or(Error::broken("global initializer"))?,
+                GlobalInit::Import => return Err(Error::broken("global initializer")),
+            };
+            if !fits(value, global.ty.ty) {
+                return Err(Error::broken("global initializer"));
+            }
+            let slot = globals
+                .get_mut(index)
+                .ok_or(Error::broken("global initializer"))?;
+            *slot = value;
+        }
+
+        Ok(Self {
+            module: module.clone(),
+            memories,
+            globals,
+            hosts,
+        })
+    }
+
+    /// Call an exported function.
+    ///
+    /// # Errors
+    /// The export is missing, the arguments do not match, or the call traps.
+    pub fn invoke(&mut self, name: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
+        let index = self.export_index(name, ExportKind::Func)?;
+        let sig = self.signature(to_index(index)?)?;
+        if args.len() != sig.params.len() {
+            return Err(Error::invalid("argument count"));
+        }
+        for (arg, ty) in args.iter().zip(&sig.params) {
+            if !fits(*arg, *ty) {
+                return Err(Error::invalid("argument type"));
+            }
+        }
+        self.call(index, args.to_vec())
+    }
+
+    /// Bytes of an exported memory.
+    ///
+    /// # Errors
+    /// No memory is exported under `name`.
+    pub fn memory(&self, name: &str) -> Result<&[u8], Error> {
+        let index = self.export_index(name, ExportKind::Memory)?;
+        self.memories
+            .get(to_index(index)?)
+            .map(|memory| memory.bytes.as_slice())
+            .ok_or(Error::invalid("memory export"))
+    }
+
+    /// Current value of an exported global.
+    ///
+    /// # Errors
+    /// No global is exported under `name`.
+    pub fn global(&self, name: &str) -> Result<Value, Error> {
+        let index = self.export_index(name, ExportKind::Global)?;
+        self.globals
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Error::invalid("global export"))
+    }
+
+    fn export_index(&self, name: &str, kind: ExportKind) -> Result<u32, Error> {
+        self.module
+            .exports
+            .iter()
+            .find(|export| export.name == name && export.kind == kind)
+            .map(|export| export.index)
+            .ok_or(Error::invalid("export"))
+    }
+
+    fn signature(&self, index: usize) -> Result<FuncType, Error> {
+        let index = u32::try_from(index).map_err(|_| Error::broken("function"))?;
+        self.module.func_type(index).cloned()
+    }
+
+    /// Wasm frames live on `activations`, not the Rust call stack, so a deep
+    /// guest recursion traps instead of aborting the process.
+    fn call(&mut self, index: u32, args: Vec<Value>) -> Result<Vec<Value>, Error> {
+        let mut activations = Vec::new();
+        if let Some(done) = self.link(&mut activations, index, args)? {
+            return Ok(done);
+        }
+        loop {
+            let flow = {
+                let frame = activations.last_mut().ok_or(Error::broken("call"))?;
+                let func = frame.func;
+                let op = self.op_at(func, frame.pc)?;
+                frame.pc += 1;
+                self.step(
+                    func,
+                    op,
+                    &mut frame.pc,
+                    &mut frame.stack,
+                    &mut frame.ctrls,
+                    &mut frame.locals,
+                )?
+            };
+            match flow {
+                Flow::Next => {}
+                Flow::Done(values) => {
+                    activations.pop();
+                    match activations.last_mut() {
+                        None => return Ok(values),
+                        Some(parent) => parent.stack.extend(values),
+                    }
+                }
+                Flow::Call(callee, callee_args) => {
+                    if let Some(done) = self.link(&mut activations, callee, callee_args)? {
+                        return Ok(done);
+                    }
+                }
+            }
+        }
+    }
+
+    fn link(
+        &mut self,
+        activations: &mut Vec<Activation>,
+        index: u32,
+        args: Vec<Value>,
+    ) -> Result<Option<Vec<Value>>, Error> {
+        let at = to_index(index)?;
+        let imported = matches!(
+            self.module
+                .funcs
+                .get(at)
+                .ok_or(Error::broken("function"))?
+                .kind,
+            FuncKind::Import
+        );
+        if imported {
+            let results = self.call_host(at, &args)?;
+            match activations.last_mut() {
+                Some(frame) => {
+                    frame.stack.extend(results);
+                    Ok(None)
+                }
+                None => Ok(Some(results)),
+            }
+        } else {
+            activations.push(self.activation(at, args)?);
+            Ok(None)
+        }
+    }
+
+    fn activation(&self, index: usize, args: Vec<Value>) -> Result<Activation, Error> {
+        let sig = self.signature(index)?;
+        let body = self.body(index)?;
+        let locals = materialize(&sig, &body.locals, &args)?;
+        let end = body
+            .ops
+            .len()
+            .checked_sub(1)
+            .ok_or(Error::broken("function"))?;
+        let results = u32::try_from(sig.results.len()).map_err(|_| Error::broken("results"))?;
+        Ok(Activation {
+            func: index,
+            locals,
+            stack: Vec::new(),
+            ctrls: vec![Frame {
+                base: 0,
+                branch: results,
+                results,
+                end,
+                restart: None,
+            }],
+            pc: 0,
+        })
+    }
+
+    fn call_host(&mut self, index: usize, args: &[Value]) -> Result<Vec<Value>, Error> {
+        let sig = self.signature(index)?;
+        let host = self
+            .hosts
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(Error::broken("host"))?;
+        let results = (host.0)(args)?;
+        if results.len() != sig.results.len()
+            || results
+                .iter()
+                .zip(&sig.results)
+                .any(|(value, ty)| !fits(*value, *ty))
+        {
+            return Err(Trap::HostSignature.into());
+        }
+        Ok(results)
+    }
+
+    fn body(&self, index: usize) -> Result<Body, Error> {
+        match &self
+            .module
+            .funcs
+            .get(index)
+            .ok_or(Error::broken("function"))?
+            .kind
+        {
+            FuncKind::Defined(body) => Ok(body.clone()),
+            FuncKind::Import | FuncKind::Pending => Err(Error::broken("function")),
+        }
+    }
+
+    fn op_at(&self, index: usize, pc: usize) -> Result<Op, Error> {
+        match &self
+            .module
+            .funcs
+            .get(index)
+            .ok_or(Error::broken("function"))?
+            .kind
+        {
+            FuncKind::Defined(body) => body.ops.get(pc).copied().ok_or(Error::broken("pc")),
+            FuncKind::Import | FuncKind::Pending => Err(Error::broken("function")),
+        }
+    }
+
+    fn step(
+        &mut self,
+        func_index: usize,
+        op: Op,
+        pc: &mut usize,
+        stack: &mut Vec<Value>,
+        ctrls: &mut Vec<Frame>,
+        locals: &mut [Value],
+    ) -> Result<Flow, Error> {
+        match op {
+            Op::Unreachable => return Err(Trap::Unreachable.into()),
+            Op::Nop | Op::Else => {
+                if matches!(op, Op::Else) {
+                    let end = ctrls.last().ok_or(Error::broken("control"))?.end;
+                    *pc = end;
+                }
+            }
+            Op::Block {
+                params,
+                results,
+                end,
+            } => enter(stack, ctrls, params, results, end, None)?,
+            Op::Loop {
+                params,
+                results,
+                end,
+            } => {
+                enter(stack, ctrls, params, results, end, Some(*pc))?;
+            }
+            Op::If {
+                params,
+                results,
+                else_at,
+                end,
+                has_else,
+            } => {
+                let cond = pop_i32(stack)?;
+                enter(stack, ctrls, params, results, end, None)?;
+                if cond == 0 {
+                    *pc = if has_else {
+                        to_index(else_at)?.saturating_add(1)
+                    } else {
+                        to_index(end)?
+                    };
+                }
+            }
+            Op::End => {
+                return Ok(match end_frame(stack, ctrls)? {
+                    Some(values) => Flow::Done(values),
+                    None => Flow::Next,
+                });
+            }
+            Op::Br(label) => jump(label, stack, ctrls, pc)?,
+            Op::BrIf(label) => {
+                if pop_i32(stack)? != 0 {
+                    jump(label, stack, ctrls, pc)?;
+                }
+            }
+            Op::BrTable {
+                start,
+                len,
+                default,
+            } => {
+                let index = pop_i32(stack)?;
+                let label = self.branch_label(func_index, start, len, default, index)?;
+                jump(label, stack, ctrls, pc)?;
+            }
+            Op::Return => {
+                let depth = u32::try_from(ctrls.len().saturating_sub(1))
+                    .map_err(|_| Error::broken("return"))?;
+                jump(depth, stack, ctrls, pc)?;
+            }
+            Op::Call(index) => {
+                let sig = self.signature(to_index(index)?)?;
+                let args = pop_args(stack, sig.params.len())?;
+                if args
+                    .iter()
+                    .zip(&sig.params)
+                    .any(|(value, ty)| !fits(*value, *ty))
+                {
+                    return Err(Error::broken("call"));
+                }
+                return Ok(Flow::Call(index, args));
+            }
+            Op::Drop => {
+                pop(stack)?;
+            }
+            Op::Select => {
+                let cond = pop_i32(stack)?;
+                let second = pop(stack)?;
+                let first = pop(stack)?;
+                stack.push(if cond == 0 { second } else { first });
+            }
+            Op::LocalGet(index) => {
+                stack.push(*locals.get(to_index(index)?).ok_or(Error::broken("local"))?)
+            }
+            Op::LocalSet(index) => {
+                let value = pop(stack)?;
+                let slot = locals
+                    .get_mut(to_index(index)?)
+                    .ok_or(Error::broken("local"))?;
+                *slot = value;
+            }
+            Op::LocalTee(index) => {
+                let value = *stack.last().ok_or(Error::broken("local"))?;
+                let slot = locals
+                    .get_mut(to_index(index)?)
+                    .ok_or(Error::broken("local"))?;
+                *slot = value;
+            }
+            Op::GlobalGet(index) => {
+                stack.push(
+                    *self
+                        .globals
+                        .get(to_index(index)?)
+                        .ok_or(Error::broken("global"))?,
+                );
+            }
+            Op::GlobalSet(index) => {
+                let value = pop(stack)?;
+                self.set_global(index, value)?;
+            }
+            Op::Mem { op, mem, offset } => self.memory_op(stack, op, mem, offset)?,
+            Op::MemorySize(index) => {
+                let pages = self
+                    .memories
+                    .get(to_index(index)?)
+                    .ok_or(Error::broken("memory"))?
+                    .pages;
+                stack.push(Value::I32(pages));
+            }
+            Op::MemoryGrow(index) => {
+                let delta = pop_i32(stack)?;
+                let memory = self
+                    .memories
+                    .get_mut(to_index(index)?)
+                    .ok_or(Error::broken("memory"))?;
+                stack.push(Value::I32(grow(memory, delta)));
+            }
+            Op::I32Const(bits) => stack.push(Value::I32(bits)),
+            Op::I64Const(bits) => stack.push(Value::I64(bits)),
+            Op::Unary(width, op) => {
+                let value = pop(stack)?;
+                stack.push(unary(width, op, value)?);
+            }
+            Op::Binary(width, op) => {
+                let right = pop(stack)?;
+                let left = pop(stack)?;
+                stack.push(binary(width, op, left, right)?);
+            }
+            Op::Compare(width, op) => {
+                let right = pop(stack)?;
+                let left = pop(stack)?;
+                stack.push(Value::I32(compare(width, op, left, right)?));
+            }
+            Op::Convert(op) => {
+                let value = pop(stack)?;
+                stack.push(convert(op, value)?);
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn branch_label(
+        &self,
+        func_index: usize,
+        start: u32,
+        len: u32,
+        default: u32,
+        index: u32,
+    ) -> Result<u32, Error> {
+        let body = self.body(func_index)?;
+        let start = to_index(start)?;
+        let len = to_index(len)?;
+        let end = start.checked_add(len).ok_or(Error::broken("br_table"))?;
+        let labels = body
+            .br_table
+            .get(start..end)
+            .ok_or(Error::broken("br_table"))?;
+        Ok(match to_index(index) {
+            Ok(slot) => labels.get(slot).copied().unwrap_or(default),
+            Err(_) => default,
+        })
+    }
+
+    fn set_global(&mut self, index: u32, value: Value) -> Result<(), Error> {
+        let at = to_index(index)?;
+        let ty = self
+            .module
+            .globals
+            .get(at)
+            .ok_or(Error::broken("global"))?
+            .ty;
+        if !ty.mutable || !fits(value, ty.ty) {
+            return Err(Error::broken("global"));
+        }
+        let slot = self.globals.get_mut(at).ok_or(Error::broken("global"))?;
+        *slot = value;
+        Ok(())
+    }
+
+    fn memory_op(
+        &mut self,
+        stack: &mut Vec<Value>,
+        op: MemOp,
+        mem: u32,
+        offset: u32,
+    ) -> Result<(), Error> {
+        let size = to_index(op.access_size())?;
+        if op.is_store() {
+            let value = pop(stack)?;
+            let addr = pop_i32(stack)?;
+            let memory = self
+                .memories
+                .get_mut(to_index(mem)?)
+                .ok_or(Error::broken("memory"))?;
+            let start = address(addr, offset, size, memory.bytes.len())?;
+            let bits = match value {
+                Value::I32(bits) => u64::from(bits),
+                Value::I64(bits) => bits,
+            };
+            let raw = bits.to_le_bytes();
+            let src = raw.get(..size).ok_or(Error::broken("store"))?;
+            let dest = memory
+                .bytes
+                .get_mut(start..start + size)
+                .ok_or(Error::broken("store"))?;
+            dest.copy_from_slice(src);
+            return Ok(());
+        }
+        let addr = pop_i32(stack)?;
+        let memory = self
+            .memories
+            .get(to_index(mem)?)
+            .ok_or(Error::broken("memory"))?;
+        let start = address(addr, offset, size, memory.bytes.len())?;
+        let bytes = memory
+            .bytes
+            .get(start..start + size)
+            .ok_or(Error::broken("load"))?;
+        stack.push(load_value(op, bytes)?);
+        Ok(())
+    }
+}
+
+fn fits(value: Value, ty: ValType) -> bool {
+    matches!(
+        (value, ty),
+        (Value::I32(_), ValType::I32) | (Value::I64(_), ValType::I64)
+    )
+}
+
+fn zero_of(ty: ValType) -> Result<Value, Error> {
+    match ty {
+        ValType::I32 => Ok(Value::I32(0)),
+        ValType::I64 => Ok(Value::I64(0)),
+        _ => Err(Error::broken("value type")),
+    }
+}
+
+fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
+    let bytes = pages_to_bytes(ty.minimum)?;
+    let mut storage = Vec::new();
+    storage
+        .try_reserve(bytes)
+        .map_err(|_| Error::resource("memory"))?;
+    storage.resize(bytes, 0);
+    Ok(LinearMemory {
+        bytes: storage,
+        pages: ty.minimum,
+        maximum: ty.maximum,
+    })
+}
+
+fn import_memory(
+    declared: MemType,
+    bytes: Vec<u8>,
+    maximum: Option<u32>,
+) -> Result<LinearMemory, Error> {
+    if !bytes.len().is_multiple_of(65_536) {
+        return Err(Error::link("memory import"));
+    }
+    let pages = u32::try_from(bytes.len() / 65_536).map_err(|_| Error::link("memory import"))?;
+    if maximum.is_some_and(|max| pages > max || u64::from(max) > MAX_I32_PAGES) {
+        return Err(Error::link("memory import"));
+    }
+    let actual = MemType {
+        minimum: pages,
+        maximum,
+    };
+    if !declared.matches_import(actual) {
+        return Err(Error::link("memory import"));
+    }
+    Ok(LinearMemory {
+        bytes,
+        pages,
+        maximum,
+    })
+}
+
+fn pages_to_bytes(pages: u32) -> Result<usize, Error> {
+    let bytes = u64::from(pages)
+        .checked_mul(PAGE)
+        .ok_or(Error::resource("memory"))?;
+    usize::try_from(bytes).map_err(|_| Error::resource("memory"))
+}
+
+fn grow(memory: &mut LinearMemory, delta: u32) -> u32 {
+    let Some(new_pages) = memory.pages.checked_add(delta) else {
+        return u32::MAX;
+    };
+    if u64::from(new_pages) > MAX_I32_PAGES || memory.maximum.is_some_and(|max| new_pages > max) {
+        return u32::MAX;
+    }
+    let Ok(bytes) = pages_to_bytes(new_pages) else {
+        return u32::MAX;
+    };
+    let extra = bytes.saturating_sub(memory.bytes.len());
+    if memory.bytes.try_reserve(extra).is_err() {
+        return u32::MAX;
+    }
+    memory.bytes.resize(bytes, 0);
+    let old = memory.pages;
+    memory.pages = new_pages;
+    old
+}
+
+fn materialize(sig: &FuncType, groups: &[LocalGroup], args: &[Value]) -> Result<Vec<Value>, Error> {
+    if args.len() != sig.params.len() {
+        return Err(Error::broken("arguments"));
+    }
+    let mut total = args.len();
+    for group in groups {
+        total = total
+            .checked_add(to_index(group.count)?)
+            .ok_or(Error::resource("locals"))?;
+    }
+    let mut locals = Vec::new();
+    locals
+        .try_reserve(total)
+        .map_err(|_| Error::resource("locals"))?;
+    locals.extend_from_slice(args);
+    for group in groups {
+        let zero = zero_of(group.ty)?;
+        for _ in 0..group.count {
+            locals.push(zero);
+        }
+    }
+    Ok(locals)
+}
+
+fn enter(
+    stack: &[Value],
+    ctrls: &mut Vec<Frame>,
+    params: u32,
+    results: u32,
+    end: u32,
+    restart: Option<usize>,
+) -> Result<(), Error> {
+    let param_count = to_index(params)?;
+    if stack.len() < param_count {
+        return Err(Error::broken("block params"));
+    }
+    ctrls.push(Frame {
+        base: stack.len() - param_count,
+        branch: if restart.is_some() { params } else { results },
+        results,
+        end: to_index(end)?,
+        restart,
+    });
+    Ok(())
+}
+
+fn jump(
+    depth: u32,
+    stack: &mut Vec<Value>,
+    ctrls: &mut Vec<Frame>,
+    pc: &mut usize,
+) -> Result<(), Error> {
+    let depth = to_index(depth)?;
+    if depth >= ctrls.len() {
+        return Err(Error::broken("label"));
+    }
+    let index = ctrls.len() - 1 - depth;
+    let frame = ctrls.get(index).ok_or(Error::broken("label"))?;
+    let base = frame.base;
+    let branch = to_index(frame.branch)?;
+    let restart = frame.restart;
+    let end = frame.end;
+    if stack.len() < branch {
+        return Err(Error::broken("branch"));
+    }
+    let kept = stack.split_off(stack.len() - branch);
+    ctrls.truncate(index + 1);
+    stack.truncate(base);
+    stack.extend(kept);
+    *pc = restart.unwrap_or(end);
+    Ok(())
+}
+
+fn end_frame(stack: &mut Vec<Value>, ctrls: &mut Vec<Frame>) -> Result<Option<Vec<Value>>, Error> {
+    let frame = ctrls.pop().ok_or(Error::broken("control"))?;
+    let results = to_index(frame.results)?;
+    let expected = frame
+        .base
+        .checked_add(results)
+        .ok_or(Error::broken("results"))?;
+    if stack.len() != expected {
+        return Err(Error::broken("results"));
+    }
+    let kept = stack.split_off(frame.base);
+    if ctrls.is_empty() {
+        return Ok(Some(kept));
+    }
+    stack.extend(kept);
+    Ok(None)
+}
+
+fn pop(stack: &mut Vec<Value>) -> Result<Value, Error> {
+    stack.pop().ok_or(Error::broken("operand stack"))
+}
+
+fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
+    match pop(stack)? {
+        Value::I32(bits) => Ok(bits),
+        Value::I64(_) => Err(Error::broken("i32 operand")),
+    }
+}
+
+fn pop_args(stack: &mut Vec<Value>, count: usize) -> Result<Vec<Value>, Error> {
+    if stack.len() < count {
+        return Err(Error::broken("call"));
+    }
+    Ok(stack.split_off(stack.len() - count))
+}
+
+fn address(addr: u32, offset: u32, size: usize, len: usize) -> Result<usize, Trap> {
+    let start = usize::try_from(addr.wrapping_add(offset)).map_err(|_| Trap::OutOfBoundsMemory)?;
+    let end = start.checked_add(size).ok_or(Trap::OutOfBoundsMemory)?;
+    if end > len {
+        Err(Trap::OutOfBoundsMemory)
+    } else {
+        Ok(start)
+    }
+}
+
+fn load_value(op: MemOp, bytes: &[u8]) -> Result<Value, Error> {
+    Ok(match op {
+        MemOp::I32Load => Value::I32(read_u32(bytes)?),
+        MemOp::I64Load => Value::I64(read_u64(bytes)?),
+        MemOp::I32Load8U => Value::I32(u32::from(*bytes.first().ok_or(Error::broken("load"))?)),
+        MemOp::I32Load8S => Value::I32(sign_i8(*bytes.first().ok_or(Error::broken("load"))?)),
+        MemOp::I32Load16U => Value::I32(u32::from(read_u16(bytes)?)),
+        MemOp::I32Load16S => Value::I32(sign_i16(read_u16(bytes)?)),
+        MemOp::I64Load8U => Value::I64(u64::from(*bytes.first().ok_or(Error::broken("load"))?)),
+        MemOp::I64Load8S => Value::I64(sign_i8_i64(*bytes.first().ok_or(Error::broken("load"))?)),
+        MemOp::I64Load16U => Value::I64(u64::from(read_u16(bytes)?)),
+        MemOp::I64Load16S => Value::I64(sign_i16_i64(read_u16(bytes)?)),
+        MemOp::I64Load32U => Value::I64(u64::from(read_u32(bytes)?)),
+        MemOp::I64Load32S => Value::I64(sign_i32_i64(read_u32(bytes)?)),
+        MemOp::I32Store
+        | MemOp::I64Store
+        | MemOp::I32Store8
+        | MemOp::I32Store16
+        | MemOp::I64Store8
+        | MemOp::I64Store16
+        | MemOp::I64Store32 => return Err(Error::broken("load")),
+    })
+}
+
+fn read_u16(bytes: &[u8]) -> Result<u16, Error> {
+    let slice = bytes.get(..2).ok_or(Error::broken("load"))?;
+    let mut buf = [0u8; 2];
+    buf.copy_from_slice(slice);
+    Ok(u16::from_le_bytes(buf))
+}
+
+fn read_u32(bytes: &[u8]) -> Result<u32, Error> {
+    let slice = bytes.get(..4).ok_or(Error::broken("load"))?;
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(slice);
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64(bytes: &[u8]) -> Result<u64, Error> {
+    let slice = bytes.get(..8).ok_or(Error::broken("load"))?;
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(slice);
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn sign_i8(byte: u8) -> u32 {
+    let signed = i32::from(i8::from_ne_bytes([byte]));
+    u32::from_ne_bytes(signed.to_ne_bytes())
+}
+
+fn sign_i16(bits: u16) -> u32 {
+    let signed = i32::from(i16::from_ne_bytes(bits.to_ne_bytes()));
+    u32::from_ne_bytes(signed.to_ne_bytes())
+}
+
+fn sign_i8_i64(byte: u8) -> u64 {
+    let signed = i64::from(i8::from_ne_bytes([byte]));
+    u64::from_ne_bytes(signed.to_ne_bytes())
+}
+
+fn sign_i16_i64(bits: u16) -> u64 {
+    let signed = i64::from(i16::from_ne_bytes(bits.to_ne_bytes()));
+    u64::from_ne_bytes(signed.to_ne_bytes())
+}
+
+fn sign_i32_i64(bits: u32) -> u64 {
+    let signed = i64::from(i32::from_ne_bytes(bits.to_ne_bytes()));
+    u64::from_ne_bytes(signed.to_ne_bytes())
+}
+
+fn unary(width: Width, op: Un, value: Value) -> Result<Value, Error> {
+    match (width, value) {
+        (Width::I32, Value::I32(bits)) => Ok(Value::I32(match op {
+            Un::Clz => bits.leading_zeros(),
+            Un::Ctz => bits.trailing_zeros(),
+            Un::Popcnt => bits.count_ones(),
+            Un::Eqz => u32::from(bits == 0),
+        })),
+        (Width::I64, Value::I64(bits)) => match op {
+            Un::Eqz => Ok(Value::I32(u32::from(bits == 0))),
+            Un::Clz => Ok(Value::I64(u64::from(bits.leading_zeros()))),
+            Un::Ctz => Ok(Value::I64(u64::from(bits.trailing_zeros()))),
+            Un::Popcnt => Ok(Value::I64(u64::from(bits.count_ones()))),
+        },
+        _ => Err(Error::broken("unary")),
+    }
+}
+
+fn binary(width: Width, op: Bin, left: Value, right: Value) -> Result<Value, Error> {
+    match (width, left, right) {
+        (Width::I32, Value::I32(lhs), Value::I32(rhs)) => Ok(Value::I32(bin_i32(op, lhs, rhs)?)),
+        (Width::I64, Value::I64(lhs), Value::I64(rhs)) => Ok(Value::I64(bin_i64(op, lhs, rhs)?)),
+        _ => Err(Error::broken("binary")),
+    }
+}
+
+fn bin_i32(op: Bin, left: u32, right: u32) -> Result<u32, Trap> {
+    Ok(match op {
+        Bin::Add => left.wrapping_add(right),
+        Bin::Sub => left.wrapping_sub(right),
+        Bin::Mul => left.wrapping_mul(right),
+        Bin::DivS => div_s32(left, right)?,
+        Bin::DivU => div_u32(left, right)?,
+        Bin::RemS => rem_s32(left, right)?,
+        Bin::RemU => rem_u32(left, right)?,
+        Bin::And => left & right,
+        Bin::Or => left | right,
+        Bin::Xor => left ^ right,
+        Bin::Shl => left.wrapping_shl(right),
+        Bin::ShrU => left.wrapping_shr(right),
+        Bin::ShrS => shr_s32(left, right),
+        Bin::Rotl => left.rotate_left(right),
+        Bin::Rotr => left.rotate_right(right),
+    })
+}
+
+fn bin_i64(op: Bin, left: u64, right: u64) -> Result<u64, Error> {
+    let shift = u32::try_from(right & 63).map_err(|_| Error::broken("shift"))?;
+    Ok(match op {
+        Bin::Add => left.wrapping_add(right),
+        Bin::Sub => left.wrapping_sub(right),
+        Bin::Mul => left.wrapping_mul(right),
+        Bin::DivS => div_s64(left, right)?,
+        Bin::DivU => div_u64(left, right)?,
+        Bin::RemS => rem_s64(left, right)?,
+        Bin::RemU => rem_u64(left, right)?,
+        Bin::And => left & right,
+        Bin::Or => left | right,
+        Bin::Xor => left ^ right,
+        Bin::Shl => left.wrapping_shl(shift),
+        Bin::ShrU => left.wrapping_shr(shift),
+        Bin::ShrS => shr_s64(left, shift),
+        Bin::Rotl => left.rotate_left(shift),
+        Bin::Rotr => left.rotate_right(shift),
+    })
+}
+
+fn div_s32(left: u32, right: u32) -> Result<u32, Trap> {
+    if right == 0 {
+        return Err(Trap::IntegerDivideByZero);
+    }
+    let dividend = i32::from_ne_bytes(left.to_ne_bytes());
+    let divisor = i32::from_ne_bytes(right.to_ne_bytes());
+    if dividend == i32::MIN && divisor == -1 {
+        return Err(Trap::IntegerOverflow);
+    }
+    Ok(u32::from_ne_bytes((dividend / divisor).to_ne_bytes()))
+}
+
+fn rem_s32(left: u32, right: u32) -> Result<u32, Trap> {
+    if right == 0 {
+        return Err(Trap::IntegerDivideByZero);
+    }
+    let dividend = i32::from_ne_bytes(left.to_ne_bytes());
+    let divisor = i32::from_ne_bytes(right.to_ne_bytes());
+    if dividend == i32::MIN && divisor == -1 {
+        return Ok(0);
+    }
+    Ok(u32::from_ne_bytes((dividend % divisor).to_ne_bytes()))
+}
+
+fn div_u32(left: u32, right: u32) -> Result<u32, Trap> {
+    left.checked_div(right).ok_or(Trap::IntegerDivideByZero)
+}
+
+fn rem_u32(left: u32, right: u32) -> Result<u32, Trap> {
+    if right == 0 {
+        Err(Trap::IntegerDivideByZero)
+    } else {
+        Ok(left % right)
+    }
+}
+
+fn shr_s32(left: u32, right: u32) -> u32 {
+    let signed = i32::from_ne_bytes(left.to_ne_bytes());
+    u32::from_ne_bytes(signed.wrapping_shr(right).to_ne_bytes())
+}
+
+fn div_s64(left: u64, right: u64) -> Result<u64, Trap> {
+    if right == 0 {
+        return Err(Trap::IntegerDivideByZero);
+    }
+    let dividend = i64::from_ne_bytes(left.to_ne_bytes());
+    let divisor = i64::from_ne_bytes(right.to_ne_bytes());
+    if dividend == i64::MIN && divisor == -1 {
+        return Err(Trap::IntegerOverflow);
+    }
+    Ok(u64::from_ne_bytes((dividend / divisor).to_ne_bytes()))
+}
+
+fn rem_s64(left: u64, right: u64) -> Result<u64, Trap> {
+    if right == 0 {
+        return Err(Trap::IntegerDivideByZero);
+    }
+    let dividend = i64::from_ne_bytes(left.to_ne_bytes());
+    let divisor = i64::from_ne_bytes(right.to_ne_bytes());
+    if dividend == i64::MIN && divisor == -1 {
+        return Ok(0);
+    }
+    Ok(u64::from_ne_bytes((dividend % divisor).to_ne_bytes()))
+}
+
+fn div_u64(left: u64, right: u64) -> Result<u64, Trap> {
+    left.checked_div(right).ok_or(Trap::IntegerDivideByZero)
+}
+
+fn rem_u64(left: u64, right: u64) -> Result<u64, Trap> {
+    if right == 0 {
+        Err(Trap::IntegerDivideByZero)
+    } else {
+        Ok(left % right)
+    }
+}
+
+fn shr_s64(left: u64, shift: u32) -> u64 {
+    let signed = i64::from_ne_bytes(left.to_ne_bytes());
+    u64::from_ne_bytes(signed.wrapping_shr(shift).to_ne_bytes())
+}
+
+fn compare(width: Width, op: Cmp, left: Value, right: Value) -> Result<u32, Error> {
+    let cond = match (width, left, right) {
+        (Width::I32, Value::I32(lhs), Value::I32(rhs)) => cmp_u32(op, lhs, rhs),
+        (Width::I64, Value::I64(lhs), Value::I64(rhs)) => cmp_u64(op, lhs, rhs),
+        _ => return Err(Error::broken("compare")),
+    };
+    Ok(u32::from(cond))
+}
+
+fn cmp_u32(op: Cmp, left: u32, right: u32) -> bool {
+    let signed_l = i32::from_ne_bytes(left.to_ne_bytes());
+    let signed_r = i32::from_ne_bytes(right.to_ne_bytes());
+    match op {
+        Cmp::Eq => left == right,
+        Cmp::Ne => left != right,
+        Cmp::LtS => signed_l < signed_r,
+        Cmp::LtU => left < right,
+        Cmp::GtS => signed_l > signed_r,
+        Cmp::GtU => left > right,
+        Cmp::LeS => signed_l <= signed_r,
+        Cmp::LeU => left <= right,
+        Cmp::GeS => signed_l >= signed_r,
+        Cmp::GeU => left >= right,
+    }
+}
+
+fn cmp_u64(op: Cmp, left: u64, right: u64) -> bool {
+    let signed_l = i64::from_ne_bytes(left.to_ne_bytes());
+    let signed_r = i64::from_ne_bytes(right.to_ne_bytes());
+    match op {
+        Cmp::Eq => left == right,
+        Cmp::Ne => left != right,
+        Cmp::LtS => signed_l < signed_r,
+        Cmp::LtU => left < right,
+        Cmp::GtS => signed_l > signed_r,
+        Cmp::GtU => left > right,
+        Cmp::LeS => signed_l <= signed_r,
+        Cmp::LeU => left <= right,
+        Cmp::GeS => signed_l >= signed_r,
+        Cmp::GeU => left >= right,
+    }
+}
+
+fn convert(op: Cvt, value: Value) -> Result<Value, Error> {
+    match op {
+        Cvt::WrapI64 => {
+            let Value::I64(bits) = value else {
+                return Err(Error::broken("convert"));
+            };
+            let low = u32::try_from(bits & 0xFFFF_FFFF).map_err(|_| Error::broken("convert"))?;
+            Ok(Value::I32(low))
+        }
+        Cvt::ExtendI32U => {
+            let Value::I32(bits) = value else {
+                return Err(Error::broken("convert"));
+            };
+            Ok(Value::I64(u64::from(bits)))
+        }
+        Cvt::ExtendI32S => Ok(Value::I64(sign_i32_i64(i32_bits(value)?))),
+        Cvt::I32Extend8S => {
+            let bits = i32_bits(value)?;
+            Ok(Value::I32(sign_i8(bits.to_le_bytes()[0])))
+        }
+        Cvt::I32Extend16S => {
+            let bits = i32_bits(value)?;
+            let low = u16::try_from(bits & 0xFFFF).map_err(|_| Error::broken("convert"))?;
+            Ok(Value::I32(sign_i16(low)))
+        }
+        Cvt::I64Extend8S => {
+            let bits = i64_bits(value)?;
+            Ok(Value::I64(sign_i8_i64(bits.to_le_bytes()[0])))
+        }
+        Cvt::I64Extend16S => {
+            let bits = i64_bits(value)?;
+            let low = u16::try_from(bits & 0xFFFF).map_err(|_| Error::broken("convert"))?;
+            Ok(Value::I64(sign_i16_i64(low)))
+        }
+        Cvt::I64Extend32S => {
+            let bits = i64_bits(value)?;
+            let low = u32::try_from(bits & 0xFFFF_FFFF).map_err(|_| Error::broken("convert"))?;
+            Ok(Value::I64(sign_i32_i64(low)))
+        }
+    }
+}
+
+fn i32_bits(value: Value) -> Result<u32, Error> {
+    match value {
+        Value::I32(bits) => Ok(bits),
+        Value::I64(_) => Err(Error::broken("convert")),
+    }
+}
+
+fn i64_bits(value: Value) -> Result<u64, Error> {
+    match value {
+        Value::I64(bits) => Ok(bits),
+        Value::I32(_) => Err(Error::broken("convert")),
+    }
+}

@@ -1,0 +1,656 @@
+//! WebAssembly 3.0 binary module parser.
+//!
+//! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
+//! Custom sections may sit between them. Table, start, element, data,
+//! data count, and tag sections are recognized and rejected.
+
+use crate::binary::Reader;
+use crate::error::Error;
+use crate::types::{
+    AbstractHeap, ArrayType, Composite, DefType, FieldType, FuncType, GlobalType, HeapType,
+    MemType, Mutability, RefType, StorageType, StructType, ValType, check_i32_limits,
+    validate_types,
+};
+use crate::validate::{Body, compile};
+
+/// Decoded module. Instantiate it with [`crate::Instance::instantiate`].
+#[derive(Clone, Debug)]
+pub struct Module {
+    pub(crate) types: Vec<DefType>,
+    pub(crate) funcs: Vec<Func>,
+    pub(crate) memories: Vec<Memory>,
+    pub(crate) globals: Vec<Global>,
+    pub(crate) exports: Vec<Export>,
+    pub(crate) imports: Vec<Import>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Func {
+    pub type_index: u32,
+    pub kind: FuncKind,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FuncKind {
+    Import,
+    /// Declared in the function section and still missing a code body.
+    Pending,
+    Defined(Body),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Memory {
+    pub ty: MemType,
+    pub imported: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Global {
+    pub ty: GlobalType,
+    pub imported: bool,
+    pub init: GlobalInit,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GlobalInit {
+    Import,
+    I32(u32),
+    I64(u64),
+    /// Immutable imported global, copied at instantiation.
+    GlobalGet(u32),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Export {
+    pub name: String,
+    pub kind: ExportKind,
+    pub index: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportKind {
+    Func,
+    Memory,
+    Global,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Import {
+    pub kind: ImportKind,
+    pub index: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ImportKind {
+    Func,
+    Memory,
+    Global,
+}
+
+impl Module {
+    /// Decode and validate `bytes`.
+    ///
+    /// # Errors
+    /// Malformed bytes, validation failures, and features this slice does
+    /// not execute.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        parse_module(bytes)
+    }
+
+    pub(crate) fn func_type(&self, index: u32) -> Result<&FuncType, Error> {
+        let func = self
+            .funcs
+            .get(to_index(index)?)
+            .ok_or(Error::invalid("function index"))?;
+        match self
+            .types
+            .get(to_index(func.type_index)?)
+            .map(|ty| &ty.composite)
+        {
+            Some(Composite::Func(func_ty)) => Ok(func_ty),
+            Some(_) => Err(Error::invalid("function type")),
+            None => Err(Error::invalid("type index")),
+        }
+    }
+
+    pub(crate) fn struct_type(&self, index: u32) -> Result<&StructType, Error> {
+        match self.types.get(to_index(index)?).map(|ty| &ty.composite) {
+            Some(Composite::Struct(struct_ty)) => Ok(struct_ty),
+            Some(_) => Err(Error::invalid("struct type")),
+            None => Err(Error::invalid("type index")),
+        }
+    }
+}
+
+pub(crate) fn to_index(index: u32) -> Result<usize, Error> {
+    usize::try_from(index).map_err(|_| Error::invalid("index"))
+}
+
+const SECTION_ORDER: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 10, 11, 13];
+
+fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
+    let mut reader = Reader::new(bytes);
+    let magic = reader.take(4).map_err(|_| Error::malformed(0, "magic"))?;
+    if magic != b"\0asm" {
+        return Err(Error::malformed(0, "magic"));
+    }
+    let version = reader.take(4).map_err(|_| Error::malformed(4, "version"))?;
+    if version != [1, 0, 0, 0] {
+        return Err(Error::malformed(4, "version"));
+    }
+
+    let mut module = Module {
+        types: Vec::new(),
+        funcs: Vec::new(),
+        memories: Vec::new(),
+        globals: Vec::new(),
+        exports: Vec::new(),
+        imports: Vec::new(),
+    };
+    let mut cursor = 0usize;
+
+    while !reader.is_empty() {
+        let offset = reader.abs();
+        let id = reader.u8()?;
+        let size = reader
+            .u32()
+            .map_err(|_| Error::malformed(offset, "section size"))?;
+        let size = to_index(size).map_err(|_| Error::malformed(offset, "section size"))?;
+        let mut body = reader.split(size)?;
+        if id == 0 {
+            let _name = body.name()?;
+            continue;
+        }
+        let Some(pos) = SECTION_ORDER.iter().position(|item| *item == id) else {
+            return Err(Error::malformed(offset, "section id"));
+        };
+        if pos < cursor {
+            return Err(Error::malformed(offset, "section order"));
+        }
+        cursor = pos + 1;
+        match id {
+            1 => parse_types(&mut body, &mut module.types)?,
+            2 => parse_imports(&mut body, &mut module)?,
+            3 => parse_functions(&mut body, &mut module)?,
+            5 => parse_memories(&mut body, &mut module)?,
+            6 => parse_globals(&mut body, &mut module)?,
+            7 => parse_exports(&mut body, &mut module)?,
+            10 => parse_code(&mut body, &mut module)?,
+            4 | 8 | 9 | 11 | 12 | 13 => return Err(unsupported_section(id)),
+            _ => return Err(Error::malformed(offset, "section id")),
+        }
+        body.expect_empty()?;
+    }
+
+    if module
+        .funcs
+        .iter()
+        .any(|func| matches!(func.kind, FuncKind::Pending))
+    {
+        return Err(Error::invalid("function body count"));
+    }
+    Ok(module)
+}
+
+fn unsupported_section(id: u8) -> Error {
+    let detail = match id {
+        4 => "table section",
+        8 => "start section",
+        9 => "element section",
+        11 => "data section",
+        12 => "data count section",
+        13 => "tag section",
+        _ => "section",
+    };
+    Error::unsupported(detail)
+}
+
+fn parse_types(reader: &mut Reader<'_>, types: &mut Vec<DefType>) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    for _ in 0..count {
+        parse_rectype(reader, types)?;
+    }
+    validate_types(types)
+}
+
+fn parse_rectype(reader: &mut Reader<'_>, types: &mut Vec<DefType>) -> Result<(), Error> {
+    let offset = reader.abs();
+    let tag = reader.u8()?;
+    if tag == 0x4E {
+        let count = reader.vec_len()?;
+        if count == 0 {
+            return Err(Error::malformed(offset, "empty rec group"));
+        }
+        for _ in 0..count {
+            let inner = reader.u8()?;
+            parse_subtype(reader, types, inner)?;
+        }
+        return Ok(());
+    }
+    parse_subtype(reader, types, tag)
+}
+
+fn parse_subtype(reader: &mut Reader<'_>, types: &mut Vec<DefType>, tag: u8) -> Result<(), Error> {
+    match tag {
+        0x4F | 0x50 => {
+            let is_final = tag == 0x4F;
+            let count = reader.vec_len()?;
+            if count > 1 {
+                return Err(Error::invalid("multiple supertypes"));
+            }
+            let mut supers = Vec::new();
+            if count == 1 {
+                let index = reader.u32()?;
+                if to_index(index)? >= types.len() {
+                    return Err(Error::invalid("supertype"));
+                }
+                supers.push(index);
+            }
+            let composite = parse_composite(reader)?;
+            types.push(DefType {
+                is_final,
+                supers,
+                composite,
+            });
+            Ok(())
+        }
+        0x5E..=0x60 => {
+            let composite = parse_composite_tag(reader, tag)?;
+            types.push(DefType {
+                is_final: true,
+                supers: Vec::new(),
+                composite,
+            });
+            Ok(())
+        }
+        _ => Err(Error::malformed(reader.abs(), "type")),
+    }
+}
+
+fn parse_composite(reader: &mut Reader<'_>) -> Result<Composite, Error> {
+    let tag = reader.u8()?;
+    parse_composite_tag(reader, tag)
+}
+
+fn parse_composite_tag(reader: &mut Reader<'_>, tag: u8) -> Result<Composite, Error> {
+    match tag {
+        0x5E => Ok(Composite::Array(ArrayType {
+            field: parse_field(reader)?,
+        })),
+        0x5F => {
+            let count = reader.vec_len()?;
+            let mut fields = Vec::new();
+            fields
+                .try_reserve(count)
+                .map_err(|_| Error::resource("struct fields"))?;
+            for _ in 0..count {
+                fields.push(parse_field(reader)?);
+            }
+            Ok(Composite::Struct(StructType { fields }))
+        }
+        0x60 => Ok(Composite::Func(FuncType {
+            params: parse_result(reader)?,
+            results: parse_result(reader)?,
+        })),
+        _ => Err(Error::malformed(reader.abs(), "composite type")),
+    }
+}
+
+fn parse_field(reader: &mut Reader<'_>) -> Result<FieldType, Error> {
+    let storage = parse_storage(reader)?;
+    let mutability = parse_mut(reader)?;
+    Ok(FieldType {
+        mutability,
+        storage,
+    })
+}
+
+fn parse_storage(reader: &mut Reader<'_>) -> Result<StorageType, Error> {
+    let offset = reader.abs();
+    let tag = reader.u8()?;
+    match tag {
+        0x77 => Ok(StorageType::I16),
+        0x78 => Ok(StorageType::I8),
+        _ => {
+            let val = parse_valtype_tag(reader, offset, tag)?;
+            Ok(StorageType::Val(val))
+        }
+    }
+}
+
+fn parse_mut(reader: &mut Reader<'_>) -> Result<Mutability, Error> {
+    match reader.u8()? {
+        0x00 => Ok(Mutability::Const),
+        0x01 => Ok(Mutability::Var),
+        _ => Err(Error::malformed(reader.abs(), "mutability")),
+    }
+}
+
+fn parse_result(reader: &mut Reader<'_>) -> Result<Vec<ValType>, Error> {
+    let count = reader.vec_len()?;
+    let mut values = Vec::new();
+    values
+        .try_reserve(count)
+        .map_err(|_| Error::resource("result type"))?;
+    for _ in 0..count {
+        values.push(parse_valtype(reader)?);
+    }
+    Ok(values)
+}
+
+pub(crate) fn parse_valtype(reader: &mut Reader<'_>) -> Result<ValType, Error> {
+    let offset = reader.abs();
+    let tag = reader.u8()?;
+    parse_valtype_tag(reader, offset, tag)
+}
+
+fn parse_valtype_tag(reader: &mut Reader<'_>, offset: usize, tag: u8) -> Result<ValType, Error> {
+    match tag {
+        0x7F => Ok(ValType::I32),
+        0x7E => Ok(ValType::I64),
+        0x7D => Ok(ValType::F32),
+        0x7C => Ok(ValType::F64),
+        0x7B => Ok(ValType::V128),
+        0x63 => Ok(ValType::Ref(RefType {
+            nullable: true,
+            heap: parse_heap(reader)?,
+        })),
+        0x64 => Ok(ValType::Ref(RefType {
+            nullable: false,
+            heap: parse_heap(reader)?,
+        })),
+        0x69..=0x74 => Ok(ValType::Ref(RefType {
+            nullable: true,
+            heap: HeapType::Abstract(
+                abstract_heap(tag).ok_or(Error::malformed(offset, "valtype"))?,
+            ),
+        })),
+        _ => Err(Error::malformed(offset, "valtype")),
+    }
+}
+
+fn parse_heap(reader: &mut Reader<'_>) -> Result<HeapType, Error> {
+    let offset = reader.abs();
+    let value = reader.s33()?;
+    if value >= 0 {
+        let index = u32::try_from(value).map_err(|_| Error::malformed(offset, "heap type"))?;
+        return Ok(HeapType::Index(index));
+    }
+    let heap = match value {
+        -12 => AbstractHeap::NoExn,
+        -13 => AbstractHeap::NoFunc,
+        -14 => AbstractHeap::NoExtern,
+        -15 => AbstractHeap::None,
+        -16 => AbstractHeap::Func,
+        -17 => AbstractHeap::Extern,
+        -18 => AbstractHeap::Any,
+        -19 => AbstractHeap::Eq,
+        -20 => AbstractHeap::I31,
+        -21 => AbstractHeap::Struct,
+        -22 => AbstractHeap::Array,
+        -23 => AbstractHeap::Exn,
+        _ => return Err(Error::malformed(offset, "heap type")),
+    };
+    Ok(HeapType::Abstract(heap))
+}
+
+fn abstract_heap(tag: u8) -> Option<AbstractHeap> {
+    Some(match tag {
+        0x69 => AbstractHeap::Exn,
+        0x6A => AbstractHeap::Array,
+        0x6B => AbstractHeap::Struct,
+        0x6C => AbstractHeap::I31,
+        0x6D => AbstractHeap::Eq,
+        0x6E => AbstractHeap::Any,
+        0x6F => AbstractHeap::Extern,
+        0x70 => AbstractHeap::Func,
+        0x71 => AbstractHeap::None,
+        0x72 => AbstractHeap::NoExtern,
+        0x73 => AbstractHeap::NoFunc,
+        0x74 => AbstractHeap::NoExn,
+        _ => return None,
+    })
+}
+
+fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
+    let offset = reader.abs();
+    match reader.u8()? {
+        0x00 => check_i32_limits(reader.u64()?, None),
+        0x01 => {
+            let min = reader.u64()?;
+            let max = reader.u64()?;
+            check_i32_limits(min, Some(max))
+        }
+        0x02 | 0x03 => Err(Error::unsupported("shared memory")),
+        0x04..=0x07 => Err(Error::unsupported("memory64")),
+        _ => Err(Error::malformed(offset, "memory limits")),
+    }
+}
+
+fn parse_globaltype(reader: &mut Reader<'_>) -> Result<GlobalType, Error> {
+    let ty = parse_valtype(reader)?;
+    let mutable = match parse_mut(reader)? {
+        Mutability::Var => true,
+        Mutability::Const => false,
+    };
+    if !ty.is_int() {
+        return Err(Error::unsupported("non-integer global"));
+    }
+    Ok(GlobalType { mutable, ty })
+}
+
+fn require_executable_func(types: &[DefType], index: u32) -> Result<(), Error> {
+    let ty = types
+        .get(to_index(index)?)
+        .ok_or(Error::invalid("type index"))?;
+    let Composite::Func(func) = &ty.composite else {
+        return Err(Error::invalid("function type"));
+    };
+    if func
+        .params
+        .iter()
+        .chain(func.results.iter())
+        .any(|ty| !ty.is_int())
+    {
+        return Err(Error::unsupported("non-integer function"));
+    }
+    Ok(())
+}
+
+fn parse_imports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    for _ in 0..count {
+        let _module_name = reader.name()?;
+        let _name = reader.name()?;
+        let offset = reader.abs();
+        match reader.u8()? {
+            0x00 => {
+                let type_index = reader.u32()?;
+                require_executable_func(&module.types, type_index)?;
+                let index =
+                    u32::try_from(module.funcs.len()).map_err(|_| Error::resource("functions"))?;
+                module.funcs.push(Func {
+                    type_index,
+                    kind: FuncKind::Import,
+                });
+                module.imports.push(Import {
+                    kind: ImportKind::Func,
+                    index,
+                });
+            }
+            0x01 => return Err(Error::unsupported("table import")),
+            0x02 => {
+                let ty = parse_memtype(reader)?;
+                let index = u32::try_from(module.memories.len())
+                    .map_err(|_| Error::resource("memories"))?;
+                module.memories.push(Memory { ty, imported: true });
+                module.imports.push(Import {
+                    kind: ImportKind::Memory,
+                    index,
+                });
+            }
+            0x03 => {
+                let ty = parse_globaltype(reader)?;
+                let index =
+                    u32::try_from(module.globals.len()).map_err(|_| Error::resource("globals"))?;
+                module.globals.push(Global {
+                    ty,
+                    imported: true,
+                    init: GlobalInit::Import,
+                });
+                module.imports.push(Import {
+                    kind: ImportKind::Global,
+                    index,
+                });
+            }
+            0x04 => return Err(Error::unsupported("tag import")),
+            _ => return Err(Error::malformed(offset, "import kind")),
+        }
+    }
+    Ok(())
+}
+
+fn parse_functions(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    for _ in 0..count {
+        let type_index = reader.u32()?;
+        require_executable_func(&module.types, type_index)?;
+        module.funcs.push(Func {
+            type_index,
+            kind: FuncKind::Pending,
+        });
+    }
+    Ok(())
+}
+
+fn parse_memories(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    for _ in 0..count {
+        let ty = parse_memtype(reader)?;
+        module.memories.push(Memory {
+            ty,
+            imported: false,
+        });
+    }
+    Ok(())
+}
+
+fn parse_globals(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    for _ in 0..count {
+        let ty = parse_globaltype(reader)?;
+        let init = parse_global_init(reader, module, ty)?;
+        module.globals.push(Global {
+            ty,
+            imported: false,
+            init,
+        });
+    }
+    Ok(())
+}
+
+fn parse_global_init(
+    reader: &mut Reader<'_>,
+    module: &Module,
+    ty: GlobalType,
+) -> Result<GlobalInit, Error> {
+    let offset = reader.abs();
+    let opcode = reader.u8()?;
+    let init = match (opcode, ty.ty) {
+        (0x41, ValType::I32) => {
+            let value = reader.s32()?;
+            GlobalInit::I32(u32::from_ne_bytes(value.to_ne_bytes()))
+        }
+        (0x42, ValType::I64) => {
+            let value = reader.s64()?;
+            GlobalInit::I64(u64::from_ne_bytes(value.to_ne_bytes()))
+        }
+        (0x23, _) => {
+            let index = reader.u32()?;
+            let global = module
+                .globals
+                .get(to_index(index)?)
+                .ok_or(Error::invalid("constant global"))?;
+            if !global.imported || global.ty.mutable || global.ty.ty != ty.ty {
+                return Err(Error::invalid("constant global"));
+            }
+            GlobalInit::GlobalGet(index)
+        }
+        (0x41 | 0x42 | 0x43 | 0x44 | 0xD0 | 0xD2 | 0xFB, _) => {
+            return Err(Error::unsupported("constant expression"));
+        }
+        _ => return Err(Error::malformed(offset, "constant expression")),
+    };
+    match reader.u8()? {
+        0x0B => Ok(init),
+        0x41 | 0x42 | 0x43 | 0x44 | 0x23 | 0xD0 | 0xD2 | 0xFB => {
+            Err(Error::unsupported("extended constant expression"))
+        }
+        _ => Err(Error::invalid("constant expression")),
+    }
+}
+
+fn parse_exports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let count = reader.vec_len()?;
+    for _ in 0..count {
+        let name = reader.name()?;
+        if module.exports.iter().any(|export| export.name == name) {
+            return Err(Error::invalid("duplicate export"));
+        }
+        let offset = reader.abs();
+        let kind = match reader.u8()? {
+            0x00 => ExportKind::Func,
+            0x02 => ExportKind::Memory,
+            0x03 => ExportKind::Global,
+            0x01 | 0x04 => return Err(Error::unsupported("table or tag export")),
+            _ => return Err(Error::malformed(offset, "export kind")),
+        };
+        let index = reader.u32()?;
+        let len = match kind {
+            ExportKind::Func => module.funcs.len(),
+            ExportKind::Memory => module.memories.len(),
+            ExportKind::Global => module.globals.len(),
+        };
+        if to_index(index)? >= len {
+            return Err(Error::invalid("export index"));
+        }
+        module.exports.push(Export { name, kind, index });
+    }
+    Ok(())
+}
+
+fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let bodies = reader.vec_len()?;
+    let imports = module
+        .funcs
+        .iter()
+        .filter(|func| matches!(func.kind, FuncKind::Import))
+        .count();
+    let pending = module.funcs.len() - imports;
+    if bodies != pending {
+        return Err(Error::invalid("function body count"));
+    }
+    for slot in 0..bodies {
+        let offset = reader.abs();
+        let size = reader.u32()?;
+        let size = to_index(size).map_err(|_| Error::malformed(offset, "function body"))?;
+        let mut body_reader = reader.split(size)?;
+        let index = imports + slot;
+        let type_index = module
+            .funcs
+            .get(index)
+            .ok_or(Error::invalid("function body count"))?
+            .type_index;
+        let body = compile(
+            &module.types,
+            &module.funcs,
+            module.memories.len(),
+            &module.globals,
+            type_index,
+            &mut body_reader,
+        )?;
+        body_reader.expect_empty()?;
+        module.funcs[index].kind = FuncKind::Defined(body);
+    }
+    Ok(())
+}

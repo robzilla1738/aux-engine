@@ -301,6 +301,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ae-wasm"
+version = "0.1.0"
+dependencies = [
+ "ae-gc",
+]
+
+[[package]]
 name = "ae-webgpu"
 version = "0.1.0"
 dependencies = [

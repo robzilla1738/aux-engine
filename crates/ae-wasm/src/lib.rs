@@ -1,0 +1,68 @@
+#![allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    clippy::items_after_statements,
+    clippy::struct_excessive_bools,
+    clippy::fn_params_excessive_bools,
+    clippy::doc_markdown,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::too_many_arguments,
+    clippy::single_match_else,
+    clippy::match_same_arms,
+    clippy::must_use_candidate,
+    clippy::missing_const_for_fn,
+    clippy::needless_pass_by_value,
+    clippy::option_if_let_else,
+    clippy::redundant_closure_for_method_calls,
+    clippy::cloned_instead_of_copied,
+    clippy::implicit_clone,
+    clippy::if_not_else,
+    clippy::redundant_else,
+    clippy::unreadable_literal,
+    clippy::match_wildcard_for_single_variants,
+    clippy::needless_range_loop,
+    clippy::manual_let_else,
+    clippy::semicolon_if_nothing_returned,
+    clippy::unused_self,
+    clippy::redundant_closure,
+    clippy::collapsible_if,
+    clippy::collapsible_else_if,
+    clippy::needless_collect,
+    clippy::map_unwrap_or,
+    clippy::wildcard_imports,
+    clippy::bool_to_int_with_if,
+    clippy::unnecessary_wraps,
+    clippy::manual_is_variant_and,
+    clippy::useless_conversion,
+    clippy::range_plus_one
+)]
+
+//! Integer WebAssembly interpreter and Wasm GC struct allocator.
+//!
+//! Spec: WebAssembly 3.0 §5 (binary format), §3 (validation), and §4
+//! (execution) for types, imports, functions, memories, globals, exports,
+//! and integer code. Spec: SPEC.md §15.
+//!
+//! Struct and array types are decoded. Structs are allocated in `ae-gc`.
+//! Array values, GC opcodes, and machine code are outside this slice.
+//! This crate does not run the WebAssembly specification suite or WPT.
+
+mod binary;
+mod error;
+mod exec;
+mod gc;
+mod module;
+mod op;
+mod types;
+mod validate;
+
+pub use error::{Error, Trap};
+pub use exec::{ImportValue, Instance, Value};
+pub use gc::{Engine, StructInit, StructRef};
+pub use module::Module;
+
+#[cfg(test)]
+mod tests;

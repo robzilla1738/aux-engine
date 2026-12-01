@@ -1,0 +1,179 @@
+//! Integer opcodes this interpreter executes.
+//!
+//! Spec: WebAssembly 3.0 §5.4 (Binary Format — Instructions), limited to i32
+//! and i64 numeric instructions, structured control, calls, and linear memory.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Width {
+    I32,
+    I64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bin {
+    Add,
+    Sub,
+    Mul,
+    DivS,
+    DivU,
+    RemS,
+    RemU,
+    And,
+    Or,
+    Xor,
+    Shl,
+    ShrS,
+    ShrU,
+    Rotl,
+    Rotr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Un {
+    Clz,
+    Ctz,
+    Popcnt,
+    Eqz,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cmp {
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cvt {
+    WrapI64,
+    ExtendI32S,
+    ExtendI32U,
+    I32Extend8S,
+    I32Extend16S,
+    I64Extend8S,
+    I64Extend16S,
+    I64Extend32S,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemOp {
+    I32Load,
+    I64Load,
+    I32Load8S,
+    I32Load8U,
+    I32Load16S,
+    I32Load16U,
+    I64Load8S,
+    I64Load8U,
+    I64Load16S,
+    I64Load16U,
+    I64Load32S,
+    I64Load32U,
+    I32Store,
+    I64Store,
+    I32Store8,
+    I32Store16,
+    I64Store8,
+    I64Store16,
+    I64Store32,
+}
+
+impl MemOp {
+    pub(crate) const fn access_size(self) -> u32 {
+        match self {
+            Self::I32Load8S
+            | Self::I32Load8U
+            | Self::I64Load8S
+            | Self::I64Load8U
+            | Self::I32Store8
+            | Self::I64Store8 => 1,
+            Self::I32Load16S
+            | Self::I32Load16U
+            | Self::I64Load16S
+            | Self::I64Load16U
+            | Self::I32Store16
+            | Self::I64Store16 => 2,
+            Self::I32Load
+            | Self::I64Load32S
+            | Self::I64Load32U
+            | Self::I32Store
+            | Self::I64Store32 => 4,
+            Self::I64Load | Self::I64Store => 8,
+        }
+    }
+
+    pub(crate) const fn is_store(self) -> bool {
+        matches!(
+            self,
+            Self::I32Store
+                | Self::I64Store
+                | Self::I32Store8
+                | Self::I32Store16
+                | Self::I64Store8
+                | Self::I64Store16
+                | Self::I64Store32
+        )
+    }
+}
+
+/// A validated instruction. Branch targets are instruction indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Op {
+    Unreachable,
+    Nop,
+    Block {
+        params: u32,
+        results: u32,
+        end: u32,
+    },
+    Loop {
+        params: u32,
+        results: u32,
+        end: u32,
+    },
+    If {
+        params: u32,
+        results: u32,
+        else_at: u32,
+        end: u32,
+        has_else: bool,
+    },
+    Else,
+    End,
+    Br(u32),
+    BrIf(u32),
+    BrTable {
+        start: u32,
+        len: u32,
+        default: u32,
+    },
+    Return,
+    Call(u32),
+    Drop,
+    Select,
+    LocalGet(u32),
+    LocalSet(u32),
+    LocalTee(u32),
+    GlobalGet(u32),
+    GlobalSet(u32),
+    Mem {
+        op: MemOp,
+        mem: u32,
+        offset: u32,
+    },
+    MemorySize(u32),
+    MemoryGrow(u32),
+    I32Const(u32),
+    I64Const(u64),
+    Unary(Width, Un),
+    Binary(Width, Bin),
+    Compare(Width, Cmp),
+    Convert(Cvt),
+}

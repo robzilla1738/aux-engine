@@ -2,7 +2,7 @@
 //!
 //! Native ids are stable: they are stored on function cells and restored with the heap.
 //! `0` is a bytecode function. Class `[[Call]]` for a base constructor is the one gap
-//! recorded on the function as `symbol_id == CLASS_CTOR`.
+//! represented on the function object.
 
 use ae_gc::{Gc, GcBarrierToken, GcError, GcScope, Root};
 
@@ -117,6 +117,11 @@ pub(crate) const N_BOUND: u32 = 97;
 pub(crate) const N_BIGINT: u32 = 98;
 pub(crate) const N_BIGINT_AS_INT_N: u32 = 99;
 pub(crate) const N_BIGINT_AS_UINT_N: u32 = 100;
+const N_BIGINT_TO_STRING: u32 = 101;
+const N_BIGINT_TO_LOCALE_STRING: u32 = 102;
+const N_BIGINT_VALUE_OF: u32 = 103;
+
+pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 
 pub(crate) const SYM_ITERATOR: u32 = 1;
 pub(crate) const SYM_UNSCOPABLES: u32 = 2;
@@ -138,6 +143,7 @@ pub(crate) struct Boot {
     pub string_proto: Root<JsCell>,
     pub number_proto: Root<JsCell>,
     pub boolean_proto: Root<JsCell>,
+    pub bigint_proto: Root<JsCell>,
     pub error_proto: Root<JsCell>,
     pub type_error_proto: Root<JsCell>,
     pub reference_error_proto: Root<JsCell>,
@@ -265,10 +271,14 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let regexp_ctor = ctor(scope, "RegExp", 2, N_REGEXP, function_proto, regexp_proto)?;
     let symbol_ctor = make_fn(scope, "Symbol", 0, N_SYMBOL, function_proto, false)?;
-    // Spec: ECMA-262 §21.2.1 (`BigInt` is callable but has no `[[Construct]]`,
-    // like `Symbol` above; wrapper objects and `BigInt.prototype` methods
-    // are absent from this tier).
-    let bigint_ctor = make_fn(scope, "BigInt", 1, N_BIGINT, function_proto, false)?;
+    let bigint_ctor = make_bigint_ctor(scope, function_proto)?;
+    let bigint_proto = install_bigint_prototype(
+        scope,
+        bigint_ctor,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
 
     install(
         scope,
@@ -710,18 +720,6 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let is_array = make_fn(scope, "isArray", 1, N_ARR_IS_ARRAY, function_proto, false)?;
     def_gc(scope, array_ctor, "isArray", is_array, true, false, true)?;
-    // Spec: ECMA-262 §21.2.2.1–2 (`BigInt.asIntN` / `BigInt.asUintN`).
-    let as_int_n = make_fn(scope, "asIntN", 2, N_BIGINT_AS_INT_N, function_proto, false)?;
-    let as_uint_n = make_fn(
-        scope,
-        "asUintN",
-        2,
-        N_BIGINT_AS_UINT_N,
-        function_proto,
-        false,
-    )?;
-    def_gc(scope, bigint_ctor, "asIntN", as_int_n, true, false, true)?;
-    def_gc(scope, bigint_ctor, "asUintN", as_uint_n, true, false, true)?;
     let sym_for = make_fn(scope, "for", 1, N_SYM_FOR, function_proto, false)?;
     let sym_key = make_fn(scope, "keyFor", 1, N_SYM_KEY_FOR, function_proto, false)?;
     def_gc(scope, symbol_ctor, "for", sym_for, true, false, true)?;
@@ -991,6 +989,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         string_proto: scope.root(string_proto)?,
         number_proto: scope.root(number_proto)?,
         boolean_proto: scope.root(boolean_proto)?,
+        bigint_proto: scope.root(bigint_proto)?,
         error_proto: scope.root(error_proto)?,
         type_error_proto: scope.root(type_error_proto)?,
         reference_error_proto: scope.root(reference_error_proto)?,
@@ -1031,6 +1030,10 @@ pub(crate) fn call<'gc>(
         N_REGEXP => regexp_ctor(vm, arg(0), arg(1)),
         N_SYMBOL => symbol_ctor(vm, arg(0), construct),
         N_BIGINT => bigint_ctor_fn(vm, arg(0), construct),
+        N_BIGINT_VALUE_OF => vm.bigint_of(this),
+        N_BIGINT_TO_STRING => bigint_to_string(vm, this, arg(0)),
+        // ECMA-262 §21.2.3.2 permits decimal formatting when ECMA-402 is absent.
+        N_BIGINT_TO_LOCALE_STRING => bigint_to_string(vm, this, Val::undef()),
         N_BIGINT_AS_INT_N => bigint_as_n(vm, arg(0), arg(1), true),
         N_BIGINT_AS_UINT_N => bigint_as_n(vm, arg(0), arg(1), false),
         N_PARSE_INT => Ok(Val::number(parse_int(&vm.to_string(arg(0))?, arg(1), vm)?)),
@@ -1363,6 +1366,27 @@ fn bigint_ctor_fn<'gc>(
     }
     let bigint = vm.bigint_from_value(value)?;
     Ok(vm.new_bigint(bigint))
+}
+
+/// Spec: ECMA-262 §21.2.3.3. Validate the receiver before coercing the radix.
+fn bigint_to_string<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    radix: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let primitive = vm.bigint_of(this)?;
+    let radix = if vm.is_undefined(radix) {
+        10.0
+    } else {
+        vm.to_integer(radix)?
+    };
+    if !(2.0..=36.0).contains(&radix) {
+        return Err(vm.range_error("BigInt radix must be between 2 and 36"));
+    }
+    let bigint = vm
+        .as_bigint(primitive)
+        .ok_or_else(|| host("missing BigInt value"))?;
+    vm.new_string(&bigint.to_string_radix(value::to_uint32(radix)))
 }
 
 /// `BigInt.asIntN` / `BigInt.asUintN` (ECMA-262 §21.2.2.1–2): `ToIndex` on
@@ -2971,6 +2995,117 @@ impl Json<'_> {
     }
 }
 
+/// Spec: ECMA-262 §21.2.1 and §21.2.2.1–2.
+fn make_bigint_ctor<'gc>(
+    scope: &mut GcScope<'gc>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let bigint_ctor = make_fn(scope, "BigInt", 1, N_BIGINT, function_proto, false)?;
+    let as_int_n = make_fn(scope, "asIntN", 2, N_BIGINT_AS_INT_N, function_proto, false)?;
+    let as_uint_n = make_fn(
+        scope,
+        "asUintN",
+        2,
+        N_BIGINT_AS_UINT_N,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, bigint_ctor, "asIntN", as_int_n, true, false, true)?;
+    def_gc(scope, bigint_ctor, "asUintN", as_uint_n, true, false, true)?;
+    Ok(bigint_ctor)
+}
+
+/// Spec: ECMA-262 §21.2.2.3 and §21.2.3.
+fn install_bigint_prototype<'gc>(
+    scope: &mut GcScope<'gc>,
+    ctor: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, object_proto)?;
+    if !scope
+        .get(ctor)?
+        .props
+        .iter()
+        .any(|prop| matches!(&prop.key, Key::Str(name) if name == "prototype"))
+    {
+        def_gc(scope, ctor, "prototype", proto, false, false, false)?;
+    }
+    def_gc(scope, proto, "constructor", ctor, true, false, true)?;
+    install(
+        scope,
+        proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "toLocaleString",
+                id: N_BIGINT_TO_LOCALE_STRING,
+                length: 0,
+            },
+            Method {
+                name: "toString",
+                id: N_BIGINT_TO_STRING,
+                length: 0,
+            },
+            Method {
+                name: "valueOf",
+                id: N_BIGINT_VALUE_OF,
+                length: 0,
+            },
+        ],
+    )?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "BigInt".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(proto)
+}
+
+/// Recover the intrinsic when restoring a snapshot written before it had a root.
+pub(crate) fn restore_bigint_prototype(
+    scope: &mut GcScope<'_>,
+) -> Result<Option<Root<JsCell>>, GcError> {
+    match scope.handle_from_named_root::<JsCell>(BIGINT_PROTO_ROOT) {
+        Ok(_) => return Ok(None),
+        Err(GcError::InvalidRoot) => {}
+        Err(err) => return Err(err),
+    }
+    let global = scope.handle_from_named_root::<JsCell>("global")?;
+    let object_proto = scope.handle_from_named_root::<JsCell>("object.proto")?;
+    let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
+    let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+    let slot =
+        scope.get(global)?.props.iter().position(|prop| {
+            matches!(&prop.key, Key::Str(name) if name == "BigInt") && !prop.accessor
+        });
+    let existing = slot
+        .map(|index| scope.read_field(global, |cell| &cell.props[index].value.edge))
+        .transpose()?
+        .flatten();
+    let ctor = match existing {
+        Some(ctor) if scope.get(ctor)?.native_id == N_BIGINT => ctor,
+        _ => make_bigint_ctor(scope, function_proto)?,
+    };
+    let proto = install_bigint_prototype(scope, ctor, object_proto, string_proto, function_proto)?;
+    Ok(Some(scope.root(proto)?))
+}
+
 fn ordinary<'gc>(scope: &mut GcScope<'gc>) -> Result<Gc<'gc, JsCell>, GcError> {
     scope.alloc(JsCell::ordinary())
 }
@@ -3086,11 +3221,28 @@ fn def_gc<'gc>(
     enumerable: bool,
     configurable: bool,
 ) -> Result<(), GcError> {
+    def_gc_key(
+        scope,
+        obj,
+        Key::Str(key.to_owned()),
+        value,
+        writable,
+        enumerable,
+        configurable,
+    )
+}
+
+fn def_gc_key<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: Key,
+    value: Gc<'gc, JsCell>,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+) -> Result<(), GcError> {
     scope.mutate_cell(obj, |cell, token| {
-        let mut prop = Prop::data(
-            Key::Str(key.to_owned()),
-            value::heap_bits(value.compressed().raw()),
-        );
+        let mut prop = Prop::data(key, value::heap_bits(value.compressed().raw()));
         prop.value.edge = token.field(value);
         prop.writable = writable;
         prop.enumerable = enumerable;
@@ -3106,15 +3258,7 @@ fn def_sym<'gc>(
     symbol: u32,
     value: Gc<'gc, JsCell>,
 ) -> Result<(), GcError> {
-    scope.mutate_cell(obj, |cell, token| {
-        let mut prop = Prop::data(Key::Sym(symbol), value::heap_bits(value.compressed().raw()));
-        prop.value.edge = token.field(value);
-        prop.writable = true;
-        prop.enumerable = false;
-        prop.configurable = true;
-        cell.props.push(prop);
-    })?;
-    Ok(())
+    def_gc_key(scope, obj, Key::Sym(symbol), value, true, false, true)
 }
 
 fn def_num<'gc>(

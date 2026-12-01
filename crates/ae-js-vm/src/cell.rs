@@ -34,6 +34,8 @@ pub(crate) const KIND_ERROR: u8 = 9;
 pub(crate) const KIND_ARGUMENTS: u8 = 10;
 /// Array or for-in iterator.
 pub(crate) const KIND_ITER: u8 = 11;
+/// Boxed BigInt.
+pub(crate) const KIND_BIGINT: u8 = 12;
 
 /// `var`
 pub(crate) const BIND_VAR: u8 = 0;
@@ -162,8 +164,8 @@ pub(crate) struct JsCell {
     pub native_id: u32,
     /// Bytecode function index.
     pub func_id: u32,
-    /// Symbol id for a boxed symbol, or a well-known symbol stored as data.
-    pub symbol_id: u32,
+    /// Index of the realm value for a boxed BigInt.
+    pub primitive_id: u32,
     /// Iterator cursor.
     pub iter_index: u32,
     /// Array length, or `Function.length`.
@@ -225,7 +227,7 @@ impl JsCell {
             iter_done: false,
             native_id: 0,
             func_id: 0,
-            symbol_id: 0,
+            primitive_id: 0,
             iter_index: 0,
             length: 0.0,
             number: 0.0,
@@ -320,7 +322,7 @@ impl SnapshotCodec for JsCell {
         out.push(u8::from(self.iter_done));
         push_u32(&mut out, self.native_id);
         push_u32(&mut out, self.func_id);
-        push_u32(&mut out, self.symbol_id);
+        push_u32(&mut out, self.primitive_id);
         push_u32(&mut out, self.iter_index);
         push_f64(&mut out, self.length);
         push_f64(&mut out, self.number);
@@ -395,7 +397,7 @@ impl SnapshotCodec for JsCell {
         cell.iter_done = cur.u8()? == 1;
         cell.native_id = cur.u32()?;
         cell.func_id = cur.u32()?;
-        cell.symbol_id = cur.u32()?;
+        cell.primitive_id = cur.u32()?;
         cell.iter_index = cur.u32()?;
         cell.length = cur.f64()?;
         cell.number = cur.f64()?;

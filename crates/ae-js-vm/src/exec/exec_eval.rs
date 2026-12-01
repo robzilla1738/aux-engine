@@ -13,8 +13,8 @@ use ae_regex::RegExp;
 
 use crate::bigint::BigInt;
 use crate::cell::{
-    JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_BOOL, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER,
-    KIND_ORDINARY, KIND_REGEXP, KIND_STRING,
+    JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FUNCTION,
+    KIND_NUMBER, KIND_ORDINARY, KIND_REGEXP, KIND_STRING,
 };
 use crate::native::SYM_TO_PRIMITIVE;
 use crate::value::{
@@ -212,6 +212,20 @@ impl<'gc> Interp<'gc> {
         } else {
             Some(value::payload(val.bits))
         }
+    }
+
+    /// Spec: ECMA-262 §21.2.3.4.1 (ThisBigIntValue).
+    pub(crate) fn bigint_of(&mut self, val: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.bigint_id(val).is_some() {
+            return Ok(val);
+        }
+        if let Some(cell) = val.cell {
+            let cell = self.scope.get(cell).map_err(fail_gc)?;
+            if cell.kind == KIND_BIGINT {
+                return Ok(Val::bigint(cell.primitive_id));
+            }
+        }
+        Err(self.type_error("BigInt method called on an incompatible receiver"))
     }
 
     /// The mathematical value behind a `BigInt` immediate, if any
@@ -567,6 +581,17 @@ impl<'gc> Interp<'gc> {
         }
         if let Some(bit) = self.as_bool(val) {
             return self.new_bool_box(bit);
+        }
+        // Spec: ECMA-262 §7.1.18 (ToObject on a BigInt).
+        if let Some(id) = self.bigint_id(val) {
+            let proto = self.bigint_proto;
+            let cell = self.alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_BIGINT);
+                cell.proto = token.field(proto);
+                cell.primitive_id = id;
+                cell
+            })?;
+            return Ok(Val::from_cell(cell));
         }
         Err(self.type_error("Cannot convert value to object"))
     }

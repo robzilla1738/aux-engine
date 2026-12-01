@@ -259,7 +259,7 @@ impl Realm {
         let heap_bytes = cur.bytes_owned()?;
         let heap_image =
             HeapSnapshot::from_bytes(&heap_bytes).map_err(|err| VmError::Host(err.to_string()))?;
-        let (heap, _roots) = GcHeap::restore_snapshot(&heap_image, &self.registry)
+        let (mut heap, _roots) = GcHeap::restore_snapshot(&heap_image, &self.registry)
             .map_err(|err| VmError::Host(err.to_string()))?;
         let prng = cur.u64()?;
         let symbol_len = cur.u32()?;
@@ -311,6 +311,13 @@ impl Realm {
         if cur.index != cur.bytes.len() {
             return Err(VmError::Host("trailing realm snapshot bytes".to_owned()));
         }
+        if let Some(proto) = heap
+            .mutate(|mut scope| native::restore_bigint_prototype(&mut scope))
+            .map_err(host_gc)?
+        {
+            heap.register_named_root(native::BIGINT_PROTO_ROOT, &proto)
+                .map_err(host_gc)?;
+        }
         self.heap = heap;
         self.program = program;
         self.symbols = symbols;
@@ -343,6 +350,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("string.proto", &boot.string_proto),
         ("number.proto", &boot.number_proto),
         ("boolean.proto", &boot.boolean_proto),
+        (native::BIGINT_PROTO_ROOT, &boot.bigint_proto),
         ("error.proto", &boot.error_proto),
         ("type_error.proto", &boot.type_error_proto),
         ("reference_error.proto", &boot.reference_error_proto),
@@ -637,6 +645,7 @@ pub(crate) struct Interp<'gc> {
     string_proto: Gc<'gc, JsCell>,
     number_proto: Gc<'gc, JsCell>,
     boolean_proto: Gc<'gc, JsCell>,
+    bigint_proto: Gc<'gc, JsCell>,
     pub(crate) error_proto: Gc<'gc, JsCell>,
     pub(crate) type_error_proto: Gc<'gc, JsCell>,
     pub(crate) reference_error_proto: Gc<'gc, JsCell>,

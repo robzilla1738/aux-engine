@@ -54,8 +54,7 @@
 //! bits are rebuilt from its [`ae_gc::GcField`] after a moving collection.
 //!
 //! Absent from this tier: modules, `async`, generators, `Proxy`, `WeakMap`,
-//! typed arrays, `BigInt` wrapper objects and `BigInt.prototype` methods (the
-//! `BigInt` global, literals, and their arithmetic are present), `Promise`,
+//! typed arrays, `Intl`, `Promise`,
 //! `Intl`, `Temporal`, `Date`, `Map`/`Set`,
 //! direct `eval` into the caller environment, and an x86-64 or executing JIT.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
@@ -280,6 +279,76 @@ mod tests {
         assert_eq!(
             eval(&mut realm, "BigInt('3') + BigInt.asUintN(4, -1n)")?,
             "18"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bigint_prototype_boxes_converts_and_formats() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var boxed = Object(-18446744073709551617n); typeof boxed"
+            )?,
+            "object"
+        );
+        for source in [
+            "Object.getPrototypeOf(boxed) === BigInt.prototype",
+            "Object.getPrototypeOf(1n) === BigInt.prototype",
+            "Object.getPrototypeOf(BigInt.prototype) === Object.prototype",
+            "BigInt.prototype.constructor === BigInt",
+            "boxed.valueOf() === -18446744073709551617n",
+            "BigInt(boxed) === boxed.valueOf()",
+            "boxed + 1n === -18446744073709551616n",
+            "boxed == -18446744073709551617n",
+            "boxed !== boxed.valueOf()",
+            "BigInt.prototype[Symbol.toStringTag] === 'BigInt'",
+            "BigInt.prototype.toString.length === 0",
+            "BigInt.prototype.toLocaleString.length === 0",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        for (source, expected) in [
+            ("boxed.toString(16)", "-10000000000000001"),
+            ("(18446744073709551616n).toString(16)", "10000000000000000"),
+            (
+                "(35n).toString({ valueOf: function() { return 36.9 } })",
+                "z",
+            ),
+            ("(8n).toString(2)", "1000"),
+            ("(0n).toString(36)", "0"),
+            ("boxed.toLocaleString()", "-18446744073709551617"),
+            ("Object.prototype.toString.call(1n)", "[object BigInt]"),
+            ("Object.prototype.toString.call(boxed)", "[object BigInt]"),
+        ] {
+            assert_eq!(eval(&mut realm, source)?, expected);
+        }
+        assert_throws(&mut realm, "BigInt.prototype.valueOf()", "TypeError")?;
+        assert_throws(
+            &mut realm,
+            "BigInt.prototype.toString.call(Object.create(BigInt.prototype), 1)",
+            "TypeError",
+        )?;
+        assert_throws(&mut realm, "(1n).toString(37)", "RangeError")?;
+        assert_throws(&mut realm, "(1n).toString(null)", "RangeError")?;
+        assert_throws(&mut realm, "(1n).toString(2n)", "TypeError")?;
+        assert_throws(&mut realm, "JSON.stringify(boxed)", "TypeError")?;
+        assert_throws(&mut realm, "JSON.stringify(1n)", "TypeError")?;
+
+        let saved = realm.snapshot()?;
+        realm.restore(&saved)?;
+        realm.collect_minor()?;
+        assert_eq!(
+            eval(&mut realm, "boxed.toString()")?,
+            "-18446744073709551617"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "BigInt.prototype.toJSON = function(key) { return key + ':' + this.toString() }; JSON.stringify({ p: 1n, w: boxed })"
+            )?,
+            r#"{"p":"p:1","w":"w:-18446744073709551617"}"#
         );
         Ok(())
     }

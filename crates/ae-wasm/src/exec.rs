@@ -22,9 +22,9 @@
 //! tail call do not run. `call_ref` and `return_call_ref` call the funcref on
 //! the stack. A null traps. A signature mismatch traps. Instructions after
 //! `return_call_ref` do not run. Neither instruction reads a table slot.
-//! `table.get` pushes the funcref in one slot. A null
-//! slot pushes null and does not trap. `table.set` writes a funcref into one
-//! slot. An index outside the table traps and does not write or grow the
+//! `table.get` pushes the reference in one slot. A null
+//! slot pushes null and does not trap. `table.set` writes that table's reference
+//! into one slot. An index outside the table traps and does not write or grow the
 //! table. A negative `i32` index is out of bounds. `ref.null` pushes null.
 //! `ref.func` pushes a function index. `ref.is_null` pushes 1 for a null funcref or a null exnref.
 //! `ref.as_non_null` pushes the same reference. A null traps and pushes nothing.
@@ -44,12 +44,12 @@
 //! result are allowed. A null does not satisfy a non-null parameter.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
-//! funcref slots and returns the old length. A negative delta, an overflow, a
+//! slots of that table's element type and returns the old length. A negative delta, an overflow, a
 //! new length above the table maximum, or a failed reservation returns
 //! `-1` and writes nothing. An imported table starts as the host slots, and
-//! that maximum is the host's. `table.fill` writes a funcref range and
+//! that maximum is the host's. `table.fill` writes a range of that element type and
 //! does not grow the table. `table.init` copies
-//! function indices from an element segment into that table and does not grow
+//! element items into a table of the same element type and does not grow
 //! it. Both ranges are checked with `u64` addition before any write. `n == 0`
 //! at either end writes nothing and succeeds. `n == 0` past either end traps
 //! with `OutOfBoundsTable` and writes nothing. Passive element prefix `0x01`
@@ -76,7 +76,7 @@ use std::fmt;
 
 use crate::error::{Error, Trap};
 use crate::module::{
-    ConstOp, DataMode, ElemItem, ElemMode, ElemOffset, ExportKind, FuncKind, GlobalInit,
+    ConstOp, DataMode, ElemItem, ElemKind, ElemMode, ElemOffset, ExportKind, FuncKind, GlobalInit,
     ImportKind, Module, Table, to_index,
 };
 use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
@@ -132,6 +132,13 @@ pub enum ImportValue {
         /// Host maximum. Instantiation keeps this when it is within the declared limit.
         maximum: Option<u32>,
     },
+    /// One externref table. `None` is null. `Some` is a host identity.
+    ExternTable {
+        /// Current slots. The length is the table's current size.
+        slots: Vec<Option<u64>>,
+        /// Host maximum. Instantiation keeps this when it is within the declared limit.
+        maximum: Option<u32>,
+    },
     /// Host provides the imported tag. The module declares its type.
     Tag,
 }
@@ -148,6 +155,11 @@ impl fmt::Debug for ImportValue {
             Self::Global(value) => formatter.debug_tuple("Global").field(value).finish(),
             Self::Table { slots, maximum } => formatter
                 .debug_struct("Table")
+                .field("slots", &slots.len())
+                .field("maximum", maximum)
+                .finish(),
+            Self::ExternTable { slots, maximum } => formatter
+                .debug_struct("ExternTable")
                 .field("slots", &slots.len())
                 .field("maximum", maximum)
                 .finish(),
@@ -172,9 +184,41 @@ struct LinearMemory {
 }
 
 #[derive(Debug)]
+enum TableSlots {
+    Func(Vec<Option<u32>>),
+    Extern(Vec<Option<u64>>),
+}
+
+impl TableSlots {
+    fn len(&self) -> usize {
+        match self {
+            Self::Func(slots) => slots.len(),
+            Self::Extern(slots) => slots.len(),
+        }
+    }
+
+    fn kind(&self) -> ElemKind {
+        match self {
+            Self::Func(_) => ElemKind::Func,
+            Self::Extern(_) => ElemKind::Extern,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct TableInstance {
-    slots: Vec<Option<u32>>,
+    slots: TableSlots,
     maximum: Option<u32>,
+}
+
+impl TableInstance {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn kind(&self) -> ElemKind {
+        self.slots.kind()
+    }
 }
 
 struct Frame {
@@ -275,16 +319,13 @@ impl Instance {
             .map_err(|_| Error::resource("tables"))?;
         for declared in &module.tables {
             check_table_limits(*declared)?;
-            let mut slots = Vec::new();
-            if !declared.imported {
-                let len = to_index(declared.minimum)?;
-                slots
-                    .try_reserve(len)
-                    .map_err(|_| Error::resource("table"))?;
-                slots.resize(len, None);
-            }
+            let len = if declared.imported {
+                0
+            } else {
+                to_index(declared.minimum)?
+            };
             tables.push(TableInstance {
-                slots,
+                slots: null_slots(declared.kind, len)?,
                 maximum: declared.maximum,
             });
         }
@@ -315,11 +356,25 @@ impl Instance {
                     *slot = memory;
                 }
                 (ImportKind::Table, ImportValue::Table { slots, maximum }) => {
-                    link_table(module, import.index, &slots, maximum)?;
+                    link_table(module, import.index, ElemKind::Func, slots.len(), maximum)?;
+                    check_func_slots(module, &slots)?;
                     let table = tables
                         .get_mut(to_index(import.index)?)
                         .ok_or(Error::link("table import"))?;
-                    *table = TableInstance { slots, maximum };
+                    *table = TableInstance {
+                        slots: TableSlots::Func(slots),
+                        maximum,
+                    };
+                }
+                (ImportKind::Table, ImportValue::ExternTable { slots, maximum }) => {
+                    link_table(module, import.index, ElemKind::Extern, slots.len(), maximum)?;
+                    let table = tables
+                        .get_mut(to_index(import.index)?)
+                        .ok_or(Error::link("table import"))?;
+                    *table = TableInstance {
+                        slots: TableSlots::Extern(slots),
+                        maximum,
+                    };
                 }
                 (ImportKind::Tag, ImportValue::Tag) => {
                     if to_index(import.index)? >= module.tags.len() {
@@ -415,10 +470,25 @@ impl Instance {
     /// Slots of an exported funcref table. `None` is null. `Some` is a function index.
     ///
     /// # Errors
-    /// No table is exported under `name`.
+    /// No funcref table is exported under `name`.
     pub fn table(&self, name: &str) -> Result<&[Option<u32>], Error> {
         let index = self.export_index(name, ExportKind::Table)?;
-        Ok(self.table_instance(index)?.slots.as_slice())
+        match &self.table_instance(index)?.slots {
+            TableSlots::Func(slots) => Ok(slots.as_slice()),
+            TableSlots::Extern(_) => Err(Error::invalid("table export")),
+        }
+    }
+
+    /// Slots of an exported externref table. `None` is null. `Some` is a host identity.
+    ///
+    /// # Errors
+    /// No externref table is exported under `name`.
+    pub fn extern_table(&self, name: &str) -> Result<&[Option<u64>], Error> {
+        let index = self.export_index(name, ExportKind::Table)?;
+        match &self.table_instance(index)?.slots {
+            TableSlots::Extern(slots) => Ok(slots.as_slice()),
+            TableSlots::Func(_) => Err(Error::invalid("table export")),
+        }
     }
 
     /// Tag and payload of one `catch_ref` or `catch_all_ref` exception.
@@ -542,25 +612,55 @@ impl Instance {
     }
 
     fn table_func(&self, table: u32, index: u32) -> Result<u32, Error> {
-        self.table_at(table, index)?
-            .ok_or(Trap::UninitializedElement.into())
+        match self.table_get(table, index)? {
+            Value::FuncRef(Some(func)) => Ok(func),
+            Value::FuncRef(None) => Err(Trap::UninitializedElement.into()),
+            Value::ExternRef(_)
+            | Value::I32(_)
+            | Value::I64(_)
+            | Value::F32(_)
+            | Value::F64(_)
+            | Value::ExnRef(_) => Err(Error::broken("table")),
+        }
     }
 
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.get`).
-    fn table_at(&self, table: u32, index: u32) -> Result<Option<u32>, Error> {
-        self.table_instance(table)?
-            .slots
-            .get(to_index(index)?)
-            .copied()
-            .ok_or(Trap::OutOfBoundsTable.into())
+    fn table_get(&self, table: u32, index: u32) -> Result<Value, Error> {
+        let at = to_index(index)?;
+        match &self.table_instance(table)?.slots {
+            TableSlots::Func(slots) => slots
+                .get(at)
+                .copied()
+                .map(Value::FuncRef)
+                .ok_or(Trap::OutOfBoundsTable.into()),
+            TableSlots::Extern(slots) => slots
+                .get(at)
+                .copied()
+                .map(Value::ExternRef)
+                .ok_or(Trap::OutOfBoundsTable.into()),
+        }
     }
 
-    /// Spec: WebAssembly 3.0 §4.4.6 (`table.set`).
-    fn table_slot_mut(&mut self, table: u32, index: u32) -> Result<&mut Option<u32>, Error> {
-        self.table_instance_mut(table)?
-            .slots
+    fn write_func(&mut self, table: u32, index: u32, value: Option<u32>) -> Result<(), Error> {
+        let TableSlots::Func(slots) = &mut self.table_instance_mut(table)?.slots else {
+            return Err(Error::broken("table"));
+        };
+        let slot = slots
             .get_mut(to_index(index)?)
-            .ok_or(Trap::OutOfBoundsTable.into())
+            .ok_or(Trap::OutOfBoundsTable)?;
+        *slot = value;
+        Ok(())
+    }
+
+    fn write_extern(&mut self, table: u32, index: u32, value: Option<u64>) -> Result<(), Error> {
+        let TableSlots::Extern(slots) = &mut self.table_instance_mut(table)?.slots else {
+            return Err(Error::broken("table"));
+        };
+        let slot = slots
+            .get_mut(to_index(index)?)
+            .ok_or(Trap::OutOfBoundsTable)?;
+        *slot = value;
+        Ok(())
     }
 
     /// Wasm frames live on `activations`, not the Rust call stack, so a deep
@@ -916,7 +1016,7 @@ impl Instance {
                 return Ok(Flow::ReturnCall(func, args));
             }
             Op::TableSize(table) => {
-                let len = u32::try_from(self.table_instance(table)?.slots.len())
+                let len = u32::try_from(self.table_instance(table)?.len())
                     .map_err(|_| Error::broken("table"))?;
                 stack.push(Value::I32(len));
             }
@@ -926,13 +1026,22 @@ impl Instance {
             Op::TableFill(table) => self.table_fill(stack, table)?,
             Op::TableGet(table) => {
                 let index = pop_i32(stack)?;
-                stack.push(Value::FuncRef(self.table_at(table, index)?));
+                stack.push(self.table_get(table, index)?);
             }
             Op::TableSet(table) => {
-                let value = pop_funcref(stack)?;
-                let index = pop_i32(stack)?;
-                let slot = self.table_slot_mut(table, index)?;
-                *slot = value;
+                let kind = self.table_instance(table)?.kind();
+                match kind {
+                    ElemKind::Func => {
+                        let value = pop_funcref(stack)?;
+                        let index = pop_i32(stack)?;
+                        self.write_func(table, index, value)?;
+                    }
+                    ElemKind::Extern => {
+                        let value = pop_externref(stack)?;
+                        let index = pop_i32(stack)?;
+                        self.write_extern(table, index, value)?;
+                    }
+                }
             }
             Op::RefNull => stack.push(Value::FuncRef(None)),
             Op::RefNullExn => stack.push(Value::ExnRef(None)),
@@ -1294,8 +1403,9 @@ impl Instance {
         copy_from_segment(memory, segment, start, from, count)
     }
 
-    /// Copy `n` funcref slots from element segment `elem` at `src` into the
-    /// table at `dest`. A null item writes a null slot.
+    /// Copy `n` slots from element segment `elem` at `src` into the table at
+    /// `dest`. A null item writes a null slot. The segment element type matches
+    /// the table.
     ///
     /// Both ranges are checked before any write. The trap is `OutOfBoundsTable`.
     /// `n == 0` at either end succeeds and writes nothing. `n == 0` past either
@@ -1306,14 +1416,17 @@ impl Instance {
         let src = pop_i32(stack)?;
         let dest = pop_i32(stack)?;
         let elem_at = to_index(elem)?;
-        let table_len = self.table_instance(table)?.slots.len();
-        let seg_len = self
+        let table_len = self.table_instance(table)?.len();
+        let segment = self
             .module
             .elements
             .get(elem_at)
-            .ok_or(Error::broken("element"))?
-            .funcs
-            .len();
+            .ok_or(Error::broken("element"))?;
+        let seg_len = segment.funcs.len();
+        let seg_kind = segment.kind;
+        if self.table_instance(table)?.kind() != seg_kind {
+            return Err(Error::broken("element"));
+        }
         table_range_fits(dest, len, table_len)?;
         table_range_fits(src, len, seg_len)?;
         let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
@@ -1335,10 +1448,10 @@ impl Instance {
             .get_mut(to_index(table)?)
             .ok_or(Error::broken("table"))?
             .slots;
-        copy_from_elems(slots, funcs, globals, start, from, count)
+        copy_items(slots, funcs, globals, start, from, count)
     }
 
-    /// Copy `n` funcref slots from `src` to `dest` within or between tables.
+    /// Copy `n` slots from `src` to `dest` within or between tables of one element type.
     ///
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.copy`).
     ///
@@ -1351,15 +1464,17 @@ impl Instance {
         let len = pop_i32(stack)?;
         let src_index = pop_i32(stack)?;
         let dest_index = pop_i32(stack)?;
-        table_range_fits(dest_index, len, self.table_instance(dst)?.slots.len())?;
-        table_range_fits(src_index, len, self.table_instance(src)?.slots.len())?;
+        table_range_fits(dest_index, len, self.table_instance(dst)?.len())?;
+        table_range_fits(src_index, len, self.table_instance(src)?.len())?;
+        if self.table_instance(dst)?.kind() != self.table_instance(src)?.kind() {
+            return Err(Error::broken("table"));
+        }
         if dst == src {
-            return copy_within_table(
-                &mut self.table_instance_mut(dst)?.slots,
-                dest_index,
-                src_index,
-                len,
-            );
+            let slots = &mut self.table_instance_mut(dst)?.slots;
+            return match slots {
+                TableSlots::Func(slots) => copy_within_slots(slots, dest_index, src_index, len),
+                TableSlots::Extern(slots) => copy_within_slots(slots, dest_index, src_index, len),
+            };
         }
         let [dest, source] = self
             .tables
@@ -1368,91 +1483,102 @@ impl Instance {
         let dest_index = to_index(dest_index)?;
         let src_index = to_index(src_index)?;
         let len = to_index(len)?;
-        dest.slots[dest_index..dest_index + len]
-            .copy_from_slice(&source.slots[src_index..src_index + len]);
+        let dest_end = dest_index.checked_add(len).ok_or(Error::broken("table"))?;
+        let src_end = src_index.checked_add(len).ok_or(Error::broken("table"))?;
+        match (&mut dest.slots, &source.slots) {
+            (TableSlots::Func(dest), TableSlots::Func(source)) => {
+                let to = dest
+                    .get_mut(dest_index..dest_end)
+                    .ok_or(Error::broken("table"))?;
+                let from = source
+                    .get(src_index..src_end)
+                    .ok_or(Error::broken("table"))?;
+                if to.len() != from.len() {
+                    return Err(Error::broken("table"));
+                }
+                to.copy_from_slice(from);
+            }
+            (TableSlots::Extern(dest), TableSlots::Extern(source)) => {
+                let to = dest
+                    .get_mut(dest_index..dest_end)
+                    .ok_or(Error::broken("table"))?;
+                let from = source
+                    .get(src_index..src_end)
+                    .ok_or(Error::broken("table"))?;
+                if to.len() != from.len() {
+                    return Err(Error::broken("table"));
+                }
+                to.copy_from_slice(from);
+            }
+            (TableSlots::Func(_), TableSlots::Extern(_))
+            | (TableSlots::Extern(_), TableSlots::Func(_)) => {
+                return Err(Error::broken("table"));
+            }
+        }
         Ok(())
     }
 
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.grow`).
     ///
-    /// Pops the `i32` delta, then the funcref filler, and appends that many
+    /// Pops the `i32` delta, then the element filler, and appends that many
     /// slots. The old length is pushed. A negative delta, overflow, a new
     /// length above the selected table maximum, or a failed `try_reserve` pushes
     /// `u32::MAX` and leaves the table unchanged. Delta 0 pushes the current
     /// length and writes nothing. A null filler appends `None`.
     fn table_grow(&mut self, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
         let delta = pop_i32(stack)?;
-        let filler = pop_funcref(stack)?;
-        let old = u32::try_from(self.table_instance(table)?.slots.len())
-            .map_err(|_| Error::broken("table"))?;
-        let grown = self.append_funcrefs(table, old, delta, filler)?;
+        let kind = self.table_instance(table)?.kind();
+        let old =
+            u32::try_from(self.table_instance(table)?.len()).map_err(|_| Error::broken("table"))?;
+        let maximum = self.table_instance(table)?.maximum;
+        let grown = match kind {
+            ElemKind::Func => {
+                let filler = pop_funcref(stack)?;
+                let TableSlots::Func(slots) = &mut self.table_instance_mut(table)?.slots else {
+                    return Err(Error::broken("table"));
+                };
+                grow_into(slots, old, delta, maximum, filler)
+            }
+            ElemKind::Extern => {
+                let filler = pop_externref(stack)?;
+                let TableSlots::Extern(slots) = &mut self.table_instance_mut(table)?.slots else {
+                    return Err(Error::broken("table"));
+                };
+                grow_into(slots, old, delta, maximum, filler)
+            }
+        };
         stack.push(Value::I32(grown));
         Ok(())
     }
 
-    /// Append `delta` copies of `filler`, or return `u32::MAX` without writing.
-    ///
-    /// A negative `delta` fails. A non-negative delta fails only when
-    /// `checked_add` overflows, the new length is above the table maximum,
-    /// or `try_reserve` fails. There is no element cap. `Ok(u32::MAX)` is the
-    /// grow failure result, which is also a legal length when delta is 0 and
-    /// the table is already that long.
-    fn append_funcrefs(
-        &mut self,
-        table: u32,
-        old: u32,
-        delta: u32,
-        filler: Option<u32>,
-    ) -> Result<u32, Error> {
-        if i32::from_ne_bytes(delta.to_ne_bytes()) < 0 {
-            return Ok(u32::MAX);
-        }
-        let Some(new_len) = old.checked_add(delta) else {
-            return Ok(u32::MAX);
-        };
-        let table = self.table_instance_mut(table)?;
-        let maximum = table.maximum;
-        if maximum.is_some_and(|max| new_len > max) {
-            return Ok(u32::MAX);
-        }
-        if delta == 0 {
-            return Ok(old);
-        }
-        let Ok(extra) = usize::try_from(delta) else {
-            return Ok(u32::MAX);
-        };
-        let Ok(slots) = usize::try_from(new_len) else {
-            return Ok(u32::MAX);
-        };
-        if table.slots.try_reserve(extra).is_err() {
-            return Ok(u32::MAX);
-        }
-        table.slots.resize(slots, filler);
-        Ok(old)
-    }
-
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.fill`).
     ///
-    /// Pops the `i32` length, the funcref filler, then the `i32` destination.
+    /// Pops the `i32` length, the element filler, then the `i32` destination.
     /// The end is `u64` addition, checked before any write. `n == 0` at
     /// `dest == table.len()` writes nothing and succeeds. `n == 0` past the
     /// end, and any other range outside the table, traps with
     /// `OutOfBoundsTable` and writes nothing. The table is not grown.
     fn table_fill(&mut self, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
         let len = pop_i32(stack)?;
-        let filler = pop_funcref(stack)?;
-        let dest = pop_i32(stack)?;
-        table_range_fits(dest, len, self.table_instance(table)?.slots.len())?;
-        let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
-        let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
-        let end = start.checked_add(count).ok_or(Error::broken("table"))?;
-        let region = self
-            .table_instance_mut(table)?
-            .slots
-            .get_mut(start..end)
-            .ok_or(Error::broken("table"))?;
-        region.fill(filler);
-        Ok(())
+        let kind = self.table_instance(table)?.kind();
+        match kind {
+            ElemKind::Func => {
+                let filler = pop_funcref(stack)?;
+                let dest = pop_i32(stack)?;
+                let TableSlots::Func(slots) = &mut self.table_instance_mut(table)?.slots else {
+                    return Err(Error::broken("table"));
+                };
+                fill_range(slots, dest, len, filler)
+            }
+            ElemKind::Extern => {
+                let filler = pop_externref(stack)?;
+                let dest = pop_i32(stack)?;
+                let TableSlots::Extern(slots) = &mut self.table_instance_mut(table)?.slots else {
+                    return Err(Error::broken("table"));
+                };
+                fill_range(slots, dest, len, filler)
+            }
+        }
     }
 
     /// Empty one data segment. Memory is not written. A second drop succeeds.
@@ -1506,7 +1632,7 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
     }
 }
 
-/// Copy active element segments into their indexed funcref tables.
+/// Copy active element segments into their tables.
 ///
 /// Spec: WebAssembly 3.0 §4.5.4 (Instantiation).
 ///
@@ -1518,7 +1644,7 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
 /// `len == 0` at `offset == table.len()` writes nothing and succeeds. Out of
 /// range is `Trap::OutOfBoundsTable` and that segment writes nothing. A null
 /// item writes `None` and does not trap. A `global.get` item writes that
-/// global's funcref. After a successful copy,
+/// global's reference. After a successful copy,
 /// `segment.funcs` is emptied. The table is not grown. A later failure drops
 /// this table and returns no instance.
 fn init_elements(
@@ -1534,28 +1660,42 @@ fn init_elements(
         else {
             continue;
         };
-        let table = &mut tables
+        let kind = module.elements[index].kind;
+        let slots = &mut tables
             .get_mut(to_index(table)?)
             .ok_or(Error::invalid("element table"))?
             .slots;
+        if slots.kind() != kind {
+            return Err(Error::broken("element"));
+        }
         let offset = elem_offset(&module.const_exprs, globals, offset_expr)?;
         let count = u64::try_from(module.elements[index].funcs.len())
             .map_err(|_| Error::resource("elements"))?;
         let end = u64::from(offset)
             .checked_add(count)
             .ok_or(Error::Trap(Trap::OutOfBoundsTable))?;
-        let table_len = u64::try_from(table.len()).map_err(|_| Error::resource("table"))?;
+        let table_len = u64::try_from(slots.len()).map_err(|_| Error::resource("table"))?;
         // A zero-length segment may end exactly at the table length.
         if end > table_len {
             return Err(Error::Trap(Trap::OutOfBoundsTable));
         }
         let start = usize::try_from(offset).map_err(|_| Error::Trap(Trap::OutOfBoundsTable))?;
-        for delta in 0..module.elements[index].funcs.len() {
+        let len = module.elements[index].funcs.len();
+        for delta in 0..len {
             let item = module.elements[index].funcs[delta];
-            let func = elem_item(globals, item)?;
             let slot = start.checked_add(delta).ok_or(Error::broken("table"))?;
-            let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
-            *entry = func;
+            match slots {
+                TableSlots::Func(table) => {
+                    let func = elem_func(globals, item)?;
+                    let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
+                    *entry = func;
+                }
+                TableSlots::Extern(table) => {
+                    let value = elem_extern(globals, item)?;
+                    let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
+                    *entry = value;
+                }
+            }
         }
         module.elements[index].funcs = Vec::new();
     }
@@ -1748,12 +1888,14 @@ fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
 
 /// The host length must fit in `u32` and be at least the declared minimum.
 /// When the host maximum is set, the length must not exceed it. A declared
-/// maximum requires a host maximum no larger than that declaration. Each
-/// `Some` slot must be a function index in this module.
+/// maximum requires a host maximum no larger than that declaration.
+/// `kind` must be the table's element type. A funcref import checks each
+/// `Some` slot in `check_func_slots`.
 fn link_table(
     module: &Module,
     index: u32,
-    slots: &[Option<u32>],
+    kind: ElemKind,
+    len: usize,
     maximum: Option<u32>,
 ) -> Result<(), Error> {
     let declared = module
@@ -1764,7 +1906,10 @@ fn link_table(
     if !declared.imported {
         return Err(Error::link("table import"));
     }
-    let len = u32::try_from(slots.len()).map_err(|_| Error::link("table import"))?;
+    if declared.kind != kind {
+        return Err(Error::link("import kind"));
+    }
+    let len = u32::try_from(len).map_err(|_| Error::link("table import"))?;
     if maximum.is_some_and(|max| len > max) || len < declared.minimum {
         return Err(Error::link("table import"));
     }
@@ -1775,6 +1920,11 @@ fn link_table(
     if !maximum_fits {
         return Err(Error::link("table import"));
     }
+    Ok(())
+}
+
+/// Each `Some` slot must be a function index in this module.
+fn check_func_slots(module: &Module, slots: &[Option<u32>]) -> Result<(), Error> {
     let functions = u32::try_from(module.funcs.len()).map_err(|_| Error::link("table import"))?;
     if slots
         .iter()
@@ -1783,6 +1933,27 @@ fn link_table(
         return Err(Error::link("table import"));
     }
     Ok(())
+}
+
+fn null_slots(kind: ElemKind, len: usize) -> Result<TableSlots, Error> {
+    match kind {
+        ElemKind::Func => {
+            let mut slots = Vec::new();
+            slots
+                .try_reserve(len)
+                .map_err(|_| Error::resource("table"))?;
+            slots.resize(len, None);
+            Ok(TableSlots::Func(slots))
+        }
+        ElemKind::Extern => {
+            let mut slots = Vec::new();
+            slots
+                .try_reserve(len)
+                .map_err(|_| Error::resource("table"))?;
+            slots.resize(len, None);
+            Ok(TableSlots::Extern(slots))
+        }
+    }
 }
 
 fn import_memory(
@@ -2001,6 +2172,18 @@ fn pop_funcref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
     }
 }
 
+fn pop_externref(stack: &mut Vec<Value>) -> Result<Option<u64>, Error> {
+    match pop(stack)? {
+        Value::ExternRef(value) => Ok(value),
+        Value::I32(_)
+        | Value::I64(_)
+        | Value::F32(_)
+        | Value::F64(_)
+        | Value::FuncRef(_)
+        | Value::ExnRef(_) => Err(Error::broken("externref operand")),
+    }
+}
+
 fn pop_exnref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
     match pop(stack)? {
         Value::ExnRef(exn) => Ok(exn),
@@ -2058,12 +2241,13 @@ fn table_range_fits(offset: u32, len: u32, slots: usize) -> Result<(), Error> {
     }
 }
 
-/// Copy `len` funcref slots from `funcs` into `table`. The buffers do not alias.
+/// Copy `len` element items into `slots`. The buffers do not alias.
 ///
-/// `None` is a null funcref. Callers reject an out-of-range access before this
-/// runs, so a trap writes nothing. No second copy of `funcs` is allocated.
-fn copy_from_elems(
-    table: &mut [Option<u32>],
+/// Callers reject an out-of-range access before this runs, so a trap writes
+/// nothing. No second copy of `funcs` is allocated. A kind mismatch is broken
+/// and writes nothing.
+fn copy_items(
+    slots: &mut TableSlots,
     funcs: &[ElemItem],
     globals: &[Value],
     dest: usize,
@@ -2073,27 +2257,104 @@ fn copy_from_elems(
     let dest_end = dest.checked_add(len).ok_or(Error::broken("table"))?;
     let src_end = src.checked_add(len).ok_or(Error::broken("table"))?;
     let from = funcs.get(src..src_end).ok_or(Error::broken("element"))?;
-    let to = table
-        .get_mut(dest..dest_end)
-        .ok_or(Error::broken("table"))?;
-    if to.len() != from.len() {
-        return Err(Error::broken("table"));
-    }
-    for (slot, item) in to.iter_mut().zip(from) {
-        *slot = elem_item(globals, *item)?;
+    match slots {
+        TableSlots::Func(table) => {
+            let to = table
+                .get_mut(dest..dest_end)
+                .ok_or(Error::broken("table"))?;
+            if to.len() != from.len() {
+                return Err(Error::broken("table"));
+            }
+            for (slot, item) in to.iter_mut().zip(from) {
+                *slot = elem_func(globals, *item)?;
+            }
+        }
+        TableSlots::Extern(table) => {
+            let to = table
+                .get_mut(dest..dest_end)
+                .ok_or(Error::broken("table"))?;
+            if to.len() != from.len() {
+                return Err(Error::broken("table"));
+            }
+            for (slot, item) in to.iter_mut().zip(from) {
+                *slot = elem_extern(globals, *item)?;
+            }
+        }
     }
     Ok(())
 }
 
 /// `Func` is already a funcref. `Global` reads an immutable nullable funcref.
-fn elem_item(globals: &[Value], item: ElemItem) -> Result<Option<u32>, Error> {
+fn elem_func(globals: &[Value], item: ElemItem) -> Result<Option<u32>, Error> {
     match item {
         ElemItem::Func(func) => Ok(func),
         ElemItem::Global(index) => match globals.get(to_index(index)?).copied() {
             Some(Value::FuncRef(func)) => Ok(func),
             _ => Err(Error::broken("element item")),
         },
+        ElemItem::ExternNull => Err(Error::broken("element item")),
     }
+}
+
+/// `ExternNull` is a null host reference. `Global` reads an immutable externref.
+fn elem_extern(globals: &[Value], item: ElemItem) -> Result<Option<u64>, Error> {
+    match item {
+        ElemItem::ExternNull => Ok(None),
+        ElemItem::Global(index) => match globals.get(to_index(index)?).copied() {
+            Some(Value::ExternRef(value)) => Ok(value),
+            _ => Err(Error::broken("element item")),
+        },
+        ElemItem::Func(_) => Err(Error::broken("element item")),
+    }
+}
+
+/// Append `delta` copies of `filler`, or return `u32::MAX` without writing.
+///
+/// A negative `delta` fails. A non-negative delta fails only when
+/// `checked_add` overflows, the new length is above the table maximum,
+/// or `try_reserve` fails. There is no element cap. `u32::MAX` is the
+/// grow failure result, which is also a legal length when delta is 0 and
+/// the table is already that long.
+fn grow_into<T: Copy>(
+    slots: &mut Vec<T>,
+    old: u32,
+    delta: u32,
+    maximum: Option<u32>,
+    filler: T,
+) -> u32 {
+    if i32::from_ne_bytes(delta.to_ne_bytes()) < 0 {
+        return u32::MAX;
+    }
+    let Some(new_len) = old.checked_add(delta) else {
+        return u32::MAX;
+    };
+    if maximum.is_some_and(|max| new_len > max) {
+        return u32::MAX;
+    }
+    if delta == 0 {
+        return old;
+    }
+    let Ok(extra) = usize::try_from(delta) else {
+        return u32::MAX;
+    };
+    let Ok(len) = usize::try_from(new_len) else {
+        return u32::MAX;
+    };
+    if slots.try_reserve(extra).is_err() {
+        return u32::MAX;
+    }
+    slots.resize(len, filler);
+    old
+}
+
+fn fill_range<T: Copy>(slots: &mut [T], dest: u32, len: u32, filler: T) -> Result<(), Error> {
+    table_range_fits(dest, len, slots.len())?;
+    let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
+    let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
+    let end = start.checked_add(count).ok_or(Error::broken("table"))?;
+    let region = slots.get_mut(start..end).ok_or(Error::broken("table"))?;
+    region.fill(filler);
+    Ok(())
 }
 
 /// Copy `len` bytes from `segment` into `memory`. The buffers do not alias.
@@ -2151,18 +2412,13 @@ fn move_byte(bytes: &mut [u8], dest: usize, src: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// Move `len` funcref slots inside one table, like `memmove`.
+/// Move `len` slots inside one table, like `memmove`.
 ///
-/// Copy forward when `dest <= src` and backward when `dest > src`. Each step
-/// copies one `Option<u32>`. An empty slot stays empty. Callers reject an
-/// out-of-range access before this runs, so a trap writes nothing. The table
-/// length does not change and no second table is allocated.
-fn copy_within_table(
-    slots: &mut [Option<u32>],
-    dest: u32,
-    src: u32,
-    len: u32,
-) -> Result<(), Error> {
+/// Copy forward when `dest <= src` and backward when `dest > src`. An empty
+/// slot stays empty. Callers reject an out-of-range access before this runs,
+/// so a trap writes nothing. The table length does not change and no second
+/// table is allocated.
+fn copy_within_slots<T: Copy>(slots: &mut [T], dest: u32, src: u32, len: u32) -> Result<(), Error> {
     let dest = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
     let src = usize::try_from(src).map_err(|_| Error::broken("table"))?;
     let len = usize::try_from(len).map_err(|_| Error::broken("table"))?;
@@ -2171,7 +2427,8 @@ fn copy_within_table(
         while index < len {
             let from = src.checked_add(index).ok_or(Error::broken("table"))?;
             let to = dest.checked_add(index).ok_or(Error::broken("table"))?;
-            move_slot(slots, to, from)?;
+            let slot = *slots.get(from).ok_or(Error::broken("table"))?;
+            *slots.get_mut(to).ok_or(Error::broken("table"))? = slot;
             index = index.checked_add(1).ok_or(Error::broken("table"))?;
         }
     } else {
@@ -2180,15 +2437,10 @@ fn copy_within_table(
             index = index.checked_sub(1).ok_or(Error::broken("table"))?;
             let from = src.checked_add(index).ok_or(Error::broken("table"))?;
             let to = dest.checked_add(index).ok_or(Error::broken("table"))?;
-            move_slot(slots, to, from)?;
+            let slot = *slots.get(from).ok_or(Error::broken("table"))?;
+            *slots.get_mut(to).ok_or(Error::broken("table"))? = slot;
         }
     }
-    Ok(())
-}
-
-fn move_slot(slots: &mut [Option<u32>], dest: usize, src: usize) -> Result<(), Error> {
-    let slot = *slots.get(src).ok_or(Error::broken("table"))?;
-    *slots.get_mut(dest).ok_or(Error::broken("table"))? = slot;
     Ok(())
 }
 

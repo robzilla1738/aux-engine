@@ -8,8 +8,9 @@
 //! wrap modulo 2^32 and then the access must fall inside the memory. f32 and
 //! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
 //! canonicalize NaN. Non-trapping conversions and reinterpret are implemented.
-//! Reinterpret copies bits and does not canonicalize a NaN. Truncating
-//! float-to-int conversions are not implemented.
+//! Reinterpret copies bits and does not canonicalize a NaN. Non-saturating
+//! truncating float-to-int conversions trap when the truncated value is NaN,
+//! infinite, or out of range.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -1314,11 +1315,12 @@ fn cmp_u64(op: Cmp, left: u64, right: u64) -> bool {
     }
 }
 
-/// Spec: WebAssembly 3.0 §4.3 (`convert`, `demote`, `promote`, `reinterpret`).
+/// Spec: WebAssembly 3.0 §4.3 (`convert`, `demote`, `promote`, `reinterpret`)
+/// and numeric `trunc_s` / `trunc_u`.
 /// Integer-to-float conversion is a Rust `as` cast (IEEE roundTiesToEven) and
 /// does not trap. Unsigned conversions read the bits as `u32` or `u64`.
 /// Reinterpret copies IEEE-754 bits with `from_bits` and `to_bits` and does
-/// not canonicalize a NaN. Truncating float-to-int conversions stay unsupported.
+/// not canonicalize a NaN. `trunc_s` and `trunc_u` are partial.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_lossless,
@@ -1389,6 +1391,30 @@ fn convert(op: Cvt, value: Value) -> Result<Value, Error> {
         Cvt::F64PromoteF32 => Ok(Value::F64(
             (f32::from_bits(f32_bits(value)?) as f64).to_bits(),
         )),
+        Cvt::I32TruncF32S => Ok(Value::I32(trunc_i32_s(finite_trunc_f32(f32_bits(
+            value,
+        )?)?)?)),
+        Cvt::I32TruncF32U => Ok(Value::I32(trunc_i32_u(finite_trunc_f32(f32_bits(
+            value,
+        )?)?)?)),
+        Cvt::I32TruncF64S => Ok(Value::I32(trunc_i32_s(finite_trunc_f64(f64_bits(
+            value,
+        )?)?)?)),
+        Cvt::I32TruncF64U => Ok(Value::I32(trunc_i32_u(finite_trunc_f64(f64_bits(
+            value,
+        )?)?)?)),
+        Cvt::I64TruncF32S => Ok(Value::I64(trunc_i64_s(finite_trunc_f32(f32_bits(
+            value,
+        )?)?)?)),
+        Cvt::I64TruncF32U => Ok(Value::I64(trunc_i64_u(finite_trunc_f32(f32_bits(
+            value,
+        )?)?)?)),
+        Cvt::I64TruncF64S => Ok(Value::I64(trunc_i64_s(finite_trunc_f64(f64_bits(
+            value,
+        )?)?)?)),
+        Cvt::I64TruncF64U => Ok(Value::I64(trunc_i64_u(finite_trunc_f64(f64_bits(
+            value,
+        )?)?)?)),
         Cvt::I32ReinterpretF32 => Ok(Value::I32(f32::from_bits(f32_bits(value)?).to_bits())),
         Cvt::I64ReinterpretF64 => Ok(Value::I64(f64::from_bits(f64_bits(value)?).to_bits())),
         Cvt::F32ReinterpretI32 => Ok(Value::F32(f32::from_bits(i32_bits(value)?).to_bits())),
@@ -1422,4 +1448,69 @@ fn f64_bits(value: Value) -> Result<u64, Error> {
         Value::F64(bits) => Ok(bits),
         Value::I32(_) | Value::I64(_) | Value::F32(_) => Err(Error::broken("convert")),
     }
+}
+
+// Signed bounds are `-2^(N-1)` inclusive and `2^(N-1)` exclusive.
+// Unsigned bounds are `0` inclusive and `2^N` exclusive. `-0` compares equal
+// to `+0`, so it stays in range and becomes 0. `trunc(z)` is integral, so
+// this matches `-2^(N-1) - 1 < trunc(z) < 2^(N-1)` and `-1 < trunc(z) < 2^N`.
+// `-2^63 - 1` is not an f32 or f64 value; exactly `-2^63` is in range.
+const I32_S_MIN: f64 = -2_147_483_648.0;
+const I32_S_MAX: f64 = 2_147_483_648.0;
+const I32_U_MAX: f64 = 4_294_967_296.0;
+const I64_S_MIN: f64 = -9_223_372_036_854_775_808.0;
+const I64_S_MAX: f64 = 9_223_372_036_854_775_808.0;
+const I64_U_MAX: f64 = 18_446_744_073_709_551_616.0;
+
+/// Spec: WebAssembly 3.0 numeric `trunc_s` and `trunc_u`. Toward zero.
+/// NaN and infinity trap here. The integer conversion traps out of range
+/// before `as`, which would otherwise saturate and turn NaN into 0.
+fn finite_trunc_f32(bits: u32) -> Result<f64, Trap> {
+    let value = f32::from_bits(bits);
+    if !value.is_finite() {
+        return Err(Trap::InvalidConversionToInteger);
+    }
+    Ok(f64::from(value.trunc()))
+}
+
+fn finite_trunc_f64(bits: u64) -> Result<f64, Trap> {
+    let value = f64::from_bits(bits);
+    if !value.is_finite() {
+        return Err(Trap::InvalidConversionToInteger);
+    }
+    Ok(value.trunc())
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn trunc_i32_s(truncated: f64) -> Result<u32, Trap> {
+    if !(I32_S_MIN..I32_S_MAX).contains(&truncated) {
+        return Err(Trap::InvalidConversionToInteger);
+    }
+    let signed = truncated as i32;
+    Ok(u32::from_ne_bytes(signed.to_ne_bytes()))
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn trunc_i32_u(truncated: f64) -> Result<u32, Trap> {
+    if !(0.0..I32_U_MAX).contains(&truncated) {
+        return Err(Trap::InvalidConversionToInteger);
+    }
+    Ok(truncated as u32)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn trunc_i64_s(truncated: f64) -> Result<u64, Trap> {
+    if !(I64_S_MIN..I64_S_MAX).contains(&truncated) {
+        return Err(Trap::InvalidConversionToInteger);
+    }
+    let signed = truncated as i64;
+    Ok(u64::from_ne_bytes(signed.to_ne_bytes()))
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn trunc_i64_u(truncated: f64) -> Result<u64, Trap> {
+    if !(0.0..I64_U_MAX).contains(&truncated) {
+        return Err(Trap::InvalidConversionToInteger);
+    }
+    Ok(truncated as u64)
 }

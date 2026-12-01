@@ -56,6 +56,8 @@ pub enum Trap {
     IntegerDivideByZero,
     /// Signed division overflow (`MIN / -1`).
     IntegerOverflow,
+    /// A truncated float is NaN, infinite, or outside the integer range.
+    InvalidConversionToInteger,
     /// A load or store fell outside linear memory.
     OutOfBoundsMemory,
     /// A host import trapped or returned the wrong shape.
@@ -115,6 +117,7 @@ impl fmt::Display for Trap {
             Self::Unreachable => "unreachable",
             Self::IntegerDivideByZero => "integer divide by zero",
             Self::IntegerOverflow => "integer overflow",
+            Self::InvalidConversionToInteger => "invalid conversion to integer",
             Self::OutOfBoundsMemory => "out of bounds memory access",
             Self::HostSignature => "host import signature",
         })

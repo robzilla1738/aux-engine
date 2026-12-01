@@ -166,6 +166,56 @@ fn expect_trap(result: Result<Vec<Value>, Error>, trap: Trap) -> Result<(), Erro
     }
 }
 
+fn trunc_f32_i32(opcode: u8, value: f32) -> Result<u32, Error> {
+    let mut body = vec![0x00];
+    push_f32(&mut body, value);
+    body.extend([opcode, 0x0B]);
+    only_i32(run_body(0x7F, &body)?)
+}
+
+fn trunc_f64_i32(opcode: u8, value: f64) -> Result<u32, Error> {
+    let mut body = vec![0x00];
+    push_f64(&mut body, value);
+    body.extend([opcode, 0x0B]);
+    only_i32(run_body(0x7F, &body)?)
+}
+
+fn trunc_f32_i64(opcode: u8, value: f32) -> Result<u64, Error> {
+    let mut body = vec![0x00];
+    push_f32(&mut body, value);
+    body.extend([opcode, 0x0B]);
+    only_i64(run_body(0x7E, &body)?)
+}
+
+fn trunc_f64_i64(opcode: u8, value: f64) -> Result<u64, Error> {
+    let mut body = vec![0x00];
+    push_f64(&mut body, value);
+    body.extend([opcode, 0x0B]);
+    only_i64(run_body(0x7E, &body)?)
+}
+
+fn trap_trunc_f32(opcode: u8, result: u8, value: f32) -> Result<(), Error> {
+    let mut body = vec![0x00];
+    push_f32(&mut body, value);
+    body.extend([opcode, 0x0B]);
+    expect_trap(run_body(result, &body), Trap::InvalidConversionToInteger)
+}
+
+fn trap_trunc_f64(opcode: u8, result: u8, value: f64) -> Result<(), Error> {
+    let mut body = vec![0x00];
+    push_f64(&mut body, value);
+    body.extend([opcode, 0x0B]);
+    expect_trap(run_body(result, &body), Trap::InvalidConversionToInteger)
+}
+
+fn bits_i32(value: i32) -> u32 {
+    u32::from_ne_bytes(value.to_ne_bytes())
+}
+
+fn bits_i64(value: i64) -> u64 {
+    u64::from_ne_bytes(value.to_ne_bytes())
+}
+
 /// `(import "env" "host" (func (param i32) (result i32)))`
 /// `(func (export "run") (result i32) (call 0 (i32.add (i32.const 20) (i32.const 22))))`
 const HOST_ADD: &[u8] = &[
@@ -594,25 +644,99 @@ fn nontrapping_conversions_and_reinterpret() -> Result<(), Error> {
         nan64
     );
 
-    let mut trunc = vec![0x00];
-    push_f64(&mut trunc, 1.5);
-    trunc.extend([0xAA, 0x0B]);
-    let trunc = single(&[1, 0x60, 0, 1, 0x7F], "run", &trunc)?;
+    Ok(())
+}
+
+#[test]
+fn truncating_float_to_int_traps_out_of_range() -> Result<(), Error> {
+    assert_eq!(trunc_f32_i32(0xA8, 1.9)?, 1);
+    assert_eq!(trunc_f32_i32(0xA8, -1.9)?, bits_i32(-1));
+    assert_eq!(trunc_f32_i32(0xA8, -0.9)?, 0);
+    assert_eq!(trunc_f64_i32(0xAA, 1.9)?, 1);
+    assert_eq!(trunc_f64_i32(0xAA, -1.9)?, bits_i32(-1));
+    assert_eq!(trunc_f64_i32(0xAA, -0.9)?, 0);
+    assert_eq!(trunc_f32_i64(0xAE, 1.9)?, 1);
+    assert_eq!(trunc_f32_i64(0xAE, -1.9)?, bits_i64(-1));
+    assert_eq!(trunc_f32_i64(0xAE, -0.9)?, 0);
+    assert_eq!(trunc_f64_i64(0xB0, 1.9)?, 1);
+    assert_eq!(trunc_f64_i64(0xB0, -1.9)?, bits_i64(-1));
+    assert_eq!(trunc_f64_i64(0xB0, -0.9)?, 0);
+
+    assert_eq!(trunc_f32_i32(0xA9, 1.9)?, 1);
+    assert_eq!(trunc_f32_i32(0xA9, -0.9)?, 0);
+    assert_eq!(trunc_f32_i32(0xA9, -0.0)?, 0);
+    assert_eq!(trunc_f64_i32(0xAB, 1.9)?, 1);
+    assert_eq!(trunc_f64_i32(0xAB, -0.9)?, 0);
+    assert_eq!(trunc_f64_i32(0xAB, -0.0)?, 0);
+    assert_eq!(trunc_f32_i64(0xAF, 1.9)?, 1);
+    assert_eq!(trunc_f32_i64(0xAF, -0.9)?, 0);
+    assert_eq!(trunc_f32_i64(0xAF, -0.0)?, 0);
+    assert_eq!(trunc_f64_i64(0xB1, 1.9)?, 1);
+    assert_eq!(trunc_f64_i64(0xB1, -0.9)?, 0);
+    assert_eq!(trunc_f64_i64(0xB1, -0.0)?, 0);
+    assert_eq!(trunc_f64_i64(0xB1, -0.5)?, 0);
+
+    let nan32 = f32::from_bits(0x7F80_0001);
+    trap_trunc_f32(0xA8, 0x7F, nan32)?;
+    trap_trunc_f32(0xA8, 0x7F, f32::INFINITY)?;
+    trap_trunc_f32(0xA8, 0x7F, f32::NEG_INFINITY)?;
+    trap_trunc_f32(0xA9, 0x7F, nan32)?;
+    trap_trunc_f32(0xA9, 0x7F, f32::INFINITY)?;
+    trap_trunc_f32(0xA9, 0x7F, -1.0)?;
+    trap_trunc_f64(0xAA, 0x7F, f64::NAN)?;
+    trap_trunc_f64(0xAA, 0x7F, f64::INFINITY)?;
+    trap_trunc_f64(0xAA, 0x7F, f64::NEG_INFINITY)?;
+    trap_trunc_f64(0xAB, 0x7F, f64::NAN)?;
+    trap_trunc_f64(0xAB, 0x7F, f64::INFINITY)?;
+    trap_trunc_f64(0xAB, 0x7F, -1.0)?;
+    trap_trunc_f32(0xAE, 0x7E, nan32)?;
+    trap_trunc_f32(0xAE, 0x7E, f32::INFINITY)?;
+    trap_trunc_f32(0xAE, 0x7E, f32::NEG_INFINITY)?;
+    trap_trunc_f32(0xAF, 0x7E, nan32)?;
+    trap_trunc_f32(0xAF, 0x7E, -1.0)?;
+    trap_trunc_f64(0xB0, 0x7E, f64::NAN)?;
+    trap_trunc_f64(0xB0, 0x7E, f64::INFINITY)?;
+    trap_trunc_f64(0xB1, 0x7E, f64::NAN)?;
+    trap_trunc_f64(0xB1, 0x7E, -1.0)?;
+
+    assert_eq!(trunc_f64_i32(0xAA, -2_147_483_648.0)?, bits_i32(i32::MIN));
+    trap_trunc_f64(0xAA, 0x7F, 2_147_483_648.0)?;
+    trap_trunc_f64(0xAA, 0x7F, -2_147_483_649.0)?;
+    assert_eq!(trunc_f64_i32(0xAB, 2_147_483_648.0)?, 2_147_483_648);
+    assert_eq!(trunc_f64_i32(0xAB, 4_294_967_295.0)?, u32::MAX);
+    trap_trunc_f64(0xAB, 0x7F, 4_294_967_296.0)?;
+
+    // `2^63` and `-2^63` are exact f32 values. Exactly `-2^63` is `i64::MIN`.
+    let two_63 = f32::from_bits(0x5F00_0000);
+    let neg_two_63 = f32::from_bits(0xDF00_0000);
+    assert_eq!(two_63.to_bits(), 9_223_372_036_854_775_808.0f32.to_bits());
+    assert_eq!(
+        neg_two_63.to_bits(),
+        (-9_223_372_036_854_775_808.0f32).to_bits()
+    );
+    assert_eq!(trunc_f32_i64(0xAE, neg_two_63)?, bits_i64(i64::MIN));
+    trap_trunc_f32(0xAE, 0x7E, two_63)?;
+    trap_trunc_f32(0xAE, 0x7E, f32::from_bits(0xDF00_0001))?;
+    assert_eq!(
+        trunc_f64_i64(0xB0, -9_223_372_036_854_775_808.0)?,
+        bits_i64(i64::MIN)
+    );
+    trap_trunc_f64(0xB0, 0x7E, 9_223_372_036_854_775_808.0)?;
+    assert_eq!(
+        trunc_f64_i64(0xB1, 9_223_372_036_854_775_808.0)?,
+        9_223_372_036_854_775_808
+    );
+    trap_trunc_f64(0xB1, 0x7E, 18_446_744_073_709_551_616.0)?;
+    assert_eq!(
+        trunc_f64_i64(0xB1, 18_446_744_073_709_551_616.0 - 2048.0)?,
+        u64::MAX - 2047
+    );
+
+    let prefix = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC])?;
     assert!(matches!(
-        Module::parse(&trunc),
+        Module::parse(&prefix),
         Err(Error::Unsupported { .. })
     ));
-    for opcode in [0xA8u8, 0xA9, 0xAB, 0xAE, 0xAF, 0xB0, 0xB1] {
-        let bytes = single(
-            &[1, 0x60, 0, 1, 0x7F],
-            "run",
-            &[0x00, 0x41, 0x01, opcode, 0x0B],
-        )?;
-        assert!(matches!(
-            Module::parse(&bytes),
-            Err(Error::Unsupported { .. })
-        ));
-    }
     Ok(())
 }
 

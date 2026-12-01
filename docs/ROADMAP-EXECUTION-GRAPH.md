@@ -275,7 +275,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, high confidence.
 
 ### N10 — M3 Forms, Editing, Selection, OS IME & Off-Main-Thread Compositor
-- **State**: `planned` (waits on `N06`, `N09`)
+- **State**: `active` (Wave 3 on `lane/n10-compositor`, based on `d14824e`)
 - **Requirements covered**: §13 (`ae-compositor`, tiling, off-main-thread scroll/pinch/animations, macOS `CALayer`/`IOSurface` & Linux Wayland delegated surfaces, VRR scheduler), §18 (forms, customizable `<select>`, `contenteditable`, `EditContext`, Selection/Range, `NSTextInputClient`/IBus IME, DnD, clipboard, Find-in-Page)
 - **Implementation prerequisites**: `N06` (`ae-paint`/`ae-raster`/`ae-gpu`), `N09` (`ae-dom`/`ae-runtime`)
 - **Scope**: `crates/ae-compositor`, editing/forms/IME modules in `crates/ae-dom`.
@@ -284,7 +284,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Large, medium-high confidence.
 
 ### N11 — M4 Parallel Style, Modern CSS, Full LayoutNG & Unified Fragmentation
-- **State**: `planned` (waits on `N04`, `N05`, `N09`)
+- **State**: `active` (Wave 3 on `lane/n11-layout`, based on `d14824e`)
 - **Requirements covered**: §10 (parallel Stylo-class restyle, `:has`, container queries, anchor positioning, CSS Color 4/5, View Transitions, Scroll-Driven animations, Oklch Auto Dark Mode), §11 (Flex, Grid+Subgrid+Grid Lanes, Tables, Multicol, Ruby, MathML Core, native SVG, logical writing modes, unified `BreakToken` fragmentation, `content-visibility: auto`)
 - **Implementation prerequisites**: `N04`, `N05`, `N09`
 - **Scope**: Full parallel `crates/ae-style` and full `crates/ae-layout`.

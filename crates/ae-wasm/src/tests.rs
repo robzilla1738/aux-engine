@@ -408,6 +408,61 @@ fn float_arithmetic_comparisons_and_div_by_zero() -> Result<(), Error> {
 }
 
 #[test]
+fn float_load_and_store_round_trip_and_bounds_trap() -> Result<(), Error> {
+    let mut store64 = vec![0x00, 0x41, 0x00];
+    push_f64(&mut store64, 42.0);
+    store64.extend([0x39, 0x03, 0x00, 0x41, 0x00, 0x2B, 0x03, 0x00, 0x0B]);
+
+    let mut store32 = vec![0x00, 0x41, 0x00];
+    push_f32(&mut store32, 1.5);
+    store32.extend([0x38, 0x02, 0x00, 0x41, 0x00, 0x2A, 0x02, 0x00, 0x0B]);
+
+    let module = module_bytes(&[
+        section(
+            1,
+            &[
+                0x03, 0x60, 0x00, 0x01, 0x7C, 0x60, 0x00, 0x01, 0x7D, 0x60, 0x01, 0x7F, 0x01, 0x7C,
+            ],
+        )?,
+        func_section(&[0, 1, 2])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[("f64", 0, 0), ("f32", 0, 1), ("oob", 0, 2), ("mem", 2, 0)])?,
+        code(&[
+            &store64,
+            &store32,
+            &[0x00, 0x20, 0x00, 0x2B, 0x03, 0x00, 0x0B],
+        ])?,
+    ]);
+    let mut instance = instantiate(&module)?;
+    assert_eq!(
+        only_f64_bits(instance.invoke("f64", &[])?)?,
+        42.0f64.to_bits()
+    );
+    assert_eq!(&instance.memory("mem")?[..8], &42.0f64.to_le_bytes());
+    assert_eq!(
+        only_f32_bits(instance.invoke("f32", &[])?)?,
+        1.5f32.to_bits()
+    );
+    assert_eq!(&instance.memory("mem")?[..4], &1.5f32.to_le_bytes());
+    expect_trap(
+        instance.invoke("oob", &[i32(65_535)]),
+        Trap::OutOfBoundsMemory,
+    )?;
+    assert_eq!(instance.memory("mem")?.len(), 65_536);
+
+    let convert = single(
+        &[1, 0x60, 0, 1, 0x7D],
+        "run",
+        &[0x00, 0x41, 0x01, 0xB2, 0x0B],
+    )?;
+    assert!(matches!(
+        Module::parse(&convert),
+        Err(Error::Unsupported { .. })
+    ));
+    Ok(())
+}
+
+#[test]
 fn float_unary_min_max_copysign_and_convert_stays_unsupported() -> Result<(), Error> {
     let sign = 0x8000_0000_0000_0000;
 

@@ -1,11 +1,13 @@
 //! Numeric interpreter.
 //!
-//! Spec: WebAssembly 3.0 §4.4 (Execution). Operand and control stacks are
-//! per call. `memory.grow` failure pushes -1. Signed integer division of
-//! `MIN` by -1 traps; the corresponding remainder is 0. Floating-point
-//! division by zero yields an IEEE infinity and does not trap. `sqrt` of a
-//! negative number is a NaN and does not trap. Addresses wrap modulo 2^32
-//! and then the access must fall inside the memory.
+//! Spec: WebAssembly 3.0 §4.4 (Execution) and §4.4.7 (Memory instructions).
+//! Operand and control stacks are per call. `memory.grow` failure pushes -1.
+//! Signed integer division of `MIN` by -1 traps; the corresponding remainder
+//! is 0. Floating-point division by zero yields an IEEE infinity and does not
+//! trap. `sqrt` of a negative number is a NaN and does not trap. Addresses
+//! wrap modulo 2^32 and then the access must fall inside the memory. f32 and
+//! f64 loads and stores copy IEEE-754 bits in little-endian order and do not
+//! canonicalize NaN.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -646,11 +648,7 @@ impl Instance {
                 .get_mut(to_index(mem)?)
                 .ok_or(Error::broken("memory"))?;
             let start = address(addr, offset, size, memory.bytes.len())?;
-            let bits = match value {
-                Value::I32(bits) => u64::from(bits),
-                Value::I64(bits) => bits,
-                Value::F32(_) | Value::F64(_) => return Err(Error::broken("store")),
-            };
+            let bits = store_bits(op, value)?;
             let raw = bits.to_le_bytes();
             let src = raw.get(..size).ok_or(Error::broken("store"))?;
             let dest = memory
@@ -881,10 +879,27 @@ fn address(addr: u32, offset: u32, size: usize, len: usize) -> Result<usize, Tra
     }
 }
 
+fn store_bits(op: MemOp, value: Value) -> Result<u64, Error> {
+    match (op, value) {
+        (MemOp::I32Store | MemOp::I32Store8 | MemOp::I32Store16, Value::I32(bits)) => {
+            Ok(u64::from(bits))
+        }
+        (
+            MemOp::I64Store | MemOp::I64Store8 | MemOp::I64Store16 | MemOp::I64Store32,
+            Value::I64(bits),
+        ) => Ok(bits),
+        (MemOp::F32Store, Value::F32(bits)) => Ok(u64::from(bits)),
+        (MemOp::F64Store, Value::F64(bits)) => Ok(bits),
+        _ => Err(Error::broken("store")),
+    }
+}
+
 fn load_value(op: MemOp, bytes: &[u8]) -> Result<Value, Error> {
     Ok(match op {
         MemOp::I32Load => Value::I32(read_u32(bytes)?),
         MemOp::I64Load => Value::I64(read_u64(bytes)?),
+        MemOp::F32Load => Value::F32(read_u32(bytes)?),
+        MemOp::F64Load => Value::F64(read_u64(bytes)?),
         MemOp::I32Load8U => Value::I32(u32::from(*bytes.first().ok_or(Error::broken("load"))?)),
         MemOp::I32Load8S => Value::I32(sign_i8(*bytes.first().ok_or(Error::broken("load"))?)),
         MemOp::I32Load16U => Value::I32(u32::from(read_u16(bytes)?)),
@@ -897,6 +912,8 @@ fn load_value(op: MemOp, bytes: &[u8]) -> Result<Value, Error> {
         MemOp::I64Load32S => Value::I64(sign_i32_i64(read_u32(bytes)?)),
         MemOp::I32Store
         | MemOp::I64Store
+        | MemOp::F32Store
+        | MemOp::F64Store
         | MemOp::I32Store8
         | MemOp::I32Store16
         | MemOp::I64Store8

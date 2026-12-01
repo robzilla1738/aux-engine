@@ -4,8 +4,7 @@
 //! `unreachable`, the operand stack is polymorphic down to the current
 //! block height. A branch to a loop carries the loop parameters; a branch
 //! to a block, if, or function carries the results. f32 and f64 are numeric
-//! types. References, vectors, conversions, reinterpret, and float memory
-//! opcodes are unsupported.
+//! types. References, vectors, conversions, and reinterpret are unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -671,33 +670,12 @@ impl Checker<'_> {
     fn memory(&mut self, reader: &mut Reader<'_>, opcode: u8) -> Result<bool, Error> {
         let op = mem_op(opcode).ok_or(Error::unsupported("instruction"))?;
         let (mem, offset) = self.memarg(reader, op.access_size())?;
+        let ty = mem_val(op);
         if op.is_store() {
-            let ty = if matches!(
-                op,
-                MemOp::I64Store | MemOp::I64Store8 | MemOp::I64Store16 | MemOp::I64Store32
-            ) {
-                ValType::I64
-            } else {
-                ValType::I32
-            };
             self.pop_expect(ty)?;
         }
         self.pop_expect(ValType::I32)?;
         if !op.is_store() {
-            let ty = if matches!(
-                op,
-                MemOp::I64Load
-                    | MemOp::I64Load8S
-                    | MemOp::I64Load8U
-                    | MemOp::I64Load16S
-                    | MemOp::I64Load16U
-                    | MemOp::I64Load32S
-                    | MemOp::I64Load32U
-            ) {
-                ValType::I64
-            } else {
-                ValType::I32
-            };
             self.push_val(ty)?;
         }
         self.ops.push(Op::Mem { op, mem, offset });
@@ -981,10 +959,38 @@ fn alignment_ok(align: u32, size: u32) -> bool {
     unit <= size
 }
 
+fn mem_val(op: MemOp) -> ValType {
+    match op {
+        MemOp::I64Load
+        | MemOp::I64Load8S
+        | MemOp::I64Load8U
+        | MemOp::I64Load16S
+        | MemOp::I64Load16U
+        | MemOp::I64Load32S
+        | MemOp::I64Load32U
+        | MemOp::I64Store
+        | MemOp::I64Store8
+        | MemOp::I64Store16
+        | MemOp::I64Store32 => ValType::I64,
+        MemOp::F32Load | MemOp::F32Store => ValType::F32,
+        MemOp::F64Load | MemOp::F64Store => ValType::F64,
+        MemOp::I32Load
+        | MemOp::I32Load8S
+        | MemOp::I32Load8U
+        | MemOp::I32Load16S
+        | MemOp::I32Load16U
+        | MemOp::I32Store
+        | MemOp::I32Store8
+        | MemOp::I32Store16 => ValType::I32,
+    }
+}
+
 fn mem_op(opcode: u8) -> Option<MemOp> {
     Some(match opcode {
         0x28 => MemOp::I32Load,
         0x29 => MemOp::I64Load,
+        0x2A => MemOp::F32Load,
+        0x2B => MemOp::F64Load,
         0x2C => MemOp::I32Load8S,
         0x2D => MemOp::I32Load8U,
         0x2E => MemOp::I32Load16S,
@@ -997,6 +1003,8 @@ fn mem_op(opcode: u8) -> Option<MemOp> {
         0x35 => MemOp::I64Load32U,
         0x36 => MemOp::I32Store,
         0x37 => MemOp::I64Store,
+        0x38 => MemOp::F32Store,
+        0x39 => MemOp::F64Store,
         0x3A => MemOp::I32Store8,
         0x3B => MemOp::I32Store16,
         0x3C => MemOp::I64Store8,
@@ -1014,10 +1022,6 @@ fn unsupported_opcode(opcode: u8) -> bool {
             | 0x1F
             | 0x25
             | 0x26
-            | 0x2A
-            | 0x2B
-            | 0x38
-            | 0x39
             | 0xA8..=0xAB
             | 0xAE..=0xBF
             | 0xD0..=0xD6

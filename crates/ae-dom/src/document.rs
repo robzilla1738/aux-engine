@@ -128,6 +128,7 @@ impl Columns {
 /// the document's lifetime, so a get clones that root instead of allocating another cell.
 ///
 /// Popover, dialog, slot distribution, and declarative shadow adoption are absent.
+/// Form control state and the static selection live beside the tree.
 #[derive(Debug)]
 pub struct Document {
     slots: Arc<Mutex<SlotAllocator>>,
@@ -141,6 +142,8 @@ pub struct Document {
     pub(crate) listeners: Vec<Vec<crate::event::Listener>>,
     pub(crate) registrations: Vec<Vec<crate::observe::Registration>>,
     pub(crate) observer_queues: Vec<std::collections::VecDeque<crate::types::MutationRecord>>,
+    pub(crate) controls: crate::forms::Controls,
+    pub(crate) selection: crate::editing::Selection,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
 }
@@ -189,6 +192,8 @@ impl Document {
             listeners: Vec::new(),
             registrations: Vec::new(),
             observer_queues: Vec::new(),
+            controls: crate::forms::Controls::default(),
+            selection: crate::editing::Selection::default(),
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
         };

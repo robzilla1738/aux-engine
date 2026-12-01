@@ -275,7 +275,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, high confidence.
 
 ### N10 — M3 Forms, Editing, Selection, OS IME & Off-Main-Thread Compositor
-- **State**: `active` (Wave 3 on `lane/n10-compositor`, based on `d14824e`)
+- **State**: `verified` (checkpoint merged from `lane/n10-compositor` @ `d21110b`. Tile compositor, form data set, selection, and the IME session state machine are in. One offscreen Metal frame passed. AppKit IME, CALayer, IOSurface, Wayland, contenteditable, drag-and-drop, clipboard, and find-in-page are still absent. The 120 Hz counter is scheduler accounting, not a display trace.)
 - **Requirements covered**: §13 (`ae-compositor`, tiling, off-main-thread scroll/pinch/animations, macOS `CALayer`/`IOSurface` & Linux Wayland delegated surfaces, VRR scheduler), §18 (forms, customizable `<select>`, `contenteditable`, `EditContext`, Selection/Range, `NSTextInputClient`/IBus IME, DnD, clipboard, Find-in-Page)
 - **Implementation prerequisites**: `N06` (`ae-paint`/`ae-raster`/`ae-gpu`), `N09` (`ae-dom`/`ae-runtime`)
 - **Scope**: `crates/ae-compositor`, editing/forms/IME modules in `crates/ae-dom`.

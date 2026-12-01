@@ -1,5 +1,7 @@
-//! Straight-line integer SSA that later tiers lower into `ae-codegen`.
+//! Straight-line SSA that later tiers lower into `ae-codegen`.
 //!
+//! Integer opcodes are wrapping `u64` math. Float add, subtract, and multiply
+//! carry IEEE-754 binary64 bit patterns in those same integer registers.
 //! [`interpret`] is the reference semantics of this IR. `compile` does not call it.
 
 use crate::error::CodegenError;
@@ -8,7 +10,10 @@ const MAX_ARGS: u8 = 8;
 const MAX_INSTS: usize = 1024;
 const ARG_BIT: u32 = 0x8000_0000;
 
-/// Integer operator supported by the codegen core.
+/// Operator supported by the codegen core.
+///
+/// Integer opcodes use wrapping `u64` math. [`Self::FAdd`], [`Self::FSub`], and
+/// [`Self::FMul`] read and write IEEE-754 binary64 bit patterns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Opcode {
     /// Wrapping `u64` add.
@@ -27,6 +32,12 @@ pub enum Opcode {
     Shl,
     /// Logical right shift. The shift count is masked to six bits, matching `LSRV`.
     Shr,
+    /// IEEE-754 binary64 add. Operands and the result are `f64` bit patterns.
+    FAdd,
+    /// IEEE-754 binary64 subtract. Operands and the result are `f64` bit patterns.
+    FSub,
+    /// IEEE-754 binary64 multiply. Operands and the result are `f64` bit patterns.
+    FMul,
 }
 
 impl Opcode {
@@ -40,7 +51,14 @@ impl Opcode {
             Self::Xor => "xor",
             Self::Shl => "shl",
             Self::Shr => "shr",
+            Self::FAdd => "fadd",
+            Self::FSub => "fsub",
+            Self::FMul => "fmul",
         }
+    }
+
+    pub(crate) const fn is_float(self) -> bool {
+        matches!(self, Self::FAdd | Self::FSub | Self::FMul)
     }
 
     pub(crate) fn apply(self, left: u64, right: u64) -> u64 {
@@ -53,8 +71,40 @@ impl Opcode {
             Self::Xor => left ^ right,
             Self::Shl => left.wrapping_shl(shift_count(right)),
             Self::Shr => left.wrapping_shr(shift_count(right)),
+            Self::FAdd => float_bits(f64::from_bits(left) + f64::from_bits(right)),
+            Self::FSub => float_bits(f64::from_bits(left) - f64::from_bits(right)),
+            Self::FMul => float_bits(f64::from_bits(left) * f64::from_bits(right)),
         }
     }
+}
+
+fn float_bits(value: f64) -> u64 {
+    value.to_bits()
+}
+
+/// `FCVTZS Xd, Dn`: round a binary64 value toward zero and saturate to `i64`.
+///
+/// `NaN` becomes `0`. Infinities and out-of-range values saturate.
+#[must_use]
+pub(crate) fn fcvtzs(bits: u64) -> u64 {
+    let value = f64::from_bits(bits);
+    if value.is_nan() {
+        return 0;
+    }
+    // `2^63` is the first magnitude `FCVTZS` saturates for a signed 64-bit result.
+    let limit = f64::from_bits(0x43E0_0000_0000_0000);
+    if value >= limit {
+        return i64::MAX.cast_unsigned();
+    }
+    if value < -limit {
+        return i64::MIN.cast_unsigned();
+    }
+    trunc_toward_zero(value).cast_unsigned()
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn trunc_toward_zero(value: f64) -> i64 {
+    value as i64
 }
 
 fn shift_count(amount: u64) -> u32 {
@@ -112,6 +162,8 @@ pub(crate) enum InstKind {
     Const,
     Binary(Opcode),
     CheckedIndex,
+    /// `FCVTZS` of the `f64` bit pattern in [`Inst::left`].
+    FloatToInt,
 }
 
 /// Single-block integer function.
@@ -211,6 +263,21 @@ impl Function {
         })
     }
 
+    /// Appends `FCVTZS` of an `f64` bit pattern, returned as a signed integer in `x0`.
+    ///
+    /// # Errors
+    /// Returns [`CodegenError::BadValue`] when `value` is not in this function,
+    /// or [`CodegenError::TooManyValues`] when the function is full.
+    pub fn float_to_int(&mut self, value: Value) -> Result<Value, CodegenError> {
+        self.ensure_value(value)?;
+        self.push(Inst {
+            kind: InstKind::FloatToInt,
+            left: Some(value),
+            right: None,
+            immediate: 0,
+        })
+    }
+
     /// Sets the value returned in `x0`.
     ///
     /// # Errors
@@ -294,6 +361,10 @@ fn eval_inst(
             let index_value = operand(func, inst.left, args, defined, index)?;
             let length = operand(func, inst.right, args, defined, index)?;
             Ok(masked_index(index_value, length))
+        }
+        InstKind::FloatToInt => {
+            let bits = operand(func, inst.left, args, defined, index)?;
+            Ok(fcvtzs(bits))
         }
     }
 }

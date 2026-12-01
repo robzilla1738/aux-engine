@@ -34,8 +34,12 @@ pub(crate) enum Op {
     Xor,
     Shl,
     Shr,
+    FAdd,
+    FSub,
+    FMul,
     CheckedIndex,
     SpectreMask,
+    FloatToInt,
 }
 
 impl Op {
@@ -49,6 +53,9 @@ impl Op {
             Opcode::Xor => Self::Xor,
             Opcode::Shl => Self::Shl,
             Opcode::Shr => Self::Shr,
+            Opcode::FAdd => Self::FAdd,
+            Opcode::FSub => Self::FSub,
+            Opcode::FMul => Self::FMul,
         }
     }
 
@@ -62,7 +69,14 @@ impl Op {
             Self::Xor => Some(Opcode::Xor),
             Self::Shl => Some(Opcode::Shl),
             Self::Shr => Some(Opcode::Shr),
-            Self::Arg(_) | Self::Const(_) | Self::CheckedIndex | Self::SpectreMask => None,
+            Self::FAdd => Some(Opcode::FAdd),
+            Self::FSub => Some(Opcode::FSub),
+            Self::FMul => Some(Opcode::FMul),
+            Self::Arg(_)
+            | Self::Const(_)
+            | Self::CheckedIndex
+            | Self::SpectreMask
+            | Self::FloatToInt => None,
         }
     }
 
@@ -79,7 +93,11 @@ impl Op {
             | Self::Or
             | Self::Xor
             | Self::Shl
-            | Self::Shr => 3,
+            | Self::Shr
+            | Self::FAdd
+            | Self::FSub
+            | Self::FMul
+            | Self::FloatToInt => 3,
         }
     }
 
@@ -96,7 +114,11 @@ impl Op {
             | Self::Or
             | Self::Xor
             | Self::Shl
-            | Self::Shr => 1,
+            | Self::Shr
+            | Self::FAdd
+            | Self::FSub
+            | Self::FMul
+            | Self::FloatToInt => 1,
         }
     }
 }
@@ -136,6 +158,10 @@ impl EGraph {
         right: ClassId,
     ) -> Result<ClassId, CodegenError> {
         self.intern(op, Some(left), Some(right))
+    }
+
+    pub(crate) fn one(&mut self, op: Op, arg: ClassId) -> Result<ClassId, CodegenError> {
+        self.intern(op, Some(arg), None)
     }
 
     pub(crate) fn union(&mut self, left: ClassId, right: ClassId) -> Result<bool, CodegenError> {
@@ -377,6 +403,10 @@ pub(crate) fn build(func: &Function) -> Result<(EGraph, ClassId), CodegenError> 
                 let right = class_of(&args, &defined, inst.right)?;
                 graph.bin(Op::CheckedIndex, left, right)?
             }
+            InstKind::FloatToInt => {
+                let arg = class_of(&args, &defined, inst.left)?;
+                graph.one(Op::FloatToInt, arg)?
+            }
         };
         defined.push(class);
     }
@@ -609,10 +639,21 @@ fn virtual_op(op: Op) -> Result<Option<VOp>, CodegenError> {
         Op::Const(value) => Ok(Some(VOp::Const(value))),
         Op::CheckedIndex => Err(CodegenError::UnloweredCheck),
         Op::SpectreMask => Ok(Some(VOp::SpectreMask)),
-        Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Shr => {
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::And
+        | Op::Or
+        | Op::Xor
+        | Op::Shl
+        | Op::Shr
+        | Op::FAdd
+        | Op::FSub
+        | Op::FMul => {
             let binary = op.binary().ok_or(CodegenError::Internal("binary op"))?;
             Ok(Some(VOp::Binary(binary)))
         }
+        Op::FloatToInt => Ok(Some(VOp::FloatToInt)),
     }
 }
 

@@ -134,7 +134,9 @@ mod macos {
             // protection is back on, so the page is executable and not writable on
             // this thread, and the instruction cache was invalidated for the copied
             // prefix. The emitter produces a straight-line AAPCS64 leaf that uses
-            // only x0–x15 and sp and ends in `ret`, which matches `Leaf`.
+            // only x0–x15, sp, and caller-saved doubles d30–d31, and ends in `ret`.
+            // It does not clobber callee-saved x19–x28 or d8–d15. The integer
+            // result is in x0, which matches `Leaf`.
             #[allow(unsafe_code)]
             unsafe {
                 std::mem::transmute::<*mut u8, Leaf>(self.ptr.as_ptr())

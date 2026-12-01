@@ -1,4 +1,8 @@
-//! Integer codegen core: equality saturation, an ISLE lowering table, and arm64 emission.
+//! Codegen core: equality saturation, an ISLE lowering table, and arm64 emission.
+//!
+//! Integer opcodes are wrapping `u64` math. `fadd`, `fsub`, and `fmul` publish
+//! IEEE-754 binary64 results as bit patterns in `x0`, or as a signed integer
+//! after `fcvtzs` when the caller asks for that conversion.
 //!
 //! Spec: SPEC.md §4 (strict W^X, constant blinding, speculative bounds-check masking)
 //! and §14 (`ae-codegen`).
@@ -34,7 +38,7 @@ pub struct CompileOptions {
     pub blinding_key: u64,
 }
 
-/// Machine code for one straight-line integer leaf.
+/// Machine code for one straight-line integer or binary64 leaf.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledCode {
     bytes: Vec<u8>,
@@ -234,6 +238,103 @@ mod tests {
         Ok(())
     }
 
+    fn f64_const(func: &mut Function, value: f64) -> Result<crate::Value, CodegenError> {
+        func.iconst(value.to_bits().cast_signed())
+    }
+
+    #[test]
+    fn fadd_runs_the_emitted_bits() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let sum = func.binary(Opcode::FAdd, func.arg(0)?, func.arg(1)?)?;
+        func.set_return(sum)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        assert!(code.bytes().chunks(4).any(|word| {
+            u32::from_le_bytes(word.try_into().unwrap_or([0; 4])) & 0xFFE0_FC00 == 0x1E60_2800
+        }));
+        let args = [1.5_f64.to_bits(), 1.25_f64.to_bits()];
+        agree(&func, &args, 0)?;
+        assert_eq!(emulate(&code, &args)?, 2.75_f64.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn fsub_and_fmul_match_ieee() -> Result<(), CodegenError> {
+        let mut sub = Function::new(0)?;
+        let left = f64_const(&mut sub, 3.5)?;
+        let right = f64_const(&mut sub, 1.25)?;
+        let diff = sub.binary(Opcode::FSub, left, right)?;
+        sub.set_return(diff)?;
+        agree(&sub, &[], 0)?;
+        assert_eq!(interpret(&sub, &[])?, 2.25_f64.to_bits());
+
+        let mut mul = Function::new(0)?;
+        let left = f64_const(&mut mul, 1.5)?;
+        let right = f64_const(&mut mul, 1.5)?;
+        let product = mul.binary(Opcode::FMul, left, right)?;
+        mul.set_return(product)?;
+        agree(&mul, &[], 0)?;
+        assert_eq!(interpret(&mul, &[])?, 2.25_f64.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn float_chain_converts_an_exact_integer_with_fcvtzs() -> Result<(), CodegenError> {
+        const KEY: u64 = 0xA5A5_A5A5_A5A5_A5A5;
+        let mut func = Function::new(0)?;
+        let left = f64_const(&mut func, 20.5)?;
+        let right = f64_const(&mut func, 21.5)?;
+        let sum = func.binary(Opcode::FAdd, left, right)?;
+        let two = f64_const(&mut func, 2.0)?;
+        let product = func.binary(Opcode::FMul, sum, two)?;
+        let four = f64_const(&mut func, 4.0)?;
+        let diff = func.binary(Opcode::FSub, product, four)?;
+        let integer = func.float_to_int(diff)?;
+        func.set_return(integer)?;
+        assert!(matches!(
+            compile(&func, &CompileOptions::default()),
+            Err(CodegenError::BlindingKeyRequired)
+        ));
+        let code = compile(&func, &options(KEY))?;
+        assert!(!publishes_immediate(code.bytes(), 20.5_f64.to_bits())?);
+        assert!(!publishes_immediate(code.bytes(), 21.5_f64.to_bits())?);
+        assert!(has_fp(code.bytes(), 0x1E60_2800));
+        assert!(has_fp(code.bytes(), 0x1E60_0800));
+        assert!(has_fp(code.bytes(), 0x1E60_3800));
+        assert!(has_word(code.bytes(), 0x9E78_0000, 0xFFFF_FC00));
+        agree(&func, &[], KEY)?;
+        assert_eq!(emulate(&code, &[])?, 80);
+        Ok(())
+    }
+
+    #[test]
+    fn integer_add_encoding_is_unchanged_by_float_ops() -> Result<(), CodegenError> {
+        let mut func = Function::new(2)?;
+        let sum = func.binary(Opcode::Add, func.arg(0)?, func.arg(1)?)?;
+        func.set_return(sum)?;
+        let code = compile(&func, &CompileOptions::default())?;
+        assert_eq!(
+            code.bytes(),
+            &[0x00, 0x00, 0x01, 0x8B, 0xC0, 0x03, 0x5F, 0xD6]
+        );
+        Ok(())
+    }
+
+    fn has_fp(bytes: &[u8], opcode: u32) -> bool {
+        has_word(bytes, opcode, 0xFFE0_FC00)
+    }
+
+    fn has_word(bytes: &[u8], opcode: u32, mask: u32) -> bool {
+        bytes.chunks(4).any(|word| {
+            let raw = u32::from_le_bytes([
+                word.first().copied().unwrap_or(0),
+                word.get(1).copied().unwrap_or(0),
+                word.get(2).copied().unwrap_or(0),
+                word.get(3).copied().unwrap_or(0),
+            ]);
+            raw & mask == opcode
+        })
+    }
+
     #[test]
     fn shift_count_keeps_six_bits() -> Result<(), CodegenError> {
         let mut func = Function::new(2)?;
@@ -403,7 +504,9 @@ mod tests {
             | PInst::Lsr { dest, .. }
             | PInst::MovReg { dest, .. }
             | PInst::Csel { dest, .. }
-            | PInst::LdrSp { dest, .. } => Some(dest),
+            | PInst::LdrSp { dest, .. }
+            | PInst::FmovToX { dest, .. }
+            | PInst::Fcvtzs { dest, .. } => Some(dest),
             PInst::MovZ { .. }
             | PInst::MovK { .. }
             | PInst::Cmp { .. }
@@ -411,7 +514,11 @@ mod tests {
             | PInst::Ret
             | PInst::SubSp { .. }
             | PInst::AddSp { .. }
-            | PInst::StrSp { .. } => None,
+            | PInst::StrSp { .. }
+            | PInst::Fadd { .. }
+            | PInst::Fsub { .. }
+            | PInst::Fmul { .. }
+            | PInst::FmovToD { .. } => None,
         }
     }
 }

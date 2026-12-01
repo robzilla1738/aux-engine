@@ -133,6 +133,39 @@ pub(crate) enum PInst {
         dest: u8,
         byte_off: u16,
     },
+    /// `FADD Dd, Dn, Dm` (scalar double).
+    Fadd {
+        dest: u8,
+        left: u8,
+        right: u8,
+    },
+    /// `FSUB Dd, Dn, Dm` (scalar double).
+    Fsub {
+        dest: u8,
+        left: u8,
+        right: u8,
+    },
+    /// `FMUL Dd, Dn, Dm` (scalar double).
+    Fmul {
+        dest: u8,
+        left: u8,
+        right: u8,
+    },
+    /// `FMOV Dd, Xn`. Copies integer bits into a double register.
+    FmovToD {
+        dest: u8,
+        src: u8,
+    },
+    /// `FMOV Xd, Dn`. Copies double bits into an integer register.
+    FmovToX {
+        dest: u8,
+        src: u8,
+    },
+    /// `FCVTZS Xd, Dn`. Toward-zero conversion, saturating to `i64`.
+    Fcvtzs {
+        dest: u8,
+        src: u8,
+    },
 }
 
 pub(crate) const COND_LO: u8 = 3;
@@ -195,6 +228,12 @@ fn encode_word(inst: PInst) -> Result<u32, CodegenError> {
         PInst::Ret => 0xD65F_03C0,
         PInst::StrSp { src, byte_off } => load_store(0xF900_0000, src, byte_off)?,
         PInst::LdrSp { dest, byte_off } => load_store(0xF940_0000, dest, byte_off)?,
+        PInst::Fadd { dest, left, right } => logical3(0x1E60_2800, dest, left, right)?,
+        PInst::Fsub { dest, left, right } => logical3(0x1E60_3800, dest, left, right)?,
+        PInst::Fmul { dest, left, right } => logical3(0x1E60_0800, dest, left, right)?,
+        PInst::FmovToD { dest, src } => logical3(0x9E67_0000, dest, src, 0)?,
+        PInst::FmovToX { dest, src } => logical3(0x9E66_0000, dest, src, 0)?,
+        PInst::Fcvtzs { dest, src } => logical3(0x9E78_0000, dest, src, 0)?,
     })
 }
 
@@ -228,7 +267,32 @@ fn decode_word(word: u32) -> Result<PInst, CodegenError> {
     if word & 0xFFC0_0000 == 0xF940_0000 {
         return decode_mem(word, false);
     }
+    if let Some(inst) = decode_fp(word)? {
+        return Ok(inst);
+    }
     Err(CodegenError::UnknownInstruction { word })
+}
+
+fn decode_fp(word: u32) -> Result<Option<PInst>, CodegenError> {
+    let dest = field_reg(word, 0)?;
+    let left = field_reg(word, 5)?;
+    let right = field_reg(word, 16)?;
+    let arith = match word & 0xFFE0_FC00 {
+        0x1E60_2800 => Some(PInst::Fadd { dest, left, right }),
+        0x1E60_3800 => Some(PInst::Fsub { dest, left, right }),
+        0x1E60_0800 => Some(PInst::Fmul { dest, left, right }),
+        _ => None,
+    };
+    if arith.is_some() {
+        return Ok(arith);
+    }
+    let move_or_cvt = match word & 0xFFFF_FC00 {
+        0x9E67_0000 => Some(PInst::FmovToD { dest, src: left }),
+        0x9E66_0000 => Some(PInst::FmovToX { dest, src: left }),
+        0x9E78_0000 => Some(PInst::Fcvtzs { dest, src: left }),
+        _ => None,
+    };
+    Ok(move_or_cvt)
 }
 
 fn decode_dataproc(word: u32) -> Result<Option<PInst>, CodegenError> {
@@ -569,6 +633,65 @@ mod tests {
                 0xF940_07E1,
             ),
             (PInst::MovReg { dest: 0, src: 31 }, 0xAA1F_03E0),
+        ];
+        round_trip(&cases)
+    }
+
+    #[test]
+    fn float_encodings_match_the_assembler() -> Result<(), super::CodegenError> {
+        let cases = [
+            (
+                PInst::Fadd {
+                    dest: 0,
+                    left: 1,
+                    right: 2,
+                },
+                0x1E62_2820,
+            ),
+            (
+                PInst::Fsub {
+                    dest: 3,
+                    left: 4,
+                    right: 5,
+                },
+                0x1E65_3883,
+            ),
+            (
+                PInst::Fmul {
+                    dest: 6,
+                    left: 7,
+                    right: 8,
+                },
+                0x1E68_08E6,
+            ),
+            (PInst::FmovToX { dest: 0, src: 0 }, 0x9E66_0000),
+            (PInst::FmovToD { dest: 30, src: 1 }, 0x9E67_003E),
+            (PInst::Fcvtzs { dest: 2, src: 30 }, 0x9E78_03C2),
+            (
+                PInst::Fadd {
+                    dest: 30,
+                    left: 30,
+                    right: 31,
+                },
+                0x1E7F_2BDE,
+            ),
+            (
+                PInst::Fsub {
+                    dest: 30,
+                    left: 30,
+                    right: 31,
+                },
+                0x1E7F_3BDE,
+            ),
+            (
+                PInst::Fmul {
+                    dest: 30,
+                    left: 30,
+                    right: 31,
+                },
+                0x1E7F_0BDE,
+            ),
+            (PInst::Fcvtzs { dest: 0, src: 30 }, 0x9E78_03C0),
         ];
         round_trip(&cases)
     }

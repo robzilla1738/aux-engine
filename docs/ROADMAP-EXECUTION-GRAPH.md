@@ -302,7 +302,7 @@ Every section of [SPEC.md](../SPEC.md) is mapped to explicit owner nodes:
 - **Effort / confidence**: Very Large, medium-high confidence.
 
 ### N13 — M6 Shared `ae-codegen` & 4-Tier JS Optimizing JIT
-- **State**: `verified` for the integer core @ `1f67996`, the baseline integer-add JIT @ `deef6bd`, and straight-line integer arithmetic @ `146edc4`. Add, sub, mul, and, or, xor, shl, and shr run through W^X when the ECMAScript result is that exact integer. `20 + 22` is 42 and `(20 + 22) * 2 - 4` is 80. DOMJIT, loop OSR, floats, Tier 2, Tier 3, SMT ISLE, Lean deopt proofs, and blinding-key publication are still open.
+- **State**: `verified` for the integer core @ `1f67996`, the baseline integer-add JIT @ `deef6bd`, straight-line integer arithmetic @ `146edc4`, and straight-line f64 add/sub/mul @ `5d2115b`. `20 + 22` is 42 and `(20 + 22) * 2 - 4` is 80. `1.5 + 1.25` emits `FADD` and returns `2.75`. `(20.5 + 21.5) * 2 - 4` emits and returns 80. Integer leaves still deopt on a wide immediate. Multi-lane f64 constants use the fixed key `0xA5A5A5A5A5A5A5A5`. A random per-compilation key, division, loop OSR, DOMJIT, Tier 2, Tier 3, SMT ISLE, and Lean deopt proofs are still open.
 - **Requirements covered**: §4 (JIT W^X, constant blinding, Spectre bounds-check masking, optional OOP JIT), §5 (SMT ISLE verifier, Lean 4 deopt/OSR proof, SMT bounds-check elimination), §14 (Tier 1 baseline, Tier 2 fast SSA, Tier 3 `ae-codegen` e-graph + ISLE + SSA regalloc + DOMJIT inlining, bidirectional OSR/deopt)
 - **Implementation prerequisites**: `N00` (`ae-base`), `N08` (`ae-js-vm`/`ae-jit-masm`); `N09` for DOMJIT intrinsics
 - **Scope**: `crates/ae-codegen`, `crates/ae-jit`, `proofs/isle-smt/`, `proofs/lean-deopt/`.

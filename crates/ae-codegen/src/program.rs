@@ -20,10 +20,12 @@ pub(crate) enum VOp {
     Const(i64),
     /// Immediate produced by blinding. It is materialized as written.
     Materialize(i64),
-    /// Integer operator on two virtual registers.
+    /// Integer or float operator on two virtual registers.
     Binary(Opcode),
     /// Hardened index mask inserted by the Spectre pass.
     SpectreMask,
+    /// `FCVTZS` of an `f64` bit pattern.
+    FloatToInt,
 }
 
 impl VOp {
@@ -32,13 +34,14 @@ impl VOp {
             Self::Const(_) | Self::Materialize(_) => "const",
             Self::Binary(op) => op.name(),
             Self::SpectreMask => "spectre_mask",
+            Self::FloatToInt => "float_to_int",
         }
     }
 
     pub(crate) const fn immediate(self) -> Option<i64> {
         match self {
             Self::Const(value) | Self::Materialize(value) => Some(value),
-            Self::Binary(_) | Self::SpectreMask => None,
+            Self::Binary(_) | Self::SpectreMask | Self::FloatToInt => None,
         }
     }
 }

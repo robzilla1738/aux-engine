@@ -5,6 +5,7 @@
 
 use crate::arm64::{ArithImm, PInst, decode_all};
 use crate::error::CodegenError;
+use crate::ir::fcvtzs;
 
 const STACK: usize = 128 * 1024;
 const CARRY: u8 = 1;
@@ -34,6 +35,8 @@ pub(crate) fn run(bytes: &[u8], args: &[u64]) -> Result<u64, CodegenError> {
 
 struct Machine {
     x: [u64; 31],
+    /// Scalar double registers. Only the low 64 bits are used.
+    v: [u64; 32],
     sp: usize,
     mem: Vec<u8>,
     flags: u8,
@@ -43,6 +46,7 @@ impl Machine {
     fn new() -> Self {
         Self {
             x: [0; 31],
+            v: [0; 32],
             sp: STACK,
             mem: vec![0; STACK],
             flags: 0,
@@ -124,8 +128,33 @@ impl Machine {
                 let value = self.load(byte_off, pc)?;
                 self.write(dest, value);
             }
+            PInst::Fadd { dest, left, right } => {
+                let value = f64::from_bits(self.vread(left)) + f64::from_bits(self.vread(right));
+                self.vwrite(dest, value.to_bits());
+            }
+            PInst::Fsub { dest, left, right } => {
+                let value = f64::from_bits(self.vread(left)) - f64::from_bits(self.vread(right));
+                self.vwrite(dest, value.to_bits());
+            }
+            PInst::Fmul { dest, left, right } => {
+                let value = f64::from_bits(self.vread(left)) * f64::from_bits(self.vread(right));
+                self.vwrite(dest, value.to_bits());
+            }
+            PInst::FmovToD { dest, src } => self.vwrite(dest, self.read(src)),
+            PInst::FmovToX { dest, src } => self.write(dest, self.vread(src)),
+            PInst::Fcvtzs { dest, src } => self.write(dest, fcvtzs(self.vread(src))),
         }
         Ok(false)
+    }
+
+    fn vread(&self, reg: u8) -> u64 {
+        self.v.get(usize::from(reg)).copied().unwrap_or(0)
+    }
+
+    fn vwrite(&mut self, reg: u8, value: u64) {
+        if let Some(slot) = self.v.get_mut(usize::from(reg)) {
+            *slot = value;
+        }
     }
 
     fn read(&self, reg: u8) -> u64 {

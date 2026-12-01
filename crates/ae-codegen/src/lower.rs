@@ -58,6 +58,11 @@ pub(crate) enum LInst {
     Ret {
         value: VReg,
     },
+    /// `FCVTZS` of an `f64` bit pattern held in `src`.
+    FloatToInt {
+        dst: VReg,
+        src: VReg,
+    },
 }
 
 /// Uses and the definition of one lowered instruction.
@@ -111,6 +116,11 @@ pub(crate) fn operands(inst: &LInst) -> Operands {
             uses: [Some(value), None],
             side_effect: true,
         },
+        LInst::FloatToInt { dst, src } => Operands {
+            def: Some(dst),
+            uses: [Some(src), None],
+            side_effect: false,
+        },
     }
 }
 
@@ -124,6 +134,9 @@ enum BinKind {
     Mul,
     Shl,
     Shr,
+    FAdd,
+    FSub,
+    FMul,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +152,7 @@ enum Match {
     Spectre,
     ImmZero,
     ImmAny,
+    FloatToInt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +163,7 @@ enum Emit {
     Spectre,
     MovXzr,
     MovWide,
+    FloatToInt,
 }
 
 struct Rule {
@@ -226,6 +241,32 @@ static ISLE_RULES: &[Rule] = &[
         emit: Emit::BinReg,
     },
     Rule {
+        name: "fadd",
+        pattern: Match::BinReg {
+            kind: BinKind::FAdd,
+        },
+        emit: Emit::BinReg,
+    },
+    Rule {
+        name: "fsub",
+        pattern: Match::BinReg {
+            kind: BinKind::FSub,
+        },
+        emit: Emit::BinReg,
+    },
+    Rule {
+        name: "fmul",
+        pattern: Match::BinReg {
+            kind: BinKind::FMul,
+        },
+        emit: Emit::BinReg,
+    },
+    Rule {
+        name: "float_to_int",
+        pattern: Match::FloatToInt,
+        emit: Emit::FloatToInt,
+    },
+    Rule {
         name: "spectre_mask",
         pattern: Match::Spectre,
         emit: Emit::Spectre,
@@ -287,6 +328,7 @@ fn try_match(pattern: Match, inst: &VInst, defs: &[VInst]) -> Option<Matched> {
         Match::BinImm { kind, side } => match_imm(kind, side, inst, defs),
         Match::BinReg { kind } => match_reg(kind, inst).map(|_| empty_match(inst)),
         Match::Spectre => matches!(inst.op, VOp::SpectreMask).then(|| empty_match(inst)),
+        Match::FloatToInt => matches!(inst.op, VOp::FloatToInt).then(|| empty_match(inst)),
         Match::ImmZero => imm_value(inst)
             .filter(|value| *value == 0)
             .map(|_| empty_match(inst)),
@@ -377,6 +419,12 @@ fn emit(
             out.push(LInst::Csdb);
         }
         Emit::MovXzr => out.push(LInst::MovXzr { dst: inst.dst }),
+        Emit::FloatToInt => {
+            let Some(src) = inst.left else {
+                return Err(CodegenError::BadArity { op: "float_to_int" });
+            };
+            out.push(LInst::FloatToInt { dst: inst.dst, src });
+        }
         Emit::MovWide => {
             let Some(value) = imm_value(inst) else {
                 return Err(CodegenError::Internal("mov-wide without an immediate"));
@@ -447,6 +495,9 @@ fn bin_kind(op: Opcode) -> BinKind {
         Opcode::Mul => BinKind::Mul,
         Opcode::Shl => BinKind::Shl,
         Opcode::Shr => BinKind::Shr,
+        Opcode::FAdd => BinKind::FAdd,
+        Opcode::FSub => BinKind::FSub,
+        Opcode::FMul => BinKind::FMul,
     }
 }
 

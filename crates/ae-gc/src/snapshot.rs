@@ -175,7 +175,8 @@ pub struct SnapshotRootEntry {
 /// Serializable cold heap snapshot verified by a SHA-256 digest over its binary body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeapSnapshot {
-    /// Format version (`3`).
+    /// Format version (`3`). Version 3 images may end after the named roots.
+    /// Images written by this revision append the ephemeron table there.
     pub version: u32,
     /// Reserved virtual cage size in bytes.
     pub cage_size: u64,
@@ -189,8 +190,25 @@ pub struct HeapSnapshot {
     pub cells: Vec<SnapshotCell>,
     /// Named roots to re-register upon restoration.
     pub roots: Vec<SnapshotRootEntry>,
+    /// Next [`crate::EphemeronMapId`] raw value. `1` when the image has no ephemeron tail.
+    pub ephemeron_next_id: u64,
+    /// Ephemeron `(map, key, value)` entries. Offsets match the restored cells.
+    pub ephemerons: Vec<SnapshotEphemeron>,
     /// SHA-256 integrity digest covering the serialized snapshot body.
     pub sha256: [u8; 32],
+}
+
+/// One ephemeron entry inside a [`HeapSnapshot`].
+///
+/// Spec: SPEC.md §9 (ephemeron fixpoint) and ECMA-262 §24.3 (`WeakMap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotEphemeron {
+    /// [`crate::EphemeronMapId`] raw value.
+    pub map_id: u64,
+    /// Key cell at its snapshot compressed offset.
+    pub key: CompressedPtr,
+    /// Value cell at its snapshot compressed offset.
+    pub value: CompressedPtr,
 }
 
 impl HeapSnapshot {
@@ -304,9 +322,7 @@ impl HeapSnapshot {
             });
         }
 
-        if cursor != body.len() {
-            return Err(SnapshotError::Truncated);
-        }
+        let (ephemeron_next_id, ephemerons) = read_ephemeron_tail(body, &mut cursor)?;
 
         Ok(Self {
             version,
@@ -316,6 +332,8 @@ impl HeapSnapshot {
             types,
             cells,
             roots,
+            ephemeron_next_id,
+            ephemerons,
             sha256: actual,
         })
     }
@@ -355,6 +373,14 @@ impl HeapSnapshot {
             write_string(&mut body, &root.name);
             body.extend_from_slice(&root.ptr.raw().to_le_bytes());
             body.extend_from_slice(&root.type_id.to_le_bytes());
+        }
+
+        body.extend_from_slice(&self.ephemeron_next_id.to_le_bytes());
+        write_len(&mut body, self.ephemerons.len());
+        for entry in &self.ephemerons {
+            body.extend_from_slice(&entry.map_id.to_le_bytes());
+            body.extend_from_slice(&entry.key.raw().to_le_bytes());
+            body.extend_from_slice(&entry.value.raw().to_le_bytes());
         }
 
         body
@@ -611,6 +637,33 @@ fn read_u8(buf: &[u8], cursor: &mut usize) -> Result<u8, SnapshotError> {
     let b = *buf.get(*cursor).ok_or(SnapshotError::Truncated)?;
     *cursor += 1;
     Ok(b)
+}
+
+/// Older version-3 images end after named roots. A tail is the ephemeron table.
+fn read_ephemeron_tail(
+    body: &[u8],
+    cursor: &mut usize,
+) -> Result<(u64, Vec<SnapshotEphemeron>), SnapshotError> {
+    if *cursor == body.len() {
+        return Ok((1, Vec::new()));
+    }
+    let ephemeron_next_id = read_u64(body, cursor)?;
+    let ephemeron_count = read_len(body, cursor)?;
+    let mut ephemerons = Vec::with_capacity(ephemeron_count.min(65_536));
+    for _ in 0..ephemeron_count {
+        let map_id = read_u64(body, cursor)?;
+        let key = read_u32_cursor(body, cursor)?;
+        let value = read_u32_cursor(body, cursor)?;
+        ephemerons.push(SnapshotEphemeron {
+            map_id,
+            key: CompressedPtr::from_raw(key),
+            value: CompressedPtr::from_raw(value),
+        });
+    }
+    if *cursor != body.len() {
+        return Err(SnapshotError::Truncated);
+    }
+    Ok((ephemeron_next_id, ephemerons))
 }
 
 fn read_u32(buf: &[u8], offset: usize) -> Result<u32, SnapshotError> {

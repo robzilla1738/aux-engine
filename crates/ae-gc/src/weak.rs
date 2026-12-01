@@ -550,4 +550,37 @@ impl EphemeronTable {
     pub(crate) fn entries_iter(&self) -> impl Iterator<Item = (CompressedPtr, CompressedPtr)> + '_ {
         self.entries.iter().map(|e| (e.key, e.value))
     }
+
+    /// High-water map id and every live entry, for an offset-preserving heap snapshot.
+    pub(crate) fn export_snapshot(&self) -> (u64, Vec<(u64, CompressedPtr, CompressedPtr)>) {
+        let entries = self
+            .entries
+            .iter()
+            .map(|entry| (entry.map_id.0, entry.key, entry.value))
+            .collect();
+        (self.next_map_id, entries)
+    }
+
+    /// Replaces the table with snapshot state. The next id stays above every restored map.
+    pub(crate) fn import_snapshot(
+        &mut self,
+        next_map_id: u64,
+        entries: Vec<(u64, CompressedPtr, CompressedPtr)>,
+    ) {
+        let mut next = next_map_id.max(1);
+        self.entries = entries
+            .into_iter()
+            .map(|(map_id, key, value)| {
+                if map_id >= next {
+                    next = map_id.saturating_add(1).max(1);
+                }
+                EphemeronEntry {
+                    map_id: EphemeronMapId(map_id),
+                    key,
+                    value,
+                }
+            })
+            .collect();
+        self.next_map_id = next;
+    }
 }

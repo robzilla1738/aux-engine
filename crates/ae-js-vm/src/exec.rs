@@ -338,6 +338,21 @@ impl Realm {
         self.heap.collect_minor().map_err(host_gc)?;
         Ok(())
     }
+
+    /// Full collection. An ephemeron value stays only while its key stays reachable.
+    ///
+    /// # Errors
+    /// The collector rejected a mark or sweep phase.
+    pub fn collect_major(&mut self) -> Result<(), VmError> {
+        let _stats = self.heap.collect_major().map_err(host_gc)?;
+        Ok(())
+    }
+
+    /// Cells still allocated.
+    #[must_use]
+    pub fn live_cell_count(&self) -> usize {
+        self.heap.stats().live_cells
+    }
 }
 
 fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError> {
@@ -362,6 +377,8 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("iter.proto", &boot.iter_proto),
         ("map.proto", &boot.map_proto),
         ("set.proto", &boot.set_proto),
+        ("weak.map.proto", &boot.weak_map_proto),
+        (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
     ];
     for (name, root) in pairs {
         heap.register_named_root(name, root).map_err(host_gc)?;
@@ -658,6 +675,7 @@ pub(crate) struct Interp<'gc> {
     bigint_proto: Gc<'gc, JsCell>,
     map_proto: Gc<'gc, JsCell>,
     set_proto: Gc<'gc, JsCell>,
+    weak_map_proto: Gc<'gc, JsCell>,
     pub(crate) error_proto: Gc<'gc, JsCell>,
     pub(crate) type_error_proto: Gc<'gc, JsCell>,
     pub(crate) reference_error_proto: Gc<'gc, JsCell>,

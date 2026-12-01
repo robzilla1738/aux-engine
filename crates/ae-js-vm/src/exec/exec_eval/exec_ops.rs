@@ -5,7 +5,7 @@
 //! §13.11–§13.15 (operators), §14.7 (iteration), §14.15 (`try`), §22.2 (RegExp),
 //! §25.5 (JSON).
 
-use ae_gc::Gc;
+use ae_gc::{EphemeronMapId, Gc};
 use ae_js_bytecode::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
@@ -19,9 +19,12 @@ use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY,
     ITER_SET_VALUE, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION,
-    KIND_ITER, KIND_MAP, KIND_REGEXP, KIND_SET, KIND_STRING, Key, MapEntry, Prop, Slot,
+    KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_WEAK_BOX,
+    KIND_WEAKMAP, Key, MapEntry, Prop, Slot,
 };
-use crate::native::{self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES};
+use crate::native::{
+    self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES, WEAK_SYMBOL_KEYS,
+};
 use crate::value::{self, TAG_UNINIT};
 
 use super::super::exec_run::{
@@ -524,6 +527,7 @@ impl<'gc> Interp<'gc> {
             crate::cell::KIND_BOOL => "Boolean",
             KIND_MAP => "Map",
             KIND_SET => "Set",
+            KIND_WEAKMAP => "WeakMap",
             _ => "Object",
         }
         .to_owned())
@@ -1618,6 +1622,214 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Map method called on an incompatible receiver"));
         }
         Ok(cell)
+    }
+
+    fn require_weak_map(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("WeakMap method called on an incompatible receiver"));
+        };
+        if self.kind(cell)? != KIND_WEAKMAP {
+            return Err(self.type_error("WeakMap method called on an incompatible receiver"));
+        }
+        Ok(cell)
+    }
+
+    fn weak_map_id(&mut self, cell: Gc<'gc, JsCell>) -> Result<EphemeronMapId, Fail<'gc>> {
+        let id = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        Ok(EphemeronMapId(u64::from(id)))
+    }
+
+    /// Spec: ECMA-262 `CanBeHeldWeakly`. Objects and unregistered symbols only.
+    /// `Symbol.for` keys are registered and cannot be held weakly.
+    fn weak_key_cell(
+        &mut self,
+        key: Val<'gc>,
+        create: bool,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        if self.is_object(key)? {
+            return Ok(key.cell);
+        }
+        let Some(id) = self.symbol_id(key) else {
+            return Ok(None);
+        };
+        if self.symbol_key(id).is_some() {
+            return Ok(None);
+        }
+        self.canonical_symbol_key(id, create)
+    }
+
+    /// Symbol values are immediates, so each unregistered symbol id has one ordinary
+    /// cell kept by the realm for as long as that id can be presented again.
+    fn canonical_symbol_key(
+        &mut self,
+        id: u32,
+        create: bool,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let table = self
+            .scope
+            .handle_from_named_root::<JsCell>(WEAK_SYMBOL_KEYS)
+            .map_err(fail_gc)?;
+        let table = Val::from_cell(table);
+        let existing = self.get_index(table, id)?;
+        if existing.cell.is_some() {
+            return Ok(existing.cell);
+        }
+        if !create {
+            return Ok(None);
+        }
+        let created = self.alloc_with(|_token| JsCell::blank(KIND_ORDINARY))?;
+        self.set_index(table, id, Val::from_cell(created))?;
+        Ok(Some(created))
+    }
+
+    fn require_weak_key(&mut self, key: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let cell = self.weak_key_cell(key, true)?;
+        cell.ok_or_else(|| {
+            self.type_error("WeakMap key must be an object or an unregistered symbol")
+        })
+    }
+
+    fn weak_store(
+        &mut self,
+        map: EphemeronMapId,
+        key: Gc<'gc, JsCell>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let bits = value.bits;
+        let child = value.cell;
+        let box_cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_WEAK_BOX);
+            cell.captured_this_imm = bits;
+            cell.captured_this = token.field_option(child);
+            cell
+        })?;
+        self.scope.ephemeron_set(map, key.erase(), box_cell.erase());
+        Ok(())
+    }
+
+    fn weak_lookup(
+        &mut self,
+        map: EphemeronMapId,
+        key: Gc<'gc, JsCell>,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        let Some(erased) = self.scope.ephemeron_get(map, key.erase()) else {
+            return Ok(None);
+        };
+        let box_cell = self.scope.cast::<JsCell>(erased).map_err(fail_gc)?;
+        let imm = self.scope.get(box_cell).map_err(fail_gc)?.captured_this_imm;
+        let raw = self
+            .scope
+            .get(box_cell)
+            .map_err(fail_gc)?
+            .captured_this
+            .raw()
+            .raw();
+        Ok(Some(self.read_edge(box_cell, imm, raw, |object| {
+            &object.captured_this
+        })?))
+    }
+
+    /// `WeakMap.prototype.set` (ECMA-262 §24.3.3.7).
+    pub(crate) fn weak_map_set(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_weak_map(this)?;
+        let key_cell = self.require_weak_key(key)?;
+        let map = self.weak_map_id(cell)?;
+        self.weak_store(map, key_cell, value)?;
+        Ok(this)
+    }
+
+    /// `WeakMap.prototype.get` (ECMA-262 §24.3.3.3).
+    pub(crate) fn weak_map_get(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_weak_map(this)?;
+        let Some(key_cell) = self.weak_key_cell(key, false)? else {
+            return Ok(Val::undef());
+        };
+        let map = self.weak_map_id(cell)?;
+        match self.weak_lookup(map, key_cell)? {
+            Some(value) => Ok(value),
+            None => Ok(Val::undef()),
+        }
+    }
+
+    /// `WeakMap.prototype.has` (ECMA-262 §24.3.3.6).
+    pub(crate) fn weak_map_has(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_weak_map(this)?;
+        let Some(key_cell) = self.weak_key_cell(key, false)? else {
+            return Ok(Val::bool(false));
+        };
+        let map = self.weak_map_id(cell)?;
+        Ok(Val::bool(self.weak_lookup(map, key_cell)?.is_some()))
+    }
+
+    /// `WeakMap.prototype.delete` (ECMA-262 §24.3.3.2).
+    pub(crate) fn weak_map_delete(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_weak_map(this)?;
+        let Some(key_cell) = self.weak_key_cell(key, false)? else {
+            return Ok(Val::bool(false));
+        };
+        let map = self.weak_map_id(cell)?;
+        Ok(Val::bool(
+            self.scope.ephemeron_delete(map, key_cell.erase()),
+        ))
+    }
+
+    /// `WeakMap.prototype.getOrInsert` (ECMA-262 §24.3.3.4). An existing value stays.
+    pub(crate) fn weak_map_get_or_insert(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_weak_map(this)?;
+        let key_cell = self.require_weak_key(key)?;
+        let map = self.weak_map_id(cell)?;
+        if let Some(existing) = self.weak_lookup(map, key_cell)? {
+            return Ok(existing);
+        }
+        self.weak_store(map, key_cell, value)?;
+        Ok(value)
+    }
+
+    /// `WeakMap.prototype.getOrInsertComputed` (ECMA-262 §24.3.3.5).
+    ///
+    /// A present key returns the stored value and does not call `callback`.
+    /// Otherwise the callback runs with `undefined` as `this`. If it already
+    /// wrote this key, that write is replaced by the callback's return value.
+    pub(crate) fn weak_map_get_or_insert_computed(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+        callback: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_weak_map(this)?;
+        let key_cell = self.require_weak_key(key)?;
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("WeakMap getOrInsertComputed callback is not a function"));
+        }
+        let map = self.weak_map_id(cell)?;
+        if let Some(existing) = self.weak_lookup(map, key_cell)? {
+            return Ok(existing);
+        }
+        let value = self.call_value(callback, Val::undef(), &[key], CallMode::Call)?;
+        self.weak_store(map, key_cell, value)?;
+        Ok(value)
     }
 
     fn map_live_count(&self, cell: Gc<'gc, JsCell>) -> Result<f64, Fail<'gc>> {

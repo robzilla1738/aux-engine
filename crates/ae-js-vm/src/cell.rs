@@ -40,6 +40,11 @@ pub(crate) const KIND_BIGINT: u8 = 12;
 pub(crate) const KIND_MAP: u8 = 13;
 /// Set exotic object (ECMA-262 §24.2). The value is stored in the entry key.
 pub(crate) const KIND_SET: u8 = 14;
+/// WeakMap exotic object (ECMA-262 §24.3). `primitive_id` is the ephemeron map id.
+/// Entries are not strong edges on this cell.
+pub(crate) const KIND_WEAKMAP: u8 = 15;
+/// Value box for one WeakMap entry. Only the ephemeron table keeps it alive.
+pub(crate) const KIND_WEAK_BOX: u8 = 16;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

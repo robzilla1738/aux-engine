@@ -735,6 +735,57 @@ fn snapshot_round_trip_restores_exact_compressed_offsets_and_payload() -> TestRe
 }
 
 #[test]
+fn ephemeron_snapshot_restores_the_map_and_the_value() -> TestResult {
+    let mut heap = test_heap()?;
+    let mut registry = SnapshotTypeRegistry::new();
+    registry.register_sync::<SnapshotPod>("aux.test.SnapshotPod");
+
+    let (key_root, value_root, map_id) = heap.mutate(|mut scope| -> Result<_, GcError> {
+        let key = scope.alloc(SnapshotPod {
+            alpha: 1,
+            beta: 2,
+            gamma: 3,
+        })?;
+        let value = scope.alloc(SnapshotPod {
+            alpha: 4,
+            beta: 5,
+            gamma: 6,
+        })?;
+        let map_id = scope.create_ephemeron_map();
+        scope.ephemeron_set(map_id, key.erase(), value.erase());
+        Ok((scope.root(key)?, scope.root(value)?, map_id))
+    })?;
+    heap.register_named_root("eph.key", &key_root)?;
+    heap.register_named_root("eph.value", &value_root)?;
+
+    let snapshot = heap.create_snapshot(&registry)?;
+    assert_eq!(snapshot.ephemerons.len(), 1);
+    assert_eq!(snapshot.ephemerons[0].map_id, map_id.0);
+    assert_eq!(snapshot.ephemeron_next_id, map_id.0.saturating_add(1));
+
+    let encoded = snapshot.to_bytes();
+    let decoded = ae_gc::HeapSnapshot::from_bytes(&encoded)?;
+    assert_eq!(decoded.ephemerons.len(), 1);
+    let (mut restored, _) = GcHeap::restore_snapshot(&decoded, &registry)?;
+    restored.mutate(|mut scope| -> Result<(), GcError> {
+        let key = scope.handle_from_named_root::<SnapshotPod>("eph.key")?;
+        let value = scope.handle_from_named_root::<SnapshotPod>("eph.value")?;
+        let found = scope
+            .ephemeron_get(map_id, key.erase())
+            .ok_or(GcError::InvalidConfiguration("missing ephemeron"))?;
+        let typed = scope.cast::<SnapshotPod>(found)?;
+        assert_eq!(scope.get(typed)?.alpha, 4);
+        assert_eq!(scope.get(typed)?.beta, 5);
+        assert_eq!(typed.compressed(), value.compressed());
+        let next = scope.create_ephemeron_map();
+        assert_ne!(next, map_id);
+        Ok(())
+    })?;
+    audit(&restored)?;
+    Ok(())
+}
+
+#[test]
 fn dead_dom_node_slots_return_to_slot_allocator() -> TestResult {
     let mut heap = test_heap()?;
     let allocator = Arc::new(Mutex::new(SlotAllocator::new()));

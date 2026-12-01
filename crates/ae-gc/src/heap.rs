@@ -39,7 +39,7 @@ use crate::snapshot::{
     HeapSnapshot, RestoredRoots, SnapshotCell, SnapshotInitFn, SnapshotRegion, SnapshotRootEntry,
     SnapshotTypeEntry, SnapshotTypeRegistry,
 };
-use crate::trusted_space::{CellRecord, CellRegion, MarkColor, TrustedSpace};
+use crate::trusted_space::{CellRecord, CellRegion, MarkColor, TrustedSpace, TypeDescriptorId};
 use crate::weak::{
     EphemeronMapId, EphemeronTable, FinalizationRecord, FinalizationRegistryId, FinalizationTable,
     WeakRef, WeakTable,
@@ -1157,6 +1157,7 @@ impl GcHeap {
         }
 
         Self::restore_snapshot_cells(&mut heap, snapshot, &type_map)?;
+        Self::restore_ephemerons(&mut heap, snapshot)?;
         // Snapshot bytes do not carry collector-local remembered-set side metadata. Rebuild it
         // from authoritative restored object edges before any collection can run. This is also
         // validated again at minor safepoints by the complete old-owner scan.
@@ -1169,6 +1170,23 @@ impl GcHeap {
         let _remembered = heap.rebuild_remembered_set(restored_old_owners);
         let restored = Self::restore_snapshot_roots(&mut heap, snapshot, &type_map)?;
         Ok((heap, restored))
+    }
+
+    fn restore_ephemerons(heap: &mut Self, snapshot: &HeapSnapshot) -> Result<(), SnapshotError> {
+        let mut entries = Vec::with_capacity(snapshot.ephemerons.len());
+        for entry in &snapshot.ephemerons {
+            if heap.trusted.get_cell(entry.key).is_none()
+                || heap.trusted.get_cell(entry.value).is_none()
+            {
+                return Err(SnapshotError::HeapError(
+                    "ephemeron entry points outside the restored cells".to_owned(),
+                ));
+            }
+            entries.push((entry.map_id, entry.key, entry.value));
+        }
+        heap.ephemerons
+            .import_snapshot(snapshot.ephemeron_next_id, entries);
+        Ok(())
     }
 
     fn restore_snapshot_cells(
@@ -1818,6 +1836,34 @@ impl GcHeap {
             });
         }
 
+        let roots = self.snapshot_named_roots(&desc_to_snapshot)?;
+
+        let (ephemeron_next_id, exported) = self.ephemerons.export_snapshot();
+        let ephemerons = exported
+            .into_iter()
+            .map(|(map_id, key, value)| crate::snapshot::SnapshotEphemeron { map_id, key, value })
+            .collect();
+
+        let mut snapshot = HeapSnapshot {
+            version: 3,
+            cage_size: self.cage.reserved_size() as u64,
+            nursery_semi_space_bytes: self.nursery_semi_space_bytes as u64,
+            tenure_age: u32::from(self.tenure_age),
+            types,
+            cells,
+            roots,
+            ephemeron_next_id,
+            ephemerons,
+            sha256: [0; 32],
+        };
+        snapshot.sha256 = snapshot.compute_digest();
+        Ok(snapshot)
+    }
+
+    fn snapshot_named_roots(
+        &self,
+        desc_to_snapshot: &HashMap<TypeDescriptorId, u32>,
+    ) -> Result<Vec<SnapshotRootEntry>, SnapshotError> {
         let mut roots = Vec::new();
         for (name, root) in &self.named_roots {
             let Some(record) = self.trusted.get_cell(root.ptr) else {
@@ -1846,19 +1892,7 @@ impl GcHeap {
             });
         }
         roots.sort_by(|a, b| a.name.cmp(&b.name));
-
-        let mut snapshot = HeapSnapshot {
-            version: 3,
-            cage_size: self.cage.reserved_size() as u64,
-            nursery_semi_space_bytes: self.nursery_semi_space_bytes as u64,
-            tenure_age: u32::from(self.tenure_age),
-            types,
-            cells,
-            roots,
-            sha256: [0; 32],
-        };
-        snapshot.sha256 = snapshot.compute_digest();
-        Ok(snapshot)
+        Ok(roots)
     }
 
     fn allocate_sync<T: Trace + Sync + Send + 'static>(
@@ -2871,6 +2905,18 @@ impl<'gc> GcScope<'gc> {
         {
             self.heap.record_satb_pre_write(old_val);
         }
+    }
+
+    /// Recovers a typed handle from a type-erased live cell.
+    ///
+    /// Ephemeron values are stored as `Gc<'gc, ()>`. Callers that allocated the cell as `T`
+    /// use this after [`Self::ephemeron_get`].
+    ///
+    /// # Errors
+    /// The pointer is not a live cell of type `T`.
+    pub fn cast<T: 'static>(&self, handle: Gc<'gc, ()>) -> Result<Gc<'gc, T>, GcError> {
+        self.heap.trusted.verify_live::<T>(handle.compressed())?;
+        Ok(Gc::from_compressed_verified(handle.compressed()))
     }
 
     /// Reads an ephemeron value if both entry and value remain live.

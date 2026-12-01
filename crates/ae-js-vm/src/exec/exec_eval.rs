@@ -14,7 +14,7 @@ use ae_regex::RegExp;
 use crate::bigint::BigInt;
 use crate::cell::{
     JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FUNCTION,
-    KIND_MAP, KIND_NUMBER, KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING,
+    KIND_MAP, KIND_NUMBER, KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_WEAKMAP,
 };
 use crate::native::SYM_TO_PRIMITIVE;
 use crate::value::{
@@ -807,6 +807,20 @@ impl<'gc> Interp<'gc> {
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_SET);
             cell.proto = token.field(proto);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// Empty WeakMap (ECMA-262 §24.3.1.1). The id selects one ephemeron table.
+    pub(crate) fn new_weak_map(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let raw = self.scope.create_ephemeron_map().0;
+        let id = u32::try_from(raw).map_err(|_| host("WeakMap id exhausted"))?;
+        let proto = self.weak_map_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_WEAKMAP);
+            cell.proto = token.field(proto);
+            cell.primitive_id = id;
             cell
         })?;
         Ok(Val::from_cell(cell))

@@ -17,7 +17,9 @@
 //! copied. `table.init` and `elem.drop` reject it. `ref.null` writes a null
 //! slot. An element offset `ref.null` stays an unsupported constant expression.
 //! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
-//! non-null funcref global is rejected.
+//! non-null funcref global is rejected. An earlier immutable global of the
+//! same type can initialize a later global and an element or data offset. A
+//! mutable global cannot.
 //! In a function body, `table.get` and `table.set` move a funcref in the one
 //! table, `ref.null` pushes null, `ref.func` pushes a function index, and
 //! `ref.is_null` returns 1 for null. `call_ref` and `return_call_ref` call
@@ -154,7 +156,7 @@ pub(crate) enum GlobalInit {
     I64(u64),
     F32(u32),
     F64(u64),
-    /// Immutable imported global, copied at instantiation.
+    /// Earlier immutable global of the same type, copied at instantiation.
     GlobalGet(u32),
     /// `None` is `ref.null`. `Some` is an in-range `ref.func`.
     FuncRef(Option<u32>),
@@ -1084,7 +1086,7 @@ fn parse_global_init(
                 .globals
                 .get(to_index(index)?)
                 .ok_or(Error::invalid("constant global"))?;
-            if !global.imported || global.ty.mutable || global.ty.ty != ty.ty {
+            if global.ty.mutable || global.ty.ty != ty.ty {
                 return Err(Error::invalid("constant global"));
             }
             GlobalInit::GlobalGet(index)

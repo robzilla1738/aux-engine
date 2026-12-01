@@ -6349,8 +6349,8 @@ fn throw_ref_rethrows_the_caught_exception() -> Result<(), Error> {
     // Tag 0 takes an i32. `rethrow` catches it with `catch_ref`, then
     // `throw_ref` rethrows it to an outer `catch`, which returns the thrown
     // i32. `rethrow_ref` rethrows to an outer `catch_ref`, which receives
-    // the same exnref and allocates nothing. `null` rethrows a null exnref
-    // local and traps. `miss` rethrows with no handler left and traps.
+    // the same exnref and allocates nothing. `null` rethrows `ref.null exn`
+    // and traps. `miss` rethrows with no handler left and traps.
     let bytes = module_bytes(&[
         section(
             1,
@@ -6376,7 +6376,7 @@ fn throw_ref_rethrows_the_caught_exception() -> Result<(), Error> {
                 0x00, 0x02, 0x01, 0x1F, 0x40, 0x01, 0x01, 0x00, 0x01, 0x02, 0x01, 0x1F, 0x01, 0x01,
                 0x01, 0x00, 0x01, 0x41, 0x07, 0x08, 0x00, 0x0B, 0x0B, 0x0A, 0x0B, 0x00, 0x0B, 0x0B,
             ],
-            &[0x01, 0x01, 0x69, 0x20, 0x00, 0x0A, 0x0B],
+            &[0x00, 0xD0, 0x69, 0x0A, 0x0B],
             &[
                 0x00, 0x02, 0x01, 0x1F, 0x01, 0x01, 0x01, 0x00, 0x01, 0x41, 0x07, 0x08, 0x00, 0x0B,
                 0x0B, 0x0A, 0x0B,
@@ -6418,6 +6418,44 @@ fn throw_ref_rethrows_the_caught_exception() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&operand),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn ref_null_exn_pushes_a_null_exnref() -> Result<(), Error> {
+    // `ref.null exn` returns a null exnref and allocates nothing. Feeding
+    // it to `throw_ref` traps. An extern heap stays unsupported and a
+    // null does not satisfy a non-null exnref result.
+    let returns = single(&[1, 0x60, 0, 1, 0x69], "run", &[0x00, 0xD0, 0x69, 0x0B])?;
+    let mut instance = instantiate(&returns)?;
+    assert_eq!(instance.invoke("run", &[])?, vec![Value::ExnRef(None)]);
+    assert!(matches!(
+        instance.exception(0),
+        Err(Error::Invalid {
+            detail: "exception"
+        })
+    ));
+    let throws = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD0, 0x69, 0x0A, 0x0B])?;
+    let mut instance = instantiate(&throws)?;
+    expect_trap(instance.invoke("run", &[]), Trap::NullReference)?;
+    let extern_heap = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD0, 0x6F, 0x1A, 0x0B])?;
+    assert!(matches!(
+        Module::parse(&extern_heap),
+        Err(Error::Unsupported {
+            detail: "reference type"
+        })
+    ));
+    let nonnull = single(
+        &[1, 0x60, 0, 1, 0x64, 0x69],
+        "run",
+        &[0x00, 0xD0, 0x69, 0x0B],
+    )?;
+    assert!(matches!(
+        Module::parse(&nonnull),
         Err(Error::Invalid {
             detail: "type mismatch"
         })

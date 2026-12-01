@@ -365,6 +365,8 @@ pub(crate) enum Op {
     TableSet,
     /// `ref.null` funcref. Pushes a null funcref.
     RefNull,
+    /// `ref.null` exn. Pushes a null exnref.
+    RefNullExn,
     /// `ref.is_null`. Pops a funcref and pushes `i32` 1 when it is null.
     RefIsNull,
     /// `ref.as_non_null`. Pops a funcref and pushes it again.

@@ -65,6 +65,8 @@
 //! including an overlapping range, and does not grow it. `elem.drop` empties
 //! one segment and does not write the table.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
+//! Prefix `0x02` is active on table 0, a non-zero table index is rejected,
+//! and prefixes `0x03` through `0x07` stay unsupported.
 //! An active element segment is dropped after its instantiation copy.
 //! The start function runs once after element and data initialization.
 //! A trap during that call fails instantiation.

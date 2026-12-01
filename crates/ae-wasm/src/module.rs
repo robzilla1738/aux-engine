@@ -2,10 +2,13 @@
 //!
 //! Spec: §5.5 (Modules). Section ids must follow the prescribed order.
 //! Custom sections may sit between them. One funcref table, active element
-//! segments (prefix `0x00`), passive element segments (prefix `0x01`), active
-//! data segments (prefix `0x00`, §5.5.14), passive data segments (prefix
-//! `0x01`), and memory-indexed active data (prefix `0x02`) are decoded.
+//! segments (prefix `0x00` and table-0 prefix `0x02`), passive element
+//! segments (prefix `0x01`), active data segments (prefix `0x00`, §5.5.14),
+//! passive data segments (prefix `0x01`), and memory-indexed active data
+//! (prefix `0x02`) are decoded.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
+//! Element prefix `0x02` is active on table 0, a non-zero table index is
+//! rejected, and prefixes `0x03` through `0x07` stay unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and
@@ -642,7 +645,8 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
 
 /// Prefix `0x00` is active on table 0. Prefix `0x01` is passive funcref and
 /// does not require a table. It is stored and copied only by `table.init`.
-/// Prefixes `0x02` through `0x07` are recognized and rejected.
+/// Prefix `0x02` is active on table 0. A non-zero table index is rejected.
+/// Prefixes `0x03` through `0x07` stay unsupported.
 fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     module
@@ -654,7 +658,8 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
         match reader.u8()? {
             0x00 => parse_active_elem(reader, module)?,
             0x01 => parse_passive_elem(reader, module)?,
-            0x02..=0x07 => return Err(Error::unsupported("element segment")),
+            0x02 => parse_indexed_active_elem(reader, module)?,
+            0x03..=0x07 => return Err(Error::unsupported("element segment")),
             _ => return Err(Error::malformed(offset, "element segment")),
         }
     }
@@ -682,6 +687,32 @@ fn parse_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<()
     let funcs = read_elem_funcs(reader, module)?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Passive,
+        funcs,
+    });
+    Ok(())
+}
+
+/// Prefix `0x02`: `tableidx`, then the same offset as prefix `0x00`, then
+/// elemkind and function indices.
+///
+/// Spec: WebAssembly 3.0 §5.5.12. Only table 0 is copied. The index is valid
+/// when `to_index(index)` is inside `module.tables`, and only index 0 is
+/// accepted. A second table is not an element target. No table, and any other
+/// index, is `"table index"`. Elemkind other than `0x00` is `"element kind"`.
+fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    let index = reader.u32()?;
+    let offset = parse_elem_offset(reader, module)?;
+    let kind_at = reader.abs();
+    if reader.u8()? != 0x00 {
+        return Err(Error::malformed(kind_at, "element kind"));
+    }
+    let funcs = read_elem_funcs(reader, module)?;
+    let table_ok = to_index(index)? < module.tables.len();
+    if !table_ok || index != 0 {
+        return Err(Error::invalid("table index"));
+    }
+    module.elements.push(ElemSegment {
+        mode: ElemMode::Active(offset),
         funcs,
     });
     Ok(())

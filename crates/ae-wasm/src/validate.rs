@@ -7,10 +7,11 @@
 //! types. Non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, and saturating truncations are checked here.
 //! `memory.fill`, `memory.copy`, and `memory.init` are checked here.
-//! `data.drop` empties one segment and does not write memory. Any other
-//! `0xFC` immediate is unsupported. `call_indirect` targets the one funcref
-//! table. References, vectors,
-//! `table.get`, `table.set`, `ref.null`, and `call_ref` are unsupported.
+//! `data.drop` empties one segment and does not write memory. `table.size`
+//! returns the one funcref table's length. Any other `0xFC` immediate is
+//! unsupported. `call_indirect` targets the one funcref table. References,
+//! vectors, `table.get`, `table.set`, `ref.null`, and `call_ref` are
+//! unsupported.
 
 use crate::binary::Reader;
 use crate::error::Error;
@@ -997,9 +998,11 @@ impl Checker<'_> {
     }
 
     /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
-    /// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`), and
-    /// `memory.fill` (`0x0B`). `data.drop` empties one segment and does not write
-    /// memory. Any other immediate stays unsupported. A missing immediate is
+    /// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`),
+    /// `memory.fill` (`0x0B`), and `table.size` (`0x10`). `table.size` returns
+    /// the one funcref table's length and does not pop the stack. `data.drop`
+    /// empties one segment and does not write memory. Any other immediate stays
+    /// unsupported. A missing immediate, or a missing `table.size` index, is
     /// malformed.
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
@@ -1015,8 +1018,23 @@ impl Checker<'_> {
             0x09 => self.data_drop(reader),
             0x0A => self.memory_copy(reader),
             0x0B => self.memory_fill(reader),
+            0x10 => self.table_size(reader),
             _ => Err(Error::unsupported("instruction")),
         }
+    }
+
+    /// `table.size`: one table index. The operand stack gains one `i32`.
+    ///
+    /// The index must be 0 and the module must declare the one funcref table.
+    /// The returned length is that table's declared minimum.
+    fn table_size(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        let table_index = reader.u32()?;
+        if table_index != 0 || self.tables != 1 {
+            return Err(Error::invalid("table index"));
+        }
+        self.push_types(&[ValType::I32])?;
+        self.ops.push(Op::TableSize);
+        Ok(false)
     }
 
     /// `memory.init`: data index, then memory index. Stack is `n`, `src`, `dest`.

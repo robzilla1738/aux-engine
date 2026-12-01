@@ -56,7 +56,8 @@
 //! truncations trap when the value is NaN, infinite, or out of range.
 //! Saturating truncations do not trap.
 //! One defined funcref table and
-//! `call_indirect` run. `table.get`, `table.set`, `ref.null`, `call_ref`,
+//! `call_indirect` run. `table.size` returns that table's length.
+//! `table.get`, `table.set`, `ref.null`, `call_ref`,
 //! a second table, and element prefixes other than active `0x00` do not.
 //! Spec: SPEC.md §15.
 //!

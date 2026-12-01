@@ -31,7 +31,8 @@
 //! `br_on_null` branches when that funcref is null and keeps the values under
 //! it. A non-null funcref stays on the stack and the following instruction runs.
 //! `br_on_non_null` does the opposite: a non-null funcref is the label's last
-//! branch value, and a null falls through.
+//! branch value, and a null falls through. Typed `select` may choose a
+//! funcref. Untyped `select` rejects one.
 //! `table.size` returns that
 //! table's length and does not grow it or write a slot. `table.grow` appends
 //! funcref slots and returns the old length. A negative delta, an overflow, a

@@ -962,13 +962,17 @@ impl Checker<'_> {
         Ok(())
     }
 
+    /// `select` with one result type.
+    ///
+    /// The type may be a number or a funcref. Untyped `select` still rejects a
+    /// funcref. Any other non-numeric type is rejected.
     fn select_typed(&mut self, reader: &mut Reader<'_>) -> Result<(), Error> {
         let count = reader.vec_len()?;
         if count != 1 {
             return Err(Error::invalid("select type"));
         }
         let ty = parse_valtype(reader)?;
-        require_num(ty)?;
+        stk_of(ty)?;
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ty)?;
         self.pop_expect(ty)?;

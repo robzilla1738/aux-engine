@@ -2452,6 +2452,76 @@ fn br_on_non_null_passes_the_funcref_to_the_label() -> Result<(), Error> {
 }
 
 #[test]
+fn typed_select_chooses_a_funcref() -> Result<(), Error> {
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0, 0, 0])?,
+        exports(&[
+            ("pick", 0, 1),
+            ("skip", 0, 2),
+            ("tight", 0, 3),
+            ("num", 0, 4),
+            ("wide", 0, 5),
+        ])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[
+                0x00, 0xD2, 0x00, 0xD0, 0x70, 0x41, 0x01, 0x1C, 0x01, 0x70, 0x14, 0x00, 0x0b,
+            ],
+            &[
+                0x00, 0xD2, 0x00, 0xD0, 0x70, 0x41, 0x00, 0x1C, 0x01, 0x70, 0xD1, 0x0b,
+            ],
+            &[
+                0x00, 0xD2, 0x00, 0xD4, 0xD2, 0x00, 0xD4, 0x41, 0x00, 0x1C, 0x01, 0x64, 0x70, 0x14,
+                0x00, 0x0b,
+            ],
+            &[
+                0x00, 0x41, 0x03, 0x41, 0x04, 0x41, 0x01, 0x1C, 0x01, 0x7f, 0x0b,
+            ],
+            &[
+                0x00, 0xD2, 0x00, 0xD4, 0xD2, 0x00, 0xD4, 0x41, 0x01, 0x1C, 0x01, 0x70, 0x14, 0x00,
+                0x0b,
+            ],
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("pick", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("skip", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("tight", &[])?)?, 7);
+    assert_eq!(only_i32(instance.invoke("num", &[])?)?, 3);
+    assert_eq!(only_i32(instance.invoke("wide", &[])?)?, 7);
+
+    let loose = single(
+        &[1, 0x60, 0, 0],
+        "run",
+        &[
+            0x00, 0xD2, 0x00, 0xD4, 0xD2, 0x00, 0x41, 0x01, 0x1C, 0x01, 0x64, 0x70,
+        ],
+    )?;
+    assert!(matches!(
+        Module::parse(&loose),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+    let externref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x1C, 0x01, 0x6f])?;
+    assert!(matches!(
+        Module::parse(&externref),
+        Err(Error::Unsupported {
+            detail: "non-integer value"
+        })
+    ));
+    let many = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x1C, 0x02, 0x7f, 0x7f])?;
+    assert!(matches!(
+        Module::parse(&many),
+        Err(Error::Invalid {
+            detail: "select type"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn arithmetic_control_memory_and_globals() -> Result<(), Error> {
     let early = single(
         &[1, 0x60, 0, 1, 0x7f],

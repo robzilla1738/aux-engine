@@ -3,7 +3,7 @@
 //! Spec: WebAssembly 3.0 §5.4 (Binary Format — Instructions), limited to i32
 //! and i64 numeric instructions and f32/f64 constants, arithmetic, comparisons,
 //! unary operators, min, max, and copysign, plus structured control, calls,
-//! and integer linear memory.
+//! and integer and f32/f64 linear memory.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Width {
@@ -116,8 +116,12 @@ pub(crate) enum MemOp {
     I64Load16U,
     I64Load32S,
     I64Load32U,
+    F32Load,
+    F64Load,
     I32Store,
     I64Store,
+    F32Store,
+    F64Store,
     I32Store8,
     I32Store16,
     I64Store8,
@@ -143,9 +147,11 @@ impl MemOp {
             Self::I32Load
             | Self::I64Load32S
             | Self::I64Load32U
+            | Self::F32Load
             | Self::I32Store
-            | Self::I64Store32 => 4,
-            Self::I64Load | Self::I64Store => 8,
+            | Self::I64Store32
+            | Self::F32Store => 4,
+            Self::I64Load | Self::F64Load | Self::I64Store | Self::F64Store => 8,
         }
     }
 
@@ -154,6 +160,8 @@ impl MemOp {
             self,
             Self::I32Store
                 | Self::I64Store
+                | Self::F32Store
+                | Self::F64Store
                 | Self::I32Store8
                 | Self::I32Store16
                 | Self::I64Store8

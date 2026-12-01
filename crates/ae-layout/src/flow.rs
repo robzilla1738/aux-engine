@@ -4,14 +4,14 @@
 //!
 //! Spec: CSS 2.2 §8.3.1 (collapsing margins), §10.3.3 (block widths),
 //! §10.3.5 (float widths), §9.5 (float placement), §9.4.3 (relative offsets),
-//! §10.3.7 and §10.6.4 (absolute non-replaced sizes).
+//! §10.3.7 and §10.6.4 (absolute non-replaced sizes), §10.4 and §10.7
+//! (min and max on a solved absolute).
 
 use crate::error::LayoutError;
 use crate::exclusion::{Clear, ExclusionSpace, FloatSide};
 use crate::fragment::{Fragment, translate};
 use crate::used::{
     BoxSizing, Edges, Position, Specified, SpecifiedPx, UsedStyle, padding_px, resolve_length,
-    resolve_specified,
 };
 
 pub(crate) const EPS: f64 = 0.01;
@@ -337,11 +337,14 @@ pub(crate) struct AbsStatic {
 ///
 /// `static_pos` fills an axis whose insets are both `auto` when that axis size
 /// is definite. Shrink-to-fit stays unsupported. `None` does not place at `0`.
+/// After that fill, a definite `min-*` / `max-*` constrains a size `solve_axis`
+/// could already produce (CSS 2.2 §10.4 and §10.7). It does not invent a
+/// shrink-to-fit size. `min` wins when it is greater than `max`.
 ///
 /// # Errors
 /// Returns [`LayoutError::Unsupported`] for a missing static position,
-/// shrink-to-fit, an auto margin on a static-position axis, or a non-initial
-/// `min-*` / `max-*` constraint.
+/// shrink-to-fit, an auto margin on a static-position axis, or a percentage
+/// size or limit that has no basis.
 pub(crate) fn solve_absolute(
     style: &UsedStyle,
     cb: AbsContaining,
@@ -349,102 +352,189 @@ pub(crate) fn solve_absolute(
 ) -> Result<AbsUsed, LayoutError> {
     let font = style.font_size;
     let root = style.root_font_size;
-    reject_abs_limit(
-        &style.min_width,
-        &style.max_width,
-        font,
-        root,
-        Some(cb.width),
-        "min-width",
-        "max-width",
-    )?;
-    reject_abs_limit(
-        &style.min_height,
-        &style.max_height,
-        font,
-        root,
-        Some(cb.height),
-        "min-height",
-        "max-height",
-    )?;
-    let pad_left = padding_px(&style.padding.left, font, root, cb.width);
-    let pad_right = padding_px(&style.padding.right, font, root, cb.width);
-    let pad_top = padding_px(&style.padding.top, font, root, cb.width);
-    let pad_bottom = padding_px(&style.padding.bottom, font, root, cb.width);
-    let extra_x = style.border.horizontal() + pad_left + pad_right;
-    let extra_y = style.border.vertical() + pad_top + pad_bottom;
     let width_basis = Some(cb.width);
-    let mut left = definite_px(&style.inset.left, style, width_basis, "left")?;
-    let mut right = definite_px(&style.inset.right, style, width_basis, "right")?;
-    let width = definite_content(&style.width, style, width_basis, extra_x, "width")?;
-    let margin_left = definite_px(&style.margin.left, style, width_basis, "margin-left")?;
-    let margin_right = definite_px(&style.margin.right, style, width_basis, "margin-right")?;
-    let inline_margin = if cb.ltr { margin_left } else { margin_right };
-    let inline_margin_name = if cb.ltr {
-        "margin-left"
-    } else {
-        "margin-right"
-    };
-    fill_static_inset(
-        &mut left,
-        &mut right,
-        width,
-        StaticInset {
-            value: static_pos.map(|pos| pos.inline),
+    let height_basis = Some(cb.height);
+    let extra_x = style.border.horizontal()
+        + padding_px(&style.padding.left, font, root, cb.width)
+        + padding_px(&style.padding.right, font, root, cb.width);
+    let extra_y = style.border.vertical()
+        + padding_px(&style.padding.top, font, root, cb.width)
+        + padding_px(&style.padding.bottom, font, root, cb.width);
+    let (border_x, content_width) = solve_abs_axis(
+        style,
+        &AbsAxisSpec {
+            start: &style.inset.left,
+            end: &style.inset.right,
+            size: &style.width,
+            margin_start: &style.margin.left,
+            margin_end: &style.margin.right,
+            static_margin: if cb.ltr {
+                &style.margin.left
+            } else {
+                &style.margin.right
+            },
+            min: &style.min_width,
+            max: &style.max_width,
+            names: AbsNames {
+                start: "left",
+                end: "right",
+                size: "width",
+                margin_start: "margin-left",
+                margin_end: "margin-right",
+                static_margin: if cb.ltr {
+                    "margin-left"
+                } else {
+                    "margin-right"
+                },
+                min: "min-width",
+                max: "max-width",
+            },
+            static_inset: static_pos.map(|pos| pos.inline),
             prefer_start: cb.ltr,
-            margin: inline_margin,
-            auto_size: "width",
-            margin_name: inline_margin_name,
+            size_basis: width_basis,
+            margin_basis: width_basis,
+            extra: extra_x,
+            containing: cb.width,
         },
     )?;
-    let (border_x, content_width) = solve_axis(&AbsAxis {
-        start: left,
-        size: width,
-        end: right,
-        margin_start: margin_left,
-        margin_end: margin_right,
-        extra: extra_x,
-        containing: cb.width,
-        prefer_start: cb.ltr,
-        auto_start: "left",
-        auto_size: "width",
-    })?;
-    let mut top = definite_px(&style.inset.top, style, Some(cb.height), "top")?;
-    let mut bottom = definite_px(&style.inset.bottom, style, Some(cb.height), "bottom")?;
-    let height = definite_content(&style.height, style, Some(cb.height), extra_y, "height")?;
-    // Vertical margin percentages resolve against the containing block width.
-    let margin_top = definite_px(&style.margin.top, style, width_basis, "margin-top")?;
-    let margin_bottom = definite_px(&style.margin.bottom, style, width_basis, "margin-bottom")?;
-    fill_static_inset(
-        &mut top,
-        &mut bottom,
-        height,
-        StaticInset {
-            value: static_pos.map(|pos| pos.block),
+    let (border_y, content_height) = solve_abs_axis(
+        style,
+        &AbsAxisSpec {
+            start: &style.inset.top,
+            end: &style.inset.bottom,
+            size: &style.height,
+            margin_start: &style.margin.top,
+            margin_end: &style.margin.bottom,
+            static_margin: &style.margin.top,
+            min: &style.min_height,
+            max: &style.max_height,
+            names: AbsNames {
+                start: "top",
+                end: "bottom",
+                size: "height",
+                margin_start: "margin-top",
+                margin_end: "margin-bottom",
+                static_margin: "margin-top",
+                min: "min-height",
+                max: "max-height",
+            },
+            static_inset: static_pos.map(|pos| pos.block),
             prefer_start: true,
-            margin: margin_top,
-            auto_size: "height",
-            margin_name: "margin-top",
+            size_basis: height_basis,
+            // Vertical margin percentages resolve against the containing block width.
+            margin_basis: width_basis,
+            extra: extra_y,
+            containing: cb.height,
         },
     )?;
-    let (border_y, content_height) = solve_axis(&AbsAxis {
-        start: top,
-        size: height,
-        end: bottom,
-        margin_start: margin_top,
-        margin_end: margin_bottom,
-        extra: extra_y,
-        containing: cb.height,
-        prefer_start: true,
-        auto_start: "top",
-        auto_size: "height",
-    })?;
     Ok(AbsUsed {
         border_x,
         border_y,
         content_width,
         content_height,
     })
+}
+
+struct AbsNames {
+    start: &'static str,
+    end: &'static str,
+    size: &'static str,
+    margin_start: &'static str,
+    margin_end: &'static str,
+    static_margin: &'static str,
+    min: &'static str,
+    max: &'static str,
+}
+
+struct AbsAxisSpec<'a> {
+    start: &'a Specified,
+    end: &'a Specified,
+    size: &'a Specified,
+    margin_start: &'a Specified,
+    margin_end: &'a Specified,
+    static_margin: &'a Specified,
+    min: &'a Specified,
+    max: &'a Specified,
+    names: AbsNames,
+    static_inset: Option<f64>,
+    prefer_start: bool,
+    size_basis: Option<f64>,
+    margin_basis: Option<f64>,
+    extra: f64,
+    containing: f64,
+}
+
+fn solve_abs_axis(style: &UsedStyle, spec: &AbsAxisSpec<'_>) -> Result<(f64, f64), LayoutError> {
+    let mut start = definite_px(spec.start, style, spec.size_basis, spec.names.start)?;
+    let mut end = definite_px(spec.end, style, spec.size_basis, spec.names.end)?;
+    let size = definite_content(
+        spec.size,
+        style,
+        spec.size_basis,
+        spec.extra,
+        spec.names.size,
+    )?;
+    let margin_start = definite_px(
+        spec.margin_start,
+        style,
+        spec.margin_basis,
+        spec.names.margin_start,
+    )?;
+    let margin_end = definite_px(
+        spec.margin_end,
+        style,
+        spec.margin_basis,
+        spec.names.margin_end,
+    )?;
+    let static_margin = definite_px(
+        spec.static_margin,
+        style,
+        spec.margin_basis,
+        spec.names.static_margin,
+    )?;
+    fill_static_inset(
+        &mut start,
+        &mut end,
+        size,
+        StaticInset {
+            value: spec.static_inset,
+            prefer_start: spec.prefer_start,
+            margin: static_margin,
+            auto_size: spec.names.size,
+            margin_name: spec.names.static_margin,
+        },
+    )?;
+    let axis = AbsAxis {
+        start,
+        size,
+        end,
+        margin_start,
+        margin_end,
+        extra: spec.extra,
+        containing: spec.containing,
+        prefer_start: spec.prefer_start,
+        auto_start: spec.names.start,
+        auto_size: spec.names.size,
+    };
+    // Tentative size ignores min and max. An unsolved axis stays unsupported.
+    let (border, content) = solve_axis(&axis)?;
+    let max = axis_limit(
+        spec.max,
+        style,
+        spec.size_basis,
+        spec.extra,
+        spec.names.max,
+        AxisBound::Maximum,
+    )?;
+    let min = axis_limit(
+        spec.min,
+        style,
+        spec.size_basis,
+        spec.extra,
+        spec.names.min,
+        AxisBound::Minimum,
+    )?;
+    constrain_solved_axis(&axis, border, content, min, max)
 }
 
 #[derive(Clone, Copy)]
@@ -486,6 +576,7 @@ fn fill_static_inset(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 struct AbsAxis {
     start: Option<f64>,
     size: Option<f64>,
@@ -586,27 +677,66 @@ fn definite_px(
     }
 }
 
-fn reject_abs_limit(
-    min: &Specified,
-    max: &Specified,
-    font: f64,
-    root: f64,
+#[derive(Clone, Copy)]
+enum AxisBound {
+    Minimum,
+    Maximum,
+}
+
+/// Re-solves one axis after the tentative used content size is known.
+///
+/// Spec: CSS 2.2 §10.4 and §10.7. Start, end, and margins stay as they were
+/// after the static-position fill, so auto margins remain `None`. Max is
+/// applied first. Min then replaces that result, and wins when it is greater
+/// than max.
+fn constrain_solved_axis(
+    axis: &AbsAxis,
+    mut border: f64,
+    mut size: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+) -> Result<(f64, f64), LayoutError> {
+    if let Some(limit) = max
+        && size > limit
+    {
+        (border, size) = solve_axis(&AbsAxis {
+            size: Some(limit),
+            ..*axis
+        })?;
+    }
+    if let Some(limit) = min
+        && size < limit
+    {
+        (border, size) = solve_axis(&AbsAxis {
+            size: Some(limit),
+            ..*axis
+        })?;
+    }
+    Ok((border, size))
+}
+
+/// Content-size min or max, or `None` when that limit does not constrain.
+///
+/// Spec: CSS 2.2 §10.4 and §10.7. `none` and `auto` do not constrain. A min
+/// that resolves to `<= EPS` does not constrain. A max below 0 is content size
+/// 0. The percentage basis and border-box subtraction match the axis size.
+fn axis_limit(
+    spec: &Specified,
+    style: &UsedStyle,
     basis: Option<f64>,
-    min_name: &str,
-    max_name: &str,
-) -> Result<(), LayoutError> {
-    match resolve_specified(min, font, root, basis) {
-        SpecifiedPx::Px(value) if value.is_finite() && value <= EPS => {}
-        SpecifiedPx::Auto | SpecifiedPx::None => {}
-        SpecifiedPx::Px(value) => {
-            return Err(LayoutError::unsupported(min_name, &value.to_string()));
-        }
+    extra: f64,
+    name: &str,
+    bound: AxisBound,
+) -> Result<Option<f64>, LayoutError> {
+    if matches!(spec, Specified::Auto | Specified::None) {
+        return Ok(None);
     }
-    match resolve_specified(max, font, root, basis) {
-        SpecifiedPx::Auto | SpecifiedPx::None => {}
-        SpecifiedPx::Px(value) => {
-            return Err(LayoutError::unsupported(max_name, &value.to_string()));
-        }
+    let Some(content) = definite_content(spec, style, basis, extra, name)? else {
+        return Ok(None);
+    };
+    if matches!(bound, AxisBound::Minimum) && content <= EPS {
+        Ok(None)
+    } else {
+        Ok(Some(content))
     }
-    Ok(())
 }

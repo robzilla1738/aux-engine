@@ -4,17 +4,18 @@
 //! Custom sections may sit between them. One funcref table, active element
 //! segments (prefix `0x00`, table-0 prefix `0x02`, and `ref.func` prefixes
 //! `0x04` and `0x06`), passive element segments (prefixes `0x01` and `0x05`),
-//! declarative element segments (prefix `0x03`), active data segments (prefix
-//! `0x00`, §5.5.14), passive data segments (prefix `0x01`), and memory-indexed
-//! active data (prefix `0x02`) are decoded.
+//! declarative element segments (prefixes `0x03` and `0x07`), active data
+//! segments (prefix `0x00`, §5.5.14), passive data segments (prefix `0x01`),
+//! and memory-indexed active data (prefix `0x02`) are decoded.
 //! Passive element prefix `0x01` is stored and copied only by `table.init`.
 //! Element prefix `0x02` is active on table 0, and a non-zero table index is
 //! rejected. Prefix `0x03` is declarative. It is not copied. `table.init` and
 //! `elem.drop` reject it. Prefix `0x04` is active on table 0 when every init
 //! expression is `ref.func`. Prefix `0x05` is a passive `ref.func` segment.
 //! Prefix `0x06` is active on table 0 when every init expression is `ref.func`,
-//! and a non-zero table index is rejected. `ref.null` stays unsupported. Prefix
-//! `0x07` stays unsupported.
+//! and a non-zero table index is rejected. Prefix `0x07` is declarative
+//! `ref.func`. It is not copied. `table.init` and `elem.drop` reject it.
+//! `ref.null` stays unsupported.
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and
@@ -86,7 +87,7 @@ pub(crate) enum ElemOffset {
 /// One element segment. Active function indices, including `ref.func` prefixes
 /// `0x04` and `0x06`, are copied at instantiation and then dropped. Passive
 /// prefixes `0x01` and `0x05` are stored and copied only by `table.init`.
-/// Declarative prefix `0x03` is not copied.
+/// Declarative prefixes `0x03` and `0x07` are not copied.
 #[derive(Clone, Debug)]
 pub(crate) struct ElemSegment {
     pub mode: ElemMode,
@@ -101,7 +102,7 @@ pub(crate) enum ElemMode {
     Active(ElemOffset),
     /// Not copied at instantiation. `table.init` copies these indices.
     Passive,
-    /// Prefix `0x03`. Not copied. `table.init` and `elem.drop` reject it.
+    /// Prefixes `0x03` and `0x07`. Not copied. `table.init` and `elem.drop` reject it.
     Declarative,
 }
 
@@ -672,8 +673,8 @@ fn parse_table_type(reader: &mut Reader<'_>) -> Result<Table, Error> {
 /// reject it. Prefix `0x04` is active on table 0 when every init expression is
 /// `ref.func`. Prefix `0x05` is a passive `ref.func` segment. Prefix `0x06` is
 /// active on table 0 when every init expression is `ref.func`, and a non-zero
-/// table index is rejected. `ref.null` stays unsupported. Prefix `0x07` stays
-/// unsupported.
+/// table index is rejected. Prefix `0x07` is declarative `ref.func`. It is not
+/// copied. `table.init` and `elem.drop` reject it. `ref.null` stays unsupported.
 fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     module
@@ -690,7 +691,7 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
             0x04 => parse_expr_active_elem(reader, module)?,
             0x05 => parse_expr_passive_elem(reader, module)?,
             0x06 => parse_expr_indexed_active_elem(reader, module)?,
-            0x07 => return Err(Error::unsupported("element segment")),
+            0x07 => parse_expr_declarative_elem(reader, module)?,
             _ => return Err(Error::malformed(offset, "element segment")),
         }
     }
@@ -841,7 +842,28 @@ fn parse_expr_indexed_active_elem(
     Ok(())
 }
 
-/// `ref.func` init expressions for prefixes `0x04`, `0x05`, and `0x06`. Opcode `0xD2` only.
+/// Prefix `0x07`: a funcref byte, then one `ref.func` expression per item.
+///
+/// Spec: WebAssembly 3.0 element segment `0x07 reftype:byte init*:vec(expr)`.
+/// Declarative, the expression form of prefix `0x03`. It is not copied at
+/// instantiation. `table.init` and `elem.drop` reject it. The reference type
+/// must be funcref, byte `0x70`. Any other byte, including externref `0x6F`
+/// and elemkind `0x00`, is `"element type"`. Each init expression is
+/// `ref.func`. `ref.null` stays unsupported and is not stored as a hole. The
+/// segment does not require a table.
+fn parse_expr_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    if reader.u8()? != 0x70 {
+        return Err(Error::unsupported("element type"));
+    }
+    let funcs = read_elem_ref_funcs(reader, module)?;
+    module.elements.push(ElemSegment {
+        mode: ElemMode::Declarative,
+        funcs,
+    });
+    Ok(())
+}
+
+/// `ref.func` init expressions for prefixes `0x04`, `0x05`, `0x06`, and `0x07`. Opcode `0xD2` only.
 fn read_elem_ref_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<u32>, Error> {
     let count = reader.vec_len()?;
     let mut funcs = Vec::new();

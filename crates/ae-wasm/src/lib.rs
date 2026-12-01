@@ -100,15 +100,20 @@
 //! A trap during that call fails instantiation.
 //! `table.get` and `table.set` move a funcref in the one table and do not
 //! grow it. `ref.null` pushes null. `ref.func` pushes a function index.
-//! `ref.is_null` returns 1 for null. `ref.as_non_null` pushes the same funcref,
-//! and a null traps. `br_on_null` branches only when the funcref is null.
-//! `br_on_non_null` passes a non-null funcref to the label and falls through
-//! on null. Typed `select` may choose a funcref or an exnref. Untyped
+//! `ref.is_null` returns 1 for a null funcref or a null exnref.
+//! `ref.as_non_null` pushes that same reference, and a null traps.
+//! `br_on_null` branches only when that reference is null.
+//! `br_on_non_null` passes a non-null reference of the same heap to the label
+//! and falls through on null. A funcref does not satisfy an exnref operand.
+//! Typed `select` may choose a funcref or an exnref. Untyped
 //! `select` rejects one.
-//! A funcref local starts null. A non-null funcref local is rejected.
+//! A funcref local starts null. A nullable exnref local starts null. A
+//! non-null funcref local and a non-null exnref local are rejected.
 //! A nullable funcref global is `ref.null` or an in-range `ref.func`. A
 //! non-null funcref global is `ref.func` or an earlier immutable non-null
-//! funcref. `ref.null` does not initialize it. An earlier immutable global of the
+//! funcref. `ref.null` does not initialize it. A nullable exnref global is
+//! `ref.null exn` or an earlier immutable nullable exnref. A non-null exnref
+//! global stays rejected. An earlier immutable global of the
 //! same type can initialize a later global and an element or data offset. A
 //! mutable global cannot. `i32.add`, `i32.sub`, `i32.mul`, and the `i64` forms
 //! may combine those constants. The arithmetic wraps. A float const, `ref.null`,
@@ -118,6 +123,9 @@
 //! Instructions after `return_call_ref` do not run. A nullable funcref
 //! parameter and result are allowed. A non-null funcref parameter and result
 //! are allowed. A null does not satisfy a non-null parameter.
+//! A nullable exnref parameter and result round-trip through `call`,
+//! `call_ref`, `call_indirect`, and `return_call`. A null does not satisfy
+//! a non-null exnref parameter or result.
 //! Externref, a non-null table, and a second table stay unsupported. The one
 //! funcref table may be exported, and `Instance::table` returns its slots
 //! (`None` is null, `Some` is a function index). `Instance::tag` returns an

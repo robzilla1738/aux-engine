@@ -1555,52 +1555,99 @@ impl Checker<'_> {
         Ok(false)
     }
 
-    /// `ref.is_null`. Pops one funcref and pushes `i32` 1 when it is null.
+    /// Pop one funcref or exnref. A number is a type mismatch.
+    fn pop_ref(&mut self) -> Result<Stk, Error> {
+        let actual = self.pop_stk()?;
+        if matches!(
+            actual,
+            Stk::FuncRef | Stk::NonNullFuncRef | Stk::ExnRef | Stk::NonNullExnRef | Stk::Unknown
+        ) {
+            Ok(actual)
+        } else {
+            Err(Error::invalid("type mismatch"))
+        }
+    }
+
+    /// Push the non-null form of `actual`. Unknown stays unknown.
+    fn push_nonnull(&mut self, actual: Stk) -> Result<(), Error> {
+        let stk = match actual {
+            Stk::FuncRef | Stk::NonNullFuncRef => Stk::NonNullFuncRef,
+            Stk::ExnRef | Stk::NonNullExnRef => Stk::NonNullExnRef,
+            Stk::Unknown => Stk::Unknown,
+            _ => return Err(Error::invalid("type mismatch")),
+        };
+        match ty_of(stk) {
+            Some(ty) => self.push_val(ty)?,
+            None => self.stack.push(stk),
+        }
+        Ok(())
+    }
+
+    /// The label's last type is the non-null form of the popped heap.
+    fn same_nonnull(&self, actual: Stk, expected: ValType) -> bool {
+        let Ok(expected) = stk_of(expected) else {
+            return false;
+        };
+        match actual {
+            Stk::Unknown => matches!(expected, Stk::NonNullFuncRef | Stk::NonNullExnRef),
+            Stk::FuncRef | Stk::NonNullFuncRef => expected == Stk::NonNullFuncRef,
+            Stk::ExnRef | Stk::NonNullExnRef => expected == Stk::NonNullExnRef,
+            _ => false,
+        }
+    }
+
+    /// `ref.is_null`. Pops one funcref or exnref and pushes `i32` 1 when it is null.
+    ///
+    /// A funcref does not change an exnref check. The operand is the value on
+    /// the stack.
     fn ref_is_null(&mut self) -> Result<bool, Error> {
-        self.pop_expect(nullable_funcref())?;
+        self.pop_ref()?;
         self.push_val(ValType::I32)?;
         self.ops.push(Op::RefIsNull);
         Ok(false)
     }
 
-    /// `ref.as_non_null`. Pops a nullable funcref and pushes a non-null funcref.
+    /// `ref.as_non_null`. Pops a funcref or exnref and pushes its non-null form.
     ///
-    /// A null traps at run time and pushes nothing. A non-null funcref still
-    /// satisfies a later nullable funcref operand.
+    /// A null traps at run time and pushes nothing. The result heap matches
+    /// the operand. A funcref does not satisfy an exnref operand.
     fn ref_as_non_null(&mut self) -> Result<bool, Error> {
-        self.pop_expect(nullable_funcref())?;
-        self.push_val(nonnull_funcref())?;
+        let actual = self.pop_ref()?;
+        self.push_nonnull(actual)?;
         self.ops.push(Op::RefAsNonNull);
         Ok(false)
     }
 
-    /// `br_on_null`. Pops a nullable funcref, then checks the label.
+    /// `br_on_null`. Pops a funcref or exnref, then checks the label.
     ///
     /// A null branches. The reference is consumed and is not a branch value.
-    /// A non-null funcref is pushed and both paths stay reachable.
+    /// A non-null reference of the same heap is pushed and both paths stay
+    /// reachable.
     fn br_on_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let label = reader.u32()?;
-        self.pop_expect(nullable_funcref())?;
+        let actual = self.pop_ref()?;
         let types = self.label_types(label)?;
         self.pop_types(&types)?;
         self.push_types(&types)?;
-        self.push_val(nonnull_funcref())?;
+        self.push_nonnull(actual)?;
         self.ops.push(Op::BrOnNull(label));
         Ok(false)
     }
 
-    /// `br_on_non_null`. Pops a nullable funcref, then checks the label.
+    /// `br_on_non_null`. Pops a funcref or exnref, then checks the label.
     ///
-    /// The label type must end in a non-null funcref. That reference is the
-    /// last branch value. A null leaves the values under it and continues.
-    /// Both paths stay reachable. The block type may carry a funcref. A
-    /// non-null funcref local still may not. A non-null funcref global is
-    /// `ref.func` or an earlier immutable non-null funcref.
+    /// The label type must end in the non-null form of that same heap. That
+    /// reference is the last branch value. A null leaves the values under it
+    /// and continues. Both paths stay reachable. A funcref label does not
+    /// accept an exnref, and an exnref label does not accept a funcref.
     fn br_on_non_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let label = reader.u32()?;
-        self.pop_expect(nullable_funcref())?;
+        let actual = self.pop_ref()?;
         let mut types = self.label_types(label)?;
-        if types.pop() != Some(nonnull_funcref()) {
+        let Some(expected) = types.pop() else {
+            return Err(Error::invalid("type mismatch"));
+        };
+        if !self.same_nonnull(actual, expected) {
             return Err(Error::invalid("type mismatch"));
         }
         self.pop_types(&types)?;

@@ -53,6 +53,8 @@
 //! `catch_all_ref` branches with one non-null exnref and no payload values.
 //! `throw_ref` pops one exnref and rethrows it. A null exnref traps. A
 //! `catch_ref` or `catch_all_ref` handler receives that same exnref.
+//! A nullable exnref global is `ref.null exn` or an earlier immutable
+//! nullable exnref. A non-null exnref global stays rejected.
 //! `Instance::tag` returns an exported tag's index. An imported tag takes the
 //! next tag index, and `ImportValue::Tag` links it.
 
@@ -194,6 +196,8 @@ pub(crate) enum GlobalInit {
     GlobalGet(u32),
     /// `None` is `ref.null`. `Some` is an in-range `ref.func`.
     FuncRef(Option<u32>),
+    /// `ref.null exn`. A constant exnref is null.
+    ExnRef,
     /// Index into `Module::const_exprs`. One `i32` or `i64` result.
     Expr(u32),
 }
@@ -209,6 +213,8 @@ pub(crate) enum ConstOp {
     F32(u32),
     F64(u64),
     RefNull,
+    /// `ref.null exn` when a constant expression continues.
+    RefNullExn,
     RefFunc(u32),
     GlobalGet(u32),
     I32Add,
@@ -671,10 +677,10 @@ fn parse_globaltype(reader: &mut Reader<'_>) -> Result<GlobalType, Error> {
         Mutability::Var => true,
         Mutability::Const => false,
     };
-    // Numbers and either funcref form. Externref stays rejected. A non-null
-    // funcref is not defaultable. Its import or initializer is written before
-    // the global can be read.
-    if !ty.is_num() && !ty.is_funcref() {
+    // Numbers, either funcref, or a nullable exnref. Externref and a non-null
+    // exnref stay rejected. A non-null funcref is not defaultable. Its import
+    // or initializer is written before the global can be read.
+    if !ty.is_num() && !ty.is_funcref() && !ty.is_nullable_exnref() {
         return Err(Error::unsupported("non-integer global"));
     }
     Ok(GlobalType { mutable, ty })
@@ -1248,6 +1254,13 @@ fn parse_global_init(
             }
             GlobalInit::FuncRef(None)
         }
+        (0xD0, ty) if ty.is_nullable_exnref() => {
+            let heap = reader.s33()?;
+            if heap != -23 {
+                return Err(Error::unsupported("constant expression"));
+            }
+            GlobalInit::ExnRef
+        }
         (0xD2, ty) if ty.is_funcref() => {
             let index = reader.u32()?;
             if to_index(index)? >= module.funcs.len() {
@@ -1356,6 +1369,7 @@ fn const_op(init: GlobalInit) -> Result<ConstOp, Error> {
         GlobalInit::GlobalGet(index) => Ok(ConstOp::GlobalGet(index)),
         GlobalInit::FuncRef(None) => Ok(ConstOp::RefNull),
         GlobalInit::FuncRef(Some(index)) => Ok(ConstOp::RefFunc(index)),
+        GlobalInit::ExnRef => Ok(ConstOp::RefNullExn),
         GlobalInit::Import | GlobalInit::Expr(_) => Err(Error::broken("constant expression")),
     }
 }
@@ -1398,7 +1412,8 @@ fn parse_elem_offset(reader: &mut Reader<'_>, module: &mut Module) -> Result<Ele
         | GlobalInit::I64(_)
         | GlobalInit::F32(_)
         | GlobalInit::F64(_)
-        | GlobalInit::FuncRef(_) => Err(Error::broken("element offset")),
+        | GlobalInit::FuncRef(_)
+        | GlobalInit::ExnRef => Err(Error::broken("element offset")),
     }
 }
 

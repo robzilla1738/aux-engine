@@ -275,15 +275,16 @@ pub(crate) enum Op {
     End,
     Br(u32),
     BrIf(u32),
-    /// `br_on_null`. Pops a funcref.
+    /// `br_on_null`. Pops a funcref or an exnref.
     ///
     /// A null branches to the label. The reference is consumed and is not a
-    /// branch value. A non-null funcref is pushed again and execution continues.
+    /// branch value. A non-null reference is pushed again and execution continues.
     BrOnNull(u32),
-    /// `br_on_non_null`. Pops a funcref.
+    /// `br_on_non_null`. Pops a funcref or an exnref.
     ///
-    /// A non-null funcref is passed to the label as its last branch value.
-    /// A null is consumed and execution continues.
+    /// A non-null reference is passed to the label as its last branch value.
+    /// The label's last type is that same heap. A null is consumed and
+    /// execution continues.
     BrOnNonNull(u32),
     BrTable {
         start: u32,
@@ -367,9 +368,9 @@ pub(crate) enum Op {
     RefNull,
     /// `ref.null` exn. Pushes a null exnref.
     RefNullExn,
-    /// `ref.is_null`. Pops a funcref and pushes `i32` 1 when it is null.
+    /// `ref.is_null`. Pops a funcref or an exnref and pushes `i32` 1 when it is null.
     RefIsNull,
-    /// `ref.as_non_null`. Pops a funcref and pushes it again.
+    /// `ref.as_non_null`. Pops a funcref or an exnref and pushes it again.
     ///
     /// A null traps with `Trap::NullReference` and pushes nothing.
     RefAsNonNull,

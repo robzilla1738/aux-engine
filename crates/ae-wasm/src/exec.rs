@@ -357,6 +357,18 @@ impl Instance {
             .ok_or(Error::invalid("memory export"))
     }
 
+    /// Slots of an exported funcref table. `None` is null. `Some` is a function index.
+    ///
+    /// # Errors
+    /// No table is exported under `name`, or the export is not table 0.
+    pub fn table(&self, name: &str) -> Result<&[Option<u32>], Error> {
+        let index = self.export_index(name, ExportKind::Table)?;
+        if index != 0 {
+            return Err(Error::invalid("table export"));
+        }
+        Ok(self.table.as_slice())
+    }
+
     /// Current value of an exported global.
     ///
     /// # Errors

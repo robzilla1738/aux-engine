@@ -14,8 +14,10 @@
 //! table, including an overlapping range, and does not grow it. Passive
 //! element prefix `0x01` is stored and copied only by `table.init`. Prefix
 //! `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
-//! reject it. Prefixes `0x04` through `0x07` stay unsupported. An active
-//! element segment is dropped after its instantiation copy. Any other `0xFC`
+//! reject it. Prefix `0x04` is active on table 0 when every init expression
+//! is `ref.func`. `ref.null` stays unsupported. Prefixes `0x05` through
+//! `0x07` stay unsupported. An active element segment is dropped after its
+//! instantiation copy. Any other `0xFC`
 //! immediate is unsupported.
 //! `call_indirect` targets the one funcref table. `return_call` replaces the
 //! current frame: the callee's results must match this function, and the
@@ -1120,8 +1122,10 @@ impl Checker<'_> {
     /// and does not write the table. It does not pop the type stack. Passive
     /// element prefix `0x01` is stored and copied only by `table.init`. Prefix
     /// `0x03` is declarative. It is not copied. `table.init` and `elem.drop`
-    /// reject it. Prefixes `0x04` through `0x07` stay unsupported. An active
-    /// element segment is dropped after its instantiation copy.
+    /// reject it. Prefix `0x04` is active on table 0 when every init expression
+    /// is `ref.func`. `ref.null` stays unsupported. Prefixes `0x05` through
+    /// `0x07` stay unsupported. An active element segment is dropped after its
+    /// instantiation copy.
     /// `data.drop` empties one segment and does not write memory. `table.grow`
     /// (`0x0F`) and any other immediate stay unsupported. A missing immediate,
     /// or a missing `table.size`, `table.init`, `elem.drop`, or `table.copy`

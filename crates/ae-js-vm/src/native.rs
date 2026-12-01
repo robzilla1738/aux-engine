@@ -114,6 +114,9 @@ pub(crate) const N_ERR_TO_STRING: u32 = 94;
 pub(crate) const N_SYM_FOR: u32 = 95;
 pub(crate) const N_SYM_KEY_FOR: u32 = 96;
 pub(crate) const N_BOUND: u32 = 97;
+pub(crate) const N_BIGINT: u32 = 98;
+pub(crate) const N_BIGINT_AS_INT_N: u32 = 99;
+pub(crate) const N_BIGINT_AS_UINT_N: u32 = 100;
 
 pub(crate) const SYM_ITERATOR: u32 = 1;
 pub(crate) const SYM_UNSCOPABLES: u32 = 2;
@@ -262,6 +265,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let regexp_ctor = ctor(scope, "RegExp", 2, N_REGEXP, function_proto, regexp_proto)?;
     let symbol_ctor = make_fn(scope, "Symbol", 0, N_SYMBOL, function_proto, false)?;
+    // Spec: ECMA-262 §21.2.1 (`BigInt` is callable but has no `[[Construct]]`,
+    // like `Symbol` above; wrapper objects and `BigInt.prototype` methods
+    // are absent from this tier).
+    let bigint_ctor = make_fn(scope, "BigInt", 1, N_BIGINT, function_proto, false)?;
 
     install(
         scope,
@@ -703,6 +710,18 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let is_array = make_fn(scope, "isArray", 1, N_ARR_IS_ARRAY, function_proto, false)?;
     def_gc(scope, array_ctor, "isArray", is_array, true, false, true)?;
+    // Spec: ECMA-262 §21.2.2.1–2 (`BigInt.asIntN` / `BigInt.asUintN`).
+    let as_int_n = make_fn(scope, "asIntN", 2, N_BIGINT_AS_INT_N, function_proto, false)?;
+    let as_uint_n = make_fn(
+        scope,
+        "asUintN",
+        2,
+        N_BIGINT_AS_UINT_N,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, bigint_ctor, "asIntN", as_int_n, true, false, true)?;
+    def_gc(scope, bigint_ctor, "asUintN", as_uint_n, true, false, true)?;
     let sym_for = make_fn(scope, "for", 1, N_SYM_FOR, function_proto, false)?;
     let sym_key = make_fn(scope, "keyFor", 1, N_SYM_KEY_FOR, function_proto, false)?;
     def_gc(scope, symbol_ctor, "for", sym_for, true, false, true)?;
@@ -858,6 +877,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("URIError", uri_error_ctor),
         ("RegExp", regexp_ctor),
         ("Symbol", symbol_ctor),
+        ("BigInt", bigint_ctor),
         ("Math", math),
         ("JSON", json),
     ];
@@ -1010,6 +1030,9 @@ pub(crate) fn call<'gc>(
         N_URI_ERROR => error_ctor(vm, vm.uri_error_proto, "URIError", arg(0)),
         N_REGEXP => regexp_ctor(vm, arg(0), arg(1)),
         N_SYMBOL => symbol_ctor(vm, arg(0), construct),
+        N_BIGINT => bigint_ctor_fn(vm, arg(0), construct),
+        N_BIGINT_AS_INT_N => bigint_as_n(vm, arg(0), arg(1), true),
+        N_BIGINT_AS_UINT_N => bigint_as_n(vm, arg(0), arg(1), false),
         N_PARSE_INT => Ok(Val::number(parse_int(&vm.to_string(arg(0))?, arg(1), vm)?)),
         N_PARSE_FLOAT => Ok(Val::number(parse_float_js(&vm.to_string(arg(0))?))),
         N_IS_NAN => Ok(Val::bool(vm.to_number(arg(0))?.is_nan())),
@@ -1326,6 +1349,42 @@ fn symbol_ctor<'gc>(
         Some(vm.to_string(desc)?)
     };
     Ok(vm.new_symbol(text))
+}
+
+/// `BigInt(value)` (ECMA-262 §21.2.1.1). Step 1: a `[[Construct]]` attempt
+/// is a `TypeError`; the rest is the realm's `bigint_from_value`.
+fn bigint_ctor_fn<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if construct {
+        return Err(vm.type_error("BigInt is not a constructor"));
+    }
+    let bigint = vm.bigint_from_value(value)?;
+    Ok(vm.new_bigint(bigint))
+}
+
+/// `BigInt.asIntN` / `BigInt.asUintN` (ECMA-262 §21.2.2.1–2): `ToIndex` on
+/// the width first, then `ToBigInt` on the value (so a Number value is a
+/// `TypeError`, unlike through the `BigInt` function itself), then wrap.
+fn bigint_as_n<'gc>(
+    vm: &mut Interp<'gc>,
+    bits: Val<'gc>,
+    value: Val<'gc>,
+    signed: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let bits = vm.to_index(bits)?;
+    let bigint = vm.to_bigint(value)?;
+    let wrapped = if signed {
+        bigint.as_int_n(bits)
+    } else {
+        bigint.as_uint_n(bits)
+    };
+    match wrapped {
+        Ok(wrapped) => Ok(vm.new_bigint(wrapped)),
+        Err(_) => Err(vm.range_error("Maximum BigInt size exceeded")),
+    }
 }
 
 fn object_keys<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

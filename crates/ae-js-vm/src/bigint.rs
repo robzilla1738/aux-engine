@@ -327,7 +327,66 @@ impl BigInt {
         from_twos_bits(&bits)
     }
 
-    fn to_u64(&self) -> Option<u64> {
+    /// `NumberToBigInt` (ECMA-262 §21.2.1.1 via `BigInt(value)`): the exact
+    /// integer of a finite integral Number. `None` for NaN, an infinity, or a
+    /// fraction; the caller turns that into the spec `RangeError`.
+    #[must_use]
+    pub(crate) fn from_number(value: f64) -> Option<Self> {
+        if !value.is_finite() || value.fract() != 0.0 {
+            return None;
+        }
+        Some(Self::from_f64_trunc(value))
+    }
+
+    /// `BigInt.asUintN` wrapping (ECMA-262 §21.2.2.2): the value modulo
+    /// 2^`bits`, always in `0 .. 2^bits`.
+    ///
+    /// # Errors
+    /// [`BigIntError::TooLarge`] when a negative value wrapped at a width
+    /// past [`MAX_BITS`] would need that many bits to represent.
+    pub(crate) fn as_uint_n(&self, bits: u64) -> Result<Self, BigIntError> {
+        if bits == 0 {
+            return Ok(Self::zero());
+        }
+        let width = bit_len(&self.mag);
+        if !self.negative && u64::try_from(width).unwrap_or(u64::MAX) <= bits {
+            return Ok(self.clone());
+        }
+        let bits = checked_bits(bits, width)?;
+        let low = truncate_mag(&self.mag, bits);
+        if !self.negative || low.is_empty() {
+            return Ok(Self::from_mag(false, low));
+        }
+        Ok(Self::from_mag(false, sub_mag(&pow2_mag(bits), &low)))
+    }
+
+    /// `BigInt.asIntN` wrapping (ECMA-262 §21.2.2.1): the value modulo
+    /// 2^`bits`, then shifted into `-2^(bits-1) .. 2^(bits-1)` when the
+    /// sign bit of the residue is set.
+    ///
+    /// # Errors
+    /// [`BigIntError::TooLarge`] only through the same bound as
+    /// [`Self::as_uint_n`]; a value that already fits the signed width is
+    /// returned unchanged at any width.
+    pub(crate) fn as_int_n(&self, bits: u64) -> Result<Self, BigIntError> {
+        if bits == 0 {
+            return Ok(Self::zero());
+        }
+        // Fits the signed width unchanged: magnitude bit length below `bits`
+        // means `|value| < 2^(bits-1)` for either sign.
+        if u64::try_from(bit_len(&self.mag)).unwrap_or(u64::MAX) < bits {
+            return Ok(self.clone());
+        }
+        let modulo = self.as_uint_n(bits)?;
+        let bits = usize::try_from(bits).map_err(|_| BigIntError::TooLarge)?;
+        if bits > 0 && mag_bit(&modulo.mag, bits - 1) {
+            Ok(Self::from_mag(true, sub_mag(&pow2_mag(bits), &modulo.mag)))
+        } else {
+            Ok(modulo)
+        }
+    }
+
+    pub(crate) fn to_u64(&self) -> Option<u64> {
         if self.negative || self.mag.len() > 1 {
             return None;
         }
@@ -463,6 +522,38 @@ fn from_twos_bits(bits: &[bool]) -> BigInt {
         }
         BigInt::from_mag(false, mag)
     }
+}
+
+/// A wrap width is materialized only up to [`MAX_BITS`], or up to the
+/// width of a magnitude that already exists at that size.
+fn checked_bits(bits: u64, width: usize) -> Result<usize, BigIntError> {
+    if bits > MAX_BITS as u64 && bits > u64::try_from(width).unwrap_or(u64::MAX) {
+        return Err(BigIntError::TooLarge);
+    }
+    usize::try_from(bits).map_err(|_| BigIntError::TooLarge)
+}
+
+/// The low `bits` bits of a magnitude: the magnitude modulo 2^`bits`.
+fn truncate_mag(mag: &[u64], bits: usize) -> Vec<u64> {
+    let limbs = bits / 64;
+    let rem = bits % 64;
+    let mut out: Vec<u64> = mag.iter().take(limbs).copied().collect();
+    if rem > 0 {
+        if let Some(limb) = mag.get(limbs) {
+            out.push(limb & ((1u64 << rem) - 1));
+        }
+    }
+    while out.last() == Some(&0) {
+        out.pop();
+    }
+    out
+}
+
+/// The magnitude of 2^`bits`.
+fn pow2_mag(bits: usize) -> Vec<u64> {
+    let mut out = vec![0u64; bits / 64 + 1];
+    out[bits / 64] = 1u64 << (bits % 64);
+    out
 }
 
 fn bit_len(mag: &[u64]) -> usize {
@@ -740,6 +831,57 @@ mod tests {
                 bi("2").map(|v| v.pow(&bi("-1").unwrap_or_else(BigInt::zero))),
                 Some(Err(BigIntError::NegativeExponent))
             );
+        }
+    }
+
+    #[test]
+    fn number_conversion_and_fixed_width_wrapping() {
+        // Spec: ECMA-262 §21.2.1.1 (`NumberToBigInt`), §21.2.2.1–2.
+        assert_eq!(
+            BigInt::from_number(42.0).map(|v| v.display()),
+            Some("42".to_owned())
+        );
+        assert_eq!(
+            BigInt::from_number(-0.0).map(|v| v.display()),
+            Some("0".to_owned())
+        );
+        assert_eq!(
+            BigInt::from_number(1.5).map(|v| v.display()),
+            Option::<String>::None
+        );
+        assert_eq!(
+            BigInt::from_number(f64::INFINITY).map(|v| v.display()),
+            Option::<String>::None
+        );
+        let cases = [
+            ("255", 8, "-1", "255"),
+            ("-1", 8, "-1", "255"),
+            ("128", 8, "-128", "128"),
+            ("-129", 8, "127", "127"),
+            ("5", 0, "0", "0"),
+            ("-5", 0, "0", "0"),
+            ("-1", 64, "-1", "18446744073709551615"),
+        ];
+        for (text, bits, signed, unsigned) in cases {
+            if let Some(value) = bi(text) {
+                assert_eq!(
+                    value.as_int_n(bits).map(|v| v.display()),
+                    Ok(signed.to_owned())
+                );
+                assert_eq!(
+                    value.as_uint_n(bits).map(|v| v.display()),
+                    Ok(unsigned.to_owned())
+                );
+            }
+        }
+        if let Some(value) = bi("-5") {
+            // A width far past the magnitude leaves `asIntN` unchanged and
+            // is refused for `asUintN`, whose result needs that many bits.
+            assert_eq!(
+                value.as_int_n(u64::MAX).map(|v| v.display()),
+                Ok("-5".to_owned())
+            );
+            assert_eq!(value.as_uint_n(u64::MAX), Err(BigIntError::TooLarge));
         }
     }
 }

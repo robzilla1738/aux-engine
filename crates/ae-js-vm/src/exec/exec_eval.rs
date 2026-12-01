@@ -442,6 +442,77 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `ToBigInt` (ECMA-262 §7.1.13): `ToPrimitive` with the number hint,
+    /// then the type table. A Number primitive is a `TypeError` here; only
+    /// the `BigInt` function itself converts Numbers.
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_bigint(&mut self, val: Val<'gc>) -> Result<BigInt, Fail<'gc>> {
+        let prim = self.to_primitive(val, Hint::Number)?;
+        self.bigint_from_prim(prim, false)
+    }
+
+    /// The conversion performed by `BigInt(value)` (ECMA-262 §21.2.1.1):
+    /// like [`Self::to_bigint`], except a Number primitive goes through
+    /// `NumberToBigInt`.
+    pub(crate) fn bigint_from_value(&mut self, val: Val<'gc>) -> Result<BigInt, Fail<'gc>> {
+        let prim = self.to_primitive(val, Hint::Number)?;
+        self.bigint_from_prim(prim, true)
+    }
+
+    fn bigint_from_prim(
+        &mut self,
+        prim: Val<'gc>,
+        allow_number: bool,
+    ) -> Result<BigInt, Fail<'gc>> {
+        // Spec: ECMA-262 §7.1.13 (the `ToBigInt` table) and §21.2.1.1
+        // (`NumberToBigInt` for the `BigInt` function only).
+        if let Some(bigint) = self.as_bigint(prim) {
+            return Ok(bigint);
+        }
+        if let Some(number) = self.as_number(prim) {
+            if !allow_number {
+                return Err(self.type_error("Cannot convert a Number value to a BigInt"));
+            }
+            return BigInt::from_number(number).ok_or_else(|| {
+                self.range_error(
+                    "The number cannot be converted to a BigInt because it is not an integer",
+                )
+            });
+        }
+        if let Some(text) = self.primitive_string(prim)? {
+            // `StringToBigInt` (ECMA-262 §7.1.14); failure is a `SyntaxError`.
+            return BigInt::parse_string(&text)
+                .ok_or_else(|| self.syntax_error("Cannot convert string to a BigInt"));
+        }
+        if let Some(bit) = self.as_bool(prim) {
+            return Ok(if bit { BigInt::one() } else { BigInt::zero() });
+        }
+        if self.symbol_id(prim).is_some() {
+            return Err(self.type_error("Cannot convert a Symbol value to a BigInt"));
+        }
+        // Undefined and Null rows of the table; `to_primitive` never returns
+        // an Object, so nothing else reaches here.
+        Err(self.type_error("Cannot convert undefined or null to a BigInt"))
+    }
+
+    /// `ToIndex` (ECMA-262 §7.1.22), through `ToIntegerOrInfinity`
+    /// (§7.1.5): `undefined` is 0, a negative integer is a `RangeError`,
+    /// and the result is clamped to 2^53 - 1.
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_index(&mut self, val: Val<'gc>) -> Result<u64, Fail<'gc>> {
+        if self.is_undefined(val) {
+            return Ok(0);
+        }
+        let integer = self.to_integer(val)?;
+        if integer < 0.0 {
+            return Err(self.range_error("Index is out of range"));
+        }
+        let clamped = integer.min(9_007_199_254_740_991.0);
+        Ok(BigInt::from_number(clamped)
+            .and_then(|value| value.to_u64())
+            .unwrap_or(0))
+    }
+
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_string(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
         if self.symbol_id(val).is_some() {

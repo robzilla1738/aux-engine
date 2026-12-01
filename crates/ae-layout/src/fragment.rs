@@ -65,6 +65,16 @@ pub enum FragmentKind {
     Text,
     /// An atomic inline-block.
     InlineBlock,
+    /// A flex container's border box.
+    Flex,
+    /// A grid container's border box.
+    Grid,
+    /// A table wrapper's border box.
+    Table,
+    /// A table row.
+    TableRow,
+    /// A table cell.
+    TableCell,
 }
 
 /// One box, line, or text run. Children are in the same coordinate space.

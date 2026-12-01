@@ -518,7 +518,7 @@ impl StyleResolver {
                 let Some(rule) = sheet_entry.sheet.style_rules.get(rule_idx) else {
                     continue;
                 };
-                if !self.conditions_match(rule) {
+                if !self.conditions_match(element, rule) {
                     continue;
                 }
                 // Try every eligible scope root. Specificity wins, then the closest root
@@ -862,8 +862,11 @@ impl StyleResolver {
         }
     }
 
-    fn conditions_match(&self, rule: &CompiledStyleRule) -> bool {
-        conditions_active(&rule.conditions, &self.media)
+    fn conditions_match<E: Element>(&self, element: &E, rule: &CompiledStyleRule) -> bool {
+        rule.conditions.iter().all(|condition| match condition {
+            RuleCondition::Container(query) => crate::container::query_matches(element, query),
+            other => conditions_active(std::slice::from_ref(other), &self.media),
+        })
     }
 }
 
@@ -1045,10 +1048,11 @@ fn eval_supports_with(condition: &SupportsCondition, evaluator: &impl SupportsEv
     }
 }
 
-/// Whether a list of rule conditions currently matches.
+/// Whether a list of rule conditions matches with no layout oracle.
 ///
-/// Rule application uses this full check, so `@container` rules stay inactive without a
-/// layout oracle. Layer order uses [`document_conditions_active`] instead.
+/// `@container` is false here. Element rule application reads the query container layout
+/// recorded on an ancestor. `@property` registration still uses this check, so a container
+/// query does not register a custom property. Layer order uses [`document_conditions_active`].
 fn conditions_active(conditions: &[RuleCondition], media: &MediaEnvironment) -> bool {
     for condition in conditions {
         match condition {

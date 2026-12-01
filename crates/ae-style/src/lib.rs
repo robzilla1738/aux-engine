@@ -8,6 +8,7 @@
 pub mod bloom;
 pub mod cascade;
 pub mod computed;
+pub mod container;
 pub mod dark_mode;
 pub mod element;
 pub mod invalidation;
@@ -20,6 +21,7 @@ pub mod ua;
 pub use bloom::StyleBloom;
 pub use cascade::{CascadeOrigin, Importance, cascade_declarations, expand_shorthands};
 pub use computed::{ComputedStyle, PropertyValue, is_inherited_property, substitute_var};
+pub use container::ContainerBox;
 pub use element::{Element, ElementState, TestElement, TestTree};
 pub use invalidation::{InvalidationAnalysis, InvalidationKind, analyze_stylesheet};
 pub use matcher::{MatchingContext, RuleIndex, matches_complex, matches_selector_list};

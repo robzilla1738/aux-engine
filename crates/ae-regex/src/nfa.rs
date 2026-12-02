@@ -348,7 +348,7 @@ fn atom_unicode(pred: &Pred, flags: Flags) -> bool {
 
 fn pred_ok(pred: &Pred, cp: u32, flags: Flags) -> bool {
     match pred {
-        Pred::Char(expected) => text::fold_eq(cp, *expected, flags.ignore_case),
+        Pred::Char(expected) => text::fold_eq(cp, *expected, flags),
         Pred::Dot => flags.dot_all || !text::is_line_terminator(cp),
         Pred::Class(class) => class_matches(class, cp, flags),
     }
@@ -358,21 +358,31 @@ fn saves_to_match(input: &[u16], saves: &[Option<usize>], at: usize) -> Match {
     let start = saves.first().copied().flatten().unwrap_or(at);
     let end = saves.get(1).copied().flatten().unwrap_or(start);
     let mut groups = Vec::new();
+    let mut group_spans = Vec::new();
     let mut index = 0;
     while index + 1 < saves.len() {
         let left = saves.get(index).copied().flatten();
         let right = saves.get(index + 1).copied().flatten();
-        groups.push(slice_group(input, left, right));
+        let span = capture_span(input, left, right);
+        groups.push(span.and_then(|(left, right)| input.get(left..right).map(<[u16]>::to_vec)));
+        group_spans.push(span);
         index += 2;
     }
-    Match { start, end, groups }
+    Match {
+        start,
+        end,
+        groups,
+        group_spans,
+    }
 }
 
-fn slice_group(input: &[u16], left: Option<usize>, right: Option<usize>) -> Option<Vec<u16>> {
+fn capture_span(
+    input: &[u16],
+    left: Option<usize>,
+    right: Option<usize>,
+) -> Option<(usize, usize)> {
     match (left, right) {
-        (Some(left), Some(right)) if left <= right && right <= input.len() => {
-            Some(input.get(left..right)?.to_vec())
-        }
+        (Some(left), Some(right)) if left <= right && right <= input.len() => Some((left, right)),
         _ => None,
     }
 }
@@ -481,7 +491,7 @@ impl Compiler {
                 }
                 Some(Frag { start: split, outs })
             }
-            Kind::Capture { index, body } => {
+            Kind::Capture { index, body, .. } => {
                 let start_slot = index.saturating_mul(2);
                 let end_slot = start_slot.saturating_add(1);
                 let (first, second) = if self.swap_caps {
@@ -699,8 +709,9 @@ fn reverse_node(node: &Node) -> Node {
             lazy: *lazy,
             min_saturates: *min_saturates,
         },
-        Kind::Capture { index, body } => Kind::Capture {
+        Kind::Capture { index, name, body } => Kind::Capture {
             index: *index,
+            name: name.clone(),
             body: Box::new(reverse_node(body)),
         },
         // Nested assertions keep their own direction. Reversing their bodies

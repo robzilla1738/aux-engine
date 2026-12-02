@@ -135,6 +135,8 @@ harfrust = "0.16.2"
 skrifa = "0.50.0"
 icu_segmenter = { version = "2.4", features = ["compiled_data", "auto"] }
 icu_properties = { version = "2.4", features = ["compiled_data"] }
+icu_casemap = { version = "2.4", features = ["compiled_data"] }
+icu_locale_core = "2.4"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

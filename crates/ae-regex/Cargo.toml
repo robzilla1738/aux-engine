@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-unicode-ident = { workspace = true }
+icu_properties = { workspace = true }
+icu_casemap = { workspace = true }
+icu_locale_core = { workspace = true }
 
 [lints]
 workspace = true

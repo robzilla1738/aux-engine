@@ -25,6 +25,26 @@ use crate::test262::{
 
 const DEFAULT_INCLUDES: [&str; 2] = ["assert.js", "sta.js"];
 
+/// Host-defined `print` communication channel required by Test262.
+///
+/// The hidden array is non-configurable and non-enumerable; `print` itself is
+/// writable, configurable, and non-enumerable as INTERPRETING.md requires.
+const PRINT_PRELUDE: &str = r#"(function(output) {
+  Object.defineProperty(globalThis, "__test262Output", {
+    value: output,
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+  Object.defineProperty(globalThis, "print", {
+    value: function(message) { output.push(String(message)); },
+    writable: true,
+    enumerable: false,
+    configurable: true
+  });
+})([]);
+"#;
+
 /// In-process Test262 executor backed by real Tier 0 `ae-js-vm` realms.
 ///
 /// A fresh realm is constructed for every required strictness variant. The executor does not
@@ -89,11 +109,6 @@ impl AeJsVmTest262Executor {
                 "module execution is unavailable: ae-js-vm has no module loader or linker",
             ));
         }
-        if case.metadata.flags.contains("async") {
-            return Err(execution_error(
-                "async execution is unavailable: ae-js-vm has no async completion observer or host job integration",
-            ));
-        }
         if let Some((feature, reason)) = case
             .metadata
             .features
@@ -128,6 +143,11 @@ impl AeJsVmTest262Executor {
                 case.test_id
             ))
         })?;
+        if let Err(err) = realm.eval(PRINT_PRELUDE) {
+            return Err(execution_error(format!(
+                "host print prelude did not complete normally: {err}"
+            )));
+        }
         if !case.metadata.flags.contains("raw") {
             for include in harness_include_names(&case.metadata) {
                 let key = normalize_include_name(include)?;
@@ -151,8 +171,52 @@ impl AeJsVmTest262Executor {
         } else {
             case.source.as_str()
         };
-        completion_from_vm(realm.eval(source))
+        let completion = realm.eval(source);
+        if case.metadata.flags.contains("async") {
+            async_completion_from_vm(&mut realm, completion)
+        } else {
+            completion_from_vm(completion)
+        }
     }
+}
+
+fn async_completion_from_vm(
+    realm: &mut Realm,
+    result: Result<EvalOutcome, VmError>,
+) -> Result<JsCompletion, Test262ExecutionError> {
+    if let completion @ Err(VmError::Exception { .. }) = result {
+        return completion_from_vm(completion);
+    }
+    result.map_err(|err| {
+        execution_error(format!(
+            "async test host or parser failure before completion: {err}"
+        ))
+    })?;
+    let output = realm
+        .eval("__test262Output.length === 0 ? '' : __test262Output[0]")
+        .map_err(|err| {
+            execution_error(format!(
+                "async completion observer did not complete normally: {err}"
+            ))
+        })?
+        .value;
+    if output == "Test262:AsyncTestComplete" {
+        return Ok(JsCompletion::Normal);
+    }
+    if let Some(message) = output.strip_prefix("Test262:AsyncTestFailure:") {
+        return Ok(JsCompletion::Throw {
+            error_type: "Test262Error".to_owned(),
+            message: Some(message.trim_start().to_owned()),
+        });
+    }
+    Ok(JsCompletion::Throw {
+        error_type: "Test262Error".to_owned(),
+        message: Some(if output.is_empty() {
+            "async test completed all available jobs without calling print".to_owned()
+        } else {
+            format!("async test produced unrecognized completion output: {output}")
+        }),
+    })
 }
 
 impl Test262Executor for AeJsVmTest262Executor {
@@ -289,6 +353,12 @@ fn harness_include_names(metadata: &Test262FrontMatter) -> impl Iterator<Item = 
     DEFAULT_INCLUDES
         .iter()
         .copied()
+        .chain(
+            metadata
+                .flags
+                .contains("async")
+                .then_some("doneprintHandle.js"),
+        )
         .chain(metadata.includes.iter().map(String::as_str))
 }
 
@@ -542,7 +612,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
         "Temporal" => Some("Temporal"),
         "WeakRef" => Some("WeakRef"),
         "eval" => Some("eval"),
-        "print" => Some("print"),
         _ => None,
     }
 }
@@ -841,6 +910,16 @@ mod tests {
                  \x20 this.message = message || '';\n\
                  }\n",
             )?;
+            fixture.write(
+                "harness/doneprintHandle.js",
+                "function $DONE(error) {\n\
+                 \x20 if (error) {\n\
+                 \x20   print('Test262:AsyncTestFailure:Test262Error: ' + String(error));\n\
+                 \x20 } else {\n\
+                 \x20   print('Test262:AsyncTestComplete');\n\
+                 \x20 }\n\
+                 }\n",
+            )?;
             Ok(fixture)
         }
 
@@ -1023,10 +1102,6 @@ mod tests {
                 "module execution is unavailable",
             ),
             (
-                "/*---\ndescription: async\nflags: [async]\n---*/\n1;\n",
-                "async execution is unavailable",
-            ),
-            (
                 "/*---\ndescription: reflect feature\nfeatures: [Reflect]\n---*/\n1;\n",
                 "feature 'Reflect' is unavailable",
             ),
@@ -1047,6 +1122,26 @@ mod tests {
                 error.message
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn async_tests_use_the_print_completion_protocol() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("async-protocol")?;
+        let executor = fixture.executor()?;
+        let pass = execute(
+            &executor,
+            "/*---\ndescription: async pass\nflags: [async]\n---*/\nPromise.resolve().then(function() { $DONE(); });\n",
+        )??;
+        assert_eq!(pass, JsCompletion::Normal);
+        let fail = execute(
+            &executor,
+            "/*---\ndescription: async fail\nflags: [async]\n---*/\nPromise.resolve().then(function() { $DONE('bad'); });\n",
+        )??;
+        assert!(matches!(
+            fail,
+            JsCompletion::Throw { ref error_type, .. } if error_type == "Test262Error"
+        ));
         Ok(())
     }
 

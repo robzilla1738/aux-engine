@@ -453,7 +453,12 @@ impl Compiler {
                 let value = self.compile_expr(init)?;
                 self.bind(&decl.binding, value, dest)?;
             } else if kind != VarKind::Var {
-                return Err(err("missing initializer in lexical declaration"));
+                // LexicalBinding without an initializer is initialized to
+                // undefined (ECMA-262 §14.3.1.2). `const` without an
+                // initializer is rejected by the parser before this point.
+                let value = self.reg()?;
+                self.emit(Op::LoadUndef { dst: value });
+                self.bind(&decl.binding, value, dest)?;
             }
         }
         Ok(())

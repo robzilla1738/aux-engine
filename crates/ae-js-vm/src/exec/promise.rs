@@ -31,8 +31,6 @@ use crate::native::{
 const PROMISE_PENDING: u32 = 0;
 const PROMISE_FULFILLED: u32 = 1;
 const PROMISE_REJECTED: u32 = 2;
-const CAP_RESOLVE_SET: u32 = 1;
-const CAP_REJECT_SET: u32 = 2;
 
 /// Which combinator static the shared shell is performing.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -278,15 +276,24 @@ impl<'gc> Interp<'gc> {
                 "promise capability executor target is not a capability",
             ));
         }
-        let flags = self.scope.get(record).map_err(fail_gc)?.primitive_id;
-        if flags & (CAP_RESOLVE_SET | CAP_REJECT_SET) != 0 {
+        let (resolve_imm, resolve_raw, reject_imm, reject_raw) = {
+            let cell = self.scope.get(record).map_err(fail_gc)?;
+            (
+                cell.capability_resolve.imm,
+                cell.capability_resolve.edge.raw().raw(),
+                cell.capability_reject.imm,
+                cell.capability_reject.edge.raw().raw(),
+            )
+        };
+        let existing_resolve = self.value_from_parts(resolve_imm, resolve_raw)?;
+        let existing_reject = self.value_from_parts(reject_imm, reject_raw)?;
+        if !self.is_undefined(existing_resolve) || !self.is_undefined(existing_reject) {
             return Err(self.type_error("Promise resolving functions were captured twice"));
         }
         self.scope
             .mutate_cell(record, |cell, token| {
                 write_slot(token, &mut cell.capability_resolve, resolve);
                 write_slot(token, &mut cell.capability_reject, reject);
-                cell.primitive_id = CAP_RESOLVE_SET | CAP_REJECT_SET;
             })
             .map_err(fail_gc)?;
         Ok(Val::undef())

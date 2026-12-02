@@ -82,6 +82,13 @@ mod tests {
     }
 
     #[test]
+    fn uninitialized_let_compiles_to_undefined_initialization() -> Result<(), String> {
+        let script = parse_script("let value; value;").map_err(|err| err.to_string())?;
+        compile_script(&script).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    #[test]
     fn bigint_constants_round_trip() -> Result<(), String> {
         let script = parse_script("1n + 0xFFn;").map_err(|err| err.to_string())?;
         let program = compile_script(&script).map_err(|err| err.to_string())?;

@@ -1269,8 +1269,8 @@ pub(crate) fn call<'gc>(
         N_OBJECT => object_ctor(vm, arg(0), construct, new_target),
         N_FUNCTION => Err(vm.type_error("Function constructor is not available")),
         N_ARRAY => array_ctor(vm, args, construct, new_target),
-        N_STRING => string_ctor(vm, arg(0), construct),
-        N_NUMBER => number_ctor(vm, arg(0), construct),
+        N_STRING => string_ctor(vm, arg(0), args.is_empty(), construct),
+        N_NUMBER => number_ctor(vm, arg(0), args.is_empty(), construct),
         N_BOOLEAN => bool_ctor(vm, arg(0), construct),
         N_ERROR => error_ctor(vm, vm.error_proto, "Error", arg(0)),
         N_TYPE_ERROR => error_ctor(vm, vm.type_error_proto, "TypeError", arg(0)),
@@ -1569,9 +1569,12 @@ fn array_ctor<'gc>(
 fn string_ctor<'gc>(
     vm: &mut Interp<'gc>,
     value: Val<'gc>,
+    missing: bool,
     construct: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let text = if vm.is_undefined(value) {
+    // Spec: ECMA-262 §22.1.1.1. Absence and an explicit `undefined` argument
+    // are distinct: `String()` is empty, while `String(undefined)` is text.
+    let text = if missing {
         String::new()
     } else {
         vm.to_string(value)?
@@ -1586,11 +1589,13 @@ fn string_ctor<'gc>(
 fn number_ctor<'gc>(
     vm: &mut Interp<'gc>,
     value: Val<'gc>,
+    missing: bool,
     construct: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    // Spec: ECMA-262 §21.1.1 (`Number` converts a `BigInt` through its
-    // mathematical value instead of `ToNumber`).
-    let n = if vm.is_undefined(value) {
+    // Spec: ECMA-262 §21.1.1. Absence is +0, while an explicit `undefined`
+    // argument converts through ToNumber to NaN. `BigInt` converts through its
+    // mathematical value instead of `ToNumber`.
+    let n = if missing {
         0.0
     } else if let Some(bigint) = vm.as_bigint(value) {
         bigint.to_f64()

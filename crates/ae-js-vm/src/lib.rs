@@ -1306,6 +1306,11 @@ mod tests {
             "Number.NEGATIVE_INFINITY === -Infinity",
             "Number.NaN !== Number.NaN",
             "Number.MAX_VALUE = 1; Number.MAX_VALUE === 1.7976931348623157e308",
+            "Number() === 0",
+            "Number(undefined) !== Number(undefined)",
+            "Number(new Number(void 0)) !== Number(new Number(void 0))",
+            "String() === ''",
+            "String(undefined) === 'undefined'",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

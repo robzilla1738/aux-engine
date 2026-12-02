@@ -590,9 +590,9 @@ fn registered_import(
                 .try_borrow()
                 .map_err(|_| WasmExecutionError::harness("reentrant global import"))?
                 .instance
-                .global(name)
+                .shared_global(name)
                 .map_err(|err| engine_error(err, Phase::Action))?;
-            Ok(ImportValue::Global(value))
+            Ok(ImportValue::SharedGlobal(value))
         }
         ae_wasm::ImportKind::Memory => {
             let bytes = entry

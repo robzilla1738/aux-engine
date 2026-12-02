@@ -72,8 +72,10 @@
 //! truncating float-to-int conversions trap when the truncated value is NaN,
 //! infinite, or out of range. Saturating truncations do not trap.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fmt;
+use std::rc::Rc;
 
 use crate::error::{Error, Trap};
 use crate::module::{
@@ -118,6 +120,28 @@ pub enum Value {
 /// Host function invoked for one imported function. It cannot re-enter the instance.
 pub(crate) type HostFunc = Box<dyn FnMut(&[Value]) -> Result<Vec<Value>, Trap>>;
 
+/// Shared storage for one linked WebAssembly global.
+///
+/// The value inside the cell is still type-checked by the importing module's
+/// validator and runtime. Sharing the cell gives every linked instance the
+/// same store object, as required for mutable globals.
+#[derive(Clone, Debug)]
+pub struct SharedGlobal(Rc<RefCell<Value>>);
+
+impl SharedGlobal {
+    fn new(value: Value) -> Self {
+        Self(Rc::new(RefCell::new(value)))
+    }
+
+    pub(crate) fn get(&self) -> Value {
+        *self.0.borrow()
+    }
+
+    pub(crate) fn set(&self, value: Value) {
+        *self.0.borrow_mut() = value;
+    }
+}
+
 /// One instantiation import, in module order.
 pub enum ImportValue {
     /// Host function. It cannot re-enter the instance.
@@ -129,8 +153,10 @@ pub enum ImportValue {
         /// Maximum size in pages.
         maximum: Option<u32>,
     },
-    /// Initial global value.
+    /// Initial global value. This creates a distinct global rather than sharing one.
     Global(Value),
+    /// Shared global storage exported by another instance.
+    SharedGlobal(SharedGlobal),
     /// One funcref table. `None` is null. `Some` is a function index in this module.
     Table {
         /// Current slots. The length is the table's current size.
@@ -159,6 +185,10 @@ impl fmt::Debug for ImportValue {
                 .field("maximum", maximum)
                 .finish(),
             Self::Global(value) => formatter.debug_tuple("Global").field(value).finish(),
+            Self::SharedGlobal(value) => formatter
+                .debug_tuple("SharedGlobal")
+                .field(&value.get())
+                .finish(),
             Self::Table { slots, maximum } => formatter
                 .debug_struct("Table")
                 .field("slots", &slots.len())
@@ -274,7 +304,7 @@ struct Exception {
 pub struct Instance {
     module: Module,
     memories: Vec<LinearMemory>,
-    globals: Vec<Value>,
+    globals: Vec<SharedGlobal>,
     hosts: Vec<Option<HostFn>>,
     /// Each table owns its slots and effective maximum.
     tables: Vec<TableInstance>,
@@ -326,7 +356,7 @@ impl Instance {
             } else {
                 zero_of(global.ty.ty)?
             };
-            globals.push(value);
+            globals.push(SharedGlobal::new(value));
         }
         let mut tables = Vec::new();
         tables
@@ -410,7 +440,21 @@ impl Instance {
                     let slot = globals
                         .get_mut(to_index(import.index)?)
                         .ok_or(Error::link("global import"))?;
-                    *slot = value;
+                    *slot = SharedGlobal::new(value);
+                }
+                (ImportKind::Global, ImportValue::SharedGlobal(shared)) => {
+                    let declared = module
+                        .globals
+                        .get(to_index(import.index)?)
+                        .ok_or(Error::link("global import"))?
+                        .ty;
+                    if !fits(shared.get(), declared.ty) {
+                        return Err(Error::link("global import"));
+                    }
+                    let slot = globals
+                        .get_mut(to_index(import.index)?)
+                        .ok_or(Error::link("global import"))?;
+                    *slot = shared;
                 }
                 _ => return Err(Error::link("import kind")),
             }
@@ -422,24 +466,26 @@ impl Instance {
             }
             let init = module.globals[index].init;
             let ty = module.globals[index].ty.ty;
-            let value = eval_global_init(&module.const_exprs, init, &globals)?;
+            let values = globals.iter().map(SharedGlobal::get).collect::<Vec<_>>();
+            let value = eval_global_init(&module.const_exprs, init, &values)?;
             if !fits(value, ty) {
                 return Err(Error::broken("global initializer"));
             }
             let slot = globals
-                .get_mut(index)
+                .get(index)
                 .ok_or(Error::broken("global initializer"))?;
-            *slot = value;
+            slot.set(value);
         }
         for (global, value) in module.globals.iter().zip(&globals) {
-            if !fits(*value, global.ty.ty) {
+            if !fits(value.get(), global.ty.ty) {
                 return Err(Error::broken("global initializer"));
             }
         }
 
+        let values = globals.iter().map(SharedGlobal::get).collect::<Vec<_>>();
         let mut owned = module.clone();
-        init_elements(&mut owned, &globals, &mut tables)?;
-        init_data(&mut owned, &globals, &mut memories)?;
+        init_elements(&mut owned, &values, &mut tables)?;
+        init_data(&mut owned, &values, &mut memories)?;
         let mut instance = Self {
             module: owned,
             memories,
@@ -547,7 +593,19 @@ impl Instance {
         let index = self.export_index(name, ExportKind::Global)?;
         self.globals
             .get(to_index(index)?)
-            .copied()
+            .map(SharedGlobal::get)
+            .ok_or(Error::invalid("global export"))
+    }
+
+    /// Shared storage of an exported global for linking into another instance.
+    ///
+    /// # Errors
+    /// No global is exported under `name`.
+    pub fn shared_global(&self, name: &str) -> Result<SharedGlobal, Error> {
+        let index = self.export_index(name, ExportKind::Global)?;
+        self.globals
+            .get(to_index(index)?)
+            .cloned()
             .ok_or(Error::invalid("global export"))
     }
 
@@ -1117,10 +1175,10 @@ impl Instance {
             }
             Op::GlobalGet(index) => {
                 stack.push(
-                    *self
-                        .globals
+                    self.globals
                         .get(to_index(index)?)
-                        .ok_or(Error::broken("global"))?,
+                        .ok_or(Error::broken("global"))?
+                        .get(),
                 );
             }
             Op::GlobalSet(index) => {
@@ -1305,8 +1363,8 @@ impl Instance {
         if !ty.mutable || !fits(value, ty.ty) {
             return Err(Error::broken("global"));
         }
-        let slot = self.globals.get_mut(at).ok_or(Error::broken("global"))?;
-        *slot = value;
+        let slot = self.globals.get(at).ok_or(Error::broken("global"))?;
+        slot.set(value);
         Ok(())
     }
 
@@ -1787,7 +1845,8 @@ impl Instance {
             .get_mut(to_index(table)?)
             .ok_or(Error::broken("table"))?
             .slots;
-        copy_items(slots, funcs, globals, start, from, count)
+        let values = globals.iter().map(SharedGlobal::get).collect::<Vec<_>>();
+        copy_items(slots, funcs, &values, start, from, count)
     }
 
     /// Copy `n` slots from `src` to `dest` within or between matching tables.

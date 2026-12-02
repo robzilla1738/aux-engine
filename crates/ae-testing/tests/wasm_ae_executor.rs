@@ -232,3 +232,30 @@ fn import_type_compatibility_is_enforced() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn mutable_global_imports_share_the_same_store() -> Result<(), String> {
+    let report = run(r#"
+        (module $exporter
+          (global (export "mut") (mut i32) (i32.const 142))
+        )
+        (register "exporter" $exporter)
+        (module $importer
+          (global (export "linked") (import "exporter" "mut") (mut i32))
+        )
+        (module
+          (global (import "exporter" "mut") (mut i32))
+          (func (export "write") (param i32)
+            (local.get 0) (global.set 0))
+        )
+        (invoke "write" (i32.const 241))
+        (assert_return (get $exporter "mut") (i32.const 241))
+        (assert_return (get $importer "linked") (i32.const 241))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

@@ -8,6 +8,11 @@
 //! script grammar (`script: cmd*`); numeric literal semantics follow WebAssembly Core Text Format
 //! §6.1 (Values).
 
+pub(crate) mod ae_wasm_executor;
+mod wat;
+
+pub use ae_wasm_executor::AeWasmExecutor;
+
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -340,6 +345,8 @@ pub enum WasmExecutionErrorKind {
     Exception,
     /// Harness/infrastructure failure.
     Harness,
+    /// A recognized upstream feature outside the current ae-wasm capability surface.
+    Unsupported,
 }
 
 /// Structured executor error.
@@ -446,6 +453,8 @@ pub enum WastCommandStatus {
         /// Actual canonical text.
         actual: String,
     },
+    /// A recognized feature is honestly outside the current engine capability surface.
+    Unimplemented(WasmExecutionError),
     /// `assert_return` result count or value patterns differed.
     ResultMismatch {
         /// Expected patterns.
@@ -535,7 +544,14 @@ pub fn run_wast_directives(
     let mut matched = 0usize;
     let mut failures = Vec::new();
     for (directive_index, directive) in directives.iter().enumerate() {
-        let status = execute_directive(directive, executor);
+        let mut status = execute_directive(directive, executor);
+        if let WastCommandStatus::UnexpectedError(err) = status {
+            if err.kind == WasmExecutionErrorKind::Unsupported {
+                status = WastCommandStatus::Unimplemented(err);
+            } else {
+                status = WastCommandStatus::UnexpectedError(err);
+            }
+        }
         if status == WastCommandStatus::Match {
             matched += 1;
         } else {
@@ -889,6 +905,13 @@ fn lex_atom(
         }
         if current == b';' && bytes.get(*pos + 1) == Some(&b';') {
             break;
+        }
+        if current.is_ascii_control() || !current.is_ascii() {
+            return Err(WastError::lexical(
+                token_line,
+                token_col,
+                "illegal character",
+            ));
         }
         advance_position(current, pos, line, col);
     }

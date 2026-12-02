@@ -1,0 +1,3674 @@
+//! WebAssembly text-format to binary-format compiler used by the `.wast` harness.
+//!
+//! This is deliberately a real compiler rather than a test-case special case: it performs the
+//! text format's index resolution, inline type expansion, inline import/export lowering, constant
+//! expression translation, and structured/folded instruction flattening, then emits a spec-shaped
+//! binary module. Validation and execution remain in `ae-wasm`.
+//!
+//! Spec: WebAssembly Core Text Format §6 (Text Format), especially §6.5 (Modules).
+
+#![allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::match_same_arms,
+    clippy::needless_pass_by_value,
+    clippy::missing_errors_doc,
+    clippy::collapsible_if,
+    clippy::needless_return,
+    clippy::manual_strip,
+    clippy::useless_conversion,
+    clippy::absurd_extreme_comparisons,
+    clippy::cast_possible_wrap,
+    clippy::unused_self,
+    clippy::unnested_or_patterns,
+    clippy::unnecessary_wraps,
+    clippy::cloned_instead_of_copied,
+    clippy::bool_to_int_with_if,
+    clippy::cast_sign_loss,
+    clippy::cast_lossless,
+    clippy::let_underscore_must_use
+)]
+
+use super::{Sexp, WastModule, WastModuleBody, lex_wast, parse_float_bits, parse_sexpressions};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Diagnostic category produced while compiling text to binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatErrorKind {
+    /// Text syntax or malformed binary input.
+    Malformed,
+    /// Well-formed input that cannot represent a valid module.
+    Invalid,
+    /// A spec feature outside ae-wasm's implemented execution surface.
+    Unsupported,
+}
+
+/// Text compiler diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WatError {
+    /// Diagnostic category.
+    pub(crate) kind: WatErrorKind,
+    /// Spec-style diagnostic message where the text format defines one.
+    pub(crate) message: String,
+    /// Stable capability name for unsupported-feature reporting.
+    pub(crate) capability: Option<&'static str>,
+}
+
+impl WatError {
+    fn malformed(message: impl Into<String>) -> Self {
+        Self {
+            kind: WatErrorKind::Malformed,
+            message: message.into(),
+            capability: None,
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            kind: WatErrorKind::Invalid,
+            message: message.into(),
+            capability: None,
+        }
+    }
+
+    fn unsupported(capability: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            kind: WatErrorKind::Unsupported,
+            message: message.into(),
+            capability: Some(capability),
+        }
+    }
+}
+
+/// Compile a WAT/quoted/binary module command body to binary bytes.
+pub(crate) fn compile_wast_module(module: &WastModule) -> Result<Vec<u8>, WatError> {
+    match &module.body {
+        WastModuleBody::Binary { bytes } => Ok(bytes.clone()),
+        WastModuleBody::Text { source } => compile_module_sexp(source),
+        WastModuleBody::Quote { source } => compile_quoted(source),
+    }
+}
+
+fn compile_quoted(source: &[u8]) -> Result<Vec<u8>, WatError> {
+    let text =
+        std::str::from_utf8(source).map_err(|_| WatError::malformed("malformed UTF-8 encoding"))?;
+    let tokens = lex_wast(text).map_err(|err| WatError::malformed(err.message))?;
+    let mut sexps = parse_sexpressions(&tokens).map_err(|err| WatError::malformed(err.message))?;
+    if sexps.len() == 1 {
+        if let Some(items) = sexps[0].as_list() {
+            if head(items) == Some("module") {
+                return compile_module_sexp(&sexps[0]);
+            }
+        }
+    }
+    // The abbreviation for a quoted module is a bare sequence of module fields.
+    let mut items = Vec::with_capacity(sexps.len() + 1);
+    items.push(Sexp::Atom("module".to_string()));
+    items.append(&mut sexps);
+    compile_module_sexp(&Sexp::List(items))
+}
+
+fn compile_module_sexp(source: &Sexp) -> Result<Vec<u8>, WatError> {
+    let items = source
+        .as_list()
+        .ok_or_else(|| WatError::malformed("unexpected token"))?;
+    if head(items) != Some("module") {
+        return Err(WatError::malformed("unexpected token"));
+    }
+    let mut at = 1;
+    if let Some(Sexp::Atom(atom)) = items.get(at) {
+        if atom == "binary" || atom == "quote" {
+            return Err(WatError::malformed(
+                "unexpected module wrapper inside text compiler",
+            ));
+        }
+        if atom == "definition" {
+            at += 1;
+        }
+        if matches!(items.get(at), Some(Sexp::Atom(id)) if id.starts_with('$')) {
+            read_id(items, &mut at)?;
+        }
+    }
+    let mut fields = Vec::new();
+    for field in &items[at..] {
+        if let Some(stripped) = strip_annotations(field) {
+            fields.push(stripped);
+        }
+    }
+    let mut compiler = Compiler::analyze(&fields)?;
+    compiler.encode()
+}
+
+fn strip_annotations(sexp: &Sexp) -> Option<Sexp> {
+    match sexp {
+        Sexp::Atom(atom) => Some(Sexp::Atom(atom.clone())),
+        Sexp::String(bytes) => Some(Sexp::String(bytes.clone())),
+        Sexp::List(items) => {
+            if items
+                .first()
+                .and_then(Sexp::as_atom)
+                .is_some_and(|name| name.starts_with('@'))
+            {
+                return None;
+            }
+            Some(Sexp::List(
+                items.iter().filter_map(strip_annotations).collect(),
+            ))
+        }
+    }
+}
+
+fn head(items: &[Sexp]) -> Option<&str> {
+    items.first()?.as_atom()
+}
+
+fn atom(items: &[Sexp], at: usize) -> Option<&str> {
+    items.get(at)?.as_atom()
+}
+
+fn malformed_integer() -> WatError {
+    WatError::malformed("malformed integer")
+}
+
+fn parse_u64_text(text: &str) -> Result<u64, WatError> {
+    let clean: String = text.chars().filter(|ch| *ch != '_').collect();
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|_| malformed_integer())
+    } else {
+        clean.parse::<u64>().map_err(|_| malformed_integer())
+    }
+}
+
+fn parse_u32_text(text: &str) -> Result<u32, WatError> {
+    u32::try_from(parse_u64_text(text)?).map_err(|_| malformed_integer())
+}
+
+fn read_id(items: &[Sexp], at: &mut usize) -> Result<Option<String>, WatError> {
+    let Some(Sexp::Atom(first)) = items.get(*at) else {
+        return Ok(None);
+    };
+    if !first.starts_with('$') {
+        return Ok(None);
+    }
+    *at += 1;
+    if first.len() > 1 {
+        return validate_id(&first[1..]).map(Some);
+    }
+    let Some(Sexp::String(bytes)) = items.get(*at) else {
+        return Err(WatError::malformed("empty identifier"));
+    };
+    *at += 1;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| WatError::malformed("malformed UTF-8 encoding"))?;
+    validate_id(text).map(Some)
+}
+
+fn validate_id(text: &str) -> Result<String, WatError> {
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return Err(WatError::malformed("empty identifier"));
+    }
+    Ok(text.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Ht {
+    Type(u32),
+    Abs(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Vt {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+    Ref { nullable: bool, ht: Ht },
+}
+
+impl Vt {
+    fn encode(self, out: &mut Vec<u8>) {
+        match self {
+            Self::I32 => out.push(0x7F),
+            Self::I64 => out.push(0x7E),
+            Self::F32 => out.push(0x7D),
+            Self::F64 => out.push(0x7C),
+            Self::V128 => out.push(0x7B),
+            Self::Ref { nullable, ht } => {
+                match ht {
+                    Ht::Abs(code) => {
+                        // All abstract heap types are negative signed LEB values.
+                        sleb(out, i64::from(code));
+                        if !nullable {
+                            // Non-nullable shorthand does not exist for abstract heap types in the
+                            // binary format. `ref ht` is the two-byte nullable=false form.
+                            // The byte written above therefore must be replaced by the explicit form.
+                            out.pop();
+                            out.push(0x64);
+                            sleb(out, i64::from(code));
+                        }
+                    }
+                    Ht::Type(index) => {
+                        out.push(if nullable { 0x63 } else { 0x64 });
+                        sleb(out, i64::from(index));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn abstract_heap_type(name: &str) -> Option<i32> {
+    match name {
+        "func" => Some(-0x10),
+        "extern" => Some(-0x11),
+        "any" => Some(-0x12),
+        "eq" => Some(-0x13),
+        "i31" => Some(-0x14),
+        "struct" => Some(-0x15),
+        "array" => Some(-0x16),
+        "none" => Some(-0x17),
+        "noextern" => Some(-0x18),
+        "nofunc" => Some(-0x19),
+        "exn" => Some(-0x1A),
+        "noexn" => Some(-0x1B),
+        _ => None,
+    }
+}
+
+fn parse_heap_type(
+    items: &[Sexp],
+    at: &mut usize,
+    types: &BTreeMap<String, u32>,
+) -> Result<Ht, WatError> {
+    let Some(node) = items.get(*at) else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    *at += 1;
+    match node {
+        Sexp::Atom(name) => {
+            if let Some(index) = name.strip_prefix('$').and_then(|id| types.get(id)) {
+                return Ok(Ht::Type(*index));
+            }
+            if let Some(code) = abstract_heap_type(name) {
+                return Ok(Ht::Abs(code));
+            }
+            if let Ok(index) = parse_u32_text(name) {
+                return Ok(Ht::Type(index));
+            }
+            Err(WatError::malformed("unexpected token"))
+        }
+        Sexp::String(_) | Sexp::List(_) => Err(WatError::malformed("unexpected token")),
+    }
+}
+
+fn parse_valtype_node(node: &Sexp, types: &BTreeMap<String, u32>) -> Result<Vt, WatError> {
+    match node {
+        Sexp::Atom(name) => match name.as_str() {
+            "i32" => Ok(Vt::I32),
+            "i64" => Ok(Vt::I64),
+            "f32" => Ok(Vt::F32),
+            "f64" => Ok(Vt::F64),
+            "v128" => Ok(Vt::V128),
+            "funcref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x10),
+            }),
+            "externref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x11),
+            }),
+            "exnref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x1A),
+            }),
+            "anyref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x12),
+            }),
+            "eqref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x13),
+            }),
+            "i31ref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x14),
+            }),
+            "structref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x15),
+            }),
+            "arrayref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x16),
+            }),
+            "nullfuncref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x19),
+            }),
+            "nullexternref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x18),
+            }),
+            "nullexnref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x1B),
+            }),
+            _ => Err(WatError::malformed("unexpected token")),
+        },
+        Sexp::List(items) if head(items) == Some("ref") => {
+            let mut at = 1;
+            let nullable = if atom(items, at) == Some("null") {
+                at += 1;
+                true
+            } else {
+                false
+            };
+            let ht = parse_heap_type(items, &mut at, types)?;
+            if at != items.len() {
+                return Err(WatError::malformed("unexpected token"));
+            }
+            Ok(Vt::Ref { nullable, ht })
+        }
+        _ => Err(WatError::malformed("unexpected token")),
+    }
+}
+
+fn parse_valtype_list(
+    items: &[Sexp],
+    at: &mut usize,
+    types: &BTreeMap<String, u32>,
+) -> Result<Vt, WatError> {
+    let Some(node) = items.get(*at) else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    *at += 1;
+    parse_valtype_node(node, types)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Composite {
+    Func {
+        params: Vec<Vt>,
+        results: Vec<Vt>,
+    },
+    Struct {
+        fields: Vec<(bool, Vt)>,
+        field_names: Vec<BTreeMap<String, u32>>,
+    },
+    Array {
+        mutable: bool,
+        elem: Vt,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct SubType {
+    final_: bool,
+    supers: Vec<u32>,
+    composite: Composite,
+}
+
+#[derive(Debug, Clone)]
+enum TypeEntry {
+    One(SubType),
+    Rec(Vec<SubType>),
+}
+
+fn scan_type_names(fields: &[Sexp]) -> Result<(BTreeMap<String, u32>, u32), WatError> {
+    let mut names = BTreeMap::new();
+    let mut count = 0u32;
+    for field in fields {
+        let Some(items) = field.as_list() else {
+            continue;
+        };
+        match head(items) {
+            Some("type") => {
+                let mut at = 1;
+                if let Some(id) = read_id(items, &mut at)? {
+                    if names.insert(id, count).is_some() {
+                        return Err(WatError::malformed("duplicate identifier"));
+                    }
+                }
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| WatError::invalid("too many types"))?;
+            }
+            Some("rec") => {
+                for inner in &items[1..] {
+                    let Some(inner_items) = inner.as_list() else {
+                        return Err(WatError::malformed("unexpected token"));
+                    };
+                    if head(inner_items) != Some("type") {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    let mut at = 1;
+                    if let Some(id) = read_id(inner_items, &mut at)? {
+                        if names.insert(id, count).is_some() {
+                            return Err(WatError::malformed("duplicate identifier"));
+                        }
+                    }
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| WatError::invalid("too many types"))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((names, count))
+}
+
+fn parse_type_use_index(
+    items: &[Sexp],
+    at: &mut usize,
+    types: &BTreeMap<String, u32>,
+) -> Result<u32, WatError> {
+    let Some(node) = items.get(*at) else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    *at += 1;
+    match node {
+        Sexp::Atom(text) => {
+            if let Some(id) = text.strip_prefix('$') {
+                types
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| WatError::invalid("unknown type"))
+            } else {
+                parse_u32_text(text)
+            }
+        }
+        _ => Err(WatError::malformed("unexpected token")),
+    }
+}
+
+fn parse_composite(items: &[Sexp], types: &BTreeMap<String, u32>) -> Result<Composite, WatError> {
+    match head(items) {
+        Some("func") => {
+            let mut params = Vec::new();
+            let mut results = Vec::new();
+            let mut phase = 0;
+            for item in &items[1..] {
+                let Some(part) = item.as_list() else {
+                    return Err(WatError::malformed("unexpected token"));
+                };
+                match head(part) {
+                    Some("param") if phase == 0 => append_params(part, types, &mut params, None)?,
+                    Some("result") if phase <= 1 => {
+                        phase = 1;
+                        for value in &part[1..] {
+                            results.push(parse_valtype_node(value, types)?);
+                        }
+                    }
+                    _ => return Err(WatError::malformed("unexpected token")),
+                }
+            }
+            Ok(Composite::Func { params, results })
+        }
+        Some("struct") => {
+            let mut fields = Vec::new();
+            let mut field_names = Vec::new();
+            for item in &items[1..] {
+                let Some(part) = item.as_list() else {
+                    return Err(WatError::malformed("unexpected token"));
+                };
+                if head(part) != Some("field") {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                let mut at = 1;
+                let field_name = read_id(part, &mut at)?;
+                let mutable = if atom(part, at) == Some("mut") {
+                    at += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut local_fields = Vec::new();
+                while at < part.len() {
+                    local_fields.push((mutable, parse_valtype_list(part, &mut at, types)?));
+                }
+                if local_fields.is_empty() {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                if field_name.is_some() && local_fields.len() != 1 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                for (mutable_field, vt) in local_fields {
+                    if let Some(name) = &field_name {
+                        let mut one = BTreeMap::new();
+                        one.insert(
+                            name.clone(),
+                            u32::try_from(fields.len())
+                                .map_err(|_| WatError::invalid("too many fields"))?,
+                        );
+                        field_names.push(one);
+                    } else {
+                        field_names.push(BTreeMap::new());
+                    }
+                    fields.push((mutable_field, vt));
+                }
+            }
+            Ok(Composite::Struct {
+                fields,
+                field_names,
+            })
+        }
+        Some("array") => {
+            let mut at = 1;
+            let mutable = if atom(items, at) == Some("mut") {
+                at += 1;
+                true
+            } else {
+                false
+            };
+            let elem = parse_valtype_list(items, &mut at, types)?;
+            if at != items.len() {
+                return Err(WatError::malformed("unexpected token"));
+            }
+            Ok(Composite::Array { mutable, elem })
+        }
+        _ => Err(WatError::malformed("unexpected token")),
+    }
+}
+
+fn parse_subtype(items: &[Sexp], types: &BTreeMap<String, u32>) -> Result<SubType, WatError> {
+    // `items` starts after the `type` keyword and optional id.
+    let mut final_ = true;
+    let mut supers = Vec::new();
+    let comp_node = if let Some(Sexp::List(sub)) = items.first() {
+        if head(sub) == Some("sub") {
+            let mut sub_at = 1;
+            if atom(sub, sub_at) == Some("final") {
+                sub_at += 1;
+            } else {
+                final_ = false;
+            }
+            while matches!(sub.get(sub_at), Some(Sexp::Atom(_))) {
+                supers.push(parse_type_use_index(sub, &mut sub_at, types)?);
+            }
+            if sub_at + 1 != sub.len() {
+                return Err(WatError::malformed("unexpected token"));
+            }
+            sub.get(sub_at)
+                .ok_or_else(|| WatError::malformed("unexpected token"))?
+        } else {
+            items
+                .first()
+                .ok_or_else(|| WatError::malformed("unexpected token"))?
+        }
+    } else {
+        items
+            .first()
+            .ok_or_else(|| WatError::malformed("unexpected token"))?
+    };
+    let comp_items = comp_node
+        .as_list()
+        .ok_or_else(|| WatError::malformed("unexpected token"))?;
+    let composite = parse_composite(comp_items, types)?;
+    Ok(SubType {
+        final_,
+        supers,
+        composite,
+    })
+}
+
+fn append_params(
+    part: &[Sexp],
+    types: &BTreeMap<String, u32>,
+    params: &mut Vec<Vt>,
+    names: Option<&mut BTreeMap<String, u32>>,
+) -> Result<(), WatError> {
+    let mut at = 1;
+    let name = read_id(part, &mut at)?;
+    let first_index = params.len();
+    let mut count = 0usize;
+    while at < part.len() {
+        let vt = parse_valtype_list(part, &mut at, types)?;
+        params.push(vt);
+        count += 1;
+    }
+    if name.is_some() && count != 1 {
+        return Err(WatError::malformed("unexpected token"));
+    }
+    if let (Some(names), Some(name)) = (names, name) {
+        names.insert(
+            name,
+            u32::try_from(first_index).map_err(|_| WatError::invalid("too many locals"))?,
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntKind {
+    Func,
+    Table,
+    Memory,
+    Global,
+    Tag,
+}
+
+impl EntKind {
+    fn export_code(self) -> u8 {
+        match self {
+            Self::Func => 0,
+            Self::Table => 1,
+            Self::Memory => 2,
+            Self::Global => 3,
+            Self::Tag => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Seed {
+    kind: EntKind,
+    name: Option<String>,
+    imported: bool,
+    import_module: Vec<u8>,
+    import_name: Vec<u8>,
+    exports: Vec<Vec<u8>>,
+    items: Vec<Sexp>,
+    index: u32,
+}
+
+fn string_bytes(node: &Sexp) -> Result<Vec<u8>, WatError> {
+    match node {
+        Sexp::String(bytes) => Ok(bytes.clone()),
+        _ => Err(WatError::malformed("unexpected token")),
+    }
+}
+
+fn scan_seed(
+    kind: EntKind,
+    items: &[Sexp],
+    outer_import: Option<(Vec<u8>, Vec<u8>)>,
+) -> Result<Seed, WatError> {
+    let mut at = 1;
+    let name = read_id(items, &mut at)?;
+    let mut import = outer_import;
+    let mut exports = Vec::new();
+    for node in &items[at..] {
+        if let Sexp::List(part) = node {
+            match head(part) {
+                Some("import") => {
+                    if import.is_some() || part.len() != 3 {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    import = Some((string_bytes(&part[1])?, string_bytes(&part[2])?));
+                }
+                Some("export") => {
+                    if part.len() != 2 {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    exports.push(string_bytes(&part[1])?);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(Seed {
+        kind,
+        name,
+        imported: import.is_some(),
+        import_module: import.as_ref().map_or_else(Vec::new, |pair| pair.0.clone()),
+        import_name: import.map_or_else(Vec::new, |pair| pair.1),
+        exports,
+        items: items.to_vec(),
+        index: 0,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Idx {
+    Num(u32),
+    Name(String),
+}
+
+impl Idx {
+    fn parse(node: &Sexp) -> Result<Self, WatError> {
+        match node {
+            Sexp::Atom(text) => {
+                if text.starts_with('$') {
+                    Ok(Self::Name(text[1..].to_string()))
+                } else {
+                    parse_u32_text(text).map(Self::Num)
+                }
+            }
+            _ => Err(WatError::malformed("unexpected token")),
+        }
+    }
+
+    fn resolve(&self, names: &BTreeMap<String, u32>, what: &str) -> Result<u32, WatError> {
+        match self {
+            Self::Num(index) => Ok(*index),
+            Self::Name(name) => names
+                .get(name)
+                .copied()
+                .ok_or_else(|| WatError::invalid(format!("unknown {what}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FuncDecl {
+    type_index: u32,
+    locals: Vec<(u32, Vt)>,
+    local_names: BTreeMap<String, u32>,
+    body: Vec<Sexp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddrType {
+    I32,
+    I64,
+}
+
+#[derive(Debug, Clone)]
+struct MemoryDecl {
+    addr: AddrType,
+    min: u64,
+    max: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct TableDecl {
+    addr: AddrType,
+    min: u64,
+    max: Option<u64>,
+    elem: Vt,
+    init: Option<Vec<Sexp>>,
+}
+
+#[derive(Debug, Clone)]
+struct GlobalDecl {
+    mutable: bool,
+    vt: Vt,
+    init: Vec<Sexp>,
+}
+
+#[derive(Debug, Clone)]
+struct TagDecl {}
+
+struct Compiler {
+    type_entries: Vec<TypeEntry>,
+    explicit_type_count: u32,
+    type_names: BTreeMap<String, u32>,
+    implicit_func_types: Vec<(Vec<Vt>, Vec<Vt>)>,
+    funcs: Vec<Option<FuncDecl>>,
+    func_imports: Vec<bool>,
+    tables: Vec<Option<TableDecl>>,
+    table_imports: Vec<bool>,
+    memories: Vec<Option<MemoryDecl>>,
+    memory_imports: Vec<bool>,
+    globals: Vec<Option<GlobalDecl>>,
+    global_imports: Vec<bool>,
+    tags: Vec<Option<TagDecl>>,
+    tag_imports: Vec<bool>,
+    func_names: BTreeMap<String, u32>,
+    table_names: BTreeMap<String, u32>,
+    memory_names: BTreeMap<String, u32>,
+    global_names: BTreeMap<String, u32>,
+    tag_names: BTreeMap<String, u32>,
+    elem_names: BTreeMap<String, u32>,
+    data_names: BTreeMap<String, u32>,
+    elems: Vec<Vec<Sexp>>,
+    datas: Vec<Vec<Sexp>>,
+    exports: Vec<(Vec<u8>, EntKind, Idx)>,
+    start: Option<Idx>,
+    datacount: Option<u32>,
+    imports: Vec<ImportEntry>,
+    inline_datas: Vec<(u32, Vec<u8>)>,
+    inline_elems: Vec<(u32, Vec<Sexp>)>,
+}
+
+impl Compiler {
+    fn analyze(fields: &[Sexp]) -> Result<Self, WatError> {
+        let (type_names, explicit_type_count) = scan_type_names(fields)?;
+        let mut type_entries = Vec::new();
+        let mut seeds = Vec::new();
+        let mut elems = Vec::new();
+        let mut datas = Vec::new();
+        let mut elem_names = BTreeMap::new();
+        let mut data_names = BTreeMap::new();
+        let mut exports = Vec::new();
+        let mut start = None;
+        let mut datacount = None;
+
+        for field in fields {
+            let Some(items) = field.as_list() else {
+                return Err(WatError::malformed("unexpected token"));
+            };
+            match head(items) {
+                Some("type") => {
+                    let mut at = 1;
+                    let _ = read_id(items, &mut at)?;
+                    let subtype = parse_subtype(&items[at..], &type_names)?;
+                    type_entries.push(TypeEntry::One(subtype));
+                }
+                Some("rec") => {
+                    let mut group = Vec::new();
+                    for inner in &items[1..] {
+                        let inner_items = inner
+                            .as_list()
+                            .ok_or_else(|| WatError::malformed("unexpected token"))?;
+                        if head(inner_items) != Some("type") {
+                            return Err(WatError::malformed("unexpected token"));
+                        }
+                        let mut at = 1;
+                        let _ = read_id(inner_items, &mut at)?;
+                        group.push(parse_subtype(&inner_items[at..], &type_names)?);
+                    }
+                    type_entries.push(TypeEntry::Rec(group));
+                }
+                Some("func") => seeds.push(scan_seed(EntKind::Func, items, None)?),
+                Some("table") => seeds.push(scan_seed(EntKind::Table, items, None)?),
+                Some("memory") => seeds.push(scan_seed(EntKind::Memory, items, None)?),
+                Some("global") => seeds.push(scan_seed(EntKind::Global, items, None)?),
+                Some("tag") => seeds.push(scan_seed(EntKind::Tag, items, None)?),
+                Some("import") => {
+                    if items.len() != 4 {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    let module = string_bytes(&items[1])?;
+                    let name = string_bytes(&items[2])?;
+                    let Some(desc) = items[3].as_list() else {
+                        return Err(WatError::malformed("unexpected token"));
+                    };
+                    let kind = match head(desc) {
+                        Some("func") => EntKind::Func,
+                        Some("table") => EntKind::Table,
+                        Some("memory") => EntKind::Memory,
+                        Some("global") => EntKind::Global,
+                        Some("tag") => EntKind::Tag,
+                        _ => return Err(WatError::malformed("unexpected token")),
+                    };
+                    seeds.push(scan_seed(kind, desc, Some((module, name)))?);
+                }
+                Some("export") => {
+                    if items.len() != 3 {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    let name = string_bytes(&items[1])?;
+                    let Some(desc) = items[2].as_list() else {
+                        return Err(WatError::malformed("unexpected token"));
+                    };
+                    if desc.len() != 2 {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    let kind = match head(desc) {
+                        Some("func") => EntKind::Func,
+                        Some("table") => EntKind::Table,
+                        Some("memory") => EntKind::Memory,
+                        Some("global") => EntKind::Global,
+                        Some("tag") => EntKind::Tag,
+                        _ => return Err(WatError::malformed("unexpected token")),
+                    };
+                    exports.push((name, kind, Idx::parse(&desc[1])?));
+                }
+                Some("elem") => {
+                    let mut at = 1;
+                    if let Some(id) = read_id(items, &mut at)? {
+                        if elem_names
+                            .insert(
+                                id,
+                                u32::try_from(elems.len())
+                                    .map_err(|_| WatError::invalid("too many element segments"))?,
+                            )
+                            .is_some()
+                        {
+                            return Err(WatError::malformed("duplicate identifier"));
+                        }
+                    }
+                    elems.push(items.to_vec());
+                }
+                Some("data") => {
+                    let mut at = 1;
+                    if let Some(id) = read_id(items, &mut at)? {
+                        if data_names
+                            .insert(
+                                id,
+                                u32::try_from(datas.len())
+                                    .map_err(|_| WatError::invalid("too many data segments"))?,
+                            )
+                            .is_some()
+                        {
+                            return Err(WatError::malformed("duplicate identifier"));
+                        }
+                    }
+                    datas.push(items.to_vec());
+                }
+                Some("start") => {
+                    if items.len() != 2 || start.is_some() {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    start = Some(Idx::parse(&items[1])?);
+                }
+                Some("datacount") => {
+                    if items.len() != 2 {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    datacount = Some(match &items[1] {
+                        Sexp::Atom(text) => parse_u32_text(text)?,
+                        _ => return Err(WatError::malformed("unexpected token")),
+                    });
+                }
+                Some(_) | None => return Err(WatError::malformed("unexpected token")),
+            }
+        }
+
+        // Imports are hoisted in each index space while preserving relative order.
+        let mut ordered = Vec::new();
+        for want_import in [true, false] {
+            for seed in seeds.iter().filter(|seed| seed.imported == want_import) {
+                ordered.push(seed.clone());
+            }
+        }
+
+        let mut result = Self {
+            type_entries,
+            explicit_type_count,
+            type_names,
+            implicit_func_types: Vec::new(),
+            funcs: Vec::new(),
+            func_imports: Vec::new(),
+            tables: Vec::new(),
+            table_imports: Vec::new(),
+            memories: Vec::new(),
+            memory_imports: Vec::new(),
+            globals: Vec::new(),
+            global_imports: Vec::new(),
+            tags: Vec::new(),
+            tag_imports: Vec::new(),
+            func_names: BTreeMap::new(),
+            table_names: BTreeMap::new(),
+            memory_names: BTreeMap::new(),
+            global_names: BTreeMap::new(),
+            tag_names: BTreeMap::new(),
+            elem_names,
+            data_names,
+            elems,
+            datas,
+            exports,
+            start,
+            datacount,
+            imports: Vec::new(),
+            inline_datas: Vec::new(),
+            inline_elems: Vec::new(),
+        };
+
+        for mut seed in ordered {
+            let (count, names) = match seed.kind {
+                EntKind::Func => (result.funcs.len(), &mut result.func_names),
+                EntKind::Table => (result.tables.len(), &mut result.table_names),
+                EntKind::Memory => (result.memories.len(), &mut result.memory_names),
+                EntKind::Global => (result.globals.len(), &mut result.global_names),
+                EntKind::Tag => (result.tags.len(), &mut result.tag_names),
+            };
+            let index = u32::try_from(count).map_err(|_| WatError::invalid("too many entities"))?;
+            seed.index = index;
+            if let Some(name) = &seed.name {
+                if names.insert(name.clone(), index).is_some() {
+                    let what = match seed.kind {
+                        EntKind::Func => "duplicate function",
+                        EntKind::Table => "duplicate table",
+                        EntKind::Memory => "duplicate memory",
+                        EntKind::Global => "duplicate global",
+                        EntKind::Tag => "duplicate tag",
+                    };
+                    return Err(WatError::malformed(what));
+                }
+            }
+            for export in seed.exports.clone() {
+                result.exports.push((export, seed.kind, Idx::Num(index)));
+            }
+            match seed.kind {
+                EntKind::Func => {
+                    result.func_imports.push(seed.imported);
+                    result.funcs.push(if seed.imported {
+                        None
+                    } else {
+                        Some(FuncDecl {
+                            type_index: 0,
+                            locals: Vec::new(),
+                            local_names: BTreeMap::new(),
+                            body: Vec::new(),
+                        })
+                    });
+                }
+                EntKind::Table => {
+                    result.table_imports.push(seed.imported);
+                    result.tables.push(None);
+                }
+                EntKind::Memory => {
+                    result.memory_imports.push(seed.imported);
+                    result.memories.push(None);
+                }
+                EntKind::Global => {
+                    result.global_imports.push(seed.imported);
+                    result.globals.push(None);
+                }
+                EntKind::Tag => {
+                    result.tag_imports.push(seed.imported);
+                    result.tags.push(None);
+                }
+            }
+            result.parse_entity(seed)?;
+        }
+        result.prepare_block_types()?;
+        result.finish_function_types()?;
+        Ok(result)
+    }
+
+    fn lookup_func_type(&self, params: &[Vt], results: &[Vt]) -> Option<u32> {
+        let mut base = 0u32;
+        for entry in &self.type_entries {
+            let types: &[SubType] = match entry {
+                TypeEntry::One(one) => std::slice::from_ref(one),
+                TypeEntry::Rec(group) => group,
+            };
+            for subtype in types {
+                if let Composite::Func {
+                    params: p,
+                    results: r,
+                } = &subtype.composite
+                {
+                    if subtype.supers.is_empty() && p == params && r == results {
+                        return Some(base);
+                    }
+                }
+                base += 1;
+            }
+        }
+        for (index, (p, r)) in self.implicit_func_types.iter().enumerate() {
+            if p == params && r == results {
+                return self
+                    .explicit_type_count
+                    .checked_add(u32::try_from(index).ok()?);
+            }
+        }
+        None
+    }
+
+    fn func_type_index(
+        &mut self,
+        type_use: Option<u32>,
+        params: &[Vt],
+        results: &[Vt],
+    ) -> Result<u32, WatError> {
+        if let Some(index) = type_use {
+            if let Some(composite) = self.explicit_composite(index) {
+                if matches!(composite, Composite::Func { params: want_params, results: want_results } if (!params.is_empty() || !results.is_empty()) && (want_params != params || want_results != results))
+                {
+                    return Err(WatError::malformed("inline function type"));
+                }
+            }
+            return Ok(index);
+        }
+        for (index, entry) in self.type_entries.iter().enumerate() {
+            let offset = u32::try_from(index).map_err(|_| WatError::invalid("too many types"))?;
+            let candidates: &[SubType] = match entry {
+                TypeEntry::One(one) => std::slice::from_ref(one),
+                TypeEntry::Rec(group) => group,
+            };
+            for (inner, subtype) in candidates.iter().enumerate() {
+                if subtype.supers.is_empty()
+                    && matches!(&subtype.composite, Composite::Func { params: p, results: r } if *p == params && *r == results)
+                {
+                    return Ok(offset
+                        + u32::try_from(inner)
+                            .map_err(|_| WatError::invalid("too many types"))?);
+                }
+            }
+        }
+        for (index, (p, r)) in self.implicit_func_types.iter().enumerate() {
+            if p == params && r == results {
+                return Ok(self.explicit_type_count
+                    + u32::try_from(index).map_err(|_| WatError::invalid("too many types"))?);
+            }
+        }
+        self.implicit_func_types
+            .push((params.to_vec(), results.to_vec()));
+        Ok(self.explicit_type_count
+            + u32::try_from(self.implicit_func_types.len() - 1)
+                .map_err(|_| WatError::invalid("too many types"))?)
+    }
+
+    fn explicit_composite(&self, index: u32) -> Option<&Composite> {
+        let mut base = 0u32;
+        for entry in &self.type_entries {
+            match entry {
+                TypeEntry::One(one) => {
+                    if base == index {
+                        return Some(&one.composite);
+                    }
+                    base += 1;
+                }
+                TypeEntry::Rec(group) => {
+                    for subtype in group {
+                        if base == index {
+                            return Some(&subtype.composite);
+                        }
+                        base += 1;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_entity(&mut self, seed: Seed) -> Result<(), WatError> {
+        match seed.kind {
+            EntKind::Func => self.parse_func(seed),
+            EntKind::Memory => self.parse_memory(seed),
+            EntKind::Table => self.parse_table(seed),
+            EntKind::Global => self.parse_global(seed),
+            EntKind::Tag => self.parse_tag(seed),
+        }
+    }
+
+    fn strip_prefix<'a>(&self, seed: &Seed, items: &'a [Sexp]) -> Result<&'a [Sexp], WatError> {
+        let mut at = 1;
+        let _ = read_id(items, &mut at)?;
+        while let Some(Sexp::List(part)) = items.get(at) {
+            if matches!(head(part), Some("import") | Some("export")) {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        let _ = seed;
+        Ok(&items[at..])
+    }
+
+    fn parse_func(&mut self, seed: Seed) -> Result<(), WatError> {
+        let rest = self.strip_prefix(&seed, &seed.items)?;
+        let mut at = 0;
+        let mut type_use = None;
+        if let Some(Sexp::List(part)) = rest.get(at) {
+            if head(part) == Some("type") {
+                if part.len() != 2 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                let mut type_at = 1;
+                type_use = Some(parse_type_use_index(part, &mut type_at, &self.type_names)?);
+                at += 1;
+            }
+        }
+        let mut params = Vec::new();
+        let mut results = Vec::new();
+        let mut locals = Vec::new();
+        let mut local_names = BTreeMap::new();
+        let mut phase = 0;
+        while let Some(Sexp::List(part)) = rest.get(at) {
+            match head(part) {
+                Some("param") if phase == 0 => {
+                    append_params(part, &self.type_names, &mut params, Some(&mut local_names))?;
+                    at += 1;
+                }
+                Some("result") if phase <= 1 => {
+                    phase = 1;
+                    for node in &part[1..] {
+                        results.push(parse_valtype_node(node, &self.type_names)?);
+                    }
+                    at += 1;
+                }
+                Some("local") if !seed.imported => {
+                    phase = 2;
+                    let mut local_at = 1;
+                    let name = read_id(part, &mut local_at)?;
+                    let start = params.len()
+                        + locals
+                            .iter()
+                            .map(|(count, _)| usize::try_from(*count).unwrap_or(usize::MAX))
+                            .sum::<usize>();
+                    let mut count = 0u32;
+                    let mut first_vt = Vt::I32;
+                    while local_at < part.len() {
+                        first_vt = parse_valtype_list(part, &mut local_at, &self.type_names)?;
+                        count = count
+                            .checked_add(1)
+                            .ok_or_else(|| WatError::invalid("too many locals"))?;
+                    }
+                    if name.is_some() && count != 1 {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    if let Some(name) = name {
+                        local_names.insert(
+                            name,
+                            u32::try_from(start)
+                                .map_err(|_| WatError::invalid("too many locals"))?,
+                        );
+                    }
+                    if count != 0 {
+                        locals.push((count, first_vt));
+                    }
+                    at += 1;
+                }
+                _ => break,
+            }
+        }
+        if seed.imported && at != rest.len() {
+            return Err(WatError::malformed("unexpected token"));
+        }
+        let type_index = self.func_type_index(type_use, &params, &results)?;
+        let index =
+            usize::try_from(seed.index).map_err(|_| WatError::invalid("too many functions"))?;
+        if seed.imported {
+            // Imported function shape is encoded in the import section; type_index is enough.
+            if let Some(slot) = self.funcs.get_mut(index) {
+                *slot = None;
+            }
+        } else if let Some(slot) = self.funcs.get_mut(index) {
+            *slot = Some(FuncDecl {
+                type_index,
+                locals,
+                local_names,
+                body: rest[at..].to_vec(),
+            });
+        }
+        if seed.imported {
+            self.imports.push(ImportEntry {
+                module: seed.import_module.clone(),
+                field: seed.import_name.clone(),
+                desc: ImportDesc::Func(type_index),
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_memory(&mut self, seed: Seed) -> Result<(), WatError> {
+        let rest = self.strip_prefix(&seed, &seed.items)?;
+        let mut at = 0;
+        let addr = if atom(rest, at) == Some("i64") {
+            at += 1;
+            AddrType::I64
+        } else {
+            if atom(rest, at) == Some("i32") {
+                at += 1;
+            }
+            AddrType::I32
+        };
+        if let Some(Sexp::List(part)) = rest.get(at) {
+            if head(part) == Some("data") {
+                let mut bytes = Vec::new();
+                for node in &part[1..] {
+                    bytes.extend(string_bytes(node)?);
+                }
+                let len =
+                    u64::try_from(bytes.len()).map_err(|_| WatError::invalid("memory size"))?;
+                let min = len.div_ceil(65536);
+                let index = usize::try_from(seed.index)
+                    .map_err(|_| WatError::invalid("too many memories"))?;
+                if let Some(slot) = self.memories.get_mut(index) {
+                    *slot = Some(MemoryDecl {
+                        addr,
+                        min,
+                        max: None,
+                    });
+                }
+                self.inline_datas.push((seed.index, bytes));
+                if seed.imported {
+                    self.imports.push(ImportEntry {
+                        module: seed.import_module.clone(),
+                        field: seed.import_name.clone(),
+                        desc: ImportDesc::Memory(MemoryDecl {
+                            addr,
+                            min,
+                            max: None,
+                        }),
+                    });
+                }
+                return Ok(());
+            }
+        }
+        let Some(Sexp::Atom(min_text)) = rest.get(at) else {
+            return Err(WatError::malformed("unexpected token"));
+        };
+        let min = parse_u64_text(min_text)?;
+        at += 1;
+        let mut max = None;
+        if let Some(Sexp::Atom(max_text)) = rest.get(at) {
+            max = Some(parse_u64_text(max_text)?);
+            at += 1;
+        }
+        if at != rest.len() {
+            return Err(WatError::malformed("unexpected token"));
+        }
+        if addr == AddrType::I32 {
+            if min > 65_536 || max.is_some_and(|limit| limit > 65_536) {
+                return Err(WatError::invalid("memory size"));
+            }
+            if max.is_some_and(|limit| min > limit) {
+                return Err(WatError::invalid(
+                    "size minimum must not be greater than maximum",
+                ));
+            }
+        }
+        let index =
+            usize::try_from(seed.index).map_err(|_| WatError::invalid("too many memories"))?;
+        if let Some(slot) = self.memories.get_mut(index) {
+            *slot = Some(MemoryDecl { addr, min, max });
+        }
+        if seed.imported {
+            self.imports.push(ImportEntry {
+                module: seed.import_module.clone(),
+                field: seed.import_name.clone(),
+                desc: ImportDesc::Memory(MemoryDecl { addr, min, max }),
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_table(&mut self, seed: Seed) -> Result<(), WatError> {
+        let rest = self.strip_prefix(&seed, &seed.items)?;
+        let mut at = 0;
+        let addr = if atom(rest, at) == Some("i64") {
+            at += 1;
+            AddrType::I64
+        } else {
+            if atom(rest, at) == Some("i32") {
+                at += 1;
+            }
+            AddrType::I32
+        };
+        let Some(first) = rest.get(at) else {
+            return Err(WatError::malformed("unexpected token"));
+        };
+        let mut min = 0;
+        let mut max = None;
+        let mut inline_limits = false;
+        if let Sexp::Atom(text) = first {
+            if parse_u64_text(text).is_ok() {
+                min = parse_u64_text(text)?;
+                at += 1;
+                if let Some(Sexp::Atom(max_text)) = rest.get(at) {
+                    if parse_u64_text(max_text).is_ok() {
+                        max = Some(parse_u64_text(max_text)?);
+                        at += 1;
+                    }
+                }
+            } else {
+                inline_limits = true;
+            }
+        } else {
+            inline_limits = true;
+        }
+        let elem = parse_valtype_list(rest, &mut at, &self.type_names)?;
+        let mut init = None;
+        let mut inline_elem = None;
+        if at < rest.len() {
+            if let Some(Sexp::List(part)) = rest.get(at) {
+                if head(part) == Some("elem") {
+                    inline_elem = Some(part.clone());
+                    at += 1;
+                }
+            }
+            if at < rest.len() {
+                if inline_limits {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                init = Some(rest[at..].to_vec());
+            }
+        }
+        if inline_limits {
+            let Some(part) = &inline_elem else {
+                return Err(WatError::malformed("unexpected token"));
+            };
+            let count = u64::try_from(part.len().saturating_sub(1))
+                .map_err(|_| WatError::invalid("table size"))?;
+            min = count;
+            max = Some(count);
+        }
+        let index32 = seed.index;
+        let index = usize::try_from(index32).map_err(|_| WatError::invalid("too many tables"))?;
+        if let Some(part) = &inline_elem {
+            let mut synthetic = vec![
+                Sexp::Atom("elem".to_string()),
+                Sexp::List(vec![
+                    Sexp::Atom("table".to_string()),
+                    Sexp::Atom(index32.to_string()),
+                ]),
+                Sexp::List(vec![
+                    Sexp::Atom("offset".to_string()),
+                    Sexp::List(vec![
+                        Sexp::Atom("i32.const".to_string()),
+                        Sexp::Atom("0".to_string()),
+                    ]),
+                ]),
+            ];
+            synthetic.extend(part.iter().skip(1).cloned());
+            self.inline_elems.push((index32, synthetic));
+        }
+        let decl = TableDecl {
+            addr,
+            min,
+            max,
+            elem,
+            init,
+        };
+        if let Some(slot) = self.tables.get_mut(index) {
+            *slot = Some(decl.clone());
+        }
+        if seed.imported {
+            self.imports.push(ImportEntry {
+                module: seed.import_module.clone(),
+                field: seed.import_name.clone(),
+                desc: ImportDesc::Table(decl),
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_global(&mut self, seed: Seed) -> Result<(), WatError> {
+        let rest = self.strip_prefix(&seed, &seed.items)?;
+        let mut at = 0;
+        let (mutable, vt) = match rest.get(at) {
+            Some(Sexp::List(part)) if head(part) == Some("mut") => {
+                if part.len() != 2 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                at += 1;
+                (true, parse_valtype_node(&part[1], &self.type_names)?)
+            }
+            Some(node) => {
+                let vt = parse_valtype_node(node, &self.type_names)?;
+                at += 1;
+                (false, vt)
+            }
+            None => return Err(WatError::malformed("unexpected token")),
+        };
+        let init = if seed.imported {
+            Vec::new()
+        } else {
+            rest[at..].to_vec()
+        };
+        if seed.imported && at != rest.len() {
+            return Err(WatError::malformed("unexpected token"));
+        }
+        if !seed.imported && init.is_empty() {
+            return Err(WatError::malformed("unexpected token"));
+        }
+        let index =
+            usize::try_from(seed.index).map_err(|_| WatError::invalid("too many globals"))?;
+        let decl = GlobalDecl { mutable, vt, init };
+        if let Some(slot) = self.globals.get_mut(index) {
+            *slot = Some(decl.clone());
+        }
+        if seed.imported {
+            self.imports.push(ImportEntry {
+                module: seed.import_module.clone(),
+                field: seed.import_name.clone(),
+                desc: ImportDesc::Global(decl),
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_tag(&mut self, seed: Seed) -> Result<(), WatError> {
+        let rest = self.strip_prefix(&seed, &seed.items)?;
+        let mut at = 0;
+        let mut type_use = None;
+        if let Some(Sexp::List(part)) = rest.get(at) {
+            if head(part) == Some("type") {
+                if part.len() != 2 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                let mut type_at = 1;
+                type_use = Some(parse_type_use_index(part, &mut type_at, &self.type_names)?);
+                at += 1;
+            }
+        }
+        let mut params = Vec::new();
+        let mut results = Vec::new();
+        for node in &rest[at..] {
+            let Some(part) = node.as_list() else {
+                return Err(WatError::malformed("unexpected token"));
+            };
+            match head(part) {
+                Some("param") => append_params(part, &self.type_names, &mut params, None)?,
+                Some("result") => {
+                    for value in &part[1..] {
+                        results.push(parse_valtype_node(value, &self.type_names)?);
+                    }
+                }
+                _ => return Err(WatError::malformed("unexpected token")),
+            }
+        }
+        if !results.is_empty() {
+            return Err(WatError::invalid("tag result type must be empty"));
+        }
+        let type_index = self.func_type_index(type_use, &params, &results)?;
+        let index = usize::try_from(seed.index).map_err(|_| WatError::invalid("too many tags"))?;
+        if let Some(slot) = self.tags.get_mut(index) {
+            *slot = Some(TagDecl {});
+        }
+        if seed.imported {
+            self.imports.push(ImportEntry {
+                module: seed.import_module.clone(),
+                field: seed.import_name.clone(),
+                desc: ImportDesc::Tag(type_index),
+            });
+        }
+        Ok(())
+    }
+
+    fn prepare_block_types(&mut self) -> Result<(), WatError> {
+        let bodies: Vec<Vec<Sexp>> = self
+            .funcs
+            .iter()
+            .flatten()
+            .map(|func| func.body.clone())
+            .collect();
+        for body in bodies {
+            self.prepare_block_types_in(&body)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_block_types_in(&mut self, nodes: &[Sexp]) -> Result<(), WatError> {
+        for node in nodes {
+            let Sexp::List(items) = node else { continue };
+            // Type-use suffixes occur in both folded `(call_indirect ...)` nodes and flat
+            // `call_indirect (type ..)` instruction streams. Scan atom positions in every list
+            // so implicit types exist before binary encoding.
+            for position in 0..items.len() {
+                let Some(Sexp::Atom(op)) = items.get(position) else {
+                    continue;
+                };
+                if !matches!(op.as_str(), "call_indirect" | "return_call_indirect") {
+                    continue;
+                }
+                let mut at = position + 1;
+                if matches!(items.get(at), Some(Sexp::Atom(atom)) if atom != "end" && atom != "else")
+                {
+                    at += 1;
+                }
+                let mut explicit_type = None;
+                if let Some(Sexp::List(part)) = items.get(at) {
+                    if head(part) == Some("type") && part.len() == 2 {
+                        let mut type_at = 1;
+                        explicit_type =
+                            Some(parse_type_use_index(part, &mut type_at, &self.type_names)?);
+                        at += 1;
+                    }
+                }
+                let mut params = Vec::new();
+                let mut results = Vec::new();
+                while let Some(Sexp::List(part)) = items.get(at) {
+                    match head(part) {
+                        Some("param") => append_params(part, &self.type_names, &mut params, None)?,
+                        Some("result") => {
+                            for value in &part[1..] {
+                                results.push(parse_valtype_node(value, &self.type_names)?);
+                            }
+                        }
+                        _ => break,
+                    }
+                    at += 1;
+                }
+                if explicit_type.is_none() {
+                    let _ = self.func_type_index(None, &params, &results)?;
+                }
+            }
+            if matches!(
+                head(items),
+                Some("call_indirect") | Some("return_call_indirect")
+            ) {
+                let mut at = 1;
+                // In folded form an atom here is the optional table index; type-use lists follow.
+                if matches!(items.get(at), Some(Sexp::Atom(_))) {
+                    at += 1;
+                }
+                let mut explicit_type = None;
+                if let Some(Sexp::List(part)) = items.get(at) {
+                    if head(part) == Some("type") && part.len() == 2 {
+                        let mut type_at = 1;
+                        explicit_type =
+                            Some(parse_type_use_index(part, &mut type_at, &self.type_names)?);
+                        at += 1;
+                    }
+                }
+                let mut params = Vec::new();
+                let mut results = Vec::new();
+                while let Some(Sexp::List(part)) = items.get(at) {
+                    match head(part) {
+                        Some("param") => append_params(part, &self.type_names, &mut params, None)?,
+                        Some("result") => {
+                            for value in &part[1..] {
+                                results.push(parse_valtype_node(value, &self.type_names)?);
+                            }
+                        }
+                        _ => break,
+                    }
+                    at += 1;
+                }
+                if explicit_type.is_none() {
+                    let _ = self.func_type_index(None, &params, &results)?;
+                }
+            }
+            if matches!(head(items), Some("block") | Some("loop") | Some("if")) {
+                let mut at = 1;
+                let _ = read_id(items, &mut at)?;
+                let mut params = Vec::new();
+                let mut results = Vec::new();
+                while let Some(Sexp::List(part)) = items.get(at) {
+                    match head(part) {
+                        Some("param") => append_params(part, &self.type_names, &mut params, None)?,
+                        Some("result") => {
+                            for value in &part[1..] {
+                                results.push(parse_valtype_node(value, &self.type_names)?);
+                            }
+                        }
+                        _ => break,
+                    }
+                    at += 1;
+                }
+                if !params.is_empty() || results.len() > 1 {
+                    let _ = self.func_type_index(None, &params, &results)?;
+                }
+            }
+            self.prepare_block_types_in(items)?;
+        }
+        Ok(())
+    }
+
+    fn finish_function_types(&mut self) -> Result<(), WatError> {
+        let total = self.total_types();
+        for composite_index in 0..total {
+            if self.composite(composite_index).is_none() {
+                return Err(WatError::invalid("unknown type"));
+            }
+        }
+        Ok(())
+    }
+
+    fn total_types(&self) -> u32 {
+        self.explicit_type_count + u32::try_from(self.implicit_func_types.len()).unwrap_or(u32::MAX)
+    }
+
+    fn composite(&self, index: u32) -> Option<Composite> {
+        if let Some(comp) = self.explicit_composite(index) {
+            return Some(comp.clone());
+        }
+        let implicit = index.checked_sub(self.explicit_type_count)? as usize;
+        self.implicit_func_types
+            .get(implicit)
+            .map(|(params, results)| Composite::Func {
+                params: params.clone(),
+                results: results.clone(),
+            })
+    }
+
+    fn encode(&mut self) -> Result<Vec<u8>, WatError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]);
+        self.encode_types(&mut out)?;
+        self.encode_imports(&mut out)?;
+        self.encode_funcs(&mut out)?;
+        self.encode_tables(&mut out)?;
+        self.encode_memories(&mut out)?;
+        self.encode_globals(&mut out)?;
+        self.encode_exports(&mut out)?;
+        self.encode_start(&mut out)?;
+        self.encode_elems(&mut out)?;
+        self.encode_datacount(&mut out)?;
+        self.encode_code(&mut out)?;
+        self.encode_datas(&mut out)?;
+        Ok(out)
+    }
+
+    fn encode_types(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        let mut entries = Vec::new();
+        for entry in &self.type_entries {
+            entries.push(entry.clone());
+        }
+        for (params, results) in &self.implicit_func_types {
+            entries.push(TypeEntry::One(SubType {
+                final_: true,
+                supers: Vec::new(),
+                composite: Composite::Func {
+                    params: params.clone(),
+                    results: results.clone(),
+                },
+            }));
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(entries.len()).map_err(|_| WatError::invalid("too many types"))?,
+        );
+        for entry in entries {
+            match entry {
+                TypeEntry::One(subtype) => encode_subtype(&mut payload, &subtype, false),
+                TypeEntry::Rec(group) => {
+                    payload.push(0x4E);
+                    uleb(
+                        &mut payload,
+                        u32::try_from(group.len())
+                            .map_err(|_| WatError::invalid("too many types"))?,
+                    );
+                    for subtype in &group {
+                        encode_subtype(&mut payload, subtype, true);
+                    }
+                }
+            }
+        }
+        section(out, 1, &payload);
+        Ok(())
+    }
+
+    fn encode_imports(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        // The current seed objects were consumed after parsing. Imports are represented directly
+        // in the entity vectors; recover their import order and descriptors from a side table.
+        // This side table is filled by `scan_imports` during analysis.
+        if self.imports.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(self.imports.len()).map_err(|_| WatError::invalid("too many imports"))?,
+        );
+        for import in &self.imports {
+            name(&mut payload, &import.module);
+            name(&mut payload, &import.field);
+            match &import.desc {
+                ImportDesc::Func(type_index) => {
+                    payload.push(0);
+                    uleb(&mut payload, *type_index);
+                }
+                ImportDesc::Table(table) => {
+                    payload.push(1);
+                    encode_table_type(&mut payload, table);
+                }
+                ImportDesc::Memory(memory) => {
+                    payload.push(2);
+                    encode_memory_type(&mut payload, memory);
+                }
+                ImportDesc::Global(global) => {
+                    payload.push(3);
+                    encode_global_type(&mut payload, global);
+                }
+                ImportDesc::Tag(type_index) => {
+                    payload.push(4);
+                    payload.push(0);
+                    uleb(&mut payload, *type_index);
+                }
+            }
+        }
+        section(out, 2, &payload);
+        Ok(())
+    }
+
+    fn encode_funcs(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        let defined: Vec<u32> = self
+            .funcs
+            .iter()
+            .flatten()
+            .map(|func| func.type_index)
+            .collect();
+        if defined.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(defined.len()).map_err(|_| WatError::invalid("too many functions"))?,
+        );
+        for type_index in defined {
+            uleb(&mut payload, type_index);
+        }
+        section(out, 3, &payload);
+        Ok(())
+    }
+
+    fn encode_tables(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        let defined: Vec<&TableDecl> = self
+            .tables
+            .iter()
+            .zip(&self.table_imports)
+            .filter_map(|(table, imported)| if *imported { None } else { table.as_ref() })
+            .collect();
+        if defined.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(defined.len()).map_err(|_| WatError::invalid("too many tables"))?,
+        );
+        for table in defined {
+            if let Some(init) = &table.init {
+                payload.push(0x40);
+                payload.push(0);
+                encode_table_type(&mut payload, table);
+                self.encode_const_expr(&mut payload, init)?;
+            } else {
+                encode_table_type(&mut payload, table);
+            }
+        }
+        section(out, 4, &payload);
+        Ok(())
+    }
+
+    fn encode_memories(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        let defined: Vec<&MemoryDecl> = self
+            .memories
+            .iter()
+            .zip(&self.memory_imports)
+            .filter_map(|(memory, imported)| if *imported { None } else { memory.as_ref() })
+            .collect();
+        if defined.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(defined.len()).map_err(|_| WatError::invalid("too many memories"))?,
+        );
+        for memory in defined {
+            encode_memory_type(&mut payload, memory);
+        }
+        section(out, 5, &payload);
+        Ok(())
+    }
+
+    fn encode_globals(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        let defined: Vec<&GlobalDecl> = self
+            .globals
+            .iter()
+            .zip(&self.global_imports)
+            .filter_map(|(global, imported)| if *imported { None } else { global.as_ref() })
+            .collect();
+        if defined.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(defined.len()).map_err(|_| WatError::invalid("too many globals"))?,
+        );
+        for global in defined {
+            encode_global_type(&mut payload, global);
+            self.encode_const_expr(&mut payload, &global.init)?;
+        }
+        section(out, 6, &payload);
+        Ok(())
+    }
+
+    fn encode_exports(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        if self.exports.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(self.exports.len()).map_err(|_| WatError::invalid("too many exports"))?,
+        );
+        let mut seen = BTreeSet::new();
+        for (export_name, kind, idx) in &self.exports {
+            if !seen.insert(export_name.clone()) {
+                return Err(WatError::invalid("duplicate export name"));
+            }
+            name(&mut payload, export_name);
+            payload.push(kind.export_code());
+            let names = match kind {
+                EntKind::Func => &self.func_names,
+                EntKind::Table => &self.table_names,
+                EntKind::Memory => &self.memory_names,
+                EntKind::Global => &self.global_names,
+                EntKind::Tag => &self.tag_names,
+            };
+            uleb(&mut payload, idx.resolve(names, "export")?);
+        }
+        section(out, 7, &payload);
+        Ok(())
+    }
+
+    fn encode_start(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        if let Some(idx) = &self.start {
+            let mut payload = Vec::new();
+            uleb(&mut payload, idx.resolve(&self.func_names, "function")?);
+            section(out, 8, &payload);
+        }
+        Ok(())
+    }
+
+    fn encode_elems(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        // Inline table elements are lowered into extra segments appended after explicit ones.
+        if self.elems.is_empty() && self.inline_elems.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        let count = self.elems.len() + self.inline_elems.len();
+        uleb(
+            &mut payload,
+            u32::try_from(count).map_err(|_| WatError::invalid("too many element segments"))?,
+        );
+        for elem in &self.elems {
+            self.encode_elem(&mut payload, elem)?;
+        }
+        for (_, elem) in &self.inline_elems {
+            self.encode_elem(&mut payload, elem)?;
+        }
+        section(out, 9, &payload);
+        Ok(())
+    }
+
+    fn encode_datacount(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        if let Some(count) = self.datacount {
+            let mut payload = Vec::new();
+            uleb(&mut payload, count);
+            section(out, 12, &payload);
+        }
+        Ok(())
+    }
+
+    fn encode_code(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        let defined: Vec<&FuncDecl> = self.funcs.iter().flatten().collect();
+        if defined.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(defined.len()).map_err(|_| WatError::invalid("too many functions"))?,
+        );
+        for func in defined {
+            let mut body = Vec::new();
+            let locals: Vec<(u32, Vt)> = func
+                .locals
+                .iter()
+                .filter(|(count, _)| *count != 0)
+                .cloned()
+                .collect();
+            uleb(
+                &mut body,
+                u32::try_from(locals.len()).map_err(|_| WatError::invalid("too many locals"))?,
+            );
+            for (count, vt) in locals {
+                uleb(&mut body, count);
+                vt.encode(&mut body);
+            }
+            self.encode_func_body(&mut body, func)?;
+            body.push(0x0B);
+            uleb(
+                &mut payload,
+                u32::try_from(body.len())
+                    .map_err(|_| WatError::invalid("function body too large"))?,
+            );
+            payload.extend(body);
+        }
+        section(out, 10, &payload);
+        Ok(())
+    }
+
+    fn encode_datas(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        // Inline memory data segments are appended in analysis by a rewrite pass; for now explicit
+        // segments are encoded here. Inline data is handled by `inline_datas` entries synthesized
+        // during memory parsing.
+        if self.datas.is_empty() && self.inline_datas.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        let count = self.datas.len() + self.inline_datas.len();
+        uleb(
+            &mut payload,
+            u32::try_from(count).map_err(|_| WatError::invalid("too many data segments"))?,
+        );
+        for data in &self.datas {
+            self.encode_data(&mut payload, data)?;
+        }
+        for (memory, bytes) in &self.inline_datas {
+            let _ = memory;
+            payload.push(0);
+            payload.push(0x41); // i32.const 0
+            payload.push(0);
+            payload.push(0x0B);
+            uleb(
+                &mut payload,
+                u32::try_from(bytes.len())
+                    .map_err(|_| WatError::invalid("data segment too large"))?,
+            );
+            payload.extend(bytes);
+        }
+        section(out, 11, &payload);
+        Ok(())
+    }
+
+    fn encode_elem(&self, out: &mut Vec<u8>, items: &[Sexp]) -> Result<(), WatError> {
+        // Supports the common upstream forms: passive, active with optional table index, declarative,
+        // function-index vectors, and expression vectors. Rare mixed forms remain explicit errors.
+        let mut at = 1;
+        let _ = read_id(items, &mut at)?;
+        let mut mode = 1u8; // passive legacy func indices
+        let mut table = None;
+        let mut offset = None;
+        if atom(items, at) == Some("declare") {
+            mode = 7;
+            at += 1;
+        } else if let Some(Sexp::List(off)) = items.get(at) {
+            if !matches!(head(off), Some("table") | Some("offset")) {
+                offset = Some(vec![Sexp::List(off.clone())]);
+                at += 1;
+                mode = 0;
+            } else if head(off) == Some("table") {
+                if off.len() != 2 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                table = Some(Idx::parse(&off[1])?);
+                at += 1;
+                if let Some(Sexp::List(expr)) = items.get(at) {
+                    if head(expr) == Some("offset") {
+                        offset = Some(expr[1..].to_vec());
+                        at += 1;
+                    }
+                }
+                mode = 2;
+            } else if head(off) == Some("offset") {
+                offset = Some(off[1..].to_vec());
+                at += 1;
+                mode = 0;
+            }
+        } else if matches!(items.get(at), Some(Sexp::Atom(text)) if text.parse::<u32>().is_ok() || text.starts_with('$'))
+        {
+            table = Some(Idx::parse(&items[at])?);
+            at += 1;
+            if let Some(Sexp::List(expr)) = items.get(at) {
+                if head(expr) == Some("offset") {
+                    offset = Some(expr[1..].to_vec());
+                    at += 1;
+                }
+            }
+            mode = 2;
+        }
+
+        let mut use_exprs = false;
+        let mut elem_type = Vt::Ref {
+            nullable: true,
+            ht: Ht::Abs(-0x10),
+        };
+        if let Some(Sexp::Atom(word)) = items.get(at) {
+            match word.as_str() {
+                "func" => {
+                    at += 1;
+                }
+                "funcref" => {
+                    at += 1;
+                    use_exprs = true;
+                }
+                "externref" => {
+                    at += 1;
+                    use_exprs = true;
+                    elem_type = Vt::Ref {
+                        nullable: true,
+                        ht: Ht::Abs(-0x11),
+                    };
+                }
+                _ if word.starts_with('$') => {}
+                _ => {}
+            }
+        } else if let Some(Sexp::List(rt)) = items.get(at) {
+            if head(rt) == Some("ref") {
+                elem_type = parse_valtype_node(&Sexp::List(rt.clone()), &self.type_names)?;
+                use_exprs = true;
+                at += 1;
+            }
+        }
+
+        let mut func_indices = Vec::new();
+        let mut exprs = Vec::new();
+        while at < items.len() {
+            match &items[at] {
+                Sexp::Atom(_) => {
+                    func_indices
+                        .push(Idx::parse(&items[at])?.resolve(&self.func_names, "function")?);
+                }
+                Sexp::List(expr) => {
+                    use_exprs = true;
+                    if head(expr) == Some("item") {
+                        exprs.push(expr[1..].to_vec());
+                    } else {
+                        exprs.push(vec![Sexp::List(expr.clone())]);
+                    }
+                }
+                Sexp::String(_) => return Err(WatError::malformed("unexpected token")),
+            }
+            at += 1;
+        }
+
+        if !use_exprs {
+            match mode {
+                0 => {
+                    out.push(0);
+                    self.encode_const_expr(
+                        out,
+                        offset
+                            .as_deref()
+                            .ok_or_else(|| WatError::malformed("unexpected token"))?,
+                    )?;
+                }
+                1 => out.push(1),
+                2 => {
+                    out.push(2);
+                    uleb(
+                        out,
+                        table
+                            .ok_or_else(|| WatError::malformed("unexpected token"))?
+                            .resolve(&self.table_names, "table")?,
+                    );
+                    self.encode_const_expr(
+                        out,
+                        offset
+                            .as_deref()
+                            .ok_or_else(|| WatError::malformed("unexpected token"))?,
+                    )?;
+                    out.push(0);
+                }
+                7 => out.push(7),
+                _ => {
+                    return Err(WatError::unsupported(
+                        "element segment form",
+                        "unsupported element segment form",
+                    ));
+                }
+            }
+            uleb(
+                out,
+                u32::try_from(func_indices.len())
+                    .map_err(|_| WatError::invalid("too many elements"))?,
+            );
+            for index in func_indices {
+                uleb(out, index);
+            }
+            return Ok(());
+        }
+
+        if exprs.is_empty() && !func_indices.is_empty() {
+            exprs = func_indices
+                .iter()
+                .map(|index| {
+                    vec![
+                        Sexp::Atom("ref.func".to_string()),
+                        Sexp::Atom(index.to_string()),
+                    ]
+                })
+                .collect();
+        }
+        let active = offset.is_some();
+        let explicit_table = table.is_some();
+        let kind = match (active, explicit_table, mode == 7, elem_type) {
+            (
+                false,
+                false,
+                false,
+                Vt::Ref {
+                    nullable: true,
+                    ht: Ht::Abs(-0x10),
+                },
+            ) => 5,
+            (false, false, false, _) => 5,
+            (false, false, true, _) => 7,
+            (true, false, false, _) => 4,
+            (true, true, false, _) => 6,
+            _ => 5,
+        };
+        out.push(kind);
+        match kind {
+            4 => self.encode_const_expr(
+                out,
+                offset
+                    .as_deref()
+                    .ok_or_else(|| WatError::malformed("unexpected token"))?,
+            )?,
+            5 | 7 => elem_type.encode(out),
+            6 => {
+                uleb(
+                    out,
+                    table
+                        .ok_or_else(|| WatError::malformed("unexpected token"))?
+                        .resolve(&self.table_names, "table")?,
+                );
+                self.encode_const_expr(
+                    out,
+                    offset
+                        .as_deref()
+                        .ok_or_else(|| WatError::malformed("unexpected token"))?,
+                )?;
+                elem_type.encode(out);
+            }
+            _ => {}
+        }
+        uleb(
+            out,
+            u32::try_from(exprs.len()).map_err(|_| WatError::invalid("too many elements"))?,
+        );
+        for expr in exprs {
+            self.encode_const_expr(out, &expr)?;
+        }
+        Ok(())
+    }
+
+    fn encode_data(&self, out: &mut Vec<u8>, items: &[Sexp]) -> Result<(), WatError> {
+        let mut at = 1;
+        let _ = read_id(items, &mut at)?;
+        if atom(items, at) == Some("declare") {
+            return Err(WatError::malformed("unexpected token"));
+        }
+        let mut mode = 1u8;
+        let mut memory = 0u32;
+        let mut offset = None;
+        if let Some(Sexp::List(expr)) = items.get(at) {
+            if head(expr) == Some("memory") {
+                if expr.len() != 2 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                memory = Idx::parse(&expr[1])?.resolve(&self.memory_names, "memory")?;
+                at += 1;
+                if let Some(Sexp::List(off)) = items.get(at) {
+                    if head(off) == Some("offset") {
+                        offset = Some(off[1..].to_vec());
+                        at += 1;
+                    }
+                }
+                mode = 2;
+            } else if head(expr) == Some("offset") {
+                offset = Some(expr[1..].to_vec());
+                at += 1;
+                mode = 0;
+            } else {
+                offset = Some(vec![Sexp::List(expr.clone())]);
+                at += 1;
+                mode = 0;
+            }
+        } else if matches!(items.get(at), Some(Sexp::Atom(_))) {
+            memory = Idx::parse(&items[at])?.resolve(&self.memory_names, "memory")?;
+            at += 1;
+            if let Some(Sexp::List(off)) = items.get(at) {
+                if head(off) == Some("offset") {
+                    offset = Some(off[1..].to_vec());
+                    at += 1;
+                }
+            }
+            mode = 2;
+        }
+        let bytes_at = at;
+        let mut bytes = Vec::new();
+        for node in &items[bytes_at..] {
+            bytes.extend(string_bytes(node)?);
+        }
+        out.push(mode);
+        match mode {
+            0 => self.encode_const_expr(
+                out,
+                offset
+                    .as_deref()
+                    .ok_or_else(|| WatError::malformed("unexpected token"))?,
+            )?,
+            2 => {
+                uleb(out, memory);
+                self.encode_const_expr(
+                    out,
+                    offset
+                        .as_deref()
+                        .ok_or_else(|| WatError::malformed("unexpected token"))?,
+                )?;
+            }
+            _ => {}
+        }
+        uleb(
+            out,
+            u32::try_from(bytes.len()).map_err(|_| WatError::invalid("data segment too large"))?,
+        );
+        out.extend(bytes);
+        Ok(())
+    }
+
+    fn encode_const_expr(&self, out: &mut Vec<u8>, expr: &[Sexp]) -> Result<(), WatError> {
+        let mut compiler = InstrCompiler {
+            module: self,
+            func: None,
+            out,
+            labels: Vec::new(),
+        };
+        compiler.encode_expr(expr)?;
+        compiler.out.push(0x0B);
+        Ok(())
+    }
+
+    fn encode_func_body(&self, out: &mut Vec<u8>, func: &FuncDecl) -> Result<(), WatError> {
+        let mut compiler = InstrCompiler {
+            module: self,
+            func: Some(func),
+            out,
+            labels: Vec::new(),
+        };
+        compiler.encode_seq(&func.body, true)
+    }
+}
+
+// Import metadata is represented in this small side table because entity vectors deliberately
+// hold only type/initialisation information.
+#[derive(Debug, Clone)]
+struct ImportEntry {
+    module: Vec<u8>,
+    field: Vec<u8>,
+    desc: ImportDesc,
+}
+
+#[derive(Debug, Clone)]
+enum ImportDesc {
+    Func(u32),
+    Table(TableDecl),
+    Memory(MemoryDecl),
+    Global(GlobalDecl),
+    Tag(u32),
+}
+
+// Additional synthesized state not declared in the struct literal above is attached through a
+// second implementation block below. Rust requires fields to be part of the struct, so these are
+// declared by extending the struct in the source during editing; this comment is intentionally
+// explanatory rather than executable.
+
+fn encode_subtype(out: &mut Vec<u8>, subtype: &SubType, in_rec: bool) {
+    let simple_func = subtype.final_
+        && subtype.supers.is_empty()
+        && matches!(subtype.composite, Composite::Func { .. })
+        && !in_rec;
+    if !simple_func {
+        out.push(if subtype.final_ { 0x4F } else { 0x50 });
+        uleb(out, u32::try_from(subtype.supers.len()).unwrap_or(u32::MAX));
+        for supertype in &subtype.supers {
+            uleb(out, *supertype);
+        }
+    }
+    match &subtype.composite {
+        Composite::Func { params, results } => {
+            out.push(0x60);
+            uleb(out, u32::try_from(params.len()).unwrap_or(u32::MAX));
+            for vt in params {
+                vt.encode(out);
+            }
+            uleb(out, u32::try_from(results.len()).unwrap_or(u32::MAX));
+            for vt in results {
+                vt.encode(out);
+            }
+        }
+        Composite::Struct { fields, .. } => {
+            out.push(0x5F);
+            uleb(out, u32::try_from(fields.len()).unwrap_or(u32::MAX));
+            for (mutable, vt) in fields {
+                vt.encode(out);
+                out.push(u8::from(*mutable));
+            }
+        }
+        Composite::Array { mutable, elem } => {
+            out.push(0x5E);
+            elem.encode(out);
+            out.push(u8::from(*mutable));
+        }
+    }
+}
+
+fn encode_memory_type(out: &mut Vec<u8>, memory: &MemoryDecl) {
+    let mut flags = if memory.max.is_some() { 1u8 } else { 0u8 };
+    if memory.addr == AddrType::I64 {
+        flags |= 4;
+    }
+    out.push(flags);
+    uleb64(out, memory.min);
+    if let Some(max) = memory.max {
+        uleb64(out, max);
+    }
+}
+
+fn encode_table_type(out: &mut Vec<u8>, table: &TableDecl) {
+    table.elem.encode(out);
+    let mut flags = if table.max.is_some() { 1u8 } else { 0u8 };
+    if table.addr == AddrType::I64 {
+        flags |= 4;
+    }
+    out.push(flags);
+    uleb64(out, table.min);
+    if let Some(max) = table.max {
+        uleb64(out, max);
+    }
+}
+
+fn encode_global_type(out: &mut Vec<u8>, global: &GlobalDecl) {
+    global.vt.encode(out);
+    out.push(u8::from(global.mutable));
+}
+
+fn section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    out.push(id);
+    uleb(out, u32::try_from(payload.len()).unwrap_or(u32::MAX));
+    out.extend_from_slice(payload);
+}
+
+fn uleb(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn uleb64(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn sleb(out: &mut Vec<u8>, mut value: i64) {
+    loop {
+        let byte = (value & 0x7F) as u8;
+        value >>= 7;
+        let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
+        out.push(if done { byte } else { byte | 0x80 });
+        if done {
+            break;
+        }
+    }
+}
+
+fn name(out: &mut Vec<u8>, bytes: &[u8]) {
+    uleb(out, u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+    out.extend_from_slice(bytes);
+}
+
+struct InstrCompiler<'a, 'b> {
+    module: &'a Compiler,
+    func: Option<&'a FuncDecl>,
+    out: &'b mut Vec<u8>,
+    labels: Vec<Option<String>>,
+}
+
+impl InstrCompiler<'_, '_> {
+    fn encode_expr(&mut self, expr: &[Sexp]) -> Result<(), WatError> {
+        self.encode_seq(expr, false)
+    }
+
+    fn encode_seq(&mut self, seq: &[Sexp], top: bool) -> Result<(), WatError> {
+        let mut at = 0;
+        while at < seq.len() {
+            self.encode_one(seq, &mut at)?;
+        }
+        let _ = top;
+        Ok(())
+    }
+
+    fn encode_one(&mut self, seq: &[Sexp], at: &mut usize) -> Result<(), WatError> {
+        match seq.get(*at) {
+            Some(Sexp::Atom(name)) if name == "block" || name == "loop" || name == "if" => {
+                let is_if = name == "if";
+                let opcode = match name.as_str() {
+                    "block" => 0x02,
+                    "loop" => 0x03,
+                    _ => 0x04,
+                };
+                *at += 1;
+                let label = read_id(seq, at)?;
+                let (block_type, consumed) = self.parse_block_type(&seq[*at..])?;
+                *at += consumed;
+                self.out.push(opcode);
+                self.encode_block_type(block_type);
+                self.labels.push(label.clone());
+                let saw_else = self.encode_structured_body(seq, at, is_if, label.as_deref())?;
+                if saw_else {
+                    self.out.push(0x05);
+                    let trailing_else =
+                        self.encode_structured_body(seq, at, false, label.as_deref())?;
+                    if trailing_else {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                }
+                self.out.push(0x0B);
+                let _ = self.labels.pop();
+                Ok(())
+            }
+            Some(Sexp::Atom(name)) if name == "else" || name == "end" => {
+                Err(WatError::malformed("unexpected token"))
+            }
+            Some(Sexp::Atom(name))
+                if matches!(name.as_str(), "call_indirect" | "return_call_indirect") =>
+            {
+                let opname = name.clone();
+                let mut end = *at + 1;
+                if matches!(seq.get(end), Some(Sexp::Atom(atom)) if atom != "end" && atom != "else")
+                {
+                    end += 1;
+                }
+                while let Some(Sexp::List(part)) = seq.get(end) {
+                    if !matches!(head(part), Some("type") | Some("param") | Some("result")) {
+                        break;
+                    }
+                    end += 1;
+                }
+                self.encode_plain(&opname, &seq[*at + 1..end], false)?;
+                *at = end;
+                Ok(())
+            }
+            Some(Sexp::Atom(name)) => {
+                let immediate_count = flat_immediate_count(name, seq, *at + 1);
+                let end = (*at + 1 + immediate_count).min(seq.len());
+                self.encode_plain(name, &seq[*at + 1..end], false)?;
+                *at = end;
+                Ok(())
+            }
+            Some(Sexp::List(items)) => {
+                *at += 1;
+                self.encode_folded(items)
+            }
+            Some(Sexp::String(_)) | None => Err(WatError::malformed("unexpected token")),
+        }
+    }
+
+    /// Encode a linear structured-instruction body through its delimiter. The delimiter atom is
+    /// consumed here; the binary `end` opcode is emitted by the caller after optional else handling.
+    fn encode_structured_body(
+        &mut self,
+        seq: &[Sexp],
+        at: &mut usize,
+        allow_else: bool,
+        block_label: Option<&str>,
+    ) -> Result<bool, WatError> {
+        loop {
+            match seq.get(*at) {
+                Some(Sexp::Atom(atom)) if atom == "end" => {
+                    *at += 1;
+                    if let Some(end_label) = read_id(seq, at)? {
+                        if Some(end_label.as_str()) != block_label {
+                            return Err(WatError::malformed("mismatching label"));
+                        }
+                    }
+                    return Ok(false);
+                }
+                Some(Sexp::Atom(atom)) if atom == "else" && allow_else => {
+                    *at += 1;
+                    if let Some(else_label) = read_id(seq, at)? {
+                        if Some(else_label.as_str()) != block_label {
+                            return Err(WatError::malformed("mismatching label"));
+                        }
+                    }
+                    return Ok(true);
+                }
+                Some(Sexp::Atom(atom)) if atom == "else" => {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                Some(_) => self.encode_one(seq, at)?,
+                None => return Err(WatError::malformed("unexpected end")),
+            }
+        }
+    }
+
+    fn encode_folded(&mut self, items: &[Sexp]) -> Result<(), WatError> {
+        let Some(name) = head(items) else {
+            return Err(WatError::malformed("unexpected token"));
+        };
+        match name {
+            "block" | "loop" => {
+                let mut at = 1;
+                let label = read_id(items, &mut at)?;
+                let (bt, consumed) = self.parse_block_type(&items[at..])?;
+                at += consumed;
+                self.out.push(if name == "block" { 0x02 } else { 0x03 });
+                self.encode_block_type(bt);
+                self.labels.push(label);
+                self.encode_seq(&items[at..], false)?;
+                self.out.push(0x0B);
+                let _ = self.labels.pop();
+            }
+            "if" => {
+                let mut at = 1;
+                let label = read_id(items, &mut at)?;
+                let (bt, consumed) = self.parse_block_type(&items[at..])?;
+                at += consumed;
+                let mut condition = Vec::new();
+                let mut then_part = Vec::new();
+                let mut else_part = Vec::new();
+                let mut saw_then = false;
+                for node in &items[at..] {
+                    if let Sexp::List(part) = node {
+                        if head(part) == Some("then") {
+                            saw_then = true;
+                            then_part.extend_from_slice(&part[1..]);
+                            continue;
+                        }
+                        if head(part) == Some("else") {
+                            else_part.extend_from_slice(&part[1..]);
+                            continue;
+                        }
+                    }
+                    if !saw_then && else_part.is_empty() {
+                        condition.push(node.clone());
+                    } else if !else_part.is_empty() {
+                        else_part.push(node.clone());
+                    } else {
+                        then_part.push(node.clone());
+                    }
+                }
+                // Folded if places its condition operands before the opcode.
+                self.encode_seq(&condition, false)?;
+                self.out.push(0x04);
+                self.encode_block_type(bt);
+                self.labels.push(label);
+                if then_part.is_empty() && saw_then {
+                    self.encode_seq(&[], false)?;
+                } else {
+                    self.encode_seq(&then_part, false)?;
+                }
+                if !else_part.is_empty() {
+                    self.out.push(0x05);
+                    self.encode_seq(&else_part, false)?;
+                }
+                self.out.push(0x0B);
+                let _ = self.labels.pop();
+            }
+            "then" | "else" => return Err(WatError::malformed("unexpected token")),
+            _ => {
+                // Folded plain instruction: operands are nested suffixes and precede the opcode.
+                let mut immediates = Vec::new();
+                let mut operands = Vec::new();
+                for node in &items[1..] {
+                    match node {
+                        Sexp::Atom(_) | Sexp::String(_) => immediates.push(node.clone()),
+                        Sexp::List(part)
+                            if (matches!(name, "call_indirect" | "return_call_indirect")
+                                && matches!(
+                                    head(part),
+                                    Some("type") | Some("param") | Some("result")
+                                ))
+                                || (name == "select" && head(part) == Some("result")) =>
+                        {
+                            immediates.push(node.clone());
+                        }
+                        Sexp::List(part) => operands.push(Sexp::List(part.clone())),
+                    }
+                }
+                // For instructions with numeric immediates, atoms are immediates. Otherwise atoms
+                // such as alignment annotations are parsed by the opcode-specific encoder.
+                self.encode_seq(&operands, false)?;
+                self.encode_plain(name, &immediates, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_block_type(&self, items: &[Sexp]) -> Result<(BlockType, usize), WatError> {
+        let mut params = Vec::new();
+        let mut results = Vec::new();
+        let mut consumed = 0;
+        let mut explicit_type = None;
+        if let Some(Sexp::List(type_part)) = items.first() {
+            if head(type_part) == Some("type") {
+                if type_part.len() != 2 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                let mut at = 1;
+                explicit_type = Some(parse_type_use_index(
+                    type_part,
+                    &mut at,
+                    &self.module.type_names,
+                )?);
+                consumed = 1;
+            }
+        }
+        for node in &items[consumed..] {
+            let Sexp::List(part) = node else { break };
+            match head(part) {
+                Some("param") => append_params(part, &self.module.type_names, &mut params, None)?,
+                Some("result") => {
+                    for value in &part[1..] {
+                        results.push(parse_valtype_node(value, &self.module.type_names)?);
+                    }
+                }
+                _ => break,
+            }
+            consumed += 1;
+        }
+        if let Some(index) = explicit_type {
+            if !params.is_empty() || !results.is_empty() {
+                if let Some(Composite::Func {
+                    params: want_params,
+                    results: want_results,
+                }) = self.module.composite(index)
+                {
+                    if want_params != params || want_results != results {
+                        return Err(WatError::malformed("inline function type"));
+                    }
+                }
+            }
+            return Ok((BlockType::Type(index), consumed));
+        }
+        if params.is_empty() && results.is_empty() {
+            return Ok((BlockType::Empty, consumed));
+        }
+        if params.is_empty() && results.len() == 1 {
+            return Ok((BlockType::Value(results[0]), consumed));
+        }
+        let sig = (params, results);
+        for index in 0..self.module.explicit_type_count {
+            if let Some(Composite::Func {
+                params: p,
+                results: r,
+            }) = self.module.composite(index)
+            {
+                if p == sig.0 && r == sig.1 {
+                    return Ok((BlockType::Type(index), consumed));
+                }
+            }
+        }
+        for (index, (p, r)) in self.module.implicit_func_types.iter().enumerate() {
+            if *p == sig.0 && *r == sig.1 {
+                return Ok((
+                    BlockType::Type(
+                        self.module.explicit_type_count
+                            + u32::try_from(index)
+                                .map_err(|_| WatError::invalid("too many types"))?,
+                    ),
+                    consumed,
+                ));
+            }
+        }
+        Err(WatError::unsupported(
+            "multi-value block types",
+            "multi-value block type requires a type declaration",
+        ))
+    }
+
+    fn encode_block_type(&mut self, bt: BlockType) {
+        match bt {
+            BlockType::Empty => self.out.push(0x40),
+            BlockType::Value(vt) => vt.encode(self.out),
+            BlockType::Type(index) => sleb(self.out, i64::from(index)),
+        }
+    }
+
+    fn resolve_local(&self, node: &Sexp) -> Result<u32, WatError> {
+        let idx = Idx::parse(node)?;
+        match (&idx, self.func) {
+            (Idx::Name(name), Some(func)) => func
+                .local_names
+                .get(name)
+                .copied()
+                .ok_or_else(|| WatError::invalid("unknown local")),
+            (Idx::Name(_), None) => Err(WatError::invalid("unknown local")),
+            (Idx::Num(index), _) => Ok(*index),
+        }
+    }
+
+    fn encode_plain(&mut self, name: &str, args: &[Sexp], folded: bool) -> Result<(), WatError> {
+        let _ = folded;
+        macro_rules! op {
+            ($byte:expr) => {{
+                self.out.push($byte);
+                return Ok(());
+            }};
+        }
+        match name {
+            "unreachable" => op!(0x00),
+            "nop" => op!(0x01),
+            "else" => op!(0x05),
+            "end" => op!(0x0B),
+            "return" => op!(0x0F),
+            "drop" => op!(0x1A),
+            "select" => {
+                if args.is_empty() {
+                    self.out.push(0x1B);
+                    return Ok(());
+                }
+                let mut types = Vec::new();
+                for arg in args {
+                    if let Sexp::List(part) = arg {
+                        if head(part) == Some("result") {
+                            for value in &part[1..] {
+                                types.push(parse_valtype_node(value, &self.module.type_names)?);
+                            }
+                        }
+                    }
+                }
+                if types.len() != 1 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                self.out.push(0x1C);
+                uleb(self.out, 1);
+                types[0].encode(self.out);
+                return Ok(());
+            }
+            "memory.size" => {
+                self.out.push(0x3F);
+                self.memarg_index(args)?;
+                return Ok(());
+            }
+            "memory.grow" => {
+                self.out.push(0x40);
+                self.memarg_index(args)?;
+                return Ok(());
+            }
+            "ref.is_null" => op!(0xD1),
+            "ref.as_non_null" => op!(0xD4),
+            "throw_ref" => op!(0x0A),
+            _ => {}
+        }
+
+        if let Some(opcode) = plain_opcode(name) {
+            self.out.push(opcode);
+            return Ok(());
+        }
+        if let Some((opcode, memkind)) = memory_opcode(name) {
+            self.out.push(opcode);
+            self.encode_memory_immediate(args, memkind)?;
+            return Ok(());
+        }
+        match name {
+            "br" | "br_if" => {
+                self.out.push(if name == "br" { 0x0C } else { 0x0D });
+                uleb(self.out, self.resolve_label(args.first())?);
+                Ok(())
+            }
+            "br_table" => {
+                self.out.push(0x0E);
+                let mut labels = Vec::new();
+                for arg in args {
+                    labels.push(self.resolve_label(Some(arg))?);
+                }
+                let default = labels
+                    .pop()
+                    .ok_or_else(|| WatError::malformed("unexpected token"))?;
+                uleb(
+                    self.out,
+                    u32::try_from(labels.len())
+                        .map_err(|_| WatError::invalid("too many labels"))?,
+                );
+                for label in labels {
+                    uleb(self.out, label);
+                }
+                uleb(self.out, default);
+                Ok(())
+            }
+            "call" => {
+                self.out.push(0x10);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.func_names, "function")?,
+                );
+                Ok(())
+            }
+            "call_indirect" => {
+                self.out.push(0x11);
+                let (type_index, table_index) = self.parse_indirect_typeuse(args)?;
+                uleb(self.out, type_index);
+                uleb(self.out, table_index);
+                Ok(())
+            }
+
+            "return_call" => {
+                self.out.push(0x12);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.func_names, "function")?,
+                );
+                Ok(())
+            }
+            "return_call_indirect" => {
+                self.out.push(0x13);
+                let (type_index, table_index) = self.parse_indirect_typeuse(args)?;
+                uleb(self.out, type_index);
+                uleb(self.out, table_index);
+                Ok(())
+            }
+
+            "call_ref" | "return_call_ref" => {
+                self.out.push(if name == "call_ref" { 0x14 } else { 0x15 });
+                let type_index = args.first().map_or(Ok(0), |node| {
+                    Idx::parse(node)?.resolve(&self.module.type_names, "type")
+                })?;
+                uleb(self.out, type_index);
+                Ok(())
+            }
+            "throw" => {
+                self.out.push(0x08);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.tag_names, "tag")?,
+                );
+                Ok(())
+            }
+            "try_table" => {
+                return Err(WatError::unsupported(
+                    "exception try_table",
+                    "try_table text compilation is not yet implemented",
+                ));
+            }
+            "local.get" | "local.set" | "local.tee" => {
+                self.out.push(match name {
+                    "local.get" => 0x20,
+                    "local.set" => 0x21,
+                    _ => 0x22,
+                });
+                uleb(
+                    self.out,
+                    self.resolve_local(
+                        args.first()
+                            .ok_or_else(|| WatError::malformed("unexpected token"))?,
+                    )?,
+                );
+                Ok(())
+            }
+            "global.get" | "global.set" => {
+                self.out
+                    .push(if name == "global.get" { 0x23 } else { 0x24 });
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.global_names, "global")?,
+                );
+                Ok(())
+            }
+            "table.get" | "table.set" => {
+                self.out.push(if name == "table.get" { 0x25 } else { 0x26 });
+                uleb(
+                    self.out,
+                    match args.first() {
+                        Some(node) => {
+                            Idx::parse(node)?.resolve(&self.module.table_names, "table")?
+                        }
+                        None => 0,
+                    },
+                );
+                Ok(())
+            }
+            "i32.const" => {
+                self.out.push(0x41);
+                sleb(self.out, i64::from(parse_i32_arg(args)?));
+                Ok(())
+            }
+            "i64.const" => {
+                self.out.push(0x42);
+                sleb(self.out, parse_i64_arg(args)?);
+                Ok(())
+            }
+            "f32.const" => {
+                self.out.push(0x43);
+                self.out.extend(parse_f32_arg(args)?.to_le_bytes());
+                Ok(())
+            }
+            "f64.const" => {
+                self.out.push(0x44);
+                self.out.extend(parse_f64_arg(args)?.to_le_bytes());
+                Ok(())
+            }
+            "v128.const" => {
+                return Err(WatError::unsupported(
+                    "simd",
+                    "v128 execution is not implemented by ae-wasm",
+                ));
+            }
+            "ref.null" => {
+                self.out.push(0xD0);
+                let ht = if let Some(arg) = args.first() {
+                    let mut at = 0;
+                    parse_heap_type(std::slice::from_ref(arg), &mut at, &self.module.type_names)?
+                } else {
+                    Ht::Abs(-0x10)
+                };
+                match ht {
+                    Ht::Abs(code) => sleb(self.out, i64::from(code)),
+                    Ht::Type(index) => sleb(self.out, i64::from(index)),
+                }
+                Ok(())
+            }
+            "ref.func" => {
+                self.out.push(0xD2);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.func_names, "function")?,
+                );
+                Ok(())
+            }
+            "br_on_null" | "br_on_non_null" => {
+                self.out
+                    .push(if name == "br_on_null" { 0xD5 } else { 0xD6 });
+                uleb(self.out, self.resolve_label(args.first())?);
+                Ok(())
+            }
+            "i32.trunc_sat_f32_s"
+            | "i32.trunc_sat_f32_u"
+            | "i32.trunc_sat_f64_s"
+            | "i32.trunc_sat_f64_u"
+            | "i64.trunc_sat_f32_s"
+            | "i64.trunc_sat_f32_u"
+            | "i64.trunc_sat_f64_s"
+            | "i64.trunc_sat_f64_u" => {
+                self.out.push(0xFC);
+                self.out.push(match name {
+                    "i32.trunc_sat_f32_s" => 0,
+                    "i32.trunc_sat_f32_u" => 1,
+                    "i32.trunc_sat_f64_s" => 2,
+                    "i32.trunc_sat_f64_u" => 3,
+                    "i64.trunc_sat_f32_s" => 4,
+                    "i64.trunc_sat_f32_u" => 5,
+                    "i64.trunc_sat_f64_s" => 6,
+                    _ => 7,
+                });
+                Ok(())
+            }
+            "memory.init" => {
+                self.out.push(0xFC);
+                uleb(self.out, 8);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.data_names, "data segment")?,
+                );
+                self.memarg_index(&args[1..])?;
+                Ok(())
+            }
+            "data.drop" => {
+                self.out.push(0xFC);
+                uleb(self.out, 9);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.data_names, "data segment")?,
+                );
+                Ok(())
+            }
+            "memory.copy" => {
+                self.out.push(0xFC);
+                uleb(self.out, 10);
+                self.memarg_index(args)?;
+                self.memarg_index(&args[1..])?;
+                Ok(())
+            }
+            "memory.fill" => {
+                self.out.push(0xFC);
+                uleb(self.out, 11);
+                self.memarg_index(args)?;
+                Ok(())
+            }
+            "table.init" => {
+                self.out.push(0xFC);
+                uleb(self.out, 12);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.elem_names, "element segment")?,
+                );
+                uleb(
+                    self.out,
+                    self.resolve_index(args.get(1), &self.module.table_names, "table")?,
+                );
+                Ok(())
+            }
+            "elem.drop" => {
+                self.out.push(0xFC);
+                uleb(self.out, 13);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.elem_names, "element segment")?,
+                );
+                Ok(())
+            }
+            "table.copy" => {
+                self.out.push(0xFC);
+                uleb(self.out, 14);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.table_names, "table")?,
+                );
+                uleb(
+                    self.out,
+                    self.resolve_index(args.get(1), &self.module.table_names, "table")?,
+                );
+                Ok(())
+            }
+            "table.grow" => {
+                self.out.push(0xFC);
+                uleb(self.out, 15);
+                uleb(
+                    self.out,
+                    match args.first() {
+                        Some(node) => {
+                            Idx::parse(node)?.resolve(&self.module.table_names, "table")?
+                        }
+                        None => 0,
+                    },
+                );
+                Ok(())
+            }
+            "table.size" => {
+                self.out.push(0xFC);
+                uleb(self.out, 16);
+                uleb(
+                    self.out,
+                    match args.first() {
+                        Some(node) => {
+                            Idx::parse(node)?.resolve(&self.module.table_names, "table")?
+                        }
+                        None => 0,
+                    },
+                );
+                Ok(())
+            }
+            "table.fill" => {
+                self.out.push(0xFC);
+                uleb(self.out, 17);
+                uleb(
+                    self.out,
+                    match args.first() {
+                        Some(node) => {
+                            Idx::parse(node)?.resolve(&self.module.table_names, "table")?
+                        }
+                        None => 0,
+                    },
+                );
+                Ok(())
+            }
+            _ if name.starts_with("v128")
+                || name.contains("x4")
+                || name.contains("x2")
+                || name.contains("x16")
+                || name.starts_with("i8x16")
+                || name.starts_with("i16x8")
+                || name.starts_with("i32x4")
+                || name.starts_with("i64x2")
+                || name.starts_with("f32x4")
+                || name.starts_with("f64x2") =>
+            {
+                Err(WatError::unsupported(
+                    "simd",
+                    "SIMD execution is not implemented by ae-wasm",
+                ))
+            }
+            _ if name.starts_with("struct.")
+                || name.starts_with("array.")
+                || name.starts_with("ref.cast")
+                || name.starts_with("ref.test")
+                || name.starts_with("br_on_cast")
+                || name.starts_with("ref.i31")
+                || name.starts_with("i31.") =>
+            {
+                Err(WatError::unsupported(
+                    "gc",
+                    "GC reference-value execution is not implemented by ae-wasm",
+                ))
+            }
+            "current_memory" | "grow_memory" | "get_local" | "set_local" | "tee_local"
+            | "get_global" | "set_global" => {
+                Err(WatError::malformed(format!("unknown operator {name}")))
+            }
+            _ => Err(WatError::malformed(format!("unexpected token `{name}`"))),
+        }
+    }
+
+    fn parse_indirect_typeuse(&self, args: &[Sexp]) -> Result<(u32, u32), WatError> {
+        let mut explicit_type = None;
+        let mut table_index = 0u32;
+        let mut params = Vec::new();
+        let mut results = Vec::new();
+        for arg in args {
+            match arg {
+                Sexp::List(part) if head(part) == Some("type") => {
+                    if part.len() != 2 {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    let mut at = 1;
+                    explicit_type = Some(parse_type_use_index(
+                        part,
+                        &mut at,
+                        &self.module.type_names,
+                    )?);
+                }
+                Sexp::List(part) if head(part) == Some("param") => {
+                    append_params(part, &self.module.type_names, &mut params, None)?;
+                }
+                Sexp::List(part) if head(part) == Some("result") => {
+                    for value in &part[1..] {
+                        results.push(parse_valtype_node(value, &self.module.type_names)?);
+                    }
+                }
+                Sexp::Atom(_) => {
+                    table_index = Idx::parse(arg)?.resolve(&self.module.table_names, "table")?;
+                }
+                _ => return Err(WatError::malformed("unexpected token")),
+            }
+        }
+        let type_index = if let Some(index) = explicit_type {
+            if !params.is_empty() || !results.is_empty() {
+                if let Some(Composite::Func {
+                    params: want_params,
+                    results: want_results,
+                }) = self.module.composite(index)
+                {
+                    if want_params != params || want_results != results {
+                        return Err(WatError::malformed("inline function type"));
+                    }
+                }
+            }
+            index
+        } else {
+            self.module
+                .lookup_func_type(&params, &results)
+                .ok_or_else(|| WatError::invalid("unknown type"))?
+        };
+        Ok((type_index, table_index))
+    }
+
+    fn resolve_label(&self, node: Option<&Sexp>) -> Result<u32, WatError> {
+        let node = node.ok_or_else(|| WatError::malformed("unexpected token"))?;
+        match Idx::parse(node)? {
+            Idx::Num(index) => Ok(index),
+            Idx::Name(name) => self
+                .labels
+                .iter()
+                .rev()
+                .position(|label| label.as_ref() == Some(&name))
+                .and_then(|depth| u32::try_from(depth).ok())
+                .ok_or_else(|| WatError::invalid("unknown label")),
+        }
+    }
+
+    fn resolve_index(
+        &self,
+        node: Option<&Sexp>,
+        names: &BTreeMap<String, u32>,
+        what: &str,
+    ) -> Result<u32, WatError> {
+        let node = node.ok_or_else(|| WatError::malformed("unexpected token"))?;
+        Idx::parse(node)?.resolve(names, what)
+    }
+
+    fn memarg_index(&mut self, args: &[Sexp]) -> Result<(), WatError> {
+        if let Some(first) = args.first() {
+            uleb(
+                self.out,
+                Idx::parse(first)?.resolve(&self.module.memory_names, "memory")?,
+            );
+        } else {
+            self.out.push(0);
+        }
+        Ok(())
+    }
+
+    fn encode_memory_immediate(&mut self, args: &[Sexp], kind: u64) -> Result<(), WatError> {
+        let mut align = natural_align(kind);
+        let mut offset = 0u64;
+        let mut memidx = 0u32;
+        let mut positional = Vec::new();
+        for arg in args {
+            match arg {
+                Sexp::Atom(text) if text.starts_with("align=") => {
+                    align = parse_u64_text(text.trim_start_matches("align="))?;
+                    if align == 0 || !align.is_power_of_two() {
+                        return Err(WatError::malformed("alignment"));
+                    }
+                }
+                Sexp::Atom(text) if text.starts_with("offset=") => {
+                    offset = parse_u64_text(text.trim_start_matches("offset="))?;
+                }
+                Sexp::Atom(_) | Sexp::List(_) | Sexp::String(_) => positional.push(arg.clone()),
+            }
+        }
+        if let Some(first) = positional.first() {
+            memidx = Idx::parse(first)?.resolve(&self.module.memory_names, "memory")?;
+        }
+        if memidx != 0 {
+            if offset >= 1 << 32 {
+                return Err(WatError::malformed("malformed memop flags"));
+            }
+            self.out.push(0x40);
+            uleb(self.out, memidx);
+        }
+        let align_log2 = u32::try_from(align.trailing_zeros()).map_err(|_| malformed_integer())?;
+        if offset >= 1 << 32 && memidx == 0 {
+            return Err(WatError::malformed("malformed memop flags"));
+        }
+        uleb(self.out, align_log2);
+        uleb(
+            self.out,
+            u32::try_from(offset).map_err(|_| WatError::malformed("malformed memop flags"))?,
+        );
+        Ok(())
+    }
+}
+
+fn flat_immediate_count(name: &str, seq: &[Sexp], start: usize) -> usize {
+    let one = matches!(
+        name,
+        "i32.const"
+            | "i64.const"
+            | "f32.const"
+            | "f64.const"
+            | "br"
+            | "br_if"
+            | "call"
+            | "return_call"
+            | "call_ref"
+            | "return_call_ref"
+            | "throw"
+            | "local.get"
+            | "local.set"
+            | "local.tee"
+            | "global.get"
+            | "global.set"
+            | "table.get"
+            | "table.set"
+            | "ref.null"
+            | "ref.func"
+            | "br_on_null"
+            | "br_on_non_null"
+            | "data.drop"
+            | "elem.drop"
+            | "table.grow"
+            | "table.size"
+            | "table.fill"
+    );
+    if one {
+        return usize::from(matches!(
+            seq.get(start),
+            Some(Sexp::Atom(_) | Sexp::String(_) | Sexp::List(_))
+        ));
+    }
+    if name == "br_table" {
+        let mut count = 0;
+        while matches!(seq.get(start + count), Some(Sexp::Atom(atom)) if atom.starts_with('$') || atom.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            count += 1;
+        }
+        return count;
+    }
+    if memory_opcode(name).is_some() {
+        let mut count = 0;
+        while matches!(seq.get(start + count), Some(Sexp::Atom(atom)) if atom.starts_with("align=") || atom.starts_with("offset=") || atom.starts_with('$') || atom.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            count += 1;
+        }
+        return count;
+    }
+    if matches!(
+        name,
+        "memory.init" | "memory.copy" | "table.init" | "table.copy"
+    ) {
+        let mut count = 0;
+        while count < 2
+            && matches!(seq.get(start + count), Some(Sexp::Atom(atom)) if atom.starts_with('$') || atom.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            count += 1;
+        }
+        return count;
+    }
+    0
+}
+
+#[derive(Clone, Copy)]
+enum BlockType {
+    Empty,
+    Value(Vt),
+    Type(u32),
+}
+
+fn integer_literal_bits(text: &str, bits: u32) -> Result<u64, WatError> {
+    let (negative, magnitude) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, text)
+    };
+    if magnitude.is_empty() {
+        return Err(malformed_integer());
+    }
+    let magnitude = parse_u64_text(magnitude)?;
+    let value_bits = if negative {
+        let limit = 1u128 << (bits - 1);
+        if u128::from(magnitude) > limit {
+            return Err(malformed_integer());
+        }
+        magnitude.wrapping_neg()
+    } else {
+        let limit = if bits == 64 {
+            u128::from(u64::MAX)
+        } else {
+            (1u128 << bits) - 1
+        };
+        if u128::from(magnitude) > limit {
+            return Err(malformed_integer());
+        }
+        magnitude
+    };
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    Ok(value_bits & mask)
+}
+
+fn parse_i32_arg(args: &[Sexp]) -> Result<i32, WatError> {
+    let Some(Sexp::Atom(text)) = args.first() else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    let bits = integer_literal_bits(text, 32)?;
+    Ok(i32::from_ne_bytes(
+        u32::try_from(bits).unwrap_or(u32::MAX).to_ne_bytes(),
+    ))
+}
+
+fn parse_i64_arg(args: &[Sexp]) -> Result<i64, WatError> {
+    let Some(Sexp::Atom(text)) = args.first() else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    Ok(i64::from_ne_bytes(
+        integer_literal_bits(text, 64)?.to_ne_bytes(),
+    ))
+}
+
+fn parse_f32_arg(args: &[Sexp]) -> Result<u32, WatError> {
+    let Some(Sexp::Atom(text)) = args.first() else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    if text.contains("nan:canonical") || text.contains("nan:arithmetic") {
+        return Err(WatError::malformed("unexpected token"));
+    }
+    parse_float_bits(text, true)
+        .map(|bits| u32::try_from(bits).unwrap_or(u32::MAX))
+        .map_err(|err| WatError::malformed(err.message))
+}
+
+fn parse_f64_arg(args: &[Sexp]) -> Result<u64, WatError> {
+    let Some(Sexp::Atom(text)) = args.first() else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    if text.contains("nan:canonical") || text.contains("nan:arithmetic") {
+        return Err(WatError::malformed("unexpected token"));
+    }
+    parse_float_bits(text, false).map_err(|err| WatError::malformed(err.message))
+}
+
+fn natural_align(width: u64) -> u64 {
+    width
+}
+
+fn memory_opcode(name: &str) -> Option<(u8, u64)> {
+    Some(match name {
+        "i32.load" => (0x28, 4),
+        "i64.load" => (0x29, 8),
+        "f32.load" => (0x2A, 4),
+        "f64.load" => (0x2B, 8),
+        "i32.load8_s" => (0x2C, 1),
+        "i32.load8_u" => (0x2D, 1),
+        "i32.load16_s" => (0x2E, 2),
+        "i32.load16_u" => (0x2F, 2),
+        "i64.load8_s" => (0x30, 1),
+        "i64.load8_u" => (0x31, 1),
+        "i64.load16_s" => (0x32, 2),
+        "i64.load16_u" => (0x33, 2),
+        "i64.load32_s" => (0x34, 4),
+        "i64.load32_u" => (0x35, 4),
+        "i32.store" => (0x36, 4),
+        "i64.store" => (0x37, 8),
+        "f32.store" => (0x38, 4),
+        "f64.store" => (0x39, 8),
+        "i32.store8" => (0x3A, 1),
+        "i32.store16" => (0x3B, 2),
+        "i64.store8" => (0x3C, 1),
+        "i64.store16" => (0x3D, 2),
+        "i64.store32" => (0x3E, 4),
+        _ => return None,
+    })
+}
+
+fn plain_opcode(name: &str) -> Option<u8> {
+    Some(match name {
+        "i32.eqz" => 0x45,
+        "i32.eq" => 0x46,
+        "i32.ne" => 0x47,
+        "i32.lt_s" => 0x48,
+        "i32.lt_u" => 0x49,
+        "i32.gt_s" => 0x4A,
+        "i32.gt_u" => 0x4B,
+        "i32.le_s" => 0x4C,
+        "i32.le_u" => 0x4D,
+        "i32.ge_s" => 0x4E,
+        "i32.ge_u" => 0x4F,
+        "i64.eqz" => 0x50,
+        "i64.eq" => 0x51,
+        "i64.ne" => 0x52,
+        "i64.lt_s" => 0x53,
+        "i64.lt_u" => 0x54,
+        "i64.gt_s" => 0x55,
+        "i64.gt_u" => 0x56,
+        "i64.le_s" => 0x57,
+        "i64.le_u" => 0x58,
+        "i64.ge_s" => 0x59,
+        "i64.ge_u" => 0x5A,
+        "f32.eq" => 0x5B,
+        "f32.ne" => 0x5C,
+        "f32.lt" => 0x5D,
+        "f32.gt" => 0x5E,
+        "f32.le" => 0x5F,
+        "f32.ge" => 0x60,
+        "f64.eq" => 0x61,
+        "f64.ne" => 0x62,
+        "f64.lt" => 0x63,
+        "f64.gt" => 0x64,
+        "f64.le" => 0x65,
+        "f64.ge" => 0x66,
+        "i32.clz" => 0x67,
+        "i32.ctz" => 0x68,
+        "i32.popcnt" => 0x69,
+        "i32.add" => 0x6A,
+        "i32.sub" => 0x6B,
+        "i32.mul" => 0x6C,
+        "i32.div_s" => 0x6D,
+        "i32.div_u" => 0x6E,
+        "i32.rem_s" => 0x6F,
+        "i32.rem_u" => 0x70,
+        "i32.and" => 0x71,
+        "i32.or" => 0x72,
+        "i32.xor" => 0x73,
+        "i32.shl" => 0x74,
+        "i32.shr_s" => 0x75,
+        "i32.shr_u" => 0x76,
+        "i32.rotl" => 0x77,
+        "i32.rotr" => 0x78,
+        "i64.clz" => 0x79,
+        "i64.ctz" => 0x7A,
+        "i64.popcnt" => 0x7B,
+        "i64.add" => 0x7C,
+        "i64.sub" => 0x7D,
+        "i64.mul" => 0x7E,
+        "i64.div_s" => 0x7F,
+        "i64.div_u" => 0x80,
+        "i64.rem_s" => 0x81,
+        "i64.rem_u" => 0x82,
+        "i64.and" => 0x83,
+        "i64.or" => 0x84,
+        "i64.xor" => 0x85,
+        "i64.shl" => 0x86,
+        "i64.shr_s" => 0x87,
+        "i64.shr_u" => 0x88,
+        "i64.rotl" => 0x89,
+        "i64.rotr" => 0x8A,
+        "f32.abs" => 0x8B,
+        "f32.neg" => 0x8C,
+        "f32.ceil" => 0x8D,
+        "f32.floor" => 0x8E,
+        "f32.trunc" => 0x8F,
+        "f32.nearest" => 0x90,
+        "f32.sqrt" => 0x91,
+        "f32.add" => 0x92,
+        "f32.sub" => 0x93,
+        "f32.mul" => 0x94,
+        "f32.div" => 0x95,
+        "f32.min" => 0x96,
+        "f32.max" => 0x97,
+        "f32.copysign" => 0x98,
+        "f64.abs" => 0x99,
+        "f64.neg" => 0x9A,
+        "f64.ceil" => 0x9B,
+        "f64.floor" => 0x9C,
+        "f64.trunc" => 0x9D,
+        "f64.nearest" => 0x9E,
+        "f64.sqrt" => 0x9F,
+        "f64.add" => 0xA0,
+        "f64.sub" => 0xA1,
+        "f64.mul" => 0xA2,
+        "f64.div" => 0xA3,
+        "f64.min" => 0xA4,
+        "f64.max" => 0xA5,
+        "f64.copysign" => 0xA6,
+        "i32.wrap_i64" => 0xA7,
+        "i32.trunc_f32_s" => 0xA8,
+        "i32.trunc_f32_u" => 0xA9,
+        "i32.trunc_f64_s" => 0xAA,
+        "i32.trunc_f64_u" => 0xAB,
+        "i64.extend_i32_s" => 0xAC,
+        "i64.extend_i32_u" => 0xAD,
+        "i64.trunc_f32_s" => 0xAE,
+        "i64.trunc_f32_u" => 0xAF,
+        "i64.trunc_f64_s" => 0xB0,
+        "i64.trunc_f64_u" => 0xB1,
+        "f32.convert_i32_s" => 0xB2,
+        "f32.convert_i32_u" => 0xB3,
+        "f32.convert_i64_s" => 0xB4,
+        "f32.convert_i64_u" => 0xB5,
+        "f32.demote_f64" => 0xB6,
+        "f64.convert_i32_s" => 0xB7,
+        "f64.convert_i32_u" => 0xB8,
+        "f64.convert_i64_s" => 0xB9,
+        "f64.convert_i64_u" => 0xBA,
+        "f64.promote_f32" => 0xBB,
+        "i32.reinterpret_f32" => 0xBC,
+        "i64.reinterpret_f64" => 0xBD,
+        "f32.reinterpret_i32" => 0xBE,
+        "f64.reinterpret_i64" => 0xBF,
+        "i32.extend8_s" => 0xC0,
+        "i32.extend16_s" => 0xC1,
+        "i64.extend8_s" => 0xC2,
+        "i64.extend16_s" => 0xC3,
+        "i64.extend32_s" => 0xC4,
+        _ => return None,
+    })
+}

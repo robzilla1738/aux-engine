@@ -284,14 +284,24 @@ fn trap_trunc_f32(opcode: u8, result: u8, value: f32) -> Result<(), Error> {
     let mut body = vec![0x00];
     push_f32(&mut body, value);
     body.extend([opcode, 0x0B]);
-    expect_trap(run_body(result, &body), Trap::InvalidConversionToInteger)
+    let expected = if value.is_nan() {
+        Trap::InvalidConversionToInteger
+    } else {
+        Trap::IntegerOverflow
+    };
+    expect_trap(run_body(result, &body), expected)
 }
 
 fn trap_trunc_f64(opcode: u8, result: u8, value: f64) -> Result<(), Error> {
     let mut body = vec![0x00];
     push_f64(&mut body, value);
     body.extend([opcode, 0x0B]);
-    expect_trap(run_body(result, &body), Trap::InvalidConversionToInteger)
+    let expected = if value.is_nan() {
+        Trap::InvalidConversionToInteger
+    } else {
+        Trap::IntegerOverflow
+    };
+    expect_trap(run_body(result, &body), expected)
 }
 
 fn trunc_sat_f32_i32(sub: u8, value: f32) -> Result<u32, Error> {
@@ -5273,8 +5283,8 @@ fn float_unary_min_max_and_copysign() -> Result<(), Error> {
     assert_eq!(run_f64(0x9F, &[4.0])?, 2.0f64.to_bits());
     assert!(f64::from_bits(run_f64(0x9F, &[-1.0])?).is_nan());
 
-    assert_eq!(run_f64(0xA4, &[f64::NAN, 1.0])?, 1.0f64.to_bits());
-    assert_eq!(run_f64(0xA4, &[1.0, f64::NAN])?, 1.0f64.to_bits());
+    assert!(f64::from_bits(run_f64(0xA4, &[f64::NAN, 1.0])?).is_nan());
+    assert!(f64::from_bits(run_f64(0xA4, &[1.0, f64::NAN])?).is_nan());
 
     let min_neg_pos = run_f64(0xA4, &[-0.0, 0.0])?;
     let min_pos_neg = run_f64(0xA4, &[0.0, -0.0])?;

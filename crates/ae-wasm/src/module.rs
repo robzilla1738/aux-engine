@@ -254,14 +254,14 @@ pub(crate) enum ConstOp {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Export {
+pub struct Export {
     pub name: String,
     pub kind: ExportKind,
     pub index: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExportKind {
+pub enum ExportKind {
     Func,
     Table,
     Memory,
@@ -269,14 +269,16 @@ pub(crate) enum ExportKind {
     Tag,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Import {
+#[derive(Clone, Debug)]
+pub struct Import {
+    pub module: String,
+    pub name: String,
     pub kind: ImportKind,
     pub index: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ImportKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportKind {
     Func,
     Table,
     Memory,
@@ -292,6 +294,18 @@ impl Module {
     /// not execute.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         parse_module(bytes)
+    }
+
+    /// Imported entities in binary import-section order.
+    #[must_use]
+    pub fn import_entries(&self) -> &[Import] {
+        &self.imports
+    }
+
+    /// Exported entities in binary export-section order.
+    #[must_use]
+    pub fn export_entries(&self) -> &[Export] {
+        &self.exports
     }
 
     pub(crate) fn func_type(&self, index: u32) -> Result<&FuncType, Error> {
@@ -744,8 +758,8 @@ fn require_executable_func(types: &[DefType], index: u32) -> Result<(), Error> {
 fn parse_imports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     for _ in 0..count {
-        let _module_name = reader.name()?;
-        let _name = reader.name()?;
+        let module_name = reader.name()?;
+        let import_name = reader.name()?;
         let offset = reader.abs();
         match reader.u8()? {
             0x00 => {
@@ -758,17 +772,21 @@ fn parse_imports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
                     kind: FuncKind::Import,
                 });
                 module.imports.push(Import {
+                    module: module_name.clone(),
+                    name: import_name.clone(),
                     kind: ImportKind::Func,
                     index,
                 });
             }
-            0x01 => parse_table_import(reader, module)?,
+            0x01 => parse_table_import(reader, module, &module_name, &import_name)?,
             0x02 => {
                 let ty = parse_memtype(reader)?;
                 let index = u32::try_from(module.memories.len())
                     .map_err(|_| Error::resource("memories"))?;
                 module.memories.push(Memory { ty, imported: true });
                 module.imports.push(Import {
+                    module: module_name.clone(),
+                    name: import_name.clone(),
                     kind: ImportKind::Memory,
                     index,
                 });
@@ -783,6 +801,8 @@ fn parse_imports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
                     init: GlobalInit::Import,
                 });
                 module.imports.push(Import {
+                    module: module_name.clone(),
+                    name: import_name.clone(),
                     kind: ImportKind::Global,
                     index,
                 });
@@ -797,6 +817,8 @@ fn parse_imports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
                 let index = u32::try_from(module.tags.len()).map_err(|_| Error::resource("tag"))?;
                 define_tag(module, type_index)?;
                 module.imports.push(Import {
+                    module: module_name.clone(),
+                    name: import_name.clone(),
                     kind: ImportKind::Tag,
                     index,
                 });
@@ -880,11 +902,18 @@ fn parse_table_heap(reader: &mut Reader<'_>, nullable: bool) -> Result<(ElemKind
 }
 
 /// Spec: WebAssembly 3.0 §5.5.5 (Imports). Nullable funcref and externref tables are supported.
-fn parse_table_import(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+fn parse_table_import(
+    reader: &mut Reader<'_>,
+    module: &mut Module,
+    module_name: &str,
+    import_name: &str,
+) -> Result<(), Error> {
     let table = parse_table(reader, true)?;
     let index = u32::try_from(module.tables.len()).map_err(|_| Error::resource("tables"))?;
     module.tables.push(table);
     module.imports.push(Import {
+        module: module_name.to_string(),
+        name: import_name.to_string(),
         kind: ImportKind::Table,
         index,
     });

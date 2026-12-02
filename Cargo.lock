@@ -327,6 +327,7 @@ dependencies = [
  "ae-js-vm",
  "ae-kernel",
  "ae-specgen",
+ "ae-wasm",
 ]
 
 [[package]]

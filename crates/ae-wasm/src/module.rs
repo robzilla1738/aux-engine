@@ -2781,26 +2781,34 @@ fn parse_global_init(
     scan_const_expr(reader)?;
     let offset = reader.abs();
     let opcode = reader.u8()?;
-    let init = match (opcode, ty.ty) {
-        (0x41, ValType::I32) => {
+    // The first instruction parses without constraining the global type: in a
+    // multi-instruction expression only the final result type must match.
+    let (init, instr_ty) = match opcode {
+        0x41 => {
             let value = reader.s32()?;
-            GlobalInit::I32(u32::from_ne_bytes(value.to_ne_bytes()))
+            (
+                GlobalInit::I32(u32::from_ne_bytes(value.to_ne_bytes())),
+                ValType::I32,
+            )
         }
-        (0x42, ValType::I64) => {
+        0x42 => {
             let value = reader.s64()?;
-            GlobalInit::I64(u64::from_ne_bytes(value.to_ne_bytes()))
+            (
+                GlobalInit::I64(u64::from_ne_bytes(value.to_ne_bytes())),
+                ValType::I64,
+            )
         }
-        (0x43, ValType::F32) => GlobalInit::F32(reader.f32_bits()?),
-        (0x44, ValType::F64) => GlobalInit::F64(reader.f64_bits()?),
-        (0xFD, ValType::V128) => {
+        0x43 => (GlobalInit::F32(reader.f32_bits()?), ValType::F32),
+        0x44 => (GlobalInit::F64(reader.f64_bits()?), ValType::F64),
+        0xFD => {
             if reader.u32()? != 12 {
                 return Err(Error::unsupported("constant expression"));
             }
             let bytes =
                 <[u8; 16]>::try_from(reader.take(16)?).map_err(|_| Error::broken("v128 const"))?;
-            GlobalInit::V128(bytes)
+            (GlobalInit::V128(bytes), ValType::V128)
         }
-        (0xD0, _) => {
+        0xD0 => {
             let heap = reader.s33()?;
             let heap = const_heap_type(heap)?;
             let actual = ValType::Ref(RefType {
@@ -2811,10 +2819,7 @@ fn parse_global_init(
             if !executable_type(&module.types, actual) {
                 return Err(Error::unsupported("constant expression"));
             }
-            if !val_subtype(&module.types, actual, ty.ty) {
-                return Err(Error::invalid("type mismatch"));
-            }
-            match heap {
+            let init = match heap {
                 HeapType::Abstract(AbstractHeap::Func) => GlobalInit::FuncRef(None),
                 HeapType::Abstract(AbstractHeap::Exn) => GlobalInit::ExnRef,
                 HeapType::Abstract(AbstractHeap::Extern) => GlobalInit::ExternRef,
@@ -2827,24 +2832,24 @@ fn parse_global_init(
                     GlobalInit::FuncRef(None)
                 }
                 _ => GlobalInit::NullRef(null_heap_class(&module.types, heap)),
-            }
+            };
+            (init, actual)
         }
-        (0xD2, _) => {
+        0xD2 => {
             let index = reader.u32()?;
             let Some(func) = module.funcs.get(to_index(index)?) else {
                 return Err(Error::invalid_indexed("unknown function", index));
             };
-            let actual = ValType::Ref(RefType {
-                nullable: false,
-                heap: HeapType::Index(func.type_index),
-            });
-            if !val_subtype(&module.types, actual, ty.ty) {
-                return Err(Error::invalid("type mismatch"));
-            }
             module.refs.insert(index);
-            GlobalInit::FuncRef(Some(index))
+            (
+                GlobalInit::FuncRef(Some(index)),
+                ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(func.type_index),
+                }),
+            )
         }
-        (0x23, _) => {
+        0x23 => {
             let index = reader.u32()?;
             let global = module.globals.get(to_index(index)?).ok_or_else(|| {
                 if indexed_unknown_global {
@@ -2856,62 +2861,61 @@ fn parse_global_init(
             if global.ty.mutable {
                 return Err(Error::invalid("constant expression required"));
             }
-            if !val_subtype(&module.types, global.ty.ty, ty.ty) {
-                return Err(Error::invalid("type mismatch"));
-            }
-            GlobalInit::GlobalGet(index)
+            (GlobalInit::GlobalGet(index), global.ty.ty)
         }
-        (0x41 | 0x42 | 0x43 | 0x44 | 0xFD, _) => {
-            return Err(Error::invalid("type mismatch"));
-        }
-        (0xFB, _) => {
-            return Err(Error::unsupported("constant expression"));
+        0xFB => {
+            let mut ops = Vec::new();
+            let mut stack = Vec::new();
+            read_elem_gc_op(reader, module, &mut ops, &mut stack)?;
+            let next = reader.u8()?;
+            return finish_const_ops(reader, module, ty, &mut ops, &mut stack, next);
         }
         _ if opcode == 0x0B => return Err(Error::invalid("type mismatch")),
-        // Opcodes that are valid instructions but not constant instructions fail
-        // validation rather than binary decoding.
         _ if opcode < 0xFC => return Err(Error::invalid("constant expression required")),
         _ => return Err(Error::malformed(offset, "constant expression")),
     };
-    finish_const_expr(reader, module, ty, init)
-}
-
-/// A following `i32`/`i64` const, `global.get`, add, sub, or mul extends the
-/// initializer. Float consts, `ref.null`, `ref.func`, and `0xFB` stay
-/// `"extended constant expression"`. The stack must end as one value of `ty`.
-fn finish_const_expr(
-    reader: &mut Reader<'_>,
-    module: &mut Module,
-    ty: GlobalType,
-    init: GlobalInit,
-) -> Result<GlobalInit, Error> {
-    let mut next = reader.u8()?;
+    let next = reader.u8()?;
     if next == 0x0B {
+        if !val_subtype(&module.types, instr_ty, ty.ty) {
+            return Err(Error::invalid("type mismatch"));
+        }
         return Ok(init);
     }
     let mut ops = Vec::new();
     push_const(&mut ops, const_op(init)?)?;
-    let mut stack = vec![ty.ty];
+    let mut stack = vec![instr_ty];
+    finish_const_ops(reader, module, ty, &mut ops, &mut stack, next)
+}
+
+/// Continue a partially parsed constant expression to its end, validate the
+/// result against the declared type, and intern it. `next` is the first
+/// unread opcode.
+fn finish_const_ops(
+    reader: &mut Reader<'_>,
+    module: &mut Module,
+    ty: GlobalType,
+    ops: &mut Vec<ConstOp>,
+    stack: &mut Vec<ValType>,
+    first: u8,
+) -> Result<GlobalInit, Error> {
+    let mut next = first;
     loop {
         match next {
             0x0B => break,
-            0x43 | 0x44 | 0xD0 | 0xD2 | 0xFB => {
+            0x43 | 0x44 | 0xD0 | 0xD2 => {
                 return Err(Error::unsupported("extended constant expression"));
+            }
+            0xFB => {
+                read_elem_gc_op(reader, module, ops, stack)?;
             }
             0x41 => {
                 let value = reader.s32()?;
-                push_const(
-                    &mut ops,
-                    ConstOp::I32(u32::from_ne_bytes(value.to_ne_bytes())),
-                )?;
+                push_const(ops, ConstOp::I32(u32::from_ne_bytes(value.to_ne_bytes())))?;
                 stack.push(ValType::I32);
             }
             0x42 => {
                 let value = reader.s64()?;
-                push_const(
-                    &mut ops,
-                    ConstOp::I64(u64::from_ne_bytes(value.to_ne_bytes())),
-                )?;
+                push_const(ops, ConstOp::I64(u64::from_ne_bytes(value.to_ne_bytes())))?;
                 stack.push(ValType::I64);
             }
             0xFD => {
@@ -2920,7 +2924,7 @@ fn finish_const_expr(
                 }
                 let bytes = <[u8; 16]>::try_from(reader.take(16)?)
                     .map_err(|_| Error::broken("v128 const"))?;
-                push_const(&mut ops, ConstOp::V128(bytes))?;
+                push_const(ops, ConstOp::V128(bytes))?;
                 stack.push(ValType::V128);
             }
             0x23 => {
@@ -2933,21 +2937,21 @@ fn finish_const_expr(
                     return Err(Error::invalid("constant expression required"));
                 }
                 let global_ty = global.ty.ty;
-                push_const(&mut ops, ConstOp::GlobalGet(index))?;
+                push_const(ops, ConstOp::GlobalGet(index))?;
                 stack.push(global_ty);
             }
-            0x6A => push_binop(&mut ops, &mut stack, ConstOp::I32Add, ValType::I32)?,
-            0x6B => push_binop(&mut ops, &mut stack, ConstOp::I32Sub, ValType::I32)?,
-            0x6C => push_binop(&mut ops, &mut stack, ConstOp::I32Mul, ValType::I32)?,
-            0x7C => push_binop(&mut ops, &mut stack, ConstOp::I64Add, ValType::I64)?,
-            0x7D => push_binop(&mut ops, &mut stack, ConstOp::I64Sub, ValType::I64)?,
-            0x7E => push_binop(&mut ops, &mut stack, ConstOp::I64Mul, ValType::I64)?,
+            0x6A => push_binop(ops, stack, ConstOp::I32Add, ValType::I32)?,
+            0x6B => push_binop(ops, stack, ConstOp::I32Sub, ValType::I32)?,
+            0x6C => push_binop(ops, stack, ConstOp::I32Mul, ValType::I32)?,
+            0x7C => push_binop(ops, stack, ConstOp::I64Add, ValType::I64)?,
+            0x7D => push_binop(ops, stack, ConstOp::I64Sub, ValType::I64)?,
+            0x7E => push_binop(ops, stack, ConstOp::I64Mul, ValType::I64)?,
             _ if next < 0xFC => return Err(Error::invalid("constant expression required")),
             _ => return Err(Error::malformed(0, "constant expression")),
         }
         next = reader.u8()?;
     }
-    if stack.len() != 1 || stack[0] != ty.ty {
+    if stack.len() != 1 || !val_subtype(&module.types, stack[0], ty.ty) {
         return Err(Error::invalid("type mismatch"));
     }
     let index = u32::try_from(module.const_exprs.len()).map_err(|_| Error::resource("globals"))?;
@@ -2955,7 +2959,7 @@ fn finish_const_expr(
         .const_exprs
         .try_reserve(1)
         .map_err(|_| Error::resource("globals"))?;
-    module.const_exprs.push(ops);
+    module.const_exprs.push(std::mem::take(ops));
     Ok(GlobalInit::Expr(index))
 }
 

@@ -943,7 +943,7 @@ impl Instance {
                             .get(to_index(import.index)?)
                             .ok_or(Error::link("global import"))?
                             .ty;
-                        if !fits(value, declared.ty) {
+                        if !fits(&module.types, value, declared.ty) {
                             return Err(Error::link("global import"));
                         }
                         let slot = globals
@@ -957,7 +957,7 @@ impl Instance {
                             .get(to_index(import.index)?)
                             .ok_or(Error::link("global import"))?
                             .ty;
-                        if !fits(shared.get(), declared.ty) {
+                        if !fits(&module.types, shared.get(), declared.ty) {
                             return Err(Error::link("global import"));
                         }
                         let slot = globals
@@ -983,23 +983,37 @@ impl Instance {
                 tag_identities,
             });
 
+            // Global initializers may construct references, so evaluation
+            // allocates in the store arenas exactly as element items do. The
+            // arenas and instance list borrow as disjoint fields.
             for index in 0..module.globals.len() {
                 if module.globals[index].imported {
                     continue;
                 }
                 let init = module.globals[index].init;
                 let ty = module.globals[index].ty.ty;
-                let env = inner
-                    .instances
-                    .get(env_index)
-                    .ok_or(Error::broken("instance"))?;
+                let StoreInner {
+                    instances,
+                    arrays,
+                    structs,
+                    ..
+                } = &mut *inner;
+                let mut arenas = GcArenas { arrays, structs };
+                let env = instances.get(env_index).ok_or(Error::broken("instance"))?;
                 let values = env
                     .globals
                     .iter()
                     .map(SharedGlobal::get)
                     .collect::<Vec<_>>();
-                let value = eval_global_init(&module.const_exprs, init, &values, &funcs_map)?;
-                if !fits(value, ty) {
+                let value = eval_global_init(
+                    &module.const_exprs,
+                    init,
+                    &values,
+                    &funcs_map,
+                    module,
+                    &mut arenas,
+                )?;
+                if !fits(&module.types, value, ty) {
                     return Err(Error::broken("global initializer"));
                 }
                 let slot = env
@@ -1014,7 +1028,7 @@ impl Instance {
                     .get(env_index)
                     .ok_or(Error::broken("instance"))?;
                 for (global, value) in module.globals.iter().zip(&env.globals) {
-                    if !fits(value.get(), global.ty.ty) {
+                    if !fits(&module.types, value.get(), global.ty.ty) {
                         return Err(Error::broken("global initializer"));
                     }
                 }
@@ -1044,7 +1058,13 @@ impl Instance {
                     .get_mut(env_index)
                     .ok_or(Error::broken("instance"))?;
                 let mut arenas = GcArenas { arrays, structs };
-                init_table_initializers(&env.module, &values, &env.tables, &env.funcs)?;
+                init_table_initializers(
+                    &env.module,
+                    &values,
+                    &env.tables,
+                    &env.funcs,
+                    &mut arenas,
+                )?;
                 init_elements(
                     &mut env.module,
                     &values,
@@ -1105,10 +1125,17 @@ impl Instance {
         if args.len() != sig.params.len() {
             return Err(Error::invalid("argument count"));
         }
-        for (arg, ty) in args.iter().zip(&sig.params) {
-            if !fits(*arg, *ty) {
-                return Err(Error::invalid("argument type"));
-            }
+        let args_fit = {
+            let env = inner
+                .instances
+                .get(self.env)
+                .ok_or(Error::broken("instance"))?;
+            args.iter()
+                .zip(&sig.params)
+                .all(|(arg, ty)| fits(&env.module.types, *arg, *ty))
+        };
+        if !args_fit {
+            return Err(Error::invalid("argument type"));
         }
         inner.call(func, args.to_vec())
     }
@@ -1426,6 +1453,15 @@ impl StoreInner {
         self.env(env)?.module.func_type(index).cloned()
     }
 
+    /// Representation-family conformance of a value against a type, with the
+    /// instance's type definitions resolving indexed composite kinds.
+    fn fits_env(&self, env: usize, value: Value, ty: ValType) -> bool {
+        match self.env(env) {
+            Ok(instance) => fits(&instance.module.types, value, ty),
+            Err(_) => false,
+        }
+    }
+
     fn func_type_at(&self, env: usize, index: u32) -> Result<FuncType, Error> {
         match self
             .env(env)?
@@ -1468,7 +1504,7 @@ impl StoreInner {
         if args
             .iter()
             .zip(&expected.params)
-            .any(|(value, ty)| !fits(*value, *ty))
+            .any(|(value, ty)| !self.fits_env(env, *value, *ty))
         {
             return Err(Error::broken("call"));
         }
@@ -1702,11 +1738,13 @@ impl StoreInner {
             FuncInstKind::Wasm { .. } => return Err(Error::broken("host")),
         };
         let results = (host.0)(args)?;
+        // Host results have no owning instance whose types could resolve
+        // indexed composite kinds, so indexed types stay conservative here.
         if results.len() != sig.results.len()
             || results
                 .iter()
                 .zip(&sig.results)
-                .any(|(value, ty)| !fits(*value, *ty))
+                .any(|(value, ty)| !fits(&[], *value, *ty))
         {
             return Err(Trap::HostSignature.into());
         }
@@ -1997,7 +2035,7 @@ impl StoreInner {
                 if args
                     .iter()
                     .zip(&sig.params)
-                    .any(|(value, ty)| !fits(*value, *ty))
+                    .any(|(value, ty)| !self.fits_env(env, *value, *ty))
                 {
                     return Err(Error::broken("throw"));
                 }
@@ -2139,7 +2177,7 @@ impl StoreInner {
                 if args
                     .iter()
                     .zip(&sig.params)
-                    .any(|(value, ty)| !fits(*value, *ty))
+                    .any(|(value, ty)| !self.fits_env(env, *value, *ty))
                 {
                     return Err(Error::broken("call"));
                 }
@@ -2156,7 +2194,7 @@ impl StoreInner {
                 if args
                     .iter()
                     .zip(&sig.params)
-                    .any(|(value, ty)| !fits(*value, *ty))
+                    .any(|(value, ty)| !self.fits_env(env, *value, *ty))
                 {
                     return Err(Error::broken("call"));
                 }
@@ -2177,7 +2215,7 @@ impl StoreInner {
                 if args
                     .iter()
                     .zip(&expected.params)
-                    .any(|(value, ty)| !fits(*value, *ty))
+                    .any(|(value, ty)| !self.fits_env(env, *value, *ty))
                 {
                     return Err(Error::broken("call"));
                 }
@@ -2197,7 +2235,7 @@ impl StoreInner {
                 if args
                     .iter()
                     .zip(&expected.params)
-                    .any(|(value, ty)| !fits(*value, *ty))
+                    .any(|(value, ty)| !self.fits_env(env, *value, *ty))
                 {
                     return Err(Error::broken("call"));
                 }
@@ -2896,7 +2934,7 @@ impl StoreInner {
             .get(at)
             .ok_or(Error::broken("global"))?
             .ty;
-        if !ty.mutable || !fits(value, ty.ty) {
+        if !ty.mutable || !self.fits_env(env, value, ty.ty) {
             return Err(Error::broken("global"));
         }
         let slot = self
@@ -4543,7 +4581,7 @@ fn simd_load_splat(bytes: &[u8], bits: u32) -> Result<[u8; 16], Error> {
     Ok(out)
 }
 
-fn fits(value: Value, ty: ValType) -> bool {
+fn fits(types: &[DefType], value: Value, ty: ValType) -> bool {
     match value {
         Value::I32(_) => ty == ValType::I32,
         Value::I64(_) => ty == ValType::I64,
@@ -4561,31 +4599,36 @@ fn fits(value: Value, ty: ValType) -> bool {
             let ValType::Ref(ty) = ty else {
                 return false;
             };
-            matches!(
-                ty.heap,
+            match ty.heap {
                 crate::types::HeapType::Abstract(
                     crate::types::AbstractHeap::Array
-                        | crate::types::AbstractHeap::Eq
-                        | crate::types::AbstractHeap::Any
-                )
-            )
+                    | crate::types::AbstractHeap::Eq
+                    | crate::types::AbstractHeap::Any,
+                ) => true,
+                crate::types::HeapType::Index(index) => types
+                    .get(crate::module::to_index(index).unwrap_or(usize::MAX))
+                    .is_some_and(|ty| matches!(ty.composite, crate::types::Composite::Array(_))),
+                _ => false,
+            }
         }
         Value::StructRef(_) => {
             let ValType::Ref(ty) = ty else {
                 return false;
             };
-            // Indexed struct types would need the type identity of the object
-            // resolved against the expecting module; the host-boundary use of
-            // `fits` has no such context, so indexed types are conservatively
-            // rejected while the abstract struct/eq/any hierarchies are exact.
-            matches!(
-                ty.heap,
+            // Indexed types check the composite kind: an array object can
+            // never inhabit a struct- or function-composite type. Finer
+            // identity is validation's job, enforced before values exist.
+            match ty.heap {
                 crate::types::HeapType::Abstract(
                     crate::types::AbstractHeap::Struct
-                        | crate::types::AbstractHeap::Eq
-                        | crate::types::AbstractHeap::Any
-                )
-            )
+                    | crate::types::AbstractHeap::Eq
+                    | crate::types::AbstractHeap::Any,
+                ) => true,
+                crate::types::HeapType::Index(index) => types
+                    .get(crate::module::to_index(index).unwrap_or(usize::MAX))
+                    .is_some_and(|ty| matches!(ty.composite, crate::types::Composite::Struct(_))),
+                _ => false,
+            }
         }
         Value::I31Ref(_) => matches!(
             ty,
@@ -4688,12 +4731,13 @@ fn init_table_initializers(
     globals: &[Value],
     tables: &[SharedTable],
     funcs: &[u32],
+    arenas: &mut GcArenas<'_, '_>,
 ) -> Result<(), Error> {
     for (index, declared) in module.tables.iter().enumerate() {
         let Some(init) = declared.init else {
             continue;
         };
-        let value = eval_global_init(&module.const_exprs, init, globals, funcs)?;
+        let value = eval_global_init(&module.const_exprs, init, globals, funcs, module, arenas)?;
         let shared = tables
             .get(index)
             .ok_or(Error::broken("table initializer"))?;
@@ -5176,6 +5220,8 @@ fn eval_global_init(
     init: GlobalInit,
     globals: &[Value],
     funcs: &[u32],
+    module: &Module,
+    arenas: &mut GcArenas<'_, '_>,
 ) -> Result<Value, Error> {
     match init {
         GlobalInit::I32(bits) => Ok(Value::I32(bits)),
@@ -5202,7 +5248,7 @@ fn eval_global_init(
             let ops = exprs
                 .get(to_index(index)?)
                 .ok_or(Error::broken("global initializer"))?;
-            eval_const(ops, globals, funcs)
+            eval_elem_const(module, ops, globals, funcs, arenas)
         }
         GlobalInit::Import => Err(Error::broken("global initializer")),
     }

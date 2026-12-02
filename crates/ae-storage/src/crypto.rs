@@ -1,48 +1,154 @@
-//! SHA-256, HMAC-SHA-256, and AES-GCM.
+//! `WebCrypto` service-layer primitives implemented with `aws-lc-rs`.
 //!
-//! Spec: Web Cryptography API, limited to the algorithms `aws-lc-rs` already
-//! provides in this workspace. AES-GCM accepts 128, 192, and 256-bit keys,
-//! a 12-byte IV, and a 128-bit tag. Any other tag length or IV length is an
-//! error. The IV is not hashed or shortened, and the tag is not truncated.
-//! Nonce uniqueness for a key is the caller's job.
+//! This module is deliberately typed Rust, not a JavaScript `WebIDL` binding.
+//! It covers the SHA digests and HMAC/HKDF/PBKDF2 hash functions listed
+//! below, AES-GCM with every tag length permitted by `WebCrypto`, Ed25519, and
+//! X25519. RSA, ECDSA, AES-CBC, AES-CTR, AES-KW, key import/export formats,
+//! algorithm normalization, key usages, and JavaScript exception mapping are
+//! outside this batch.
 //!
-//! This is not a WPT run and it does not claim a throughput win.
+//! Spec: Web Cryptography API Level 2 §32.3.1 (digest), §31.6.1 and §31.6.2
+//! (HMAC), §29.4.1 and §29.4.2 (AES-GCM), §25.3.1 and §25.3.2 (Ed25519),
+//! §26.3.1 (X25519), §33.4.1 (HKDF), and §34.4.1 (PBKDF2).
+//!
+//! AES-GCM notes:
+//!
+//! * Tags of 32, 64, 96, 104, 112, 120, and 128 bits are supported exactly as
+//!   required by `WebCrypto` §29.4.1 and §29.4.2. Truncated tags are the
+//!   most-significant bytes of the full NIST SP 800-38D tag. Verification
+//!   recomputes the full tag before comparing only the requested prefix with
+//!   `aws-lc-rs`'s constant-time byte comparison.
+//! * A 12-byte IV is the deterministic construction recommended by NIST SP
+//!   800-38D §8.2.1. For that IV shape and a 128-bit tag this module uses the
+//!   `aws-lc-rs` AEAD directly. For shorter tags, `aws-lc-rs` still computes a
+//!   128-bit tag internally and this module truncates it on encryption.
+//! * `WebCrypto` passes other non-empty IV lengths to NIST SP 800-38D, which
+//!   defines `J0` by GHASH for IVs whose length is not 96 bits. `aws-lc-rs`
+//!   exposes only 12-byte nonces in its public AEAD API, so those IVs use the
+//!   local, spec-exact GCM construction in this file. That construction uses
+//!   `aws-lc-rs` only as the AES block primitive; it never exposes ECB as an
+//!   encryption mode. An empty IV is rejected because it is outside the input
+//!   domain of SP 800-38D §7.1 and §7.2.
+//! * Nonce uniqueness for a key remains the caller's responsibility. Reusing
+//!   an AES-GCM `(key, IV)` pair is catastrophic for confidentiality and
+//!   authenticity.
+//!
+//! SHA-1 is exposed only as `DigestAlgorithm::Sha1Legacy` for digest
+//! interoperability. SHA-1 HMAC and SHA-1 password/key derivation are not part
+//! of this service-layer batch.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use aws_lc_rs::aead::{
     self, AES_128_GCM, AES_192_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey,
 };
-use aws_lc_rs::digest::{SHA256, digest};
-use aws_lc_rs::hmac::{self, HMAC_SHA256};
+use aws_lc_rs::cipher::{
+    self, AES_128, AES_192, AES_256, EncryptingKey, EncryptionContext, UnboundCipherKey,
+};
+use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA384, SHA512};
+use aws_lc_rs::hkdf::{self, HKDF_SHA256, HKDF_SHA384, HKDF_SHA512};
+use aws_lc_rs::hmac::{self, HMAC_SHA256, HMAC_SHA384, HMAC_SHA512};
+use aws_lc_rs::pbkdf2::{self, PBKDF2_HMAC_SHA256, PBKDF2_HMAC_SHA384, PBKDF2_HMAC_SHA512};
+use aws_lc_rs::signature::KeyPair as _;
+use aws_lc_rs::{agreement, constant_time, signature};
 
-/// Failure of a `WebCrypto` operation in this crate.
+/// Failure of a `WebCrypto` primitive in this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
-    /// Key length is not 16, 24, or 32 bytes.
-    InvalidKeyLength,
-    /// IV length is not 12 bytes.
-    InvalidIv,
-    /// Tag length is not 128 bits. Shorter tags are not produced.
-    UnsupportedTagLength,
-    /// AES-GCM authentication failed, or the ciphertext was shorter than the tag.
+    /// AES-GCM key length is not 16, 24, or 32 bytes.
+    InvalidAesKeyLength {
+        /// Length supplied by the caller.
+        actual: usize,
+    },
+    /// AES-GCM IV was empty. Non-empty arbitrary-length IVs are accepted.
+    InvalidIvLength {
+        /// Length supplied by the caller.
+        actual: usize,
+    },
+    /// An untyped AES-GCM tag length was not in `WebCrypto`'s valid set.
+    InvalidTagLengthBits {
+        /// Bit length supplied by the caller.
+        actual: u32,
+    },
+    /// The IV exceeds `WebCrypto`'s length bound.
+    IvTooLong,
+    /// Additional authenticated data exceeds `WebCrypto`'s length bound.
+    AdditionalDataTooLong,
+    /// Plaintext exceeds `WebCrypto`'s AES-GCM length bound.
+    PlaintextTooLong,
+    /// Ciphertext input was shorter than the selected authentication tag.
+    CiphertextTooShort {
+        /// Total byte length of ciphertext and tag input.
+        actual: usize,
+        /// Required tag bytes.
+        tag_bytes: usize,
+    },
+    /// AES-GCM authentication failed.
     DecryptFailed,
     /// HMAC verification failed.
     MacMismatch,
-    /// The underlying implementation rejected a well-formed request.
+    /// An Ed25519 or X25519 private key was malformed or could not be used.
+    InvalidPrivateKey,
+    /// X25519 key agreement failed. In particular, the all-zero shared secret required
+    /// to be rejected by RFC 7748 §6.1 never reaches the caller.
+    KeyAgreementFailed,
+    /// HKDF output exceeded RFC 5869's `255 * HashLen` bound.
+    HkdfOutputTooLong {
+        /// Requested bytes.
+        requested: usize,
+        /// Maximum bytes for the selected hash.
+        maximum: usize,
+    },
+    /// PBKDF2 output exceeded RFC 8018's `(2^32 - 1) * HashLen` bound.
+    Pbkdf2OutputTooLong {
+        /// Requested bytes as a wide integer.
+        requested: u128,
+        /// Maximum bytes for the selected hash as a wide integer.
+        maximum: u128,
+    },
+    /// The underlying implementation rejected a request whose inputs had already
+    /// been validated. This is not used for normal authentication failures.
     Internal,
 }
 
 impl fmt::Display for CryptoError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidKeyLength => {
-                formatter.write_str("AES-GCM key must be 16, 24, or 32 bytes")
+            Self::InvalidAesKeyLength { actual } => write!(
+                formatter,
+                "AES-GCM key length {actual} is not 16, 24, or 32 bytes"
+            ),
+            Self::InvalidIvLength { actual } => {
+                write!(formatter, "AES-GCM IV length {actual} is empty")
             }
-            Self::InvalidIv => formatter.write_str("AES-GCM IV must be 12 bytes"),
-            Self::UnsupportedTagLength => formatter.write_str("AES-GCM tag must be 128 bits"),
+            Self::InvalidTagLengthBits { actual } => write!(
+                formatter,
+                "AES-GCM tag length {actual} is not 32, 64, 96, 104, 112, 120, or 128 bits"
+            ),
+            Self::IvTooLong => formatter.write_str("AES-GCM IV exceeds 2^64 - 1 bytes"),
+            Self::AdditionalDataTooLong => {
+                formatter.write_str("AES-GCM additional data exceeds 2^64 - 1 bytes")
+            }
+            Self::PlaintextTooLong => {
+                formatter.write_str("AES-GCM plaintext exceeds 2^39 - 256 bytes")
+            }
+            Self::CiphertextTooShort { actual, tag_bytes } => write!(
+                formatter,
+                "AES-GCM input length {actual} is shorter than tag length {tag_bytes}"
+            ),
             Self::DecryptFailed => formatter.write_str("AES-GCM authentication failed"),
-            Self::MacMismatch => formatter.write_str("HMAC-SHA-256 verification failed"),
+            Self::MacMismatch => formatter.write_str("HMAC verification failed"),
+            Self::InvalidPrivateKey => formatter.write_str("private key is invalid"),
+            Self::KeyAgreementFailed => formatter.write_str("X25519 key agreement failed"),
+            Self::HkdfOutputTooLong { requested, maximum } => write!(
+                formatter,
+                "HKDF output length {requested} exceeds maximum {maximum} bytes"
+            ),
+            Self::Pbkdf2OutputTooLong { requested, maximum } => write!(
+                formatter,
+                "PBKDF2 output length {requested} exceeds maximum {maximum} bytes"
+            ),
             Self::Internal => formatter.write_str("crypto implementation failed"),
         }
     }
@@ -50,103 +156,1086 @@ impl fmt::Display for CryptoError {
 
 impl std::error::Error for CryptoError {}
 
+/// SHA-2 hash algorithms accepted for keyed and derivation operations in this batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecureHashAlgorithm {
+    /// SHA-256, with a 32-byte output.
+    Sha256,
+    /// SHA-384, with a 48-byte output.
+    Sha384,
+    /// SHA-512, with a 64-byte output.
+    Sha512,
+}
+
+impl SecureHashAlgorithm {
+    /// Output length in bytes.
+    #[must_use]
+    pub const fn output_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    const fn aws_hmac(self) -> hmac::Algorithm {
+        match self {
+            Self::Sha256 => HMAC_SHA256,
+            Self::Sha384 => HMAC_SHA384,
+            Self::Sha512 => HMAC_SHA512,
+        }
+    }
+
+    const fn aws_hkdf(self) -> hkdf::Algorithm {
+        match self {
+            Self::Sha256 => HKDF_SHA256,
+            Self::Sha384 => HKDF_SHA384,
+            Self::Sha512 => HKDF_SHA512,
+        }
+    }
+
+    const fn aws_pbkdf2(self) -> pbkdf2::Algorithm {
+        match self {
+            Self::Sha256 => PBKDF2_HMAC_SHA256,
+            Self::Sha384 => PBKDF2_HMAC_SHA384,
+            Self::Sha512 => PBKDF2_HMAC_SHA512,
+        }
+    }
+}
+
+/// Digest algorithms exposed for `WebCrypto`-style one-shot hashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DigestAlgorithm {
+    /// SHA-1, retained only for legacy digest interoperability.
+    Sha1Legacy,
+    /// SHA-256.
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+impl DigestAlgorithm {
+    /// Output length in bytes.
+    #[must_use]
+    pub const fn output_len(self) -> usize {
+        match self {
+            Self::Sha1Legacy => 20,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    const fn aws(self) -> &'static digest::Algorithm {
+        match self {
+            Self::Sha1Legacy => &SHA1_FOR_LEGACY_USE_ONLY,
+            Self::Sha256 => &SHA256,
+            Self::Sha384 => &SHA384,
+            Self::Sha512 => &SHA512,
+        }
+    }
+}
+
+/// A digest whose byte length is fixed by its algorithm variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DigestOutput {
+    /// SHA-1 output. Retained only for legacy interoperability.
+    Sha1Legacy([u8; 20]),
+    /// SHA-256 output.
+    Sha256([u8; 32]),
+    /// SHA-384 output.
+    Sha384([u8; 48]),
+    /// SHA-512 output.
+    Sha512([u8; 64]),
+}
+
+impl DigestOutput {
+    /// Algorithm that produced this value.
+    #[must_use]
+    pub const fn algorithm(&self) -> DigestAlgorithm {
+        match self {
+            Self::Sha1Legacy(_) => DigestAlgorithm::Sha1Legacy,
+            Self::Sha256(_) => DigestAlgorithm::Sha256,
+            Self::Sha384(_) => DigestAlgorithm::Sha384,
+            Self::Sha512(_) => DigestAlgorithm::Sha512,
+        }
+    }
+
+    /// Digest bytes. Their length is always [`DigestAlgorithm::output_len`].
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha1Legacy(bytes) => bytes,
+            Self::Sha256(bytes) => bytes,
+            Self::Sha384(bytes) => bytes,
+            Self::Sha512(bytes) => bytes,
+        }
+    }
+}
+
+impl AsRef<[u8]> for DigestOutput {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+/// Computes a one-shot digest.
+///
+/// Spec: Web Cryptography API Level 2 §32.3.1; FIPS 180-4 §6.1, §6.2, §6.5,
+/// and §6.4 for SHA-1, SHA-256, SHA-384, and SHA-512 respectively.
+#[must_use]
+pub fn digest_bytes(algorithm: DigestAlgorithm, data: &[u8]) -> DigestOutput {
+    let value = digest::digest(algorithm.aws(), data);
+    match algorithm {
+        DigestAlgorithm::Sha1Legacy => {
+            let mut out = [0_u8; 20];
+            out.copy_from_slice(value.as_ref());
+            DigestOutput::Sha1Legacy(out)
+        }
+        DigestAlgorithm::Sha256 => {
+            let mut out = [0_u8; 32];
+            out.copy_from_slice(value.as_ref());
+            DigestOutput::Sha256(out)
+        }
+        DigestAlgorithm::Sha384 => {
+            let mut out = [0_u8; 48];
+            out.copy_from_slice(value.as_ref());
+            DigestOutput::Sha384(out)
+        }
+        DigestAlgorithm::Sha512 => {
+            let mut out = [0_u8; 64];
+            out.copy_from_slice(value.as_ref());
+            DigestOutput::Sha512(out)
+        }
+    }
+}
+
+/// SHA-1 digest of `data`, retained for legacy interoperability.
+///
+/// Spec: FIPS 180-4 §6.1 as referenced by Web Cryptography API Level 2 §32.3.1.
+#[must_use]
+pub fn sha1_legacy(data: &[u8]) -> [u8; 20] {
+    let value = digest::digest(&SHA1_FOR_LEGACY_USE_ONLY, data);
+    let mut out = [0_u8; 20];
+    out.copy_from_slice(value.as_ref());
+    out
+}
+
 /// SHA-256 digest of `data`.
 ///
-/// # Errors
-/// Returns [`CryptoError::Internal`] if the implementation does not return 32 bytes.
-#[must_use = "the digest is the result of the hash"]
-pub fn sha256(data: &[u8]) -> Result<[u8; 32], CryptoError> {
-    let digest = digest(&SHA256, data);
-    <[u8; 32]>::try_from(digest.as_ref()).map_err(|_| CryptoError::Internal)
+/// Spec: FIPS 180-4 §6.2 as referenced by Web Cryptography API Level 2 §32.3.1.
+#[must_use]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let value = digest::digest(&SHA256, data);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(value.as_ref());
+    out
 }
 
-/// HMAC-SHA-256 of `data` under `key`.
+/// SHA-384 digest of `data`.
 ///
-/// An empty key is padded as in RFC 2104. It is not rejected.
-///
-/// # Errors
-/// Returns [`CryptoError::Internal`] if the tag is not 32 bytes.
-pub fn hmac_sha256_sign(key: &[u8], data: &[u8]) -> Result<[u8; 32], CryptoError> {
-    let hmac_key = hmac::Key::new(HMAC_SHA256, key);
-    let tag = hmac::sign(&hmac_key, data);
-    <[u8; 32]>::try_from(tag.as_ref()).map_err(|_| CryptoError::Internal)
+/// Spec: FIPS 180-4 §6.5 as referenced by Web Cryptography API Level 2 §32.3.1.
+#[must_use]
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let value = digest::digest(&SHA384, data);
+    let mut out = [0_u8; 48];
+    out.copy_from_slice(value.as_ref());
+    out
 }
 
-/// Checks an HMAC-SHA-256 tag.
+/// SHA-512 digest of `data`.
 ///
-/// # Errors
-/// Returns [`CryptoError::MacMismatch`] when the tag does not match.
-/// Returns [`CryptoError::Internal`] if signing itself fails.
-pub fn hmac_sha256_verify(key: &[u8], data: &[u8], tag: &[u8]) -> Result<(), CryptoError> {
-    let hmac_key = hmac::Key::new(HMAC_SHA256, key);
-    hmac::verify(&hmac_key, data, tag).map_err(|_| CryptoError::MacMismatch)
+/// Spec: FIPS 180-4 §6.4 as referenced by Web Cryptography API Level 2 §32.3.1.
+#[must_use]
+pub fn sha512(data: &[u8]) -> [u8; 64] {
+    let value = digest::digest(&SHA512, data);
+    let mut out = [0_u8; 64];
+    out.copy_from_slice(value.as_ref());
+    out
 }
 
-/// Encrypts `plaintext` and appends the 16-byte tag.
+/// An HMAC tag whose byte length is fixed by its algorithm variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MacTag {
+    /// HMAC-SHA-256 output.
+    Sha256([u8; 32]),
+    /// HMAC-SHA-384 output.
+    Sha384([u8; 48]),
+    /// HMAC-SHA-512 output.
+    Sha512([u8; 64]),
+}
+
+impl MacTag {
+    /// Hash algorithm used for this tag.
+    #[must_use]
+    pub const fn algorithm(&self) -> SecureHashAlgorithm {
+        match self {
+            Self::Sha256(_) => SecureHashAlgorithm::Sha256,
+            Self::Sha384(_) => SecureHashAlgorithm::Sha384,
+            Self::Sha512(_) => SecureHashAlgorithm::Sha512,
+        }
+    }
+
+    /// Tag bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha256(bytes) => bytes,
+            Self::Sha384(bytes) => bytes,
+            Self::Sha512(bytes) => bytes,
+        }
+    }
+}
+
+impl AsRef<[u8]> for MacTag {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+/// Reusable HMAC key.
 ///
-/// `aad` is authenticated and is not encrypted. Output is ciphertext followed
-/// by the tag.
+/// Empty keys follow RFC 2104 padding. Keys longer than the hash block size
+/// are first hashed as required by RFC 2104 §2 and NIST SP 800-224 §2.
+#[derive(Clone)]
+pub struct HmacKey {
+    algorithm: SecureHashAlgorithm,
+    inner: hmac::Key,
+}
+
+impl fmt::Debug for HmacKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HmacKey")
+            .field("algorithm", &self.algorithm)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HmacKey {
+    /// Constructs a key for `algorithm`.
+    #[must_use]
+    pub fn new(algorithm: SecureHashAlgorithm, key: &[u8]) -> Self {
+        Self {
+            algorithm,
+            inner: hmac::Key::new(algorithm.aws_hmac(), key),
+        }
+    }
+
+    /// Hash algorithm for this key.
+    #[must_use]
+    pub const fn algorithm(&self) -> SecureHashAlgorithm {
+        self.algorithm
+    }
+
+    /// Computes the HMAC tag for `data`.
+    ///
+    /// Spec: Web Cryptography API Level 2 §31.6.1; NIST SP 800-224 §2.
+    #[must_use]
+    pub fn sign(&self, data: &[u8]) -> MacTag {
+        let tag = hmac::sign(&self.inner, data);
+        match self.algorithm {
+            SecureHashAlgorithm::Sha256 => {
+                let mut out = [0_u8; 32];
+                out.copy_from_slice(tag.as_ref());
+                MacTag::Sha256(out)
+            }
+            SecureHashAlgorithm::Sha384 => {
+                let mut out = [0_u8; 48];
+                out.copy_from_slice(tag.as_ref());
+                MacTag::Sha384(out)
+            }
+            SecureHashAlgorithm::Sha512 => {
+                let mut out = [0_u8; 64];
+                out.copy_from_slice(tag.as_ref());
+                MacTag::Sha512(out)
+            }
+        }
+    }
+
+    /// Verifies `tag` for `data`.
+    ///
+    /// The expected tag length is fixed by the key's algorithm. After that public
+    /// length check, comparison is constant time with respect to tag contents as
+    /// required by Web Cryptography API Level 2 §31.6.2.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::MacMismatch`] when the length or bytes do not match.
+    pub fn verify(&self, data: &[u8], tag: &[u8]) -> Result<(), CryptoError> {
+        hmac::verify(&self.inner, data, tag).map_err(|_| CryptoError::MacMismatch)
+    }
+}
+
+/// Computes an HMAC in one shot.
+///
+/// Spec: Web Cryptography API Level 2 §31.6.1; NIST SP 800-224 §2.
+#[must_use]
+pub fn hmac_sign(algorithm: SecureHashAlgorithm, key: &[u8], data: &[u8]) -> MacTag {
+    HmacKey::new(algorithm, key).sign(data)
+}
+
+/// Verifies an HMAC in one shot.
 ///
 /// # Errors
-/// Returns [`CryptoError::UnsupportedTagLength`], [`CryptoError::InvalidIv`],
-/// [`CryptoError::InvalidKeyLength`], or [`CryptoError::Internal`].
-pub fn aes_gcm_seal(
+/// Returns [`CryptoError::MacMismatch`] when verification fails.
+pub fn hmac_verify(
+    algorithm: SecureHashAlgorithm,
+    key: &[u8],
+    data: &[u8],
+    tag: &[u8],
+) -> Result<(), CryptoError> {
+    HmacKey::new(algorithm, key).verify(data, tag)
+}
+
+/// AES-GCM tag lengths allowed by `WebCrypto`.
+///
+/// Spec: Web Cryptography API Level 2 §29.4.1 and §29.4.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AesGcmTagLength {
+    /// 32-bit tag, permitted by `WebCrypto` but weak in most applications.
+    Bits32,
+    /// 64-bit tag, permitted by `WebCrypto` but weak in most applications.
+    Bits64,
+    /// 96-bit tag.
+    Bits96,
+    /// 104-bit tag.
+    Bits104,
+    /// 112-bit tag.
+    Bits112,
+    /// 120-bit tag.
+    Bits120,
+    /// 128-bit tag.
+    Bits128,
+}
+
+impl AesGcmTagLength {
+    /// Length in bits.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::Bits32 => 32,
+            Self::Bits64 => 64,
+            Self::Bits96 => 96,
+            Self::Bits104 => 104,
+            Self::Bits112 => 112,
+            Self::Bits120 => 120,
+            Self::Bits128 => 128,
+        }
+    }
+
+    /// Length in bytes. Every `WebCrypto`-valid tag length is byte-aligned.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Bits32 => 4,
+            Self::Bits64 => 8,
+            Self::Bits96 => 12,
+            Self::Bits104 => 13,
+            Self::Bits112 => 14,
+            Self::Bits120 => 15,
+            Self::Bits128 => 16,
+        }
+    }
+}
+
+impl TryFrom<u32> for AesGcmTagLength {
+    type Error = CryptoError;
+
+    fn try_from(bits: u32) -> Result<Self, Self::Error> {
+        match bits {
+            32 => Ok(Self::Bits32),
+            64 => Ok(Self::Bits64),
+            96 => Ok(Self::Bits96),
+            104 => Ok(Self::Bits104),
+            112 => Ok(Self::Bits112),
+            120 => Ok(Self::Bits120),
+            128 => Ok(Self::Bits128),
+            actual => Err(CryptoError::InvalidTagLengthBits { actual }),
+        }
+    }
+}
+
+/// Parameters for one AES-GCM operation.
+///
+/// `iv` must be non-empty. A 12-byte IV uses SP 800-38D's deterministic `J0`
+/// construction; every other non-empty length uses the GHASH-derived `J0`
+/// construction. `additional_data` is optional in `WebCrypto` and passing an
+/// empty slice has exactly the same cryptographic meaning as omitting it.
+#[derive(Debug, Clone, Copy)]
+pub struct AesGcmParameters<'a> {
+    /// Initialization vector.
+    pub iv: &'a [u8],
+    /// Additional authenticated data.
+    pub additional_data: &'a [u8],
+    /// Authentication tag length.
+    pub tag_length: AesGcmTagLength,
+}
+
+impl<'a> AesGcmParameters<'a> {
+    /// Constructs parameters with an explicit tag length.
+    #[must_use]
+    pub const fn new(iv: &'a [u8], additional_data: &'a [u8], tag_length: AesGcmTagLength) -> Self {
+        Self {
+            iv,
+            additional_data,
+            tag_length,
+        }
+    }
+
+    /// Constructs parameters with `WebCrypto`'s default 128-bit tag length.
+    #[must_use]
+    pub const fn default_tag(iv: &'a [u8], additional_data: &'a [u8]) -> Self {
+        Self::new(iv, additional_data, AesGcmTagLength::Bits128)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AesWidth {
+    Bits128,
+    Bits192,
+    Bits256,
+}
+
+impl AesWidth {
+    fn aead_algorithm(self) -> &'static aead::Algorithm {
+        match self {
+            Self::Bits128 => &AES_128_GCM,
+            Self::Bits192 => &AES_192_GCM,
+            Self::Bits256 => &AES_256_GCM,
+        }
+    }
+
+    fn cipher_algorithm(self) -> &'static cipher::Algorithm {
+        match self {
+            Self::Bits128 => &AES_128,
+            Self::Bits192 => &AES_192,
+            Self::Bits256 => &AES_256,
+        }
+    }
+}
+
+fn aes_width(key: &[u8]) -> Result<AesWidth, CryptoError> {
+    match key.len() {
+        16 => Ok(AesWidth::Bits128),
+        24 => Ok(AesWidth::Bits192),
+        32 => Ok(AesWidth::Bits256),
+        actual => Err(CryptoError::InvalidAesKeyLength { actual }),
+    }
+}
+
+const AES_GCM_MAX_PLAINTEXT_BYTES: u64 = (1_u64 << 39) - 256;
+const AES_BLOCK_BYTES: usize = 16;
+const AES_GCM_FULL_TAG_BYTES: usize = 16;
+const AES_GCM_STANDARD_IV_BYTES: usize = 12;
+
+fn checked_len(bytes: &[u8]) -> Option<u64> {
+    u64::try_from(bytes.len()).ok()
+}
+
+fn validate_aes_gcm_parameters(parameters: AesGcmParameters<'_>) -> Result<(), CryptoError> {
+    if parameters.iv.is_empty() {
+        return Err(CryptoError::InvalidIvLength { actual: 0 });
+    }
+    if checked_len(parameters.iv).is_none() {
+        return Err(CryptoError::IvTooLong);
+    }
+    if checked_len(parameters.additional_data).is_none() {
+        return Err(CryptoError::AdditionalDataTooLong);
+    }
+    Ok(())
+}
+
+fn validate_aes_gcm_key_and_parameters(
+    key: &[u8],
+    parameters: AesGcmParameters<'_>,
+) -> Result<AesWidth, CryptoError> {
+    validate_aes_gcm_parameters(parameters)?;
+    aes_width(key)
+}
+
+/// Encrypts `plaintext` and returns ciphertext followed by the selected tag.
+///
+/// Spec: Web Cryptography API Level 2 §29.4.1 and NIST SP 800-38D §7.1.
+///
+/// # Errors
+/// Returns a key, IV, length, or internal error. It never silently changes the
+/// IV length, tag length, or plaintext length.
+pub fn aes_gcm_encrypt(
+    key: &[u8],
+    parameters: AesGcmParameters<'_>,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let width = validate_aes_gcm_key_and_parameters(key, parameters)?;
+    if checked_len(plaintext).is_none_or(|len| len > AES_GCM_MAX_PLAINTEXT_BYTES) {
+        return Err(CryptoError::PlaintextTooLong);
+    }
+
+    if parameters.iv.len() == AES_GCM_STANDARD_IV_BYTES {
+        let mut out = plaintext.to_vec();
+        let (cipher_key, nonce) = aws_aead_key(width, key, parameters.iv)?;
+        cipher_key
+            .seal_in_place_append_tag(nonce, Aad::from(parameters.additional_data), &mut out)
+            .map_err(|_| CryptoError::Internal)?;
+        let full_len = plaintext
+            .len()
+            .checked_add(AES_GCM_FULL_TAG_BYTES)
+            .ok_or(CryptoError::PlaintextTooLong)?;
+        debug_assert_eq!(out.len(), full_len);
+        out.truncate(
+            plaintext
+                .len()
+                .checked_add(parameters.tag_length.bytes())
+                .ok_or(CryptoError::PlaintextTooLong)?,
+        );
+        return Ok(out);
+    }
+
+    let cipher = AesBlockCipher::new(width, key)?;
+    aes_gcm_encrypt_spec(&cipher, parameters, plaintext)
+}
+
+/// Decrypts ciphertext-then-tag produced by [`aes_gcm_encrypt`].
+///
+/// The plaintext is not decrypted or returned unless authentication succeeds.
+///
+/// Spec: Web Cryptography API Level 2 §29.4.2 and NIST SP 800-38D §7.2.
+///
+/// # Errors
+/// Returns [`CryptoError::DecryptFailed`] when authentication fails, or a key,
+/// IV, length, or internal error for malformed parameters.
+pub fn aes_gcm_decrypt(
+    key: &[u8],
+    parameters: AesGcmParameters<'_>,
+    ciphertext_and_tag: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let width = validate_aes_gcm_key_and_parameters(key, parameters)?;
+    let tag_bytes = parameters.tag_length.bytes();
+    if ciphertext_and_tag.len() < tag_bytes {
+        return Err(CryptoError::CiphertextTooShort {
+            actual: ciphertext_and_tag.len(),
+            tag_bytes,
+        });
+    }
+
+    if parameters.iv.len() == AES_GCM_STANDARD_IV_BYTES
+        && parameters.tag_length == AesGcmTagLength::Bits128
+    {
+        let (cipher_key, nonce) = aws_aead_key(width, key, parameters.iv)?;
+        let mut buffer = ciphertext_and_tag.to_vec();
+        let plaintext = cipher_key
+            .open_in_place(nonce, Aad::from(parameters.additional_data), &mut buffer)
+            .map_err(|_| CryptoError::DecryptFailed)?;
+        return Ok(plaintext.to_vec());
+    }
+
+    let cipher = AesBlockCipher::new(width, key)?;
+    aes_gcm_decrypt_spec(&cipher, parameters, ciphertext_and_tag)
+}
+
+fn aws_aead_key(
+    width: AesWidth,
     key: &[u8],
     iv: &[u8],
-    aad: &[u8],
+) -> Result<(LessSafeKey, Nonce), CryptoError> {
+    let unbound =
+        UnboundKey::new(width.aead_algorithm(), key).map_err(|_| CryptoError::Internal)?;
+    let nonce = Nonce::try_assume_unique_for_key(iv)
+        .map_err(|_| CryptoError::InvalidIvLength { actual: iv.len() })?;
+    Ok((LessSafeKey::new(unbound), nonce))
+}
+
+struct AesBlockCipher {
+    inner: EncryptingKey,
+}
+
+impl AesBlockCipher {
+    fn new(width: AesWidth, key: &[u8]) -> Result<Self, CryptoError> {
+        let unbound = UnboundCipherKey::new(width.cipher_algorithm(), key)
+            .map_err(|_| CryptoError::InvalidAesKeyLength { actual: key.len() })?;
+        let inner = EncryptingKey::ecb(unbound).map_err(|_| CryptoError::Internal)?;
+        Ok(Self { inner })
+    }
+
+    fn encrypt_block(
+        &self,
+        input: [u8; AES_BLOCK_BYTES],
+    ) -> Result<[u8; AES_BLOCK_BYTES], CryptoError> {
+        let mut block = input;
+        self.inner
+            .less_safe_encrypt(&mut block, EncryptionContext::None)
+            .map_err(|_| CryptoError::Internal)?;
+        Ok(block)
+    }
+}
+
+fn aes_gcm_encrypt_spec(
+    cipher: &AesBlockCipher,
+    parameters: AesGcmParameters<'_>,
     plaintext: &[u8],
-    tag_bits: u32,
 ) -> Result<Vec<u8>, CryptoError> {
-    let (cipher, nonce) = aead_key(key, iv, tag_bits)?;
-    let mut out = plaintext.to_vec();
-    cipher
-        .seal_in_place_append_tag(nonce, Aad::from(aad), &mut out)
-        .map_err(|_| CryptoError::Internal)?;
+    let h = gcm_hash_key(cipher)?;
+    let j0 = gcm_j0(h, parameters.iv)?;
+    let first_counter = inc32(j0);
+    let ciphertext = gcm_gctr(cipher, first_counter, plaintext)?;
+    let tag = gcm_full_tag(cipher, h, j0, parameters.additional_data, &ciphertext)?;
+    let mut out = ciphertext;
+    out.extend_from_slice(&tag[..parameters.tag_length.bytes()]);
     Ok(out)
 }
 
-/// Decrypts ciphertext-then-tag produced by [`aes_gcm_seal`].
-///
-/// A ciphertext shorter than 16 bytes fails. It is not treated as a short
-/// plaintext.
-///
-/// # Errors
-/// Returns [`CryptoError::DecryptFailed`] when the tag does not match, plus
-/// the parameter errors of [`aes_gcm_seal`].
-pub fn aes_gcm_open(
-    key: &[u8],
-    iv: &[u8],
-    aad: &[u8],
+fn aes_gcm_decrypt_spec(
+    cipher: &AesBlockCipher,
+    parameters: AesGcmParameters<'_>,
     ciphertext_and_tag: &[u8],
-    tag_bits: u32,
 ) -> Result<Vec<u8>, CryptoError> {
-    let (cipher, nonce) = aead_key(key, iv, tag_bits)?;
-    if ciphertext_and_tag.len() < aead::MAX_TAG_LEN {
-        return Err(CryptoError::DecryptFailed);
-    }
-    let mut buffer = ciphertext_and_tag.to_vec();
-    let plain = cipher
-        .open_in_place(nonce, Aad::from(aad), &mut buffer)
+    let tag_bytes = parameters.tag_length.bytes();
+    let ciphertext_len = ciphertext_and_tag.len() - tag_bytes;
+    let (ciphertext, supplied_tag) = ciphertext_and_tag.split_at(ciphertext_len);
+    let h = gcm_hash_key(cipher)?;
+    let j0 = gcm_j0(h, parameters.iv)?;
+    let expected_tag = gcm_full_tag(cipher, h, j0, parameters.additional_data, ciphertext)?;
+    constant_time::verify_slices_are_equal(&expected_tag[..tag_bytes], supplied_tag)
         .map_err(|_| CryptoError::DecryptFailed)?;
-    Ok(plain.to_vec())
+    gcm_gctr(cipher, inc32(j0), ciphertext)
 }
 
-fn aead_key(key: &[u8], iv: &[u8], tag_bits: u32) -> Result<(LessSafeKey, Nonce), CryptoError> {
-    if tag_bits != 128 {
-        return Err(CryptoError::UnsupportedTagLength);
+fn gcm_hash_key(cipher: &AesBlockCipher) -> Result<u128, CryptoError> {
+    let h = cipher.encrypt_block([0_u8; AES_BLOCK_BYTES])?;
+    Ok(u128::from_be_bytes(h))
+}
+
+fn gcm_j0(h: u128, iv: &[u8]) -> Result<[u8; AES_BLOCK_BYTES], CryptoError> {
+    if iv.len() == AES_GCM_STANDARD_IV_BYTES {
+        let mut j0 = [0_u8; AES_BLOCK_BYTES];
+        j0[..AES_GCM_STANDARD_IV_BYTES].copy_from_slice(iv);
+        j0[AES_BLOCK_BYTES - 1] = 1;
+        return Ok(j0);
     }
-    if iv.len() != aead::NONCE_LEN {
-        return Err(CryptoError::InvalidIv);
+
+    let mut state = ghash_update(0, h, iv);
+    let iv_bits = bit_len(iv).ok_or(CryptoError::IvTooLong)?;
+    let mut lengths = [0_u8; AES_BLOCK_BYTES];
+    lengths[8..].copy_from_slice(&iv_bits.to_be_bytes());
+    state = ghash_block(state, h, u128::from_be_bytes(lengths));
+    Ok(state.to_be_bytes())
+}
+
+fn gcm_gctr(
+    cipher: &AesBlockCipher,
+    initial_counter: [u8; AES_BLOCK_BYTES],
+    input: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut counter = initial_counter;
+    for chunk in input.chunks(AES_BLOCK_BYTES) {
+        let stream = cipher.encrypt_block(counter)?;
+        out.extend(
+            chunk
+                .iter()
+                .zip(stream)
+                .map(|(input_byte, stream_byte)| input_byte ^ stream_byte),
+        );
+        counter = inc32(counter);
     }
-    let algorithm = match key.len() {
-        16 => &AES_128_GCM,
-        24 => &AES_192_GCM,
-        32 => &AES_256_GCM,
-        _ => return Err(CryptoError::InvalidKeyLength),
-    };
-    let unbound = UnboundKey::new(algorithm, key).map_err(|_| CryptoError::InvalidKeyLength)?;
-    let nonce = Nonce::try_assume_unique_for_key(iv).map_err(|_| CryptoError::InvalidIv)?;
-    Ok((LessSafeKey::new(unbound), nonce))
+    Ok(out)
+}
+
+fn inc32(mut block: [u8; AES_BLOCK_BYTES]) -> [u8; AES_BLOCK_BYTES] {
+    let counter = u32::from_be_bytes([block[12], block[13], block[14], block[15]]);
+    let incremented = counter.wrapping_add(1).to_be_bytes();
+    block[12..].copy_from_slice(&incremented);
+    block
+}
+
+fn gcm_full_tag(
+    cipher: &AesBlockCipher,
+    h: u128,
+    j0: [u8; AES_BLOCK_BYTES],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<[u8; AES_BLOCK_BYTES], CryptoError> {
+    let s = ghash(h, aad, ciphertext).ok_or(CryptoError::AdditionalDataTooLong)?;
+    let encrypted_j0 = cipher.encrypt_block(j0)?;
+    let mut tag = [0_u8; AES_BLOCK_BYTES];
+    for ((output, left), right) in tag.iter_mut().zip(s.to_be_bytes()).zip(encrypted_j0) {
+        *output = left ^ right;
+    }
+    Ok(tag)
+}
+
+fn bit_len(data: &[u8]) -> Option<u64> {
+    checked_len(data)?.checked_mul(8)
+}
+
+fn ghash(h: u128, aad: &[u8], ciphertext: &[u8]) -> Option<u128> {
+    let mut state = ghash_update(0, h, aad);
+    state = ghash_update(state, h, ciphertext);
+    let aad_bits = bit_len(aad)?;
+    let ciphertext_bits = bit_len(ciphertext)?;
+    let mut lengths = [0_u8; AES_BLOCK_BYTES];
+    lengths[..8].copy_from_slice(&aad_bits.to_be_bytes());
+    lengths[8..].copy_from_slice(&ciphertext_bits.to_be_bytes());
+    Some(ghash_block(state, h, u128::from_be_bytes(lengths)))
+}
+
+fn ghash_update(mut state: u128, h: u128, data: &[u8]) -> u128 {
+    for chunk in data.chunks(AES_BLOCK_BYTES) {
+        let mut block = [0_u8; AES_BLOCK_BYTES];
+        block[..chunk.len()].copy_from_slice(chunk);
+        state = ghash_block(state, h, u128::from_be_bytes(block));
+    }
+    state
+}
+
+fn ghash_block(state: u128, h: u128, block: u128) -> u128 {
+    gf128_multiply(state ^ block, h)
+}
+
+/// Multiplies in the NIST SP 800-38D §6.3 field. This is the standard
+/// shift-and-XOR multiplication written without data-dependent branches so
+/// every input bit takes the same path.
+fn gf128_multiply(x: u128, y: u128) -> u128 {
+    const REDUCTION: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
+    let mut z = 0_u128;
+    let mut v = y;
+    for shift in (0..128).rev() {
+        let x_bit = (x >> shift) & 1;
+        z ^= 0_u128.wrapping_sub(x_bit) & v;
+        let low_bit = v & 1;
+        v = (v >> 1) ^ (0_u128.wrapping_sub(low_bit) & REDUCTION);
+    }
+    z
+}
+
+struct HkdfOutputLen(usize);
+
+impl hkdf::KeyType for HkdfOutputLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+/// Derives HKDF output keying material into `out`.
+///
+/// This performs HKDF-Extract followed by HKDF-Expand. An empty output slice is
+/// valid and produces no bytes. `salt` and `info` may be empty; RFC 5869 §2.2
+/// defines an absent salt as `HashLen` zero bytes, which is equivalent to HMAC
+/// padding of an empty salt.
+///
+/// Spec: Web Cryptography API Level 2 §33.4.1 and RFC 5869 §2.
+///
+/// # Errors
+/// Returns [`CryptoError::HkdfOutputTooLong`] when `out` is longer than
+/// `255 * HashLen`, or [`CryptoError::Internal`] if `aws-lc-rs` rejects the
+/// validated request.
+pub fn hkdf_derive(
+    hash: SecureHashAlgorithm,
+    salt: &[u8],
+    input_key_material: &[u8],
+    info: &[u8],
+    out: &mut [u8],
+) -> Result<(), CryptoError> {
+    let maximum = 255_usize
+        .checked_mul(hash.output_len())
+        .ok_or(CryptoError::Internal)?;
+    if out.len() > maximum {
+        return Err(CryptoError::HkdfOutputTooLong {
+            requested: out.len(),
+            maximum,
+        });
+    }
+    if out.is_empty() {
+        return Ok(());
+    }
+    let salt = hkdf::Salt::new(hash.aws_hkdf(), salt);
+    let prk = salt.extract(input_key_material);
+    let info_parts = [info];
+    let okm = prk
+        .expand(&info_parts, HkdfOutputLen(out.len()))
+        .map_err(|_| CryptoError::HkdfOutputTooLong {
+            requested: out.len(),
+            maximum,
+        })?;
+    okm.fill(out).map_err(|_| CryptoError::Internal)
+}
+
+/// Derives PBKDF2 output into `out`.
+///
+/// `iterations` is nonzero by type, matching `WebCrypto`'s rejection of zero in
+/// Web Cryptography API Level 2 §34.4.1. An empty output slice is valid and
+/// produces no bytes. The password and salt are byte strings and may be empty.
+///
+/// Spec: Web Cryptography API Level 2 §34.4.1 and RFC 8018 §5.2.
+///
+/// # Errors
+/// Returns [`CryptoError::Pbkdf2OutputTooLong`] if the output violates the
+/// PBKDF2 `(2^32 - 1) * HashLen` limit.
+pub fn pbkdf2_derive(
+    hash: SecureHashAlgorithm,
+    iterations: NonZeroU32,
+    salt: &[u8],
+    password: &[u8],
+    out: &mut [u8],
+) -> Result<(), CryptoError> {
+    validate_pbkdf2_output_len(hash, out.len())?;
+    if out.is_empty() {
+        return Ok(());
+    }
+    pbkdf2::derive(hash.aws_pbkdf2(), iterations, salt, password, out);
+    Ok(())
+}
+
+/// Verifies a previously derived PBKDF2 value in constant time with respect to
+/// its contents.
+///
+/// # Errors
+/// Returns [`CryptoError::MacMismatch`] when verification fails, including an
+/// empty or wrong-length expected value, or [`CryptoError::Pbkdf2OutputTooLong`]
+/// for a length outside the PBKDF2 domain.
+pub fn pbkdf2_verify(
+    hash: SecureHashAlgorithm,
+    iterations: NonZeroU32,
+    salt: &[u8],
+    password: &[u8],
+    previously_derived: &[u8],
+) -> Result<(), CryptoError> {
+    validate_pbkdf2_output_len(hash, previously_derived.len())?;
+    pbkdf2::verify(
+        hash.aws_pbkdf2(),
+        iterations,
+        salt,
+        password,
+        previously_derived,
+    )
+    .map_err(|_| CryptoError::MacMismatch)
+}
+
+fn validate_pbkdf2_output_len(hash: SecureHashAlgorithm, len: usize) -> Result<(), CryptoError> {
+    let requested = u128::from(u64::try_from(len).map_err(|_| CryptoError::Internal)?);
+    let maximum = u128::from(u32::MAX)
+        * u128::try_from(hash.output_len()).map_err(|_| CryptoError::Internal)?;
+    if requested > maximum {
+        return Err(CryptoError::Pbkdf2OutputTooLong { requested, maximum });
+    }
+    Ok(())
+}
+
+/// Ed25519 signing key.
+///
+/// Spec: Web Cryptography API Level 2 §25.3.1 and RFC 8032 §5.1.
+pub struct Ed25519SigningKey {
+    inner: signature::Ed25519KeyPair,
+}
+
+impl fmt::Debug for Ed25519SigningKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Ed25519SigningKey")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ed25519SigningKey {
+    /// Generates a random Ed25519 key pair.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if secure key generation fails.
+    pub fn generate() -> Result<Self, CryptoError> {
+        signature::Ed25519KeyPair::generate()
+            .map(|inner| Self { inner })
+            .map_err(|_| CryptoError::Internal)
+    }
+
+    /// Imports a 32-byte Ed25519 seed as defined by RFC 8032 §5.1.5.
+    ///
+    /// Every 32-byte seed is a valid private key input; the public key is derived
+    /// from it. This function does not treat a seed as an already-derived public
+    /// key.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidPrivateKey`] if `aws-lc-rs` rejects the seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, CryptoError> {
+        signature::Ed25519KeyPair::from_seed_unchecked(seed)
+            .map(|inner| Self { inner })
+            .map_err(|_| CryptoError::InvalidPrivateKey)
+    }
+
+    /// Raw 32-byte public key.
+    #[must_use]
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(self.inner.public_key().as_ref());
+        out
+    }
+
+    /// Signs `message` using deterministic Ed25519.
+    ///
+    /// Spec: Web Cryptography API Level 2 §25.3.1 and RFC 8032 §5.1.6.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if the implementation cannot produce a
+    /// signature. This is not an input-validation failure: every imported seed
+    /// and arbitrary message bytes are valid Ed25519 inputs.
+    pub fn sign(&self, message: &[u8]) -> Result<[u8; 64], CryptoError> {
+        let signature = self
+            .inner
+            .try_sign(message)
+            .map_err(|_| CryptoError::Internal)?;
+        let mut out = [0_u8; 64];
+        out.copy_from_slice(signature.as_ref());
+        Ok(out)
+    }
+}
+
+/// Verifies an Ed25519 signature.
+///
+/// This implements Web Cryptography API Level 2 §25.3.2: canonical public-key
+/// decoding errors and invalid signatures are false; canonical small-order
+/// encodings are rejected for both the public key `A` and the signature's `R`
+/// point before invoking `aws-lc-rs`. RFC 8032 §5.1.7 verification itself is
+/// performed by `aws-lc-rs` using the cofactorless equation.
+///
+/// `aws-lc-rs` does not expose a standalone raw-public-key validation function
+/// through its safe Rust API. Consequently this module exposes validation as
+/// part of verification rather than pretending that parsing alone proves a key
+/// is on-curve.
+#[must_use]
+pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature_bytes: &[u8; 64]) -> bool {
+    if ed25519_is_small_order_encoding(public_key) {
+        return false;
+    }
+    let mut r_encoded = [0_u8; 32];
+    r_encoded.copy_from_slice(&signature_bytes[..32]);
+    if ed25519_is_small_order_encoding(&r_encoded) {
+        return false;
+    }
+    signature::UnparsedPublicKey::new(&signature::ED25519, public_key)
+        .verify(message, signature_bytes)
+        .is_ok()
+}
+
+fn ed25519_is_small_order_encoding(bytes: &[u8; 32]) -> bool {
+    const SMALL_ORDER: [[u8; 32]; 8] = [
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ],
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+        [0; 32],
+        [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0x80,
+        ],
+        [
+            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+            0x92, 0xac, 0x03, 0x7a,
+        ],
+        [
+            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+            0x92, 0xac, 0x03, 0xfa,
+        ],
+        [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x05,
+        ],
+        [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x85,
+        ],
+    ];
+    SMALL_ORDER.iter().any(|small_order| small_order == bytes)
+}
+
+/// X25519 private key for shared-secret derivation.
+///
+/// Spec: Web Cryptography API Level 2 §26.3.1 and RFC 7748 §5.
+pub struct X25519PrivateKey {
+    inner: agreement::PrivateKey,
+}
+
+impl fmt::Debug for X25519PrivateKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("X25519PrivateKey")
+            .finish_non_exhaustive()
+    }
+}
+
+impl X25519PrivateKey {
+    /// Generates a random X25519 private key.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if secure key generation fails.
+    pub fn generate() -> Result<Self, CryptoError> {
+        agreement::PrivateKey::generate(&agreement::X25519)
+            .map(|inner| Self { inner })
+            .map_err(|_| CryptoError::Internal)
+    }
+
+    /// Imports a raw 32-byte X25519 private key seed.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::InvalidPrivateKey`] if `aws-lc-rs` rejects it.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, CryptoError> {
+        agreement::PrivateKey::from_private_key(&agreement::X25519, bytes)
+            .map(|inner| Self { inner })
+            .map_err(|_| CryptoError::InvalidPrivateKey)
+    }
+
+    /// Computes the raw 32-byte public key `X25519(k, 9)`.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::Internal`] if `aws-lc-rs` cannot marshal the key.
+    pub fn public_key_bytes(&self) -> Result<[u8; 32], CryptoError> {
+        let public = self
+            .inner
+            .compute_public_key()
+            .map_err(|_| CryptoError::Internal)?;
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(public.as_ref());
+        Ok(out)
+    }
+
+    /// Derives the 32-byte X25519 shared secret.
+    ///
+    /// `aws-lc-rs` implements RFC 7748 §6.1's required all-zero shared-secret
+    /// check. The error type does not expose whether a failure was caused by
+    /// that check or an internal failure, but neither outcome returns key material.
+    ///
+    /// Spec: Web Cryptography API Level 2 §26.3.1 and RFC 7748 §5 and §6.1.
+    ///
+    /// # Errors
+    /// Returns [`CryptoError::KeyAgreementFailed`] for an invalid peer key, an
+    /// all-zero shared secret, or an internal agreement failure.
+    pub fn derive_shared_secret(
+        &self,
+        peer_public_key: &[u8; 32],
+    ) -> Result<[u8; 32], CryptoError> {
+        let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_public_key);
+        agreement::agree(
+            &self.inner,
+            peer,
+            CryptoError::KeyAgreementFailed,
+            |secret| {
+                if secret.len() != 32 {
+                    return Err(CryptoError::KeyAgreementFailed);
+                }
+                let mut out = [0_u8; 32];
+                out.copy_from_slice(secret);
+                Ok(out)
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -157,7 +1246,7 @@ mod tests {
         if !input.len().is_multiple_of(2) {
             return Err(CryptoError::Internal);
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(input.len() / 2);
         let bytes = input.as_bytes();
         let mut index = 0;
         while index < bytes.len() {
@@ -171,90 +1260,476 @@ mod tests {
 
     fn hex_nibble(byte: u8) -> Result<u8, CryptoError> {
         match byte {
-            b'0'..=b'9' => byte.checked_sub(b'0').ok_or(CryptoError::Internal),
-            b'a'..=b'f' => byte
-                .checked_sub(b'a')
-                .and_then(|value| value.checked_add(10))
-                .ok_or(CryptoError::Internal),
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
             _ => Err(CryptoError::Internal),
         }
     }
 
+    fn fixed32(input: &str) -> Result<[u8; 32], CryptoError> {
+        let bytes = hex(input)?;
+        <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| CryptoError::Internal)
+    }
+
+    fn fixed64(input: &str) -> Result<[u8; 64], CryptoError> {
+        let bytes = hex(input)?;
+        <[u8; 64]>::try_from(bytes.as_slice()).map_err(|_| CryptoError::Internal)
+    }
+
+    struct Vector {
+        key: &'static str,
+        ciphertext: &'static str,
+        tag: &'static str,
+    }
+
+    fn aes_params<'a>(
+        iv: &'a [u8],
+        aad: &'a [u8],
+        tag_length: AesGcmTagLength,
+    ) -> AesGcmParameters<'a> {
+        AesGcmParameters::new(iv, aad, tag_length)
+    }
+
     #[test]
-    fn sha256_matches_empty_and_abc() -> Result<(), CryptoError> {
-        let empty = hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")?;
-        let abc = hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?;
-        assert_eq!(sha256(b"")?.as_slice(), empty.as_slice());
-        assert_eq!(sha256(b"abc")?.as_slice(), abc.as_slice());
+    fn digests_match_fips_known_answers() -> Result<(), CryptoError> {
+        let long = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(
+            sha1_legacy(b"abc").as_slice(),
+            hex("a9993e364706816aba3e25717850c26c9cd0d89d")?
+        );
+        assert_eq!(
+            sha256(b"abc").as_slice(),
+            hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?
+        );
+        assert_eq!(
+            sha384(b"abc").as_slice(),
+            hex(
+                "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+            )?
+        );
+        assert_eq!(
+            sha512(b"abc").as_slice(),
+            hex(
+                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+            )?
+        );
+        assert_eq!(
+            sha1_legacy(long).as_slice(),
+            hex("84983e441c3bd26ebaae4aa1f95129e5e54670f1")?
+        );
+        assert_eq!(
+            sha256(long).as_slice(),
+            hex("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")?
+        );
+        assert_eq!(
+            sha384(long).as_slice(),
+            hex(
+                "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b"
+            )?
+        );
+        assert_eq!(
+            sha512(long).as_slice(),
+            hex(
+                "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445"
+            )?
+        );
+        assert_eq!(sha1_legacy(b"").len(), 20);
+        assert_eq!(sha256(b"").len(), 32);
+        assert_eq!(sha384(b"").len(), 48);
+        assert_eq!(sha512(b"").len(), 64);
+        let dynamic = digest_bytes(DigestAlgorithm::Sha256, b"abc");
+        assert_eq!(dynamic.algorithm(), DigestAlgorithm::Sha256);
+        assert_eq!(dynamic.as_bytes(), sha256(b"abc"));
         Ok(())
     }
 
     #[test]
-    fn hmac_sha256_matches_rfc_4231_case_1() -> Result<(), CryptoError> {
+    fn hmac_matches_rfc4231_case_1_for_sha2() -> Result<(), CryptoError> {
         let key = [0x0b_u8; 20];
-        let expected = hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")?;
-        let tag = hmac_sha256_sign(&key, b"Hi There")?;
-        assert_eq!(tag.as_slice(), expected.as_slice());
-        hmac_sha256_verify(&key, b"Hi There", &tag)?;
-        let mut wrong = tag;
-        wrong[0] ^= 0x01;
+        let data = b"Hi There";
+        let cases = [
+            (
+                SecureHashAlgorithm::Sha256,
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            ),
+            (
+                SecureHashAlgorithm::Sha384,
+                "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6",
+            ),
+            (
+                SecureHashAlgorithm::Sha512,
+                "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+            ),
+        ];
+        for (algorithm, expected) in cases {
+            let tag = hmac_sign(algorithm, &key, data);
+            assert_eq!(tag.as_bytes(), hex(expected)?);
+            assert_eq!(tag.algorithm(), algorithm);
+            hmac_verify(algorithm, &key, data, tag.as_bytes())?;
+            let mut wrong = tag.as_bytes().to_vec();
+            let first = wrong.first_mut().ok_or(CryptoError::Internal)?;
+            *first ^= 1;
+            assert!(matches!(
+                hmac_verify(algorithm, &key, data, &wrong),
+                Err(CryptoError::MacMismatch)
+            ));
+            assert!(matches!(
+                hmac_verify(
+                    algorithm,
+                    &key,
+                    data,
+                    &tag.as_bytes()[..tag.as_bytes().len() - 1]
+                ),
+                Err(CryptoError::MacMismatch)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hmac_key_reuse_and_long_key_compression() -> Result<(), CryptoError> {
+        let key = [0xaa_u8; 131];
+        let data = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        let signing_key = HmacKey::new(SecureHashAlgorithm::Sha256, &key);
+        let first = signing_key.sign(data);
+        let second = signing_key.sign(data);
+        assert_eq!(first, second);
+        signing_key.verify(data, first.as_bytes())?;
         assert!(matches!(
-            hmac_sha256_verify(&key, b"Hi There", &wrong),
+            signing_key.verify(b"wrong", first.as_bytes()),
             Err(CryptoError::MacMismatch)
         ));
-        let empty = hmac_sha256_sign(b"", b"")?;
-        hmac_sha256_verify(b"", b"", &empty)?;
         Ok(())
     }
 
     #[test]
-    fn aes_128_gcm_matches_nist_empty_aad_and_rejects_truncation() -> Result<(), CryptoError> {
-        let key = [0_u8; 16];
-        let iv = [0_u8; 12];
+    fn aes_gcm_matches_nist_and_openssl_vectors() -> Result<(), CryptoError> {
+        let zero_key = [0_u8; 16];
+        let zero_iv = [0_u8; 12];
         let plaintext = [0_u8; 16];
+        let params = aes_params(&zero_iv, b"", AesGcmTagLength::Bits128);
         let expected = hex("0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")?;
-        let sealed = aes_gcm_seal(&key, &iv, b"", &plaintext, 128)?;
+        let sealed = aes_gcm_encrypt(&zero_key, params, &plaintext)?;
         assert_eq!(sealed, expected);
-        assert_eq!(aes_gcm_open(&key, &iv, b"", &sealed, 128)?, plaintext);
+        assert_eq!(aes_gcm_decrypt(&zero_key, params, &sealed)?, plaintext);
 
-        let empty_plain = aes_gcm_seal(&key, &iv, b"", b"", 128)?;
-        let empty_tag = hex("58e2fccefa7e3061367f1d57a4e7455a")?;
-        assert_eq!(empty_plain, empty_tag);
-        assert_eq!(aes_gcm_open(&key, &iv, b"", &empty_plain, 128)?, b"");
+        let iv = hex("0c17222d38434e59646f7a85")?;
+        let aad = hex("03101d2a3744515e6b7885929facb9c6d3e0ed")?;
+        let plaintext =
+            hex("05162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f20314253647")?;
+        let vectors = [
+            Vector {
+                key: "10171e252c333a41484f565d646b7279",
+                ciphertext: "3c77cd92140440359e5cf3c870ffc363a8bf36265e89dccdc0e16d43eece86ad36dcaf",
+                tag: "d309df5e95c8f1e5a199b0994b09ce40",
+            },
+            Vector {
+                key: "181f262d343b424950575e656c737a81888f969da4abb2b9",
+                ciphertext: "545a8708d8fc81886bf11044e68c48fcf0cc477090eea379a7944369d6755dcd7fa1f0",
+                tag: "4e1da83725dcfc34b819629dda53d9f1",
+            },
+            Vector {
+                key: "20272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f9",
+                ciphertext: "9cb9fda6f1f43d99575a63e18c28e9144271e0900298052b5e58e3e096996edef84b7b",
+                tag: "cc369eba30224bf1865c18db72b74304",
+            },
+        ];
+        for vector in vectors {
+            let key = hex(vector.key)?;
+            let mut expected = hex(vector.ciphertext)?;
+            expected.extend_from_slice(&hex(vector.tag)?);
+            let params = aes_params(&iv, &aad, AesGcmTagLength::Bits128);
+            let encrypted = aes_gcm_encrypt(&key, params, &plaintext)?;
+            assert_eq!(encrypted, expected);
+            assert_eq!(aes_gcm_decrypt(&key, params, &encrypted)?, plaintext);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aes_gcm_supports_every_webcrypto_tag_length() -> Result<(), CryptoError> {
+        let key = hex("10171e252c333a41484f565d646b7279")?;
+        let iv = hex("0c17222d38434e59646f7a85")?;
+        let aad = hex("03101d2a3744515e6b7885929facb9c6d3e0ed")?;
+        let plaintext =
+            hex("05162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f20314253647")?;
+        let ciphertext =
+            hex("3c77cd92140440359e5cf3c870ffc363a8bf36265e89dccdc0e16d43eece86ad36dcaf")?;
+        let full_tag = hex("d309df5e95c8f1e5a199b0994b09ce40")?;
+        for tag_length in [
+            AesGcmTagLength::Bits32,
+            AesGcmTagLength::Bits64,
+            AesGcmTagLength::Bits96,
+            AesGcmTagLength::Bits104,
+            AesGcmTagLength::Bits112,
+            AesGcmTagLength::Bits120,
+            AesGcmTagLength::Bits128,
+        ] {
+            let tag_bytes = tag_length.bytes();
+            let mut expected = ciphertext.clone();
+            expected.extend_from_slice(&full_tag[..tag_bytes]);
+            let params = aes_params(&iv, &aad, tag_length);
+            let encrypted = aes_gcm_encrypt(&key, params, &plaintext)?;
+            assert_eq!(encrypted.len(), plaintext.len() + tag_bytes);
+            assert_eq!(encrypted, expected);
+            assert_eq!(aes_gcm_decrypt(&key, params, &encrypted)?, plaintext);
+
+            let mut tampered = encrypted;
+            let tag_index = tampered.len() - 1;
+            let byte = tampered.get_mut(tag_index).ok_or(CryptoError::Internal)?;
+            *byte ^= 1;
+            assert!(matches!(
+                aes_gcm_decrypt(&key, params, &tampered),
+                Err(CryptoError::DecryptFailed)
+            ));
+        }
+        assert!(matches!(
+            AesGcmTagLength::try_from(24),
+            Err(CryptoError::InvalidTagLengthBits { actual: 24 })
+        ));
+        assert!(matches!(
+            AesGcmTagLength::try_from(129),
+            Err(CryptoError::InvalidTagLengthBits { actual: 129 })
+        ));
+        assert_eq!(AesGcmTagLength::try_from(104)?, AesGcmTagLength::Bits104);
+        Ok(())
+    }
+
+    #[test]
+    fn aes_gcm_supports_non96_bit_ivs_and_rejects_bad_inputs() -> Result<(), CryptoError> {
+        let key = hex("20272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f9")?;
+        let iv32 = hex("202b36414c57626d78838e99a4afbac5d0dbe6f1fc07121d28333e49545f6a75")?;
+        let aad = hex("03101d2a3744515e6b7885929facb9c6d3e0ed")?;
+        let plaintext =
+            hex("05162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f20314253647")?;
+        let mut expected =
+            hex("14341d56f45de2d0b2e0f564b339defa7f687fb79c2d0d28ddfd3b1ba0517986ca5e9a")?;
+        expected.extend_from_slice(&hex("cbebbe32160b021b6811a5f1bc66aa44")?);
+        let params = aes_params(&iv32, &aad, AesGcmTagLength::Bits128);
+        let encrypted = aes_gcm_encrypt(&key, params, &plaintext)?;
+        assert_eq!(encrypted, expected);
+        assert_eq!(aes_gcm_decrypt(&key, params, &encrypted)?, plaintext);
+
+        let key128 = hex("10171e252c333a41484f565d646b7279")?;
+        let iv8 = hex("08131e29343f4a55")?;
+        let short_plaintext = hex("05162738495a6b7c8d9eafc0d1e2f30415")?;
+        let mut short_expected = hex("c46399116ebb5c487da96d26312bec6fa9")?;
+        short_expected.extend_from_slice(&hex("74a9d153befcdd683de297089d6aea9b")?);
+        let no_aad = aes_params(&iv8, b"", AesGcmTagLength::Bits128);
+        assert_eq!(
+            aes_gcm_encrypt(&key128, no_aad, &short_plaintext)?,
+            short_expected
+        );
+        assert_eq!(
+            aes_gcm_decrypt(&key128, no_aad, &short_expected)?,
+            short_plaintext
+        );
 
         assert!(matches!(
-            aes_gcm_seal(&key, &iv, b"", &plaintext, 96),
-            Err(CryptoError::UnsupportedTagLength)
+            aes_gcm_encrypt(&key128[..15], no_aad, &short_plaintext),
+            Err(CryptoError::InvalidAesKeyLength { actual: 15 })
+        ));
+        let empty_iv = aes_params(b"", b"", AesGcmTagLength::Bits128);
+        assert!(matches!(
+            aes_gcm_encrypt(&key128, empty_iv, &short_plaintext),
+            Err(CryptoError::InvalidIvLength { actual: 0 })
         ));
         assert!(matches!(
-            aes_gcm_seal(&key, &[0_u8; 8], b"", &plaintext, 128),
-            Err(CryptoError::InvalidIv)
+            aes_gcm_decrypt(&key128, no_aad, &[0_u8; 3]),
+            Err(CryptoError::CiphertextTooShort {
+                actual: 3,
+                tag_bytes: 16
+            })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn hkdf_matches_rfc5869_and_cross_checked_sha2_vectors() -> Result<(), CryptoError> {
+        let salt = hex("000102030405060708090a0b0c")?;
+        let info = hex("f0f1f2f3f4f5f6f7f8f9")?;
+        let ikm = [0x0b_u8; 22];
+        let mut out = [0_u8; 42];
+        hkdf_derive(SecureHashAlgorithm::Sha256, &salt, &ikm, &info, &mut out)?;
+        assert_eq!(
+            out.as_slice(),
+            hex(
+                "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+            )?
+        );
+
+        let ikm = b"key material";
+        let info = b"context";
+        let mut out384 = [0_u8; 48];
+        hkdf_derive(SecureHashAlgorithm::Sha384, &salt, ikm, info, &mut out384)?;
+        assert_eq!(
+            out384.as_slice(),
+            hex(
+                "41486a149f48910f5a8092e6eb81bb1a21b92c364115a658594fb5c1b14f6131500208168f8f26bf7774acc16205b949"
+            )?
+        );
+        let mut out512 = [0_u8; 64];
+        hkdf_derive(SecureHashAlgorithm::Sha512, &salt, ikm, info, &mut out512)?;
+        assert_eq!(
+            out512.as_slice(),
+            hex(
+                "9bdc90c6e171f9a786f67ec3a38bb1c4892e3305775298e1aca766d994c75c35feb72b377046e4daf3449a892c6437aa0a190acebca7173c1560b5f083e0af08"
+            )?
+        );
+
+        let mut empty = [];
+        hkdf_derive(SecureHashAlgorithm::Sha256, b"", b"", b"", &mut empty)?;
+        let maximum = 255 * SecureHashAlgorithm::Sha256.output_len();
+        let mut too_long = vec![0_u8; maximum + 1];
         assert!(matches!(
-            aes_gcm_seal(&[0_u8; 15], &iv, b"", &plaintext, 128),
-            Err(CryptoError::InvalidKeyLength)
+            hkdf_derive(SecureHashAlgorithm::Sha256, &salt, ikm, info, &mut too_long),
+            Err(CryptoError::HkdfOutputTooLong {
+                requested,
+                maximum: seen_maximum
+            }) if requested == maximum + 1 && seen_maximum == maximum
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn pbkdf2_matches_cross_checked_sha2_vectors_and_verifies() -> Result<(), CryptoError> {
+        let one = NonZeroU32::new(1).ok_or(CryptoError::Internal)?;
+        let two = NonZeroU32::new(2).ok_or(CryptoError::Internal)?;
+        let many = NonZeroU32::new(4096).ok_or(CryptoError::Internal)?;
+
+        let mut out256 = [0_u8; 32];
+        pbkdf2_derive(
+            SecureHashAlgorithm::Sha256,
+            one,
+            b"salt",
+            b"password",
+            &mut out256,
+        )?;
+        assert_eq!(
+            out256.as_slice(),
+            hex("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")?
+        );
+        pbkdf2_verify(
+            SecureHashAlgorithm::Sha256,
+            one,
+            b"salt",
+            b"password",
+            &out256,
+        )?;
+        let mut wrong = out256;
+        wrong[0] ^= 1;
         assert!(matches!(
-            aes_gcm_open(&key, &iv, b"", &[0_u8; 10], 128),
-            Err(CryptoError::DecryptFailed)
-        ));
-        let mut tampered = sealed;
-        let last = tampered.last_mut().ok_or(CryptoError::Internal)?;
-        *last ^= 0x01;
-        assert!(matches!(
-            aes_gcm_open(&key, &iv, b"", &tampered, 128),
-            Err(CryptoError::DecryptFailed)
+            pbkdf2_verify(
+                SecureHashAlgorithm::Sha256,
+                one,
+                b"salt",
+                b"password",
+                &wrong
+            ),
+            Err(CryptoError::MacMismatch)
         ));
 
-        let key256 = [9_u8; 32];
-        let aad = b"associated";
-        let message = b"round trip";
-        let sealed256 = aes_gcm_seal(&key256, &iv, aad, message, 128)?;
-        assert_eq!(aes_gcm_open(&key256, &iv, aad, &sealed256, 128)?, message);
-        assert!(matches!(
-            aes_gcm_open(&key256, &iv, b"other", &sealed256, 128),
-            Err(CryptoError::DecryptFailed)
+        let mut out384 = [0_u8; 48];
+        pbkdf2_derive(
+            SecureHashAlgorithm::Sha384,
+            two,
+            b"salt",
+            b"password",
+            &mut out384,
+        )?;
+        assert_eq!(
+            out384.as_slice(),
+            hex(
+                "54f775c6d790f21930459162fc535dbf04a939185127016a04176a0730c6f1f4fb48832ad1261baadd2cedd50814b1c8"
+            )?
+        );
+        let mut out512 = [0_u8; 64];
+        pbkdf2_derive(
+            SecureHashAlgorithm::Sha512,
+            many,
+            b"salt",
+            b"password",
+            &mut out512,
+        )?;
+        assert_eq!(
+            out512.as_slice(),
+            hex(
+                "d197b1b33db0143e018b12f3d1d1479e6cdebdcc97c5c0f87f6902e072f457b5143f30602641b3d55cd335988cb36b84376060ecd532e039b742a239434af2d5"
+            )?
+        );
+        let mut empty = [];
+        pbkdf2_derive(SecureHashAlgorithm::Sha256, one, b"", b"", &mut empty)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ed25519_matches_rfc8032_and_rejects_bad_or_small_order_inputs() -> Result<(), CryptoError> {
+        let seed = fixed32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?;
+        let expected_public =
+            fixed32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?;
+        let expected_signature = fixed64(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        )?;
+        let key = Ed25519SigningKey::from_seed(&seed)?;
+        assert_eq!(key.public_key_bytes(), expected_public);
+        assert_eq!(key.sign(b"")?, expected_signature);
+        assert!(ed25519_verify(&expected_public, b"", &expected_signature));
+
+        let mut wrong_message_signature = expected_signature;
+        assert!(!ed25519_verify(
+            &expected_public,
+            b"x",
+            &wrong_message_signature
         ));
+        wrong_message_signature[10] ^= 1;
+        assert!(!ed25519_verify(
+            &expected_public,
+            b"",
+            &wrong_message_signature
+        ));
+
+        let mut identity_key = [0_u8; 32];
+        identity_key[0] = 1;
+        let mut identity_signature = [0_u8; 64];
+        identity_signature[0] = 1;
+        assert!(!ed25519_verify(&identity_key, b"test", &identity_signature));
+
+        let mut small_order_r = expected_signature;
+        small_order_r[..32].copy_from_slice(&[0_u8; 32]);
+        assert!(!ed25519_verify(&expected_public, b"", &small_order_r));
+
+        let mut noncanonical_key = [0_u8; 32];
+        noncanonical_key[0] = 0xed;
+        for byte in &mut noncanonical_key[1..31] {
+            *byte = 0xff;
+        }
+        noncanonical_key[31] = 0x7f;
+        assert!(!ed25519_verify(&noncanonical_key, b"", &expected_signature));
+        Ok(())
+    }
+
+    #[test]
+    fn x25519_matches_rfc7748_and_rejects_all_zero_secret() -> Result<(), CryptoError> {
+        let private_bytes =
+            fixed32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")?;
+        let peer = fixed32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")?;
+        let expected_public =
+            fixed32("1c9fd88f45606d932a80c71824ae151d15d73e77de38e8e000852e614fae7019")?;
+        let expected_secret =
+            fixed32("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")?;
+        let private = X25519PrivateKey::from_bytes(&private_bytes)?;
+        assert_eq!(private.public_key_bytes()?, expected_public);
+        assert_eq!(private.derive_shared_secret(&peer)?, expected_secret);
+        assert!(matches!(
+            private.derive_shared_secret(&[0_u8; 32]),
+            Err(CryptoError::KeyAgreementFailed)
+        ));
+
+        let generated = X25519PrivateKey::generate()?;
+        let generated_public = generated.public_key_bytes()?;
+        let first = generated.derive_shared_secret(&generated_public)?;
+        let second = generated.derive_shared_secret(&generated_public)?;
+        assert_eq!(first, second);
         Ok(())
     }
 }

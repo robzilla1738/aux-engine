@@ -223,7 +223,7 @@ impl TestAuthenticator {
         let (public_key, pkcs8) = generate_identity()?;
         let authenticator_data = attested_auth_data(&rp_id, &id, &public_key)?;
         let client_data_json = client_data(CREATE_TYPE, &challenge, &origin)?;
-        let message = signed_message(&authenticator_data, &client_data_json)?;
+        let message = signed_message(&authenticator_data, &client_data_json);
         let signature = sign_with(&pkcs8, &message)?;
         let attestation = Attestation {
             credential_id: id,
@@ -286,9 +286,9 @@ impl TestAuthenticator {
             .ok_or(WebAuthnError::Internal)?;
         let public_key = credential.public_key;
         let pkcs8 = credential.pkcs8.bytes.clone();
-        let authenticator_data = assertion_auth_data(&rp_id, sign_count)?;
+        let authenticator_data = assertion_auth_data(&rp_id, sign_count);
         let client_data_json = client_data(GET_TYPE, &challenge, &origin)?;
-        let message = signed_message(&authenticator_data, &client_data_json)?;
+        let message = signed_message(&authenticator_data, &client_data_json);
         let signature = sign_with(&pkcs8, &message)?;
         let assertion = Assertion {
             credential_id: id,
@@ -365,7 +365,7 @@ impl Attestation {
         if parsed.flags != CREATE_FLAGS || parsed.sign_count != 0 {
             return Err(WebAuthnError::VerificationFailed);
         }
-        if parsed.rp_id_hash != sha256(rp_id.as_bytes())?.as_ref() {
+        if parsed.rp_id_hash != sha256(rp_id.as_bytes()).as_slice() {
             return Err(WebAuthnError::VerificationFailed);
         }
         if parsed.credential_id != Some(self.credential_id.as_ref()) {
@@ -374,7 +374,7 @@ impl Attestation {
         if parsed.public_key != Some(self.public_key.as_ref()) {
             return Err(WebAuthnError::VerificationFailed);
         }
-        let message = signed_message(&self.authenticator_data, &self.client_data_json)?;
+        let message = signed_message(&self.authenticator_data, &self.client_data_json);
         verify_with(&self.public_key, &message, &self.signature)
     }
 }
@@ -418,10 +418,10 @@ impl Assertion {
         if parsed.credential_id.is_some() || parsed.public_key.is_some() {
             return Err(WebAuthnError::VerificationFailed);
         }
-        if parsed.rp_id_hash != sha256(rp_id.as_bytes())?.as_ref() {
+        if parsed.rp_id_hash != sha256(rp_id.as_bytes()).as_slice() {
             return Err(WebAuthnError::VerificationFailed);
         }
-        let message = signed_message(&self.authenticator_data, &self.client_data_json)?;
+        let message = signed_message(&self.authenticator_data, &self.client_data_json);
         verify_with(public_key, &message, &self.signature)
     }
 }
@@ -439,7 +439,7 @@ fn attested_auth_data(
     id: &[u8; CREDENTIAL_ID_LEN],
     public_key: &[u8; PUBLIC_KEY_LEN],
 ) -> Result<Vec<u8>, WebAuthnError> {
-    let mut out = auth_head(rp_id, CREATE_FLAGS, 0)?;
+    let mut out = auth_head(rp_id, CREATE_FLAGS, 0);
     out.extend_from_slice(&[0_u8; CREDENTIAL_ID_LEN]);
     let id_len = u16::try_from(CREDENTIAL_ID_LEN).map_err(|_| WebAuthnError::Internal)?;
     out.extend_from_slice(&id_len.to_be_bytes());
@@ -448,16 +448,16 @@ fn attested_auth_data(
     Ok(out)
 }
 
-fn assertion_auth_data(rp_id: &str, sign_count: u32) -> Result<Vec<u8>, WebAuthnError> {
+fn assertion_auth_data(rp_id: &str, sign_count: u32) -> Vec<u8> {
     auth_head(rp_id, GET_FLAGS, sign_count)
 }
 
-fn auth_head(rp_id: &str, flags: u8, sign_count: u32) -> Result<Vec<u8>, WebAuthnError> {
+fn auth_head(rp_id: &str, flags: u8, sign_count: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(AUTH_DATA_HEAD);
-    out.extend_from_slice(&sha256(rp_id.as_bytes())?);
+    out.extend_from_slice(&sha256(rp_id.as_bytes()));
     out.push(flags);
     out.extend_from_slice(&sign_count.to_be_bytes());
-    Ok(out)
+    out
 }
 
 fn parse_auth(data: &[u8]) -> Result<AuthView<'_>, WebAuthnError> {
@@ -520,8 +520,8 @@ fn parse_auth(data: &[u8]) -> Result<AuthView<'_>, WebAuthnError> {
     })
 }
 
-fn sha256(data: &[u8]) -> Result<[u8; 32], WebAuthnError> {
-    crypto::sha256(data).map_err(|_| WebAuthnError::Internal)
+fn sha256(data: &[u8]) -> [u8; 32] {
+    crypto::sha256(data)
 }
 
 fn client_data(kind: &str, challenge: &[u8], origin: &str) -> Result<String, WebAuthnError> {
@@ -531,15 +531,12 @@ fn client_data(kind: &str, challenge: &[u8], origin: &str) -> Result<String, Web
     ))
 }
 
-fn signed_message(
-    authenticator_data: &[u8],
-    client_data_json: &str,
-) -> Result<Vec<u8>, WebAuthnError> {
-    let hash = sha256(client_data_json.as_bytes())?;
+fn signed_message(authenticator_data: &[u8], client_data_json: &str) -> Vec<u8> {
+    let hash = sha256(client_data_json.as_bytes());
     let mut message = Vec::with_capacity(authenticator_data.len().saturating_add(hash.len()));
     message.extend_from_slice(authenticator_data);
     message.extend_from_slice(&hash);
-    Ok(message)
+    message
 }
 
 fn generate_identity() -> Result<([u8; PUBLIC_KEY_LEN], Vec<u8>), WebAuthnError> {

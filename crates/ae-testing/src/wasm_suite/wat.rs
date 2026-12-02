@@ -483,7 +483,7 @@ fn parse_type_use_index(
                 types
                     .get(id)
                     .copied()
-                    .ok_or_else(|| WatError::invalid("unknown type"))
+                    .ok_or_else(|| WatError::malformed("unknown type"))
             } else {
                 parse_u32_text(text)
             }
@@ -641,10 +641,15 @@ fn append_params(
         return Err(WatError::malformed("unexpected token"));
     }
     if let (Some(names), Some(name)) = (names, name) {
-        names.insert(
-            name,
-            u32::try_from(first_index).map_err(|_| WatError::invalid("too many locals"))?,
-        );
+        if names
+            .insert(
+                name,
+                u32::try_from(first_index).map_err(|_| WatError::invalid("too many locals"))?,
+            )
+            .is_some()
+        {
+            return Err(WatError::malformed("duplicate local"));
+        }
     }
     Ok(())
 }
@@ -1154,7 +1159,7 @@ impl Compiler {
             if let Some(name) = &seed.name {
                 if names.insert(name.clone(), index).is_some() {
                     let what = match seed.kind {
-                        EntKind::Func => "duplicate function",
+                        EntKind::Func => "duplicate func",
                         EntKind::Table => "duplicate table",
                         EntKind::Memory => "duplicate memory",
                         EntKind::Global => "duplicate global",
@@ -1241,11 +1246,22 @@ impl Compiler {
         results: &[Vt],
     ) -> Result<u32, WatError> {
         if let Some(index) = type_use {
-            if let Some(composite) = self.explicit_composite(index) {
-                if matches!(composite, Composite::Func { params: want_params, results: want_results } if (!params.is_empty() || !results.is_empty()) && (want_params != params || want_results != results))
-                {
-                    return Err(WatError::malformed("inline function type"));
+            match self.composite(index) {
+                Some(Composite::Func {
+                    params: want_params,
+                    results: want_results,
+                }) => {
+                    if (!params.is_empty() || !results.is_empty())
+                        && (want_params != params || want_results != results)
+                    {
+                        return Err(WatError::malformed("inline function type"));
+                    }
                 }
+                Some(_) => return Err(WatError::malformed("inline function type")),
+                None if !params.is_empty() || !results.is_empty() => {
+                    return Err(WatError::malformed("unknown type"));
+                }
+                None => {}
             }
             return Ok(index);
         }
@@ -1388,15 +1404,30 @@ impl Compiler {
                         return Err(WatError::malformed("unexpected token"));
                     }
                     if let Some(name) = name {
-                        local_names.insert(
-                            name,
-                            u32::try_from(start)
-                                .map_err(|_| WatError::invalid("too many locals"))?,
-                        );
+                        if local_names
+                            .insert(
+                                name,
+                                u32::try_from(start)
+                                    .map_err(|_| WatError::invalid("too many locals"))?,
+                            )
+                            .is_some()
+                        {
+                            return Err(WatError::malformed("duplicate local"));
+                        }
                     }
                     at += 1;
                 }
                 _ => break,
+            }
+        }
+        for node in &rest[at..] {
+            if let Sexp::List(part) = node
+                && matches!(
+                    head(part),
+                    Some("type") | Some("param") | Some("result") | Some("local")
+                )
+            {
+                return Err(WatError::malformed("unexpected token"));
             }
         }
         if seed.imported && at != rest.len() {
@@ -2903,7 +2934,7 @@ impl InstrCompiler<'_, '_> {
                 self.out.push(0x0B);
                 let _ = self.labels.pop();
             }
-            "then" | "else" => return Err(WatError::malformed("unexpected token")),
+            "then" | "else" | "end" => return Err(WatError::malformed("unexpected token")),
             _ => {
                 // Folded plain instruction: operands are nested suffixes and precede the opcode.
                 let mut immediates = Vec::new();

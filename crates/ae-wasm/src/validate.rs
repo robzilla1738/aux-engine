@@ -2712,6 +2712,64 @@ impl Checker<'_> {
                     field: field_index,
                 });
             }
+            sub @ (0x18 | 0x19) => {
+                let flags = reader.u8()?;
+                if flags & 0xFC != 0 {
+                    return Err(Error::malformed(reader.abs(), "malformed br_on_cast flags"));
+                }
+                let label = reader.u32()?;
+                let ht1 = parse_heap(reader)?;
+                let ht2 = parse_heap(reader)?;
+                let rt1 = RefType {
+                    nullable: flags & 1 != 0,
+                    heap: ht1,
+                };
+                let rt2 = RefType {
+                    nullable: flags & 2 != 0,
+                    heap: ht2,
+                };
+                // The target type must be a subtype of the source type.
+                let rt1_val = ValType::Ref(rt1);
+                let rt2_val = ValType::Ref(rt2);
+                if !val_subtype(self.types, rt2_val, rt1_val) {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                // The label must be a reference target whose last type
+                // accepts the narrowed or difference reference type.
+                let types = self.label_types(label)?;
+                let Some(last) = types.last() else {
+                    return Err(Error::invalid("type mismatch"));
+                };
+                let diff = RefType {
+                    nullable: if rt2.nullable { false } else { rt1.nullable },
+                    heap: rt1.heap,
+                };
+                let branched = if sub == 0x18 {
+                    rt2_val
+                } else {
+                    ValType::Ref(diff)
+                };
+                if !val_subtype(self.types, branched, *last) {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                // Input: the label prefix followed by the source reference;
+                // output: the prefix followed by the fallthrough type.
+                self.pop_expect(rt1_val)?;
+                let prefix = types[..types.len() - 1].to_vec();
+                self.pop_types(&prefix)?;
+                self.push_types(&prefix)?;
+                self.push_val(if sub == 0x18 {
+                    ValType::Ref(diff)
+                } else {
+                    rt2_val
+                })?;
+                self.ops.push(Op::BrOnCast {
+                    label,
+                    rt2_nullable: rt2.nullable,
+                    rt2_heap: rt2.heap,
+                    fail: sub == 0x19,
+                });
+            }
             sub @ (0x14..=0x17) => {
                 let heap = parse_heap(reader)?;
                 if let HeapType::Index(index) = heap {

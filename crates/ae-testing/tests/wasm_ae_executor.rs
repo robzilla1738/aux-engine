@@ -621,3 +621,49 @@ fn ref_test_and_ref_cast_match_runtime_types() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn br_on_cast_branches_on_runtime_type_matches() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (type $point (struct (field $x (mut i32))))
+          (type $ia (array (mut i32)))
+          (func (export "taken") (result i32)
+            (block $b (result (ref $point))
+              (struct.new $point (i32.const 7))
+              (br_on_cast $b (ref any) (ref $point))
+              drop
+              (struct.new $point (i32.const 0))
+            )
+            (struct.get $point 0)
+          )
+          (func (export "miss") (result i32)
+            (block $b (result (ref $point))
+              (array.new $ia (i32.const 0) (i32.const 1))
+              (br_on_cast $b (ref any) (ref $point))
+              drop
+              (struct.new $point (i32.const 9))
+            )
+            (struct.get $point 0)
+          )
+          (func (export "fail_taken") (result i32)
+            (block $b (result (ref null any))
+              (array.new $ia (i32.const 0) (i32.const 1))
+              (br_on_cast_fail $b (ref any) (ref $point))
+              drop
+              (ref.null any)
+            )
+            (ref.is_null)
+          )
+        )
+        (assert_return (invoke "taken") (i32.const 7))
+        (assert_return (invoke "miss") (i32.const 9))
+        (assert_return (invoke "fail_taken") (i32.const 0))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

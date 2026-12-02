@@ -2285,6 +2285,12 @@ fn scan_const_expr(reader: &Reader<'_>) -> Result<(), Error> {
                 0x14..=0x17 => {
                     scan.s33()?;
                 }
+                0x18 | 0x19 => {
+                    scan.u8()?;
+                    scan.u32()?;
+                    scan.s33()?;
+                    scan.s33()?;
+                }
                 0x1A..=0x1E => {}
                 _ => return Err(Error::unsupported("instruction")),
             },

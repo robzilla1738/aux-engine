@@ -1980,6 +1980,29 @@ impl StoreInner {
                     jump(label, stack, ctrls, pc)?;
                 }
             }
+            Op::BrOnCast {
+                label,
+                rt2_nullable,
+                rt2_heap,
+                fail,
+            } => {
+                // The reference stays on the stack in both outcomes: taken
+                // branches carry it as the final label operand, and the
+                // fallthrough keeps it for the narrowed continuation.
+                let value = *stack.last().ok_or(Error::broken("stack"))?;
+                let is_null = matches!(
+                    value,
+                    Value::NullRef(_)
+                        | Value::ExternRef(None)
+                        | Value::FuncRef(None)
+                        | Value::ExnRef(None)
+                );
+                let matches_target =
+                    self.ref_type_matches(env, &value, rt2_heap)? || (rt2_nullable && is_null);
+                if matches_target != fail {
+                    jump(label, stack, ctrls, pc)?;
+                }
+            }
             Op::BrOnNull(label) => match pop_heap_ref(stack)? {
                 HeapRef::Func(None)
                 | HeapRef::Exn(None)

@@ -3038,6 +3038,8 @@ impl InstrCompiler<'_, '_> {
                                 ))
                                 || (name == "select" && head(part) == Some("result"))
                                 || (matches!(name, "ref.test" | "ref.cast")
+                                    && head(part) == Some("ref"))
+                                || (name.starts_with("br_on_cast")
                                     && head(part) == Some("ref")) =>
                         {
                             immediates.push(node.clone());
@@ -3561,6 +3563,55 @@ impl InstrCompiler<'_, '_> {
                 );
                 Ok(())
             }
+            "br_on_cast" | "br_on_cast_fail" => {
+                // Immediates: optional label atom first, then two reftype
+                // lists encoding the source and target types.
+                let mut flags = 0u8;
+                let mut heap_types = Vec::new();
+                let mut label_node = None;
+                for node in args {
+                    match node {
+                        Sexp::Atom(_) => {
+                            if label_node.is_some() {
+                                return Err(WatError::malformed("unexpected token"));
+                            }
+                            label_node = Some(node.clone());
+                        }
+                        Sexp::List(part) => {
+                            if head(part) != Some("ref") {
+                                return Err(WatError::malformed("unexpected token"));
+                            }
+                            let mut at = 1;
+                            let nullable = if atom(part, at) == Some("null") {
+                                at += 1;
+                                true
+                            } else {
+                                false
+                            };
+                            let ht = parse_heap_type(part, &mut at, &self.module.type_names)?;
+                            heap_types.push((nullable, ht));
+                        }
+                        Sexp::String(_) => return Err(WatError::malformed("unexpected token")),
+                    }
+                }
+                if heap_types.len() != 2 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                if heap_types[0].0 {
+                    flags |= 1;
+                }
+                if heap_types[1].0 {
+                    flags |= 2;
+                }
+                let label = self.resolve_label(label_node.as_ref().or(None))?;
+                self.out.push(0xFB);
+                uleb(self.out, if name == "br_on_cast" { 0x18 } else { 0x19 });
+                self.out.push(flags);
+                uleb(self.out, label);
+                sleb_heap(self.out, heap_types[0].1);
+                sleb_heap(self.out, heap_types[1].1);
+                Ok(())
+            }
             "ref.test" | "ref.cast" => {
                 let Some(node) = args.first() else {
                     return Err(WatError::malformed("type test expects a reference type"));
@@ -3710,12 +3761,10 @@ impl InstrCompiler<'_, '_> {
                 uleb(self.out, if name == "i31.get_s" { 0x1D } else { 0x1E });
                 Ok(())
             }
-            _ if name.starts_with("array.") || name.starts_with("br_on_cast") => {
-                Err(WatError::unsupported(
-                    "gc",
-                    "GC struct/array reference-value execution is not implemented by ae-wasm",
-                ))
-            }
+            _ if name.starts_with("array.") => Err(WatError::unsupported(
+                "gc",
+                "GC struct/array reference-value execution is not implemented by ae-wasm",
+            )),
             "current_memory"
             | "grow_memory"
             | "get_local"

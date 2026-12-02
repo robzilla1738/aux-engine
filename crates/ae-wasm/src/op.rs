@@ -723,6 +723,15 @@ pub(crate) enum Op {
         nullable: bool,
         heap: crate::types::HeapType,
     },
+    /// `br_on_cast`/`br_on_cast_fail`: test the reference on top of the
+    /// stack against the target type and branch with it when the outcome
+    /// matches the instruction polarity.
+    BrOnCast {
+        label: u32,
+        rt2_nullable: bool,
+        rt2_heap: crate::types::HeapType,
+        fail: bool,
+    },
     Drop,
     Select,
     LocalGet(u32),

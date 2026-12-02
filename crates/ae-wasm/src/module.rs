@@ -1514,15 +1514,13 @@ fn parse_table_heap(
     };
     let ty = ValType::Ref(RefType { nullable, heap });
     check_valtype_heap(types, ty)?;
-    if !executable_type(types, ty)
-        || (!matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) && !func_heap(types, heap))
-    {
-        return Err(Error::unsupported("table type"));
-    }
-    let kind = if matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) {
-        ElemKind::Extern
-    } else {
+    // Non-executable heaps are still represented: validation must see the
+    // real table type so element and indirect-call mismatches fire before the
+    // unsupported-feature rejection, which happens after validation.
+    let kind = if func_heap(types, heap) {
         ElemKind::Func
+    } else {
+        ElemKind::Extern
     };
     Ok((kind, nullable, heap))
 }
@@ -1578,6 +1576,14 @@ fn require_table_elem(
 /// defining instance or host.
 fn check_nonnull_tables(module: &Module) -> Result<(), Error> {
     for table in &module.tables {
+        // Tables outside the executable surface are rejected only now, after
+        // validation, so genuinely invalid modules report their invalidness.
+        let heap = table.heap;
+        if !matches!(heap, HeapType::Abstract(AbstractHeap::Extern))
+            && !func_heap(&module.types, heap)
+        {
+            return Err(Error::unsupported("table type"));
+        }
         if !table.nullable && !table.imported && table.init.is_none() {
             return Err(Error::invalid("type mismatch"));
         }

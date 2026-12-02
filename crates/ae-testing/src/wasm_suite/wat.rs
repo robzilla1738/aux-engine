@@ -3098,7 +3098,7 @@ impl InstrCompiler<'_, '_> {
                 if usize::try_from(*index).unwrap_or(usize::MAX) < params.saturating_add(locals) {
                     Ok(*index)
                 } else {
-                    Err(WatError::invalid("unknown local"))
+                    Err(WatError::invalid(format!("unknown local {index}")))
                 }
             }
             (Idx::Num(index), None) => Ok(*index),

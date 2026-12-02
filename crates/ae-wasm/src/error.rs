@@ -2,6 +2,7 @@
 //!
 //! Untrusted bytes and host results return these values. They do not panic.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use ae_gc::GcError;
@@ -14,7 +15,7 @@ pub enum Error {
         /// Absolute offset of the failing byte, when known.
         offset: usize,
         /// What the grammar rejected.
-        detail: &'static str,
+        detail: Cow<'static, str>,
     },
     /// The module is well-formed but fails validation.
     Invalid {
@@ -87,7 +88,18 @@ pub enum Trap {
 
 impl Error {
     pub(crate) const fn malformed(offset: usize, detail: &'static str) -> Self {
-        Self::Malformed { offset, detail }
+        Self::Malformed {
+            offset,
+            detail: Cow::Borrowed(detail),
+        }
+    }
+
+    /// Malformed with a byte-dependent diagnostic, such as `illegal opcode ff`.
+    pub(crate) fn malformed_owned(offset: usize, detail: String) -> Self {
+        Self::Malformed {
+            offset,
+            detail: Cow::Owned(detail),
+        }
     }
 
     pub(crate) const fn invalid(detail: &'static str) -> Self {

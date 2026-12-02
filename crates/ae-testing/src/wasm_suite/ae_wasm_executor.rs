@@ -333,7 +333,7 @@ fn engine_error(err: EngineError, phase: Phase) -> WasmExecutionError {
     match err {
         EngineError::Malformed { detail, .. } => WasmExecutionError {
             kind: WasmExecutionErrorKind::Malformed,
-            message: malformed_message(detail).to_string(),
+            message: malformed_message(&detail).to_string(),
         },
         EngineError::Invalid { detail } => WasmExecutionError {
             kind: WasmExecutionErrorKind::Invalid,

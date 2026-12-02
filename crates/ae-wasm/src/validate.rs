@@ -693,7 +693,10 @@ impl Checker<'_> {
             0xFC => self.trunc_sat(reader),
             0xFD => self.simd(reader, offset),
             byte if unsupported_opcode(byte) => Err(Error::unsupported("instruction")),
-            _ => Err(Error::malformed(offset, "opcode")),
+            byte => Err(Error::malformed_owned(
+                offset,
+                format!("illegal opcode {byte:02x}"),
+            )),
         }
     }
 

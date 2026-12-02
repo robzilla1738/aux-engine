@@ -60,6 +60,7 @@
 
 use crate::binary::Reader;
 use crate::error::Error;
+use crate::op::Op;
 use crate::types::{
     AbstractHeap, ArrayType, Composite, DefType, FieldType, FuncType, GlobalType, HeapType,
     MemType, Mutability, RefType, StorageType, StructType, ValType, canonicalize, check_i32_limits,
@@ -930,6 +931,23 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     if let Some(declared) = module.data_count {
         if to_index(declared)? != module.data.len() {
             return Err(Error::malformed(0, "data count"));
+        }
+    }
+    // Spec: WebAssembly 3.0 §5.5.15. Without a data count section no function
+    // may reference data segments at all — `memory.init` and `data.drop` are
+    // malformed outright, since their indices cannot be checked before use.
+    if module.data_count.is_none() {
+        for func in &module.funcs {
+            let FuncKind::Defined(body) = &func.kind else {
+                continue;
+            };
+            if body
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::MemoryInit { .. } | Op::DataDrop { .. }))
+            {
+                return Err(Error::malformed(0, "data count section required"));
+            }
         }
     }
     // Code precedes the data section, so `memory.init` indices are checked here.

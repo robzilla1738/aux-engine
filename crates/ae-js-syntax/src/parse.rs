@@ -61,12 +61,30 @@ impl std::error::Error for SyntaxError {}
 /// Returns [`SyntaxError`] for invalid syntax, rejected language features, or a host
 /// stack guard trip. Does not panic.
 pub fn parse_script(source: &str) -> Result<Script, SyntaxError> {
+    parse_script_with_strict(source, false)
+}
+
+/// Parses `source` as a script in a context whose strictness is inherited.
+///
+/// This is required for direct `eval`: ECMA-262 §19.2.1.1 makes eval code strict
+/// when the direct caller is strict even when the eval source has no directive.
+/// The parser first builds the same AST as [`parse_script`], then propagates the
+/// inherited strictness through nested functions exactly as it does for a
+/// `"use strict"` directive and runs the strict early-error pass.
+///
+/// # Errors
+/// Returns [`SyntaxError`] for invalid syntax, strict early errors, rejected
+/// language features, or a host stack guard trip. Does not panic.
+pub fn parse_script_with_strict(
+    source: &str,
+    inherited_strict: bool,
+) -> Result<Script, SyntaxError> {
     let mut parser = Parser::new(source)?;
     let mut body = parser.parse_stmt_list(0, true)?;
     if parser.cur.kind != Tok::Eof {
         return Err(parser.err("unexpected token after script"));
     }
-    let strict = has_use_strict(&body);
+    let strict = inherited_strict || has_use_strict(&body);
     if strict {
         propagate_strict(&mut body);
         enforce_strict_list(&body)?;
@@ -2121,6 +2139,7 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
         Stmt::Return(None) => Ok(()),
         Stmt::Var { decls, .. } => {
             for decl in decls {
+                reject_strict_eval_or_arguments_binding(&decl.binding)?;
                 if let Some(init) = &decl.init {
                     enforce_strict_expr(init)?;
                 }
@@ -2181,6 +2200,9 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
         } => {
             enforce_strict_list(block)?;
             if let Some(catch) = handler {
+                if let Some(param) = &catch.param {
+                    reject_strict_eval_or_arguments_binding(param)?;
+                }
                 enforce_strict_list(&catch.body)?;
             }
             if let Some(fin) = finalizer {
@@ -2214,12 +2236,62 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
 
 fn enforce_func(func: &Func) -> Result<(), SyntaxError> {
     if func.strict {
+        if func
+            .name
+            .as_deref()
+            .is_some_and(is_strict_binding_forbidden)
+        {
+            return Err(SyntaxError {
+                message: "cannot bind 'eval' or 'arguments' in strict mode".to_owned(),
+                line: 1,
+                column: 1,
+            });
+        }
+        for param in &func.params {
+            reject_strict_eval_or_arguments_binding(&param.binding)?;
+        }
+        if let Some(rest) = &func.rest {
+            reject_strict_eval_or_arguments_binding(rest)?;
+        }
         enforce_strict_list(&func.body)?;
         if let Some(expr) = &func.expression {
             enforce_strict_expr(expr)?;
         }
     }
     Ok(())
+}
+
+fn is_strict_binding_forbidden(name: &str) -> bool {
+    name == "eval" || name == "arguments"
+}
+
+fn reject_strict_eval_or_arguments_binding(binding: &Binding) -> Result<(), SyntaxError> {
+    let forbidden = match binding {
+        Binding::Ident(name) => is_strict_binding_forbidden(name),
+        Binding::Array { elements, rest } => {
+            elements.iter().flatten().try_for_each(|element| {
+                reject_strict_eval_or_arguments_binding(&element.binding)
+            })?;
+            rest.as_deref()
+                .is_some_and(|binding| matches!(binding, Binding::Ident(name) if is_strict_binding_forbidden(name)))
+        }
+        Binding::Object { props, rest } => {
+            props
+                .iter()
+                .try_for_each(|prop| reject_strict_eval_or_arguments_binding(&prop.binding))?;
+            rest.as_deref()
+                .is_some_and(|binding| matches!(binding, Binding::Ident(name) if is_strict_binding_forbidden(name)))
+        }
+    };
+    if forbidden {
+        Err(SyntaxError {
+            message: "cannot bind 'eval' or 'arguments' in strict mode".to_owned(),
+            line: 1,
+            column: 1,
+        })
+    } else {
+        Ok(())
+    }
 }
 
 fn enforce_class(class: &Class) -> Result<(), SyntaxError> {

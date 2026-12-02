@@ -407,6 +407,32 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         cell.name = String::new();
         cell.length = 0.0;
     })?;
+    // Spec: ECMA-262 §20.2.3. `%Function.prototype%` is itself a built-in
+    // function object, so it carries the ordinary function `length` and `name`
+    // own properties that other functions inherit after configurable own copies
+    // are deleted.
+    def_num(
+        scope,
+        function_proto,
+        "length",
+        value::float_bits(0.0),
+        false,
+        false,
+        true,
+    )?;
+    let empty_name = blank(scope, KIND_STRING)?;
+    mutate(scope, empty_name, |cell, token| {
+        cell.proto = token.field(string_proto);
+    })?;
+    def_gc(
+        scope,
+        function_proto,
+        "name",
+        empty_name,
+        false,
+        false,
+        true,
+    )?;
 
     let object_ctor = ctor(scope, "Object", 1, N_OBJECT, function_proto, object_proto)?;
     let function_ctor = ctor(
@@ -1628,6 +1654,7 @@ pub(crate) fn call<'gc>(
     args: &[Val<'gc>],
     new_target: Val<'gc>,
     construct: bool,
+    direct_eval_syntax: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
@@ -1729,7 +1756,13 @@ pub(crate) fn call<'gc>(
             let text = vm.to_string(arg(0))?;
             decode(vm, &text, true)
         }
-        N_EVAL => Err(vm.type_error("direct eval is not available")),
+        // Spec: ECMA-262 §19.2.1 and §19.2.1.1. The bytecode marks only the
+        // syntactic `eval` callee form; reaching this native id proves the callee
+        // is this realm's `%eval%` intrinsic because that id is not script-visible.
+        N_EVAL => {
+            let strict_caller = direct_eval_syntax && vm.frame_strict();
+            vm.perform_eval(arg(0), direct_eval_syntax, strict_caller)
+        }
         N_REFLECT_APPLY => reflect_apply(vm, arg(0), arg(1), arg(2)),
         N_REFLECT_CONSTRUCT => reflect_construct(vm, arg(0), arg(1), arg(2), args.len() >= 3),
         N_REFLECT_DEFINE_PROPERTY => reflect_define_property(vm, arg(0), arg(1), arg(2)),

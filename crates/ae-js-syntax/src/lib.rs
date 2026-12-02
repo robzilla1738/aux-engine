@@ -64,7 +64,7 @@ mod lex;
 mod parse;
 
 pub use ast::*;
-pub use parse::{SyntaxError, parse_script};
+pub use parse::{SyntaxError, parse_script, parse_script_with_strict};
 
 #[cfg(test)]
 mod tests {

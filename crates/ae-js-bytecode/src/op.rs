@@ -166,6 +166,10 @@ pub const CALL: u8 = 0;
 pub const CALL_METHOD: u8 = 1;
 /// `new`.
 pub const CALL_NEW: u8 = 2;
+/// Ordinary call whose callee source text is exactly the identifier `eval`.
+/// The VM still checks `%eval%` identity before applying direct-eval semantics
+/// (ECMA-262 §13.3.6.1 and §19.2.1.1).
+pub const CALL_EVAL: u8 = 3;
 
 /// One instruction. Register operands are `u32`.
 #[derive(Debug, Clone, PartialEq)]

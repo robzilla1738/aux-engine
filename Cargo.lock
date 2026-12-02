@@ -255,8 +255,12 @@ dependencies = [
 name = "ae-runtime"
 version = "0.1.0"
 dependencies = [
+ "ae-base",
+ "ae-dom",
  "ae-gc",
  "ae-js-vm",
+ "ae-storage",
+ "ae-url",
 ]
 
 [[package]]

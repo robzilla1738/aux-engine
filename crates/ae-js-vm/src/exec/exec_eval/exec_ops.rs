@@ -21,7 +21,7 @@ use crate::cell::{
     ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARGUMENTS, KIND_ARRAY,
     KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_MAP,
     KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX,
-    KIND_WEAKMAP, KIND_WEAKSET, Key, MapEntry, Prop, Slot,
+    KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE, Key, MapEntry, Prop, Slot,
 };
 use crate::native::{
     self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES, WEAK_SYMBOL_KEYS,
@@ -43,7 +43,7 @@ enum Numeric {
     BigInt(BigInt),
 }
 
-struct PropView {
+pub(in crate::exec) struct PropView {
     index: usize,
     accessor: bool,
     writable: bool,
@@ -314,6 +314,14 @@ impl<'gc> Interp<'gc> {
                     .map_err(fail_gc)?;
                 return Ok(true);
             }
+        }
+        if kind == KIND_WEB_STORAGE
+            && self.storage_named_visible(cell, &key)?
+            && let Some(key_units) = Self::storage_units_key(&key)
+        {
+            // Web IDL §3.9.4 step 2: invoke the named property deleter. A
+            // missing key is a successful no-op in HTML §12.2.1.
+            self.storage_remove_units(cell, key_units)?;
         }
         Ok(true)
     }
@@ -593,6 +601,23 @@ impl<'gc> Interp<'gc> {
                 accessor: false,
             }));
         }
+        if kind == KIND_WEB_STORAGE
+            && !is_named(key, "length")
+            && self.storage_named_visible(cell, key)?
+            && let Some(value) = self.storage_lookup(cell, key)?
+        {
+            // Web IDL §3.9.1/§3.7.4.1: visible named properties are
+            // writable, enumerable, configurable data descriptors.
+            return Ok(Some(OwnProperty {
+                value,
+                getter: None,
+                setter: None,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+                accessor: false,
+            }));
+        }
         Ok(None)
     }
 
@@ -704,10 +729,28 @@ impl<'gc> Interp<'gc> {
         if (has_get || has_set) && (has_value || has_writable) {
             return Err(self.type_error("Invalid property descriptor"));
         }
-        if self.kind(cell)? == KIND_TYPED_ARRAY
+        let object_kind = self.kind(cell)?;
+        if object_kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(&key)
         {
             self.define_typed_index(cell, index, desc)?;
+            return Ok(obj);
+        }
+        if object_kind == KIND_WEB_STORAGE
+            && let Some(key_units) = Self::storage_units_key(&key)
+        {
+            // Web IDL §3.9.3 step 2: accessor descriptors cannot describe a
+            // named storage property; data descriptors invoke the named setter.
+            if has_get || has_set || (!has_value && !has_writable) {
+                return Err(self.type_error("Cannot redefine a Web Storage named property"));
+            }
+            let value = if has_value {
+                self.get_str(desc, "value")?
+            } else {
+                Val::undef()
+            };
+            let value = self.to_string(value)?;
+            self.storage_set_units(cell, key_units, utf16_units(&value))?;
             return Ok(obj);
         }
         let current = self.own_property(obj, &key)?;
@@ -838,6 +881,11 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn prevent_extensions(&mut self, obj: Val<'gc>) -> Result<(), Fail<'gc>> {
         let Some(cell) = obj.cell else { return Ok(()) };
+        // Web IDL §3.9.5: [[PreventExtensions]] on a legacy platform object
+        // returns false, so the object remains extensible.
+        if self.kind(cell)? == KIND_WEB_STORAGE {
+            return Ok(());
+        }
         self.scope
             .mutate_cell(cell, |object, _| object.extensible = false)
             .map_err(fail_gc)?;
@@ -886,6 +934,7 @@ impl<'gc> Interp<'gc> {
             KIND_WEAKSET => "WeakSet",
             KIND_ARRAY_BUFFER => "ArrayBuffer",
             KIND_DATA_VIEW => "DataView",
+            KIND_WEB_STORAGE => "Storage",
             _ => "Object",
         }
         .to_owned())
@@ -2759,6 +2808,11 @@ impl<'gc> Interp<'gc> {
         receiver: Val<'gc>,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let kind = self.kind(cell)?;
+        if kind == KIND_WEB_STORAGE
+            && let Some(value) = self.storage_lookup(cell, key)?
+        {
+            return Ok(Some(value));
+        }
         if kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(key)
         {
@@ -2874,6 +2928,18 @@ impl<'gc> Interp<'gc> {
         strict: bool,
     ) -> Result<bool, Fail<'gc>> {
         let kind = self.kind(cell)?;
+        if kind == KIND_WEB_STORAGE
+            && receiver.cell.is_some_and(|receiver_cell| {
+                receiver_cell.compressed().raw() == cell.compressed().raw()
+            })
+            && let Some(key_units) = Self::storage_units_key(key)
+        {
+            // Web IDL §3.9.2: the named setter intercepts every String
+            // property key before ordinary receiver-property creation.
+            let value = self.to_string(value)?;
+            self.storage_set_units(cell, key_units, utf16_units(&value))?;
+            return Ok(true);
+        }
         if kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(key)
         {
@@ -3022,7 +3088,11 @@ impl<'gc> Interp<'gc> {
         self.cell_has(cell, key)
     }
 
-    fn cell_has(&mut self, cell: Gc<'gc, JsCell>, key: &PKey) -> Result<bool, Fail<'gc>> {
+    pub(in crate::exec) fn cell_has(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+    ) -> Result<bool, Fail<'gc>> {
         let kind = self.kind(cell)?;
         if kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(key)
@@ -3056,10 +3126,17 @@ impl<'gc> Interp<'gc> {
                 return Ok(true);
             }
         }
+        if kind == KIND_WEB_STORAGE && self.storage_named_visible(cell, key)? {
+            return Ok(true);
+        }
         Ok(false)
     }
 
-    fn prop_at(&self, cell: Gc<'gc, JsCell>, key: &PKey) -> Result<Option<PropView>, Fail<'gc>> {
+    pub(in crate::exec) fn prop_at(
+        &self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+    ) -> Result<Option<PropView>, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
         let Some(index) = object
             .props
@@ -3227,6 +3304,15 @@ impl<'gc> Interp<'gc> {
                 .collect();
             for index in indexes {
                 let text = index.to_string();
+                if !keys.iter().any(|key| key == &text) {
+                    keys.push(text);
+                }
+            }
+        }
+        if kind == KIND_WEB_STORAGE {
+            // Web IDL §3.9.6: visible supported names precede ordinary own
+            // string properties in OwnPropertyKeys.
+            for text in self.storage_keys(cell)? {
                 if !keys.iter().any(|key| key == &text) {
                     keys.push(text);
                 }

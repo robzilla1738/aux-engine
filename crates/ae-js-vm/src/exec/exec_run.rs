@@ -345,6 +345,7 @@ impl<'gc> Interp<'gc> {
             closed_iters: Vec::new(),
             debugger_hits: 0,
             microtasks: std::collections::VecDeque::new(),
+            web_storage_host: None,
         })
     }
 

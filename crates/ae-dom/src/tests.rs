@@ -4,6 +4,7 @@ use ae_html::{ShadowRootMode, SlotAssignmentMode};
 use crate::{
     CustomElementDefinition, CustomElementState, Document, DomError, EventInit, EventPhase,
     ListenerEffect, ListenerOptions, MutationKind, ObserveOptions, Reaction, ShadowOptions,
+    StorageEvent, StorageEventInit,
 };
 
 fn document() -> Result<Document, DomError> {
@@ -408,4 +409,40 @@ fn one_node_keeps_one_js_wrapper_across_minor_gc() -> Result<(), DomError> {
     let offset = crate::core_member_offset("Node", "parentNode")?;
     assert_eq!(offset, Some(0));
     Ok(())
+}
+
+#[test]
+fn storage_event_keeps_exact_utf16_and_legacy_reinitialization() {
+    let lone_key = vec![0xD800_u16];
+    let old_value = vec![0xDC00_u16];
+    let init = StorageEventInit {
+        key: Some(lone_key.clone()),
+        old_value: Some(old_value.clone()),
+        new_value: Some(Vec::new()),
+        url: "https://example.com/source".to_owned(),
+        storage_area: Some(7_u32),
+        ..StorageEventInit::default()
+    };
+    let mut event = StorageEvent::new("storage", init);
+    assert_eq!(event.type_name, "storage");
+    assert_eq!(event.key, Some(lone_key));
+    assert_eq!(event.old_value, Some(old_value));
+    assert_eq!(event.storage_area, Some(7));
+    assert!(!event.event.bubbles);
+    assert!(!event.event.cancelable);
+
+    event.init_storage_event(
+        "storage",
+        StorageEventInit {
+            key: None,
+            old_value: None,
+            new_value: None,
+            url: "https://example.com/clear".to_owned(),
+            storage_area: None,
+            ..StorageEventInit::default()
+        },
+    );
+    assert_eq!(event.key, None);
+    assert_eq!(event.url, "https://example.com/clear");
+    assert_eq!(event.storage_area, None);
 }

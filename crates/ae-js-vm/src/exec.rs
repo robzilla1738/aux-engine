@@ -19,6 +19,7 @@ use ae_jit_masm::thread_dispatch;
 use ae_js_bytecode::{Program, compile_script, rebase};
 use ae_js_syntax::parse_script;
 
+use crate::WebStorageHost;
 use crate::bigint::BigInt;
 use crate::cell::{JsCell, KIND_ARRAY_BUFFER};
 use crate::native;
@@ -94,6 +95,7 @@ pub struct Realm {
     dispatch: Vec<u8>,
     dispatch_offsets: Vec<u32>,
     buffer_registry: FinalizationRegistryId,
+    web_storage_host: Option<Box<dyn WebStorageHost>>,
 }
 
 impl fmt::Debug for Realm {
@@ -147,7 +149,42 @@ impl Realm {
             dispatch: image.code,
             dispatch_offsets: image.handler_offsets,
             buffer_registry,
+            web_storage_host: None,
         })
+    }
+
+    /// Installs `localStorage`, `sessionStorage`, and `Storage` in this realm.
+    ///
+    /// Spec: WHATWG HTML §12.2.1–3 and Web IDL §3.9. The host remains owned by
+    /// the realm and is borrowed only while a script or host-native operation
+    /// runs. Calling this again replaces the host while preserving the same
+    /// JavaScript object identities, as required for `Window`'s `[SameObject]`
+    /// storage attributes.
+    ///
+    /// # Errors
+    /// Returns [`VmError::Host`] when platform object installation fails.
+    pub fn install_web_storage(&mut self, host: Box<dyn WebStorageHost>) -> Result<(), VmError> {
+        let already_installed = self
+            .heap
+            .mutate(|scope| {
+                Ok(scope
+                    .handle_from_named_root::<JsCell>(native::WEB_STORAGE_LOCAL_ROOT)
+                    .is_ok())
+            })
+            .map_err(host_gc)?;
+        if !already_installed {
+            let installed = self
+                .heap
+                .mutate(|mut scope| native::install_web_storage(&mut scope).map_err(host_gc))?;
+            self.heap
+                .register_named_root(native::WEB_STORAGE_LOCAL_ROOT, &installed.local)
+                .map_err(host_gc)?;
+            self.heap
+                .register_named_root(native::WEB_STORAGE_SESSION_ROOT, &installed.session)
+                .map_err(host_gc)?;
+        }
+        self.web_storage_host = Some(host);
+        Ok(())
     }
 
     /// Parse, compile, link, and run `source`.
@@ -167,6 +204,7 @@ impl Realm {
         let prng = self.prng;
         let buffer_registry = self.buffer_registry;
         let program = self.program.clone();
+        let mut web_storage_host = self.web_storage_host.take();
         let packed = self.heap.mutate(|scope| {
             let mut vm = match Interp::boot(
                 scope,
@@ -181,6 +219,7 @@ impl Realm {
                 Ok(vm) => vm,
                 Err(err) => return Err(err),
             };
+            vm.web_storage_host = web_storage_host.take();
             let result = vm.run(main);
             Ok((
                 result,
@@ -189,15 +228,24 @@ impl Realm {
                 vm.bigints,
                 vm.regexp_statics,
                 vm.prng,
+                vm.web_storage_host.take(),
             ))
         });
-        let (result, symbols, symbol_registry, bigints, regexp_statics, prng) = packed?;
-        self.symbols = symbols;
-        self.symbol_registry = symbol_registry;
-        self.bigints = bigints;
-        self.regexp_statics = regexp_statics;
-        self.prng = prng;
-        result
+        match packed {
+            Ok((result, symbols, symbol_registry, bigints, regexp_statics, prng, host)) => {
+                self.symbols = symbols;
+                self.symbol_registry = symbol_registry;
+                self.bigints = bigints;
+                self.regexp_statics = regexp_statics;
+                self.prng = prng;
+                self.web_storage_host = host.or(web_storage_host);
+                result
+            }
+            Err(error) => {
+                self.web_storage_host = web_storage_host;
+                Err(error)
+            }
+        }
     }
 
     /// Serialize the live cells and the side state that eval actually uses.
@@ -661,7 +709,7 @@ impl<'gc> Val<'gc> {
         }
     }
 
-    fn from_cell(cell: Gc<'gc, JsCell>) -> Self {
+    pub(crate) fn from_cell(cell: Gc<'gc, JsCell>) -> Self {
         Self {
             bits: value::heap_bits(cell.compressed().raw()),
             cell: Some(cell),
@@ -880,8 +928,10 @@ pub(crate) struct Interp<'gc> {
     closed_iters: Vec<u32>,
     debugger_hits: u32,
     microtasks: VecDeque<Microtask<'gc>>,
+    pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
 }
 
 mod exec_eval;
 mod exec_run;
 mod promise;
+mod web_storage;

@@ -960,7 +960,7 @@ impl<'gc> Interp<'gc> {
         self.scope.alloc_with(construct).map_err(fail_gc)
     }
 
-    fn kind(&self, cell: Gc<'gc, JsCell>) -> Result<u8, Fail<'gc>> {
+    pub(in crate::exec) fn kind(&self, cell: Gc<'gc, JsCell>) -> Result<u8, Fail<'gc>> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.kind)
     }
 
@@ -969,7 +969,10 @@ impl<'gc> Interp<'gc> {
         Ok((cell_ref.derived, cell_ref.extensible))
     }
 
-    fn proto_of(&self, cell: Gc<'gc, JsCell>) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+    pub(in crate::exec) fn proto_of(
+        &self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
         self.scope
             .read_field(cell, |object| &object.proto)
             .map_err(fail_gc)

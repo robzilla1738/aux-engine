@@ -9,28 +9,47 @@
 //!
 //! A task is a JavaScript source string. Microtasks are source strings too. Both run
 //! through [`ae_js_vm::Realm::eval`]. This is the VM's embedder API. There is no
-//! second engine, no `queueMicrotask` builtin, and no host objects. A task's
+//! second engine and no `queueMicrotask` builtin. Web Storage is the first web-facing
+//! host object family: [`WindowProxy::install_web_storage`] connects the VM's legacy
+//! platform objects to the browsing-context storage service in [`storage`]. A task's
 //! `microtasks` field is the embedder's record of jobs the task queued; they are
 //! appended only when the task script completes, then the checkpoint drains the live
 //! queue. Jobs enqueued during the checkpoint run in that same checkpoint.
 //!
 //! [`WindowProxy`] is one realm. There is no cross-origin wrapper, no document
 //! environment, and no "update the rendering" step. Rejected-promise notification and
-//! mutation-observer delivery are empty because no environment is registered.
+//! mutation-observer delivery are empty because no environment is registered. DOM
+//! listener invocation is data-only in this tier, so storage events are delivered as
+//! standards-shaped event records rather than JavaScript callbacks.
 
 use std::collections::VecDeque;
 
 use ae_gc::GcConfig;
-use ae_js_vm::{EvalOutcome, Realm, VmError};
+use ae_js_vm::{EvalOutcome, Realm, VmError, WebStorageHost, WebStorageHostError, WebStorageType};
+use ae_storage::StorageError;
+
+mod storage;
+
+pub use storage::{
+    StorageContext, TraversableId, WEB_STORAGE_BOTTLE_QUOTA, WebStorage, WebStorageContextId,
+    WebStorageError, WebStorageEvent, WebStorageRuntime,
+};
 
 /// One `WindowProxy` and its task queues.
 #[derive(Debug)]
 pub struct EventLoop {
     window: WindowProxy,
-    queues: [VecDeque<Task>; SOURCE_COUNT],
+    queues: [VecDeque<QueuedWork>; SOURCE_COUNT],
     microtasks: VecDeque<String>,
+    storage_context: Option<StorageContext>,
     performing_checkpoint: bool,
     last_exception: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueuedWork {
+    Task(Task),
+    Storage(WebStorageEvent),
 }
 
 /// Single-realm `WindowProxy`.
@@ -78,6 +97,13 @@ pub enum Turn {
     Completed(EvalOutcome),
     /// The task script failed. Its microtasks were not queued.
     Threw(String),
+    /// A cross-context `storage` event reached the DOM-manipulation task queue.
+    ///
+    /// The event remains data because this runtime tier's DOM listener model is
+    /// deterministic data rather than JavaScript callbacks. Delivery through the
+    /// event loop is real: mutation in another context never observes synchronous
+    /// delivery and the event is consumed in task order.
+    StorageEvent(WebStorageEvent),
 }
 
 /// Failure while constructing the realm.
@@ -125,6 +151,104 @@ impl WindowProxy {
     pub fn eval(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
         self.realm.eval(source)
     }
+
+    /// Installs the real `localStorage`/`sessionStorage` objects for `context`.
+    ///
+    /// Spec: WHATWG HTML §12.2.1–3. The realm owns the JavaScript object
+    /// capabilities while `context`'s runtime service owns area selection,
+    /// transactions, quota, ordering, and event broadcast.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Realm`] when platform object installation fails.
+    pub fn install_web_storage(&mut self, context: &StorageContext) -> Result<(), RuntimeError> {
+        self.realm
+            .install_web_storage(Box::new(RuntimeStorageHost {
+                context: context.clone(),
+            }))
+            .map_err(RuntimeError::Realm)
+    }
+}
+
+struct RuntimeStorageHost {
+    context: StorageContext,
+}
+
+impl RuntimeStorageHost {
+    fn object(&self, area: WebStorageType) -> Result<WebStorage, WebStorageHostError> {
+        let result = match area {
+            WebStorageType::Local => self.context.local_storage(),
+            WebStorageType::Session => self.context.session_storage(),
+        };
+        result.map_err(storage_host_error)
+    }
+}
+
+impl WebStorageHost for RuntimeStorageHost {
+    fn open(&mut self, area: WebStorageType) -> Result<(), WebStorageHostError> {
+        self.object(area).map(|_| ())
+    }
+
+    fn length(&mut self, area: WebStorageType) -> Result<usize, WebStorageHostError> {
+        self.object(area)?.length().map_err(storage_host_error)
+    }
+
+    fn key(
+        &mut self,
+        area: WebStorageType,
+        index: usize,
+    ) -> Result<Option<Vec<u16>>, WebStorageHostError> {
+        self.object(area)?.key(index).map_err(storage_host_error)
+    }
+
+    fn keys(&mut self, area: WebStorageType) -> Result<Vec<Vec<u16>>, WebStorageHostError> {
+        Ok(self
+            .object(area)?
+            .items()
+            .map_err(storage_host_error)?
+            .into_iter()
+            .map(|item| item.key)
+            .collect())
+    }
+
+    fn get(
+        &mut self,
+        area: WebStorageType,
+        key: &[u16],
+    ) -> Result<Option<Vec<u16>>, WebStorageHostError> {
+        self.object(area)?.get(key).map_err(storage_host_error)
+    }
+
+    fn set(
+        &mut self,
+        area: WebStorageType,
+        key: &[u16],
+        value: &[u16],
+    ) -> Result<(), WebStorageHostError> {
+        self.object(area)?
+            .set(key, value)
+            .map_err(storage_host_error)?;
+        Ok(())
+    }
+
+    fn remove(&mut self, area: WebStorageType, key: &[u16]) -> Result<(), WebStorageHostError> {
+        self.object(area)?.remove(key).map_err(storage_host_error)?;
+        Ok(())
+    }
+
+    fn clear(&mut self, area: WebStorageType) -> Result<(), WebStorageHostError> {
+        self.object(area)?.clear().map_err(storage_host_error)?;
+        Ok(())
+    }
+}
+
+fn storage_host_error(error: WebStorageError) -> WebStorageHostError {
+    match error {
+        WebStorageError::Security(message) => WebStorageHostError::Security(message),
+        WebStorageError::Storage(StorageError::QuotaExceeded { used, quota }) => {
+            WebStorageHostError::QuotaExceeded { used, quota }
+        }
+        other => WebStorageHostError::Storage(other.to_string()),
+    }
 }
 
 impl EventLoop {
@@ -145,6 +269,7 @@ impl EventLoop {
             window: WindowProxy::with_config(config)?,
             queues: std::array::from_fn(|_| VecDeque::new()),
             microtasks: VecDeque::new(),
+            storage_context: None,
             performing_checkpoint: false,
             last_exception: None,
         })
@@ -158,7 +283,27 @@ impl EventLoop {
 
     /// Queues `task` on `source`.
     pub fn queue_task(&mut self, source: TaskSource, task: Task) {
-        self.queues[source_index(source)].push_back(task);
+        self.queues[source_index(source)].push_back(QueuedWork::Task(task));
+    }
+
+    /// Attaches the storage context whose events this loop delivers.
+    ///
+    /// Spec: WHATWG HTML §12.2.1 step 4 queues storage events on the DOM
+    /// manipulation task source. The event loop drains the central context queue
+    /// into that task queue instead of delivering synchronously inside `setItem`.
+    pub fn attach_storage_context(&mut self, context: StorageContext) {
+        self.storage_context = Some(context);
+    }
+
+    /// Installs Web Storage in this loop's realm and attaches the same context's
+    /// event queue, which is the normal one-window integration path.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::Realm`] when platform object installation fails.
+    pub fn install_web_storage(&mut self, context: &StorageContext) -> Result<(), RuntimeError> {
+        self.window.install_web_storage(context)?;
+        self.attach_storage_context(context.clone());
+        Ok(())
     }
 
     /// Queues a microtask source. It runs at the next checkpoint.
@@ -180,8 +325,9 @@ impl EventLoop {
     #[must_use]
     pub fn run_one(&mut self) -> Turn {
         self.last_exception = None;
-        let turn = if let Some(task) = self.pop_task() {
-            match self.window.eval(&task.script) {
+        self.flush_storage_events();
+        let turn = match self.pop_work() {
+            Some(QueuedWork::Task(task)) => match self.window.eval(&task.script) {
                 Ok(outcome) => {
                     self.microtasks.extend(task.microtasks);
                     Turn::Completed(outcome)
@@ -191,18 +337,35 @@ impl EventLoop {
                     self.last_exception = Some(message.clone());
                     Turn::Threw(message)
                 }
-            }
-        } else {
-            Turn::Checkpoint
+            },
+            Some(QueuedWork::Storage(event)) => Turn::StorageEvent(event),
+            None => Turn::Checkpoint,
         };
         self.checkpoint();
         turn
     }
 
-    fn pop_task(&mut self) -> Option<Task> {
+    fn flush_storage_events(&mut self) {
+        let Some(context) = &self.storage_context else {
+            return;
+        };
+        match context.take_storage_events() {
+            Ok(events) => {
+                for event in events {
+                    self.queues[source_index(TaskSource::DomManipulation)]
+                        .push_back(QueuedWork::Storage(event));
+                }
+            }
+            Err(error) => {
+                self.last_exception = Some(error.to_string());
+            }
+        }
+    }
+
+    fn pop_work(&mut self) -> Option<QueuedWork> {
         for queue in &mut self.queues {
-            if let Some(task) = queue.pop_front() {
-                return Some(task);
+            if let Some(work) = queue.pop_front() {
+                return Some(work);
             }
         }
         None
@@ -248,7 +411,22 @@ fn embedder_cage() -> GcConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{EventLoop, RuntimeError, Task, TaskSource, Turn};
+    use ae_base::StoragePartitionId;
+    use ae_storage::{StorageError, WebStorageKind, WebStorageSet};
+
+    use super::{
+        EventLoop, RuntimeError, Task, TaskSource, Turn, WebStorageError, WebStorageRuntime,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn runtime() -> WebStorageRuntime {
+        WebStorageRuntime::new(StoragePartitionId::new(1))
+    }
 
     #[test]
     fn microtasks_run_before_the_next_task() -> Result<(), RuntimeError> {
@@ -337,6 +515,340 @@ mod tests {
         assert!(matches!(failed, Turn::Threw(_)));
         let next = event_loop.run_one();
         assert!(matches!(next, Turn::Completed(ref outcome) if outcome.value == "0"));
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct TestFailure(&'static str);
+
+    impl std::fmt::Display for TestFailure {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for TestFailure {}
+
+    #[test]
+    fn web_storage_area_selection_and_isolation_are_correct() -> TestResult {
+        let runtime = runtime();
+        let first = runtime.create_top_level_context("https://example.com/one")?;
+        let second = runtime.create_top_level_context("https://example.com/two")?;
+        let nested = runtime
+            .create_context_in_traversable("https://example.com/frame", first.traversable()?)?;
+        let other_origin = runtime.create_top_level_context("https://other.example/")?;
+
+        first
+            .local_storage()?
+            .set(&units("shared"), &units("local"))?;
+        first
+            .session_storage()?
+            .set(&units("shared"), &units("session"))?;
+        assert_eq!(
+            second.local_storage()?.get(&units("shared"))?,
+            Some(units("local"))
+        );
+        assert_eq!(second.session_storage()?.get(&units("shared"))?, None);
+        assert_eq!(
+            nested.session_storage()?.get(&units("shared"))?,
+            Some(units("session"))
+        );
+        assert_eq!(other_origin.local_storage()?.get(&units("shared"))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn web_storage_ordering_and_exact_utf16_round_trip() -> TestResult {
+        let runtime = runtime();
+        let context = runtime.create_top_level_context("https://example.com/")?;
+        let storage = context.local_storage()?;
+        storage.set(&units("b"), &units("one"))?;
+        storage.set(&units("a"), &units("two"))?;
+        storage.set(&units("b"), &units("changed"))?;
+        storage.remove(&units("a"))?;
+        storage.set(&units("a"), &units("again"))?;
+        assert_eq!(storage.key(0)?, Some(units("b")));
+        assert_eq!(storage.key(1)?, Some(units("a")));
+        assert_eq!(storage.get(&units("b"))?, Some(units("changed")));
+
+        let empty: [u16; 0] = [];
+        let lone_key = [0xD800_u16];
+        let lone_value = [0xDC00_u16];
+        let astral = units("😀");
+        storage.set(&empty, &lone_value)?;
+        storage.set(&lone_key, &astral)?;
+        assert_eq!(storage.get(&empty)?, Some(lone_value.to_vec()));
+        assert_eq!(storage.get(&lone_key)?, Some(astral));
+        assert_eq!(storage.length()?, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn web_storage_quota_failure_is_atomic_and_independent_per_bottle() -> TestResult {
+        let calibration = runtime();
+        let calibration_context = calibration.create_top_level_context("https://example.com/")?;
+        let calibration_storage = calibration_context.local_storage()?;
+        calibration_storage.set(&units("key"), &[])?;
+        let empty_usage = calibration.bottle_usage(&calibration_storage)?;
+        calibration_storage.set(&units("key"), &[0x20])?;
+        let filled_usage = calibration.bottle_usage(&calibration_storage)?;
+        assert!(filled_usage > empty_usage);
+        let quota = filled_usage
+            .checked_sub(1)
+            .ok_or(TestFailure("calibrated storage usage underflowed"))?;
+
+        let limited = WebStorageRuntime::with_quotas(StoragePartitionId::new(2), u64::MAX, quota);
+        let context = limited.create_top_level_context("https://example.com/")?;
+        let storage = context.local_storage()?;
+        storage.set(&units("key"), &[])?;
+        let Err(error) = storage.set(&units("key"), &[0x20]) else {
+            return Err(Box::new(TestFailure(
+                "oversized write unexpectedly succeeded",
+            )));
+        };
+        assert!(matches!(
+            error,
+            WebStorageError::Storage(StorageError::QuotaExceeded { .. })
+        ));
+        assert_eq!(storage.get(&units("key"))?, Some(Vec::new()));
+
+        let other = limited.create_top_level_context("https://x.co/")?;
+        other.local_storage()?.set(&units("key"), &[])?;
+        assert_eq!(other.local_storage()?.length()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn session_storage_copy_is_ordered_and_then_independent() -> TestResult {
+        let runtime = runtime();
+        let opener = runtime.create_top_level_context("https://example.com/")?;
+        let source = opener.session_storage()?;
+        source.set(&units("first"), &units("1"))?;
+        source.set(&units("second"), &units("2"))?;
+
+        let auxiliary = runtime.create_auxiliary_context("https://example.com/aux", &opener)?;
+        let copied = auxiliary.session_storage()?;
+        assert_eq!(copied.key(0)?, Some(units("first")));
+        assert_eq!(copied.key(1)?, Some(units("second")));
+        assert_eq!(copied.get(&units("second"))?, Some(units("2")));
+
+        source.set(&units("second"), &units("source-change"))?;
+        copied.set(&units("first"), &units("copy-change"))?;
+        assert_eq!(source.get(&units("first"))?, Some(units("1")));
+        assert_eq!(copied.get(&units("second"))?, Some(units("2")));
+        assert_eq!(copied.get(&units("first"))?, Some(units("copy-change")));
+        Ok(())
+    }
+
+    #[test]
+    fn storage_events_broadcast_only_to_other_equivalent_holders() -> TestResult {
+        let runtime = runtime();
+        let source_context = runtime.create_top_level_context("https://example.com/source")?;
+        let target_context = runtime.create_top_level_context("https://example.com/target")?;
+        let unopened_context = runtime.create_top_level_context("https://example.com/unopened")?;
+        let target = target_context.local_storage()?;
+        let source = source_context.local_storage()?;
+
+        assert_eq!(
+            source.set(&units("key"), &units("new"))?,
+            WebStorageSet::Added
+        );
+        assert_eq!(source_context.pending_storage_events()?, 0);
+        assert_eq!(unopened_context.pending_storage_events()?, 0);
+        assert_eq!(target_context.pending_storage_events()?, 1);
+
+        assert_eq!(
+            source.set(&units("key"), &units("new"))?,
+            WebStorageSet::Unchanged
+        );
+        source.set(&units("other"), &units("x"))?;
+        source.remove(&units("key"))?;
+        source.clear()?;
+        source.clear()?;
+
+        let events = target_context.take_storage_events()?;
+        assert_eq!(events.len(), 4);
+        let first = events.first().ok_or(TestFailure("missing set event"))?;
+        assert_eq!(first.type_name, "storage");
+        assert_eq!(first.key, Some(units("key")));
+        assert_eq!(first.old_value, None);
+        assert_eq!(first.new_value, Some(units("new")));
+        assert_eq!(first.url, "https://example.com/source");
+        let first_area = first
+            .storage_area
+            .as_ref()
+            .ok_or(TestFailure("missing storageArea"))?;
+        assert_eq!(first_area, &target);
+        assert_eq!(first_area.context(), target_context.id());
+        assert_eq!(first_area.kind(), WebStorageKind::Local);
+        assert!(!first.event.bubbles);
+        assert!(!first.event.cancelable);
+
+        assert_eq!(
+            events.get(1).map(|event| event.key.clone()),
+            Some(Some(units("other")))
+        );
+        let removal = events.get(2).ok_or(TestFailure("missing remove event"))?;
+        assert_eq!(removal.key, Some(units("key")));
+        assert_eq!(removal.old_value, Some(units("new")));
+        assert_eq!(removal.new_value, None);
+        let clear = events.get(3).ok_or(TestFailure("missing clear event"))?;
+        assert_eq!(clear.key, None);
+        assert_eq!(clear.old_value, None);
+        assert_eq!(clear.new_value, None);
+        assert_eq!(target_context.pending_storage_events()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn session_storage_events_do_not_cross_traversables() -> TestResult {
+        let runtime = runtime();
+        let first = runtime.create_top_level_context("https://example.com/")?;
+        let nested = runtime
+            .create_context_in_traversable("https://example.com/frame", first.traversable()?)?;
+        let other_tab = runtime.create_top_level_context("https://example.com/")?;
+        let _nested_holder = nested.session_storage()?;
+        let _other_tab_holder = other_tab.session_storage()?;
+
+        first
+            .session_storage()?
+            .set(&units("session-key"), &units("value"))?;
+        assert_eq!(nested.pending_storage_events()?, 1);
+        assert_eq!(other_tab.pending_storage_events()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_origins_and_disabled_storage_throw_security_errors() -> TestResult {
+        let runtime = runtime();
+        let opaque = runtime.create_top_level_context("mailto:user@example.com")?;
+        assert!(matches!(
+            opaque.local_storage(),
+            Err(WebStorageError::Security(_))
+        ));
+
+        let context = runtime.create_top_level_context("https://example.com/")?;
+        let storage = context.local_storage()?;
+        storage.set(&units("key"), &units("value"))?;
+        runtime.set_storage_enabled(false)?;
+        assert!(matches!(
+            storage.length(),
+            Err(WebStorageError::Security(_))
+        ));
+        runtime.set_storage_enabled(true)?;
+        assert_eq!(storage.get(&units("key"))?, Some(units("value")));
+        Ok(())
+    }
+
+    #[test]
+    fn storage_events_are_delivered_as_dom_manipulation_turns() -> TestResult {
+        let runtime = runtime();
+        let source_context = runtime.create_top_level_context("https://example.com/source")?;
+        let target_context = runtime.create_top_level_context("https://example.com/target")?;
+        let mut target_loop = EventLoop::new()?;
+        target_loop.install_web_storage(&target_context)?;
+        target_loop.window().eval("localStorage")?;
+        assert!(matches!(target_loop.run_one(), Turn::Checkpoint));
+
+        source_context
+            .local_storage()?
+            .set(&units("event-key"), &units("event-value"))?;
+        let turn = target_loop.run_one();
+        let Turn::StorageEvent(event) = turn else {
+            return Err(Box::new(TestFailure("storage event did not run as a task")));
+        };
+        assert_eq!(event.key, Some(units("event-key")));
+        assert_eq!(event.new_value, Some(units("event-value")));
+        assert!(matches!(target_loop.run_one(), Turn::Checkpoint));
+        Ok(())
+    }
+
+    #[test]
+    fn javascript_storage_objects_methods_properties_and_unicode_are_real() -> TestResult {
+        let runtime = runtime();
+        let context = runtime.create_top_level_context("https://example.com/")?;
+        let mut event_loop = EventLoop::new()?;
+        event_loop.install_web_storage(&context)?;
+        let window = event_loop.window();
+
+        for source in [
+            "typeof localStorage === 'object'",
+            "typeof sessionStorage === 'object'",
+            "localStorage === localStorage",
+            "sessionStorage === sessionStorage",
+            "localStorage !== sessionStorage",
+            "Object.getPrototypeOf(localStorage) === Storage.prototype",
+            "typeof localStorage.getItem === 'function'",
+        ] {
+            assert_eq!(window.eval(source)?.value, "true", "{source}");
+        }
+        window.eval("localStorage.setItem('first', '1')")?;
+        assert_eq!(window.eval("localStorage.getItem('first')")?.value, "1");
+        assert_eq!(window.eval("localStorage.first")?.value, "1");
+        window.eval("localStorage.second = 'two'")?;
+        assert_eq!(window.eval("localStorage['second']")?.value, "two");
+        assert_eq!(window.eval("localStorage.length")?.value, "2");
+        assert_eq!(window.eval("localStorage.key(0)")?.value, "first");
+        assert_eq!(window.eval("localStorage.key(1)")?.value, "second");
+        assert_eq!(window.eval("localStorage.key(2) === null")?.value, "true");
+        window.eval("localStorage['😀'] = 'astral'")?;
+        assert_eq!(window.eval("localStorage.getItem('😀')")?.value, "astral");
+        assert_eq!(
+            window.eval("localStorage.missing === undefined")?.value,
+            "true"
+        );
+        assert_eq!(
+            window
+                .eval("localStorage.getItem('missing') === null")?
+                .value,
+            "true"
+        );
+        assert_eq!(
+            window.eval("Object.keys(localStorage).join('|')")?.value,
+            "first|second|😀"
+        );
+
+        window.eval("localStorage.setItem('getItem', 'hidden')")?;
+        assert_eq!(
+            window.eval("typeof localStorage.getItem")?.value,
+            "function"
+        );
+        assert_eq!(
+            window.eval("localStorage.getItem('getItem')")?.value,
+            "hidden"
+        );
+        assert!(
+            !window
+                .eval("Object.keys(localStorage).join('|')")?
+                .value
+                .contains("getItem")
+        );
+
+        window.eval("delete localStorage.second")?;
+        assert_eq!(
+            window
+                .eval("localStorage.getItem('second') === null")?
+                .value,
+            "true"
+        );
+        window.eval("Object.defineProperty(localStorage, 'defined', { value: 42 })")?;
+        assert_eq!(window.eval("localStorage.getItem('defined')")?.value, "42");
+        window.eval("localStorage.clear()")?;
+        assert_eq!(window.eval("localStorage.length")?.value, "0");
+        Ok(())
+    }
+
+    #[test]
+    fn javascript_storage_getter_throws_security_for_opaque_origin() -> TestResult {
+        let runtime = runtime();
+        let context = runtime.create_top_level_context("mailto:user@example.com")?;
+        let mut event_loop = EventLoop::new()?;
+        event_loop.install_web_storage(&context)?;
+        let result = event_loop.window().eval("localStorage");
+        assert!(matches!(
+            result,
+            Err(ae_js_vm::VmError::Exception { ref name, .. }) if name == "SecurityError"
+        ));
         Ok(())
     }
 }

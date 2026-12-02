@@ -135,6 +135,93 @@ pub struct EventInit {
     pub composed: bool,
 }
 
+/// Initialization fields for a `StorageEvent`.
+///
+/// Spec: WHATWG HTML §12.2.4 (`StorageEventInit`). `storage_area` is generic so
+/// this DOM data type does not depend on the runtime object that represents a
+/// `Storage` instance; the runtime supplies its real object handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageEventInit<T> {
+    /// Standard event initialization fields.
+    pub event: EventInit,
+    /// Exact UTF-16 key, or null for `clear()`.
+    pub key: Option<Vec<u16>>,
+    /// Exact UTF-16 old value, or null when none existed.
+    pub old_value: Option<Vec<u16>>,
+    /// Exact UTF-16 new value, or null after removal/clearing.
+    pub new_value: Option<Vec<u16>>,
+    /// Serialization of the document URL whose storage operation caused the event.
+    pub url: String,
+    /// The receiving context's `Storage` object, or null in initialization.
+    pub storage_area: Option<T>,
+}
+
+impl<T> Default for StorageEventInit<T> {
+    fn default() -> Self {
+        Self {
+            event: EventInit {
+                bubbles: false,
+                cancelable: false,
+                composed: false,
+            },
+            key: None,
+            old_value: None,
+            new_value: None,
+            url: String::new(),
+            storage_area: None,
+        }
+    }
+}
+
+/// A standards-shaped `StorageEvent` value.
+///
+/// Spec: WHATWG HTML §12.2.4. The event is represented as data because this
+/// engine tier has deterministic data-only listener effects. Embedding runtimes
+/// retain ownership of delivery and JavaScript callback invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageEvent<T> {
+    /// Event type, normally `"storage"`.
+    pub type_name: String,
+    /// Standard event initialization fields.
+    pub event: EventInit,
+    /// Exact UTF-16 key, or null for `clear()`.
+    pub key: Option<Vec<u16>>,
+    /// Exact UTF-16 old value, or null when none existed.
+    pub old_value: Option<Vec<u16>>,
+    /// Exact UTF-16 new value, or null after removal/clearing.
+    pub new_value: Option<Vec<u16>>,
+    /// Serialization of the document URL whose storage operation caused the event.
+    pub url: String,
+    /// The receiving context's equivalent `Storage` object.
+    pub storage_area: Option<T>,
+}
+
+impl<T> StorageEvent<T> {
+    /// Constructs a `StorageEvent` as the `WebIDL` constructor initializes one.
+    ///
+    /// Spec: WHATWG HTML §12.2.4 (`new StorageEvent(type, eventInitDict)`).
+    #[must_use]
+    pub fn new(type_name: impl Into<String>, init: StorageEventInit<T>) -> Self {
+        Self {
+            type_name: type_name.into(),
+            event: init.event,
+            key: init.key,
+            old_value: init.old_value,
+            new_value: init.new_value,
+            url: init.url,
+            storage_area: init.storage_area,
+        }
+    }
+
+    /// Reinitializes this event using the legacy `initStorageEvent` fields.
+    ///
+    /// Spec: WHATWG HTML §12.2.4 (`initStorageEvent`). The legacy bubbles and
+    /// cancelable arguments map onto the standard `EventInit` fields.
+    pub fn init_storage_event(&mut self, type_name: impl Into<String>, init: StorageEventInit<T>) {
+        *self = Self::new(type_name, init);
+    }
+}
+
 /// `eventPhase` recorded for one invoked listener.
 ///
 /// Spec: WHATWG DOM §2.2.

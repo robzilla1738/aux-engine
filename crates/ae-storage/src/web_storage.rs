@@ -181,6 +181,20 @@ impl StorageTx {
         web_storage_items(self.read(), area)
     }
 
+    /// Exact encoded bytes currently attributed to `area` in the store.
+    ///
+    /// This is a conservative per-storage-bottle usage measurement: every key
+    /// and value record is counted at its encoded length, including ordering
+    /// metadata. It deliberately counts implementation overhead so embedders
+    /// cannot exceed the storage process's real memory use merely by creating
+    /// many small entries.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::TooLarge`] when encoded usage overflows `u64`.
+    pub fn web_storage_usage(&self, area: &WebStorageArea) -> Result<u64, StorageError> {
+        web_storage_usage(self.read(), area)
+    }
+
     /// Sets one exact UTF-16 key/value pair (`Storage.setItem`).
     ///
     /// Equal existing values return [`WebStorageSet::Unchanged`] without a
@@ -196,16 +210,66 @@ impl StorageTx {
         key: &[u16],
         value: &[u16],
     ) -> Result<WebStorageSet, StorageError> {
+        self.web_storage_set_impl(area, key, value, None)
+    }
+
+    /// Sets one exact UTF-16 pair while enforcing an independent area quota.
+    ///
+    /// Spec: WHATWG HTML §12.2.1 (`setItem` throwing `QuotaExceededError`) and
+    /// Storage Standard §3.2 (a storage bottle has its own quota). The total
+    /// partition quota is still enforced transactionally underneath; this
+    /// additional limit prevents unrelated storage keys in the same partition
+    /// from consuming one bottle's quota.
+    ///
+    /// # Errors
+    /// Returns read-only, quota, length, or corruption errors.
+    pub fn web_storage_set_with_quota(
+        &mut self,
+        area: &WebStorageArea,
+        key: &[u16],
+        value: &[u16],
+        area_quota: u64,
+    ) -> Result<WebStorageSet, StorageError> {
+        self.web_storage_set_impl(area, key, value, Some(area_quota))
+    }
+
+    fn web_storage_set_impl(
+        &mut self,
+        area: &WebStorageArea,
+        key: &[u16],
+        value: &[u16],
+        area_quota: Option<u64>,
+    ) -> Result<WebStorageSet, StorageError> {
         self.mutate(|tx| {
             let record_key = record_key(area, key);
-            let existing = tx
-                .get(&record_key)
-                .map(|bytes| decode_record_value(&bytes))
+            let existing_raw = tx.get(&record_key);
+            let existing = existing_raw
+                .as_deref()
+                .map(decode_record_value)
                 .transpose()?;
             if let Some((_, old_value)) = &existing
                 && old_value == value
             {
                 return Ok(WebStorageSet::Unchanged);
+            }
+            let encoded_value =
+                encode_record_value(existing.as_ref().map_or(0, |(ordinal, _)| *ordinal), value);
+            if let Some(quota) = area_quota {
+                let used = web_storage_usage(tx, area)?;
+                let projected = projected_usage_after_set(
+                    tx,
+                    area,
+                    used,
+                    &record_key,
+                    existing_raw.as_deref(),
+                    encoded_value.len(),
+                )?;
+                if projected > quota {
+                    return Err(StorageError::QuotaExceeded {
+                        used: projected,
+                        quota,
+                    });
+                }
             }
             let (ordinal, result) = if let Some((ordinal, _)) = existing {
                 (ordinal, WebStorageSet::Updated)
@@ -218,7 +282,8 @@ impl StorageTx {
                 )?;
                 (ordinal, WebStorageSet::Added)
             };
-            tx.insert(&record_key, &encode_record_value(ordinal, value))?;
+            let encoded_value = encode_record_value(ordinal, value);
+            tx.insert(&record_key, &encoded_value)?;
             Ok(result)
         })
     }
@@ -335,6 +400,14 @@ impl StorageSnapshot {
     ) -> Result<Vec<WebStorageItem>, StorageError> {
         web_storage_items(self.read(), area)
     }
+
+    /// Exact encoded bytes attributed to `area` in this committed revision.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::TooLarge`] when encoded usage overflows `u64`.
+    pub fn web_storage_usage(&self, area: &WebStorageArea) -> Result<u64, StorageError> {
+        web_storage_usage(self.read(), area)
+    }
 }
 
 fn web_storage_length(read: &impl KvRead, area: &WebStorageArea) -> Result<usize, StorageError> {
@@ -372,6 +445,69 @@ fn web_storage_items(
             value: entry.value,
         })
         .collect())
+}
+
+fn web_storage_usage(read: &impl KvRead, area: &WebStorageArea) -> Result<u64, StorageError> {
+    let mut used = 0_u64;
+    for (key, value) in raw_entries(read, area) {
+        used = add_encoded_len(used, key.len())?;
+        used = add_encoded_len(used, value.len())?;
+    }
+    let meta = meta_key(area);
+    if let Some(bytes) = read.load(&meta) {
+        used = add_encoded_len(used, meta.len())?;
+        used = add_encoded_len(used, bytes.len())?;
+    }
+    Ok(used)
+}
+
+fn projected_usage_after_set(
+    tx: &Transaction,
+    area: &WebStorageArea,
+    used: u64,
+    record_key: &[u8],
+    existing_value: Option<&[u8]>,
+    new_value_len: usize,
+) -> Result<u64, StorageError> {
+    let record_key_len = u64::try_from(record_key.len()).map_err(|_| StorageError::TooLarge)?;
+    let new_value_len = u64::try_from(new_value_len).map_err(|_| StorageError::TooLarge)?;
+    let mut projected = used;
+    if let Some(existing_value) = existing_value {
+        let old_value_len =
+            u64::try_from(existing_value.len()).map_err(|_| StorageError::TooLarge)?;
+        let old_contribution = record_key_len
+            .checked_add(old_value_len)
+            .ok_or(StorageError::TooLarge)?;
+        projected = projected
+            .checked_sub(old_contribution)
+            .ok_or(StorageError::Corrupt)?;
+    } else {
+        let meta = meta_key(area);
+        let meta_key_len = u64::try_from(meta.len()).map_err(|_| StorageError::TooLarge)?;
+        if let Some(existing_meta) = tx.get(&meta) {
+            let meta_len =
+                u64::try_from(existing_meta.len()).map_err(|_| StorageError::TooLarge)?;
+            let old_contribution = meta_key_len
+                .checked_add(meta_len)
+                .ok_or(StorageError::TooLarge)?;
+            projected = projected
+                .checked_sub(old_contribution)
+                .ok_or(StorageError::Corrupt)?;
+        }
+        projected = projected
+            .checked_add(meta_key_len)
+            .and_then(|total| total.checked_add(8))
+            .ok_or(StorageError::TooLarge)?;
+    }
+    projected
+        .checked_add(record_key_len)
+        .and_then(|total| total.checked_add(new_value_len))
+        .ok_or(StorageError::TooLarge)
+}
+
+fn add_encoded_len(total: u64, len: usize) -> Result<u64, StorageError> {
+    let len = u64::try_from(len).map_err(|_| StorageError::TooLarge)?;
+    total.checked_add(len).ok_or(StorageError::TooLarge)
 }
 
 struct Entry {
@@ -650,6 +786,47 @@ mod tests {
             WebStorageArea::local(Vec::new()),
             Err(StorageError::InvalidStorageArea)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn per_area_quota_is_independent_atomic_and_exactly_measured() -> Result<(), StorageError> {
+        let mut partition = Partition::new(StoragePartitionId::new(1), 1_000_000);
+        let area = area()?;
+        let other = WebStorageArea::local(b"https%3A%2F%2Fother.test")?;
+        let mut tx = partition.begin(TxMode::ReadWrite);
+        tx.web_storage_set_with_quota(&area, &units("key"), &[], u64::MAX)?;
+        let initial_usage = tx.web_storage_usage(&area)?;
+        assert!(initial_usage > 0);
+        commit(&mut partition, tx)?;
+        assert_eq!(
+            partition.snapshot().web_storage_usage(&area)?,
+            initial_usage
+        );
+
+        let mut tx = partition.begin(TxMode::ReadWrite);
+        assert_eq!(
+            tx.web_storage_set_with_quota(&area, &units("key"), &[], initial_usage)?,
+            WebStorageSet::Unchanged
+        );
+        assert!(matches!(
+            tx.web_storage_set_with_quota(
+                &area,
+                &units("key"),
+                &[0x20],
+                initial_usage.saturating_add(1),
+            ),
+            Err(StorageError::QuotaExceeded { .. })
+        ));
+        assert_eq!(tx.web_storage_get(&area, &units("key"))?, Some(Vec::new()));
+        assert_eq!(tx.web_storage_usage(&area)?, initial_usage);
+
+        // The same encoded write fits in an independent bottle even when the
+        // first bottle is exactly at its calibrated boundary.
+        assert_eq!(
+            tx.web_storage_set_with_quota(&other, &units("key"), &[0x20], initial_usage)?,
+            WebStorageSet::Added
+        );
         Ok(())
     }
 }

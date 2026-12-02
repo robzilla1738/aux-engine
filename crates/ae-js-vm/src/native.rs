@@ -10,7 +10,7 @@ use crate::bigint::BigInt;
 use crate::cell::{
     ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
     KIND_ARRAY, KIND_BOOL, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER, KIND_REGEXP,
-    KIND_STRING, Key, Prop,
+    KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::exec::{CallMode, Fail, Interp, PKey, Val, host};
 use crate::value;
@@ -167,6 +167,19 @@ pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
 pub(crate) const N_DV_BYTE_OFFSET: u32 = 172;
 pub(crate) const N_DV_GET: u32 = 173;
 pub(crate) const N_DV_SET: u32 = 174;
+pub(crate) const N_STORAGE: u32 = 243;
+pub(crate) const N_STORAGE_LENGTH: u32 = 244;
+pub(crate) const N_STORAGE_KEY: u32 = 245;
+pub(crate) const N_STORAGE_GET: u32 = 246;
+pub(crate) const N_STORAGE_SET: u32 = 247;
+pub(crate) const N_STORAGE_REMOVE: u32 = 248;
+pub(crate) const N_STORAGE_CLEAR: u32 = 249;
+pub(crate) const N_WINDOW_STORAGE: u32 = 250;
+
+/// Hidden root of the realm's single local-storage object.
+pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
+/// Hidden root of the realm's single session-storage object.
+pub(crate) const WEB_STORAGE_SESSION_ROOT: &str = "web.storage.session";
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
     (N_ARRAY_BUFFER..=N_DV_SET).contains(&id) || (N_TA_KEYS..=N_TA_WITH).contains(&id)
@@ -1676,6 +1689,14 @@ pub(crate) fn call<'gc>(
             vm.promise_capability_executor(callee, arg(0), arg(1), construct)
         }
         N_PROMISE_SPECIES => Ok(this),
+        N_STORAGE => vm.storage_constructor(),
+        N_STORAGE_LENGTH => vm.storage_length_method(this),
+        N_STORAGE_KEY => vm.storage_key_method(this, arg(0)),
+        N_STORAGE_GET => vm.storage_get_method(this, arg(0)),
+        N_STORAGE_SET => vm.storage_set_method(this, arg(0), arg(1)),
+        N_STORAGE_REMOVE => vm.storage_remove_method(this, arg(0)),
+        N_STORAGE_CLEAR => vm.storage_clear_method(this),
+        N_WINDOW_STORAGE => vm.storage_window_getter(callee),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
@@ -4579,6 +4600,111 @@ fn def_brand<'gc>(
         false,
         true,
     )
+}
+
+/// Installed Web Storage object roots.
+pub(crate) struct InstalledWebStorage {
+    pub local: Root<JsCell>,
+    pub session: Root<JsCell>,
+}
+
+/// Installs the web-facing `Storage` interface and the two `Window` getters.
+///
+/// Spec: WHATWG HTML §12.2.1–3 and Web IDL §3.7/§3.9. Objects are allocated
+/// once and kept in hidden roots. The visible global properties are accessors
+/// so the host can apply lazy holder and opaque-origin semantics every time a
+/// `Window` getter runs while still returning the same object.
+pub(crate) fn install_web_storage(scope: &mut GcScope<'_>) -> Result<InstalledWebStorage, GcError> {
+    let global = scope.handle_from_named_root::<JsCell>("global")?;
+    let object_proto = scope.handle_from_named_root::<JsCell>("object.proto")?;
+    let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
+    let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+
+    let storage_proto = ordinary(scope)?;
+    set_proto(scope, storage_proto, object_proto)?;
+    let storage_ctor = ctor(
+        scope,
+        "Storage",
+        0,
+        N_STORAGE,
+        function_proto,
+        storage_proto,
+    )?;
+    install(
+        scope,
+        storage_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "key",
+                id: N_STORAGE_KEY,
+                length: 1,
+            },
+            Method {
+                name: "getItem",
+                id: N_STORAGE_GET,
+                length: 1,
+            },
+            Method {
+                name: "setItem",
+                id: N_STORAGE_SET,
+                length: 2,
+            },
+            Method {
+                name: "removeItem",
+                id: N_STORAGE_REMOVE,
+                length: 1,
+            },
+            Method {
+                name: "clear",
+                id: N_STORAGE_CLEAR,
+                length: 0,
+            },
+        ],
+    )?;
+    def_accessor(
+        scope,
+        storage_proto,
+        "length",
+        N_STORAGE_LENGTH,
+        function_proto,
+    )?;
+    def_brand(scope, storage_proto, string_proto, "Storage")?;
+    def_gc(scope, global, "Storage", storage_ctor, true, false, true)?;
+
+    let local = blank(scope, KIND_WEB_STORAGE)?;
+    set_proto(scope, local, storage_proto)?;
+    mutate(scope, local, |cell, _| cell.primitive_id = 1)?;
+    let session = blank(scope, KIND_WEB_STORAGE)?;
+    set_proto(scope, session, storage_proto)?;
+    mutate(scope, session, |cell, _| cell.primitive_id = 2)?;
+    def_window_storage_getter(scope, global, "localStorage", 1, function_proto)?;
+    def_window_storage_getter(scope, global, "sessionStorage", 2, function_proto)?;
+    Ok(InstalledWebStorage {
+        local: scope.root(local)?,
+        session: scope.root(session)?,
+    })
+}
+
+fn def_window_storage_getter<'gc>(
+    scope: &mut GcScope<'gc>,
+    global: Gc<'gc, JsCell>,
+    key: &str,
+    area: u32,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    let getter = make_fn(
+        scope,
+        &format!("get {key}"),
+        0,
+        N_WINDOW_STORAGE,
+        function_proto,
+        false,
+    )?;
+    mutate(scope, getter, |cell, _| cell.primitive_id = area)?;
+    def_getter(scope, global, key, getter)
 }
 
 /// Spec: ECMA-262 §27.2.3, §27.2.4.6–7, and §27.2.5.1/§27.2.5.4.

@@ -68,11 +68,11 @@ pub(crate) const KIND_PROMISE_CAPABILITY: u8 = 22;
 /// Internal shared `[[AlreadyResolved]]` record (ECMA-262 §27.2.1.3). `target` is
 /// the promise and `iter_done` is the boolean flag.
 pub(crate) const KIND_PROMISE_RESOLVING: u8 = 23;
-/// Web Storage legacy platform object (WHATWG HTML §12.2.1). `primitive_id`
-/// is 1 for local storage and 2 for session storage.
-pub(crate) const KIND_WEB_STORAGE: u8 = 24;
 /// Boxed Symbol. `primitive_id` is the symbol id.
 pub(crate) const KIND_SYMBOL: u8 = 26;
+/// Web Storage legacy platform object (WHATWG HTML §12.2.1). `primitive_id`
+/// is 1 for local storage and 2 for session storage.
+pub(crate) const KIND_WEB_STORAGE: u8 = 27;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

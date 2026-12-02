@@ -36,7 +36,7 @@ pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};
 pub use types::{
     CustomElementDefinition, CustomElementState, DispatchOutcome, DispatchRecord, EventInit,
     EventPhase, ListenerEffect, ListenerOptions, MutationKind, MutationRecord, ObserveOptions,
-    ObserverId, Reaction, ShadowOptions,
+    ObserverId, Reaction, ShadowOptions, StorageEvent, StorageEventInit,
 };
 
 pub use ae_html::{Namespace, ShadowRootMode, SlotAssignmentMode};

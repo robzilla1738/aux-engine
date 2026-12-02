@@ -13,9 +13,8 @@ use ae_regex::RegExp;
 
 use crate::bigint::BigInt;
 use crate::cell::{
-    JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FUNCTION,
-    KIND_MAP, KIND_NUMBER, KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_WEAKMAP,
-    KIND_WEAKSET,
+    JsCell, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FUNCTION, KIND_MAP, KIND_NUMBER,
+    KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_SYMBOL, KIND_WEAKMAP, KIND_WEAKSET,
 };
 use crate::native::SYM_TO_PRIMITIVE;
 use crate::value::{
@@ -216,6 +215,27 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// Spec: ECMA-262 §20.4.3.3.1 (`ThisSymbolValue`). Both primitive
+    /// Symbols and boxed Symbol objects are valid receivers.
+    pub(crate) fn symbol_of(&mut self, val: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.symbol_id(val).is_some() {
+            return Ok(val);
+        }
+        if let Some(cell) = val.cell {
+            let cell = self.scope.get(cell).map_err(fail_gc)?;
+            if cell.kind == KIND_SYMBOL {
+                return Ok(Val::symbol(cell.primitive_id));
+            }
+        }
+        Err(self.type_error("Symbol method called on an incompatible receiver"))
+    }
+
+    pub(crate) fn symbol_description(&self, id: u32) -> Option<String> {
+        self.symbols
+            .get(value::u32_as_usize(id))
+            .and_then(|slot| slot.clone())
+    }
+
     /// Spec: ECMA-262 §21.2.3.4.1 (ThisBigIntValue).
     pub(crate) fn bigint_of(&mut self, val: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         if self.bigint_id(val).is_some() {
@@ -309,7 +329,7 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         };
         let kind = self.kind(cell)?;
-        Ok(kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+        Ok(kind == KIND_ARRAY)
     }
 
     pub(crate) fn is_regexp(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
@@ -584,6 +604,17 @@ impl<'gc> Interp<'gc> {
         if let Some(bit) = self.as_bool(val) {
             return self.new_bool_box(bit);
         }
+        // Spec: ECMA-262 §7.1.18 (ToObject on a Symbol).
+        if let Some(id) = self.symbol_id(val) {
+            let proto = self.symbol_proto;
+            let cell = self.alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_SYMBOL);
+                cell.proto = token.field(proto);
+                cell.primitive_id = id;
+                cell
+            })?;
+            return Ok(Val::from_cell(cell));
+        }
         // Spec: ECMA-262 §7.1.18 (ToObject on a BigInt).
         if let Some(id) = self.bigint_id(val) {
             let proto = self.bigint_proto;
@@ -598,17 +629,21 @@ impl<'gc> Interp<'gc> {
         Err(self.type_error("Cannot convert value to object"))
     }
 
+    /// Spec: ECMA-262 §7.1.19 (`ToPropertyKey`). `ToPrimitive` with the
+    /// string hint happens first; a Symbol result is the key itself rather
+    /// than being passed through `ToString`.
     #[allow(clippy::wrong_self_convention)]
-    pub(crate) fn to_property_key(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
-        if let Some(id) = self.symbol_id(val) {
-            return Ok(format!("\0{id}"));
-        }
+    pub(crate) fn to_property_key(&mut self, val: Val<'gc>) -> Result<PKey, Fail<'gc>> {
         let prim = if self.is_object(val)? {
             self.to_primitive(val, Hint::String)?
         } else {
             val
         };
-        self.to_string(prim)
+        if let Some(id) = self.symbol_id(prim) {
+            return Ok(PKey::Sym(id));
+        }
+        let text = self.to_string(prim)?;
+        Ok(super::exec_run::parse_key(&text))
     }
 
     #[allow(clippy::wrong_self_convention)]

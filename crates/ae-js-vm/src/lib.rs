@@ -1313,6 +1313,159 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn object_prototype_own_property_methods_follow_spec_ordering() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §20.1.3.2–4. Prototype methods are generic, convert
+        // the property key before the receiver where specified, and never
+        // confuse a Symbol with a NUL-prefixed string key.
+        for source in [
+            "var o={a:1}; Object.defineProperty(o,'b',{value:2,enumerable:false}); o.hasOwnProperty('a') && !o.hasOwnProperty('toString') && o.propertyIsEnumerable('a') && !o.propertyIsEnumerable('b') && !o.propertyIsEnumerable('missing')",
+            "var parent={inherited:1}; var child=Object.create(parent); child.propertyIsEnumerable('inherited') === false && child.hasOwnProperty('inherited') === false",
+            "var boundHas=Function.prototype.call.bind(Object.prototype.hasOwnProperty); var boundEnum=Function.prototype.call.bind(Object.prototype.propertyIsEnumerable); var target={x:1}; Object.defineProperty(target,'hidden',{value:2,enumerable:false}); boundHas(target,'x') && !boundHas(target,'toString') && boundEnum(target,'x') && !boundEnum(target,'hidden')",
+            "var sym=Symbol('key'); var keyed={}; keyed[sym]=1; keyed.hasOwnProperty(sym) && keyed.propertyIsEnumerable(sym) && Object.getOwnPropertySymbols(keyed)[0] === sym",
+            "var nul='\\u0000'+'1'; var keyedNul={}; keyedNul[nul]=2; keyedNul.hasOwnProperty(nul) && keyedNul.propertyIsEnumerable(nul)",
+            "var str='ab'; Object.prototype.hasOwnProperty.call(str,'0') && Object.prototype.propertyIsEnumerable.call(str,'0') && !Object.prototype.propertyIsEnumerable.call(str,'2') && !Object.prototype.propertyIsEnumerable.call(str,'length')",
+            "var ta=new Uint8Array([7]); ta.propertyIsEnumerable('0') && !ta.propertyIsEnumerable('1') && !ta.propertyIsEnumerable('-0') && !ta.propertyIsEnumerable('0.5') && !ta.propertyIsEnumerable('length')",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var key={toString:function(){throw new Error('key-first')}}; try { Object.prototype.hasOwnProperty.call(null,key) } catch(e) { e.message }"
+            )?,
+            "key-first"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var key={toString:function(){throw new Error('enum-key-first')}}; try { Object.prototype.propertyIsEnumerable.call(null,key) } catch(e) { e.message }"
+            )?,
+            "enum-key-first"
+        );
+        assert_throws(
+            &mut realm,
+            "Object.prototype.hasOwnProperty.call(null,'x')",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "Object.prototype.propertyIsEnumerable.call(undefined,'x')",
+            "TypeError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn object_prototype_prototype_chain_locale_and_legacy_accessors() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §20.1.3.3, §20.1.3.5, §20.1.3.8, and §20.1.3.9.
+        for source in [
+            "var p={}; var c=Object.create(p); Object.prototype.isPrototypeOf(c) && p.isPrototypeOf(c) && !c.isPrototypeOf(p) && !Object.prototype.isPrototypeOf(0)",
+            "var custom={toString:function(){return 'custom-string'}}; Object.prototype.toLocaleString.call(custom) === 'custom-string'",
+            "var holder={toString:function(){return 'bound-locale'}}; Function.prototype.call.bind(Object.prototype.toLocaleString)(holder) === 'bound-locale'",
+            "var proto={}; var target={}; target.__proto__=proto; target.__proto__ === proto && Object.getPrototypeOf(target) === proto",
+            "var protoDesc=Object.getOwnPropertyDescriptor(Object.prototype,'__proto__'); typeof protoDesc.get === 'function' && typeof protoDesc.set === 'function' && protoDesc.enumerable === false && protoDesc.configurable === true",
+            "var legacy={}; legacy.__defineGetter__('a',function(){return 7}); legacy.__defineSetter__('b',function(v){this.c=v*2}); legacy.b=4; legacy.a === 7 && legacy.c === 8 && typeof legacy.__lookupGetter__('a') === 'function' && typeof legacy.__lookupSetter__('b') === 'function' && legacy.propertyIsEnumerable('a')",
+            "var data={d:1}; data.__lookupGetter__('d') === undefined && data.__lookupSetter__('d') === undefined",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { Object.prototype.isPrototypeOf.call(null,0); 'threw' } catch(e) { 'threw' }"
+            )?,
+            "threw"
+        );
+        assert_throws(
+            &mut realm,
+            "Object.prototype.isPrototypeOf.call(null,{})",
+            "TypeError",
+        )?;
+        assert_eq!(eval(&mut realm, "Object.prototype.__proto__")?, "null");
+        assert_throws(
+            &mut realm,
+            "Object.getOwnPropertyDescriptor(Object.prototype,'__proto__').get.call(null)",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "Object.getOwnPropertyDescriptor(Object.prototype,'__proto__').set.call(null,{})",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "var locked={}; Object.preventExtensions(locked); Object.getOwnPropertyDescriptor(Object.prototype,'__proto__').set.call(locked,{})",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "var obj={}; obj.__defineGetter__('x',null)",
+            "TypeError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn object_own_descriptors_keys_and_symbol_wrappers() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §20.1.2.8, §20.1.2.10–11, §20.4.3, and §7.1.20.
+        for source in [
+            "var data={}; Object.defineProperty(data,'x',{value:3,writable:false,enumerable:false,configurable:false}); var d=Object.getOwnPropertyDescriptor(data,'x'); d.value === 3 && d.writable === false && d.enumerable === false && d.configurable === false && !('get' in d) && !('set' in d)",
+            "var acc={}; Object.defineProperty(acc,'x',{get:function(){return 4},enumerable:true,configurable:true}); var ad=Object.getOwnPropertyDescriptor(acc,'x'); typeof ad.get === 'function' && ad.set === undefined && ad.enumerable === true && ad.configurable === true && !('value' in ad) && !('writable' in ad)",
+            "var missing=Object.getOwnPropertyDescriptor({},'missing'); missing === undefined",
+            "var order={}; order.z=1; order[2]=2; order[1]=3; order.a=4; Object.defineProperty(order,'hidden',{value:5,enumerable:false}); Object.getOwnPropertyNames(order).join(',') === '1,2,z,a,hidden'",
+            "var sym=Symbol('desc'); var obj={}; Object.defineProperty(obj,sym,{value:8,enumerable:false,configurable:true,writable:true}); Object.getOwnPropertyNames(obj).length === 0 && Object.getOwnPropertySymbols(obj)[0] === sym && Object.getOwnPropertyDescriptor(obj,sym).value === 8",
+            "var prim=Symbol('x'); var box=Object(prim); Object.getPrototypeOf(box) === Symbol.prototype && box.valueOf() === prim && box.toString() === 'Symbol(x)' && box.description === 'x' && Symbol.prototype.isPrototypeOf(box)",
+            "var prim2=Symbol('x'); Object.prototype.hasOwnProperty.call(prim2,'x') === false && Object.prototype.toString.call(prim2) === '[object Symbol]'",
+            "String(Symbol('explicit')) === 'Symbol(explicit)'",
+            "var keep={}; Object.defineProperty(keep,'x',{value:1,writable:true,enumerable:true,configurable:true}); Object.defineProperty(keep,'x',{value:2}); var kd=Object.getOwnPropertyDescriptor(keep,'x'); kd.value === 2 && kd.writable === true && kd.enumerable === true && kd.configurable === true",
+            "var keepAcc={}; Object.defineProperty(keepAcc,'a',{get:function(){return 1},enumerable:true,configurable:true}); Object.defineProperty(keepAcc,'a',{enumerable:false}); var kad=Object.getOwnPropertyDescriptor(keepAcc,'a'); typeof kad.get === 'function' && kad.enumerable === false && kad.configurable === true",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_throws(
+            &mut realm,
+            "Object.getOwnPropertyDescriptor(null,'x')",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "Object.getOwnPropertyNames(undefined)",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "var sealed={}; Object.preventExtensions(sealed); Object.defineProperty(sealed,'x',{value:1})",
+            "TypeError",
+        )?;
+        assert_throws(&mut realm, "Symbol.prototype.valueOf.call({})", "TypeError")?;
+        Ok(())
+    }
+
+    #[test]
+    fn object_prototype_intrinsics_survive_snapshot_restore() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var snapSym=Symbol('snap'); var snapObj={}; snapObj[snapSym]=1; Object.defineProperty(snapObj,'hidden',{value:2,enumerable:false});",
+        )?;
+        let saved = realm.snapshot()?;
+        eval(&mut realm, "snapObj = null; snapSym = null;")?;
+        realm.restore(&saved)?;
+        for source in [
+            "snapObj.hasOwnProperty(snapSym) && snapObj.propertyIsEnumerable(snapSym) && !snapObj.propertyIsEnumerable('hidden')",
+            "typeof Object.prototype.isPrototypeOf === 'function' && typeof Object.prototype.propertyIsEnumerable === 'function' && typeof Object.prototype.toLocaleString === 'function'",
+            "typeof Object.getOwnPropertyDescriptor === 'function' && typeof Object.getOwnPropertyNames === 'function' && typeof Object.getOwnPropertySymbols === 'function'",
+            "Object.getPrototypeOf(Object(Symbol('after'))) === Symbol.prototype",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn switch_break_and_nested_loop_control_flow() -> Result<(), VmError> {
         let mut realm = realm()?;
         // Spec: ECMA-262 §14.11.2 (switch evaluation) and §14.8.2

@@ -33,8 +33,8 @@ use super::super::exec_run::{
     utf16_units, write_slot,
 };
 use super::super::{
-    ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, PKey, Pending, Phase, ReMatch, TryRec,
-    Val, host,
+    ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
+    ReMatch, TryRec, Val, host,
 };
 
 /// `ToNumeric` result (ECMA-262 §7.1.3).
@@ -47,6 +47,7 @@ struct PropView {
     index: usize,
     accessor: bool,
     writable: bool,
+    enumerable: bool,
     configurable: bool,
     imm: u64,
     edge: u32,
@@ -109,6 +110,9 @@ impl<'gc> Interp<'gc> {
             }
             return self.walk_get(Some(self.string_proto), &key, receiver);
         }
+        if self.symbol_id(obj).is_some() {
+            return self.walk_get(Some(self.symbol_proto), &key, receiver);
+        }
         if self.bigint_id(obj).is_some() {
             return self.walk_get(Some(self.bigint_proto), &key, receiver);
         }
@@ -159,10 +163,7 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(in super::super) fn val_key(&mut self, val: Val<'gc>) -> Result<PKey, Fail<'gc>> {
-        if let Some(id) = self.symbol_id(val) {
-            return Ok(PKey::Sym(id));
-        }
-        Ok(parse_key(&self.to_property_key(val)?))
+        self.to_property_key(val)
     }
 
     pub(super) fn def_val(
@@ -363,6 +364,248 @@ impl<'gc> Interp<'gc> {
         self.string_keys(cell, enumerable_only)
     }
 
+    /// Own property keys in the order required by ECMA-262 §10.1.11.1:
+    /// integer indices ascending, then string keys in insertion order, then symbols.
+    pub(crate) fn own_property_keys(&mut self, obj: Val<'gc>) -> Result<Vec<PKey>, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(Vec::new());
+        };
+        let strings = self.string_keys(cell, false)?;
+        let mut indexed = Vec::new();
+        let mut named = Vec::new();
+        for text in strings {
+            if let PKey::Index(index) = parse_key(&text) {
+                indexed.push((index, text));
+            } else {
+                named.push(text);
+            }
+        }
+        indexed.sort_by_key(|(index, _)| *index);
+        let mut keys = Vec::new();
+        for (index, _) in indexed {
+            keys.push(PKey::Index(index));
+        }
+        for text in named {
+            keys.push(PKey::Str(text));
+        }
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        for prop in &object.props {
+            if let Key::Sym(id) = prop.key {
+                keys.push(PKey::Sym(id));
+            }
+        }
+        Ok(keys)
+    }
+
+    /// `[[GetOwnProperty]]` for the object shapes this tier implements.
+    ///
+    /// Spec: ECMA-262 §10.1.5.1, §10.4.2, §10.4.3.1, and §10.4.5.1.
+    /// Typed-array integer indices are enumerable, writable, and
+    /// non-configurable; String indices are enumerable, non-writable, and
+    /// non-configurable.
+    pub(crate) fn own_property(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+    ) -> Result<Option<OwnProperty<'gc>>, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(None);
+        };
+        let kind = self.kind(cell)?;
+        if kind == KIND_TYPED_ARRAY
+            && let Some(index) = self.typed_numeric_index(key)
+        {
+            if !self.typed_array_has_index(cell, index)? {
+                return Ok(None);
+            }
+            return Ok(Some(OwnProperty {
+                value: self.typed_array_get(cell, index)?,
+                getter: None,
+                setter: None,
+                writable: true,
+                enumerable: true,
+                configurable: false,
+                accessor: false,
+            }));
+        }
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+            return Ok(Some(OwnProperty {
+                value: Val::number(self.scope.get(cell).map_err(fail_gc)?.length),
+                getter: None,
+                setter: None,
+                writable: true,
+                enumerable: false,
+                configurable: kind == KIND_ARGUMENTS,
+                accessor: false,
+            }));
+        }
+        if kind == KIND_REGEXP {
+            if is_named(key, "lastIndex") {
+                return Ok(Some(OwnProperty {
+                    value: Val::number(self.scope.get(cell).map_err(fail_gc)?.number),
+                    getter: None,
+                    setter: None,
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                    accessor: false,
+                }));
+            }
+            if is_named(key, "source") || is_named(key, "flags") {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
+                let text = if is_named(key, "source") {
+                    object.text.clone()
+                } else {
+                    object.flags.clone()
+                };
+                return Ok(Some(OwnProperty {
+                    value: self.new_string(&text)?,
+                    getter: None,
+                    setter: None,
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                    accessor: false,
+                }));
+            }
+        }
+        if kind == KIND_STRING {
+            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if let Some(ch) = index_char(&text, key) {
+                return Ok(Some(OwnProperty {
+                    value: self.new_string(&ch)?,
+                    getter: None,
+                    setter: None,
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                    accessor: false,
+                }));
+            }
+        }
+        if let Some(view) = self.prop_at(cell, key)? {
+            if view.accessor {
+                let getter = if view.getter == 0 {
+                    None
+                } else {
+                    Some(
+                        self.read_edge(cell, value::undef(), view.getter, move |object| {
+                            object
+                                .props
+                                .get(view.index)
+                                .map(|prop| &prop.getter)
+                                .unwrap_or(&object.proto)
+                        })?,
+                    )
+                };
+                let setter = if view.setter == 0 {
+                    None
+                } else {
+                    Some(
+                        self.read_edge(cell, value::undef(), view.setter, move |object| {
+                            object
+                                .props
+                                .get(view.index)
+                                .map(|prop| &prop.setter)
+                                .unwrap_or(&object.proto)
+                        })?,
+                    )
+                };
+                return Ok(Some(OwnProperty {
+                    value: Val::undef(),
+                    getter,
+                    setter,
+                    writable: false,
+                    enumerable: view.enumerable,
+                    configurable: view.configurable,
+                    accessor: true,
+                }));
+            }
+            let value = self.read_edge(cell, view.imm, view.edge, move |object| {
+                object
+                    .props
+                    .get(view.index)
+                    .map(|prop| &prop.value.edge)
+                    .unwrap_or(&object.proto)
+            })?;
+            return Ok(Some(OwnProperty {
+                value,
+                getter: None,
+                setter: None,
+                writable: view.writable,
+                enumerable: view.enumerable,
+                configurable: view.configurable,
+                accessor: false,
+            }));
+        }
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+            && let PKey::Index(index) = key
+            && let Some((imm, raw)) = self.element_at(cell, *index)?
+        {
+            let value = self.read_edge(cell, imm, raw, move |object| {
+                object
+                    .elements
+                    .get(index)
+                    .map(|slot| &slot.edge)
+                    .unwrap_or(&object.proto)
+            })?;
+            return Ok(Some(OwnProperty {
+                value,
+                getter: None,
+                setter: None,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+                accessor: false,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Spec: ECMA-262 §20.1.3.4 steps 3–5. Only the receiver's own
+    /// property descriptor participates; the prototype chain is not consulted.
+    pub(crate) fn own_property_is_enumerable(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+    ) -> Result<bool, Fail<'gc>> {
+        Ok(self
+            .own_property(obj, key)?
+            .is_some_and(|desc| desc.enumerable))
+    }
+
+    /// Find an accessor by walking the prototype chain for the legacy
+    /// `__lookupGetter__` and `__lookupSetter__` methods (ECMA-262 §20.1.3.9.3–4).
+    pub(crate) fn lookup_accessor(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+        getter: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let mut current = obj.cell;
+        let mut seen = Vec::new();
+        while let Some(cell) = current {
+            let raw = cell.compressed().raw();
+            if seen.contains(&raw) {
+                break;
+            }
+            seen.push(raw);
+            let here = Val::from_cell(cell);
+            if let Some(desc) = self.own_property(here, key)? {
+                if !desc.accessor {
+                    return Ok(Val::undef());
+                }
+                return Ok(if getter {
+                    desc.getter.unwrap_or_else(Val::undef)
+                } else {
+                    desc.setter.unwrap_or_else(Val::undef)
+                });
+            }
+            current = self.proto_of(cell)?;
+        }
+        Ok(Val::undef())
+    }
+
     pub(crate) fn get_prototype(&mut self, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(cell) = obj.cell else {
             return Ok(Val::null());
@@ -433,12 +676,37 @@ impl<'gc> Interp<'gc> {
             self.define_typed_index(cell, index, desc)?;
             return Ok(obj);
         }
-        let enumerable = self.desc_bool(desc, "enumerable", false)?;
-        let configurable = self.desc_bool(desc, "configurable", false)?;
+        let current = self.own_property(obj, &key)?;
+        if current.is_none() && !self.flags(cell)?.1 {
+            return Err(self.type_error("Cannot add property to a non-extensible object"));
+        }
+        let current_enumerable = current.as_ref().is_some_and(|desc| desc.enumerable);
+        let current_configurable = current.as_ref().is_some_and(|desc| desc.configurable);
+        // Spec: ECMA-262 §10.1.6.3. Absent fields preserve the current
+        // attributes when redefining a property; they default to false only
+        // when creating a new property.
+        let enumerable = self.desc_bool(desc, "enumerable", current_enumerable)?;
+        let configurable = self.desc_bool(desc, "configurable", current_configurable)?;
         if let Some(view) = self.prop_at(cell, &key)? {
             if !view.configurable {
                 return Err(self.type_error("Cannot redefine property"));
             }
+        }
+        let generic_descriptor = !has_get && !has_set && !has_value && !has_writable;
+        if generic_descriptor && current.as_ref().is_some_and(|desc| desc.accessor) {
+            // A generic descriptor neither supplies nor changes accessor
+            // functions; only the explicitly supplied attributes change.
+            if let Some(view) = self.prop_at(cell, &key)? {
+                self.scope
+                    .mutate_cell(cell, |object, _| {
+                        if let Some(prop) = object.props.get_mut(view.index) {
+                            prop.configurable = configurable;
+                            prop.enumerable = enumerable;
+                        }
+                    })
+                    .map_err(fail_gc)?;
+            }
+            return Ok(obj);
         }
         if has_get || has_set {
             let getter = if has_get {
@@ -477,13 +745,19 @@ impl<'gc> Interp<'gc> {
         let value = if has_value {
             self.get_str(desc, "value")?
         } else {
-            Val::undef()
+            current
+                .as_ref()
+                .filter(|desc| !desc.accessor)
+                .map_or_else(Val::undef, |desc| desc.value)
         };
         let writable = if has_writable {
             let bit = self.get_str(desc, "writable")?;
             self.to_boolean(bit)?
         } else {
-            false
+            current
+                .as_ref()
+                .filter(|desc| !desc.accessor)
+                .is_some_and(|desc| desc.writable)
         };
         if let PKey::Index(index) = key {
             let kind = self.kind(cell)?;
@@ -495,6 +769,37 @@ impl<'gc> Interp<'gc> {
         }
         self.def_val(cell, &key, value, writable, enumerable, configurable)?;
         Ok(obj)
+    }
+
+    /// `DefinePropertyOrThrow` for the legacy Object prototype accessor
+    /// methods (ECMA-262 §20.1.3.9.1–2 and §7.3.8). The descriptor is always
+    /// an enumerable, configurable accessor; typed-array integer indices reject accessors.
+    pub(crate) fn define_legacy_accessor(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+        func: Val<'gc>,
+        getter: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Err(self.type_error("Cannot define a property on a primitive"));
+        };
+        if self.kind(cell)? == KIND_TYPED_ARRAY && self.typed_numeric_index(key).is_some() {
+            return Err(self.type_error("Cannot define an accessor on a typed array index"));
+        }
+        if let Some(view) = self.prop_at(cell, key)? {
+            if !view.configurable {
+                return Err(self.type_error("Cannot redefine property"));
+            }
+        } else if !self.flags(cell)?.1 {
+            return Err(self.type_error("Cannot add property to a non-extensible object"));
+        }
+        let (getter_func, setter_func) = if getter {
+            (Some(func), None)
+        } else {
+            (None, Some(func))
+        };
+        self.def_accessor(obj, key, getter_func, setter_func, true)
     }
 
     pub(crate) fn prevent_extensions(&mut self, obj: Val<'gc>) -> Result<(), Fail<'gc>> {
@@ -515,10 +820,6 @@ impl<'gc> Interp<'gc> {
         Ok(self.flags(cell)?.1)
     }
 
-    pub(crate) fn has_own_key(&mut self, obj: Val<'gc>, key: &str) -> Result<bool, Fail<'gc>> {
-        self.own_has(obj, &parse_key(key))
-    }
-
     pub(crate) fn brand(&mut self, obj: Val<'gc>) -> Result<String, Fail<'gc>> {
         let tag = self.get(obj, PKey::Sym(SYM_TO_STRING_TAG), obj)?;
         if let Some(text) = self.primitive_string(tag)? {
@@ -537,12 +838,14 @@ impl<'gc> Interp<'gc> {
             });
         }
         Ok(match kind {
-            KIND_ARRAY | KIND_ARGUMENTS => "Array",
+            KIND_ARRAY => "Array",
+            KIND_ARGUMENTS => "Arguments",
             KIND_FUNCTION => "Function",
             KIND_STRING => "String",
             KIND_REGEXP => "RegExp",
             crate::cell::KIND_NUMBER => "Number",
             crate::cell::KIND_BOOL => "Boolean",
+            crate::cell::KIND_SYMBOL => "Symbol",
             KIND_MAP => "Map",
             KIND_SET => "Set",
             KIND_WEAKMAP => "WeakMap",
@@ -2670,7 +2973,7 @@ impl<'gc> Interp<'gc> {
         Ok(false)
     }
 
-    pub(super) fn own_has(&mut self, obj: Val<'gc>, key: &PKey) -> Result<bool, Fail<'gc>> {
+    pub(crate) fn own_has(&mut self, obj: Val<'gc>, key: &PKey) -> Result<bool, Fail<'gc>> {
         let Some(cell) = obj.cell else {
             return Ok(false);
         };
@@ -2727,6 +3030,7 @@ impl<'gc> Interp<'gc> {
             index,
             accessor: prop.accessor,
             writable: prop.writable,
+            enumerable: prop.enumerable,
             configurable: prop.configurable,
             imm: prop.value.imm,
             edge: prop.value.edge.raw().raw(),
@@ -2906,7 +3210,9 @@ impl<'gc> Interp<'gc> {
     }
 
     fn desc_bool(&mut self, desc: Val<'gc>, name: &str, default: bool) -> Result<bool, Fail<'gc>> {
-        if !self.own_has(desc, &PKey::Str(name.to_owned()))? {
+        // `ToPropertyDescriptor` uses `HasProperty`, not `HasOwnProperty`
+        // (ECMA-262 §6.2.6.5), so inherited descriptor fields participate.
+        if !self.has(desc, &PKey::Str(name.to_owned()))? {
             return Ok(default);
         }
         let bit = self.get_str(desc, name)?;

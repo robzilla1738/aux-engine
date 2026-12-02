@@ -58,6 +58,8 @@ pub(crate) const KIND_TYPED_ARRAY: u8 = 19;
 /// `DataView`. `number` is `[[ByteOffset]]`. `length` is `[[ByteLength]]`, or NaN when `auto`.
 /// `target` is the viewed `ArrayBuffer`.
 pub(crate) const KIND_DATA_VIEW: u8 = 20;
+/// Boxed Symbol. `primitive_id` is the symbol id.
+pub(crate) const KIND_SYMBOL: u8 = 21;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

@@ -11,7 +11,7 @@ use crate::cell::{
     KIND_ARRAY, KIND_BOOL, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER, KIND_REGEXP,
     KIND_STRING, Key, Prop,
 };
-use crate::exec::{CallMode, Fail, Interp, Val, host};
+use crate::exec::{CallMode, Fail, Interp, PKey, Val, host};
 use crate::value;
 
 /// Reserved for a base class constructor. Nothing in this tier stores it.
@@ -219,8 +219,25 @@ pub(crate) const N_SET_VALUES: u32 = 121;
 pub(crate) const N_SET_ENTRIES: u32 = 122;
 pub(crate) const N_SET_SIZE: u32 = 123;
 pub(crate) const N_ITER_SELF: u32 = 124;
+pub(crate) const N_OBJ_IS_PROTO_OF: u32 = 195;
+pub(crate) const N_OBJ_PROP_IS_ENUM: u32 = 196;
+pub(crate) const N_OBJ_TO_LOCALE_STRING: u32 = 197;
+pub(crate) const N_OBJ_PROTO_GET: u32 = 198;
+pub(crate) const N_OBJ_PROTO_SET: u32 = 199;
+pub(crate) const N_OBJ_DEFINE_GETTER: u32 = 200;
+pub(crate) const N_OBJ_DEFINE_SETTER: u32 = 201;
+pub(crate) const N_OBJ_LOOKUP_GETTER: u32 = 202;
+pub(crate) const N_OBJ_LOOKUP_SETTER: u32 = 203;
+pub(crate) const N_OBJ_GET_OWN_DESC: u32 = 204;
+pub(crate) const N_OBJ_GET_OWN_NAMES: u32 = 205;
+pub(crate) const N_OBJ_GET_OWN_SYMBOLS: u32 = 206;
+pub(crate) const N_SYM_TO_STRING: u32 = 207;
+pub(crate) const N_SYM_VALUE_OF: u32 = 208;
+pub(crate) const N_SYM_DESCRIPTION: u32 = 209;
+pub(crate) const N_SYM_TO_PRIMITIVE: u32 = 210;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
+pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
 
 pub(crate) const SYM_ITERATOR: u32 = 1;
 pub(crate) const SYM_UNSCOPABLES: u32 = 2;
@@ -242,6 +259,7 @@ pub(crate) struct Boot {
     pub string_proto: Root<JsCell>,
     pub number_proto: Root<JsCell>,
     pub boolean_proto: Root<JsCell>,
+    pub symbol_proto: Root<JsCell>,
     pub bigint_proto: Root<JsCell>,
     pub error_proto: Root<JsCell>,
     pub type_error_proto: Root<JsCell>,
@@ -409,6 +427,13 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         string_proto,
         function_proto,
     )?;
+    let symbol_proto = install_symbol_prototype(
+        scope,
+        symbol_ctor,
+        object_proto,
+        string_proto,
+        function_proto,
+    )?;
 
     install(
         scope,
@@ -461,7 +486,67 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 id: N_HAS_OWN_PROP,
                 length: 1,
             },
+            Method {
+                name: "isPrototypeOf",
+                id: N_OBJ_IS_PROTO_OF,
+                length: 1,
+            },
+            Method {
+                name: "propertyIsEnumerable",
+                id: N_OBJ_PROP_IS_ENUM,
+                length: 1,
+            },
+            Method {
+                name: "toLocaleString",
+                id: N_OBJ_TO_LOCALE_STRING,
+                length: 0,
+            },
+            Method {
+                name: "__defineGetter__",
+                id: N_OBJ_DEFINE_GETTER,
+                length: 2,
+            },
+            Method {
+                name: "__defineSetter__",
+                id: N_OBJ_DEFINE_SETTER,
+                length: 2,
+            },
+            Method {
+                name: "__lookupGetter__",
+                id: N_OBJ_LOOKUP_GETTER,
+                length: 1,
+            },
+            Method {
+                name: "__lookupSetter__",
+                id: N_OBJ_LOOKUP_SETTER,
+                length: 1,
+            },
         ],
+    )?;
+    // Spec: ECMA-262 §20.1.3.8. This legacy accessor is non-enumerable
+    // and configurable, with distinct intrinsic getter and setter functions.
+    let proto_getter = make_fn(
+        scope,
+        "get __proto__",
+        0,
+        N_OBJ_PROTO_GET,
+        function_proto,
+        false,
+    )?;
+    let proto_setter = make_fn(
+        scope,
+        "set __proto__",
+        1,
+        N_OBJ_PROTO_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        object_proto,
+        "__proto__",
+        Some(proto_getter),
+        Some(proto_setter),
     )?;
     install(
         scope,
@@ -890,6 +975,21 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 id: N_OBJ_HAS_OWN,
                 length: 2,
             },
+            Method {
+                name: "getOwnPropertyDescriptor",
+                id: N_OBJ_GET_OWN_DESC,
+                length: 2,
+            },
+            Method {
+                name: "getOwnPropertyNames",
+                id: N_OBJ_GET_OWN_NAMES,
+                length: 1,
+            },
+            Method {
+                name: "getOwnPropertySymbols",
+                id: N_OBJ_GET_OWN_SYMBOLS,
+                length: 1,
+            },
         ],
     )?;
     let is_array = make_fn(scope, "isArray", 1, N_ARR_IS_ARRAY, function_proto, false)?;
@@ -1187,6 +1287,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         string_proto: scope.root(string_proto)?,
         number_proto: scope.root(number_proto)?,
         boolean_proto: scope.root(boolean_proto)?,
+        symbol_proto: scope.root(symbol_proto)?,
         bigint_proto: scope.root(bigint_proto)?,
         error_proto: scope.root(error_proto)?,
         type_error_proto: scope.root(type_error_proto)?,
@@ -1306,11 +1407,20 @@ pub(crate) fn call<'gc>(
         N_OBJ_CREATE => object_create(vm, arg(0), arg(1)),
         N_OBJ_PREVENT => prevent(vm, arg(0)),
         N_OBJ_IS_EXT => is_extensible(vm, arg(0)),
-        N_OBJ_HAS_OWN | N_HAS_OWN_PROP => has_own(
-            vm,
-            if id == N_HAS_OWN_PROP { this } else { arg(0) },
-            if id == N_HAS_OWN_PROP { arg(0) } else { arg(1) },
-        ),
+        N_OBJ_HAS_OWN => object_has_own(vm, arg(0), arg(1)),
+        N_HAS_OWN_PROP => object_proto_has_own(vm, this, arg(0)),
+        N_OBJ_IS_PROTO_OF => object_is_prototype_of(vm, this, arg(0)),
+        N_OBJ_PROP_IS_ENUM => object_property_is_enumerable(vm, this, arg(0)),
+        N_OBJ_TO_LOCALE_STRING => object_to_locale_string(vm, this),
+        N_OBJ_PROTO_GET => object_proto_get(vm, this),
+        N_OBJ_PROTO_SET => object_proto_set(vm, this, arg(0)),
+        N_OBJ_DEFINE_GETTER => object_define_accessor(vm, this, arg(0), arg(1), true),
+        N_OBJ_DEFINE_SETTER => object_define_accessor(vm, this, arg(0), arg(1), false),
+        N_OBJ_LOOKUP_GETTER => object_lookup_accessor(vm, this, arg(0), true),
+        N_OBJ_LOOKUP_SETTER => object_lookup_accessor(vm, this, arg(0), false),
+        N_OBJ_GET_OWN_DESC => object_get_own_property_descriptor(vm, arg(0), arg(1)),
+        N_OBJ_GET_OWN_NAMES => object_get_own_property_keys(vm, arg(0), false),
+        N_OBJ_GET_OWN_SYMBOLS => object_get_own_property_keys(vm, arg(0), true),
         N_OBJ_TO_STRING => {
             let text = object_tag(vm, this)?;
             vm.new_string(&text)
@@ -1423,6 +1533,9 @@ pub(crate) fn call<'gc>(
         N_ERR_TO_STRING => error_to_string(vm, this),
         N_SYM_FOR => symbol_for(vm, arg(0)),
         N_SYM_KEY_FOR => symbol_key_for(vm, arg(0)),
+        N_SYM_TO_STRING => symbol_to_string(vm, this),
+        N_SYM_VALUE_OF | N_SYM_TO_PRIMITIVE => vm.symbol_of(this),
+        N_SYM_DESCRIPTION => symbol_description(vm, this),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
@@ -1507,8 +1620,12 @@ fn string_ctor<'gc>(
     value: Val<'gc>,
     construct: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    // Spec: ECMA-262 §22.1.1.1. Only the `String` conversion function may
+    // stringify a primitive Symbol; implicit `ToString` still throws.
     let text = if vm.is_undefined(value) {
         String::new()
+    } else if let Some(id) = vm.symbol_id(value) {
+        format!("Symbol({})", vm.symbol_description(id).unwrap_or_default())
     } else {
         vm.to_string(value)?
     };
@@ -1834,10 +1951,207 @@ fn is_extensible<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, F
     Ok(Val::bool(vm.extensible(obj)?))
 }
 
-fn has_own<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>, key: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+/// Spec: ECMA-262 §20.1.2.14 (`Object.hasOwn`). The object is coerced
+/// before the key, unlike the prototype method.
+fn object_has_own<'gc>(
+    vm: &mut Interp<'gc>,
+    obj: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     let obj = vm.to_object(obj)?;
     let key = vm.to_property_key(key)?;
-    Ok(Val::bool(vm.has_own_key(obj, &key)?))
+    Ok(Val::bool(vm.own_has(obj, &key)?))
+}
+
+/// Spec: ECMA-262 §20.1.3.2. `ToPropertyKey` deliberately runs before
+/// `ToObject` so key conversion exceptions are observable even for a nullish receiver.
+fn object_proto_has_own<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let key = vm.to_property_key(key)?;
+    let obj = vm.to_object(this)?;
+    Ok(Val::bool(vm.own_has(obj, &key)?))
+}
+
+/// Spec: ECMA-262 §20.1.3.3. A non-object argument returns false before
+/// the receiver is coerced; otherwise each `[[Prototype]]` is compared by identity.
+fn object_is_prototype_of<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    value: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !vm.is_object(value)? {
+        return Ok(Val::bool(false));
+    }
+    let obj = vm.to_object(this)?;
+    let mut current = vm.get_prototype(value)?;
+    while vm.is_object(current)? {
+        if current.same_object(obj) {
+            return Ok(Val::bool(true));
+        }
+        current = vm.get_prototype(current)?;
+    }
+    Ok(Val::bool(false))
+}
+
+/// Spec: ECMA-262 §20.1.3.4. Key conversion precedes receiver coercion,
+/// and only the receiver's own descriptor supplies `[[Enumerable]]`.
+fn object_property_is_enumerable<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let key = vm.to_property_key(key)?;
+    let obj = vm.to_object(this)?;
+    Ok(Val::bool(vm.own_property_is_enumerable(obj, &key)?))
+}
+
+/// Spec: ECMA-262 §20.1.3.5. This is exactly `Invoke(thisValue, "toString")`;
+/// the optional ECMA-402 parameter positions are ignored.
+fn object_to_locale_string<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let method = vm.get_str(this, "toString")?;
+    if !vm.is_callable(method)? {
+        return Err(vm.type_error("toString is not a function"));
+    }
+    vm.call_value(method, this, &[], CallMode::Call)
+}
+
+/// Spec: ECMA-262 §20.1.3.8.1 (`get Object.prototype.__proto__`).
+fn object_proto_get<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let obj = vm.to_object(this)?;
+    vm.get_prototype(obj)
+}
+
+/// Spec: ECMA-262 §20.1.3.8.2 (`set Object.prototype.__proto__`).
+/// `RequireObjectCoercible` is a TypeError only for undefined and null; primitive
+/// receivers otherwise ignore the write, as do non-object/non-null prototype values.
+fn object_proto_set<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    proto: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("Cannot convert undefined or null to object"));
+    }
+    if !vm.is_null(proto) && !vm.is_object(proto)? {
+        return Ok(Val::undef());
+    }
+    if !vm.is_object(this)? {
+        return Ok(Val::undef());
+    }
+    vm.set_prototype(this, proto, true)?;
+    Ok(Val::undef())
+}
+
+/// Spec: ECMA-262 §20.1.3.9.1–2. Receiver coercion and callable validation
+/// precede key conversion; the created accessor is enumerable and configurable.
+fn object_define_accessor<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    key: Val<'gc>,
+    func: Val<'gc>,
+    getter: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let obj = vm.to_object(this)?;
+    if !vm.is_callable(func)? {
+        return Err(vm.type_error("Accessor must be a function"));
+    }
+    let key = vm.to_property_key(key)?;
+    vm.define_legacy_accessor(obj, &key, func, getter)?;
+    Ok(Val::undef())
+}
+
+/// Spec: ECMA-262 §20.1.3.9.3–4. The lookup walks the prototype chain and
+/// stops at the first own property, returning undefined for data properties.
+fn object_lookup_accessor<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    key: Val<'gc>,
+    getter: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let obj = vm.to_object(this)?;
+    let key = vm.to_property_key(key)?;
+    vm.lookup_accessor(obj, &key, getter)
+}
+
+/// Spec: ECMA-262 §20.1.2.8 and §6.2.6.4 (`FromPropertyDescriptor`).
+fn object_get_own_property_descriptor<'gc>(
+    vm: &mut Interp<'gc>,
+    obj: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let obj = vm.to_object(obj)?;
+    let key = vm.to_property_key(key)?;
+    let Some(desc) = vm.own_property(obj, &key)? else {
+        return Ok(Val::undef());
+    };
+    let out = vm.new_object()?;
+    if desc.accessor {
+        let getter = desc.getter.unwrap_or_else(Val::undef);
+        let setter = desc.setter.unwrap_or_else(Val::undef);
+        vm.set_str(out, "get", getter, true)?;
+        vm.set_str(out, "set", setter, true)?;
+    } else {
+        vm.set_str(out, "value", desc.value, true)?;
+        vm.set_str(out, "writable", Val::bool(desc.writable), true)?;
+    }
+    vm.set_str(out, "enumerable", Val::bool(desc.enumerable), true)?;
+    vm.set_str(out, "configurable", Val::bool(desc.configurable), true)?;
+    Ok(out)
+}
+
+/// Spec: ECMA-262 §20.1.2.10–11 and §20.1.2.11.1 (`GetOwnPropertyKeys`).
+fn object_get_own_property_keys<'gc>(
+    vm: &mut Interp<'gc>,
+    obj: Val<'gc>,
+    symbols: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let obj = vm.to_object(obj)?;
+    let keys = vm.own_property_keys(obj)?;
+    let out = vm.new_array()?;
+    let mut index = 0u32;
+    for key in keys {
+        let value = match (key, symbols) {
+            (PKey::Sym(id), true) => Some(Val::symbol(id)),
+            (PKey::Sym(_), false) => None,
+            (PKey::Index(index), false) => Some(vm.new_string(&index.to_string())?),
+            (PKey::Str(text), false) => Some(vm.new_string(&text)?),
+            (_, true) => None,
+        };
+        if let Some(value) = value {
+            vm.set_index(out, index, value)?;
+            index = index.saturating_add(1);
+        }
+    }
+    Ok(out)
+}
+
+/// Spec: ECMA-262 §20.4.3.3. `SymbolDescriptiveString` uses the
+/// immutable description and never invokes user conversion.
+fn symbol_to_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let symbol = vm.symbol_of(this)?;
+    let Some(id) = vm.symbol_id(symbol) else {
+        return Err(host("missing Symbol value"));
+    };
+    let text = format!("Symbol({})", vm.symbol_description(id).unwrap_or_default());
+    vm.new_string(&text)
+}
+
+/// Spec: ECMA-262 §20.4.3.2 (`get Symbol.prototype.description`).
+fn symbol_description<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let symbol = vm.symbol_of(this)?;
+    let Some(id) = vm.symbol_id(symbol) else {
+        return Err(host("missing Symbol value"));
+    };
+    match vm.symbol_description(id) {
+        Some(text) => vm.new_string(&text),
+        None => Ok(Val::undef()),
+    }
 }
 
 fn object_tag<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<String, Fail<'gc>> {
@@ -4280,6 +4594,73 @@ fn install_map<'gc>(
     Ok(ctor)
 }
 
+/// Spec: ECMA-262 §20.4.2.3, §20.4.3, and §20.4.3.3.1.
+/// The prototype object is ordinary; primitive Symbols carry the immutable
+/// description in the realm symbol table and boxed Symbols carry the symbol id.
+fn install_symbol_prototype<'gc>(
+    scope: &mut GcScope<'gc>,
+    ctor: Gc<'gc, JsCell>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, object_proto)?;
+    if !scope
+        .get(ctor)?
+        .props
+        .iter()
+        .any(|prop| matches!(&prop.key, Key::Str(name) if name == "prototype"))
+    {
+        def_gc(scope, ctor, "prototype", proto, false, false, false)?;
+    }
+    if !scope
+        .get(proto)?
+        .props
+        .iter()
+        .any(|prop| matches!(&prop.key, Key::Str(name) if name == "constructor"))
+    {
+        def_gc(scope, proto, "constructor", ctor, true, false, true)?;
+    }
+    install(
+        scope,
+        proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "toString",
+                id: N_SYM_TO_STRING,
+                length: 0,
+            },
+            Method {
+                name: "valueOf",
+                id: N_SYM_VALUE_OF,
+                length: 0,
+            },
+        ],
+    )?;
+    def_accessor(
+        scope,
+        proto,
+        "description",
+        N_SYM_DESCRIPTION,
+        function_proto,
+    )?;
+    let to_primitive = make_fn(
+        scope,
+        "[Symbol.toPrimitive]",
+        1,
+        N_SYM_TO_PRIMITIVE,
+        function_proto,
+        false,
+    )?;
+    def_sym(scope, proto, SYM_TO_PRIMITIVE, to_primitive)?;
+    def_brand(scope, proto, string_proto, "Symbol")?;
+    Ok(proto)
+}
+
 /// Spec: ECMA-262 §21.2.1 and §21.2.2.1–2.
 fn make_bigint_ctor<'gc>(
     scope: &mut GcScope<'gc>,
@@ -4360,6 +4741,35 @@ fn install_bigint_prototype<'gc>(
         true,
     )?;
     Ok(proto)
+}
+
+/// Recover the Symbol intrinsic when restoring a snapshot written before it had a root.
+pub(crate) fn restore_symbol_prototype(
+    scope: &mut GcScope<'_>,
+) -> Result<Option<Root<JsCell>>, GcError> {
+    match scope.handle_from_named_root::<JsCell>(SYMBOL_PROTO_ROOT) {
+        Ok(_) => return Ok(None),
+        Err(GcError::InvalidRoot) => {}
+        Err(err) => return Err(err),
+    }
+    let global = scope.handle_from_named_root::<JsCell>("global")?;
+    let object_proto = scope.handle_from_named_root::<JsCell>("object.proto")?;
+    let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
+    let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+    let slot =
+        scope.get(global)?.props.iter().position(|prop| {
+            matches!(&prop.key, Key::Str(name) if name == "Symbol") && !prop.accessor
+        });
+    let existing = slot
+        .map(|index| scope.read_field(global, |cell| &cell.props[index].value.edge))
+        .transpose()?
+        .flatten();
+    let ctor = match existing {
+        Some(ctor) if scope.get(ctor)?.native_id == N_SYMBOL => ctor,
+        _ => make_fn(scope, "Symbol", 0, N_SYMBOL, function_proto, false)?,
+    };
+    let proto = install_symbol_prototype(scope, ctor, object_proto, string_proto, function_proto)?;
+    Ok(Some(scope.root(proto)?))
 }
 
 /// Recover the intrinsic when restoring a snapshot written before it had a root.
@@ -4537,11 +4947,12 @@ fn def_gc_key<'gc>(
     Ok(())
 }
 
-fn def_getter<'gc>(
+fn def_accessor_pair<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: &str,
-    getter: Gc<'gc, JsCell>,
+    getter: Option<Gc<'gc, JsCell>>,
+    setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
     scope.mutate_cell(obj, |cell, token| {
         let mut prop = Prop::data(Key::Str(key.to_owned()), value::undef());
@@ -4549,10 +4960,24 @@ fn def_getter<'gc>(
         prop.writable = false;
         prop.enumerable = false;
         prop.configurable = true;
-        prop.getter = token.field(getter);
+        if let Some(getter) = getter {
+            prop.getter = token.field(getter);
+        }
+        if let Some(setter) = setter {
+            prop.setter = token.field(setter);
+        }
         cell.props.push(prop);
     })?;
     Ok(())
+}
+
+fn def_getter<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: &str,
+    getter: Gc<'gc, JsCell>,
+) -> Result<(), GcError> {
+    def_accessor_pair(scope, obj, key, Some(getter), None)
 }
 
 fn def_sym<'gc>(

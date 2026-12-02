@@ -3,19 +3,21 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use ae_a11y::{Role, Snapshot, accessibility_tree};
+use ae_a11y::{Snapshot, accessibility_tree};
 
-/// One accessibility node. The tree owns every id, name, and child.
+/// One accessibility node. The tree owns every id, name, description, and child.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticNode {
     /// Snapshot node id.
     pub id: u32,
-    /// Role name: `button`, `link`, `heading`, `textbox`, or `image`.
+    /// ARIA role name, preserving every distinct `ae_a11y::Role` mapping.
     pub role: &'static str,
     /// Heading level when [`Self::role`] is `heading`.
     pub level: Option<u8>,
     /// Accessible name. Empty when no source produced a name.
     pub name: String,
+    /// Accessible description. Empty when no source produced one.
+    pub description: String,
     /// Accessible descendants, in tree order.
     pub children: Vec<SemanticNode>,
 }
@@ -32,14 +34,16 @@ pub struct Outline {
 /// Ids that differ between two semantic trees.
 ///
 /// Each list is sorted by id. A rename is the same id with a different role
-/// name, heading level, or accessible name. Position alone is not a change.
+/// name, heading level, accessible name, or accessible description. Position
+/// alone is not a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticDiff {
     /// Ids present only in the later tree.
     pub added: Vec<u32>,
     /// Ids present only in the earlier tree.
     pub removed: Vec<u32>,
-    /// Ids whose role name, heading level, or accessible name changed.
+    /// Ids whose role name, heading level, accessible name, or accessible
+    /// description changed.
     pub renamed: Vec<u32>,
 }
 
@@ -121,24 +125,18 @@ pub fn diff(before: &[SemanticNode], after: &[SemanticNode]) -> SemanticDiff {
     }
 }
 
-fn role_parts(role: Role) -> (&'static str, Option<u8>) {
-    match role {
-        Role::Button => ("button", None),
-        Role::Link => ("link", None),
-        Role::Heading { level } => ("heading", Some(level)),
-        Role::Textbox => ("textbox", None),
-        Role::Image => ("image", None),
-    }
-}
-
-type Identity<'a> = (&'a str, Option<u8>, &'a str);
+type Identity<'a> = (&'a str, Option<u8>, &'a str, &'a str);
 
 fn index(tree: &[SemanticNode]) -> BTreeMap<u32, Identity<'_>> {
     let mut map = BTreeMap::new();
     let mut stack: Vec<&SemanticNode> = tree.iter().rev().collect();
     while let Some(node) = stack.pop() {
-        map.entry(node.id)
-            .or_insert((node.role, node.level, node.name.as_str()));
+        map.entry(node.id).or_insert((
+            node.role,
+            node.level,
+            node.name.as_str(),
+            node.description.as_str(),
+        ));
         for child in node.children.iter().rev() {
             stack.push(child);
         }
@@ -165,6 +163,7 @@ enum Build<'a, T> {
         role: &'static str,
         level: Option<u8>,
         name: String,
+        description: String,
         mark: usize,
     },
 }
@@ -176,6 +175,7 @@ fn append_finished(
     role: &'static str,
     level: Option<u8>,
     name: String,
+    description: String,
 ) {
     let children = if mark > built.len() {
         Vec::new()
@@ -187,6 +187,7 @@ fn append_finished(
         role,
         level,
         name,
+        description,
         children,
     });
 }
@@ -200,13 +201,13 @@ fn convert(roots: &[ae_a11y::AccessibleNode]) -> Vec<SemanticNode> {
     while let Some(task) = tasks.pop() {
         match task {
             Build::Visit(node) => {
-                let (role, level) = role_parts(node.role);
                 let mark = built.len();
                 tasks.push(Build::Finish {
                     id: node.id,
-                    role,
-                    level,
+                    role: node.role.name(),
+                    level: node.role.level(),
                     name: node.name.clone(),
+                    description: node.description.clone(),
                     mark,
                 });
                 for child in node.children.iter().rev() {
@@ -218,8 +219,9 @@ fn convert(roots: &[ae_a11y::AccessibleNode]) -> Vec<SemanticNode> {
                 role,
                 level,
                 name,
+                description,
                 mark,
-            } => append_finished(&mut built, mark, id, role, level, name),
+            } => append_finished(&mut built, mark, id, role, level, name, description),
         }
     }
     built
@@ -246,6 +248,7 @@ fn take_preorder(roots: &[SemanticNode], mut budget: Option<usize>) -> Vec<Seman
                     role: node.role,
                     level: node.level,
                     name: node.name.clone(),
+                    description: node.description.clone(),
                     mark,
                 });
                 for child in node.children.iter().rev() {
@@ -257,8 +260,9 @@ fn take_preorder(roots: &[SemanticNode], mut budget: Option<usize>) -> Vec<Seman
                 role,
                 level,
                 name,
+                description,
                 mark,
-            } => append_finished(&mut built, mark, id, role, level, name),
+            } => append_finished(&mut built, mark, id, role, level, name, description),
         }
     }
     built
@@ -320,11 +324,23 @@ mod tests {
         name: &str,
         children: Vec<SemanticNode>,
     ) -> SemanticNode {
+        described_node(id, role, level, name, "", children)
+    }
+
+    fn described_node(
+        id: u32,
+        role: &'static str,
+        level: Option<u8>,
+        name: &str,
+        description: &str,
+        children: Vec<SemanticNode>,
+    ) -> SemanticNode {
         SemanticNode {
             id,
             role,
             level,
             name: name.to_owned(),
+            description: description.to_owned(),
             children,
         }
     }
@@ -347,8 +363,76 @@ mod tests {
                     ),
                 ],
             ),
-            node(5, "textbox", None, "E", Vec::new()),
+            described_node(5, "textbox", None, "E", "help for E", Vec::new()),
         ]
+    }
+
+    #[test]
+    fn semantic_tree_preserves_expanded_roles_levels_and_descriptions() -> Result<(), String> {
+        let snapshot = Snapshot::new(vec![
+            element(1, None, "body", &[]),
+            element(
+                2,
+                Some(1),
+                "input",
+                &[
+                    ("type", "checkbox"),
+                    ("aria-label", "Agree"),
+                    ("aria-description", "Required before continuing"),
+                ],
+            ),
+            element(
+                3,
+                Some(1),
+                "input",
+                &[("type", "search"), ("aria-label", "Find")],
+            ),
+            element(
+                4,
+                Some(1),
+                "select",
+                &[("size", "2"), ("aria-label", "Choices")],
+            ),
+            element(5, Some(4), "option", &[]),
+            text(6, 5, "One"),
+            element(
+                7,
+                Some(1),
+                "th",
+                &[("scope", "row"), ("aria-label", "Name")],
+            ),
+            text(8, 7, "Name"),
+            element(9, Some(1), "h4", &[]),
+            text(10, 9, "Details"),
+            element(11, Some(1), "nav", &[("aria-label", "Primary")]),
+        ])
+        .map_err(|error| error.to_string())?;
+
+        assert_eq!(
+            semantic_tree(&snapshot),
+            vec![
+                described_node(
+                    2,
+                    "checkbox",
+                    None,
+                    "Agree",
+                    "Required before continuing",
+                    Vec::new(),
+                ),
+                node(3, "searchbox", None, "Find", Vec::new()),
+                node(
+                    4,
+                    "listbox",
+                    None,
+                    "Choices",
+                    vec![node(5, "option", None, "One", Vec::new())],
+                ),
+                node(7, "rowheader", None, "Name", Vec::new()),
+                node(9, "heading", Some(4), "Details", Vec::new()),
+                node(11, "navigation", None, "Primary", Vec::new()),
+            ]
+        );
+        Ok(())
     }
 
     #[test]
@@ -402,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_orders_ids_and_treats_role_or_level_as_a_rename() {
+    fn diff_orders_ids_and_treats_identity_change_as_a_rename() {
         let before = vec![
             node(10, "button", None, "Save", Vec::new()),
             node(2, "heading", Some(2), "Title", Vec::new()),
@@ -422,6 +506,24 @@ mod tests {
         );
         let role_only = vec![node(2, "link", None, "Title", Vec::new())];
         assert_eq!(diff(&before[1..], &role_only).renamed, vec![2]);
+
+        let described_before = vec![described_node(
+            2,
+            "button",
+            None,
+            "Save",
+            "Writes the file",
+            Vec::new(),
+        )];
+        let described_after = vec![described_node(
+            2,
+            "button",
+            None,
+            "Save",
+            "Writes the file and closes it",
+            Vec::new(),
+        )];
+        assert_eq!(diff(&described_before, &described_after).renamed, vec![2]);
     }
 
     #[test]
@@ -431,6 +533,7 @@ mod tests {
 
         let all = outline(&tree, None);
         assert_eq!(all.omitted, 0);
+        assert_eq!(all.nodes, tree);
         assert_eq!(preorder_ids(&all.nodes), vec![1, 2, 3, 4, 5]);
 
         let prefix = outline(&tree, Some(3));

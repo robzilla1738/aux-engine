@@ -491,10 +491,7 @@ pub struct WastRunReport {
 /// invalid constants, or unsupported/invalid command shapes.
 pub fn parse_wast(input: &str) -> Result<Vec<WastDirective>, WastError> {
     let tokens = lex_wast(input)?;
-    let sexps: Vec<Sexp> = parse_sexpressions(&tokens)?
-        .iter()
-        .map(strip_wast_annotations)
-        .collect();
+    let sexps: Vec<Sexp> = parse_sexpressions(&tokens)?;
     if sexps.iter().any(|sexp| !is_wast_command(sexp)) {
         if !sexps.iter().all(is_module_field) {
             let offending = sexps.iter().find(|sexp| !is_wast_command(sexp)).map_or(
@@ -794,13 +791,22 @@ fn lex_wast(input: &str) -> Result<Vec<LexToken>, WastError> {
             continue;
         }
         if byte == b';' && bytes.get(pos + 1) == Some(&b';') {
-            while pos < bytes.len() && bytes[pos] != b'\n' {
+            // Line comments end at LF, CR, or CRLF.
+            // Spec: WebAssembly 3.0 §6.1.1 (Text Format — Comments).
+            while pos < bytes.len() && !matches!(bytes[pos], b'\n' | b'\r') {
                 advance_position(bytes[pos], &mut pos, &mut line, &mut col);
             }
             continue;
         }
         if byte == b'(' && bytes.get(pos + 1) == Some(&b';') {
             skip_block_comment(bytes, &mut pos, &mut line, &mut col)?;
+            continue;
+        }
+        if byte == b'(' && bytes.get(pos + 1) == Some(&b'@') {
+            // Annotations are whitespace-equivalent lexical units: they are
+            // scanned for well-formedness but produce no token.
+            // Spec: WebAssembly 3.0 §6.1.1 (Text Format — Annotations).
+            skip_annotation(input, &mut pos, &mut line, &mut col)?;
             continue;
         }
 
@@ -822,6 +828,22 @@ fn lex_wast(input: &str) -> Result<Vec<LexToken>, WastError> {
                 bytes, &mut pos, &mut line, &mut col, token_line, token_col, byte,
             )?),
         };
+        // Tokens other than parentheses must be separated by whitespace or
+        // comments; parentheses are self-delimiting and may abut any token.
+        // Spec: WebAssembly 3.0 §6.1.1 (Text Format — Tokens).
+        if matches!(kind, LexKind::Atom(_) | LexKind::String(_)) && pos < bytes.len() {
+            let follower = bytes[pos];
+            let separated = follower.is_ascii_whitespace()
+                || matches!(follower, b'(' | b')')
+                || (follower == b';' && bytes.get(pos + 1) == Some(&b';'));
+            if !separated {
+                return Err(WastError::lexical(
+                    token_line,
+                    token_col,
+                    "unknown operator",
+                ));
+            }
+        }
         tokens.push(LexToken {
             kind,
             line: token_line,
@@ -859,10 +881,142 @@ fn skip_block_comment(
         return Err(WastError::lexical(
             start_line,
             start_col,
-            "unterminated nested block comment",
+            "unclosed comment",
         ));
     }
     Ok(())
+}
+
+/// Scan one `(@...)` annotation. The id must directly follow `(@` as either
+/// an identifier-character run or a string; the body is arbitrary text with
+/// balanced parentheses, well-formed strings, and comments, restricted to
+/// printable ASCII plus tab, newline, and carriage return outside strings.
+fn skip_annotation(
+    input: &str,
+    pos: &mut usize,
+    line: &mut usize,
+    col: &mut usize,
+) -> Result<(), WastError> {
+    let bytes = input.as_bytes();
+    let token_line = *line;
+    let token_col = *col;
+    advance_position(bytes[*pos], pos, line, col);
+    advance_position(bytes[*pos], pos, line, col);
+    // The annotation id must be immediately adjacent to `(@`.
+    if *pos < bytes.len() && bytes[*pos] == b'"' {
+        // A newline terminates any would-be string token in the reference
+        // lexer, so no valid id token follows `(@` at all.
+        let id = match lex_string(input, pos, line, col, token_line, token_col) {
+            Ok(id) => id,
+            Err(err) if err.message == "unescaped newline in WAT string" => {
+                return Err(WastError::lexical(
+                    token_line,
+                    token_col,
+                    "empty annotation id",
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        if id.is_empty() {
+            return Err(WastError::lexical(
+                token_line,
+                token_col,
+                "empty annotation id",
+            ));
+        }
+        if std::str::from_utf8(&id).is_err() {
+            return Err(WastError::lexical(
+                token_line,
+                token_col,
+                "malformed UTF-8 encoding",
+            ));
+        }
+    } else {
+        let start = *pos;
+        while *pos < bytes.len() && is_annotation_id_char(bytes[*pos]) {
+            advance_position(bytes[*pos], pos, line, col);
+        }
+        if *pos == start {
+            return Err(WastError::lexical(
+                token_line,
+                token_col,
+                "empty annotation id",
+            ));
+        }
+    }
+    let mut depth = 1usize;
+    while *pos < bytes.len() {
+        let byte = bytes[*pos];
+        if byte == b'(' && bytes.get(*pos + 1) == Some(&b';') {
+            skip_block_comment(bytes, pos, line, col)?;
+            continue;
+        }
+        if byte == b';' && bytes.get(*pos + 1) == Some(&b';') {
+            while *pos < bytes.len() && !matches!(bytes[*pos], b'\n' | b'\r') {
+                let current = bytes[*pos];
+                advance_position(current, pos, line, col);
+            }
+            continue;
+        }
+        match byte {
+            b'"' => {
+                lex_string(input, pos, line, col, *line, *col)?;
+            }
+            b'(' => {
+                depth += 1;
+                advance_position(byte, pos, line, col);
+            }
+            b')' => {
+                depth -= 1;
+                advance_position(byte, pos, line, col);
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+            // Outside strings, annotation text is printable ASCII or ASCII whitespace.
+            0x09 | 0x0A | 0x0D | 0x20..=0x7E => {
+                advance_position(byte, pos, line, col);
+            }
+            _ => {
+                return Err(WastError::lexical(*line, *col, "illegal character"));
+            }
+        }
+    }
+    Err(WastError::lexical(
+        token_line,
+        token_col,
+        "unclosed annotation",
+    ))
+}
+
+/// Identifier characters in annotation ids: the same set as text-format names.
+fn is_annotation_id_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'/'
+                | b':'
+                | b'<'
+                | b'='
+                | b'>'
+                | b'?'
+                | b'@'
+                | b'\\'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 fn lex_string(
@@ -889,6 +1043,9 @@ fn lex_string(
                 "unescaped newline in WAT string",
             ));
         }
+        if current < 0x20 {
+            return Err(WastError::lexical(*line, *col, "illegal control character"));
+        }
         if current == b'\\' {
             advance_position(current, pos, line, col);
             parse_string_escape(input, pos, line, col, &mut data)?;
@@ -897,11 +1054,7 @@ fn lex_string(
             advance_position(current, pos, line, col);
         }
     }
-    Err(WastError::lexical(
-        token_line,
-        token_col,
-        "unterminated WAT string",
-    ))
+    Err(WastError::lexical(token_line, token_col, "unclosed string"))
 }
 
 fn lex_atom(
@@ -1067,7 +1220,11 @@ fn parse_sexpressions(tokens: &[LexToken]) -> Result<Vec<Sexp>, WastError> {
             }
             LexKind::RParen => {
                 let Some(items) = stack.pop() else {
-                    return Err(WastError::lexical(token.line, token.col, "unmatched ')'"));
+                    return Err(WastError::lexical(
+                        token.line,
+                        token.col,
+                        "unexpected token",
+                    ));
                 };
                 append_sexp(&mut roots, &mut stack, Sexp::List(items));
             }
@@ -1089,27 +1246,6 @@ fn append_sexp(roots: &mut Vec<Sexp>, stack: &mut [Vec<Sexp>], value: Sexp) {
     } else {
         roots.push(value);
     }
-}
-
-fn strip_wast_annotations(sexp: &Sexp) -> Sexp {
-    match sexp {
-        Sexp::Atom(atom) => Sexp::Atom(atom.clone()),
-        Sexp::String(bytes) => Sexp::String(bytes.clone()),
-        Sexp::List(items) => Sexp::List(
-            items
-                .iter()
-                .filter(|item| !is_wast_annotation(item))
-                .map(strip_wast_annotations)
-                .collect(),
-        ),
-    }
-}
-
-fn is_wast_annotation(sexp: &Sexp) -> bool {
-    sexp.as_list()
-        .and_then(|items| items.first())
-        .and_then(Sexp::as_atom)
-        .is_some_and(|head| head.starts_with('@'))
 }
 
 fn is_wast_command(sexp: &Sexp) -> bool {

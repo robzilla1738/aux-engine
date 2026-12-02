@@ -131,33 +131,9 @@ fn compile_module_sexp(source: &Sexp) -> Result<Vec<u8>, WatError> {
             read_id(items, &mut at)?;
         }
     }
-    let mut fields = Vec::new();
-    for field in &items[at..] {
-        if let Some(stripped) = strip_annotations(field) {
-            fields.push(stripped);
-        }
-    }
+    let fields: Vec<Sexp> = items[at..].to_vec();
     let mut compiler = Compiler::analyze(&fields)?;
     compiler.encode()
-}
-
-fn strip_annotations(sexp: &Sexp) -> Option<Sexp> {
-    match sexp {
-        Sexp::Atom(atom) => Some(Sexp::Atom(atom.clone())),
-        Sexp::String(bytes) => Some(Sexp::String(bytes.clone())),
-        Sexp::List(items) => {
-            if items
-                .first()
-                .and_then(Sexp::as_atom)
-                .is_some_and(|name| name.starts_with('@'))
-            {
-                return None;
-            }
-            Some(Sexp::List(
-                items.iter().filter_map(strip_annotations).collect(),
-            ))
-        }
-    }
 }
 
 fn head(items: &[Sexp]) -> Option<&str> {
@@ -1170,7 +1146,8 @@ impl Compiler {
                         _ => return Err(WatError::malformed("unexpected token")),
                     });
                 }
-                Some(_) | None => return Err(WatError::malformed("unexpected token")),
+                Some(_) => return Err(WatError::malformed("unknown operator")),
+                None => return Err(WatError::malformed("unexpected token")),
             }
         }
 
@@ -2690,6 +2667,34 @@ impl InstrCompiler<'_, '_> {
 
     fn encode_one(&mut self, seq: &[Sexp], at: &mut usize) -> Result<(), WatError> {
         match seq.get(*at) {
+            Some(Sexp::Atom(name)) if name == "try_table" => {
+                *at += 1;
+                let label = read_id(seq, at)?;
+                let (block_type, consumed) = self.parse_block_type(&seq[*at..])?;
+                *at += consumed;
+                self.out.push(0x1F);
+                self.encode_block_type(block_type);
+                self.labels.push(label.clone());
+                let mut catches = Vec::new();
+                let mut count = 0u32;
+                while let Some(Sexp::List(part)) = seq.get(*at) {
+                    let mut clause = Vec::new();
+                    if !self.encode_catch_clause(part, &mut clause)? {
+                        break;
+                    }
+                    count += 1;
+                    catches.extend_from_slice(&clause);
+                    *at += 1;
+                }
+                uleb(self.out, count);
+                self.out.extend_from_slice(&catches);
+                if self.encode_structured_body(seq, at, false, label.as_deref())? {
+                    return Err(WatError::malformed("unexpected token"));
+                }
+                self.out.push(0x0B);
+                let _ = self.labels.pop();
+                Ok(())
+            }
             Some(Sexp::Atom(name)) if name == "block" || name == "loop" || name == "if" => {
                 let is_if = name == "if";
                 let opcode = match name.as_str() {
@@ -2809,6 +2814,31 @@ impl InstrCompiler<'_, '_> {
             return Err(WatError::malformed("unexpected token"));
         };
         match name {
+            "try_table" => {
+                let mut at = 1;
+                let label = read_id(items, &mut at)?;
+                let (bt, consumed) = self.parse_block_type(&items[at..])?;
+                at += consumed;
+                self.out.push(0x1F);
+                self.encode_block_type(bt);
+                self.labels.push(label);
+                let mut catches = Vec::new();
+                let mut count = 0u32;
+                while let Some(Sexp::List(part)) = items.get(at) {
+                    let mut clause = Vec::new();
+                    if !self.encode_catch_clause(part, &mut clause)? {
+                        break;
+                    }
+                    count += 1;
+                    catches.extend_from_slice(&clause);
+                    at += 1;
+                }
+                uleb(self.out, count);
+                self.out.extend_from_slice(&catches);
+                self.encode_seq(&items[at..], false)?;
+                self.out.push(0x0B);
+                let _ = self.labels.pop();
+            }
             "block" | "loop" => {
                 let mut at = 1;
                 let label = read_id(items, &mut at)?;
@@ -2908,6 +2938,36 @@ impl InstrCompiler<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Encode one parenthesized `try_table` catch clause. Returns `false` when the list is
+    /// not a catch clause at all; malformed catch clauses are hard errors.
+    /// Spec: WebAssembly 3.0 §6.4.10 (Text Format — Exception Handling).
+    fn encode_catch_clause(&mut self, part: &[Sexp], out: &mut Vec<u8>) -> Result<bool, WatError> {
+        let Some(kind) = head(part) else {
+            return Ok(false);
+        };
+        let opcode = match kind {
+            "catch" => 0x00u8,
+            "catch_ref" => 0x01,
+            "catch_all" => 0x02,
+            "catch_all_ref" => 0x03,
+            _ => return Ok(false),
+        };
+        out.push(opcode);
+        let mut at = 1;
+        if matches!(kind, "catch" | "catch_ref") {
+            let tag = self.resolve_index(part.get(at), &self.module.tag_names, "tag")?;
+            uleb(out, tag);
+            at += 1;
+        }
+        let label = self.resolve_label(part.get(at))?;
+        uleb(out, label);
+        at += 1;
+        if at != part.len() {
+            return Err(WatError::malformed("unexpected token"));
+        }
+        Ok(true)
     }
 
     fn parse_block_type(&self, items: &[Sexp]) -> Result<(BlockType, usize), WatError> {
@@ -3161,12 +3221,6 @@ impl InstrCompiler<'_, '_> {
                     self.resolve_index(args.first(), &self.module.tag_names, "tag")?,
                 );
                 Ok(())
-            }
-            "try_table" => {
-                return Err(WatError::unsupported(
-                    "exception try_table",
-                    "try_table text compilation is not yet implemented",
-                ));
             }
             "local.get" | "local.set" | "local.tee" => {
                 self.out.push(match name {

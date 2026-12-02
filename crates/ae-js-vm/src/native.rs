@@ -320,6 +320,28 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let array_ctor = ctor(scope, "Array", 1, N_ARRAY, function_proto, array_proto)?;
     let string_ctor = ctor(scope, "String", 1, N_STRING, function_proto, string_proto)?;
     let number_ctor = ctor(scope, "Number", 1, N_NUMBER, function_proto, number_proto)?;
+    // Spec: ECMA-262 §21.1.2 (Number constructor constants). They are
+    // non-writable, non-enumerable, and non-configurable.
+    for (name, number) in [
+        ("EPSILON", f64::EPSILON),
+        ("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0),
+        ("MAX_VALUE", f64::MAX),
+        ("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
+        ("MIN_VALUE", f64::from_bits(1)),
+        ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+        ("NaN", f64::NAN),
+        ("POSITIVE_INFINITY", f64::INFINITY),
+    ] {
+        def_num(
+            scope,
+            number_ctor,
+            name,
+            value::float_bits(number),
+            false,
+            false,
+            false,
+        )?;
+    }
     let boolean_ctor = ctor(
         scope,
         "Boolean",

@@ -591,7 +591,7 @@ fn from_twos_bits(bits: &[bool]) -> BigInt {
             let mut word = 0u64;
             for j in 0..64 {
                 let idx = i * 64 + j;
-                let bit = idx >= bits.len() || !bits[idx];
+                let bit = idx < bits.len() && !bits[idx];
                 if bit {
                     word |= 1u64 << j;
                 }

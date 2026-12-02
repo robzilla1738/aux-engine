@@ -362,6 +362,7 @@ fn parse_valtype_node(node: &Sexp, types: &BTreeMap<String, u32>) -> Result<Vt, 
                 nullable: true,
                 ht: Ht::Abs(-0x0C),
             }),
+            "anyfunc" => Err(WatError::malformed("unknown operator anyfunc")),
             _ => Err(WatError::malformed("unexpected token")),
         },
         Sexp::List(items) if head(items) == Some("ref") => {
@@ -3428,8 +3429,18 @@ impl InstrCompiler<'_, '_> {
                     "GC reference-value execution is not implemented by ae-wasm",
                 ))
             }
-            "current_memory" | "grow_memory" | "get_local" | "set_local" | "tee_local"
-            | "get_global" | "set_global" => Err(WatError::malformed("unknown operator")),
+            "current_memory"
+            | "grow_memory"
+            | "get_local"
+            | "set_local"
+            | "tee_local"
+            | "get_global"
+            | "set_global"
+            | "i32.wrap/i64"
+            | "i32.trunc_s:sat/f32"
+            | "f32x4.convert_s/i32x4" => {
+                Err(WatError::malformed(format!("unknown operator {name}")))
+            }
             _ => Err(WatError::malformed("unknown operator")),
         }
     }

@@ -4492,8 +4492,9 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
     let no_memory = module_bytes(&[section(11, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 0x01])?]);
     assert!(matches!(
         Module::parse(&no_memory),
-        Err(Error::Invalid {
-            detail: "data memory"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            index: 0
         })
     ));
 
@@ -4575,8 +4576,9 @@ fn active_data_prefix_02_initializes_the_selected_memory() -> Result<(), Error> 
     ]);
     assert!(matches!(
         instantiate(&rejected),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            index: 1
         })
     ));
 
@@ -4592,8 +4594,9 @@ fn active_data_prefix_02_initializes_the_selected_memory() -> Result<(), Error> 
     let no_memory = module_bytes(&[section(11, &[1, 0x02, 0x00, 0x41, 0x01, 0x0b, 1, 0x11])?]);
     assert!(matches!(
         Module::parse(&no_memory),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            index: 0
         })
     ));
     Ok(())

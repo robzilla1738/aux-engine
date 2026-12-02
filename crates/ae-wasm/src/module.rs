@@ -1964,7 +1964,7 @@ fn parse_indexed_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Re
     let offset = parse_elem_offset(reader, module)?;
     let bytes = read_data_bytes(reader)?;
     if to_index(index)? >= module.memories.len() {
-        return Err(Error::invalid("memory index"));
+        return Err(Error::invalid_indexed("unknown memory", index));
     }
     module.data.push(DataSegment {
         mode: DataMode::Active {
@@ -1980,7 +1980,7 @@ fn parse_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(),
     let offset = parse_elem_offset(reader, module)?;
     let bytes = read_data_bytes(reader)?;
     if module.memories.is_empty() {
-        return Err(Error::invalid("data memory"));
+        return Err(Error::invalid_indexed("unknown memory", 0));
     }
     module.data.push(DataSegment {
         mode: DataMode::Active { memory: 0, offset },

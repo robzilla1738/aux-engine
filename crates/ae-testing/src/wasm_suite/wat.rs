@@ -1076,7 +1076,7 @@ impl Compiler {
                             )
                             .is_some()
                         {
-                            return Err(WatError::malformed("duplicate identifier"));
+                            return Err(WatError::malformed("duplicate data segment"));
                         }
                     }
                     datas.push(items.to_vec());
@@ -2505,6 +2505,9 @@ impl Compiler {
         let mut bytes = Vec::new();
         for node in &items[bytes_at..] {
             bytes.extend(string_bytes(node)?);
+        }
+        if mode == 0 && self.memories.is_empty() {
+            return Err(WatError::invalid("unknown memory"));
         }
         out.push(mode);
         match mode {

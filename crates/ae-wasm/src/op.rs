@@ -601,6 +601,8 @@ pub(crate) enum Op {
     TableSet(u32),
     /// `ref.null` funcref. Pushes a null funcref.
     RefNull,
+    /// `ref.null` of an internal or bottom reference hierarchy.
+    RefNullTyped(crate::types::AbstractHeap),
     /// `ref.null` exn. Pushes a null exnref.
     RefNullExn,
     /// Null host reference.

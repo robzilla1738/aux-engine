@@ -87,7 +87,7 @@ use crate::op::{
     Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, SimdBinary, SimdCmp,
     SimdConvert, SimdMemOp, SimdOp, SimdShape, SimdShift, SimdUnary, Un, Width,
 };
-use crate::types::{Composite, FuncType, MAX_I32_PAGES, MemType, ValType};
+use crate::types::{AbstractHeap, Composite, FuncType, HeapType, MAX_I32_PAGES, MemType, ValType};
 use crate::validate::{Body, Catch, LocalGroup};
 
 const PAGE: u64 = 65_536;
@@ -116,6 +116,9 @@ pub enum Value {
     /// Opaque host identity. The embedder owns the referent and its lifetime.
     /// The guest can carry the identity or test for null, but cannot create one.
     ExternRef(Option<u64>),
+    /// Null in an internal or bottom reference hierarchy. The heap preserves
+    /// whether this null originated as `any`, `none`, `nofunc`, and so forth.
+    NullRef(crate::types::AbstractHeap),
 }
 
 /// Host function invoked for one imported function. It cannot re-enter the instance.
@@ -1333,6 +1336,7 @@ impl StoreInner {
             Value::FuncRef(Some(func)) => Ok(func),
             Value::FuncRef(None) => Err(Trap::UninitializedElement.into()),
             Value::ExternRef(_)
+            | Value::NullRef(_)
             | Value::I32(_)
             | Value::I64(_)
             | Value::F32(_)
@@ -1660,13 +1664,17 @@ impl StoreInner {
                 }
             }
             Op::BrOnNull(label) => match pop_heap_ref(stack)? {
-                HeapRef::Func(None) | HeapRef::Exn(None) | HeapRef::Extern(None) => {
-                    jump(label, stack, ctrls, pc)?
-                }
+                HeapRef::Func(None)
+                | HeapRef::Exn(None)
+                | HeapRef::Extern(None)
+                | HeapRef::Null(_) => jump(label, stack, ctrls, pc)?,
                 other => push_heap_ref(stack, other),
             },
             Op::BrOnNonNull(label) => match pop_heap_ref(stack)? {
-                HeapRef::Func(None) | HeapRef::Exn(None) | HeapRef::Extern(None) => {}
+                HeapRef::Func(None)
+                | HeapRef::Exn(None)
+                | HeapRef::Extern(None)
+                | HeapRef::Null(_) => {}
                 other => {
                     push_heap_ref(stack, other);
                     jump(label, stack, ctrls, pc)?;
@@ -1805,16 +1813,21 @@ impl StoreInner {
             Op::RefNull => stack.push(Value::FuncRef(None)),
             Op::RefNullExn => stack.push(Value::ExnRef(None)),
             Op::RefNullExtern => stack.push(Value::ExternRef(None)),
+            Op::RefNullTyped(heap) => stack.push(Value::NullRef(heap)),
             Op::RefIsNull => {
                 let null = match pop_heap_ref(stack)? {
                     HeapRef::Func(func) => func.is_none(),
                     HeapRef::Exn(exn) => exn.is_none(),
                     HeapRef::Extern(reference) => reference.is_none(),
+                    HeapRef::Null(_) => true,
                 };
                 stack.push(Value::I32(u32::from(null)));
             }
             Op::RefAsNonNull => match pop_heap_ref(stack)? {
-                HeapRef::Func(None) | HeapRef::Exn(None) | HeapRef::Extern(None) => {
+                HeapRef::Func(None)
+                | HeapRef::Exn(None)
+                | HeapRef::Extern(None)
+                | HeapRef::Null(_) => {
                     return Err(Trap::NullReference.into());
                 }
                 other => push_heap_ref(stack, other),
@@ -2850,7 +2863,8 @@ fn pop_v128(stack: &mut Vec<Value>) -> Result<[u8; 16], Error> {
         | Value::F64(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
-        | Value::ExternRef(_) => Err(Error::broken("v128 operand")),
+        | Value::ExternRef(_)
+        | Value::NullRef(_) => Err(Error::broken("v128 operand")),
     }
 }
 
@@ -3529,6 +3543,42 @@ fn fits(value: Value, ty: ValType) -> bool {
         Value::ExnRef(Some(_)) => ty.is_exnref(),
         Value::ExternRef(None) => ty.is_nullable_externref(),
         Value::ExternRef(Some(_)) => ty.is_externref(),
+        Value::NullRef(heap) => null_fits(heap, ty),
+    }
+}
+
+fn null_fits(actual: AbstractHeap, ty: ValType) -> bool {
+    let ValType::Ref(reference) = ty else {
+        return false;
+    };
+    if !reference.nullable {
+        return false;
+    }
+    use AbstractHeap::{
+        Any, Array, Eq, Exn, Extern, Func, I31, NoExn, NoExtern, NoFunc, None as Bottom, Struct,
+    };
+    match actual {
+        NoFunc => matches!(
+            reference.heap,
+            HeapType::Abstract(Func | NoFunc) | HeapType::Index(_)
+        ),
+        NoExtern => matches!(reference.heap, HeapType::Abstract(Extern | NoExtern)),
+        NoExn => matches!(reference.heap, HeapType::Abstract(Exn | NoExn)),
+        Bottom => matches!(
+            reference.heap,
+            HeapType::Abstract(Bottom | Any | Eq | I31 | Struct | Array) | HeapType::Index(_)
+        ),
+        Any => matches!(reference.heap, HeapType::Abstract(Any)),
+        Eq => matches!(reference.heap, HeapType::Abstract(Any | Eq)),
+        I31 => matches!(reference.heap, HeapType::Abstract(Any | Eq | I31)),
+        Struct => matches!(reference.heap, HeapType::Abstract(Any | Eq | Struct)),
+        Array => matches!(reference.heap, HeapType::Abstract(Any | Eq | Array)),
+        Func => matches!(
+            reference.heap,
+            HeapType::Abstract(Func) | HeapType::Index(_)
+        ),
+        Extern => matches!(reference.heap, HeapType::Abstract(Extern)),
+        Exn => matches!(reference.heap, HeapType::Abstract(Exn)),
     }
 }
 
@@ -3539,6 +3589,28 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
         ValType::F32 => Ok(Value::F32(0)),
         ValType::F64 => Ok(Value::F64(0)),
         ValType::V128 => Ok(Value::V128([0; 16])),
+        ValType::Ref(reference)
+            if reference.nullable
+                && matches!(
+                    reference.heap,
+                    HeapType::Abstract(
+                        AbstractHeap::NoFunc
+                            | AbstractHeap::NoExtern
+                            | AbstractHeap::NoExn
+                            | AbstractHeap::None
+                            | AbstractHeap::Any
+                            | AbstractHeap::Eq
+                            | AbstractHeap::I31
+                            | AbstractHeap::Struct
+                            | AbstractHeap::Array
+                    )
+                ) =>
+        {
+            let HeapType::Abstract(heap) = reference.heap else {
+                return Err(Error::broken("value type"));
+            };
+            Ok(Value::NullRef(heap))
+        }
         _ if ty.is_nullable_funcref() => Ok(Value::FuncRef(None)),
         _ if ty.is_nullable_exnref() => Ok(Value::ExnRef(None)),
         _ if ty.is_nullable_externref() => Ok(Value::ExternRef(None)),
@@ -3770,6 +3842,7 @@ fn eval_global_init(
         })),
         GlobalInit::ExnRef => Ok(Value::ExnRef(None)),
         GlobalInit::ExternRef => Ok(Value::ExternRef(None)),
+        GlobalInit::NullRef(heap) => Ok(Value::NullRef(heap)),
         GlobalInit::Expr(index) => {
             let ops = exprs
                 .get(to_index(index)?)
@@ -3794,6 +3867,7 @@ fn eval_const(ops: &[ConstOp], globals: &[Value], funcs: &[u32]) -> Result<Value
             ConstOp::RefNull => stack.push(Value::FuncRef(None)),
             ConstOp::RefNullExn => stack.push(Value::ExnRef(None)),
             ConstOp::RefNullExtern => stack.push(Value::ExternRef(None)),
+            ConstOp::NullRef(heap) => stack.push(Value::NullRef(heap)),
             ConstOp::RefFunc(index) => {
                 let func = *funcs
                     .get(to_index(index)?)
@@ -3860,7 +3934,8 @@ fn elem_offset(
                 | Value::V128(_)
                 | Value::FuncRef(_)
                 | Value::ExnRef(_)
-                | Value::ExternRef(_),
+                | Value::ExternRef(_)
+                | Value::NullRef(_),
             )
             | None => Err(Error::broken("element offset")),
         },
@@ -3876,7 +3951,8 @@ fn elem_offset(
                 | Value::V128(_)
                 | Value::FuncRef(_)
                 | Value::ExnRef(_)
-                | Value::ExternRef(_) => Err(Error::broken("element offset")),
+                | Value::ExternRef(_)
+                | Value::NullRef(_) => Err(Error::broken("element offset")),
             }
         }
     }
@@ -4213,7 +4289,8 @@ fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
-        | Value::ExternRef(_) => Err(Error::broken("i32 operand")),
+        | Value::ExternRef(_)
+        | Value::NullRef(_) => Err(Error::broken("i32 operand")),
     }
 }
 
@@ -4221,6 +4298,7 @@ enum HeapRef {
     Func(Option<u32>),
     Exn(Option<u32>),
     Extern(Option<u64>),
+    Null(crate::types::AbstractHeap),
 }
 
 fn pop_heap_ref(stack: &mut Vec<Value>) -> Result<HeapRef, Error> {
@@ -4228,6 +4306,7 @@ fn pop_heap_ref(stack: &mut Vec<Value>) -> Result<HeapRef, Error> {
         Value::FuncRef(func) => Ok(HeapRef::Func(func)),
         Value::ExnRef(exn) => Ok(HeapRef::Exn(exn)),
         Value::ExternRef(reference) => Ok(HeapRef::Extern(reference)),
+        Value::NullRef(heap) => Ok(HeapRef::Null(heap)),
         Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::V128(_) => {
             Err(Error::broken("reference operand"))
         }
@@ -4239,25 +4318,30 @@ fn push_heap_ref(stack: &mut Vec<Value>, value: HeapRef) {
         HeapRef::Func(func) => stack.push(Value::FuncRef(func)),
         HeapRef::Exn(exn) => stack.push(Value::ExnRef(exn)),
         HeapRef::Extern(reference) => stack.push(Value::ExternRef(reference)),
+        HeapRef::Null(heap) => stack.push(Value::NullRef(heap)),
     }
 }
 
 fn pop_funcref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
     match pop(stack)? {
         Value::FuncRef(func) => Ok(func),
+        Value::NullRef(crate::types::AbstractHeap::NoFunc) => Ok(None),
         Value::I32(_)
         | Value::I64(_)
         | Value::F32(_)
         | Value::F64(_)
         | Value::V128(_)
         | Value::ExnRef(_)
-        | Value::ExternRef(_) => Err(Error::broken("funcref operand")),
+        | Value::ExternRef(_)
+        | Value::NullRef(_) => Err(Error::broken("funcref operand")),
     }
 }
 
 fn pop_externref(stack: &mut Vec<Value>) -> Result<Option<u64>, Error> {
     match pop(stack)? {
         Value::ExternRef(value) => Ok(value),
+        Value::NullRef(crate::types::AbstractHeap::NoExtern) => Ok(None),
+        Value::NullRef(_) => Err(Error::broken("externref operand")),
         Value::I32(_)
         | Value::I64(_)
         | Value::F32(_)
@@ -4271,6 +4355,8 @@ fn pop_externref(stack: &mut Vec<Value>) -> Result<Option<u64>, Error> {
 fn pop_exnref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
     match pop(stack)? {
         Value::ExnRef(exn) => Ok(exn),
+        Value::NullRef(crate::types::AbstractHeap::NoExn) => Ok(None),
+        Value::NullRef(_) => Err(Error::broken("exnref operand")),
         Value::I32(_)
         | Value::I64(_)
         | Value::F32(_)
@@ -5204,7 +5290,8 @@ fn i32_bits(value: Value) -> Result<u32, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
-        | Value::ExternRef(_) => Err(Error::broken("convert")),
+        | Value::ExternRef(_)
+        | Value::NullRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5217,7 +5304,8 @@ fn i64_bits(value: Value) -> Result<u64, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
-        | Value::ExternRef(_) => Err(Error::broken("convert")),
+        | Value::ExternRef(_)
+        | Value::NullRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5230,7 +5318,8 @@ fn f32_bits(value: Value) -> Result<u32, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
-        | Value::ExternRef(_) => Err(Error::broken("convert")),
+        | Value::ExternRef(_)
+        | Value::NullRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5243,7 +5332,8 @@ fn f64_bits(value: Value) -> Result<u64, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
-        | Value::ExternRef(_) => Err(Error::broken("convert")),
+        | Value::ExternRef(_)
+        | Value::NullRef(_) => Err(Error::broken("convert")),
     }
 }
 

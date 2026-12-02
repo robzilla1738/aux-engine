@@ -2708,8 +2708,8 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     let ref_null = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xd0, 0x0b])?;
     assert!(matches!(
         Module::parse(&ref_null),
-        Err(Error::Unsupported {
-            detail: "reference type"
+        Err(Error::Invalid {
+            detail: "unknown type"
         })
     ));
     let externref = module_bytes(&[section(4, &[1, 0x6f, 0x00, 1])?]);
@@ -3218,8 +3218,8 @@ fn br_on_non_null_passes_the_funcref_to_the_label() -> Result<(), Error> {
     )?;
     assert!(matches!(
         Module::parse(&anyref),
-        Err(Error::Unsupported {
-            detail: "non-integer value"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let signature = module_bytes(&[
@@ -3284,8 +3284,8 @@ fn typed_select_chooses_a_funcref() -> Result<(), Error> {
     let anyref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x1C, 0x01, 0x6E])?;
     assert!(matches!(
         Module::parse(&anyref),
-        Err(Error::Unsupported {
-            detail: "non-integer value"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let many = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x1C, 0x02, 0x7f, 0x7f])?;
@@ -4057,13 +4057,12 @@ fn funcref_param_and_result_round_trip() -> Result<(), Error> {
             detail: "type mismatch"
         })
     ));
-    let anyref = module_bytes(&[section(1, &[1, 0x60, 1, 0x6E, 0])?, func_section(&[0])?]);
-    assert!(matches!(
-        Module::parse(&anyref),
-        Err(Error::Unsupported {
-            detail: "non-integer function"
-        })
-    ));
+    let anyref = module_bytes(&[
+        section(1, &[1, 0x60, 1, 0x6E, 0])?,
+        func_section(&[0])?,
+        code(&[&[0x00, 0x0b]])?,
+    ]);
+    assert!(Module::parse(&anyref).is_ok());
     Ok(())
 }
 
@@ -5581,7 +5580,9 @@ fn malformed_and_invalid_modules_are_errors() -> Result<(), Error> {
     let reference = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xd0, 0x0b])?;
     assert!(matches!(
         Module::parse(&reference),
-        Err(Error::Unsupported { .. })
+        Err(Error::Invalid {
+            detail: "unknown type"
+        })
     ));
     Ok(())
 }
@@ -6579,12 +6580,8 @@ fn ref_null_exn_pushes_a_null_exnref() -> Result<(), Error> {
     let mut instance = instantiate(&throws)?;
     expect_trap(instance.invoke("run", &[]), Trap::NullReference)?;
     let any_heap = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD0, 0x6E, 0x1A, 0x0B])?;
-    assert!(matches!(
-        Module::parse(&any_heap),
-        Err(Error::Unsupported {
-            detail: "reference type"
-        })
-    ));
+    assert!(Module::parse(&any_heap).is_ok());
+    assert_eq!(invoke(&any_heap, "run", &[])?, Vec::<Value>::new());
     let nonnull = single(
         &[1, 0x60, 0, 1, 0x64, 0x69],
         "run",
@@ -6609,7 +6606,8 @@ fn exn_id(value: Value) -> Result<u32, Error> {
         | Value::F64(_)
         | Value::V128(_)
         | Value::ExternRef(_)
-        | Value::FuncRef(_) => Err(Error::broken("exception")),
+        | Value::FuncRef(_)
+        | Value::NullRef(_) => Err(Error::broken("exception")),
     }
 }
 
@@ -8213,7 +8211,6 @@ fn ref_null_encoding_keeps_a_nullable_funcref_table() -> Result<(), Error> {
         &[1, 0x64, 0x6A, 0x00, 0],
         &[1, 0x64, 0x69, 0x00, 0],
         &[1, 0x63, 0x6D, 0x00, 0],
-        &[1, 0x64, 0x00],
     ] {
         let bytes = module_bytes(&[section(4, payload)?]);
         assert!(matches!(
@@ -8223,6 +8220,13 @@ fn ref_null_encoding_keeps_a_nullable_funcref_table() -> Result<(), Error> {
             })
         ));
     }
+    let unknown_concrete = module_bytes(&[section(4, &[1, 0x64, 0x00])?]);
+    assert!(matches!(
+        Module::parse(&unknown_concrete),
+        Err(Error::Invalid {
+            detail: "unknown type"
+        })
+    ));
     Ok(())
 }
 

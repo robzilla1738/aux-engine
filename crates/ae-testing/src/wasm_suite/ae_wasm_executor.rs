@@ -698,6 +698,15 @@ fn const_to_value(value: &WasmConst) -> Result<Value, WasmExecutionError> {
             Some("extern") | None => Ok(Value::ExternRef(None)),
             Some("func") => Ok(Value::FuncRef(None)),
             Some("exn") => Ok(Value::ExnRef(None)),
+            Some("any") => Ok(Value::NullRef(AbstractHeap::Any)),
+            Some("eq") => Ok(Value::NullRef(AbstractHeap::Eq)),
+            Some("i31") => Ok(Value::NullRef(AbstractHeap::I31)),
+            Some("struct") => Ok(Value::NullRef(AbstractHeap::Struct)),
+            Some("array") => Ok(Value::NullRef(AbstractHeap::Array)),
+            Some("none") => Ok(Value::NullRef(AbstractHeap::None)),
+            Some("nofunc") => Ok(Value::NullRef(AbstractHeap::NoFunc)),
+            Some("noextern") => Ok(Value::NullRef(AbstractHeap::NoExtern)),
+            Some("noexn") => Ok(Value::NullRef(AbstractHeap::NoExn)),
             Some(other) => Err(WasmExecutionError {
                 kind: WasmExecutionErrorKind::Unsupported,
                 message: format!(
@@ -742,6 +751,23 @@ fn wasm_value(value: Value) -> WasmValue {
             WasmValue::RefExtern(u32::try_from(identity).unwrap_or(u32::MAX))
         }
         Value::ExternRef(None) => WasmValue::RefNull("extern".to_string()),
+        Value::NullRef(heap) => WasmValue::RefNull(
+            match heap {
+                AbstractHeap::Any => "any",
+                AbstractHeap::Eq => "eq",
+                AbstractHeap::I31 => "i31",
+                AbstractHeap::Struct => "struct",
+                AbstractHeap::Array => "array",
+                AbstractHeap::Extern => "extern",
+                AbstractHeap::Func => "func",
+                AbstractHeap::None => "none",
+                AbstractHeap::NoExtern => "noextern",
+                AbstractHeap::NoFunc => "nofunc",
+                AbstractHeap::NoExn => "noexn",
+                AbstractHeap::Exn => "exn",
+            }
+            .to_string(),
+        ),
         Value::V128(bytes) => WasmValue::V128(bytes),
     }
 }

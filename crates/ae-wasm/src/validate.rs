@@ -47,8 +47,8 @@ use crate::op::{
     SimdConvert, SimdMemOp, SimdOp, SimdShape, SimdShift, SimdUnary, Un, Width,
 };
 use crate::types::{
-    AbstractHeap, Composite, DefType, FuncType, HeapType, RefType, ValType, executable_type,
-    val_subtype,
+    AbstractHeap, Composite, DefType, FuncType, HeapType, RefType, ValType, check_valtype_heap,
+    executable_type, null_heap_class, val_subtype,
 };
 
 #[derive(Clone, Debug)]
@@ -309,8 +309,14 @@ fn stk_of(types: &[DefType], ty: ValType) -> Result<Stk, Error> {
         ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64 | ValType::V128 => {
             Ok(Stk::Val(ty))
         }
-        ValType::Ref(_) if executable_type(types, ty) => Ok(Stk::Val(ty)),
-        _ => Err(Error::unsupported("non-integer value")),
+        ValType::Ref(_) => {
+            check_valtype_heap(types, ty)?;
+            if executable_type(types, ty) {
+                Ok(Stk::Val(ty))
+            } else {
+                Err(Error::unsupported("non-integer value"))
+            }
+        }
     }
 }
 
@@ -332,6 +338,7 @@ impl Checker<'_> {
         for _ in 0..count {
             let group = reader.u32()?;
             let ty = parse_valtype(reader)?;
+            check_valtype_heap(self.types, ty)?;
             // Locals are initialized with their type's default value. Every
             // nullable reference is defaultable, including a nullable concrete
             // function-reference type; non-null references are not defaultable.
@@ -377,8 +384,8 @@ impl Checker<'_> {
                 Ok(false)
             }
             0x04 => {
-                self.pop_expect(ValType::I32)?;
                 let (params, results) = self.block_type(reader)?;
+                self.pop_expect(ValType::I32)?;
                 self.push_block(Kind::If, params, results)?;
                 Ok(false)
             }
@@ -669,7 +676,7 @@ impl Checker<'_> {
             0xC2 => self.cvt(Cvt::I64Extend8S),
             0xC3 => self.cvt(Cvt::I64Extend16S),
             0xC4 => self.cvt(Cvt::I64Extend32S),
-            0xD0 => self.ref_null(reader),
+            0xD0 => self.ref_null(reader, offset),
             0xD1 => self.ref_is_null(),
             0xD2 => self.ref_func(reader),
             0xD4 => self.ref_as_non_null(),
@@ -692,6 +699,7 @@ impl Checker<'_> {
             }
             0x63 | 0x64 | 0x69..=0x74 | 0x7B..=0x7F => {
                 let ty = parse_valtype(reader)?;
+                check_valtype_heap(self.types, ty)?;
                 require_executable(self.types, ty)?;
                 Ok((Vec::new(), vec![ty]))
             }
@@ -2313,33 +2321,49 @@ impl Checker<'_> {
 
     /// Spec: WebAssembly 3.0 §3.3.4 (Reference Instructions).
     /// Push a null of the decoded reference heap.
-    fn ref_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+    fn ref_null(&mut self, reader: &mut Reader<'_>, offset: usize) -> Result<bool, Error> {
         let value = reader.s33()?;
         let heap = if value >= 0 {
-            let index = u32::try_from(value).map_err(|_| Error::unsupported("reference type"))?;
-            match self.types.get(to_index(index)?).map(|ty| &ty.composite) {
-                Some(Composite::Func(_)) => HeapType::Index(index),
-                _ => return Err(Error::unsupported("reference type")),
+            let index = u32::try_from(value).map_err(|_| Error::malformed(offset, "heap type"))?;
+            if self.types.get(to_index(index)?).is_none() {
+                return Err(Error::invalid("unknown type"));
             }
+            HeapType::Index(index)
         } else {
-            match value {
-                -16 => HeapType::Abstract(AbstractHeap::Func),
-                -17 => HeapType::Abstract(AbstractHeap::Extern),
-                -23 => HeapType::Abstract(AbstractHeap::Exn),
-                -19 => HeapType::Abstract(AbstractHeap::NoFunc),
-                -20 => HeapType::Abstract(AbstractHeap::NoExtern),
-                -27 => HeapType::Abstract(AbstractHeap::NoExn),
-                _ => return Err(Error::unsupported("reference type")),
-            }
+            let heap = match value {
+                -12 => AbstractHeap::NoExn,
+                -13 => AbstractHeap::NoFunc,
+                -14 => AbstractHeap::NoExtern,
+                -15 => AbstractHeap::None,
+                -16 => AbstractHeap::Func,
+                -17 => AbstractHeap::Extern,
+                -18 => AbstractHeap::Any,
+                -19 => AbstractHeap::Eq,
+                -20 => AbstractHeap::I31,
+                -21 => AbstractHeap::Struct,
+                -22 => AbstractHeap::Array,
+                -23 => AbstractHeap::Exn,
+                _ => return Err(Error::malformed(offset, "heap type")),
+            };
+            HeapType::Abstract(heap)
         };
         let ty = ValType::Ref(RefType {
             nullable: true,
             heap,
         });
         let op = match heap {
-            HeapType::Abstract(AbstractHeap::Extern | AbstractHeap::NoExtern) => Op::RefNullExtern,
-            HeapType::Abstract(AbstractHeap::Exn | AbstractHeap::NoExn) => Op::RefNullExn,
-            _ => Op::RefNull,
+            HeapType::Abstract(AbstractHeap::Extern) => Op::RefNullExtern,
+            HeapType::Abstract(AbstractHeap::Exn) => Op::RefNullExn,
+            HeapType::Abstract(AbstractHeap::Func) => Op::RefNull,
+            HeapType::Index(index)
+                if matches!(
+                    self.types.get(to_index(index)?).map(|ty| &ty.composite),
+                    Some(Composite::Func(_))
+                ) =>
+            {
+                Op::RefNull
+            }
+            _ => Op::RefNullTyped(null_heap_class(self.types, heap)),
         };
         self.push_val(ty)?;
         self.ops.push(op);

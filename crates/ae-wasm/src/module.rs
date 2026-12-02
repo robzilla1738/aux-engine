@@ -63,7 +63,7 @@ use crate::error::Error;
 use crate::types::{
     AbstractHeap, ArrayType, Composite, DefType, FieldType, FuncType, GlobalType, HeapType,
     MemType, Mutability, RefType, StorageType, StructType, ValType, check_i32_limits,
-    executable_type, val_subtype, validate_types,
+    check_valtype_heap, executable_type, func_heap, null_heap_class, val_subtype, validate_types,
 };
 use crate::validate::{Body, check_data_indices, check_elem_indices, compile};
 use std::collections::BTreeSet;
@@ -232,6 +232,8 @@ pub(crate) enum GlobalInit {
     ExnRef,
     /// Null host reference.
     ExternRef,
+    /// Null in an internal or bottom reference hierarchy.
+    NullRef(AbstractHeap),
     /// Index into `Module::const_exprs`. One `i32` or `i64` result.
     Expr(u32),
 }
@@ -251,6 +253,8 @@ pub(crate) enum ConstOp {
     /// `ref.null exn` when a constant expression continues.
     RefNullExn,
     RefNullExtern,
+    /// Null in an internal or bottom reference hierarchy.
+    NullRef(AbstractHeap),
     RefFunc(u32),
     GlobalGet(u32),
     I32Add,
@@ -1196,6 +1200,7 @@ fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
 
 fn parse_globaltype(reader: &mut Reader<'_>, types: &[DefType]) -> Result<GlobalType, Error> {
     let ty = parse_valtype(reader)?;
+    check_valtype_heap(types, ty)?;
     let mutable = match parse_mut(reader)? {
         Mutability::Var => true,
         Mutability::Const => false,
@@ -1414,7 +1419,10 @@ fn parse_table_heap(
         }
     };
     let ty = ValType::Ref(RefType { nullable, heap });
-    if !executable_type(types, ty) {
+    check_valtype_heap(types, ty)?;
+    if !executable_type(types, ty)
+        || (!matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) && !func_heap(types, heap))
+    {
         return Err(Error::unsupported("table type"));
     }
     let kind = if matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) {
@@ -1879,7 +1887,10 @@ fn parse_elem_heap(
         nullable: !nonnull,
         heap,
     });
-    if !executable_type(types, ty) {
+    check_valtype_heap(types, ty)?;
+    if !executable_type(types, ty)
+        || (!matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) && !func_heap(types, heap))
+    {
         return Err(Error::unsupported("element type"));
     }
     let kind = if matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) {
@@ -2077,6 +2088,7 @@ fn parse_global_init(
                 nullable: true,
                 heap,
             });
+            check_valtype_heap(&module.types, actual)?;
             if !executable_type(&module.types, actual) {
                 return Err(Error::unsupported("constant expression"));
             }
@@ -2084,13 +2096,18 @@ fn parse_global_init(
                 return Err(Error::invalid("type mismatch"));
             }
             match heap {
-                HeapType::Abstract(AbstractHeap::Func | AbstractHeap::NoFunc)
-                | HeapType::Index(_) => GlobalInit::FuncRef(None),
-                HeapType::Abstract(AbstractHeap::Exn | AbstractHeap::NoExn) => GlobalInit::ExnRef,
-                HeapType::Abstract(AbstractHeap::Extern | AbstractHeap::NoExtern) => {
-                    GlobalInit::ExternRef
+                HeapType::Abstract(AbstractHeap::Func) => GlobalInit::FuncRef(None),
+                HeapType::Abstract(AbstractHeap::Exn) => GlobalInit::ExnRef,
+                HeapType::Abstract(AbstractHeap::Extern) => GlobalInit::ExternRef,
+                HeapType::Index(index)
+                    if matches!(
+                        module.types.get(to_index(index)?).map(|ty| &ty.composite),
+                        Some(Composite::Func(_))
+                    ) =>
+                {
+                    GlobalInit::FuncRef(None)
                 }
-                _ => return Err(Error::unsupported("constant expression")),
+                _ => GlobalInit::NullRef(null_heap_class(&module.types, heap)),
             }
         }
         (0xD2, _) => {
@@ -2232,6 +2249,7 @@ fn const_op(init: GlobalInit) -> Result<ConstOp, Error> {
         GlobalInit::FuncRef(Some(index)) => Ok(ConstOp::RefFunc(index)),
         GlobalInit::ExnRef => Ok(ConstOp::RefNullExn),
         GlobalInit::ExternRef => Ok(ConstOp::RefNullExtern),
+        GlobalInit::NullRef(heap) => Ok(ConstOp::NullRef(heap)),
         GlobalInit::Import | GlobalInit::Expr(_) => Err(Error::broken("constant expression")),
     }
 }
@@ -2277,7 +2295,8 @@ fn parse_elem_offset(reader: &mut Reader<'_>, module: &mut Module) -> Result<Ele
         | GlobalInit::V128(_)
         | GlobalInit::FuncRef(_)
         | GlobalInit::ExnRef
-        | GlobalInit::ExternRef => Err(Error::broken("element offset")),
+        | GlobalInit::ExternRef
+        | GlobalInit::NullRef(_) => Err(Error::broken("element offset")),
     }
 }
 

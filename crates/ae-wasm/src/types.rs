@@ -265,7 +265,7 @@ fn check_val(types: &[DefType], val: ValType) -> Result<(), Error> {
     {
         Ok(())
     } else {
-        Err(Error::invalid("heap type index"))
+        Err(Error::invalid("unknown type"))
     }
 }
 
@@ -273,6 +273,21 @@ fn check_storage(types: &[DefType], storage: StorageType) -> Result<(), Error> {
     match storage {
         StorageType::Val(val) => check_val(types, val),
         StorageType::I8 | StorageType::I16 => Ok(()),
+    }
+}
+
+/// Validate that a value type's concrete heap index exists in the module type space.
+pub(crate) fn check_valtype_heap(types: &[DefType], val: ValType) -> Result<(), Error> {
+    let ValType::Ref(reference) = val else {
+        return Ok(());
+    };
+    let HeapType::Index(index) = reference.heap else {
+        return Ok(());
+    };
+    if type_at(types, index).is_some() {
+        Ok(())
+    } else {
+        Err(Error::invalid("unknown type"))
     }
 }
 
@@ -413,6 +428,23 @@ fn abstract_subtype(sub: AbstractHeap, sup: AbstractHeap) -> bool {
     )
 }
 
+/// Coarse runtime hierarchy for a null reference of `heap`.
+///
+/// Concrete type indices are represented by their composite hierarchy. Nulls
+/// carry their originating abstract heap so bottom types such as `nofunc` stay
+/// distinguishable from ordinary `func` nulls in host-visible results.
+pub(crate) fn null_heap_class(types: &[DefType], heap: HeapType) -> AbstractHeap {
+    match heap {
+        HeapType::Abstract(heap) => heap,
+        HeapType::Index(index) => match type_at(types, index).map(|ty| &ty.composite) {
+            Some(Composite::Func(_)) => AbstractHeap::Func,
+            Some(Composite::Struct(_)) => AbstractHeap::Struct,
+            Some(Composite::Array(_)) => AbstractHeap::Array,
+            None => AbstractHeap::None,
+        },
+    }
+}
+
 /// Whether `heap` belongs to the function-reference hierarchy in this module.
 pub(crate) fn func_heap(types: &[DefType], heap: HeapType) -> bool {
     match heap {
@@ -425,20 +457,18 @@ pub(crate) fn func_heap(types: &[DefType], heap: HeapType) -> bool {
 }
 
 /// Whether a reference type is inside ae-wasm's executable external value surface.
+///
+/// All reference hierarchies can carry null values. Non-null internal values
+/// additionally require GC construction instructions, but the type itself is
+/// executable and must not be rejected merely because its heap is abstract.
 pub(crate) fn executable_ref(types: &[DefType], ty: ValType) -> bool {
     let ValType::Ref(ref_ty) = ty else {
         return false;
     };
-    func_heap(types, ref_ty.heap)
-        || matches!(
-            ref_ty.heap,
-            HeapType::Abstract(
-                AbstractHeap::Exn
-                    | AbstractHeap::NoExn
-                    | AbstractHeap::Extern
-                    | AbstractHeap::NoExtern
-            )
-        )
+    match ref_ty.heap {
+        HeapType::Abstract(_) => true,
+        HeapType::Index(index) => type_at(types, index).is_some(),
+    }
 }
 
 /// Whether a value type can be executed by ae-wasm in this module.

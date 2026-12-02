@@ -716,9 +716,9 @@ pub fn result_matches(pattern: &WasmConst, value: &WasmValue) -> bool {
         (WasmConst::V128Lanes(expected), WasmValue::V128(actual)) => {
             v128_lane_patterns_match(expected, actual)
         }
-        (WasmConst::RefNull(expected), WasmValue::RefNull(actual)) => {
-            expected.as_ref().is_none_or(|expected| expected == actual)
-        }
+        (WasmConst::RefNull(expected), WasmValue::RefNull(actual)) => expected
+            .as_ref()
+            .is_none_or(|expected| null_heap_matches(actual, expected)),
         (WasmConst::RefFunc, WasmValue::RefFunc) => true,
         (WasmConst::RefNonNull(_), WasmValue::RefFunc) => true,
         (WasmConst::Either(alternatives), actual) => alternatives
@@ -728,6 +728,22 @@ pub fn result_matches(pattern: &WasmConst, value: &WasmValue) -> bool {
         (WasmConst::RefHost(expected), WasmValue::RefHost(actual)) => expected == actual,
         _ => false,
     }
+}
+
+/// Null heap-type matching uses reference hierarchy subtyping: a bottom null
+/// such as `nofunc` satisfies a `func` null expectation, while a supertype
+/// null such as `any` does not satisfy an `eq` expectation.
+fn null_heap_matches(actual: &str, expected: &str) -> bool {
+    actual == expected
+        || matches!(
+            (actual, expected),
+            ("none", "any" | "eq" | "i31" | "struct" | "array")
+                | ("eq" | "i31" | "struct" | "array", "any")
+                | ("i31" | "struct" | "array", "eq")
+                | ("nofunc", "func")
+                | ("noextern", "extern")
+                | ("noexn", "exn")
+        )
 }
 
 fn is_canonical_nan32(bits: u32) -> bool {

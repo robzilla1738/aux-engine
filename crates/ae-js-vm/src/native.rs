@@ -151,6 +151,8 @@ pub(crate) const N_PROMISE_CAPABILITY_EXECUTOR: u32 = 202;
 pub(crate) const N_OBJ_IS_PROTO_OF: u32 = 203;
 pub(crate) const N_OBJ_PROP_IS_ENUM: u32 = 204;
 pub(crate) const N_OBJ_TO_LOCALE_STRING: u32 = 205;
+pub(crate) const N_OBJ_GET_OWN_NAMES: u32 = 206;
+pub(crate) const N_OBJ_GET_OWN_DESC: u32 = 207;
 pub(crate) const N_DATA_VIEW: u32 = 169;
 pub(crate) const N_DV_BUFFER: u32 = 170;
 pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
@@ -918,6 +920,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 id: N_OBJ_HAS_OWN,
                 length: 2,
             },
+            Method {
+                name: "getOwnPropertyNames",
+                id: N_OBJ_GET_OWN_NAMES,
+                length: 1,
+            },
+            Method {
+                name: "getOwnPropertyDescriptor",
+                id: N_OBJ_GET_OWN_DESC,
+                length: 2,
+            },
         ],
     )?;
     let is_array = make_fn(scope, "isArray", 1, N_ARR_IS_ARRAY, function_proto, false)?;
@@ -1339,6 +1351,8 @@ pub(crate) fn call<'gc>(
         N_OBJ_CREATE => object_create(vm, arg(0), arg(1)),
         N_OBJ_PREVENT => prevent(vm, arg(0)),
         N_OBJ_IS_EXT => is_extensible(vm, arg(0)),
+        N_OBJ_GET_OWN_NAMES => object_own_names(vm, arg(0)),
+        N_OBJ_GET_OWN_DESC => object_own_descriptor(vm, arg(0), arg(1)),
         N_OBJ_HAS_OWN | N_HAS_OWN_PROP => has_own(
             vm,
             if id == N_HAS_OWN_PROP { this } else { arg(0) },
@@ -1782,6 +1796,43 @@ fn bigint_as_n<'gc>(
         Ok(wrapped) => Ok(vm.new_bigint(wrapped)),
         Err(_) => Err(vm.range_error("Maximum BigInt size exceeded")),
     }
+}
+
+fn object_own_names<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    // Spec: ECMA-262 §20.1.2.10 (Object.getOwnPropertyNames).
+    let obj = vm.to_object(obj)?;
+    let keys = vm.own_keys(obj, false)?;
+    let array = vm.new_array()?;
+    for (index, key) in keys.iter().enumerate() {
+        let idx = u32::try_from(index).map_err(|_| host("own-names length overflow"))?;
+        let value = vm.new_string(key)?;
+        vm.set_index(array, idx, value)?;
+    }
+    Ok(array)
+}
+
+fn object_own_descriptor<'gc>(
+    vm: &mut Interp<'gc>,
+    obj: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    // Spec: ECMA-262 §20.1.2.6 (Object.getOwnPropertyDescriptor).
+    let obj = vm.to_object(obj)?;
+    let key = vm.to_property_key(key)?;
+    let Some(desc) = vm.own_property_descriptor(obj, &key)? else {
+        return Ok(Val::undef());
+    };
+    let out = vm.new_object()?;
+    if desc.accessor {
+        vm.set_str(out, "get", desc.getter, true)?;
+        vm.set_str(out, "set", desc.setter, true)?;
+    } else {
+        vm.set_str(out, "value", desc.value, true)?;
+        vm.set_str(out, "writable", Val::bool(desc.writable), true)?;
+    }
+    vm.set_str(out, "enumerable", Val::bool(desc.enumerable), true)?;
+    vm.set_str(out, "configurable", Val::bool(desc.configurable), true)?;
+    Ok(out)
 }
 
 fn object_keys<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

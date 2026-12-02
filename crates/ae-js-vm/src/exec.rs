@@ -603,6 +603,28 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Own property attributes exposed to intrinsic constructors.
+///
+/// Spec: ECMA-262 §6.1.7.1 (property attributes) and §20.1.2.6
+/// (`Object.getOwnPropertyDescriptor`).
+#[derive(Clone, Copy)]
+pub(crate) struct OwnPropertyDesc<'gc> {
+    /// Data value, or `undefined` for an accessor.
+    pub value: Val<'gc>,
+    /// Getter, or `undefined`.
+    pub getter: Val<'gc>,
+    /// Setter, or `undefined`.
+    pub setter: Val<'gc>,
+    /// Whether this is an accessor property.
+    pub accessor: bool,
+    /// `[[Writable]]` for data properties.
+    pub writable: bool,
+    /// `[[Enumerable]]`.
+    pub enumerable: bool,
+    /// `[[Configurable]]`.
+    pub configurable: bool,
+}
+
 /// NaN-box bits plus the only object capability.
 #[derive(Clone, Copy)]
 pub(crate) struct Val<'gc> {

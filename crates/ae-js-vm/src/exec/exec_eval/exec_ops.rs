@@ -33,8 +33,8 @@ use super::super::exec_run::{
     utf16_units, write_slot,
 };
 use super::super::{
-    ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, PKey, Pending, Phase, ReMatch, TryRec,
-    Val, host,
+    ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnPropertyDesc, PKey, Pending, Phase,
+    ReMatch, TryRec, Val, host,
 };
 
 /// `ToNumeric` result (ECMA-262 §7.1.3).
@@ -518,6 +518,131 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn has_own_key(&mut self, obj: Val<'gc>, key: &str) -> Result<bool, Fail<'gc>> {
         self.own_has(obj, &parse_key(key))
+    }
+
+    /// Complete own-property descriptor attributes, or `None` when absent.
+    ///
+    /// Spec: ECMA-262 §6.1.7.1, §10.4.2 (integer-indexed objects),
+    /// §10.4.3 (string objects), §20.1.2.6, and §22.2.5 (`lastIndex`).
+    pub(crate) fn own_property_descriptor(
+        &mut self,
+        obj: Val<'gc>,
+        key_text: &str,
+    ) -> Result<Option<OwnPropertyDesc<'gc>>, Fail<'gc>> {
+        let key = parse_key(key_text);
+        let Some(cell) = obj.cell else {
+            return Ok(None);
+        };
+        let kind = self.kind(cell)?;
+        let data = |value, writable, enumerable, configurable| {
+            Some(OwnPropertyDesc {
+                value,
+                getter: Val::undef(),
+                setter: Val::undef(),
+                accessor: false,
+                writable,
+                enumerable,
+                configurable,
+            })
+        };
+        if kind == KIND_TYPED_ARRAY
+            && let Some(index) = self.typed_numeric_index(&key)
+        {
+            if !self.typed_array_has_index(cell, index)? {
+                return Ok(None);
+            }
+            let value = self.typed_array_get(cell, index)?;
+            return Ok(data(value, true, true, false));
+        }
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(&key) {
+            return Ok(data(
+                Val::number(self.scope.get(cell).map_err(fail_gc)?.length),
+                true,
+                false,
+                false,
+            ));
+        }
+        if kind == KIND_REGEXP {
+            if is_named(&key, "lastIndex") {
+                return Ok(data(
+                    Val::number(self.scope.get(cell).map_err(fail_gc)?.number),
+                    true,
+                    false,
+                    false,
+                ));
+            }
+            if is_named(&key, "source") {
+                let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+                let value = self.new_string(&text)?;
+                return Ok(data(value, false, false, false));
+            }
+            if is_named(&key, "flags") {
+                let text = self.scope.get(cell).map_err(fail_gc)?.flags.clone();
+                let value = self.new_string(&text)?;
+                return Ok(data(value, false, false, false));
+            }
+        }
+        if kind == KIND_STRING {
+            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if let Some(ch) = index_char(&text, &key) {
+                let value = self.new_string(&ch)?;
+                return Ok(data(value, false, true, false));
+            }
+        }
+        if let Some(view) = self.prop_at(cell, &key)? {
+            if view.accessor {
+                let getter = self.read_edge(cell, value::undef(), view.getter, move |object| {
+                    object
+                        .props
+                        .get(view.index)
+                        .map(|prop| &prop.getter)
+                        .unwrap_or(&object.proto)
+                })?;
+                let setter = self.read_edge(cell, value::undef(), view.setter, move |object| {
+                    object
+                        .props
+                        .get(view.index)
+                        .map(|prop| &prop.setter)
+                        .unwrap_or(&object.proto)
+                })?;
+                return Ok(Some(OwnPropertyDesc {
+                    value: Val::undef(),
+                    getter,
+                    setter,
+                    accessor: true,
+                    writable: false,
+                    enumerable: view.enumerable,
+                    configurable: view.configurable,
+                }));
+            }
+            let value = self.read_edge(cell, view.imm, view.edge, move |object| {
+                object
+                    .props
+                    .get(view.index)
+                    .map(|prop| &prop.value.edge)
+                    .unwrap_or(&object.proto)
+            })?;
+            return Ok(data(
+                value,
+                view.writable,
+                view.enumerable,
+                view.configurable,
+            ));
+        }
+        if let PKey::Index(index) = key
+            && (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+            && let Some((imm, raw)) = self.element_at(cell, index)?
+        {
+            let value = self.read_edge(cell, imm, raw, move |object| {
+                object
+                    .elements
+                    .get(&index)
+                    .map(|slot| &slot.edge)
+                    .unwrap_or(&object.proto)
+            })?;
+            return Ok(data(value, true, true, true));
+        }
+        Ok(None)
     }
 
     /// Enumerable attribute of an own property, or `None` when absent.

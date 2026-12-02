@@ -1358,6 +1358,12 @@ mod tests {
             "Object.prototype.propertyIsEnumerable.call({}, 'missing') === false",
             "var o={x:1}; Object.defineProperty(o,'hidden',{value:2,enumerable:false}); Object.prototype.propertyIsEnumerable.call(o,'hidden') === false",
             "({}).toLocaleString() === Object.prototype.toString.call({})",
+            "Object.getOwnPropertyNames(Number).indexOf('MIN_VALUE') >= 0",
+            "Object.getOwnPropertyNames({x:1}).join(',') === 'x'",
+            "var nd=Object.getOwnPropertyDescriptor(Number,'MIN_VALUE'); nd.value === 5e-324 && !nd.writable && !nd.enumerable && !nd.configurable",
+            "var ad=Object.getOwnPropertyDescriptor([], 'length'); ad.value === 0 && ad.writable && !ad.enumerable && !ad.configurable",
+            "var sd=Object.getOwnPropertyDescriptor('ab', '0'); sd.value === 'a' && !sd.writable && sd.enumerable && !sd.configurable",
+            "Object.getOwnPropertyDescriptor({}, 'missing') === undefined",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

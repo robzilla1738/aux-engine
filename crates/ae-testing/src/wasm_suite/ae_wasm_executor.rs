@@ -390,7 +390,6 @@ fn malformed_message(detail: &str) -> &str {
         "function body count" => "function and code section have inconsistent lengths",
         "data count" => "data count and data section have inconsistent lengths",
         "UTF-8" | "utf8" | "name utf8" | "name is not utf-8" => "malformed UTF-8 encoding",
-        "alignment" => "alignment must not be larger than natural",
         "malformed memop flags" => "malformed memop flags",
         "import kind" => "malformed import kind",
         "export kind" => "malformed export kind",

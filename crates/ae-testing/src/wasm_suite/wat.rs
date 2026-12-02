@@ -168,12 +168,55 @@ fn atom(items: &[Sexp], at: usize) -> Option<&str> {
     items.get(at)?.as_atom()
 }
 
-fn is_index_atom(atom: &str) -> bool {
-    atom.starts_with('$')
-        || atom
+/// Lexical shape of an unsigned integer numeral in the text format: decimal
+/// or `0x` hexadecimal digits with underscores between digits. Tokens that
+/// merely start with a digit but contain other letters are keywords, not
+/// numerals, so they must not be consumed as index operands.
+fn is_numeral(text: &str) -> bool {
+    let (body, hex) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => (hex, true),
+        None => (text, false),
+    };
+    !body.is_empty()
+        && body.chars().next().is_some_and(|first| first != '_')
+        && body
             .chars()
-            .next()
-            .is_some_and(|first| first.is_ascii_digit())
+            .all(|ch| ch == '_' || ch.is_ascii_digit() || (hex && ch.is_ascii_hexdigit()))
+}
+
+/// Text-format identifier characters after the `$` sigil.
+/// Spec: WebAssembly 3.0 §6.1.1 (Text Format — Names).
+fn is_id_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || matches!(
+            ch,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '/'
+                | ':'
+                | '<'
+                | '='
+                | '>'
+                | '?'
+                | '@'
+                | '\\'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+        )
+}
+
+fn is_index_atom(atom: &str) -> bool {
+    atom.starts_with('$') || is_numeral(atom)
 }
 
 fn malformed_integer() -> WatError {
@@ -753,9 +796,18 @@ impl Idx {
     fn parse(node: &Sexp) -> Result<Self, WatError> {
         match node {
             Sexp::Atom(text) => {
-                if text.starts_with('$') {
-                    Ok(Self::Name(text[1..].to_string()))
+                if let Some(name) = text.strip_prefix('$') {
+                    // Tokens with characters outside the identifier grammar
+                    // are not label operands at all; the reference lexer
+                    // reports them as unknown operators.
+                    if name.is_empty() || !name.chars().all(is_id_char) {
+                        return Err(WatError::malformed("unknown operator"));
+                    }
+                    Ok(Self::Name(name.to_string()))
                 } else {
+                    if !is_numeral(text) {
+                        return Err(WatError::malformed("unknown operator"));
+                    }
                     parse_u32_text(text).map(Self::Num)
                 }
             }
@@ -3416,7 +3468,7 @@ impl InstrCompiler<'_, '_> {
         access_size: u64,
         lane_width: Option<u8>,
     ) -> Result<(), WatError> {
-        let parsed = self.parse_memory_immediate_args(args, access_size)?;
+        let parsed = self.parse_memory_immediate_args(args, access_size, true)?;
         let positional_positions = &parsed.positional_positions;
         let keywords_before = |position: usize| {
             parsed
@@ -3477,6 +3529,7 @@ impl InstrCompiler<'_, '_> {
         &self,
         args: &[Sexp],
         natural_size: u64,
+        simd: bool,
     ) -> Result<ParsedMemoryImmediate, WatError> {
         let mut align = natural_size;
         let mut offset = 0u64;
@@ -3498,7 +3551,14 @@ impl InstrCompiler<'_, '_> {
                         .ok_or_else(|| WatError::malformed("unexpected token"))?;
                     align = parse_memarg_natural(value)?;
                     if align == 0 || !align.is_power_of_two() {
-                        return Err(WatError::malformed("alignment"));
+                        // The upstream core and SIMD suites spell this
+                        // diagnostic differently for scalar and vector
+                        // memory instructions.
+                        return Err(WatError::malformed(if simd {
+                            "alignment must be a power of two"
+                        } else {
+                            "alignment"
+                        }));
                     }
                 }
                 Sexp::Atom(text) if text.starts_with("offset=") => {
@@ -3626,6 +3686,9 @@ impl InstrCompiler<'_, '_> {
         if let Sexp::Atom(text) = node
             && !text.starts_with('$')
         {
+            if !is_numeral(text) {
+                return Err(WatError::malformed("unknown operator"));
+            }
             let value = parse_u64_text(text)?;
             return u32::try_from(value)
                 .map_err(|_| WatError::malformed("i32 constant out of range"));
@@ -3638,7 +3701,7 @@ impl InstrCompiler<'_, '_> {
                 .rev()
                 .position(|label| label.as_ref() == Some(&name))
                 .and_then(|depth| u32::try_from(depth).ok())
-                .ok_or_else(|| WatError::invalid("unknown label")),
+                .ok_or_else(|| WatError::malformed("unknown label")),
         }
     }
 
@@ -3665,7 +3728,7 @@ impl InstrCompiler<'_, '_> {
     }
 
     fn encode_memory_immediate(&mut self, args: &[Sexp], kind: u64) -> Result<(), WatError> {
-        let parsed = self.parse_memory_immediate_args(args, kind)?;
+        let parsed = self.parse_memory_immediate_args(args, kind, false)?;
         let memidx = match parsed.positional.len() {
             0 => 0,
             1 if parsed

@@ -425,12 +425,6 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
     if feature.starts_with("Intl.") || feature == "intl-normative-optional" {
         return Some("ECMA-402 Intl is absent from ae-js-vm");
     }
-    if matches!(
-        feature,
-        "Promise.allSettled" | "Promise.any" | "Promise.try" | "Promise.withResolvers"
-    ) {
-        return Some("the requested Promise combinator is absent from ae-js-vm");
-    }
     if feature.starts_with("Reflect") {
         return Some("Reflect is absent from ae-js-vm");
     }
@@ -448,7 +442,6 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
 
 fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
     match feature {
-        "AggregateError" => Some("AggregateError is absent from ae-js-vm"),
         "Array.fromAsync" => Some("Array.fromAsync requires absent Promise support"),
         "array-find-from-last" => Some("Array.prototype.findLast/findLastIndex are absent"),
         "array-grouping" => Some("Object.groupBy and Map.groupBy are absent from ae-js-vm"),
@@ -537,7 +530,6 @@ fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
 fn unsupported_global(name: &str) -> Option<&'static str> {
     match name {
         "$262" => Some("$262"),
-        "AggregateError" => Some("AggregateError"),
         "Atomics" => Some("Atomics"),
         "Date" => Some("Date"),
         "FinalizationRegistry" => Some("FinalizationRegistry"),
@@ -1035,8 +1027,8 @@ mod tests {
                 "async execution is unavailable",
             ),
             (
-                "/*---\ndescription: promise feature\nfeatures: [Promise.any]\n---*/\n1;\n",
-                "feature 'Promise.any' is unavailable",
+                "/*---\ndescription: reflect feature\nfeatures: [Reflect]\n---*/\n1;\n",
+                "feature 'Reflect' is unavailable",
             ),
             (
                 "/*---\ndescription: eval\n---*/\neval('1');\n",

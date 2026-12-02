@@ -12,7 +12,7 @@ use crate::cell::{
     KIND_ARRAY, KIND_BOOL, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER, KIND_REGEXP,
     KIND_STRING, Key, Prop,
 };
-use crate::exec::{CallMode, Fail, Interp, PKey, Val, host};
+use crate::exec::{CallMode, CombinatorKind, Fail, Interp, PKey, Val, host};
 use crate::value;
 
 /// Reserved for a base class constructor. Nothing in this tier stores it.
@@ -161,6 +161,24 @@ pub(crate) const N_NUM_IS_SAFE_INTEGER: u32 = 211;
 pub(crate) const N_NUM_PARSE_FLOAT: u32 = 212;
 pub(crate) const N_NUM_PARSE_INT: u32 = 213;
 pub(crate) const N_NUM_TO_FIXED: u32 = 214;
+// Promise combinator ids continue after the object, Symbol, and Promise-species
+// ids already installed on main; native ids are stable across heap snapshots.
+pub(crate) const N_AGGREGATE_ERROR: u32 = 227;
+pub(crate) const N_PROMISE_ALL: u32 = 228;
+pub(crate) const N_PROMISE_ALLSETTLED: u32 = 229;
+pub(crate) const N_PROMISE_ANY: u32 = 230;
+pub(crate) const N_PROMISE_RACE: u32 = 231;
+pub(crate) const N_PROMISE_TRY: u32 = 232;
+pub(crate) const N_PROMISE_WITHRESOLVERS: u32 = 233;
+pub(crate) const N_PROMISE_FINALLY: u32 = 234;
+pub(crate) const N_PROMISE_ALL_ELEMENT: u32 = 235;
+pub(crate) const N_PROMISE_SETTLED_FULFILL_ELEMENT: u32 = 236;
+pub(crate) const N_PROMISE_SETTLED_REJECT_ELEMENT: u32 = 237;
+pub(crate) const N_PROMISE_ANY_ELEMENT: u32 = 238;
+pub(crate) const N_PROMISE_FINALLY_THEN: u32 = 239;
+pub(crate) const N_PROMISE_FINALLY_CATCH: u32 = 240;
+pub(crate) const N_PROMISE_VALUE_THUNK: u32 = 241;
+pub(crate) const N_PROMISE_REASON_THROWER: u32 = 242;
 pub(crate) const N_DATA_VIEW: u32 = 169;
 pub(crate) const N_DV_BUFFER: u32 = 170;
 pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
@@ -304,6 +322,7 @@ pub(crate) struct Boot {
     pub data_view_proto: Root<JsCell>,
     pub promise_proto: Root<JsCell>,
     pub promise_ctor: Root<JsCell>,
+    pub aggregate_error_proto: Root<JsCell>,
     pub typed_array_proto: Root<JsCell>,
     pub typed_protos: [Root<JsCell>; 11],
     pub symbol_keys: Root<JsCell>,
@@ -323,6 +342,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let range_error_proto = blank(scope, KIND_ERROR)?;
     let eval_error_proto = blank(scope, KIND_ERROR)?;
     let uri_error_proto = blank(scope, KIND_ERROR)?;
+    let aggregate_error_proto = blank(scope, KIND_ERROR)?;
     let regexp_proto = blank(scope, KIND_REGEXP)?;
     let iter_proto = ordinary(scope)?;
 
@@ -345,6 +365,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         range_error_proto,
         eval_error_proto,
         uri_error_proto,
+        aggregate_error_proto,
     ] {
         set_proto(scope, proto, error_proto)?;
     }
@@ -483,6 +504,14 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         N_URI_ERROR,
         function_proto,
         uri_error_proto,
+    )?;
+    let aggregate_error_ctor = ctor(
+        scope,
+        "AggregateError",
+        2,
+        N_AGGREGATE_ERROR,
+        function_proto,
+        aggregate_error_proto,
     )?;
     let regexp_ctor = ctor(scope, "RegExp", 2, N_REGEXP, function_proto, regexp_proto)?;
     let symbol_ctor = make_fn(scope, "Symbol", 0, N_SYMBOL, function_proto, false)?;
@@ -983,6 +1012,27 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         true,
     )?;
+    // Spec: ECMA-262 §20.5.7.3.2–3. Writable, non-enumerable, configurable.
+    def_str(
+        scope,
+        aggregate_error_proto,
+        string_proto,
+        "name",
+        "AggregateError",
+        true,
+        false,
+        true,
+    )?;
+    def_str(
+        scope,
+        aggregate_error_proto,
+        string_proto,
+        "message",
+        "",
+        true,
+        false,
+        true,
+    )?;
     let next = make_fn(scope, "next", 0, N_ITER_NEXT, function_proto, false)?;
     def_gc(scope, iter_proto, "next", next, true, false, true)?;
     let iter_self = make_fn(
@@ -1265,6 +1315,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("RangeError", range_error_ctor),
         ("EvalError", eval_error_ctor),
         ("URIError", uri_error_ctor),
+        ("AggregateError", aggregate_error_ctor),
         ("RegExp", regexp_ctor),
         ("Symbol", symbol_ctor),
         ("BigInt", bigint_ctor),
@@ -1410,6 +1461,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         data_view_proto: scope.root(buffers.data_view_proto)?,
         promise_proto: scope.root(promise_proto)?,
         promise_ctor: scope.root(promise_ctor)?,
+        aggregate_error_proto: scope.root(aggregate_error_proto)?,
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
         typed_protos: rooted_typed_protos(scope, buffers.typed_protos)?,
         symbol_keys: scope.root(symbol_keys)?,
@@ -1676,6 +1728,30 @@ pub(crate) fn call<'gc>(
             vm.promise_capability_executor(callee, arg(0), arg(1), construct)
         }
         N_PROMISE_SPECIES => Ok(this),
+        N_AGGREGATE_ERROR => {
+            vm.aggregate_error_constructor(callee, arg(0), arg(1), arg(2), new_target, construct)
+        }
+        N_PROMISE_ALL => vm.promise_combinator(this, arg(0), CombinatorKind::All, construct),
+        N_PROMISE_ALLSETTLED => {
+            vm.promise_combinator(this, arg(0), CombinatorKind::AllSettled, construct)
+        }
+        N_PROMISE_ANY => vm.promise_combinator(this, arg(0), CombinatorKind::Any, construct),
+        N_PROMISE_RACE => vm.promise_combinator(this, arg(0), CombinatorKind::Race, construct),
+        N_PROMISE_TRY => vm.promise_try(this, args, construct),
+        N_PROMISE_WITHRESOLVERS => vm.promise_with_resolvers(this, construct),
+        N_PROMISE_FINALLY => vm.promise_finally(this, arg(0), construct),
+        N_PROMISE_ALL_ELEMENT => vm.promise_all_element(callee, arg(0), construct),
+        N_PROMISE_SETTLED_FULFILL_ELEMENT => {
+            vm.promise_settled_element(callee, arg(0), true, construct)
+        }
+        N_PROMISE_SETTLED_REJECT_ELEMENT => {
+            vm.promise_settled_element(callee, arg(0), false, construct)
+        }
+        N_PROMISE_ANY_ELEMENT => vm.promise_any_element(callee, arg(0), construct),
+        N_PROMISE_FINALLY_THEN => vm.promise_finally_closure(callee, arg(0), true, construct),
+        N_PROMISE_FINALLY_CATCH => vm.promise_finally_closure(callee, arg(0), false, construct),
+        N_PROMISE_VALUE_THUNK => vm.promise_value_thunk(callee, construct),
+        N_PROMISE_REASON_THROWER => vm.promise_reason_thrower(callee, construct),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
@@ -4581,10 +4657,10 @@ fn def_brand<'gc>(
     )
 }
 
-/// Spec: ECMA-262 §27.2.3, §27.2.4.6–7, and §27.2.5.1/§27.2.5.4.
-/// `Promise.prototype.finally`, combinator statics (`all`, `race`, `allSettled`,
-/// `any`, `try`, `withResolvers`), `@@species`, and `Symbol` statics are not
-/// installed in this tier.
+/// Spec: ECMA-262 §27.2.3, §27.2.4.1–10, and §27.2.5.1/§27.2.5.3–4. The
+/// constructor carries the spec `%Symbol.species%` accessor, so subclasses use
+/// themselves as their default species while an undefined or null override uses
+/// `%Promise%` through `SpeciesConstructor`.
 fn install_promise<'gc>(
     scope: &mut GcScope<'gc>,
     object_proto: Gc<'gc, JsCell>,
@@ -4611,6 +4687,11 @@ fn install_promise<'gc>(
                 id: N_PROMISE_CATCH,
                 length: 1,
             },
+            Method {
+                name: "finally",
+                id: N_PROMISE_FINALLY,
+                length: 1,
+            },
         ],
     )?;
     let resolve = make_fn(
@@ -4624,8 +4705,9 @@ fn install_promise<'gc>(
     let reject = make_fn(scope, "reject", 1, N_PROMISE_REJECT, function_proto, false)?;
     def_gc(scope, promise_ctor, "resolve", resolve, true, false, true)?;
     def_gc(scope, promise_ctor, "reject", reject, true, false, true)?;
-    // Spec: ECMA-262 §27.2.4.6 (`get Promise[@@species]`). The constructor
-    // owns a configurable, non-enumerable getter that returns its receiver.
+    // Spec: ECMA-262 §27.2.4.10 (`get Promise[%Symbol.species%]`). The
+    // constructor owns a configurable, non-enumerable getter that returns its
+    // receiver.
     let species = make_fn(
         scope,
         "get [Symbol.species]",
@@ -4641,6 +4723,17 @@ fn install_promise<'gc>(
         Some(species),
         None,
     )?;
+    for (name, id, length) in [
+        ("all", N_PROMISE_ALL, 1),
+        ("allSettled", N_PROMISE_ALLSETTLED, 1),
+        ("any", N_PROMISE_ANY, 1),
+        ("race", N_PROMISE_RACE, 1),
+        ("try", N_PROMISE_TRY, 1),
+        ("withResolvers", N_PROMISE_WITHRESOLVERS, 0),
+    ] {
+        let method = make_fn(scope, name, length, id, function_proto, false)?;
+        def_gc(scope, promise_ctor, name, method, true, false, true)?;
+    }
     def_brand(scope, proto, string_proto, "Promise")?;
     Ok((proto, promise_ctor))
 }
@@ -5165,6 +5258,72 @@ pub(crate) fn restore_promise_intrinsics(
         }
     })?;
     Ok(Some((scope.root(proto)?, scope.root(ctor)?)))
+}
+
+/// Spec: ECMA-262 §20.5.7. Restores the `%AggregateError.prototype%` root and
+/// the constructor binding for snapshots written before the constructor was
+/// installed, mirroring the promise restore path. `Ok(None)` means the realm
+/// already carries the root.
+pub(crate) fn restore_aggregate_error_intrinsics(
+    scope: &mut GcScope<'_>,
+) -> Result<Option<Root<JsCell>>, GcError> {
+    match scope.handle_from_named_root::<JsCell>("aggregate.error.proto") {
+        Ok(_) => return Ok(None),
+        Err(GcError::InvalidRoot) => {}
+        Err(err) => return Err(err),
+    }
+    let global = scope.handle_from_named_root::<JsCell>("global")?;
+    let error_proto = scope.handle_from_named_root::<JsCell>("error.proto")?;
+    let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
+    let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+    let proto = blank(scope, KIND_ERROR)?;
+    set_proto(scope, proto, error_proto)?;
+    def_str(
+        scope,
+        proto,
+        string_proto,
+        "name",
+        "AggregateError",
+        true,
+        false,
+        true,
+    )?;
+    def_str(scope, proto, string_proto, "message", "", true, false, true)?;
+    let ctor = ctor(
+        scope,
+        "AggregateError",
+        2,
+        N_AGGREGATE_ERROR,
+        function_proto,
+        proto,
+    )?;
+    mutate(scope, global, |cell, token| {
+        if let Some(prop) = cell
+            .props
+            .iter_mut()
+            .find(|prop| matches!(&prop.key, Key::Str(name) if name == "AggregateError"))
+        {
+            prop.accessor = false;
+            prop.value.imm = value::heap_bits(ctor.compressed().raw());
+            prop.value.edge = token.field(ctor);
+            prop.getter = ae_gc::GcField::null();
+            prop.setter = ae_gc::GcField::null();
+            prop.writable = true;
+            prop.enumerable = false;
+            prop.configurable = true;
+        } else {
+            let mut prop = Prop::data(
+                Key::Str("AggregateError".to_owned()),
+                value::heap_bits(ctor.compressed().raw()),
+            );
+            prop.value.edge = token.field(ctor);
+            prop.writable = true;
+            prop.enumerable = false;
+            prop.configurable = true;
+            cell.props.push(prop);
+        }
+    })?;
+    Ok(Some(scope.root(proto)?))
 }
 
 fn ordinary<'gc>(scope: &mut GcScope<'gc>) -> Result<Gc<'gc, JsCell>, GcError> {

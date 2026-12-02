@@ -70,10 +70,27 @@ pub(crate) const KIND_PROMISE_CAPABILITY: u8 = 22;
 pub(crate) const KIND_PROMISE_RESOLVING: u8 = 23;
 /// Web Storage legacy platform object (WHATWG HTML §12.2.1). `primitive_id`
 /// is 1 for local storage and 2 for session storage.
+#[expect(
+    dead_code,
+    reason = "the active Web Storage integration consumes this stable cell kind"
+)]
 pub(crate) const KIND_WEB_STORAGE: u8 = 24;
+/// Internal combinator state shared by every element callback of one
+/// `Promise.all` / `allSettled` / `any` invocation (ECMA-262 §27.2.4.1–3).
+/// `target` is the result PromiseCapability record, `parent` is the values or
+/// errors array under construction, and `length` is the shared
+/// `remainingElementsCount` record value.
+pub(crate) const KIND_PROMISE_COMBINATOR: u8 = 25;
 /// Boxed Symbol. `primitive_id` is the symbol id.
 pub(crate) const KIND_SYMBOL: u8 = 26;
-
+/// Internal per-element or per-callback promise record. For combinator element
+/// functions `target` is the combinator state, `number` is the element index,
+/// and `iter_done` is the spec `[[AlreadyCalled]]` flag, shared between the
+/// fulfill and reject callbacks of one `allSettled` element. For `finally`
+/// closures `promise_result` captures `onFinally` and `capability_resolve`
+/// captures the species constructor; for the value thunk and thrower closures
+/// `promise_result` captures the value or reason.
+pub(crate) const KIND_PROMISE_ELEMENT: u8 = 27;
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;
 /// `Map.prototype.values` iterator.

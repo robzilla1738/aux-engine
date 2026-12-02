@@ -595,23 +595,13 @@ fn registered_import(
             Ok(ImportValue::SharedGlobal(value))
         }
         ae_wasm::ImportKind::Memory => {
-            let bytes = entry
+            let memory = entry
                 .try_borrow()
                 .map_err(|_| WasmExecutionError::harness("reentrant memory import"))?
                 .instance
-                .memory(name)
-                .map_err(|err| engine_error(err, Phase::Action))?
-                .to_vec();
-            let maximum = {
-                let borrowed = entry
-                    .try_borrow()
-                    .map_err(|_| WasmExecutionError::harness("reentrant memory inspection"))?;
-                borrowed
-                    .module
-                    .exported_memory_limits(name)
-                    .and_then(|(_, maximum)| maximum)
-            };
-            Ok(ImportValue::Memory { bytes, maximum })
+                .shared_memory(name)
+                .map_err(|err| engine_error(err, Phase::Action))?;
+            Ok(ImportValue::SharedMemory(memory))
         }
         ae_wasm::ImportKind::Table => {
             let borrowed = entry

@@ -259,3 +259,31 @@ fn mutable_global_imports_share_the_same_store() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn memory_imports_share_bytes_and_growth() -> Result<(), String> {
+    let report = run(r#"
+        (module $exporter
+          (memory (export "mem") 1 5)
+          (data (i32.const 10) "\00\01\02\03")
+          (func (export "load") (param i32) (result i32)
+            (i32.load8_u (local.get 0)))
+        )
+        (register "exporter" $exporter)
+        (module
+          (memory (import "exporter" "mem") 1)
+          (data (i32.const 5) "\a0\a1\a2\a3\a4\a5\a6\a7")
+          (func (export "grow") (param i32) (result i32)
+            (memory.grow (local.get 0)))
+        )
+        (assert_return (invoke $exporter "load" (i32.const 12)) (i32.const 0xa7))
+        (assert_return (invoke "grow" (i32.const 2)) (i32.const 1))
+        (assert_return (invoke $exporter "load" (i32.const 65536)) (i32.const 0))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

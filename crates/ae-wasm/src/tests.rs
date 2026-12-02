@@ -6694,7 +6694,7 @@ fn exnref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
             .pop()
             .ok_or(Error::broken("exception"))?,
     )?;
-    assert_eq!(mem_i32(instance.memory("mem")?)?, 9);
+    assert_eq!(mem_i32(&instance.memory("mem")?)?, 9);
     assert_eq!(instance.exception(kept)?, (0, &[Value::I32(7)][..]));
     let teed = exn_id(
         instance
@@ -6702,7 +6702,7 @@ fn exnref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
             .pop()
             .ok_or(Error::broken("exception"))?,
     )?;
-    assert_eq!(mem_i32(instance.memory("mem")?)?, 4);
+    assert_eq!(mem_i32(&instance.memory("mem")?)?, 4);
     assert_eq!(instance.exception(teed)?, (0, &[Value::I32(7)][..]));
     assert_eq!(instance.exception(kept)?, (0, &[Value::I32(7)][..]));
 
@@ -7047,18 +7047,18 @@ fn exnref_param_and_result_round_trip() -> Result<(), Error> {
         only_i32(instance.invoke("sum", &[i32(5), Value::ExnRef(None)])?)?,
         5
     );
-    assert_eq!(mem_i32(instance.memory("mem")?)?, 5);
+    assert_eq!(mem_i32(&instance.memory("mem")?)?, 5);
     assert_eq!(instance.global("slot")?, Value::ExnRef(None));
     assert_eq!(only_i32(instance.invoke("nullish", &[])?)?, 5);
     assert_eq!(only_i32(instance.invoke("live", &[])?)?, 5);
     let live = exn_id(instance.global("slot")?)?;
     assert_eq!(instance.exception(live)?, (0, &[Value::I32(7)][..]));
-    assert_eq!(mem_i32(instance.memory("mem")?)?, 5);
+    assert_eq!(mem_i32(&instance.memory("mem")?)?, 5);
     assert_eq!(only_i32(instance.invoke("byref", &[])?)?, 5);
     assert_eq!(instance.global("slot")?, Value::ExnRef(None));
     assert_eq!(only_i32(instance.invoke("indirect", &[])?)?, 5);
     assert_eq!(only_i32(instance.invoke("tail", &[])?)?, 5);
-    assert_eq!(mem_i32(instance.memory("mem")?)?, 5);
+    assert_eq!(mem_i32(&instance.memory("mem")?)?, 5);
     assert_eq!(instance.global("slot")?, Value::ExnRef(None));
     assert_eq!(instance.exception(live)?, (0, &[Value::I32(7)][..]));
     assert_eq!(only_i32(instance.invoke("pass", &[])?)?, 0);

@@ -142,6 +142,32 @@ impl SharedGlobal {
     }
 }
 
+/// Shared storage for one linked linear memory.
+///
+/// The memory bytes, current page count, and maximum live in one store object.
+/// Every instance importing that memory borrows the same cell only for the
+/// duration of one memory operation.
+#[derive(Clone, Debug)]
+pub struct SharedMemory(Rc<RefCell<LinearMemory>>);
+
+impl SharedMemory {
+    fn new(memory: LinearMemory) -> Self {
+        Self(Rc::new(RefCell::new(memory)))
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, LinearMemory> {
+        self.0.borrow()
+    }
+
+    pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, LinearMemory> {
+        self.0.borrow_mut()
+    }
+}
+
 /// One instantiation import, in module order.
 pub enum ImportValue {
     /// Host function. It cannot re-enter the instance.
@@ -153,6 +179,8 @@ pub enum ImportValue {
         /// Maximum size in pages.
         maximum: Option<u32>,
     },
+    /// Shared linear memory exported by another instance.
+    SharedMemory(SharedMemory),
     /// Initial global value. This creates a distinct global rather than sharing one.
     Global(Value),
     /// Shared global storage exported by another instance.
@@ -179,6 +207,7 @@ impl fmt::Debug for ImportValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Func(_) => formatter.write_str("Func(..)"),
+            Self::SharedMemory(_) => formatter.write_str("SharedMemory(..)"),
             Self::Memory { bytes, maximum } => formatter
                 .debug_struct("Memory")
                 .field("bytes", &bytes.len())
@@ -213,8 +242,10 @@ impl fmt::Debug for HostFn {
 }
 
 #[derive(Clone, Debug)]
-struct LinearMemory {
+pub(crate) struct LinearMemory {
     bytes: Vec<u8>,
+    /// Static minimum from the memory type that created this store object.
+    minimum: u32,
     pages: u32,
     maximum: Option<u32>,
 }
@@ -303,7 +334,7 @@ struct Exception {
 #[derive(Debug)]
 pub struct Instance {
     module: Module,
-    memories: Vec<LinearMemory>,
+    memories: Vec<SharedMemory>,
     globals: Vec<SharedGlobal>,
     hosts: Vec<Option<HostFn>>,
     /// Each table owns its slots and effective maximum.
@@ -331,14 +362,15 @@ impl Instance {
             .try_reserve(module.memories.len())
             .map_err(|_| Error::resource("memory"))?;
         for memory in &module.memories {
-            memories.push(LinearMemory {
+            memories.push(SharedMemory::new(LinearMemory {
                 bytes: Vec::new(),
+                minimum: 0,
                 pages: 0,
                 maximum: None,
-            });
+            }));
             if !memory.imported {
                 let index = memories.len() - 1;
-                memories[index] = allocate_memory(memory.ty)?;
+                memories[index] = SharedMemory::new(allocate_memory(memory.ty)?);
             }
         }
         let mut globals = Vec::new();
@@ -398,7 +430,19 @@ impl Instance {
                     let slot = memories
                         .get_mut(to_index(import.index)?)
                         .ok_or(Error::link("memory import"))?;
-                    *slot = memory;
+                    *slot = SharedMemory::new(memory);
+                }
+                (ImportKind::Memory, ImportValue::SharedMemory(shared)) => {
+                    let declared = module
+                        .memories
+                        .get(to_index(import.index)?)
+                        .ok_or(Error::link("memory import"))?
+                        .ty;
+                    check_shared_memory(declared, &shared)?;
+                    let slot = memories
+                        .get_mut(to_index(import.index)?)
+                        .ok_or(Error::link("memory import"))?;
+                    *slot = shared;
                 }
                 (ImportKind::Table, ImportValue::Table { slots, maximum }) => {
                     link_table(module, import.index, ElemKind::Func, slots.len(), maximum)?;
@@ -518,15 +562,30 @@ impl Instance {
         self.call(index, args.to_vec())
     }
 
-    /// Bytes of an exported memory.
+    /// Bytes of an exported memory, copied atomically from the shared store.
+    ///
+    /// Use [`Self::shared_memory`] when linking; the copy returned here is a
+    /// snapshot and writes to it cannot affect the instance.
     ///
     /// # Errors
     /// No memory is exported under `name`.
-    pub fn memory(&self, name: &str) -> Result<&[u8], Error> {
+    pub fn memory(&self, name: &str) -> Result<Vec<u8>, Error> {
         let index = self.export_index(name, ExportKind::Memory)?;
         self.memories
             .get(to_index(index)?)
-            .map(|memory| memory.bytes.as_slice())
+            .map(|memory| memory.0.borrow().bytes.clone())
+            .ok_or(Error::invalid("memory export"))
+    }
+
+    /// Shared storage of an exported memory for linking into another instance.
+    ///
+    /// # Errors
+    /// No memory is exported under `name`.
+    pub fn shared_memory(&self, name: &str) -> Result<SharedMemory, Error> {
+        let index = self.export_index(name, ExportKind::Memory)?;
+        self.memories
+            .get(to_index(index)?)
+            .cloned()
             .ok_or(Error::invalid("memory export"))
     }
 
@@ -1191,6 +1250,7 @@ impl Instance {
                     .memories
                     .get(to_index(index)?)
                     .ok_or(Error::broken("memory"))?
+                    .borrow()
                     .pages;
                 stack.push(Value::I32(pages));
             }
@@ -1198,9 +1258,10 @@ impl Instance {
                 let delta = pop_i32(stack)?;
                 let memory = self
                     .memories
-                    .get_mut(to_index(index)?)
+                    .get(to_index(index)?)
                     .ok_or(Error::broken("memory"))?;
-                stack.push(Value::I32(grow(memory, delta)));
+                let mut memory = memory.borrow_mut();
+                stack.push(Value::I32(grow(&mut memory, delta)));
             }
             Op::MemoryFill(index) => self.memory_fill(stack, index)?,
             Op::MemoryCopy { dst, src } => self.memory_copy(stack, dst, src)?,
@@ -1586,8 +1647,9 @@ impl Instance {
             let addr = pop_i32(stack)?;
             let memory = self
                 .memories
-                .get_mut(to_index(mem)?)
+                .get(to_index(mem)?)
                 .ok_or(Error::broken("memory"))?;
+            let mut memory = memory.borrow_mut();
             let start = address(addr, offset, size, memory.bytes.len())?;
             let dest = memory
                 .bytes
@@ -1618,6 +1680,7 @@ impl Instance {
             .memories
             .get(to_index(mem)?)
             .ok_or(Error::broken("memory"))?;
+        let memory = memory.borrow();
         let start = address(addr, offset, size, memory.bytes.len())?;
         let bytes = memory
             .bytes
@@ -1673,8 +1736,9 @@ impl Instance {
             let addr = pop_i32(stack)?;
             let memory = self
                 .memories
-                .get_mut(to_index(mem)?)
+                .get(to_index(mem)?)
                 .ok_or(Error::broken("memory"))?;
+            let mut memory = memory.borrow_mut();
             let start = address(addr, offset, size, memory.bytes.len())?;
             let bits = store_bits(op, value)?;
             let raw = bits.to_le_bytes();
@@ -1691,6 +1755,7 @@ impl Instance {
             .memories
             .get(to_index(mem)?)
             .ok_or(Error::broken("memory"))?;
+        let memory = memory.borrow();
         let start = address(addr, offset, size, memory.bytes.len())?;
         let bytes = memory
             .bytes
@@ -1706,8 +1771,9 @@ impl Instance {
         let dest = pop_i32(stack)?;
         let memory = self
             .memories
-            .get_mut(to_index(index)?)
+            .get(to_index(index)?)
             .ok_or(Error::broken("memory"))?;
+        let mut memory = memory.borrow_mut();
         range_fits(dest, len, memory.bytes.len())?;
         let start = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
@@ -1732,16 +1798,16 @@ impl Instance {
         let dest_addr = pop_i32(stack)?;
         let dst_at = to_index(dst)?;
         let src_at = to_index(src)?;
-        if dst_at == src_at {
-            let memory = self
-                .memories
-                .get_mut(dst_at)
-                .ok_or(Error::broken("memory"))?;
+        let dst_shared = self.memories.get(dst_at).ok_or(Error::broken("memory"))?;
+        let src_shared = self.memories.get(src_at).ok_or(Error::broken("memory"))?;
+        if dst_shared.same(src_shared) {
+            let mut memory = dst_shared.borrow_mut();
             range_fits(dest_addr, len, memory.bytes.len())?;
             range_fits(src_addr, len, memory.bytes.len())?;
             return copy_within_memory(&mut memory.bytes, dest_addr, src_addr, len);
         }
-        let (dst_memory, src_memory) = two_memories_mut(&mut self.memories, dst_at, src_at)?;
+        let mut dst_memory = dst_shared.borrow_mut();
+        let src_memory = src_shared.borrow();
         range_fits(dest_addr, len, dst_memory.bytes.len())?;
         range_fits(src_addr, len, src_memory.bytes.len())?;
         copy_between_memories(
@@ -1763,12 +1829,8 @@ impl Instance {
         let dest = pop_i32(stack)?;
         let mem_at = to_index(mem)?;
         let data_at = to_index(data)?;
-        let mem_len = self
-            .memories
-            .get(mem_at)
-            .ok_or(Error::broken("memory"))?
-            .bytes
-            .len();
+        let shared = self.memories.get(mem_at).ok_or(Error::broken("memory"))?;
+        let mem_len = shared.borrow().bytes.len();
         let seg_len = self
             .module
             .data
@@ -1781,21 +1843,15 @@ impl Instance {
         let start = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
         let from = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
-        let Instance {
-            memories, module, ..
-        } = self;
-        let segment = module
+        let segment = self
+            .module
             .data
             .get(data_at)
             .ok_or(Error::broken("data"))?
             .bytes
             .as_slice();
-        let memory = memories
-            .get_mut(mem_at)
-            .ok_or(Error::broken("memory"))?
-            .bytes
-            .as_mut_slice();
-        copy_from_segment(memory, segment, start, from, count)
+        let mut memory = shared.borrow_mut();
+        copy_from_segment(memory.bytes.as_mut_slice(), segment, start, from, count)
     }
 
     /// Copy `n` slots from element segment `elem` at `src` into the table at
@@ -2937,7 +2993,7 @@ fn prefix_has_null<T>(values: &[Option<T>], minimum: usize) -> Result<bool, Erro
 fn init_data(
     module: &mut Module,
     globals: &[Value],
-    memories: &mut [LinearMemory],
+    memories: &mut [SharedMemory],
 ) -> Result<(), Error> {
     for index in 0..module.data.len() {
         let DataMode::Active {
@@ -2951,8 +3007,9 @@ fn init_data(
         let len =
             u32::try_from(module.data[index].bytes.len()).map_err(|_| Error::broken("data"))?;
         let memory = memories
-            .get_mut(to_index(memory_index)?)
+            .get(to_index(memory_index)?)
             .ok_or(Error::invalid("data memory"))?;
+        let mut memory = memory.borrow_mut();
         range_fits(offset, len, memory.bytes.len())?;
         let start = usize::try_from(offset).map_err(|_| Error::broken("memory"))?;
         let end = start
@@ -3114,6 +3171,7 @@ fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
     storage.resize(bytes, 0);
     Ok(LinearMemory {
         bytes: storage,
+        minimum: ty.minimum,
         pages: ty.minimum,
         maximum: ty.maximum,
     })
@@ -3212,6 +3270,18 @@ fn null_slots(kind: ElemKind, len: usize) -> Result<TableSlots, Error> {
     }
 }
 
+fn check_shared_memory(declared: MemType, shared: &SharedMemory) -> Result<(), Error> {
+    let memory = shared.borrow();
+    let actual = MemType {
+        minimum: memory.minimum,
+        maximum: memory.maximum,
+    };
+    if !declared.matches_import(actual) {
+        return Err(Error::link("memory import"));
+    }
+    Ok(())
+}
+
 fn import_memory(
     declared: MemType,
     bytes: Vec<u8>,
@@ -3233,6 +3303,7 @@ fn import_memory(
     }
     Ok(LinearMemory {
         bytes,
+        minimum: pages,
         pages,
         maximum,
     })
@@ -3624,29 +3695,6 @@ fn fill_range<T: Copy>(slots: &mut [T], dest: u32, len: u32, filler: T) -> Resul
     Ok(())
 }
 
-/// Borrow two distinct memories at once. Validation has already bounded both
-/// indices; a missing or equal index is an interpreter invariant failure.
-fn two_memories_mut(
-    memories: &mut [LinearMemory],
-    dst: usize,
-    src: usize,
-) -> Result<(&mut LinearMemory, &mut LinearMemory), Error> {
-    if dst == src || dst >= memories.len() || src >= memories.len() {
-        return Err(Error::broken("memory"));
-    }
-    if dst < src {
-        let (left, right) = memories.split_at_mut(src);
-        let dst_memory = left.get_mut(dst).ok_or(Error::broken("memory"))?;
-        let src_memory = right.first_mut().ok_or(Error::broken("memory"))?;
-        Ok((dst_memory, src_memory))
-    } else {
-        let (left, right) = memories.split_at_mut(dst);
-        let src_memory = left.get_mut(src).ok_or(Error::broken("memory"))?;
-        let dst_memory = right.first_mut().ok_or(Error::broken("memory"))?;
-        Ok((dst_memory, src_memory))
-    }
-}
-
 /// Copy `len` bytes between two distinct memories. The buffers cannot alias.
 fn copy_between_memories(
     dst_memory: &mut [u8],
@@ -3683,9 +3731,6 @@ fn copy_from_segment(
 }
 
 /// Move `len` bytes inside one memory, like `memmove`.
-///
-/// Copy forward when `dest <= src` and backward when `dest > src`. Callers
-/// reject an out-of-range access before this runs, so a trap writes nothing.
 fn copy_within_memory(bytes: &mut [u8], dest: u32, src: u32, len: u32) -> Result<(), Error> {
     let dest = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
     let src = usize::try_from(src).map_err(|_| Error::broken("memory"))?;

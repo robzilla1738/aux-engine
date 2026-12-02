@@ -248,6 +248,14 @@ pub(crate) const SYM_UNSCOPABLES: u32 = 2;
 pub(crate) const SYM_TO_PRIMITIVE: u32 = 3;
 pub(crate) const SYM_TO_STRING_TAG: u32 = 4;
 pub(crate) const SYM_SPECIES: u32 = 5;
+pub(crate) const SYM_HAS_INSTANCE: u32 = 6;
+pub(crate) const SYM_IS_CONCAT_SPREADABLE: u32 = 7;
+pub(crate) const SYM_MATCH: u32 = 8;
+pub(crate) const SYM_MATCH_ALL: u32 = 9;
+pub(crate) const SYM_REPLACE: u32 = 10;
+pub(crate) const SYM_SEARCH: u32 = 11;
+pub(crate) const SYM_SPLIT: u32 = 12;
+pub(crate) const SYM_ASYNC_ITERATOR: u32 = 13;
 
 struct Method {
     name: &'static str,
@@ -1036,6 +1044,26 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         false,
     )?;
+    for (name, symbol) in [
+        ("hasInstance", SYM_HAS_INSTANCE),
+        ("isConcatSpreadable", SYM_IS_CONCAT_SPREADABLE),
+        ("match", SYM_MATCH),
+        ("matchAll", SYM_MATCH_ALL),
+        ("replace", SYM_REPLACE),
+        ("search", SYM_SEARCH),
+        ("split", SYM_SPLIT),
+        ("asyncIterator", SYM_ASYNC_ITERATOR),
+    ] {
+        def_num(
+            scope,
+            symbol_ctor,
+            name,
+            value::symbol_bits(symbol),
+            false,
+            false,
+            false,
+        )?;
+    }
 
     let math = ordinary(scope)?;
     set_proto(scope, math, object_proto)?;

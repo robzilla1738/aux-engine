@@ -1331,6 +1331,8 @@ mod tests {
             "(1e21).toFixed(2) === '1e+21'",
             "typeof Symbol.species === 'symbol'",
             "Object.getOwnPropertyDescriptor(Symbol, 'species').writable === false",
+            "typeof Symbol.hasInstance === 'symbol' && typeof Symbol.asyncIterator === 'symbol'",
+            "typeof Symbol.match === 'symbol' && typeof Symbol.replace === 'symbol'",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

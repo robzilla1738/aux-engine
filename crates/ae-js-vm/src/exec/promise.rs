@@ -12,21 +12,24 @@
 //! key exactly as specified by ECMA-262 §7.3.22, including the `undefined`/`null`
 //! default-constructor fallback and the constructor check for every other value.
 
-use ae_gc::Gc;
 use ae_gc::cage::CompressedPtr;
+use ae_gc::{Gc, GcBarrierToken};
 
 use super::exec_run::{fail_gc, write_slot};
-use super::{CallMode, Fail, Interp, Microtask, PKey, Val, host};
+use super::{CallMode, Fail, Frame, Interp, Microtask, PKey, Pending, Phase, TryRec, Val, host};
 use crate::cell::{
-    JsCell, KIND_FUNCTION, KIND_PROMISE, KIND_PROMISE_CAPABILITY, KIND_PROMISE_COMBINATOR,
-    KIND_PROMISE_ELEMENT, KIND_PROMISE_RESOLVING, PromiseReaction, Slot,
+    Element, JsCell, KIND_ASYNC_CONTINUATION, KIND_ENV, KIND_FUNCTION, KIND_PROMISE,
+    KIND_PROMISE_CAPABILITY, KIND_PROMISE_COMBINATOR, KIND_PROMISE_ELEMENT, KIND_PROMISE_RESOLVING,
+    PromiseReaction, Slot,
 };
 use crate::native::{
-    N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT, N_PROMISE_CAPABILITY_EXECUTOR,
-    N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN, N_PROMISE_REASON_THROWER,
-    N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION, N_PROMISE_SETTLED_FULFILL_ELEMENT,
-    N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK, SYM_SPECIES,
+    N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT, N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT,
+    N_PROMISE_CAPABILITY_EXECUTOR, N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN,
+    N_PROMISE_REASON_THROWER, N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION,
+    N_PROMISE_SETTLED_FULFILL_ELEMENT, N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK,
+    SYM_SPECIES,
 };
+use crate::value;
 
 const PROMISE_PENDING: u32 = 0;
 const PROMISE_FULFILLED: u32 = 1;
@@ -59,6 +62,29 @@ struct ReactionSnap {
 struct ResolvingFunctions<'gc> {
     resolve: Val<'gc>,
     reject: Val<'gc>,
+}
+
+const CONT_MAGIC: f64 = 2.0;
+const CONT_STRICT: u32 = 1;
+const CONT_DERIVED: u32 = 2;
+const CONT_CONSTRUCTING: u32 = 4;
+const CONT_THIS_UNINIT: u32 = 8;
+const CONT_FIRST_ENV: u32 = 16;
+const CONT_SUSPENDED: u32 = 32;
+
+fn cont_put<'a>(cell: &mut JsCell, token: &GcBarrierToken<'a>, index: &mut u32, value: Val<'a>) {
+    let mut element = Element::default();
+    write_slot(token, &mut element.slot, value);
+    cell.elements.insert(*index, element);
+    *index = index.saturating_add(1);
+}
+
+fn cont_num<'gc>(value: usize) -> Val<'gc> {
+    Val::number(value as f64)
+}
+
+fn cont_u32<'gc>(value: u32) -> Val<'gc> {
+    Val::number(f64::from(value))
 }
 
 impl<'gc> Interp<'gc> {
@@ -1628,6 +1654,487 @@ impl<'gc> Interp<'gc> {
             Ok(())
         })();
         drop(close_result);
+    }
+
+    /// Allocate the intrinsic result promise of an async function activation.
+    /// Async function completion deliberately uses `%Promise%`, never a species
+    /// or a user-visible constructor lookup (ECMA-262 §27.7.5.1).
+    pub(crate) fn new_async_promise(&mut self) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let proto = self.promise_proto;
+        self.scope
+            .alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_PROMISE);
+                cell.proto = token.field(proto);
+                cell.primitive_id = PROMISE_PENDING;
+                cell
+            })
+            .map_err(fail_gc)
+    }
+
+    pub(crate) fn async_resolve_result(
+        &mut self,
+        promise: Gc<'gc, JsCell>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.resolve_promise(promise, value)
+    }
+
+    pub(crate) fn async_reject_result(
+        &mut self,
+        promise: Gc<'gc, JsCell>,
+        reason: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.reject_promise(promise, reason)
+    }
+
+    /// `Await` (ECMA-262 §25.7.5.1). The operand is first assimilated through
+    /// `PromiseResolve(%Promise%, value)`. The current bytecode frame is then
+    /// flattened into a GC cell, attached as the fulfillment and rejection
+    /// reactions, removed from the Rust control stack, and the async result
+    /// promise is delivered as the original call result.
+    pub(crate) fn op_await(&mut self, dst: u32, src: u32) -> Result<(), Fail<'gc>> {
+        let value = self.read_reg(src)?;
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let promise = self.promise_resolve_op(intrinsic, value)?;
+        let continuation = self.capture_async_frame(dst)?;
+        let fulfill = self.native_promise_function(N_ASYNC_RESUME_FULFILL, 1, continuation)?;
+        let reject = self.native_promise_function(N_ASYNC_RESUME_REJECT, 1, continuation)?;
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(promise, fulfill, reject, capability)?;
+        self.finish_async_suspend()
+    }
+
+    fn capture_async_frame(&mut self, resume_dst: u32) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let frame_index = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| host("await without a frame"))?;
+        let frame = &self.frames[frame_index];
+        let Some(result_promise) = frame.async_promise else {
+            return Err(host("'await' bytecode escaped an async frame"));
+        };
+        let env_base = frame.env_base;
+        let arg_base = frame.arg_base;
+        let mark_base = frame.mark_base;
+        if env_base > self.envs.len()
+            || arg_base > self.arg_stack.len()
+            || mark_base > self.marks.len()
+        {
+            return Err(host("async frame shared-stack base is out of range"));
+        }
+        let func = frame.func;
+        let pc = u32::try_from(frame.pc).map_err(|_| host("async frame pc exceeds u32"))?;
+        let flags = (if frame.strict { CONT_STRICT } else { 0 })
+            | (if frame.derived { CONT_DERIVED } else { 0 })
+            | (if frame.constructing {
+                CONT_CONSTRUCTING
+            } else {
+                0
+            })
+            | (if frame.this_uninit {
+                CONT_THIS_UNINIT
+            } else {
+                0
+            })
+            | (if frame.first_env_done {
+                CONT_FIRST_ENV
+            } else {
+                0
+            })
+            | CONT_SUSPENDED;
+        let this = Val {
+            bits: frame.this_bits,
+            cell: frame.this_cell,
+        };
+        let new_target = frame.new_target;
+        let callee = frame.callee;
+        let completion = frame.completion;
+        let captured_env = frame.captured_env.map_or_else(Val::undef, Val::from_cell);
+        let exception_present = self.exception.is_some();
+        let exception = self.exception.unwrap_or_else(Val::undef);
+        let envs: Vec<Gc<'gc, JsCell>> = self.envs[env_base..].to_vec();
+        let args: Vec<Val<'gc>> = frame.args.clone();
+        let arg_stack: Vec<Val<'gc>> = self.arg_stack[arg_base..].to_vec();
+        let marks: Vec<usize> = self.marks[mark_base..]
+            .iter()
+            .map(|mark| mark.saturating_sub(arg_base))
+            .collect();
+        let tries: Vec<(u32, u32, u32, usize, u32)> = frame
+            .tries
+            .iter()
+            .map(|rec| {
+                (
+                    rec.catch_pc,
+                    rec.finally_pc,
+                    rec.end_pc,
+                    rec.env_len.saturating_sub(env_base),
+                    match rec.phase {
+                        Phase::Trying => 0,
+                        Phase::InCatch => 1,
+                        Phase::InFinally => 2,
+                    },
+                )
+            })
+            .collect();
+        let (pending_tag, pending_a, pending_b) = match frame.pending {
+            Pending::None => (0, Val::undef(), Val::undef()),
+            Pending::Normal => (1, Val::undef(), Val::undef()),
+            Pending::Throw(value) | Pending::Return(value) => (
+                if matches!(frame.pending, Pending::Throw(_)) {
+                    2
+                } else {
+                    3
+                },
+                value,
+                Val::undef(),
+            ),
+            Pending::Unwind { depth, pc } => (4, cont_u32(depth), cont_u32(pc)),
+        };
+        let regs = frame.regs.clone();
+        let (var_env_tag, var_env_value) = match frame.var_env {
+            super::VariableEnv::Global => (0, Val::undef()),
+            super::VariableEnv::Declarative(env) => (1, Val::from_cell(env)),
+        };
+        let promise_value = Val::from_cell(result_promise);
+        self.scope
+            .alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_ASYNC_CONTINUATION);
+                let mut index = 0_u32;
+                cont_put(&mut cell, token, &mut index, Val::number(CONT_MAGIC));
+                cont_put(&mut cell, token, &mut index, cont_u32(func));
+                cont_put(&mut cell, token, &mut index, cont_u32(pc));
+                cont_put(&mut cell, token, &mut index, cont_u32(resume_dst));
+                cont_put(&mut cell, token, &mut index, cont_u32(flags));
+                cont_put(&mut cell, token, &mut index, this);
+                cont_put(&mut cell, token, &mut index, new_target);
+                cont_put(&mut cell, token, &mut index, callee);
+                cont_put(&mut cell, token, &mut index, completion);
+                cont_put(&mut cell, token, &mut index, promise_value);
+                cont_put(&mut cell, token, &mut index, captured_env);
+                cont_put(&mut cell, token, &mut index, Val::bool(exception_present));
+                cont_put(&mut cell, token, &mut index, exception);
+                cont_put(&mut cell, token, &mut index, cont_num(envs.len()));
+                for env in envs {
+                    cont_put(&mut cell, token, &mut index, Val::from_cell(env));
+                }
+                cont_put(&mut cell, token, &mut index, cont_num(args.len()));
+                for value in args {
+                    cont_put(&mut cell, token, &mut index, value);
+                }
+                cont_put(&mut cell, token, &mut index, cont_num(arg_stack.len()));
+                for value in arg_stack {
+                    cont_put(&mut cell, token, &mut index, value);
+                }
+                cont_put(&mut cell, token, &mut index, cont_num(marks.len()));
+                for mark in marks {
+                    cont_put(&mut cell, token, &mut index, cont_num(mark));
+                }
+                cont_put(&mut cell, token, &mut index, cont_num(tries.len()));
+                for (catch_pc, finally_pc, end_pc, env_len, phase) in tries {
+                    cont_put(&mut cell, token, &mut index, cont_u32(catch_pc));
+                    cont_put(&mut cell, token, &mut index, cont_u32(finally_pc));
+                    cont_put(&mut cell, token, &mut index, cont_u32(end_pc));
+                    cont_put(&mut cell, token, &mut index, cont_num(env_len));
+                    cont_put(&mut cell, token, &mut index, cont_u32(phase));
+                }
+                cont_put(&mut cell, token, &mut index, cont_u32(pending_tag));
+                cont_put(&mut cell, token, &mut index, pending_a);
+                cont_put(&mut cell, token, &mut index, pending_b);
+                cont_put(&mut cell, token, &mut index, cont_num(regs.len()));
+                for value in regs {
+                    cont_put(&mut cell, token, &mut index, value);
+                }
+                cont_put(&mut cell, token, &mut index, cont_u32(var_env_tag));
+                cont_put(&mut cell, token, &mut index, var_env_value);
+                cell.iter_done = false;
+                cell
+            })
+            .map_err(fail_gc)
+    }
+
+    fn finish_async_suspend(&mut self) -> Result<(), Fail<'gc>> {
+        let frame = self
+            .frames
+            .pop()
+            .ok_or_else(|| host("await without a frame"))?;
+        let Some(promise) = frame.async_promise else {
+            return Err(host("suspended frame is not async"));
+        };
+        self.envs.truncate(frame.entry_envs);
+        self.arg_stack.truncate(frame.arg_base);
+        self.marks.truncate(frame.mark_base);
+        if frame.async_suspended {
+            return Ok(());
+        }
+        self.store_result(frame.return_dst, Val::from_cell(promise))
+    }
+
+    fn continuation_values(
+        &self,
+        continuation: Gc<'gc, JsCell>,
+    ) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+        let parts: Vec<(u32, u64, u32)> = {
+            let cell = self.scope.get(continuation).map_err(fail_gc)?;
+            if cell.kind != KIND_ASYNC_CONTINUATION {
+                return Err(host("async reaction target is not a continuation"));
+            }
+            cell.elements
+                .iter()
+                .map(|(index, slot)| (*index, slot.slot.imm, slot.slot.edge.raw().raw()))
+                .collect()
+        };
+        let mut values = Vec::new();
+        for (expected, (index, imm, raw)) in parts.iter().enumerate() {
+            if usize::try_from(*index).ok() != Some(expected) {
+                return Err(host("async continuation slots are not dense"));
+            }
+            values.push(self.value_from_parts(*imm, *raw)?);
+        }
+        Ok(values)
+    }
+
+    /// Native resumption closure for one async continuation. Fulfillment writes
+    /// the value into the `await` destination; rejection rethrows the reason at
+    /// the suspension point so ordinary `catch` / `finally` bytecode handles it.
+    pub(crate) fn async_resume(
+        &mut self,
+        callee: Val<'gc>,
+        argument: Val<'gc>,
+        rejection: bool,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if construct {
+            return Err(self.type_error("An async continuation is not a constructor"));
+        }
+        let Some(function) = callee.cell else {
+            return Err(host("async continuation closure without a cell"));
+        };
+        let continuation = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("async continuation closure missing its state"))?;
+        if self.scope.get(continuation).map_err(fail_gc)?.kind != KIND_ASYNC_CONTINUATION {
+            return Err(host("async reaction target is not a continuation"));
+        }
+        if self.scope.get(continuation).map_err(fail_gc)?.iter_done {
+            return Ok(Val::undef());
+        }
+        self.scope
+            .mutate_cell(continuation, |cell, _| cell.iter_done = true)
+            .map_err(fail_gc)?;
+        let values = self.continuation_values(continuation)?;
+        let (depth, resume_dst) = self.restore_async_frame(&values)?;
+        if rejection {
+            self.exception = Some(argument);
+            self.raise()?;
+        } else {
+            self.write_reg(resume_dst, argument)?;
+        }
+        if self.frames.len() > depth {
+            self.run_until(depth)?;
+        }
+        Ok(Val::undef())
+    }
+
+    fn continuation_number(&self, value: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        self.as_number(value)
+            .ok_or_else(|| host("async continuation scalar is not a number"))
+    }
+
+    fn continuation_u32(&self, value: Val<'gc>) -> Result<u32, Fail<'gc>> {
+        let number = self.continuation_number(value)?;
+        if number < 0.0 || number > f64::from(u32::MAX) || number.fract() != 0.0 {
+            return Err(host("async continuation scalar is outside u32"));
+        }
+        Ok(number as u32)
+    }
+
+    fn continuation_usize(&self, value: Val<'gc>) -> Result<usize, Fail<'gc>> {
+        usize::try_from(self.continuation_u32(value)?)
+            .map_err(|_| host("async continuation scalar overflows usize"))
+    }
+
+    fn restore_async_frame(&mut self, values: &[Val<'gc>]) -> Result<(usize, u32), Fail<'gc>> {
+        let mut index = 0_usize;
+        let take = |values: &[Val<'gc>], index: &mut usize| -> Result<Val<'gc>, Fail<'gc>> {
+            let value = values
+                .get(*index)
+                .copied()
+                .ok_or_else(|| host("truncated async continuation"))?;
+            *index = index.saturating_add(1);
+            Ok(value)
+        };
+        if self.continuation_number(take(values, &mut index)?)? != CONT_MAGIC {
+            return Err(host("bad async continuation magic"));
+        }
+        let func = self.continuation_u32(take(values, &mut index)?)?;
+        let pc = self.continuation_usize(take(values, &mut index)?)?;
+        let resume_dst = self.continuation_u32(take(values, &mut index)?)?;
+        let flags = self.continuation_u32(take(values, &mut index)?)?;
+        let this = take(values, &mut index)?;
+        let new_target = take(values, &mut index)?;
+        let callee = take(values, &mut index)?;
+        let completion = take(values, &mut index)?;
+        let promise_value = take(values, &mut index)?;
+        let captured_env_value = take(values, &mut index)?;
+        let exception_present = take(values, &mut index)?.bits == crate::value::bool_bits(true);
+        let exception = take(values, &mut index)?;
+        let Some(result_promise) = promise_value.cell else {
+            return Err(host("async continuation missing its result promise"));
+        };
+        let captured_env = match captured_env_value.cell {
+            Some(env) if self.kind(env)? == KIND_ENV => Some(env),
+            _ => None,
+        };
+        let env_count = self.continuation_usize(take(values, &mut index)?)?;
+        let mut envs = Vec::with_capacity(env_count);
+        for _ in 0..env_count {
+            let value = take(values, &mut index)?;
+            let Some(env) = value.cell else {
+                return Err(host("async continuation environment is not a cell"));
+            };
+            envs.push(env);
+        }
+        let arg_count = self.continuation_usize(take(values, &mut index)?)?;
+        let mut args = Vec::with_capacity(arg_count);
+        for _ in 0..arg_count {
+            args.push(take(values, &mut index)?);
+        }
+        let stack_count = self.continuation_usize(take(values, &mut index)?)?;
+        let mut stack = Vec::with_capacity(stack_count);
+        for _ in 0..stack_count {
+            stack.push(take(values, &mut index)?);
+        }
+        let mark_count = self.continuation_usize(take(values, &mut index)?)?;
+        let mut marks = Vec::with_capacity(mark_count);
+        for _ in 0..mark_count {
+            marks.push(self.continuation_usize(take(values, &mut index)?)?);
+        }
+        let try_count = self.continuation_usize(take(values, &mut index)?)?;
+        let mut tries = Vec::with_capacity(try_count);
+        for _ in 0..try_count {
+            let catch_pc = self.continuation_u32(take(values, &mut index)?)?;
+            let finally_pc = self.continuation_u32(take(values, &mut index)?)?;
+            let end_pc = self.continuation_u32(take(values, &mut index)?)?;
+            let env_len = self.continuation_usize(take(values, &mut index)?)?;
+            let phase = match self.continuation_u32(take(values, &mut index)?)? {
+                0 => Phase::Trying,
+                1 => Phase::InCatch,
+                2 => Phase::InFinally,
+                _ => return Err(host("bad async continuation try phase")),
+            };
+            tries.push((catch_pc, finally_pc, end_pc, env_len, phase));
+        }
+        let pending_tag = self.continuation_u32(take(values, &mut index)?)?;
+        let pending_a = take(values, &mut index)?;
+        let pending_b = take(values, &mut index)?;
+        let pending = match pending_tag {
+            0 => Pending::None,
+            1 => Pending::Normal,
+            2 => Pending::Throw(pending_a),
+            3 => Pending::Return(pending_a),
+            4 => Pending::Unwind {
+                depth: self.continuation_u32(pending_a)?,
+                pc: self.continuation_u32(pending_b)?,
+            },
+            _ => return Err(host("bad async continuation pending tag")),
+        };
+        let reg_count = self.continuation_usize(take(values, &mut index)?)?;
+        let mut regs = Vec::with_capacity(reg_count);
+        for _ in 0..reg_count {
+            regs.push(take(values, &mut index)?);
+        }
+        let var_env_tag = self.continuation_u32(take(values, &mut index)?)?;
+        let var_env_value = take(values, &mut index)?;
+        let var_env = match var_env_tag {
+            0 => super::VariableEnv::Global,
+            1 => {
+                let Some(env) = var_env_value.cell else {
+                    return Err(host(
+                        "async continuation variable environment is not a cell",
+                    ));
+                };
+                if self.kind(env)? != KIND_ENV {
+                    return Err(host(
+                        "async continuation variable environment has the wrong kind",
+                    ));
+                }
+                super::VariableEnv::Declarative(env)
+            }
+            _ => return Err(host("bad async continuation variable environment tag")),
+        };
+        if index != values.len() {
+            return Err(host("trailing async continuation slots"));
+        }
+        let meta = self.meta(func)?;
+        if regs.len() != value::u32_as_usize(meta.registers) {
+            return Err(host("async continuation register count mismatch"));
+        }
+        let depth = self.frames.len();
+        let env_base = self.envs.len();
+        let arg_base = self.arg_stack.len();
+        let mark_base = self.marks.len();
+        self.envs.extend(envs);
+        self.arg_stack.extend(stack);
+        self.marks
+            .extend(marks.into_iter().map(|mark| mark.saturating_add(arg_base)));
+        self.frames.push(Frame {
+            func,
+            pc,
+            regs,
+            env_base,
+            entry_envs: env_base,
+            this_bits: this.bits,
+            this_cell: this.cell,
+            this_uninit: flags & CONT_THIS_UNINIT != 0,
+            new_target,
+            callee,
+            captured_env,
+            first_env_done: flags & CONT_FIRST_ENV != 0,
+            return_dst: super::NO_DST,
+            tries: tries
+                .into_iter()
+                .map(|(catch_pc, finally_pc, end_pc, env_len, phase)| TryRec {
+                    catch_pc,
+                    finally_pc,
+                    end_pc,
+                    env_len: env_len.saturating_add(env_base),
+                    phase,
+                })
+                .collect(),
+            pending,
+            completion,
+            strict: flags & CONT_STRICT != 0,
+            derived: flags & CONT_DERIVED != 0,
+            constructing: flags & CONT_CONSTRUCTING != 0,
+            args,
+            var_env,
+            eval_frame: false,
+            this_owner: None,
+            in_function: true,
+            super_property: callee
+                .cell
+                .map(|cell| {
+                    self.scope
+                        .read_field(cell, |object| &object.home)
+                        .map(|home| home.is_some())
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false),
+            super_call: false,
+            async_promise: Some(result_promise),
+            async_suspended: flags & CONT_SUSPENDED != 0,
+            arg_base,
+            mark_base,
+        });
+        self.exception = if exception_present {
+            Some(exception)
+        } else {
+            None
+        };
+        Ok((depth, resume_dst))
     }
 
     fn value_from_parts(&self, imm: u64, raw: u32) -> Result<Val<'gc>, Fail<'gc>> {

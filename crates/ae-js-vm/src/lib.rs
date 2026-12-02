@@ -1880,6 +1880,225 @@ mod tests {
     }
 
     #[test]
+    fn async_await_execution_order_and_completion() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var order = []; var seen; async function f(x) { order.push('start' + x); var y = await Promise.resolve(x + 1); order.push('resume' + y); return y + 1; } order.push('before'); var fp = f(1); order.push('after'); fp.then(function(v) { seen = v; order.push('then' + v); });",
+        )?;
+        assert_eq!(
+            eval(&mut realm, "order.join(',')")?,
+            "before,start1,after,resume2,then3"
+        );
+        assert_eq!(eval(&mut realm, "seen")?, "3");
+        assert_eq!(eval(&mut realm, "fp instanceof Promise")?, "true");
+        eval(
+            &mut realm,
+            "var AF = f.constructor; var AsyncFunctionPrototype = Object.getPrototypeOf(f);",
+        )?;
+        assert_eq!(eval(&mut realm, "typeof AsyncFunctionPrototype")?, "object");
+        assert_eq!(
+            eval(&mut realm, "Object.getPrototypeOf(AF) === Function")?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Object.getPrototypeOf(AF.prototype) === Function.prototype"
+            )?,
+            "true"
+        );
+        assert_eq!(eval(&mut realm, "f instanceof Function")?, "true");
+        assert_eq!(eval(&mut realm, "AF.name")?, "AsyncFunction");
+        assert_eq!(eval(&mut realm, "AF.length")?, "1");
+        assert_eq!(
+            eval(&mut realm, "AsyncFunctionPrototype[Symbol.toStringTag]")?,
+            "AsyncFunction"
+        );
+        assert_eq!(eval(&mut realm, "f.hasOwnProperty('prototype')")?, "false");
+        assert_eq!(
+            eval(&mut realm, "typeof globalThis.AsyncFunction")?,
+            "undefined"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn async_await_control_flow_rejection_and_arguments() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var log=[]; function push(x){ log.push(x); return x; } async function f(x) { try { var y = push('a' + (await Promise.resolve(1))); push('b' + y); if (x) { throw 'thrown'; } return await Promise.reject('reject' + y); } catch (e) { push('catch' + e); return 'caught'; } finally { push('finally'); } } f(0).then(function(v){push('value'+v)}, function(e){push('error'+e)});",
+        )?;
+        assert_eq!(
+            eval(&mut realm, "log.join('|')")?,
+            "a1|ba1|catchrejecta1|finally|valuecaught"
+        );
+        eval(&mut realm, "log=[]; 0")?;
+        eval(
+            &mut realm,
+            "async function argtest(x) { return (function(){})(), [await Promise.resolve(x), await Promise.resolve(x+1)].join('-'); } argtest(2).then(function(v){log.push(v)});",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join('|')")?, "2-3");
+        eval(
+            &mut realm,
+            "log=[]; async function sumlater() { return push('pre') + (await Promise.resolve(2)) + push('post'); } sumlater().then(function(v){log.push('sum'+v)});",
+        )?;
+        assert!(eval(&mut realm, "log.join('|')")?.contains("sum"));
+        Ok(())
+    }
+
+    #[test]
+    fn async_functions_no_await_throw_thenable_and_this() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var log=[]; async function plain(){ log.push('body'); return 7; } log.push('pre'); var pp=plain(); log.push('post'); pp.then(function(v){log.push('then'+v)});",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join(',')")?, "pre,body,post,then7");
+        eval(
+            &mut realm,
+            "log=[]; async function bad(){ throw 'boom'; } bad().then(0, function(e){log.push('err'+e)}); async function thenable(){ return { then: function(res){ res('adopted'); } }; } thenable().then(function(v){log.push('val'+v)});",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join(',')")?, "errboom,valadopted");
+        eval(
+            &mut realm,
+            "log=[]; var obj={x:4, async m(){ return this.x + await Promise.resolve(1); }}; obj.m().then(function(v){log.push(v)}); var outer={x:9, f: async () => this.x, t:this};",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join(',')")?, "5");
+        assert_throws(&mut realm, "new (async function(){})()", "TypeError")?;
+        Ok(())
+    }
+
+    #[test]
+    fn async_await_suspend_inside_calls_loops_and_finally() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var out=[]; function join3(a,b,c){ return a + ',' + b + ',' + c; } async function f(){ var r = join3('pre', await Promise.resolve('mid'), 'post'); out.push(r); for (var i = 0; i < 2; i++) { var x = await Promise.resolve(i); out.push('loop' + x + ':' + i); } try { return await Promise.resolve('body'); } finally { out.push('finally'); } } f().then(function(v){out.push('ret'+v)});",
+        )?;
+        assert_eq!(
+            eval(&mut realm, "out.join('|')")?,
+            "pre,mid,post|loop0:0|loop1:1|finally|retbody"
+        );
+        eval(
+            &mut realm,
+            "out=[]; async function g(){ try { await Promise.reject('no'); return 'unreached'; } finally { out.push('gfinally'); } } g().then(0, function(e){out.push('gerr'+e)});",
+        )?;
+        assert_eq!(eval(&mut realm, "out.join('|')")?, "gfinally|gerrno");
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_function_constructors_use_global_scope_and_correct_prototypes() -> Result<(), VmError>
+    {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §20.2.1.1 and §20.2.1.1.1. Dynamic functions are
+        // anonymous, inherit no caller locals, and `%Function%` instances are constructors.
+        assert_eq!(eval(&mut realm, "Function('return 40 + 2')()")?, "42");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var dynamicProbe = 8; function outer(){ var dynamicProbe = 1; return Function('return dynamicProbe')(); } outer()"
+            )?,
+            "8"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var df = Function('a', 'b', 'return a + b'); df.length + ':' + df.name + ':' + df(2, 3)"
+            )?,
+            "2:anonymous:5"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var DFInstance = new (Function('return function(){}'))(); var Made = Function('this.x = 4'); var obj = new Made(); obj.x"
+            )?,
+            "4"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var customProto = {mark: 9}; var nt = function(){}; nt.prototype = customProto; Object.getPrototypeOf(Reflect.construct(Function, ['return 1'], nt)) === customProto"
+            )?,
+            "true"
+        );
+        assert_throws(
+            &mut realm,
+            "Function('a){return 1}', 'return 2')",
+            "SyntaxError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "Function('a=0', '\"use strict\"; return 1')",
+            "SyntaxError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_async_function_constructor_and_eval_environment_after_await() -> Result<(), VmError>
+    {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var AsyncFunction = (async function(){}).constructor; var af = AsyncFunction('a', 'return await Promise.resolve(a + 1)'); var seen; af(2).then(function(v){ seen = v; });",
+        )?;
+        // Spec: ECMA-262 §25.7.1.1 and §20.2.1.1.1. `%AsyncFunction%` works both
+        // as a call and as a constructor, while created async instances do not.
+        assert_eq!(eval(&mut realm, "seen")?, "3");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "af.length + ':' + af.name + ':' + (af instanceof Promise)"
+            )?,
+            "1:anonymous:false"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var af2 = new AsyncFunction('a,b', 'return await Promise.resolve(a + b)'); af2.length"
+            )?,
+            "2"
+        );
+        assert_throws(&mut realm, "new af()", "TypeError")?;
+        eval(
+            &mut realm,
+            "var evalScopeResult; async function evalScope(){ await Promise.resolve(); eval('var dynamicEvalLocal = 6'); return typeof dynamicEvalLocal + ':' + String(globalThis.dynamicEvalLocal); } evalScope().then(function(v){ evalScopeResult = v; });",
+        )?;
+        assert_eq!(eval(&mut realm, "evalScopeResult")?, "number:undefined");
+        Ok(())
+    }
+
+    #[test]
+    fn async_continuation_survives_snapshot_and_gc_across_evals() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var resolveLater; var log=[]; async function f(){ var prefix='kept'; var x = await new Promise(function(resolve){ resolveLater = resolve; }); log.push(prefix + x); return x + 1; } var result = f(); result.then(function(v){ log.push('then' + v); });",
+        )?;
+        let saved = realm.snapshot()?;
+        eval(
+            &mut realm,
+            "for (var i = 0; i < 40; i++) { var garbage = { index: i, values: [i, i + 1] }; } garbage = null;",
+        )?;
+        realm.restore(&saved)?;
+        realm.collect_minor()?;
+        eval(&mut realm, "resolveLater(8);")?;
+        assert_eq!(eval(&mut realm, "log.join(',')")?, "kept8,then9");
+        realm.collect_major()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "result instanceof Promise && log.join(',') === 'kept8,then9'"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn promise_constructor_then_catch_and_fifo_microtasks() -> Result<(), VmError> {
         let mut realm = realm()?;
         // Spec: ECMA-262 §27.2.3.1, §27.2.5.1, §27.2.5.4, and §27.2.2.1.

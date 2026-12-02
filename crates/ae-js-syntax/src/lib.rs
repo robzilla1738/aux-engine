@@ -56,15 +56,16 @@
 //! (legacy octal, non-octal decimal integers, HTML-like comments, sloppy block functions).
 //!
 //! Untrusted source produces [`SyntaxError`]. The parser does not panic on script text.
-//! Modules, `async`/`await`, generators, private fields, decorators, and `using`
+//! Modules, async iteration/generators, private fields, decorators, and `using`
 //! are rejected with an explicit syntax error rather than parsed and dropped.
+//! Async functions, methods, arrows, and `await` are represented explicitly.
 
 mod ast;
 mod lex;
 mod parse;
 
 pub use ast::*;
-pub use parse::{SyntaxError, parse_script, parse_script_with_strict};
+pub use parse::{SyntaxError, parse_dynamic_function, parse_script, parse_script_with_strict};
 
 #[cfg(test)]
 mod tests {
@@ -131,12 +132,45 @@ mod tests {
     fn annex_b_comments_hashbang_and_rejected_syntax() -> Result<(), SyntaxError> {
         let commented = script("#!shebang\n<!-- html\nvar x = 1;\n-->\nx;")?;
         assert!(matches!(commented.body.first(), Some(Stmt::Var { .. })));
-        assert!(script("async function f() {}").is_err());
         assert!(script("function* g() {}").is_err());
         assert!(script("class C { #x = 1 }").is_err());
         assert!(script("import 'x';").is_err());
         let arrow = script("let f = (a, b) => a + b;")?;
         assert!(matches!(arrow.body.first(), Some(Stmt::Var { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn async_functions_methods_arrows_and_await() -> Result<(), SyntaxError> {
+        let decl = script("async function f(x) { return await x; }")?;
+        let Some(Stmt::Function { func, .. }) = decl.body.first() else {
+            return Err(SyntaxError {
+                message: "expected async declaration".to_owned(),
+                line: 1,
+                column: 1,
+            });
+        };
+        assert!(func.is_async);
+        assert!(matches!(
+            func.body.first(),
+            Some(Stmt::Return(Some(Expr::Await(_))))
+        ));
+        script("var f = async function() { await Promise.resolve(1); };")?;
+        script("var o = { async m() { await 1; }, async async() {} };")?;
+        script("class C { async m() { return await 1; } static async s() {} }")?;
+        script("var a = async x => await x;")?;
+        script("var b = async (x, y) => await x + y;")?;
+        assert!(
+            script("async function f() { function g() { var await = 1; return await; } }").is_ok()
+        );
+        assert!(script("class C { async constructor() {} }").is_err());
+        assert!(script("async function* g() {}").is_err());
+        assert!(script("async function await() {}").is_ok());
+        assert!(script("async function f() { function await() {} }").is_err());
+        assert!(script(r"void \u0061sync function f() {}").is_err());
+        assert!(script("async function f(await) {}").is_err());
+        assert!(script("async function f(x = await) {}").is_err());
+        assert!(script("var bad = async (await) => 1;").is_err());
         Ok(())
     }
 

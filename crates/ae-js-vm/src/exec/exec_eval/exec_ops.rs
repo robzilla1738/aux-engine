@@ -37,7 +37,7 @@ use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
     PropertyDesc, ReMatch, TryRec, Val, VariableEnv, host, link,
 };
-use ae_js_syntax::parse_script_with_strict;
+use ae_js_syntax::{parse_dynamic_function, parse_script_with_strict};
 
 /// `ToNumeric` result (ECMA-262 §7.1.3).
 enum Numeric {
@@ -2022,7 +2022,11 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn make_closure(&mut self, func: u32) -> Result<Val<'gc>, Fail<'gc>> {
         let meta = self.meta(func)?;
         let env = self.envs.last().copied();
-        let proto = self.function_proto;
+        let proto = if meta.is_async {
+            self.async_function_proto
+        } else {
+            self.function_proto
+        };
         let (this_bits, this_cell, this_uninit, target) = if meta.arrow {
             let caller_index = self
                 .frames
@@ -4104,6 +4108,88 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    /// `CreateDynamicFunction` for `%Function%` and `%AsyncFunction%`
+    /// (ECMA-262 §20.2.1.1.1). Formal parameters and body are parsed as
+    /// independent source texts, the resulting function closes over this realm's
+    /// global environment rather than the caller's local environment, and the
+    /// prototype is selected from the effective `new.target` before user-controlled
+    /// `ToString` conversion runs.
+    pub(crate) fn create_dynamic_function(
+        &mut self,
+        args: &[Val<'gc>],
+        is_async: bool,
+        callee: Val<'gc>,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let effective_target = if construct && self.is_object(new_target)? {
+            new_target
+        } else {
+            callee
+        };
+        let custom_proto = if self.is_object(effective_target)? {
+            let proto = self.get_str(effective_target, "prototype")?;
+            if self.is_object(proto)? {
+                Some(proto)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut texts = Vec::with_capacity(args.len());
+        for value in args {
+            texts.push(self.to_string(*value)?);
+        }
+        let body_source = texts.pop().unwrap_or_default();
+        let parameters = texts.join(",");
+        let mut func = parse_dynamic_function(&parameters, &body_source, is_async)
+            .map_err(|err| self.syntax_error(&err.to_string()))?;
+        func.name = Some("anonymous".to_owned());
+        let script = ae_js_syntax::Script {
+            body: vec![ae_js_syntax::Stmt::Expr(ae_js_syntax::Expr::Function(func))],
+            strict: false,
+        };
+        let compiled = compile_script_with_super(&script, false, false)
+            .map_err(|err| self.syntax_error(&err.to_string()))?;
+        let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
+
+        // The synthetic script exists only to instantiate the already-parsed
+        // function expression. Running it with the realm global environment at
+        // the top of the environment stack gives the function the spec-required
+        // global closure rather than capturing the constructor caller's locals.
+        let depth = self.frames.len();
+        self.push_frame(
+            main,
+            self.global_val(),
+            false,
+            Val::undef(),
+            Vec::new(),
+            None,
+            false,
+            NO_DST,
+            Val::undef(),
+        )?;
+        self.envs.push(self.lexical);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.first_env_done = true;
+            frame.var_env = VariableEnv::Global;
+            frame.in_function = false;
+        }
+        self.run_until(depth)?;
+        let function = self.returned.take().unwrap_or_else(Val::undef);
+        if !self.is_object(function)? {
+            return Err(host(
+                "dynamic function compilation did not produce an object",
+            ));
+        }
+        if let Some(proto) = custom_proto {
+            self.set_prototype(function, proto, true)?;
+        }
+        Ok(function)
+    }
+
     /// `PerformEval` (ECMA-262 §19.2.1.1).
     ///
     /// Implemented semantics: non-string input is returned unchanged; indirect eval
@@ -4673,6 +4759,13 @@ impl<'gc> Interp<'gc> {
             .unwrap_or(false);
         let super_call = meta.derived;
         let in_function = !meta.script;
+        let arg_base = self.arg_stack.len();
+        let mark_base = self.marks.len();
+        let async_promise = if meta.is_async {
+            Some(self.new_async_promise()?)
+        } else {
+            None
+        };
         self.frames.push(Frame {
             func,
             pc: 0,
@@ -4700,6 +4793,10 @@ impl<'gc> Interp<'gc> {
             in_function,
             super_property,
             super_call,
+            async_promise,
+            async_suspended: false,
+            arg_base,
+            mark_base,
         });
         Ok(())
     }
@@ -4782,7 +4879,7 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    fn store_result(&mut self, dst: u32, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+    pub(crate) fn store_result(&mut self, dst: u32, value: Val<'gc>) -> Result<(), Fail<'gc>> {
         if dst == NO_DST || self.frames.is_empty() {
             self.returned = Some(value);
             return Ok(());
@@ -4791,7 +4888,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn finish_return(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let (constructing, derived, this_uninit, this, entry, dst) = {
+        let (constructing, derived, this_uninit, this, entry, dst, async_promise, async_suspended) = {
             let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
             (
                 frame.constructing,
@@ -4803,6 +4900,8 @@ impl<'gc> Interp<'gc> {
                 },
                 frame.entry_envs,
                 frame.return_dst,
+                frame.async_promise,
+                frame.async_suspended,
             )
         };
         let result = if constructing {
@@ -4818,6 +4917,18 @@ impl<'gc> Interp<'gc> {
         } else {
             value
         };
+        if let Some(promise) = async_promise {
+            // `AsyncFunctionComplete` resolves the already-returned result
+            // promise; resolution assimilates thenables through the ordinary
+            // promise resolving procedure (ECMA-262 §27.7.5.2).
+            self.async_resolve_result(promise, result)?;
+            self.envs.truncate(entry);
+            self.frames.pop();
+            if !async_suspended {
+                self.store_result(dst, Val::from_cell(promise))?;
+            }
+            return Ok(());
+        }
         self.envs.truncate(entry);
         self.frames.pop();
         self.store_result(dst, result)
@@ -5509,7 +5620,7 @@ fn ast_new_target_expr(expr: &ae_js_syntax::Expr) -> bool {
             }
             ObjProp::Spread(expr) => ast_new_target_expr(expr),
         }),
-        Expr::Paren(inner) | Expr::Spread(inner) => ast_new_target_expr(inner),
+        Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => ast_new_target_expr(inner),
         Expr::Arrow(func) => {
             ast_new_target_stmts(&func.body)
                 || func.expression.as_deref().is_some_and(ast_new_target_expr)

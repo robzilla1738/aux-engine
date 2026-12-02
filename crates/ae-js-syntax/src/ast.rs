@@ -104,6 +104,8 @@ pub struct Func {
     pub expression: Option<Box<Expr>>,
     /// `true` for `=>` functions.
     pub arrow: bool,
+    /// `true` for an `async` function, method, or arrow.
+    pub is_async: bool,
     /// Inherited strictness or a `"use strict"` prologue.
     pub strict: bool,
 }
@@ -527,6 +529,8 @@ pub enum Expr {
     Class(Class),
     /// Arrow function.
     Arrow(Func),
+    /// `await` in an async function body (ECMA-262 §14.8 / §25.7).
+    Await(Box<Expr>),
     /// Unary operation. `typeof_ident` is the unparenthesized `typeof` Identifier production.
     Unary {
         /// Operator.

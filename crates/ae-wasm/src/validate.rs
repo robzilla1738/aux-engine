@@ -84,6 +84,10 @@ enum Stk {
     Val(ValType),
     /// Unknown type produced by the bottom of an unreachable polymorphic stack.
     Unknown,
+    /// A reference of unknown heap: `ref.as_non_null` and `br_on_null` produce
+    /// a reference even when the operand was polymorphic, so the value can
+    /// never satisfy a numeric operand later.
+    UnknownRef,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,6 +334,10 @@ fn stk_of(types: &[DefType], ty: ValType) -> Result<Stk, Error> {
 fn accepts(types: &[DefType], actual: Stk, expected: Stk) -> bool {
     match (actual, expected) {
         (Stk::Unknown, _) | (_, Stk::Unknown) => true,
+        (Stk::UnknownRef, Stk::Val(ValType::Ref(_))) => true,
+        (Stk::UnknownRef, Stk::UnknownRef) => true,
+        (Stk::UnknownRef, _) => false,
+        (Stk::Val(_), Stk::UnknownRef) => true,
         (Stk::Val(actual), Stk::Val(expected)) => val_subtype(types, actual, expected),
     }
 }
@@ -1193,7 +1201,8 @@ impl Checker<'_> {
         self.pop_expect(ValType::I32)?;
         let left = self.pop_stk()?;
         let right = self.pop_stk()?;
-        if matches!(left, Stk::Val(ValType::Ref(_))) || matches!(right, Stk::Val(ValType::Ref(_))) {
+        let is_ref = |stk: Stk| matches!(stk, Stk::Val(ValType::Ref(_)) | Stk::UnknownRef);
+        if is_ref(left) || is_ref(right) {
             return Err(Error::invalid("type mismatch"));
         }
         let result = match (left, right) {
@@ -1204,6 +1213,7 @@ impl Checker<'_> {
         match result {
             Stk::Val(ty) => self.push_val(ty)?,
             Stk::Unknown => self.stack.push(Stk::Unknown),
+            Stk::UnknownRef => return Err(Error::invalid("type mismatch")),
         }
         self.ops.push(Op::Select);
         Ok(())
@@ -2445,10 +2455,11 @@ impl Checker<'_> {
         }
     }
 
-    /// Push the non-null form of `actual`. Unknown stays unknown.
+    /// Push the non-null form of `actual`. A polymorphic operand is still
+    /// known to be a reference afterward.
     fn push_nonnull(&mut self, actual: Stk) -> Result<(), Error> {
         match actual {
-            Stk::Unknown => self.stack.push(Stk::Unknown),
+            Stk::Unknown | Stk::UnknownRef => self.stack.push(Stk::UnknownRef),
             Stk::Val(ty) => {
                 let ty = Self::nonnull(ty)?;
                 self.push_val(ty)?;

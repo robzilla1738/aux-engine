@@ -3292,7 +3292,7 @@ fn typed_select_chooses_a_funcref() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&many),
         Err(Error::Invalid {
-            detail: "select type"
+            detail: "invalid result arity"
         })
     ));
     Ok(())

@@ -1423,15 +1423,13 @@ impl Compiler {
                 _ => break,
             }
         }
-        for node in &rest[at..] {
-            if let Sexp::List(part) = node
-                && matches!(
-                    head(part),
-                    Some("type") | Some("param") | Some("result") | Some("local")
-                )
-            {
-                return Err(WatError::malformed("unexpected token"));
-            }
+        if let Some(Sexp::List(part)) = rest.get(at)
+            && matches!(
+                head(part),
+                Some("type") | Some("param") | Some("result") | Some("local")
+            )
+        {
+            return Err(WatError::malformed("unexpected token"));
         }
         if seed.imported && at != rest.len() {
             return Err(WatError::malformed("unexpected token"));
@@ -2791,6 +2789,19 @@ impl InstrCompiler<'_, '_> {
             Some(Sexp::Atom(name)) if name == "else" || name == "end" => {
                 Err(WatError::malformed("unexpected token"))
             }
+            Some(Sexp::Atom(name)) if name.as_str() == "select" => {
+                let opname = name.clone();
+                let mut end = *at + 1;
+                while let Some(Sexp::List(part)) = seq.get(end) {
+                    if head(part) != Some("result") {
+                        break;
+                    }
+                    end += 1;
+                }
+                self.encode_plain(&opname, &seq[*at + 1..end], false)?;
+                *at = end;
+                Ok(())
+            }
             Some(Sexp::Atom(name))
                 if matches!(name.as_str(), "call_indirect" | "return_call_indirect") =>
             {
@@ -2937,7 +2948,9 @@ impl InstrCompiler<'_, '_> {
                 self.out.push(0x0B);
                 let _ = self.labels.pop();
             }
-            "then" | "else" | "end" => return Err(WatError::malformed("unexpected token")),
+            "then" | "else" | "end" | "type" | "param" | "result" | "local" => {
+                return Err(WatError::malformed("unexpected token"));
+            }
             _ => {
                 // Folded plain instruction: operands are nested suffixes and precede the opcode.
                 let mut immediates = Vec::new();
@@ -3126,12 +3139,14 @@ impl InstrCompiler<'_, '_> {
                         }
                     }
                 }
-                if types.len() != 1 {
-                    return Err(WatError::malformed("unexpected token"));
-                }
                 self.out.push(0x1C);
-                uleb(self.out, 1);
-                types[0].encode(self.out);
+                uleb(
+                    self.out,
+                    u32::try_from(types.len()).map_err(|_| WatError::invalid("too many types"))?,
+                );
+                for vt in types {
+                    vt.encode(self.out);
+                }
                 return Ok(());
             }
             "memory.size" => {
@@ -3689,12 +3704,17 @@ impl InstrCompiler<'_, '_> {
         let mut table_index = 0u32;
         let mut params = Vec::new();
         let mut results = Vec::new();
+        let mut seen_table = false;
+        let mut seen_type = false;
+        let mut seen_param = false;
+        let mut seen_result = false;
         for arg in args {
             match arg {
                 Sexp::List(part) if head(part) == Some("type") => {
-                    if part.len() != 2 {
+                    if part.len() != 2 || seen_type || seen_param || seen_result {
                         return Err(WatError::malformed("unexpected token"));
                     }
+                    seen_type = true;
                     let mut at = 1;
                     explicit_type = Some(parse_type_use_index(
                         part,
@@ -3703,14 +3723,27 @@ impl InstrCompiler<'_, '_> {
                     )?);
                 }
                 Sexp::List(part) if head(part) == Some("param") => {
+                    if seen_result
+                        || part[1..]
+                            .iter()
+                            .any(|node| matches!(node, Sexp::Atom(atom) if atom.starts_with('$')))
+                    {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    seen_param = true;
                     append_params(part, &self.module.type_names, &mut params, None)?;
                 }
                 Sexp::List(part) if head(part) == Some("result") => {
+                    seen_result = true;
                     for value in &part[1..] {
                         results.push(parse_valtype_node(value, &self.module.type_names)?);
                     }
                 }
                 Sexp::Atom(_) => {
+                    if seen_table || seen_type || seen_param || seen_result {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    seen_table = true;
                     table_index = Idx::parse(arg)?.resolve(&self.module.table_names, "table")?;
                 }
                 _ => return Err(WatError::malformed("unexpected token")),

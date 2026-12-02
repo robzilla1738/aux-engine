@@ -1210,7 +1210,7 @@ impl Checker<'_> {
     fn select_typed(&mut self, reader: &mut Reader<'_>) -> Result<(), Error> {
         let count = reader.vec_len()?;
         if count != 1 {
-            return Err(Error::invalid("select type"));
+            return Err(Error::invalid("invalid result arity"));
         }
         let ty = parse_valtype(reader)?;
         stk_of(self.types, ty)?;

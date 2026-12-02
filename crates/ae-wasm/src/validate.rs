@@ -784,8 +784,11 @@ impl Checker<'_> {
         let Some(ctrl) = self.ctrls.last() else {
             return Err(Error::broken("control"));
         };
+        // The reference decoder terminates every instruction block at an
+        // `else` byte and then requires `end`; only an if without an else arm
+        // may consume it. Everywhere else the byte is a malformed end marker.
         if ctrl.kind != Kind::If || ctrl.else_at.is_some() {
-            return Err(Error::invalid("else"));
+            return Err(Error::malformed(0, "END opcode expected"));
         }
         let results = ctrl.results.clone();
         let params = ctrl.params.clone();

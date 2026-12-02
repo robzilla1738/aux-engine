@@ -31,7 +31,7 @@
 )]
 
 use super::{Sexp, WastModule, WastModuleBody, lex_wast, parse_float_bits, parse_sexpressions};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Diagnostic category produced while compiling text to binary.
@@ -211,8 +211,29 @@ fn parse_u64_text(text: &str) -> Result<u64, WatError> {
     }
 }
 
+/// Unsigned 32-bit text numeral. Values outside the range are not grammar
+/// errors upstream: the conversion itself fails with a range diagnostic.
 fn parse_u32_text(text: &str) -> Result<u32, WatError> {
-    u32::try_from(parse_u64_text(text)?).map_err(|_| malformed_integer())
+    let clean: String = text.chars().filter(|ch| *ch != '_').collect();
+    let (digits, radix) = match clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        Some(hex) => (hex, 16),
+        None => (clean.as_str(), 10),
+    };
+    if digits.is_empty() || !digits.chars().all(|ch| ch.is_digit(radix)) {
+        return Err(malformed_integer());
+    }
+    let mut value: u64 = 0;
+    for ch in digits.chars() {
+        let digit = u64::from(ch.to_digit(radix).ok_or_else(malformed_integer)?);
+        value = value
+            .checked_mul(u64::from(radix))
+            .and_then(|acc| acc.checked_add(digit))
+            .unwrap_or(u64::MAX);
+    }
+    u32::try_from(value).map_err(|_| WatError::malformed("i32 constant out of range"))
 }
 
 fn read_id(items: &[Sexp], at: &mut usize) -> Result<Option<String>, WatError> {
@@ -907,6 +928,7 @@ struct Compiler {
     exports: Vec<(Vec<u8>, EntKind, Idx)>,
     start: Option<Idx>,
     datacount: Option<u32>,
+    uses_data_ops: Cell<bool>,
     imports: Vec<ImportEntry>,
     inline_datas: Vec<(u32, Vec<u8>)>,
     inline_elems: Vec<(u32, Vec<Sexp>)>,
@@ -1186,6 +1208,7 @@ impl Compiler {
             exports,
             start,
             datacount,
+            uses_data_ops: Cell::new(false),
             imports: Vec::new(),
             inline_datas: Vec::new(),
             inline_elems: Vec::new(),
@@ -2093,7 +2116,15 @@ impl Compiler {
     }
 
     fn encode_datacount(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
-        if let Some(count) = self.datacount {
+        // Spec: WebAssembly 3.0 §5.5.15. The section is optional unless code
+        // references data segments; the text format emits it whenever
+        // `memory.init` or `data.drop` is present, like the reference encoder.
+        let count = self.datacount.or(if self.uses_data_ops.get() {
+            u32::try_from(self.datas.len() + self.inline_datas.len()).ok()
+        } else {
+            None
+        });
+        if let Some(count) = count {
             let mut payload = Vec::new();
             uleb(&mut payload, count);
             section(out, 12, &payload);
@@ -3329,6 +3360,7 @@ impl InstrCompiler<'_, '_> {
                 Ok(())
             }
             "memory.init" => {
+                self.module.uses_data_ops.set(true);
                 self.out.push(0xFC);
                 uleb(self.out, 8);
                 uleb(
@@ -3339,6 +3371,7 @@ impl InstrCompiler<'_, '_> {
                 Ok(())
             }
             "data.drop" => {
+                self.module.uses_data_ops.set(true);
                 self.out.push(0xFC);
                 uleb(self.out, 9);
                 uleb(

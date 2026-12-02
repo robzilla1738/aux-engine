@@ -81,6 +81,8 @@ pub struct Module {
     pub(crate) data: Vec<DataSegment>,
     /// Segment count from section 12, or absent when that section is omitted.
     pub(crate) data_count: Option<u32>,
+    /// Code entries decoded beyond the declared function count.
+    pub(crate) extra_bodies: usize,
     /// Tag section type indices. Each function type has no results.
     pub(crate) tags: Vec<u32>,
     pub(crate) exports: Vec<Export>,
@@ -859,6 +861,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
         elements: Vec::new(),
         data: Vec::new(),
         data_count: None,
+        extra_bodies: 0,
         tags: Vec::new(),
         exports: Vec::new(),
         imports: Vec::new(),
@@ -919,10 +922,11 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
         }
     }
 
-    if module
-        .funcs
-        .iter()
-        .any(|func| matches!(func.kind, FuncKind::Pending))
+    if module.extra_bodies != 0
+        || module
+            .funcs
+            .iter()
+            .any(|func| matches!(func.kind, FuncKind::Pending))
     {
         return Err(Error::malformed(0, "function body count"));
     }
@@ -1940,7 +1944,10 @@ fn parse_elem_reftype(
     reader: &mut Reader<'_>,
     types: &[DefType],
 ) -> Result<(ElemKind, bool, HeapType), Error> {
-    match reader.u8()? {
+    // The tag is a width-7 signed type form. Bytes outside the reference-type
+    // grammar are malformed; valid reference types this slice cannot execute
+    // stay unsupported.
+    match type_tag(reader)? {
         0x70 => Ok((
             ElemKind::Func,
             false,
@@ -1953,7 +1960,8 @@ fn parse_elem_reftype(
         )),
         0x63 => parse_elem_heap(reader, false, types),
         0x64 => parse_elem_heap(reader, true, types),
-        _ => Err(Error::unsupported("element type")),
+        0x69..=0x74 => Err(Error::unsupported("element type")),
+        _ => Err(Error::malformed(reader.abs(), "malformed reference type")),
     }
 }
 
@@ -2438,16 +2446,15 @@ fn parse_exports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
 }
 
 fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
+    // The body count is not compared here: the reference decoder checks it
+    // only after the whole module is consumed, so a trailing duplicate or
+    // missing section reports trailing content rather than the mismatch.
     let bodies = reader.vec_len()?;
     let imports = module
         .funcs
         .iter()
         .filter(|func| matches!(func.kind, FuncKind::Import))
         .count();
-    let pending = module.funcs.len() - imports;
-    if bodies != pending {
-        return Err(Error::malformed(0, "function body count"));
-    }
     for slot in 0..bodies {
         // Each code entry is sized like a section: the declared length is
         // checked against the remaining stream, decoding runs unbounded, and
@@ -2458,11 +2465,14 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
             .checked_add(size)
             .ok_or(Error::malformed(start, "function body"))?;
         let index = imports + slot;
-        let type_index = module
-            .funcs
-            .get(index)
-            .ok_or(Error::invalid("function body count"))?
-            .type_index;
+        let Some(func) = module.funcs.get(index) else {
+            // More bodies than functions. The entries are skipped as blobs;
+            // the count comparison after decoding rejects the module.
+            module.extra_bodies += 1;
+            reader.take(end - reader.abs())?;
+            continue;
+        };
+        let type_index = func.type_index;
         let body = compile(
             &module.types,
             &module.funcs,

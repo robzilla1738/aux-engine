@@ -1152,20 +1152,15 @@ fn parse_string_escape(
                 return Err(WastError::lexical(*line, *col, "malformed \\u{} escape"));
             }
             advance_position(bytes[*pos], pos, line, col);
-            let cleaned = clean_numeric_literal(&raw).map_err(|_| {
-                WastError::lexical(*line, *col, "bad underscore placement in \\u{} escape")
-            })?;
+            let cleaned = clean_numeric_literal(&raw)
+                .map_err(|_| WastError::lexical(*line, *col, "illegal escape"))?;
             if !cleaned.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err(WastError::lexical(*line, *col, "invalid \\u{} hex digit"));
             }
             let value = u32::from_str_radix(&cleaned, 16)
                 .map_err(|_| WastError::lexical(*line, *col, "\\u{} escape overflow"))?;
             let Some(ch) = char::from_u32(value) else {
-                return Err(WastError::lexical(
-                    *line,
-                    *col,
-                    "\\u{} escape is not a scalar",
-                ));
+                return Err(WastError::lexical(*line, *col, "malformed UTF-8 codepoint"));
             };
             let mut buf = [0u8; 4];
             out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());

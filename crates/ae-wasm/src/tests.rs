@@ -819,7 +819,7 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&kind),
         Err(Error::Malformed {
-            detail: "element kind",
+            detail: std::borrow::Cow::Borrowed("element kind"),
             ..
         })
     ));
@@ -975,7 +975,7 @@ fn active_element_prefix_02_initializes_table_0() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&kind),
         Err(Error::Malformed {
-            detail: "element kind",
+            detail: std::borrow::Cow::Borrowed("element kind"),
             ..
         })
     ));
@@ -1021,7 +1021,7 @@ fn declarative_element_prefix_03_is_not_copied() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&kind),
         Err(Error::Malformed {
-            detail: "element kind",
+            detail: std::borrow::Cow::Borrowed("element kind"),
             ..
         })
     ));
@@ -1216,9 +1216,7 @@ fn passive_element_prefix_05_copies_ref_func() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&elemkind),
-        Err(Error::Unsupported {
-            detail: "element type"
-        })
+        Err(Error::Malformed { .. })
     ));
 
     let null_ref = module_bytes(&[
@@ -1391,9 +1389,7 @@ fn declarative_element_prefix_07_is_not_copied() -> Result<(), Error> {
     let elemkind = module_bytes(&[section(9, &[1, 0x07, 0x00])?]);
     assert!(matches!(
         Module::parse(&elemkind),
-        Err(Error::Unsupported {
-            detail: "element type"
-        })
+        Err(Error::Malformed { .. })
     ));
 
     let null_ref = module_bytes(&[
@@ -2778,7 +2774,7 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     assert!(matches!(
         Module::parse(&limits),
         Err(Error::Malformed {
-            detail: "malformed limits flags",
+            detail: std::borrow::Cow::Borrowed("malformed limits flags"),
             ..
         })
     ));
@@ -4561,6 +4557,7 @@ fn active_data_prefix_02_initializes_the_selected_memory() -> Result<(), Error> 
         func_section(&[0, 0])?,
         section(5, &[1, 0x00, 1])?,
         exports(&[("init_n1", 0, 0), ("init_n0", 0, 1), ("mem", 2, 0)])?,
+        section(12, &[1])?,
         code(&[init_n1, init_n0])?,
         section(11, &[1, 0x02, 0x00, 0x41, 0x01, 0x0b, 1, 0x11])?,
     ]);
@@ -4686,7 +4683,7 @@ fn start_function_runs_after_initialization() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&trailing),
         Err(Error::Malformed {
-            detail: "section size mismatch",
+            detail: std::borrow::Cow::Borrowed("section size mismatch"),
             ..
         })
     ));
@@ -4717,7 +4714,7 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&count_zero),
         Err(Error::Malformed {
-            detail: "data count",
+            detail: std::borrow::Cow::Borrowed("data count"),
             ..
         })
     ));
@@ -4726,7 +4723,7 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&no_data),
         Err(Error::Malformed {
-            detail: "data count",
+            detail: std::borrow::Cow::Borrowed("data count"),
             ..
         })
     ));
@@ -4739,7 +4736,7 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&count_two),
         Err(Error::Malformed {
-            detail: "data count",
+            detail: std::borrow::Cow::Borrowed("data count"),
             ..
         })
     ));
@@ -4747,7 +4744,7 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
     let omitted = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, segment)?]);
     assert!(Module::parse(&omitted).is_ok());
 
-    // No section 12. memory.init still copies the passive byte.
+    // `memory.init` requires the data count section; one segment is declared.
     let init: &[u8] = &[
         0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x08, 0x00, 0x00, 0x0B,
     ];
@@ -4756,6 +4753,7 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
         func_section(&[0])?,
         section(5, &[1, 0x00, 1])?,
         exports(&[("init", 0, 0), ("mem", 2, 0)])?,
+        section(12, &[1])?,
         code(&[init])?,
         section(11, &[1, 0x01, 1, 0x11])?,
     ]);
@@ -4767,7 +4765,7 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&module_bytes(&[section(12, &[0, 0])?])),
         Err(Error::Malformed {
-            detail: "section size mismatch",
+            detail: std::borrow::Cow::Borrowed("section size mismatch"),
             ..
         })
     ));
@@ -4809,6 +4807,7 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
             ("zero_past_src", 0, 5),
             ("mem", 2, 0),
         ])?,
+        section(12, &[1])?,
         code(&[
             init,
             zero_end.as_slice(),
@@ -4873,6 +4872,7 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
         func_section(&[0, 0])?,
         section(5, &[1, 0x00, 1])?,
         exports(&[("run", 0, 0), ("zero", 0, 1), ("mem", 2, 0)])?,
+        section(12, &[1])?,
         code(&[active_init, active_zero])?,
         section(11, &[1, 0x00, 0x41, 0x01, 0x0b, 3, 0x11, 0x22, 0x33])?,
     ]);
@@ -4913,6 +4913,7 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
         func_section(&[0])?,
         section(5, &[1, 0x00, 1])?,
         exports(&[("run", 0, 0)])?,
+        section(12, &[1])?,
         code(&[&[
             0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x08, 0x01, 0x00, 0x0B,
         ]])?,
@@ -4929,6 +4930,7 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
         func_section(&[0])?,
         section(5, &[1, 0x00, 1])?,
         exports(&[("run", 0, 0)])?,
+        section(12, &[0])?,
         code(&[&[
             0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x08, 0x00, 0x00, 0x0B,
         ]])?,
@@ -4944,6 +4946,7 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
         func_section(&[0])?,
         section(5, &[1, 0x00, 1])?,
         exports(&[("run", 0, 0)])?,
+        section(12, &[1])?,
         code(&[&[
             0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x08, 0x00, 0x01, 0x0B,
         ]])?,
@@ -4960,6 +4963,7 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
         func_section(&[0])?,
         section(5, &[1, 0x00, 1])?,
         exports(&[("run", 0, 0)])?,
+        section(12, &[1])?,
         code(&[&[0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x08, 0x00, 0x00, 0x0B]])?,
         section(11, &[1, 0x01, 0])?,
     ]);
@@ -4995,6 +4999,7 @@ fn data_drop_empties_the_segment() -> Result<(), Error> {
             ("init_n0", 0, 3),
             ("mem", 2, 0),
         ])?,
+        section(12, &[1])?,
         code(&[init, drop_seg, init_n1, init_n0])?,
         section(11, &[1, 0x01, 3, 0x11, 0x22, 0x33])?,
     ]);
@@ -5046,6 +5051,7 @@ fn data_drop_empties_the_segment() -> Result<(), Error> {
             ("init0", 0, 2),
             ("mem", 2, 0),
         ])?,
+        section(12, &[2])?,
         code(&[drop0, init1, init0])?,
         section(
             11,
@@ -5065,6 +5071,7 @@ fn data_drop_empties_the_segment() -> Result<(), Error> {
         func_section(&[0, 0])?,
         section(5, &[1, 0x00, 1])?,
         exports(&[("drop_seg", 0, 0), ("init_n1", 0, 1), ("mem", 2, 0)])?,
+        section(12, &[1])?,
         code(&[drop_seg, init_n1])?,
         section(11, &[1, 0x00, 0x41, 0x01, 0x0b, 3, 0x11, 0x22, 0x33])?,
     ]);
@@ -5090,6 +5097,7 @@ fn data_drop_empties_the_segment() -> Result<(), Error> {
         func_section(&[0])?,
         section(5, &[1, 0x00, 1])?,
         exports(&[("run", 0, 0)])?,
+        section(12, &[1])?,
         code(&[&[0x00, 0xFC, 0x09, 0x01, 0x0B]])?,
         section(11, &[1, 0x01, 3, 0x11, 0x22, 0x33])?,
     ]);
@@ -5843,7 +5851,7 @@ fn uncaught_throw_traps() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&attribute),
         Err(Error::Malformed {
-            detail: "tag attribute",
+            detail: std::borrow::Cow::Borrowed("tag attribute"),
             ..
         })
     ));
@@ -5891,7 +5899,7 @@ fn uncaught_throw_traps() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&late),
         Err(Error::Malformed {
-            detail: "section order",
+            detail: std::borrow::Cow::Borrowed("section order"),
             ..
         })
     ));
@@ -5931,7 +5939,7 @@ fn uncaught_throw_traps() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&import),
         Err(Error::Malformed {
-            detail: "unexpected end of section or function",
+            detail: std::borrow::Cow::Borrowed("unexpected end of section or function"),
             ..
         })
     ));
@@ -6040,7 +6048,7 @@ fn try_table_catch_returns_the_thrown_i32() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&bad_kind),
         Err(Error::Malformed {
-            detail: "catch",
+            detail: std::borrow::Cow::Borrowed("catch"),
             ..
         })
     ));
@@ -6184,7 +6192,7 @@ fn exported_tag_returns_its_index() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&bad_kind),
         Err(Error::Malformed {
-            detail: "export kind",
+            detail: std::borrow::Cow::Borrowed("export kind"),
             ..
         })
     ));
@@ -6236,7 +6244,7 @@ fn imported_tag_is_thrown_and_exported() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&attribute),
         Err(Error::Malformed {
-            detail: "tag attribute",
+            detail: std::borrow::Cow::Borrowed("tag attribute"),
             ..
         })
     ));
@@ -8461,6 +8469,7 @@ fn memory_init_targets_a_nonzero_memory() -> Result<(), Error> {
             ("mem0", 2, 0),
             ("mem1", 2, 1),
         ])?,
+        section(12, &[1])?,
         code(&[
             init0.as_slice(),
             init1.as_slice(),
@@ -8621,7 +8630,7 @@ fn malformed_and_invalid_memargs_are_distinguished() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&module_with_memories(&flags_128)?),
         Err(Error::Malformed {
-            detail: "malformed memop flags",
+            detail: std::borrow::Cow::Borrowed("malformed memop flags"),
             ..
         })
     ));
@@ -8712,7 +8721,7 @@ fn memory64_is_unsupported_and_non_core_limits_are_malformed() -> Result<(), Err
         assert!(matches!(
             Module::parse(&bytes),
             Err(Error::Malformed {
-                detail: "malformed limits flags",
+                detail: std::borrow::Cow::Borrowed("malformed limits flags"),
                 ..
             })
         ));
@@ -9897,7 +9906,7 @@ fn simd_validation_rejects_bad_lane_type_alignment_and_opcode() -> Result<(), Er
     assert!(matches!(
         Module::parse(&module),
         Err(Error::Malformed {
-            detail: "simd opcode",
+            detail: std::borrow::Cow::Borrowed("simd opcode"),
             ..
         })
     ));

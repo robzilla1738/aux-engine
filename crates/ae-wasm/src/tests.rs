@@ -5659,7 +5659,7 @@ fn structs_allocate_through_gc_and_survive_collection() -> Result<(), Error> {
     ));
     let forward = Module::parse(&module_bytes(&[section(
         1,
-        &[0x02, 0x5f, 0x01, 0x63, 0x01, 0x00, 0x5f, 0x00],
+        &[0x01, 0x4e, 0x02, 0x5f, 0x01, 0x63, 0x01, 0x00, 0x5f, 0x00],
     )?]))?;
     let tail = engine.alloc_struct(&forward, 1, &[])?;
     let head = engine.alloc_struct(&forward, 0, &[StructInit::Ref(&tail)])?;

@@ -485,6 +485,10 @@ pub(crate) struct StoreInner {
 
 struct FuncInst {
     ty: FuncType,
+    /// Canonical key of the function type in the module that declared it.
+    /// Indirect-call and import matching compare these structural keys, so
+    /// isomorphic types match within and across modules.
+    canon_key: Box<str>,
     kind: FuncInstKind,
 }
 
@@ -493,6 +497,7 @@ impl fmt::Debug for FuncInst {
         formatter
             .debug_struct("FuncInst")
             .field("ty", &self.ty)
+            .field("canon_key", &self.canon_key)
             .field("kind", &self.kind)
             .finish()
     }
@@ -590,6 +595,10 @@ impl Instance {
                         &mut inner,
                         FuncInst {
                             ty,
+                            canon_key: module
+                                .func_def_type(import.index)
+                                .map(|ty| ty.canon_key.clone())
+                                .unwrap_or_default(),
                             kind: FuncInstKind::Host(HostFn(func)),
                         },
                     )?,
@@ -598,8 +607,12 @@ impl Instance {
                             .funcs
                             .get(to_index(address)?)
                             .ok_or(Error::link("function import"))?;
-                        if actual.ty != ty {
-                            return Err(Error::link("function import"));
+                        let want = module
+                            .func_def_type(import.index)
+                            .map(|ty| ty.canon_key.clone())
+                            .unwrap_or_default();
+                        if actual.canon_key != want {
+                            return Err(Error::link("function type"));
                         }
                         address
                     }
@@ -624,10 +637,15 @@ impl Instance {
                 }
                 let raw = u32::try_from(index).map_err(|_| Error::resource("functions"))?;
                 let ty = module.func_type(raw)?.clone();
+                let canon_key = module
+                    .func_def_type(raw)
+                    .map(|ty| ty.canon_key.clone())
+                    .unwrap_or_default();
                 let address = allocate_func(
                     &mut inner,
                     FuncInst {
                         ty,
+                        canon_key,
                         kind: FuncInstKind::Wasm {
                             env: env_index,
                             index,
@@ -1273,10 +1291,19 @@ impl StoreInner {
         }
     }
 
-    fn func_signature(&self, address: u32) -> Result<FuncType, Error> {
+    fn type_canon_key(&self, env: usize, index: u32) -> Result<Box<str>, Error> {
+        self.env(env)?
+            .module
+            .types
+            .get(to_index(index)?)
+            .map(|ty| ty.canon_key.clone())
+            .ok_or(Error::broken("call_indirect"))
+    }
+
+    fn func_canon_key(&self, address: u32) -> Result<Box<str>, Error> {
         self.funcs
             .get(to_index(address)?)
-            .map(|func| func.ty.clone())
+            .map(|func| func.canon_key.clone())
             .ok_or(Error::broken("function"))
     }
 
@@ -1300,8 +1327,9 @@ impl StoreInner {
         let Some(index) = func else {
             return Err(Trap::NullFunctionReference.into());
         };
-        let actual = self.func_signature(index)?;
-        if actual.params != expected.params || actual.results != expected.results {
+        let actual_key = self.func_canon_key(index)?;
+        let expected_key = self.type_canon_key(env, type_index)?;
+        if actual_key != expected_key {
             return Err(Trap::IndirectCallTypeMismatch.into());
         }
         Ok((index, args))
@@ -1732,8 +1760,7 @@ impl StoreInner {
                     return Err(Error::broken("call"));
                 }
                 let func = self.table_func(env, table_index, index)?;
-                let actual = self.func_signature(func)?;
-                if actual.params != expected.params || actual.results != expected.results {
+                if self.func_canon_key(func)? != self.type_canon_key(env, type_index)? {
                     return Err(Trap::IndirectCallTypeMismatch.into());
                 }
                 return Ok(Flow::Call(func, args));
@@ -1753,8 +1780,7 @@ impl StoreInner {
                     return Err(Error::broken("call"));
                 }
                 let func = self.table_func(env, table_index, index)?;
-                let actual = self.func_signature(func)?;
-                if actual.params != expected.params || actual.results != expected.results {
+                if self.func_canon_key(func)? != self.type_canon_key(env, type_index)? {
                     return Err(Trap::IndirectCallTypeMismatch.into());
                 }
                 return Ok(Flow::ReturnCall(func, args));

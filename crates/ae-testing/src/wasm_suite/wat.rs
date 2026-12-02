@@ -922,7 +922,11 @@ impl Compiler {
                         let _ = read_id(inner_items, &mut at)?;
                         group.push(parse_subtype(&inner_items[at..], &type_names)?);
                     }
-                    type_entries.push(TypeEntry::Rec(group));
+                    // An empty rec group is a no-op in the text format; the
+                    // binary format forbids it outright.
+                    if !group.is_empty() {
+                        type_entries.push(TypeEntry::Rec(group));
+                    }
                 }
                 Some("func") => {
                     let seed = scan_seed(EntKind::Func, items, None)?;
@@ -1246,21 +1250,28 @@ impl Compiler {
             }
             return Ok(index);
         }
-        for (index, entry) in self.type_entries.iter().enumerate() {
-            let offset = u32::try_from(index).map_err(|_| WatError::invalid("too many types"))?;
+        let mut base = 0u32;
+        for entry in &self.type_entries {
             let candidates: &[SubType] = match entry {
                 TypeEntry::One(one) => std::slice::from_ref(one),
                 TypeEntry::Rec(group) => group,
             };
             for (inner, subtype) in candidates.iter().enumerate() {
-                if subtype.supers.is_empty()
+                if candidates.len() == 1
+                    && subtype.supers.is_empty()
                     && matches!(&subtype.composite, Composite::Func { params: p, results: r } if *p == params && *r == results)
                 {
-                    return Ok(offset
+                    return Ok(base
                         + u32::try_from(inner)
                             .map_err(|_| WatError::invalid("too many types"))?);
                 }
             }
+            base = base
+                .checked_add(
+                    u32::try_from(candidates.len())
+                        .map_err(|_| WatError::invalid("too many types"))?,
+                )
+                .ok_or_else(|| WatError::invalid("too many types"))?;
         }
         {
             let implicit = self.implicit_func_types.borrow();

@@ -5,6 +5,7 @@
 //! must be earlier indices, so the hierarchy cannot cycle.
 
 use crate::error::Error;
+use std::fmt::Write;
 
 /// Maximum i32 memory, in pages (`2^(32-16)`).
 pub(crate) const MAX_I32_PAGES: u64 = 65_536;
@@ -170,6 +171,12 @@ pub(crate) struct DefType {
     pub is_final: bool,
     pub supers: Vec<u32>,
     pub composite: Composite,
+    /// Module-local canonical index. Equal indices denote equal types even when
+    /// the defining indices differ. Assigned by [`canonicalize`]; zero before.
+    pub canon: u32,
+    /// Fully structural canonical key. Equal keys denote equal types across
+    /// modules, because references embed the referenced key rather than an index.
+    pub canon_key: Box<str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,9 +220,157 @@ pub(crate) fn check_i32_limits(min: u64, max: Option<u64>) -> Result<MemType, Er
 
 /// Spec: WebAssembly 3.0 §3.3. Each declared supertype is an earlier type, is
 /// not final, and the composite type matches it.
-pub(crate) fn validate_types(types: &[DefType]) -> Result<(), Error> {
-    for ty in types {
-        check_indices(types, ty)?;
+/// Canonicalize a module type space in rec-group order.
+///
+/// Every type definition is a singleton or explicit recursive group. Within a
+/// group, references to other members are positional; references to earlier
+/// groups embed the referenced canonical key, so the resulting keys are
+/// structural and comparable across modules. Isomorphic groups therefore share
+/// canonical indices within a module and equal keys everywhere.
+///
+/// `groups` partitions the type index space in definition order as
+/// `(start, len)` pairs and is recorded while parsing the type section.
+///
+/// Spec: WebAssembly 3.0 §3.2.2 (Type Equivalence) and §2.3.6 (Recursive Types).
+pub(crate) fn canonicalize(types: &mut [DefType], groups: &[(u32, u32)]) {
+    let mut keys: Vec<Option<Box<str>>> = (0..types.len()).map(|_| None).collect();
+    let mut canon_index: Vec<u32> = vec![0; types.len()];
+    let mut distinct: Vec<Box<str>> = Vec::new();
+    for &(start, len) in groups {
+        let base = usize::try_from(start).unwrap_or(usize::MAX);
+        let size = usize::try_from(len).unwrap_or(0);
+        let mut member_keys = Vec::with_capacity(size);
+        for member in 0..size {
+            let index = base + member;
+            let Some(ty) = types.get(index) else {
+                member_keys.push(String::from("!bad"));
+                continue;
+            };
+            member_keys.push(def_key(ty, base, size, &keys));
+        }
+        let group_key = format!("[{}]", member_keys.join(";"));
+        for (member, _) in member_keys.iter().enumerate().take(size) {
+            let index = base + member;
+            let key: Box<str> = format!("{group_key}.{member}").into();
+            let canon = u32::try_from(
+                distinct
+                    .iter()
+                    .position(|existing| **existing == *key)
+                    .unwrap_or_else(|| {
+                        distinct.push(key.clone());
+                        distinct.len() - 1
+                    }),
+            )
+            .unwrap_or(u32::MAX);
+            canon_index[index] = canon;
+            keys[index] = Some(key);
+        }
+    }
+    for (index, ty) in types.iter_mut().enumerate() {
+        if let Some(key) = keys.get(index).and_then(|key| key.clone()) {
+            ty.canon_key = key;
+        }
+        if let Some(canon) = canon_index.get(index) {
+            ty.canon = *canon;
+        }
+    }
+}
+
+fn def_key(ty: &DefType, base: usize, size: usize, keys: &[Option<Box<str>>]) -> String {
+    let mut out = String::from(if ty.is_final { "F" } else { "f" });
+    out.push('(');
+    for &sup in &ty.supers {
+        index_key(&mut out, sup, base, size, keys);
+        out.push(',');
+    }
+    out.push(')');
+    match &ty.composite {
+        Composite::Func(func) => {
+            out.push_str("f<");
+            for val in &func.params {
+                val_key(&mut out, *val, base, size, keys);
+                out.push(',');
+            }
+            out.push('>');
+            for val in &func.results {
+                val_key(&mut out, *val, base, size, keys);
+                out.push(',');
+            }
+        }
+        Composite::Struct(struct_ty) => {
+            out.push_str("s<");
+            for field in &struct_ty.fields {
+                out.push_str(if field.mutability == Mutability::Var {
+                    "v"
+                } else {
+                    "c"
+                });
+                storage_key(&mut out, field.storage, base, size, keys);
+                out.push(',');
+            }
+            out.push('>');
+        }
+        Composite::Array(array) => {
+            out.push_str("a<");
+            out.push_str(if array.field.mutability == Mutability::Var {
+                "v"
+            } else {
+                "c"
+            });
+            storage_key(&mut out, array.field.storage, base, size, keys);
+            out.push('>');
+        }
+    }
+    out
+}
+
+fn storage_key(
+    out: &mut String,
+    storage: StorageType,
+    base: usize,
+    size: usize,
+    keys: &[Option<Box<str>>],
+) {
+    match storage {
+        StorageType::I8 => out.push('8'),
+        StorageType::I16 => out.push('6'),
+        StorageType::Val(val) => val_key(out, val, base, size, keys),
+    }
+}
+
+fn val_key(out: &mut String, val: ValType, base: usize, size: usize, keys: &[Option<Box<str>>]) {
+    match val {
+        ValType::I32 => out.push_str("i32"),
+        ValType::I64 => out.push_str("i64"),
+        ValType::F32 => out.push_str("f32"),
+        ValType::F64 => out.push_str("f64"),
+        ValType::V128 => out.push_str("v128"),
+        ValType::Ref(reference) => {
+            out.push_str(if reference.nullable { "n" } else { "r" });
+            match reference.heap {
+                HeapType::Abstract(heap) => {
+                    let _ = write!(out, "a{}", heap as u32);
+                }
+                HeapType::Index(index) => index_key(out, index, base, size, keys),
+            }
+        }
+    }
+}
+
+fn index_key(out: &mut String, index: u32, base: usize, size: usize, keys: &[Option<Box<str>>]) {
+    let at = usize::try_from(index).unwrap_or(usize::MAX);
+    if at >= base && at < base + size {
+        let _ = write!(out, "#{}", at - base);
+    } else if let Some(Some(key)) = keys.get(at) {
+        let _ = write!(out, "^{{{key}}}");
+    } else {
+        out.push_str("!bad");
+    }
+}
+
+pub(crate) fn validate_types(types: &[DefType], groups: &[(u32, u32)]) -> Result<(), Error> {
+    for (index, ty) in types.iter().enumerate() {
+        check_indices(types, ty, index, groups)?;
     }
     for ty in types {
         let Some(super_index) = ty.supers.first().copied() else {
@@ -235,24 +390,45 @@ pub(crate) fn validate_types(types: &[DefType]) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_indices(types: &[DefType], ty: &DefType) -> Result<(), Error> {
+fn check_indices(
+    types: &[DefType],
+    ty: &DefType,
+    position: usize,
+    groups: &[(u32, u32)],
+) -> Result<(), Error> {
+    // Type references are backwards or inside the referencing type's own rec
+    // group. Groups partition the index space in order, so every reference
+    // must be below the end of the group containing `position`.
+    let end = groups
+        .iter()
+        .find(|(start, len)| {
+            usize::try_from(*start).ok().unwrap_or(usize::MAX) <= position
+                && position
+                    < usize::try_from(*start).ok().unwrap_or(usize::MAX)
+                        + usize::try_from(*len).ok().unwrap_or(usize::MAX)
+        })
+        .map(|(start, len)| {
+            usize::try_from(*start).ok().unwrap_or(usize::MAX)
+                + usize::try_from(*len).ok().unwrap_or(usize::MAX)
+        })
+        .unwrap_or(position + 1);
     match &ty.composite {
         Composite::Func(func) => {
             for val in func.params.iter().chain(func.results.iter()) {
-                check_val(types, *val)?;
+                check_val(types, *val, end)?;
             }
         }
         Composite::Struct(struct_ty) => {
             for field in &struct_ty.fields {
-                check_storage(types, field.storage)?;
+                check_storage(types, field.storage, end)?;
             }
         }
-        Composite::Array(array) => check_storage(types, array.field.storage)?,
+        Composite::Array(array) => check_storage(types, array.field.storage, end)?,
     }
     Ok(())
 }
 
-fn check_val(types: &[DefType], val: ValType) -> Result<(), Error> {
+fn check_val(types: &[DefType], val: ValType, end: usize) -> Result<(), Error> {
     let ValType::Ref(ref_ty) = val else {
         return Ok(());
     };
@@ -261,7 +437,7 @@ fn check_val(types: &[DefType], val: ValType) -> Result<(), Error> {
     };
     if usize::try_from(index)
         .ok()
-        .is_some_and(|index| index < types.len())
+        .is_some_and(|index| index < types.len() && index < end)
     {
         Ok(())
     } else {
@@ -269,9 +445,9 @@ fn check_val(types: &[DefType], val: ValType) -> Result<(), Error> {
     }
 }
 
-fn check_storage(types: &[DefType], storage: StorageType) -> Result<(), Error> {
+fn check_storage(types: &[DefType], storage: StorageType, end: usize) -> Result<(), Error> {
     match storage {
-        StorageType::Val(val) => check_val(types, val),
+        StorageType::Val(val) => check_val(types, val, end),
         StorageType::I8 | StorageType::I16 => Ok(()),
     }
 }
@@ -376,13 +552,19 @@ fn heap_subtype(types: &[DefType], sub: HeapType, sup: HeapType) -> bool {
 
 /// `sub` reaches `sup` by walking declared supertypes, which only point backward.
 pub(crate) fn index_subtype(types: &[DefType], sub: u32, sup: u32) -> bool {
+    let Some(sup_canon) = type_at(types, sup).map(|ty| ty.canon) else {
+        return false;
+    };
     let mut current = sub;
     let mut steps = 0usize;
     while steps <= types.len() {
-        if current == sup {
+        let Some(ty) = type_at(types, current) else {
+            return false;
+        };
+        if ty.canon == sup_canon {
             return true;
         }
-        let Some(next) = type_at(types, current).and_then(|ty| ty.supers.first().copied()) else {
+        let Some(next) = ty.supers.first().copied() else {
             return false;
         };
         current = next;

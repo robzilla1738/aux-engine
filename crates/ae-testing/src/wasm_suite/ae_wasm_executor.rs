@@ -430,7 +430,7 @@ fn link_message(detail: &str) -> &str {
     match detail {
         "import count" | "import kind" | "unknown import" => "unknown import",
         "global type" | "memory type" | "table type" | "tag type" | "memory import"
-        | "table import" => "incompatible import type",
+        | "table import" | "function type" => "incompatible import type",
         other => other,
     }
 }

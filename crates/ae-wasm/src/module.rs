@@ -62,7 +62,7 @@ use crate::binary::Reader;
 use crate::error::Error;
 use crate::types::{
     AbstractHeap, ArrayType, Composite, DefType, FieldType, FuncType, GlobalType, HeapType,
-    MemType, Mutability, RefType, StorageType, StructType, ValType, check_i32_limits,
+    MemType, Mutability, RefType, StorageType, StructType, ValType, canonicalize, check_i32_limits,
     check_valtype_heap, executable_type, func_heap, null_heap_class, val_subtype, validate_types,
 };
 use crate::validate::{Body, check_data_indices, check_elem_indices, compile};
@@ -791,6 +791,12 @@ impl Module {
         }
     }
 
+    /// The definition type of a function's type index, carrying canonical identity.
+    pub(crate) fn func_def_type(&self, index: u32) -> Option<&DefType> {
+        let func = self.funcs.get(to_index(index).ok()?)?;
+        self.types.get(to_index(func.type_index).ok()?)
+    }
+
     pub(crate) fn func_type(&self, index: u32) -> Result<&FuncType, Error> {
         let func = self
             .funcs
@@ -981,15 +987,22 @@ fn parse_start(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error
 
 fn parse_types(reader: &mut Reader<'_>, types: &mut Vec<DefType>) -> Result<(), Error> {
     let count = reader.vec_len()?;
+    let mut groups = Vec::new();
     for _ in 0..count {
-        parse_rectype(reader, types)?;
+        parse_rectype(reader, types, &mut groups)?;
     }
-    validate_types(types)
+    canonicalize(types, &groups);
+    validate_types(types, &groups)
 }
 
-fn parse_rectype(reader: &mut Reader<'_>, types: &mut Vec<DefType>) -> Result<(), Error> {
+fn parse_rectype(
+    reader: &mut Reader<'_>,
+    types: &mut Vec<DefType>,
+    groups: &mut Vec<(u32, u32)>,
+) -> Result<(), Error> {
     let offset = reader.abs();
     let tag = reader.u8()?;
+    let start = u32::try_from(types.len()).map_err(|_| Error::resource("types"))?;
     if tag == 0x4E {
         let count = reader.vec_len()?;
         if count == 0 {
@@ -999,9 +1012,15 @@ fn parse_rectype(reader: &mut Reader<'_>, types: &mut Vec<DefType>) -> Result<()
             let inner = reader.u8()?;
             parse_subtype(reader, types, inner)?;
         }
+        groups.push((
+            start,
+            u32::try_from(count).map_err(|_| Error::resource("types"))?,
+        ));
         return Ok(());
     }
-    parse_subtype(reader, types, tag)
+    parse_subtype(reader, types, tag)?;
+    groups.push((start, 1));
+    Ok(())
 }
 
 fn parse_subtype(reader: &mut Reader<'_>, types: &mut Vec<DefType>, tag: u8) -> Result<(), Error> {
@@ -1025,6 +1044,8 @@ fn parse_subtype(reader: &mut Reader<'_>, types: &mut Vec<DefType>, tag: u8) -> 
                 is_final,
                 supers,
                 composite,
+                canon: 0,
+                canon_key: Box::from(""),
             });
             Ok(())
         }
@@ -1034,6 +1055,8 @@ fn parse_subtype(reader: &mut Reader<'_>, types: &mut Vec<DefType>, tag: u8) -> 
                 is_final: true,
                 supers: Vec::new(),
                 composite,
+                canon: 0,
+                canon_key: Box::from(""),
             });
             Ok(())
         }

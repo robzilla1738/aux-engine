@@ -1736,8 +1736,9 @@ fn element_item_global_get_writes_the_funcref() -> Result<(), Error> {
     let missing = module_bytes(&[section(9, &[1, 0x05, 0x70, 1, 0x23, 0x00, 0x0b])?]);
     assert!(matches!(
         Module::parse(&missing),
-        Err(Error::Invalid {
-            detail: "unknown global"
+        Err(Error::InvalidIndexed {
+            detail: "unknown global",
+            ..
         })
     ));
     let funcref_offset = module_bytes(&[
@@ -3695,8 +3696,9 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
     let itself = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0B])?]);
     assert!(matches!(
         Module::parse(&itself),
-        Err(Error::Invalid {
-            detail: "unknown global"
+        Err(Error::InvalidIndexed {
+            detail: "unknown global",
+            ..
         })
     ));
     let forward = module_bytes(&[section(
@@ -3707,8 +3709,9 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
     )?]);
     assert!(matches!(
         Module::parse(&forward),
-        Err(Error::Invalid {
-            detail: "unknown global"
+        Err(Error::InvalidIndexed {
+            detail: "unknown global",
+            ..
         })
     ));
     let bare_set = module_bytes(&[
@@ -3851,8 +3854,9 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
     let itself = module_bytes(&[section(6, &[1, 0x7f, 0x00, 0x23, 0x00, 0x0b])?]);
     assert!(matches!(
         Module::parse(&itself),
-        Err(Error::Invalid {
-            detail: "unknown global"
+        Err(Error::InvalidIndexed {
+            detail: "unknown global",
+            ..
         })
     ));
     let forward = module_bytes(&[section(
@@ -3863,8 +3867,9 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
     )?]);
     assert!(matches!(
         Module::parse(&forward),
-        Err(Error::Invalid {
-            detail: "unknown global"
+        Err(Error::InvalidIndexed {
+            detail: "unknown global",
+            ..
         })
     ));
     Ok(())
@@ -3950,8 +3955,9 @@ fn i32_add_initializes_the_global_and_the_offsets() -> Result<(), Error> {
     )?]);
     assert!(matches!(
         Module::parse(&forward),
-        Err(Error::Invalid {
-            detail: "unknown global"
+        Err(Error::InvalidIndexed {
+            detail: "unknown global",
+            ..
         })
     ));
     let divided = module_bytes(&[section(

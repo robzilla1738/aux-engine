@@ -1807,7 +1807,7 @@ fn read_elem_ref_funcs(
                 let global = module
                     .globals
                     .get(to_index(index)?)
-                    .ok_or(Error::invalid("unknown global"))?;
+                    .ok_or(Error::invalid_indexed("unknown global", index))?;
                 if global.ty.mutable {
                     return Err(Error::invalid("constant expression required"));
                 }
@@ -2113,7 +2113,7 @@ fn parse_global_init(
             let global = module
                 .globals
                 .get(to_index(index)?)
-                .ok_or(Error::invalid("unknown global"))?;
+                .ok_or(Error::invalid_indexed("unknown global", index))?;
             if global.ty.mutable {
                 return Err(Error::invalid("constant expression required"));
             }
@@ -2189,7 +2189,7 @@ fn finish_const_expr(
                 let global = module
                     .globals
                     .get(to_index(index)?)
-                    .ok_or(Error::invalid("unknown global"))?;
+                    .ok_or(Error::invalid_indexed("unknown global", index))?;
                 if global.ty.mutable {
                     return Err(Error::invalid("constant expression required"));
                 }

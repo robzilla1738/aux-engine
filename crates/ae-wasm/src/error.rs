@@ -21,6 +21,13 @@ pub enum Error {
         /// Validation rule that failed.
         detail: &'static str,
     },
+    /// Validation failed because an index-space entry is missing or invalid.
+    InvalidIndexed {
+        /// Validation rule that failed.
+        detail: &'static str,
+        /// Index named by the failing validation rule.
+        index: u32,
+    },
     /// A recognized feature this slice does not execute.
     Unsupported {
         /// Feature name.
@@ -87,6 +94,10 @@ impl Error {
         Self::Invalid { detail }
     }
 
+    pub(crate) const fn invalid_indexed(detail: &'static str, index: u32) -> Self {
+        Self::InvalidIndexed { detail, index }
+    }
+
     pub(crate) const fn unsupported(detail: &'static str) -> Self {
         Self::Unsupported { detail }
     }
@@ -115,6 +126,9 @@ impl fmt::Display for Error {
                 write!(f, "malformed wasm at {offset}: {detail}")
             }
             Self::Invalid { detail } => write!(f, "invalid wasm: {detail}"),
+            Self::InvalidIndexed { detail, index } => {
+                write!(f, "invalid wasm: {detail} {index}")
+            }
             Self::Unsupported { detail } => write!(f, "unsupported wasm feature: {detail}"),
             Self::Link { detail } => write!(f, "wasm link error: {detail}"),
             Self::Resource { detail } => write!(f, "wasm resource limit: {detail}"),

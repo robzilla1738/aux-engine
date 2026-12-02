@@ -339,6 +339,10 @@ fn engine_error(err: EngineError, phase: Phase) -> WasmExecutionError {
             kind: WasmExecutionErrorKind::Invalid,
             message: invalid_message(detail).to_string(),
         },
+        EngineError::InvalidIndexed { detail, index } => WasmExecutionError {
+            kind: WasmExecutionErrorKind::Invalid,
+            message: format!("{} {index}", invalid_message(detail)),
+        },
         EngineError::Unsupported { detail } => WasmExecutionError {
             kind: WasmExecutionErrorKind::Unsupported,
             message: format!("unimplemented WebAssembly capability in ae-wasm: {detail}"),

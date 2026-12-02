@@ -1,0 +1,1146 @@
+//! In-process Test262 execution on real `ae-js-vm` realms.
+//!
+//! The adapter implements the Test262 harness contract as far as the current JavaScript
+//! engine honestly can: every non-raw test runs in a fresh realm after `assert.js`, `sta.js`,
+//! and the test's declared includes; strict variants use the exact `"use strict";\n` prefix
+//! required by Test262; and module, async, or missing-language capabilities are explicit
+//! harness errors rather than passes. Spec: Test262 INTERPRETING.md (Test Execution, Strict
+//! Mode, `includes`, and `flags`) and Aux Engine SPEC §24.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use ae_js_syntax::{
+    Arg, Binding, BindingElement, BindingProp, Class, ClassElement, Expr, ForInit, ForLeft, Func,
+    ObjProp, PropKey, Stmt, SwitchCase, TemplatePart, parse_script,
+};
+use ae_js_vm::{EvalOutcome, Realm, VmError};
+
+use crate::test262::{
+    JsCompletion, Test262Case, Test262ExecutionError, Test262Executor, Test262FrontMatter,
+    Test262Tier, completion_satisfies_metadata,
+};
+
+const DEFAULT_INCLUDES: [&str; 2] = ["assert.js", "sta.js"];
+
+/// In-process Test262 executor backed by real Tier 0 `ae-js-vm` realms.
+///
+/// A fresh realm is constructed for every required strictness variant. The executor does not
+/// substitute Tier 0 for absent JIT tiers: tiers 1–3 return visible harness errors until those
+/// execution engines exist and can be driven without changing script/harness state semantics.
+pub struct AeJsVmTest262Executor {
+    harness_dir: PathBuf,
+    harness_files: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for AeJsVmTest262Executor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AeJsVmTest262Executor")
+            .field("harness_dir", &self.harness_dir)
+            .field("harness_file_count", &self.harness_files.len())
+            .finish()
+    }
+}
+
+impl AeJsVmTest262Executor {
+    /// Loads every `.js` file below the explicit Test262 harness directory.
+    ///
+    /// Includes are loaded once up front so corpus execution is deterministic and cannot be
+    /// affected by concurrent harness-directory edits. Include lookup still uses the exact names
+    /// requested by each test; no corpus or include path is guessed.
+    ///
+    /// # Errors
+    /// Returns [`Test262ExecutionError`] when the harness directory or a harness file cannot be
+    /// read, is not UTF-8, or has a non-Unicode relative path component.
+    pub fn new(harness_dir: impl AsRef<Path>) -> Result<Self, Test262ExecutionError> {
+        let harness_dir = harness_dir.as_ref().canonicalize().map_err(|err| {
+            execution_error(format!(
+                "canonicalize harness directory {}: {err}",
+                harness_dir.as_ref().display()
+            ))
+        })?;
+        if !harness_dir.is_dir() {
+            return Err(execution_error(format!(
+                "harness path {} is not a directory",
+                harness_dir.display()
+            )));
+        }
+        let mut harness_files = BTreeMap::new();
+        load_harness_files(&harness_dir, &harness_dir, &mut harness_files)?;
+        Ok(Self {
+            harness_dir,
+            harness_files,
+        })
+    }
+
+    /// Explicit harness directory used by this executor.
+    #[must_use]
+    pub fn harness_dir(&self) -> &Path {
+        &self.harness_dir
+    }
+
+    fn execute_tier0(&self, case: &Test262Case) -> Result<JsCompletion, Test262ExecutionError> {
+        validate_mode_flags(case)?;
+        if case.metadata.flags.contains("module") {
+            return Err(execution_error(
+                "module execution is unavailable: ae-js-vm has no module loader or linker",
+            ));
+        }
+        if case.metadata.flags.contains("async") {
+            return Err(execution_error(
+                "async execution is unavailable: ae-js-vm has no Promise implementation or job queue",
+            ));
+        }
+        if let Some((feature, reason)) = case
+            .metadata
+            .features
+            .iter()
+            .find_map(|feature| unsupported_feature(feature).map(|reason| (feature, reason)))
+        {
+            return Err(execution_error(format!(
+                "feature '{feature}' is unavailable: {reason}"
+            )));
+        }
+        if let Some(name) = unsupported_source_capability(case) {
+            return Err(execution_error(format!(
+                "host or engine capability '{name}' referenced by the test is unavailable"
+            )));
+        }
+
+        let mut completions = Vec::new();
+        for strict in strict_modes(&case.metadata) {
+            completions.push(self.execute_variant(case, strict)?);
+        }
+        aggregate_mode_completions(&case.metadata, completions)
+    }
+
+    fn execute_variant(
+        &self,
+        case: &Test262Case,
+        strict: bool,
+    ) -> Result<JsCompletion, Test262ExecutionError> {
+        let mut realm = Realm::new().map_err(|err| {
+            execution_error(format!(
+                "create an ae-js-vm realm for {}: {err}",
+                case.test_id
+            ))
+        })?;
+        if !case.metadata.flags.contains("raw") {
+            for include in harness_include_names(&case.metadata) {
+                let key = normalize_include_name(include)?;
+                let source = self.harness_files.get(&key).ok_or_else(|| {
+                    execution_error(format!(
+                        "harness include '{include}' was not found below {}",
+                        self.harness_dir.display()
+                    ))
+                })?;
+                if let Err(err) = realm.eval(source) {
+                    return Err(execution_error(format!(
+                        "harness include '{include}' did not complete normally: {err}"
+                    )));
+                }
+            }
+        }
+        let strict_source;
+        let source = if strict {
+            strict_source = format!("\"use strict\";\n{}", case.source);
+            strict_source.as_str()
+        } else {
+            case.source.as_str()
+        };
+        completion_from_vm(realm.eval(source))
+    }
+}
+
+impl Test262Executor for AeJsVmTest262Executor {
+    fn execute(
+        &self,
+        tier: Test262Tier,
+        case: &Test262Case,
+    ) -> Result<JsCompletion, Test262ExecutionError> {
+        if tier != Test262Tier::Tier0Interpreter {
+            return Err(execution_error(format!(
+                "{} is unavailable: this adapter only executes the real ae-js-vm Tier 0 interpreter",
+                tier.report_label()
+            )));
+        }
+        self.execute_tier0(case)
+    }
+}
+
+fn execution_error(message: impl Into<String>) -> Test262ExecutionError {
+    Test262ExecutionError {
+        message: message.into(),
+    }
+}
+
+fn load_harness_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), Test262ExecutionError> {
+    let entries = fs::read_dir(directory).map_err(|err| {
+        execution_error(format!(
+            "list harness directory {}: {err}",
+            directory.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            execution_error(format!(
+                "read harness directory entry in {}: {err}",
+                directory.display()
+            ))
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|err| {
+            execution_error(format!("inspect harness path {}: {err}", path.display()))
+        })?;
+        if file_type.is_dir() {
+            load_harness_files(root, &path, files)?;
+        } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("js")
+        {
+            let key = harness_key(root, &path)?;
+            let source = fs::read_to_string(&path).map_err(|err| {
+                execution_error(format!("read harness file {}: {err}", path.display()))
+            })?;
+            files.insert(key, source);
+        }
+    }
+    Ok(())
+}
+
+fn harness_key(root: &Path, path: &Path) -> Result<String, Test262ExecutionError> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        execution_error(format!(
+            "harness file {} escaped harness root {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part.to_str().ok_or_else(|| {
+                    execution_error(format!(
+                        "harness path {} has a non-Unicode component",
+                        path.display()
+                    ))
+                })?;
+                parts.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(execution_error(format!(
+                    "harness path {} has an invalid relative component",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(execution_error(format!(
+            "harness file {} has an empty relative path",
+            path.display()
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+fn normalize_include_name(include: &str) -> Result<String, Test262ExecutionError> {
+    let path = Path::new(include);
+    if include.is_empty() || path.is_absolute() {
+        return Err(execution_error(format!(
+            "harness include '{include}' is empty or absolute"
+        )));
+    }
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part.to_str().ok_or_else(|| {
+                    execution_error(format!(
+                        "harness include '{include}' has a non-Unicode component"
+                    ))
+                })?;
+                parts.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(execution_error(format!(
+                    "harness include '{include}' escapes the harness directory"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(execution_error(format!(
+            "harness include '{include}' does not name a file"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+fn harness_include_names(metadata: &Test262FrontMatter) -> impl Iterator<Item = &str> {
+    DEFAULT_INCLUDES
+        .iter()
+        .copied()
+        .chain(metadata.includes.iter().map(String::as_str))
+}
+
+fn validate_mode_flags(case: &Test262Case) -> Result<(), Test262ExecutionError> {
+    let raw = case.metadata.flags.contains("raw");
+    let no_strict = case.metadata.flags.contains("noStrict");
+    let only_strict = case.metadata.flags.contains("onlyStrict");
+    if no_strict && only_strict {
+        return Err(execution_error(
+            "metadata contains contradictory noStrict and onlyStrict flags",
+        ));
+    }
+    if raw && (no_strict || only_strict) {
+        return Err(execution_error(
+            "metadata contains contradictory raw and strictness flags",
+        ));
+    }
+    Ok(())
+}
+
+fn strict_modes(metadata: &Test262FrontMatter) -> Vec<bool> {
+    if metadata.flags.contains("raw") || metadata.flags.contains("noStrict") {
+        vec![false]
+    } else if metadata.flags.contains("onlyStrict") {
+        vec![true]
+    } else {
+        vec![false, true]
+    }
+}
+
+fn completion_from_vm(
+    result: Result<EvalOutcome, VmError>,
+) -> Result<JsCompletion, Test262ExecutionError> {
+    match result {
+        Ok(_) => Ok(JsCompletion::Normal),
+        Err(VmError::Exception { name, message }) => Ok(JsCompletion::Throw {
+            error_type: name,
+            message: (!message.is_empty()).then_some(message),
+        }),
+        Err(VmError::Syntax(message)) => parse_completion(message, "syntax"),
+        Err(VmError::Compile(message)) => parse_completion(message, "compile"),
+        Err(VmError::Host(message)) => Err(execution_error(format!(
+            "ae-js-vm host failure during test evaluation: {message}"
+        ))),
+    }
+}
+
+fn parse_completion(message: String, stage: &str) -> Result<JsCompletion, Test262ExecutionError> {
+    if is_capability_diagnostic(&message) {
+        Err(execution_error(format!(
+            "ae-js-vm {stage} capability is unavailable: {message}"
+        )))
+    } else {
+        Ok(JsCompletion::ParseError {
+            error_type: "SyntaxError".to_owned(),
+            message: Some(message),
+        })
+    }
+}
+
+fn is_capability_diagnostic(message: &str) -> bool {
+    message.contains("not implemented")
+        || message.contains("not supported")
+        || message.contains("not available")
+        || message.contains("overflow")
+        || message.contains("exceeds")
+}
+
+/// Combines the required sloppy and strict variant outcomes into one conservative case outcome.
+///
+/// Test262 requires both variants to satisfy the same metadata. If either does not, the first
+/// non-satisfying completion is reported so the case fails. If both satisfy it but differ only in
+/// diagnostic text, the shared error type is retained and the diagnostic is omitted because a
+/// single matrix cell cannot truthfully represent two distinct messages.
+fn aggregate_mode_completions(
+    metadata: &Test262FrontMatter,
+    completions: Vec<JsCompletion>,
+) -> Result<JsCompletion, Test262ExecutionError> {
+    let mut iter = completions.into_iter();
+    let Some(first) = iter.next() else {
+        return Err(execution_error(
+            "test metadata produced no executable strictness variant",
+        ));
+    };
+    let mut all = vec![first];
+    all.extend(iter);
+    if all.len() == 1 {
+        return all.into_iter().next().ok_or_else(|| {
+            execution_error("test metadata produced no executable strictness variant")
+        });
+    }
+    if let Some(failing) = all
+        .iter()
+        .find(|completion| !completion_satisfies_metadata(metadata, completion))
+    {
+        return Ok(failing.clone());
+    }
+    let Some(first) = all.first() else {
+        return Err(execution_error(
+            "test metadata produced no executable strictness variant",
+        ));
+    };
+    if all.iter().all(|completion| completion == first) {
+        return Ok(first.clone());
+    }
+    Ok(canonical_successful_completion(first))
+}
+
+fn canonical_successful_completion(completion: &JsCompletion) -> JsCompletion {
+    match completion {
+        JsCompletion::Normal => JsCompletion::Normal,
+        JsCompletion::Throw { error_type, .. } => JsCompletion::Throw {
+            error_type: error_type.clone(),
+            message: None,
+        },
+        JsCompletion::ParseError { error_type, .. } => JsCompletion::ParseError {
+            error_type: error_type.clone(),
+            message: None,
+        },
+        JsCompletion::ResolutionError { error_type, .. } => JsCompletion::ResolutionError {
+            error_type: error_type.clone(),
+            message: None,
+        },
+    }
+}
+
+/// Current engine feature boundaries that cannot be discovered reliably from metadata alone.
+///
+/// This is a capability declaration, not a corpus exclusion list. Positive tests in these
+/// families must not accidentally pass because an unrelated error happened to match negative
+/// metadata, and negative parse tests must not pass merely because the parser rejects an entire
+/// unimplemented production.
+fn unsupported_feature(feature: &str) -> Option<&'static str> {
+    if feature.starts_with("Intl.") || feature == "intl-normative-optional" {
+        return Some("ECMA-402 Intl is absent from ae-js-vm");
+    }
+    if feature.starts_with("Promise") || feature.starts_with("promise-") {
+        return Some("Promise and the job queue are absent from ae-js-vm");
+    }
+    if feature.starts_with("Reflect") {
+        return Some("Reflect is absent from ae-js-vm");
+    }
+    if feature.starts_with("Atomics") {
+        return Some("Atomics is absent from ae-js-vm");
+    }
+    if feature.starts_with("source-phase-imports")
+        || feature.starts_with("import-")
+        || feature.starts_with("export-")
+    {
+        return Some("module loading and import/export evaluation are absent from ae-js-vm");
+    }
+    unsupported_feature_exact(feature)
+}
+
+fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
+    match feature {
+        "AggregateError" => Some("AggregateError is absent from ae-js-vm"),
+        "Array.fromAsync" => Some("Array.fromAsync requires absent Promise support"),
+        "array-find-from-last" => Some("Array.prototype.findLast/findLastIndex are absent"),
+        "array-grouping" => Some("Object.groupBy and Map.groupBy are absent from ae-js-vm"),
+        "async-functions" | "async-iteration" | "top-level-await" | "await-dictionary" => {
+            Some("async functions, async iteration, and jobs are absent from ae-js-vm")
+        }
+        "class-fields-private"
+        | "class-fields-private-in"
+        | "class-methods-private"
+        | "class-static-fields-private"
+        | "class-static-methods-private"
+        | "nonextensible-applies-to-private" => {
+            Some("private class elements are not implemented by ae-js-syntax")
+        }
+        "class-static-block" => Some("class static blocks are not implemented by ae-js-syntax"),
+        "caller" => Some("legacy Function caller/arguments properties are absent from ae-js-vm"),
+        "change-array-by-copy" => {
+            Some("Array.prototype.toReversed/toSorted/toSpliced/with are absent")
+        }
+        "cross-realm" | "ShadowRealm" => {
+            Some("the Test262 createRealm host capability and ShadowRealm are unavailable")
+        }
+        "decorators" => Some("decorators are not implemented by ae-js-syntax"),
+        "dynamic-import" | "import.meta" | "json-modules" | "arbitrary-module-namespace-names" => {
+            Some("module evaluation is absent from ae-js-vm")
+        }
+        "Error.isError" | "error-cause" | "error-stack-accessor" => {
+            Some("the requested Error capability is absent from ae-js-vm")
+        }
+        "explicit-resource-management" => {
+            Some("explicit resource management is not implemented by ae-js-syntax")
+        }
+        "FinalizationRegistry" | "WeakRef" | "host-gc-required" => {
+            Some("weak references/finalization or a host-exposed GC hook are absent")
+        }
+        "Float16Array" => Some("Float16Array is absent from ae-js-vm"),
+        "generators" => Some("generators are not implemented by ae-js-syntax"),
+        "IsHTMLDDA" => Some("the IsHTMLDDA host object is unavailable"),
+        "iterator-chunking"
+        | "iterator-helpers"
+        | "iterator-includes"
+        | "iterator-sequencing"
+        | "joint-iteration"
+        | "Iterator.prototype.join" => Some("iterator helper objects are absent from ae-js-vm"),
+        "json-parse-with-source" => Some("JSON parse source text access is absent from ae-js-vm"),
+        "Math.sumPrecise" => Some("Math.sumPrecise is absent from ae-js-vm"),
+        "Object.fromEntries" | "Object.is" => {
+            Some("the requested Object constructor capability is absent from ae-js-vm")
+        }
+        "Proxy" | "proxy-missing-checks" => Some("Proxy is absent from ae-js-vm"),
+        "RegExp.escape" => Some("RegExp.escape is absent from ae-js-vm"),
+        "regexp-duplicate-named-groups" | "regexp-named-groups" => {
+            Some("named capture groups are not implemented by ae-regex")
+        }
+        "regexp-match-indices" => Some("RegExp match indices are absent from ae-js-vm"),
+        "regexp-modifiers" | "regexp-v-flag" | "regexp-unicode-property-escapes" => {
+            Some("the requested RegExp syntax is not implemented by ae-regex")
+        }
+        "set-methods" | "upsert" => Some("the requested Set or Map methods are absent"),
+        "SharedArrayBuffer" => Some("SharedArrayBuffer is absent from ae-js-vm"),
+        "stable-array-sort" => Some("Array.prototype.sort is absent from ae-js-vm"),
+        "String.fromCodePoint"
+        | "String.prototype.at"
+        | "String.prototype.isWellFormed"
+        | "String.prototype.matchAll"
+        | "String.prototype.replaceAll"
+        | "String.prototype.toWellFormed"
+        | "String.prototype.trimEnd"
+        | "String.prototype.trimStart" => {
+            Some("the requested String capability is absent from ae-js-vm")
+        }
+        "Symbol.asyncIterator"
+        | "Symbol.hasInstance"
+        | "Symbol.isConcatSpreadable"
+        | "Symbol.match"
+        | "Symbol.matchAll"
+        | "Symbol.prototype.description"
+        | "Symbol.replace"
+        | "Symbol.search"
+        | "Symbol.species"
+        | "Symbol.split" => Some("the requested well-known Symbol is absent from ae-js-vm"),
+        "Temporal" | "canonical-tz" => Some("Temporal/time-zone support is absent from ae-js-vm"),
+        "uint8array-base64" => Some("Uint8Array base64/hex methods are absent from ae-js-vm"),
+        _ => None,
+    }
+}
+
+fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
+    let script = parse_script(&case.source).ok()?;
+    script.body.iter().find_map(unsupported_in_stmt)
+}
+
+fn unsupported_global(name: &str) -> Option<&'static str> {
+    match name {
+        "$262" => Some("$262"),
+        "AggregateError" => Some("AggregateError"),
+        "Atomics" => Some("Atomics"),
+        "Date" => Some("Date"),
+        "FinalizationRegistry" => Some("FinalizationRegistry"),
+        "Function" => Some("Function"),
+        "Intl" => Some("Intl"),
+        "Iterator" => Some("Iterator"),
+        "Promise" => Some("Promise"),
+        "Proxy" => Some("Proxy"),
+        "Reflect" => Some("Reflect"),
+        "ShadowRealm" => Some("ShadowRealm"),
+        "SharedArrayBuffer" => Some("SharedArrayBuffer"),
+        "Temporal" => Some("Temporal"),
+        "WeakRef" => Some("WeakRef"),
+        "eval" => Some("eval"),
+        "print" => Some("print"),
+        _ => None,
+    }
+}
+
+fn first_capability(
+    candidates: impl IntoIterator<Item = Option<&'static str>>,
+) -> Option<&'static str> {
+    candidates.into_iter().flatten().next()
+}
+
+fn unsupported_in_stmts(statements: &[Stmt]) -> Option<&'static str> {
+    statements.iter().find_map(unsupported_in_stmt)
+}
+
+fn unsupported_in_exprs(expressions: &[Expr]) -> Option<&'static str> {
+    expressions.iter().find_map(unsupported_in_expr)
+}
+
+fn unsupported_in_optional_expr(expression: Option<&Expr>) -> Option<&'static str> {
+    expression.and_then(unsupported_in_expr)
+}
+
+fn unsupported_in_stmt(statement: &Stmt) -> Option<&'static str> {
+    match statement {
+        Stmt::Empty | Stmt::Continue(_) | Stmt::Break(_) | Stmt::Debugger => None,
+        Stmt::Block(body) => unsupported_in_stmts(body),
+        Stmt::Expr(expression) | Stmt::Throw(expression) => unsupported_in_expr(expression),
+        Stmt::Var { decls, .. } => decls.iter().find_map(|decl| {
+            first_capability([
+                unsupported_in_binding(&decl.binding),
+                unsupported_in_optional_expr(decl.init.as_ref()),
+            ])
+        }),
+        Stmt::If {
+            test,
+            consequent,
+            alternate,
+        } => first_capability([
+            unsupported_in_expr(test),
+            unsupported_in_stmt(consequent),
+            alternate.as_deref().and_then(unsupported_in_stmt),
+        ]),
+        Stmt::While { test, body } => {
+            first_capability([unsupported_in_expr(test), unsupported_in_stmt(body)])
+        }
+        Stmt::Do { body, test } => {
+            first_capability([unsupported_in_stmt(body), unsupported_in_expr(test)])
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => first_capability([
+            init.as_ref().and_then(unsupported_in_for_init),
+            unsupported_in_optional_expr(test.as_ref()),
+            unsupported_in_optional_expr(update.as_ref()),
+            unsupported_in_stmt(body),
+        ]),
+        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+            first_capability([
+                unsupported_in_for_left(left),
+                unsupported_in_expr(right),
+                unsupported_in_stmt(body),
+            ])
+        }
+        Stmt::Return(expression) => unsupported_in_optional_expr(expression.as_ref()),
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => first_capability([
+            unsupported_in_stmts(block),
+            handler.as_ref().and_then(|catch| {
+                first_capability([
+                    catch.param.as_ref().and_then(unsupported_in_binding),
+                    unsupported_in_stmts(&catch.body),
+                ])
+            }),
+            finalizer.as_deref().and_then(unsupported_in_stmts),
+        ]),
+        Stmt::Function { func, .. } => unsupported_in_func(func),
+        Stmt::Class(class) => unsupported_in_class(class),
+        Stmt::Switch {
+            discriminant,
+            cases,
+        } => first_capability([
+            unsupported_in_expr(discriminant),
+            cases.iter().find_map(unsupported_in_switch_case),
+        ]),
+        Stmt::Label { body, .. } => unsupported_in_stmt(body),
+        Stmt::With { object, body } => {
+            first_capability([unsupported_in_expr(object), unsupported_in_stmt(body)])
+        }
+    }
+}
+
+fn unsupported_in_for_init(init: &ForInit) -> Option<&'static str> {
+    match init {
+        ForInit::Decl { decls, .. } => decls.iter().find_map(|decl| {
+            first_capability([
+                unsupported_in_binding(&decl.binding),
+                unsupported_in_optional_expr(decl.init.as_ref()),
+            ])
+        }),
+        ForInit::Expr(expression) => unsupported_in_expr(expression),
+    }
+}
+
+fn unsupported_in_for_left(left: &ForLeft) -> Option<&'static str> {
+    match left {
+        ForLeft::Decl { binding, .. } => unsupported_in_binding(binding),
+        ForLeft::Expr(expression) => unsupported_in_expr(expression),
+    }
+}
+
+fn unsupported_in_switch_case(case: &SwitchCase) -> Option<&'static str> {
+    first_capability([
+        unsupported_in_optional_expr(case.test.as_ref()),
+        unsupported_in_stmts(&case.body),
+    ])
+}
+
+fn unsupported_in_binding_element(element: &BindingElement) -> Option<&'static str> {
+    first_capability([
+        unsupported_in_binding(&element.binding),
+        unsupported_in_optional_expr(element.default.as_ref()),
+    ])
+}
+
+fn unsupported_in_binding_prop(prop: &BindingProp) -> Option<&'static str> {
+    first_capability([
+        unsupported_in_prop_key(&prop.key),
+        unsupported_in_binding(&prop.binding),
+        unsupported_in_optional_expr(prop.default.as_ref()),
+    ])
+}
+
+fn unsupported_in_binding(binding: &Binding) -> Option<&'static str> {
+    match binding {
+        Binding::Ident(_) => None,
+        Binding::Array { elements, rest } => first_capability([
+            elements
+                .iter()
+                .flatten()
+                .find_map(unsupported_in_binding_element),
+            rest.as_deref().and_then(unsupported_in_binding),
+        ]),
+        Binding::Object { props, rest } => first_capability([
+            props.iter().find_map(unsupported_in_binding_prop),
+            rest.as_deref().and_then(unsupported_in_binding),
+        ]),
+    }
+}
+
+fn unsupported_in_prop_key(key: &PropKey) -> Option<&'static str> {
+    match key {
+        PropKey::Computed(expression) => unsupported_in_expr(expression),
+        PropKey::Ident(_) | PropKey::String(_) | PropKey::Number(_) => None,
+    }
+}
+
+fn unsupported_in_func(func: &Func) -> Option<&'static str> {
+    first_capability([
+        func.params.iter().find_map(unsupported_in_binding_element),
+        func.rest.as_deref().and_then(unsupported_in_binding),
+        unsupported_in_stmts(&func.body),
+        func.expression.as_deref().and_then(unsupported_in_expr),
+    ])
+}
+
+fn unsupported_in_class(class: &Class) -> Option<&'static str> {
+    first_capability([
+        class.super_class.as_deref().and_then(unsupported_in_expr),
+        class.elements.iter().find_map(|element| match element {
+            ClassElement::Method { key, func, .. } => {
+                first_capability([unsupported_in_prop_key(key), unsupported_in_func(func)])
+            }
+            ClassElement::Field { key, init, .. } => first_capability([
+                unsupported_in_prop_key(key),
+                unsupported_in_optional_expr(init.as_ref()),
+            ]),
+        }),
+    ])
+}
+
+fn unsupported_in_obj_prop(prop: &ObjProp) -> Option<&'static str> {
+    match prop {
+        ObjProp::Value { key, value, .. } => {
+            first_capability([unsupported_in_prop_key(key), unsupported_in_expr(value)])
+        }
+        ObjProp::Method { key, func, .. } => {
+            first_capability([unsupported_in_prop_key(key), unsupported_in_func(func)])
+        }
+        ObjProp::Spread(expression) => unsupported_in_expr(expression),
+    }
+}
+
+fn unsupported_in_arg(argument: &Arg) -> Option<&'static str> {
+    match argument {
+        Arg::Expr(expression) | Arg::Spread(expression) => unsupported_in_expr(expression),
+    }
+}
+
+fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
+    match expression {
+        Expr::Ident(name) => unsupported_global(name),
+        Expr::This
+        | Expr::Super
+        | Expr::NewTarget
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::BigInt(_)
+        | Expr::String { .. }
+        | Expr::Regex { .. } => None,
+        Expr::Array(items) => items.iter().flatten().find_map(unsupported_in_expr),
+        Expr::Object(props) => props.iter().find_map(unsupported_in_obj_prop),
+        Expr::Paren(inner) | Expr::Spread(inner) => unsupported_in_expr(inner),
+        Expr::Function(func) | Expr::Arrow(func) => unsupported_in_func(func),
+        Expr::Class(class) => unsupported_in_class(class),
+        Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
+            unsupported_in_expr(argument)
+        }
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            first_capability([unsupported_in_expr(left), unsupported_in_expr(right)])
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => first_capability([
+            unsupported_in_expr(test),
+            unsupported_in_expr(consequent),
+            unsupported_in_expr(alternate),
+        ]),
+        Expr::Call {
+            callee, arguments, ..
+        }
+        | Expr::New {
+            callee, arguments, ..
+        } => first_capability([
+            unsupported_in_expr(callee),
+            arguments.iter().find_map(unsupported_in_arg),
+        ]),
+        Expr::Member {
+            object, property, ..
+        } => first_capability([unsupported_in_expr(object), unsupported_in_expr(property)]),
+        Expr::Sequence(expressions) => unsupported_in_exprs(expressions),
+        Expr::Template(parts) => parts.iter().find_map(|part| match part {
+            TemplatePart::Text(_) => None,
+            TemplatePart::Expr(expression) => unsupported_in_expr(expression),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::test262::{Test262Error, parse_test262_frontmatter};
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> io::Result<Self> {
+            let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "ae-testing-test262-vm-{name}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(root.join("harness"))?;
+            fs::create_dir_all(root.join("test"))?;
+            let fixture = Self { root };
+            fixture.write(
+                "harness/assert.js",
+                "function assert(value, message) {\n\
+                 \x20 if (value !== true) throw new Test262Error(message || 'assert');\n\
+                 }\n\
+                 assert.sameValue = function(actual, expected, message) {\n\
+                 \x20 if (actual !== expected) throw new Test262Error(message || 'not same');\n\
+                 };\n",
+            )?;
+            fixture.write(
+                "harness/sta.js",
+                "function Test262Error(message) {\n\
+                 \x20 if (!(this instanceof Test262Error)) return new Test262Error(message);\n\
+                 \x20 this.message = message || '';\n\
+                 }\n",
+            )?;
+            Ok(fixture)
+        }
+
+        fn write(&self, relative: &str, source: &str) -> io::Result<()> {
+            let path = self.root.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, source)
+        }
+
+        fn harness(&self) -> PathBuf {
+            self.root.join("harness")
+        }
+
+        fn executor(&self) -> Result<AeJsVmTest262Executor, Test262ExecutionError> {
+            AeJsVmTest262Executor::new(self.harness())
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn case(source: &str) -> Result<Test262Case, Test262Error> {
+        Ok(Test262Case {
+            test_id: "synthetic/case.js".to_owned(),
+            path: PathBuf::from("synthetic/case.js"),
+            source: source.to_owned(),
+            metadata: parse_test262_frontmatter(source)?,
+        })
+    }
+
+    fn execute(
+        executor: &AeJsVmTest262Executor,
+        source: &str,
+    ) -> Result<Result<JsCompletion, Test262ExecutionError>, Test262Error> {
+        let case = case(source)?;
+        Ok(executor.execute(Test262Tier::Tier0Interpreter, &case))
+    }
+
+    #[test]
+    fn executes_positive_test_in_real_tier0_realm() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("positive")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            "/*---\ndescription: positive synthetic\n---*/\nassert.sameValue(1 + 2, 3);\n",
+        )??;
+        assert_eq!(outcome, JsCompletion::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn evaluates_default_and_declared_harness_includes_in_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("includes")?;
+        fixture.write(
+            "harness/first.js",
+            "function firstInclude() { return 40; }\n",
+        )?;
+        fixture.write(
+            "harness/second.js",
+            "function secondInclude() { return firstInclude() + 2; }\n",
+        )?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            "/*---\ndescription: include ordering\nincludes: [first.js, second.js]\n---*/\nassert.sameValue(secondInclude(), 42);\n",
+        )??;
+        assert_eq!(outcome, JsCompletion::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_tests_receive_no_harness_or_strict_transformation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("raw")?;
+        fixture.write(
+            "harness/extra.js",
+            "function extraInclude() { return true; }\n",
+        )?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            "/*---\ndescription: raw synthetic\nflags: [raw]\nincludes: [extra.js]\n---*/\nif (typeof extraInclude !== 'undefined') throw 'include leaked';\nif (typeof assert !== 'undefined') throw 'default include leaked';\nsloppyRawBinding = 1;\n",
+        )??;
+        assert_eq!(outcome, JsCompletion::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn strictness_flags_select_real_execution_modes() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("strictness")?;
+        let executor = fixture.executor()?;
+        let sloppy = execute(
+            &executor,
+            "/*---\ndescription: sloppy synthetic\nflags: [noStrict]\n---*/\nsloppyTestBinding = 1;\n",
+        )??;
+        assert_eq!(sloppy, JsCompletion::Normal);
+
+        let strict = execute(
+            &executor,
+            "/*---\ndescription: strict synthetic\nflags: [onlyStrict]\n---*/\nstrictTestBinding = 1;\n",
+        )??;
+        assert!(matches!(
+            strict,
+            JsCompletion::Throw { ref error_type, .. } if error_type == "ReferenceError"
+        ));
+
+        let both = execute(
+            &executor,
+            "/*---\ndescription: both modes synthetic\n---*/\nbothModeBinding = 1;\n",
+        )??;
+        assert!(matches!(
+            both,
+            JsCompletion::Throw { ref error_type, .. } if error_type == "ReferenceError"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn negative_runtime_and_parse_expectations_use_structured_completions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("negative")?;
+        let executor = fixture.executor()?;
+        let runtime = execute(
+            &executor,
+            "/*---\ndescription: negative runtime\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\nthrow new TypeError('expected');\n",
+        )??;
+        assert!(matches!(
+            runtime,
+            JsCompletion::Throw { ref error_type, .. } if error_type == "TypeError"
+        ));
+        let runtime_case = case(
+            "/*---\ndescription: negative runtime\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\nthrow new TypeError('expected');\n",
+        )?;
+        assert!(completion_satisfies_metadata(
+            &runtime_case.metadata,
+            &runtime
+        ));
+
+        let parse = execute(
+            &executor,
+            "/*---\ndescription: negative parse\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nvar 1bad;\n",
+        )??;
+        assert!(matches!(
+            parse,
+            JsCompletion::ParseError { ref error_type, .. } if error_type == "SyntaxError"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_syntax_is_a_capability_error_not_a_negative_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("unsupported-syntax")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            "/*---\ndescription: unsupported generator\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nfunction* unsupported() {}\n",
+        )?;
+        let Err(error) = outcome else {
+            return Err("unsupported generator became a JavaScript completion".into());
+        };
+        assert!(error.message.contains("capability") || error.message.contains("unavailable"));
+        Ok(())
+    }
+
+    #[test]
+    fn module_async_features_and_missing_host_capabilities_are_visible()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("capabilities")?;
+        let executor = fixture.executor()?;
+        for (source, expected) in [
+            (
+                "/*---\ndescription: module\nflags: [module]\n---*/\n1;\n",
+                "module execution is unavailable",
+            ),
+            (
+                "/*---\ndescription: async\nflags: [async]\n---*/\n1;\n",
+                "async execution is unavailable",
+            ),
+            (
+                "/*---\ndescription: promise feature\nfeatures: [Promise]\n---*/\n1;\n",
+                "feature 'Promise' is unavailable",
+            ),
+            (
+                "/*---\ndescription: eval\n---*/\neval('1');\n",
+                "capability 'eval'",
+            ),
+        ] {
+            let outcome = execute(&executor, source)?;
+            let Err(error) = outcome else {
+                return Err(
+                    format!("capability-limited case unexpectedly completed: {expected}").into(),
+                );
+            };
+            assert!(
+                error.message.contains(expected),
+                "{} did not contain {expected:?}",
+                error.message
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn harness_include_failures_are_harness_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("harness-failure")?;
+        fixture.write("harness/bad.js", "throw new Error('harness failure');\n")?;
+        let executor = fixture.executor()?;
+        let missing = execute(
+            &executor,
+            "/*---\ndescription: missing include\nincludes: [missing.js]\n---*/\n1;\n",
+        )?;
+        assert!(matches!(missing, Err(ref error) if error.message.contains("missing.js")));
+        let throwing = execute(
+            &executor,
+            "/*---\ndescription: throwing include\nincludes: [bad.js]\n---*/\n1;\n",
+        )?;
+        assert!(matches!(
+            throwing,
+            Err(ref error) if error.message.contains("did not complete normally")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_tiers_are_not_substituted_with_tier0() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = Fixture::new("tiers")?;
+        let executor = fixture.executor()?;
+        let test = case("/*---\ndescription: tiers\n---*/\n1;\n")?;
+        for tier in [
+            Test262Tier::Tier1BaselineJit,
+            Test262Tier::Tier2FastOptimizingJit,
+            Test262Tier::Tier3PeakOptimizingCompiler,
+        ] {
+            assert!(executor.execute(tier, &test).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_derived_representative_fixture_executes_inline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Copied inline from upstream Test262 (Sputnik addition evaluation-order coverage),
+        // including its license/header and metadata; there is no file dependency.
+        let source = r"// Copyright 2009 the Sputnik authors.  All rights reserved.
+// This code is governed by the BSD license found in the LICENSE file.
+
+/*---
+info: First expression is evaluated first, and then second expression
+es5id: 11.6.1_A2.4_T4
+description: Checking with undeclarated variables
+flags: [noStrict]
+---*/
+
+//CHECK#1
+if ((y = 1) + y !== 2) {
+  throw new Test262Error('#1: (y = 1) + y === 2. Actual: ' + ((y = 1) + y));
+}
+";
+        let fixture = Fixture::new("upstream-inline")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(&executor, source)??;
+        assert_eq!(outcome, JsCompletion::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn include_paths_cannot_escape_harness() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("include-escape")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            "/*---\ndescription: escaping include\nincludes: [../outside.js]\n---*/\n1;\n",
+        )?;
+        assert!(matches!(
+            outcome,
+            Err(ref error) if error.message.contains("escapes the harness")
+        ));
+        assert!(!Path::new("../outside.js").is_absolute());
+        Ok(())
+    }
+}

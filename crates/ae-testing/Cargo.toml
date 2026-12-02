@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 ae-base.workspace = true
 ae-ipc-schema.workspace = true
+ae-js-syntax.workspace = true
+ae-js-vm.workspace = true
 ae-kernel.workspace = true
 ae-specgen.workspace = true
 

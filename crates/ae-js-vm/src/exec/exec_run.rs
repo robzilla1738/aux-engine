@@ -642,7 +642,7 @@ impl<'gc> Interp<'gc> {
             Op::ArrayElem { arr, src } => {
                 let arr = self.read_reg(arr)?;
                 let value = self.read_reg(src)?;
-                self.array_push_value(arr, value)
+                self.create_data_push(arr, value)
             }
             Op::ArrayHole { arr } => {
                 let arr = self.read_reg(arr)?;

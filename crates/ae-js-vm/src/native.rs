@@ -1840,7 +1840,7 @@ fn array_ctor<'gc>(
     let array = vm.new_array()?;
     for (index, value) in args.iter().copied().enumerate() {
         let idx = u32::try_from(index).map_err(|_| host("array length overflow"))?;
-        vm.set_index(array, idx, value)?;
+        vm.create_data_index(array, idx, value)?;
     }
     if construct {
         apply_new_target(vm, array, new_target)
@@ -2209,7 +2209,7 @@ fn object_keys<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fai
     for (index, key) in keys.iter().enumerate() {
         let idx = u32::try_from(index).map_err(|_| host("keys length overflow"))?;
         let value = vm.new_string(key)?;
-        vm.set_index(array, idx, value)?;
+        vm.create_data_index(array, idx, value)?;
     }
     Ok(array)
 }
@@ -2445,14 +2445,14 @@ fn object_get_own_property_descriptor<'gc>(
     if desc.accessor {
         let getter = desc.getter.unwrap_or_else(Val::undef);
         let setter = desc.setter.unwrap_or_else(Val::undef);
-        vm.set_str(out, "get", getter, true)?;
-        vm.set_str(out, "set", setter, true)?;
+        vm.create_data_str(out, "get", getter)?;
+        vm.create_data_str(out, "set", setter)?;
     } else {
-        vm.set_str(out, "value", desc.value, true)?;
-        vm.set_str(out, "writable", Val::bool(desc.writable), true)?;
+        vm.create_data_str(out, "value", desc.value)?;
+        vm.create_data_str(out, "writable", Val::bool(desc.writable))?;
     }
-    vm.set_str(out, "enumerable", Val::bool(desc.enumerable), true)?;
-    vm.set_str(out, "configurable", Val::bool(desc.configurable), true)?;
+    vm.create_data_str(out, "enumerable", Val::bool(desc.enumerable))?;
+    vm.create_data_str(out, "configurable", Val::bool(desc.configurable))?;
     Ok(out)
 }
 
@@ -2475,7 +2475,7 @@ fn object_get_own_property_keys<'gc>(
             (_, true) => None,
         };
         if let Some(value) = value {
-            vm.set_index(out, index, value)?;
+            vm.create_data_index(out, index, value)?;
             index = index.saturating_add(1);
         }
     }
@@ -2696,7 +2696,7 @@ fn array_map<'gc>(
                 &[value, Val::number(f64::from(index)), this],
                 CallMode::Call,
             )?;
-            vm.set_index(out, index, mapped)?;
+            vm.create_data_index(out, index, mapped)?;
         }
     }
     vm.set_length(out, f64::from(len))?;
@@ -2726,7 +2726,7 @@ fn array_filter<'gc>(
                 CallMode::Call,
             )?;
             if vm.to_boolean(keep)? {
-                vm.set_index(out, next, value)?;
+                vm.create_data_index(out, next, value)?;
                 next = next.saturating_add(1);
             }
         }
@@ -2809,7 +2809,7 @@ fn array_slice<'gc>(
     for index in from..to {
         if vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
-            vm.set_index(out, next, value)?;
+            vm.create_data_index(out, next, value)?;
         }
         next = next.saturating_add(1);
     }
@@ -3002,7 +3002,7 @@ fn flatten_into<'gc>(
         let Some(next) = target.checked_add(1) else {
             return Err(vm.type_error("Invalid array length"));
         };
-        vm.set_index(out, target, element)?;
+        vm.create_data_index(out, target, element)?;
         target = next;
     }
     vm.set_length(out, f64::from(target))
@@ -3106,12 +3106,12 @@ fn array_concat<'gc>(
             for index in 0..len {
                 if vm.has_index(part, index)? {
                     let value = vm.get_index(part, index)?;
-                    vm.set_index(out, next, value)?;
+                    vm.create_data_index(out, next, value)?;
                 }
                 next = next.saturating_add(1);
             }
         } else {
-            vm.set_index(out, next, part)?;
+            vm.create_data_index(out, next, part)?;
             next = next.saturating_add(1);
         }
     }
@@ -3279,7 +3279,7 @@ fn str_split<'gc>(
     }
     if vm.is_undefined(sep) {
         let value = vm.new_string(&text)?;
-        vm.set_index(out, 0, value)?;
+        vm.create_data_index(out, 0, value)?;
         return Ok(out);
     }
     if vm.is_regexp(sep)? {
@@ -3295,7 +3295,7 @@ fn str_split<'gc>(
             }
             let piece = String::from_utf16_lossy(&[unit]);
             let value = vm.new_string(&piece)?;
-            vm.set_index(out, index, value)?;
+            vm.create_data_index(out, index, value)?;
             index = index.saturating_add(1);
         }
         return Ok(out);
@@ -3306,7 +3306,7 @@ fn str_split<'gc>(
             break;
         }
         let value = vm.new_string(part)?;
-        vm.set_index(out, index, value)?;
+        vm.create_data_index(out, index, value)?;
         index = index.saturating_add(1);
     }
     Ok(out)
@@ -3934,7 +3934,7 @@ fn split_regexp<'gc>(
             u32::try_from(found.start).unwrap_or(u32::MAX),
         );
         let value = vm.new_string(&piece)?;
-        vm.set_index(out, index, value)?;
+        vm.create_data_index(out, index, value)?;
         index = index.saturating_add(1);
         last = found.end;
         cursor = if found.end == found.start {
@@ -3953,7 +3953,7 @@ fn split_regexp<'gc>(
             u32::try_from(units.len()).unwrap_or(u32::MAX),
         );
         let value = vm.new_string(&piece)?;
-        vm.set_index(out, index, value)?;
+        vm.create_data_index(out, index, value)?;
     }
     Ok(out)
 }
@@ -4082,7 +4082,7 @@ impl Json<'_> {
         let mut index = 0u32;
         loop {
             let value = self.value(vm)?;
-            vm.set_index(array, index, value)?;
+            vm.create_data_index(array, index, value)?;
             index = index.saturating_add(1);
             self.skip();
             match self.bump() {
@@ -4111,7 +4111,7 @@ impl Json<'_> {
                 return Err(vm.syntax_error("JSON parse error"));
             }
             let value = self.value(vm)?;
-            vm.set_str(obj, &key, value, true)?;
+            vm.create_data_str(obj, &key, value)?;
             self.skip();
             match self.bump() {
                 Some(',') => {}

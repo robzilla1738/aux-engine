@@ -2277,4 +2277,61 @@ mod tests {
         assert_eq!(eval(&mut realm, "finSnap")?, "done:through");
         Ok(())
     }
+
+    #[test]
+    fn inherited_empty_array_index_setter_does_not_recurse() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "Object.defineProperty(Array.prototype, 0, { set: function() {} }); var a = []; a[0] = 42;",
+        )?;
+        // The inherited setter is terminal: it does not create an own element
+        // on the receiver, and the empty setter invocation completes normally.
+        assert_eq!(eval(&mut realm, "typeof a[0]")?, "undefined");
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_array_index_setter_is_called_once_with_receiver() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var calls = 0; var receiverOk = false; var thrownOk = false; var a = []; Object.defineProperty(Array.prototype, 0, { set: function(value) { calls++; receiverOk = this === a && value === 42; throw 'boom'; }, configurable: true }); try { a[0] = 42; } catch (error) { thrownOk = error === 'boom'; }",
+        )?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "calls === 1 && receiverOk && thrownOk && a[0] === undefined"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn promise_combinator_result_arrays_bypass_index_setters() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var setterCalls = 0; Object.defineProperty(Array.prototype, 0, { set: function() { setterCalls++; }, configurable: true }); var allOut = 'pending'; Promise.all([42]).then(function(values) { allOut = setterCalls === 0 && values[0] === 42 && values.length === 1 ? 'ok' : 'bad'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "allOut")?, "ok");
+        eval(
+            &mut realm,
+            "setterCalls = 0; var settledOut = 'pending'; Promise.allSettled([43]).then(function(values) { settledOut = setterCalls === 0 && values[0].status === 'fulfilled' && values[0].value === 43 && values.length === 1 ? 'ok' : 'bad'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "settledOut")?, "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn spec_internal_array_creation_bypasses_index_setters() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var setterCalls = 0; Object.defineProperty(Array.prototype, 0, { set: function() { setterCalls++; }, configurable: true }); var literal = [1]; var constructed = Array('x'); var keys = Object.keys({a: 1}); var mapped = [2].map(function(value) { return value; }); var internalOk = literal[0] === 1 && constructed[0] === 'x' && keys[0] === 'a' && mapped[0] === 2 && setterCalls === 0;",
+        )?;
+        assert_eq!(eval(&mut realm, "internalOk")?, "true");
+        Ok(())
+    }
 }

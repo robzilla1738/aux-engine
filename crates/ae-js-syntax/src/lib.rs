@@ -156,6 +156,12 @@ mod tests {
         assert!(script("async function f() { function g() { var await = 1; return await; } }").is_ok());
         assert!(script("class C { async constructor() {} }").is_err());
         assert!(script("async function* g() {}").is_err());
+        assert!(script("async function await() {}").is_ok());
+        assert!(script("async function f() { function await() {} }").is_err());
+        assert!(script(r"void \u0061sync function f() {}").is_err());
+        assert!(script("async function f(await) {}").is_err());
+        assert!(script("async function f(x = await) {}").is_err());
+        assert!(script("var bad = async (await) => 1;").is_err());
         Ok(())
     }
 

@@ -1394,8 +1394,13 @@ impl Compiler {
             Role::Method => (false, false, false),
             Role::Constructor { derived } => (false, derived, true),
         };
+        let required = func
+            .params
+            .iter()
+            .position(|param| param.default.is_some())
+            .unwrap_or(func.params.len());
         let length =
-            u32::try_from(func.params.len()).map_err(|_| err("parameter count overflow"))?;
+            u32::try_from(required).map_err(|_| err("parameter count overflow"))?;
         let idx = self.push_func(FuncMeta {
             name: func.name.clone(),
             length,

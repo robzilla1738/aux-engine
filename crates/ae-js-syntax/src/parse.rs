@@ -251,7 +251,7 @@ impl<'a> Parser<'a> {
             Tok::Kw(Kw::Export) => Err(self.err("export declarations are not implemented")),
             Tok::Kw(Kw::Enum) => Err(self.err("'enum' is reserved")),
             Tok::Ident(_) => {
-                if self.cur_is("async") {
+                if self.cur_is_exact("async") {
                     let mark = self.mark();
                     self.advance()?;
                     if self.at_kw(Kw::Function) && !self.cur.newline_before {
@@ -279,6 +279,18 @@ impl<'a> Parser<'a> {
 
     fn cur_is(&self, name: &str) -> bool {
         matches!(&self.cur.kind, Tok::Ident(got) if got == name)
+    }
+
+    /// Contextual keywords are terminals and must be spelled exactly; an
+    /// identifier produced through a Unicode escape is not the `async` terminal
+    /// (ECMA-262 §2.1, §12.7.2, and §14.6).
+    fn cur_is_exact(&self, name: &str) -> bool {
+        self.cur_is(name)
+            && self
+                .lex
+                .source()
+                .get(self.cur.offset..self.cur.offset.saturating_add(name.len()))
+                == Some(name)
     }
 
     fn follows_colon(&mut self) -> Result<bool, SyntaxError> {
@@ -1031,7 +1043,7 @@ impl<'a> Parser<'a> {
         self.depth(depth)?;
         match self.cur.kind.clone() {
             Tok::Ident(name) => {
-                if name == "async" {
+                if name == "async" && self.cur_is_exact("async") {
                     let mark = self.mark();
                     self.advance()?;
                     if self.at_kw(Kw::Function) && !self.cur.newline_before {
@@ -1162,17 +1174,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn lookahead_is_arrow(&mut self) -> Result<bool, SyntaxError> {
-        let mark = self.mark();
-        let name = self.ident_text().is_some();
-        if name {
-            self.advance()?;
-        }
-        let yes = self.cur.kind == Tok::Arrow;
-        self.rewind(mark);
-        Ok(yes)
-    }
-
     /// Scans a parenthesized `async` arrow head without committing to it. The
     /// delimiter scan is deliberately lexical: malformed input rewinds and is
     /// then reported by the ordinary expression parser.
@@ -1281,6 +1282,7 @@ impl<'a> Parser<'a> {
         })();
         self.in_async = outer_async;
         let (body, expression, strict) = parsed?;
+        reject_formals_body_duplicates(&params, rest.as_deref(), &body)?;
         Ok(Expr::Arrow(Func {
             name: None,
             params,
@@ -1347,7 +1349,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_obj_prop(&mut self, depth: u32) -> Result<ObjProp, SyntaxError> {
-        if self.cur_is("async") {
+        if self.cur_is_exact("async") {
             let mark = self.mark();
             self.advance()?;
             if !self.cur.newline_before
@@ -1488,7 +1490,6 @@ impl<'a> Parser<'a> {
         is_async: bool,
     ) -> Result<Func, SyntaxError> {
         let outer_async = self.in_async;
-        self.in_async = false;
         let name = if method {
             None
         } else if expression {
@@ -1500,9 +1501,7 @@ impl<'a> Parser<'a> {
         } else {
             Some(self.take_name(strict_inherit, false)?)
         };
-        if is_async && name.as_deref() == Some("await") {
-            return Err(self.err("'await' is not a valid async function name"));
-        }
+        self.in_async = false;
         self.expect(Tok::LParen, "'('")?;
         let params_result = self.parse_params(depth + 1);
         let (params, rest) = params_result?;
@@ -1529,6 +1528,7 @@ impl<'a> Parser<'a> {
         } else if params_are_non_simple(&params, rest.as_deref()) {
             reject_duplicate_or_strict_params(&params, rest.as_deref())?;
         }
+        reject_formals_body_duplicates(&params, rest.as_deref(), &body)?;
         Ok(Func {
             name,
             params,
@@ -1832,7 +1832,7 @@ impl<'a> Parser<'a> {
         &mut self,
         depth: u32,
     ) -> Result<(PropKey, Option<String>, MethodKind, bool), SyntaxError> {
-        if self.cur_is("async") {
+        if self.cur_is_exact("async") {
             let mark = self.mark();
             self.advance()?;
             if !self.cur.newline_before
@@ -2315,6 +2315,81 @@ fn reject_duplicate_or_strict_params(
     Ok(())
 }
 
+/// Implements the early error that function formal parameter names are disjoint
+/// from the body's directly lexically declared names (ECMA-262 §14.1.2,
+/// applied to async functions by §14.6 and arrows by §14.2).
+fn reject_formals_body_duplicates(
+    params: &[BindingElement],
+    rest: Option<&Binding>,
+    body: &[Stmt],
+) -> Result<(), SyntaxError> {
+    let mut formals = Vec::new();
+    for param in params {
+        binding_names(&param.binding, &mut formals);
+    }
+    if let Some(rest) = rest {
+        binding_names(rest, &mut formals);
+    }
+    for stmt in body {
+        match stmt {
+            Stmt::Var { kind, decls } if !matches!(kind, VarKind::Var) => {
+                for decl in decls {
+                    let mut names = Vec::new();
+                    binding_names(&decl.binding, &mut names);
+                    for name in names {
+                        if formals.iter().any(|formal| formal == &name) {
+                            return Err(SyntaxError {
+                                message: format!(
+                                    "formal parameter '{name}' duplicates a lexical declaration"
+                                ),
+                                line: 1,
+                                column: 1,
+                            });
+                        }
+                    }
+                }
+            }
+            Stmt::Class(class) => {
+                if let Some(name) = &class.name {
+                    if formals.iter().any(|formal| formal == name) {
+                        return Err(SyntaxError {
+                            message: format!(
+                                "formal parameter '{name}' duplicates a lexical declaration"
+                            ),
+                            line: 1,
+                            column: 1,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn binding_names(binding: &Binding, names: &mut Vec<String>) {
+    match binding {
+        Binding::Ident(name) => names.push(name.clone()),
+        Binding::Array { elements, rest } => {
+            for element in elements.iter().flatten() {
+                binding_names(&element.binding, names);
+            }
+            if let Some(rest) = rest {
+                binding_names(rest, names);
+            }
+        }
+        Binding::Object { props, rest } => {
+            for prop in props {
+                binding_names(&prop.binding, names);
+            }
+            if let Some(rest) = rest {
+                binding_names(rest, names);
+            }
+        }
+    }
+}
+
 fn collect_binding(binding: &Binding, names: &mut Vec<String>) -> Result<(), SyntaxError> {
     match binding {
         Binding::Ident(name) => {
@@ -2459,10 +2534,52 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
 
 fn enforce_func(func: &Func) -> Result<(), SyntaxError> {
     if func.strict {
+        if let Some(name) = &func.name {
+            reject_strict_binding_name(name)?;
+        }
+        reject_duplicate_or_strict_params(&func.params, func.rest.as_deref())?;
+        for param in &func.params {
+            enforce_strict_binding(&param.binding)?;
+        }
+        if let Some(rest) = &func.rest {
+            enforce_strict_binding(rest)?;
+        }
         enforce_strict_list(&func.body)?;
         if let Some(expr) = &func.expression {
             enforce_strict_expr(expr)?;
         }
+    }
+    Ok(())
+}
+
+fn enforce_strict_binding(binding: &Binding) -> Result<(), SyntaxError> {
+    let mut names = Vec::new();
+    binding_names(binding, &mut names);
+    for name in names {
+        reject_strict_binding_name(&name)?;
+    }
+    Ok(())
+}
+
+fn reject_strict_binding_name(name: &str) -> Result<(), SyntaxError> {
+    let strict_reserved = matches!(
+        name,
+        "implements"
+            | "interface"
+            | "let"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "static"
+            | "yield"
+    );
+    if strict_reserved || name == "eval" || name == "arguments" {
+        return Err(SyntaxError {
+            message: format!("'{name}' is not a valid binding name in strict mode"),
+            line: 1,
+            column: 1,
+        });
     }
     Ok(())
 }

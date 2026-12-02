@@ -5,6 +5,8 @@
 //! §13.11–§13.15 (operators), §14.7 (iteration), §14.15 (`try`), §22.2 (RegExp),
 //! §25.5 (JSON).
 
+use std::collections::BTreeSet;
+
 use ae_gc::{EphemeronMapId, Gc};
 use ae_js_bytecode::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
@@ -29,12 +31,11 @@ use crate::native::{
 use crate::value::{self, TAG_UNINIT};
 
 use super::super::exec_run::{
-    array_length, fail_gc, json_escape, parse_key, prop_matches, slice_units, stored_key,
-    utf16_units, write_slot,
+    fail_gc, json_escape, parse_key, prop_matches, slice_units, stored_key, utf16_units, write_slot,
 };
 use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
-    ReMatch, TryRec, Val, host,
+    PropertyDesc, ReMatch, TryRec, Val, host,
 };
 
 /// `ToNumeric` result (ECMA-262 §7.1.3).
@@ -53,6 +54,15 @@ pub(in crate::exec) struct PropView {
     edge: u32,
     getter: u32,
     setter: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ElementView {
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+    imm: u64,
+    edge: u32,
 }
 
 struct EnvSnap<'gc> {
@@ -95,7 +105,7 @@ enum Invoke<'gc> {
 }
 
 impl<'gc> Interp<'gc> {
-    pub(in super::super) fn get(
+    pub(crate) fn get(
         &mut self,
         obj: Val<'gc>,
         key: PKey,
@@ -134,7 +144,7 @@ impl<'gc> Interp<'gc> {
         self.get(obj, key, obj)
     }
 
-    pub(in super::super) fn set(
+    pub(crate) fn set(
         &mut self,
         obj: Val<'gc>,
         key: PKey,
@@ -151,7 +161,25 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return self.strict_fail(strict, "Cannot assign to a primitive");
         };
-        self.walk_set(cell, &key, value, receiver, strict)
+        if self.walk_set(cell, &key, value, receiver)? {
+            Ok(())
+        } else {
+            self.strict_fail(strict, "Cannot assign to property")
+        }
+    }
+
+    /// Boolean-returning object-model `[[Set]]` entry point used by `Reflect.set`.
+    pub(crate) fn set_property_status(
+        &mut self,
+        obj: Val<'gc>,
+        key: PKey,
+        value: Val<'gc>,
+        receiver: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(false);
+        };
+        self.walk_set(cell, &key, value, receiver)
     }
 
     pub(crate) fn set_str(
@@ -165,7 +193,7 @@ impl<'gc> Interp<'gc> {
         self.set(obj, key, value, obj, strict)
     }
 
-    pub(in super::super) fn val_key(&mut self, val: Val<'gc>) -> Result<PKey, Fail<'gc>> {
+    pub(crate) fn val_key(&mut self, val: Val<'gc>) -> Result<PKey, Fail<'gc>> {
         self.to_property_key(val)
     }
 
@@ -256,7 +284,7 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    pub(in super::super) fn delete(
+    pub(crate) fn delete(
         &mut self,
         obj: Val<'gc>,
         key: PKey,
@@ -320,8 +348,11 @@ impl<'gc> Interp<'gc> {
         }
         if let PKey::Index(index) = key {
             if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
-                && self.element_at(cell, index)?.is_some()
+                && let Some(element) = self.element_at(cell, index)?
             {
+                if !element.configurable {
+                    return self.reject_delete(strict);
+                }
                 self.scope
                     .mutate_cell(cell, |object, _| {
                         object.elements.remove(&index);
@@ -400,7 +431,14 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = obj.cell {
             let kind = self.kind(cell)?;
             if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
-                return self.assign_length(cell, Val::number(len));
+                if self.define_own_property(
+                    obj,
+                    &PKey::Str("length".to_owned()),
+                    PropertyDesc::data_value(Val::number(len)),
+                )? {
+                    return Ok(());
+                }
+                return Err(self.type_error("Cannot assign to read-only array length"));
             }
         }
         self.set_str(obj, "length", Val::number(len), true)
@@ -628,6 +666,15 @@ impl<'gc> Interp<'gc> {
         Ok(keys)
     }
 
+    /// Convert a property key back into a JavaScript value for `CreateArrayFromList`.
+    pub(crate) fn key_value(&mut self, key: &PKey) -> Result<Val<'gc>, Fail<'gc>> {
+        match key {
+            PKey::Sym(id) => Ok(Val::symbol(*id)),
+            PKey::Index(index) => self.new_string(&index.to_string()),
+            PKey::Str(text) => self.new_string(text),
+        }
+    }
+
     /// `[[GetOwnProperty]]` for the object shapes this tier implements.
     ///
     /// Spec: ECMA-262 §10.1.5.1, §10.4.2, §10.4.3.1, and §10.4.5.1.
@@ -660,11 +707,12 @@ impl<'gc> Interp<'gc> {
             }));
         }
         if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
             return Ok(Some(OwnProperty {
-                value: Val::number(self.scope.get(cell).map_err(fail_gc)?.length),
+                value: Val::number(object.length),
                 getter: None,
                 setter: None,
-                writable: true,
+                writable: object.length_writable,
                 enumerable: false,
                 configurable: kind == KIND_ARGUMENTS,
                 accessor: false,
@@ -794,22 +842,22 @@ impl<'gc> Interp<'gc> {
         }
         if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
             && let PKey::Index(index) = key
-            && let Some((imm, raw)) = self.element_at(cell, *index)?
+            && let Some(element) = self.element_at(cell, *index)?
         {
-            let value = self.read_edge(cell, imm, raw, move |object| {
+            let value = self.read_edge(cell, element.imm, element.edge, move |object| {
                 object
                     .elements
                     .get(index)
-                    .map(|slot| &slot.edge)
+                    .map(|element| &element.slot.edge)
                     .unwrap_or(&object.proto)
             })?;
             return Ok(Some(OwnProperty {
                 value,
                 getter: None,
                 setter: None,
-                writable: true,
-                enumerable: true,
-                configurable: true,
+                writable: element.writable,
+                enumerable: element.enumerable,
+                configurable: element.configurable,
                 accessor: false,
             }));
         }
@@ -902,161 +950,511 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(obj)? {
             return self.strict_fail(strict, "Cannot set prototype of a primitive");
         }
-        let Some(cell) = obj.cell else { return Ok(()) };
+        if self.set_prototype_status(obj, proto)? {
+            Ok(())
+        } else {
+            self.strict_fail(strict, "Cannot set prototype")
+        }
+    }
+
+    /// Ordinary `[[SetPrototypeOf]]` (ECMA-262 §10.1.2.1), including the
+    /// same-value, extensibility, and cycle Boolean failure cases.
+    pub(crate) fn set_prototype_status(
+        &mut self,
+        obj: Val<'gc>,
+        proto: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(false);
+        };
         let (_, extensible) = self.flags(cell)?;
         let next = proto.cell;
         let current = self.proto_of(cell)?;
         if same_opt(current, next) {
-            return Ok(());
+            return Ok(true);
         }
         if !extensible {
-            return self.strict_fail(strict, "Cannot set prototype of a non-extensible object");
+            return Ok(false);
         }
-        if let Some(next_cell) = next {
-            if self.proto_cycle(cell, next_cell)? {
-                return Err(self.type_error("Cyclic __proto__ value"));
-            }
+        if let Some(next_cell) = next
+            && self.proto_cycle(cell, next_cell)?
+        {
+            return Ok(false);
         }
         self.scope
             .write_field(cell, |object| &object.proto, next)
             .map_err(fail_gc)?;
+        Ok(true)
+    }
+
+    /// `ToPropertyDescriptor` (ECMA-262 §6.2.6.5), including inherited
+    /// descriptor fields and the exact evaluation order required by the spec.
+    pub(crate) fn property_descriptor(
+        &mut self,
+        obj: Val<'gc>,
+    ) -> Result<PropertyDesc<'gc>, Fail<'gc>> {
+        if !self.is_object(obj)? {
+            return Err(self.type_error("Property description must be an object"));
+        }
+        let mut desc = PropertyDesc::empty();
+        if self.has(obj, &PKey::Str("enumerable".to_owned()))? {
+            let value = self.get_str(obj, "enumerable")?;
+            desc.enumerable = Some(self.to_boolean(value)?);
+        }
+        if self.has(obj, &PKey::Str("configurable".to_owned()))? {
+            let value = self.get_str(obj, "configurable")?;
+            desc.configurable = Some(self.to_boolean(value)?);
+        }
+        if self.has(obj, &PKey::Str("value".to_owned()))? {
+            desc.value = Some(self.get_str(obj, "value")?);
+        }
+        if self.has(obj, &PKey::Str("writable".to_owned()))? {
+            let value = self.get_str(obj, "writable")?;
+            desc.writable = Some(self.to_boolean(value)?);
+        }
+        if self.has(obj, &PKey::Str("get".to_owned()))? {
+            let getter = self.get_str(obj, "get")?;
+            if !self.is_undefined(getter) && !self.is_callable(getter)? {
+                return Err(self.type_error("Getter must be a function"));
+            }
+            desc.getter = Some(getter);
+        }
+        if self.has(obj, &PKey::Str("set".to_owned()))? {
+            let setter = self.get_str(obj, "set")?;
+            if !self.is_undefined(setter) && !self.is_callable(setter)? {
+                return Err(self.type_error("Setter must be a function"));
+            }
+            desc.setter = Some(setter);
+        }
+        if desc.is_accessor() && desc.is_data() {
+            return Err(self.type_error("Invalid property descriptor"));
+        }
+        Ok(desc)
+    }
+
+    /// Object-model `[[DefineOwnProperty]]` returning the spec Boolean rather
+    /// than throwing for an incompatible descriptor.
+    ///
+    /// Spec: ECMA-262 §10.1.6, §10.4.2.1, and §10.4.5.4.
+    pub(crate) fn define_own_property(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+        desc: PropertyDesc<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(false);
+        };
+        let kind = self.kind(cell)?;
+        if kind == KIND_TYPED_ARRAY
+            && let Some(index) = self.typed_numeric_index(key)
+        {
+            return self.define_typed_index(cell, index, desc);
+        }
+        if kind == KIND_WEB_STORAGE
+            && let Some(key_units) = Self::storage_units_key(key)
+        {
+            // Web IDL §3.9.3 step 2: accessor descriptors cannot describe a
+            // named storage property; data descriptors invoke the named setter.
+            if desc.is_accessor() || !desc.is_data() {
+                return Err(self.type_error("Cannot redefine a Web Storage named property"));
+            }
+            let value = desc.value.unwrap_or_else(Val::undef);
+            let value = self.to_string(value)?;
+            self.storage_set_units(cell, key_units, utf16_units(&value))?;
+            return Ok(true);
+        }
+        if kind == KIND_ARRAY {
+            return self.array_define_own_property(cell, key, desc);
+        }
+        self.ordinary_define_property(cell, key, desc)
+    }
+
+    fn ordinary_define_property(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+        desc: PropertyDesc<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let current = self.own_property(Val::from_cell(cell), key)?;
+        let extensible = self.flags(cell)?.1;
+        self.validate_apply_property_descriptor(cell, key, extensible, desc, current)
+    }
+
+    /// `ValidateAndApplyPropertyDescriptor` (ECMA-262 §10.1.6.3).
+    fn validate_apply_property_descriptor(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+        extensible: bool,
+        desc: PropertyDesc<'gc>,
+        current: Option<OwnProperty<'gc>>,
+    ) -> Result<bool, Fail<'gc>> {
+        let Some(current) = current else {
+            if !extensible {
+                return Ok(false);
+            }
+            let enumerable = desc.enumerable.unwrap_or(false);
+            let configurable = desc.configurable.unwrap_or(false);
+            if desc.is_accessor() {
+                self.write_complete_property(
+                    cell,
+                    key,
+                    true,
+                    Val::undef(),
+                    false,
+                    enumerable,
+                    configurable,
+                    desc.getter.unwrap_or_else(Val::undef),
+                    desc.setter.unwrap_or_else(Val::undef),
+                )?;
+            } else {
+                self.write_complete_property(
+                    cell,
+                    key,
+                    false,
+                    desc.value.unwrap_or_else(Val::undef),
+                    desc.writable.unwrap_or(false),
+                    enumerable,
+                    configurable,
+                    Val::undef(),
+                    Val::undef(),
+                )?;
+            }
+            return Ok(true);
+        };
+        if !desc.has_any() {
+            return Ok(true);
+        }
+        if !current.configurable {
+            if desc.configurable == Some(true) {
+                return Ok(false);
+            }
+            if desc
+                .enumerable
+                .is_some_and(|enumerable| enumerable != current.enumerable)
+            {
+                return Ok(false);
+            }
+            if !desc.is_generic() && desc.is_accessor() != current.accessor {
+                return Ok(false);
+            }
+            if current.accessor {
+                let current_getter = current.getter.unwrap_or_else(Val::undef);
+                let current_setter = current.setter.unwrap_or_else(Val::undef);
+                if let Some(getter) = desc.getter
+                    && !self.same_value(getter, current_getter)?
+                {
+                    return Ok(false);
+                }
+                if let Some(setter) = desc.setter
+                    && !self.same_value(setter, current_setter)?
+                {
+                    return Ok(false);
+                }
+            } else if !current.writable {
+                if desc.writable == Some(true) {
+                    return Ok(false);
+                }
+                if let Some(value) = desc.value
+                    && !self.same_value(value, current.value)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let target_accessor = if desc.is_generic() {
+            current.accessor
+        } else {
+            desc.is_accessor()
+        };
+        let enumerable = desc.enumerable.unwrap_or(current.enumerable);
+        let configurable = desc.configurable.unwrap_or(current.configurable);
+        let (value, writable, getter, setter) = if target_accessor != current.accessor {
+            if target_accessor {
+                (
+                    Val::undef(),
+                    false,
+                    desc.getter.unwrap_or_else(Val::undef),
+                    desc.setter.unwrap_or_else(Val::undef),
+                )
+            } else {
+                (
+                    desc.value.unwrap_or_else(Val::undef),
+                    desc.writable.unwrap_or(false),
+                    Val::undef(),
+                    Val::undef(),
+                )
+            }
+        } else if target_accessor {
+            (
+                Val::undef(),
+                false,
+                desc.getter.or(current.getter).unwrap_or_else(Val::undef),
+                desc.setter.or(current.setter).unwrap_or_else(Val::undef),
+            )
+        } else {
+            (
+                desc.value.unwrap_or(current.value),
+                desc.writable.unwrap_or(current.writable),
+                Val::undef(),
+                Val::undef(),
+            )
+        };
+        self.write_complete_property(
+            cell,
+            key,
+            target_accessor,
+            value,
+            writable,
+            enumerable,
+            configurable,
+            getter,
+            setter,
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_complete_property(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+        accessor: bool,
+        value: Val<'gc>,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
+        getter: Val<'gc>,
+        setter: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let kind = self.kind(cell)?;
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+            let Some(number) = self.as_number(value) else {
+                return Err(host("array length is not numeric"));
+            };
+            self.scope
+                .mutate_cell(cell, |object, _| {
+                    object.length = number;
+                    object.length_writable = writable;
+                })
+                .map_err(fail_gc)?;
+            return Ok(());
+        }
+        // String indices, string length, and RegExp source/flags are immutable
+        // virtual properties. Validation has already rejected every observable
+        // mutation, so a successful validating descriptor is a no-op.
+        if kind == KIND_STRING {
+            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if is_length(key) || index_char(&text, key).is_some() {
+                return Ok(());
+            }
+        }
+        if kind == KIND_REGEXP && (is_named(key, "source") || is_named(key, "flags")) {
+            return Ok(());
+        }
+        if kind == KIND_REGEXP && is_named(key, "lastIndex") && !accessor {
+            let number = self.to_number(value)?;
+            self.scope
+                .mutate_cell(cell, |object, _| object.number = number)
+                .map_err(fail_gc)?;
+            return Ok(());
+        }
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+            && let PKey::Index(index) = key
+        {
+            if accessor {
+                let stored = stored_key(key);
+                self.scope
+                    .mutate_cell(cell, |object, token| {
+                        object.elements.remove(index);
+                        let mut prop = Prop::data(stored, value::undef());
+                        prop.accessor = true;
+                        prop.writable = false;
+                        prop.enumerable = enumerable;
+                        prop.configurable = configurable;
+                        prop.getter = token.field_option(getter.cell);
+                        prop.setter = token.field_option(setter.cell);
+                        if let Some(pos) = object
+                            .props
+                            .iter()
+                            .position(|prop| prop_matches(&prop.key, key))
+                        {
+                            object.props[pos] = prop;
+                        } else {
+                            object.props.push(prop);
+                        }
+                    })
+                    .map_err(fail_gc)?;
+            } else {
+                self.scope
+                    .mutate_cell(cell, |object, token| {
+                        if let Some(pos) = object
+                            .props
+                            .iter()
+                            .position(|prop| prop_matches(&prop.key, key))
+                        {
+                            object.props.remove(pos);
+                        }
+                        let element = object.elements.entry(*index).or_default();
+                        write_slot(token, &mut element.slot, value);
+                        element.writable = writable;
+                        element.enumerable = enumerable;
+                        element.configurable = configurable;
+                    })
+                    .map_err(fail_gc)?;
+            }
+            return Ok(());
+        }
+        let stored = stored_key(key);
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                let mut prop = Prop::data(stored, value::undef());
+                prop.accessor = accessor;
+                prop.writable = writable;
+                prop.enumerable = enumerable;
+                prop.configurable = configurable;
+                if accessor {
+                    prop.getter = token.field_option(getter.cell);
+                    prop.setter = token.field_option(setter.cell);
+                } else {
+                    write_slot(token, &mut prop.value, value);
+                }
+                if let Some(pos) = object
+                    .props
+                    .iter()
+                    .position(|prop| prop_matches(&prop.key, key))
+                {
+                    object.props[pos] = prop;
+                } else {
+                    object.props.push(prop);
+                }
+            })
+            .map_err(fail_gc)?;
         Ok(())
     }
 
+    fn array_define_own_property(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+        desc: PropertyDesc<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        if is_length(key) {
+            return self.array_set_length(cell, desc);
+        }
+        if let PKey::Index(index) = key {
+            let (length, length_writable) = {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
+                (object.length, object.length_writable)
+            };
+            if f64::from(*index) >= length && !length_writable {
+                return Ok(false);
+            }
+            if !self.ordinary_define_property(cell, key, desc)? {
+                return Ok(false);
+            }
+            if f64::from(*index) >= length {
+                self.set_array_length_min(cell, index.saturating_add(1))?;
+            }
+            return Ok(true);
+        }
+        self.ordinary_define_property(cell, key, desc)
+    }
+
+    /// `ArraySetLength` (ECMA-262 §10.4.2.4).
+    fn array_set_length(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        desc: PropertyDesc<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let key = PKey::Str("length".to_owned());
+        let Some(value) = desc.value else {
+            return self.ordinary_define_property(cell, &key, desc);
+        };
+        let first = self.to_number(value)?;
+        let new_length = value::to_uint32(first);
+        let number_length = self.to_number(value)?;
+        let canonical = f64::from(new_length);
+        if canonical != number_length {
+            return Err(self.range_error("Invalid array length"));
+        }
+        let mut new_desc = desc;
+        new_desc.value = Some(Val::number(canonical));
+        let (old_length, old_writable) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (object.length, object.length_writable)
+        };
+        if canonical >= old_length {
+            return self.ordinary_define_property(cell, &key, new_desc);
+        }
+        if !old_writable {
+            return Ok(false);
+        }
+        let new_writable = new_desc.writable.unwrap_or(true);
+        if !new_writable {
+            new_desc.writable = Some(true);
+        }
+        if !self.ordinary_define_property(cell, &key, new_desc)? {
+            return Ok(false);
+        }
+        let indexes = self.array_index_keys(cell)?;
+        for index in indexes.into_iter().rev() {
+            if index < new_length {
+                continue;
+            }
+            let deleted = self.delete(Val::from_cell(cell), PKey::Index(index), false)?;
+            if !deleted {
+                self.scope
+                    .mutate_cell(cell, |object, _| {
+                        object.length = f64::from(index) + 1.0;
+                        if !new_writable {
+                            object.length_writable = false;
+                        }
+                    })
+                    .map_err(fail_gc)?;
+                return Ok(false);
+            }
+        }
+        if !new_writable {
+            let mut readonly = PropertyDesc::empty();
+            readonly.writable = Some(false);
+            let _applied = self.ordinary_define_property(cell, &key, readonly)?;
+        }
+        Ok(true)
+    }
+
+    fn array_index_keys(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<u32>, Fail<'gc>> {
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        let mut keys = BTreeSet::new();
+        keys.extend(object.elements.keys().copied());
+        for prop in &object.props {
+            if let Key::Str(text) = &prop.key
+                && let PKey::Index(index) = parse_key(text)
+            {
+                keys.insert(index);
+            }
+        }
+        Ok(keys.into_iter().collect())
+    }
+
+    /// `DefinePropertyOrThrow` used by `Object.defineProperty` and object literals.
+    /// The object-model Boolean is produced by [`Self::define_own_property`].
     pub(crate) fn define_property(
         &mut self,
         obj: Val<'gc>,
         key: Val<'gc>,
         desc: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        if !self.is_object(obj)? || !self.is_object(desc)? {
-            return Err(self.type_error("Object.defineProperty expects objects"));
+        if !self.is_object(obj)? {
+            return Err(self.type_error("Object.defineProperty called on non-object"));
         }
-        let Some(cell) = obj.cell else { return Ok(obj) };
         let key = self.val_key(key)?;
-        let has_get = self.own_has(desc, &PKey::Str("get".to_owned()))?;
-        let has_set = self.own_has(desc, &PKey::Str("set".to_owned()))?;
-        let has_value = self.own_has(desc, &PKey::Str("value".to_owned()))?;
-        let has_writable = self.own_has(desc, &PKey::Str("writable".to_owned()))?;
-        if (has_get || has_set) && (has_value || has_writable) {
-            return Err(self.type_error("Invalid property descriptor"));
+        let desc = self.property_descriptor(desc)?;
+        if !self.define_own_property(obj, &key, desc)? {
+            return Err(self.type_error("Cannot define property"));
         }
-        let object_kind = self.kind(cell)?;
-        if object_kind == KIND_TYPED_ARRAY
-            && let Some(index) = self.typed_numeric_index(&key)
-        {
-            self.define_typed_index(cell, index, desc)?;
-            return Ok(obj);
-        }
-        if object_kind == KIND_WEB_STORAGE
-            && let Some(key_units) = Self::storage_units_key(&key)
-        {
-            // Web IDL §3.9.3 step 2: accessor descriptors cannot describe a
-            // named storage property; data descriptors invoke the named setter.
-            if has_get || has_set || (!has_value && !has_writable) {
-                return Err(self.type_error("Cannot redefine a Web Storage named property"));
-            }
-            let value = if has_value {
-                self.get_str(desc, "value")?
-            } else {
-                Val::undef()
-            };
-            let value = self.to_string(value)?;
-            self.storage_set_units(cell, key_units, utf16_units(&value))?;
-            return Ok(obj);
-        }
-        let current = self.own_property(obj, &key)?;
-        if current.is_none() && !self.flags(cell)?.1 {
-            return Err(self.type_error("Cannot add property to a non-extensible object"));
-        }
-        let current_enumerable = current.as_ref().is_some_and(|desc| desc.enumerable);
-        let current_configurable = current.as_ref().is_some_and(|desc| desc.configurable);
-        // Spec: ECMA-262 §10.1.6.3. Absent fields preserve the current
-        // attributes when redefining a property; they default to false only
-        // when creating a new property.
-        let enumerable = self.desc_bool(desc, "enumerable", current_enumerable)?;
-        let configurable = self.desc_bool(desc, "configurable", current_configurable)?;
-        if let Some(view) = self.prop_at(cell, &key)? {
-            if !view.configurable {
-                return Err(self.type_error("Cannot redefine property"));
-            }
-        }
-        let generic_descriptor = !has_get && !has_set && !has_value && !has_writable;
-        if generic_descriptor && current.as_ref().is_some_and(|desc| desc.accessor) {
-            // A generic descriptor neither supplies nor changes accessor
-            // functions; only the explicitly supplied attributes change.
-            if let Some(view) = self.prop_at(cell, &key)? {
-                self.scope
-                    .mutate_cell(cell, |object, _| {
-                        if let Some(prop) = object.props.get_mut(view.index) {
-                            prop.configurable = configurable;
-                            prop.enumerable = enumerable;
-                        }
-                    })
-                    .map_err(fail_gc)?;
-            }
-            return Ok(obj);
-        }
-        if has_get || has_set {
-            let getter = if has_get {
-                Some(self.get_str(desc, "get")?)
-            } else {
-                None
-            };
-            let setter = if has_set {
-                Some(self.get_str(desc, "set")?)
-            } else {
-                None
-            };
-            if let Some(getter) = getter {
-                if !self.is_undefined(getter) && !self.is_callable(getter)? {
-                    return Err(self.type_error("Getter must be a function"));
-                }
-            }
-            if let Some(setter) = setter {
-                if !self.is_undefined(setter) && !self.is_callable(setter)? {
-                    return Err(self.type_error("Setter must be a function"));
-                }
-            }
-            self.def_accessor(obj, &key, getter, setter, enumerable)?;
-            if let Some(view) = self.prop_at(cell, &key)? {
-                self.scope
-                    .mutate_cell(cell, |object, _| {
-                        if let Some(prop) = object.props.get_mut(view.index) {
-                            prop.configurable = configurable;
-                            prop.enumerable = enumerable;
-                        }
-                    })
-                    .map_err(fail_gc)?;
-            }
-            return Ok(obj);
-        }
-        let value = if has_value {
-            self.get_str(desc, "value")?
-        } else {
-            current
-                .as_ref()
-                .filter(|desc| !desc.accessor)
-                .map_or_else(Val::undef, |desc| desc.value)
-        };
-        let writable = if has_writable {
-            let bit = self.get_str(desc, "writable")?;
-            self.to_boolean(bit)?
-        } else {
-            current
-                .as_ref()
-                .filter(|desc| !desc.accessor)
-                .is_some_and(|desc| desc.writable)
-        };
-        if let PKey::Index(index) = key {
-            let kind = self.kind(cell)?;
-            if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
-                self.write_element(cell, index, value)?;
-                self.set_array_length_min(cell, index.saturating_add(1))?;
-                return Ok(obj);
-            }
-        }
-        self.def_val(cell, &key, value, writable, enumerable, configurable)?;
         Ok(obj)
     }
 
@@ -1091,17 +1489,19 @@ impl<'gc> Interp<'gc> {
         self.def_accessor(obj, key, getter_func, setter_func, true)
     }
 
-    pub(crate) fn prevent_extensions(&mut self, obj: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let Some(cell) = obj.cell else { return Ok(()) };
+    pub(crate) fn prevent_extensions(&mut self, obj: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(false);
+        };
         // Web IDL §3.9.5: [[PreventExtensions]] on a legacy platform object
         // returns false, so the object remains extensible.
         if self.kind(cell)? == KIND_WEB_STORAGE {
-            return Ok(());
+            return Ok(false);
         }
         self.scope
             .mutate_cell(cell, |object, _| object.extensible = false)
             .map_err(fail_gc)?;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn extensible(&mut self, obj: Val<'gc>) -> Result<bool, Fail<'gc>> {
@@ -1598,7 +1998,11 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
         let (proto, receiver) = self.super_base()?;
-        self.walk_set(proto, &key, value, receiver, true)
+        if self.walk_set(proto, &key, value, receiver)? {
+            Ok(())
+        } else {
+            Err(self.type_error("Cannot assign to super property"))
+        }
     }
 
     pub(crate) fn op_try(
@@ -2757,8 +3161,8 @@ impl<'gc> Interp<'gc> {
                     let Ok(index) = u32::try_from(index) else {
                         continue;
                     };
-                    let slot = object.elements.entry(index).or_default();
-                    write_slot(token, slot, *value);
+                    let element = object.elements.entry(index).or_default();
+                    write_slot(token, &mut element.slot, *value);
                 }
             })
             .map_err(fail_gc)?;
@@ -3081,12 +3485,12 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
             if let PKey::Index(index) = key {
-                if let Some((imm, raw)) = self.element_at(cell, *index)? {
-                    let value = self.read_edge(cell, imm, raw, move |object| {
+                if let Some(element) = self.element_at(cell, *index)? {
+                    let value = self.read_edge(cell, element.imm, element.edge, move |object| {
                         object
                             .elements
                             .get(index)
-                            .map(|slot| &slot.edge)
+                            .map(|element| &element.slot.edge)
                             .unwrap_or(&object.proto)
                     })?;
                     return Ok(Some(value));
@@ -3110,150 +3514,115 @@ impl<'gc> Interp<'gc> {
         Ok(None)
     }
 
+    /// Object-model `[[Set]]` for the current ordinary/exotic cells.
+    /// The Boolean is the spec result; language-level strict mode decides
+    /// whether `false` becomes a `TypeError`.
     fn walk_set(
         &mut self,
         start: Gc<'gc, JsCell>,
         key: &PKey,
         value: Val<'gc>,
         receiver: Val<'gc>,
-        strict: bool,
-    ) -> Result<(), Fail<'gc>> {
+    ) -> Result<bool, Fail<'gc>> {
         let mut current = Some(start);
         let mut seen = Vec::new();
         while let Some(cell) = current {
             let raw = cell.compressed().raw();
             if seen.contains(&raw) {
-                return self.strict_fail(strict, "Prototype cycle");
+                return Ok(false);
             }
             seen.push(raw);
-            if self.apply_own_set(cell, key, value, receiver, strict)? {
-                return Ok(());
+            let kind = self.kind(cell)?;
+            if kind == KIND_WEB_STORAGE
+                && receiver.cell.is_some_and(|receiver_cell| {
+                    receiver_cell.compressed().raw() == cell.compressed().raw()
+                })
+                && let Some(key_units) = Self::storage_units_key(key)
+            {
+                // Web IDL §3.9.2: the named setter intercepts every String
+                // property key before ordinary receiver-property creation.
+                let value = self.to_string(value)?;
+                self.storage_set_units(cell, key_units, utf16_units(&value))?;
+                return Ok(true);
+            }
+            if kind == KIND_TYPED_ARRAY
+                && let Some(index) = self.typed_numeric_index(key)
+            {
+                let same_receiver = receiver.cell.is_some_and(|receiver_cell| {
+                    receiver_cell.compressed().raw() == cell.compressed().raw()
+                });
+                if same_receiver {
+                    // `IntegerIndexedElementSet` performs numeric conversion even
+                    // when the index is invalid; the Boolean result then reports
+                    // that no indexed write was accepted.
+                    self.typed_array_set(cell, index, value)?;
+                    return self.typed_array_has_index(cell, index);
+                }
+                if !self.typed_array_has_index(cell, index)? {
+                    // A canonical numeric index outside the typed array is not a
+                    // candidate for ordinary receiver-property creation.
+                    return Ok(true);
+                }
+            }
+            if let Some(own) = self.own_property(Val::from_cell(cell), key)? {
+                return self.set_with_own_descriptor(own, key, value, receiver);
             }
             current = self.proto_of(cell)?;
         }
-        self.write_receiver(receiver, key, value, strict)
+        self.write_receiver(receiver, key, value)
     }
 
-    fn apply_own_set(
+    /// Data/accessor portion of `OrdinarySetWithOwnDescriptor` (ECMA-262 §10.1.9.2).
+    fn set_with_own_descriptor(
         &mut self,
-        cell: Gc<'gc, JsCell>,
+        own: OwnProperty<'gc>,
         key: &PKey,
         value: Val<'gc>,
         receiver: Val<'gc>,
-        strict: bool,
     ) -> Result<bool, Fail<'gc>> {
-        let kind = self.kind(cell)?;
-        if kind == KIND_WEB_STORAGE
-            && receiver.cell.is_some_and(|receiver_cell| {
-                receiver_cell.compressed().raw() == cell.compressed().raw()
-            })
-            && let Some(key_units) = Self::storage_units_key(key)
-        {
-            // Web IDL §3.9.2: the named setter intercepts every String
-            // property key before ordinary receiver-property creation.
-            let value = self.to_string(value)?;
-            self.storage_set_units(cell, key_units, utf16_units(&value))?;
-            return Ok(true);
-        }
-        if kind == KIND_TYPED_ARRAY
-            && let Some(index) = self.typed_numeric_index(key)
-        {
-            self.typed_array_set(cell, index, value)?;
-            return Ok(true);
-        }
-        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
-            self.assign_length(cell, value)?;
-            return Ok(true);
-        }
-        if kind == KIND_REGEXP && is_named(key, "lastIndex") {
-            let number = self.to_number(value)?;
-            self.scope
-                .mutate_cell(cell, |object, _| object.number = number)
-                .map_err(fail_gc)?;
-            return Ok(true);
-        }
-        if kind == KIND_REGEXP && (is_named(key, "source") || is_named(key, "flags")) {
-            self.strict_fail(strict, "Cannot assign to read-only property")?;
-            return Ok(true);
-        }
-        if kind == KIND_STRING {
-            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            if is_length(key) || index_char(&text, key).is_some() {
-                self.strict_fail(strict, "Cannot assign to read-only property")?;
-                return Ok(true);
+        if own.accessor {
+            let Some(setter) = own.setter else {
+                return Ok(false);
+            };
+            if !self.is_callable(setter)? {
+                return Ok(false);
             }
-        }
-        if let Some(view) = self.prop_at(cell, key)? {
-            if view.accessor {
-                let setter = self.read_edge(cell, value::undef(), view.setter, move |object| {
-                    object
-                        .props
-                        .get(view.index)
-                        .map(|prop| &prop.setter)
-                        .unwrap_or(&object.proto)
-                })?;
-                if !self.is_callable(setter)? {
-                    self.strict_fail(strict, "Cannot set a property that has only a getter")?;
-                    return Ok(true);
-                }
-                let _called = self.call_value(setter, receiver, &[value], CallMode::Call)?;
-                return Ok(true);
-            }
-            if !view.writable {
-                self.strict_fail(strict, "Cannot assign to read-only property")?;
-                return Ok(true);
-            }
-            self.write_receiver(receiver, key, value, strict)?;
+            let _called = self.call_value(setter, receiver, &[value], CallMode::Call)?;
             return Ok(true);
         }
-        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
-            if let PKey::Index(index) = key {
-                if self.element_at(cell, *index)?.is_some() {
-                    self.write_receiver(receiver, key, value, strict)?;
-                    return Ok(true);
-                }
-            }
+        if !own.writable {
+            return Ok(false);
         }
-        if kind == KIND_FUNCTION && is_named(key, "name") && !self.fn_name_deleted(cell)? {
-            self.strict_fail(strict, "Cannot assign to read-only property")?;
-            return Ok(true);
-        }
-        Ok(false)
+        self.write_receiver(receiver, key, value)
     }
 
+    /// Receiver portion of `OrdinarySetWithOwnDescriptor` (ECMA-262 §10.1.9.2).
     fn write_receiver(
         &mut self,
         receiver: Val<'gc>,
         key: &PKey,
         value: Val<'gc>,
-        strict: bool,
-    ) -> Result<(), Fail<'gc>> {
+    ) -> Result<bool, Fail<'gc>> {
         if !self.is_object(receiver)? {
-            return self.strict_fail(strict, "Cannot assign to a primitive");
+            return Ok(false);
         }
         let Some(cell) = receiver.cell else {
-            return self.strict_fail(strict, "Cannot assign to a primitive");
+            return Ok(false);
         };
-        let kind = self.kind(cell)?;
-        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
-            if let PKey::Index(index) = key {
-                self.write_element(cell, *index, value)?;
-                return self.set_array_length_min(cell, index.saturating_add(1));
+        if let Some(existing) = self.own_property(receiver, key)? {
+            if existing.accessor || !existing.writable {
+                return Ok(false);
             }
+            return self.define_own_property(receiver, key, PropertyDesc::data_value(value));
         }
-        if let Some(view) = self.prop_at(cell, key)? {
-            if view.accessor || !view.writable {
-                return self.strict_fail(strict, "Cannot assign to read-only property");
-            }
-            return self.write_prop_value(cell, view.index, value);
-        }
-        if !self.flags(cell)?.1 {
-            return self.strict_fail(strict, "Cannot add property to a non-extensible object");
-        }
-        self.push_data(cell, key, value, true, true, true)
+        let mut desc = PropertyDesc::data_value(value);
+        desc.writable = Some(true);
+        desc.enumerable = Some(true);
+        desc.configurable = Some(true);
+        self.define_own_property(Val::from_cell(cell), key, desc)
     }
 
-    fn has(&mut self, obj: Val<'gc>, key: &PKey) -> Result<bool, Fail<'gc>> {
+    pub(crate) fn has(&mut self, obj: Val<'gc>, key: &PKey) -> Result<bool, Fail<'gc>> {
         if self.is_nullish(obj) {
             return Err(self.type_error("Cannot convert undefined or null to object"));
         }
@@ -3380,12 +3749,15 @@ impl<'gc> Interp<'gc> {
         &self,
         cell: Gc<'gc, JsCell>,
         index: u32,
-    ) -> Result<Option<(u64, u32)>, Fail<'gc>> {
+    ) -> Result<Option<ElementView>, Fail<'gc>> {
         let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok(object
-            .elements
-            .get(&index)
-            .map(|slot| (slot.imm, slot.edge.raw().raw())))
+        Ok(object.elements.get(&index).map(|element| ElementView {
+            writable: element.writable,
+            enumerable: element.enumerable,
+            configurable: element.configurable,
+            imm: element.slot.imm,
+            edge: element.slot.edge.raw().raw(),
+        }))
     }
 
     fn push_data(
@@ -3411,29 +3783,6 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    fn write_prop_value(
-        &mut self,
-        obj: Gc<'gc, JsCell>,
-        index: usize,
-        value: Val<'gc>,
-    ) -> Result<(), Fail<'gc>> {
-        let ok = self
-            .scope
-            .mutate_cell(obj, |cell, token| {
-                let Some(prop) = cell.props.get_mut(index) else {
-                    return false;
-                };
-                write_slot(token, &mut prop.value, value);
-                true
-            })
-            .map_err(fail_gc)?;
-        if ok {
-            Ok(())
-        } else {
-            Err(host("bad property"))
-        }
-    }
-
     fn write_element(
         &mut self,
         obj: Gc<'gc, JsCell>,
@@ -3442,8 +3791,8 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(obj, |cell, token| {
-                let slot = cell.elements.entry(index).or_default();
-                write_slot(token, slot, value);
+                let element = cell.elements.entry(index).or_default();
+                write_slot(token, &mut element.slot, value);
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -3455,20 +3804,6 @@ impl<'gc> Interp<'gc> {
                 if index < cell.props.len() {
                     cell.props.remove(index);
                 }
-            })
-            .map_err(fail_gc)?;
-        Ok(())
-    }
-
-    fn assign_length(&mut self, cell: Gc<'gc, JsCell>, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let number = self.to_number(value)?;
-        let Some(len) = array_length(number) else {
-            return Err(self.range_error("Invalid array length"));
-        };
-        self.scope
-            .mutate_cell(cell, |object, _| {
-                object.length = f64::from(len);
-                object.elements.retain(|index, _| *index < len);
             })
             .map_err(fail_gc)?;
         Ok(())
@@ -3561,16 +3896,6 @@ impl<'gc> Interp<'gc> {
         Ok(keys)
     }
 
-    fn desc_bool(&mut self, desc: Val<'gc>, name: &str, default: bool) -> Result<bool, Fail<'gc>> {
-        // `ToPropertyDescriptor` uses `HasProperty`, not `HasOwnProperty`
-        // (ECMA-262 §6.2.6.5), so inherited descriptor fields participate.
-        if !self.has(desc, &PKey::Str(name.to_owned()))? {
-            return Ok(default);
-        }
-        let bit = self.get_str(desc, name)?;
-        self.to_boolean(bit)
-    }
-
     fn fn_name_deleted(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.fn_name_deleted)
     }
@@ -3619,35 +3944,22 @@ impl<'gc> Interp<'gc> {
         } else {
             self.to_object(src)?
         };
-        let keys = self.own_keys(src, true)?;
-        for key in keys {
-            if skip.iter().any(|name| name == &key) {
+        for key in self.own_property_keys(src)? {
+            if let PKey::Str(text) = &key
+                && skip.iter().any(|name| name == text)
+            {
                 continue;
             }
-            let value = self.get_str(src, &key)?;
-            self.set_str(dst, &key, value, true)?;
-        }
-        if let Some(cell) = src.cell {
-            let symbols = self.own_symbols(cell)?;
-            for id in symbols {
-                let value = self.get(src, PKey::Sym(id), src)?;
-                self.set(dst, PKey::Sym(id), value, dst, true)?;
+            if !self
+                .own_property(src, &key)?
+                .is_some_and(|desc| desc.enumerable)
+            {
+                continue;
             }
+            let value = self.get(src, key.clone(), src)?;
+            self.set(dst, key, value, dst, true)?;
         }
         Ok(())
-    }
-
-    fn own_symbols(&self, cell: Gc<'gc, JsCell>) -> Result<Vec<u32>, Fail<'gc>> {
-        let object = self.scope.get(cell).map_err(fail_gc)?;
-        let mut ids = Vec::new();
-        for prop in &object.props {
-            if prop.enumerable {
-                if let Key::Sym(id) = prop.key {
-                    ids.push(id);
-                }
-            }
-        }
-        Ok(ids)
     }
 
     fn alloc_env(
@@ -3944,7 +4256,25 @@ impl<'gc> Interp<'gc> {
         callee: Val<'gc>,
         args: Vec<Val<'gc>>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        self.invoke(callee, Val::undef(), args, callee, true)
+        self.construct_with_new_target(callee, args, callee)
+    }
+
+    /// `Construct` with an explicit `newTarget` (ECMA-262 §7.3.13).
+    pub(crate) fn construct_with_new_target(
+        &mut self,
+        callee: Val<'gc>,
+        args: Vec<Val<'gc>>,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.invoke(callee, Val::undef(), args, new_target, true)
+    }
+
+    /// `IsConstructor` (ECMA-262 §7.2.4) for ordinary, built-in, and bound functions.
+    pub(crate) fn is_constructor(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if !self.is_callable(value)? {
+            return Ok(false);
+        }
+        Ok(self.func_snap(value)?.constructable)
     }
 
     fn invoke(
@@ -4339,7 +4669,7 @@ impl<'gc> Interp<'gc> {
             object
                 .elements
                 .iter()
-                .map(|(index, slot)| (*index, slot.imm, slot.edge.raw().raw()))
+                .map(|(index, element)| (*index, element.slot.imm, element.slot.edge.raw().raw()))
                 .collect()
         };
         let mut out = Vec::new();
@@ -4348,7 +4678,7 @@ impl<'gc> Interp<'gc> {
                 object
                     .elements
                     .get(&index)
-                    .map(|slot| &slot.edge)
+                    .map(|element| &element.slot.edge)
                     .unwrap_or(&object.proto)
             })?;
             out.push(value);

@@ -504,9 +504,6 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
     if feature.starts_with("Intl.") || feature == "intl-normative-optional" {
         return Some("ECMA-402 Intl is absent from ae-js-vm");
     }
-    if feature.starts_with("Reflect") {
-        return Some("Reflect is absent from ae-js-vm");
-    }
     if feature.starts_with("Atomics") {
         return Some("Atomics is absent from ae-js-vm");
     }
@@ -1109,10 +1106,6 @@ mod tests {
             (
                 "/*---\ndescription: module\nflags: [module]\n---*/\n1;\n",
                 "module execution is unavailable",
-            ),
-            (
-                "/*---\ndescription: reflect feature\nfeatures: [Reflect]\n---*/\n1;\n",
-                "feature 'Reflect' is unavailable",
             ),
             (
                 "/*---\ndescription: eval\n---*/\neval('1');\n",

@@ -192,6 +192,31 @@ impl Prop {
     }
 }
 
+/// One array-index element. The attributes are part of the object model because
+/// they are observable through `Object.defineProperty` and `Reflect`.
+#[derive(Debug)]
+pub(crate) struct Element {
+    /// Element value.
+    pub slot: Slot,
+    /// `[[Writable]]`.
+    pub writable: bool,
+    /// `[[Enumerable]]`.
+    pub enumerable: bool,
+    /// `[[Configurable]]`.
+    pub configurable: bool,
+}
+
+impl Default for Element {
+    fn default() -> Self {
+        Self {
+            slot: Slot::undef(),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        }
+    }
+}
+
 /// One `[[MapData]]` record (ECMA-262 §24.1.1.1). An empty record keeps its index.
 #[derive(Debug)]
 pub(crate) struct MapEntry {
@@ -260,6 +285,8 @@ pub(crate) struct JsCell {
     pub iter_index: u32,
     /// Array length, or `Function.length`.
     pub length: f64,
+    /// Writable attribute of an array length property. Other kinds keep the default.
+    pub length_writable: bool,
     /// Boxed number, or `RegExp` `lastIndex`.
     pub number: f64,
     /// Function name, error name, or binding name cache.
@@ -275,7 +302,7 @@ pub(crate) struct JsCell {
     /// Own string and symbol properties, in insertion order.
     pub props: Vec<Prop>,
     /// Array-index elements.
-    pub elements: BTreeMap<u32, Slot>,
+    pub elements: BTreeMap<u32, Element>,
     /// Captured environment for a closure.
     pub env: GcField<JsCell>,
     /// `[[HomeObject]]`.
@@ -333,6 +360,7 @@ impl JsCell {
             primitive_id: 0,
             iter_index: 0,
             length: 0.0,
+            length_writable: true,
             number: 0.0,
             name: String::new(),
             text: String::new(),
@@ -383,8 +411,8 @@ unsafe impl Trace for JsCell {
             tracer.mark_field(&prop.getter);
             tracer.mark_field(&prop.setter);
         }
-        for slot in self.elements.values() {
-            mark_slot(slot, tracer);
+        for element in self.elements.values() {
+            mark_slot(&element.slot, tracer);
         }
         tracer.mark_field(&self.env);
         tracer.mark_field(&self.home);
@@ -419,8 +447,8 @@ unsafe impl Trace for JsCell {
             updater.update_field(&mut prop.getter);
             updater.update_field(&mut prop.setter);
         }
-        for slot in self.elements.values_mut() {
-            update_slot(slot, updater);
+        for element in self.elements.values_mut() {
+            update_slot(&mut element.slot, updater);
         }
         updater.update_field(&mut self.env);
         updater.update_field(&mut self.home);
@@ -452,7 +480,7 @@ unsafe impl Trace for JsCell {
 impl SnapshotCodec for JsCell {
     fn encode_snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"AEJSCEL1");
+        out.extend_from_slice(b"AEJSCEL2");
         out.push(self.kind);
         out.push(u8::from(self.extensible));
         out.push(u8::from(self.strict));
@@ -487,10 +515,13 @@ impl SnapshotCodec for JsCell {
             out.push(u8::from(prop.accessor));
         }
         push_u32(&mut out, u32_len(self.elements.len())?);
-        for (index, slot) in &self.elements {
+        for (index, element) in &self.elements {
             push_u32(&mut out, *index);
-            push_u64(&mut out, slot.imm);
-            push_u32(&mut out, slot.edge.raw().raw());
+            push_u64(&mut out, element.slot.imm);
+            push_u32(&mut out, element.slot.edge.raw().raw());
+            out.push(u8::from(element.writable));
+            out.push(u8::from(element.enumerable));
+            out.push(u8::from(element.configurable));
         }
         push_u32(&mut out, u32_len(self.bindings.len())?);
         for binding in &self.bindings {
@@ -530,8 +561,10 @@ impl SnapshotCodec for JsCell {
             encode_slot(&mut out, &reaction.handler);
             push_u32(&mut out, reaction.capability.raw().raw());
         }
-        // Function intrinsic-property state is the newest optional tail.
+        // Function intrinsic-property state and the array length writable
+        // attribute are the newest optional tails.
         out.push(u8::from(self.fn_name_deleted));
+        out.push(u8::from(self.length_writable));
         Ok(out)
     }
 
@@ -547,9 +580,11 @@ impl SnapshotCodec for JsCell {
     ) -> Result<Self, SnapshotError> {
         let mut cur = Cursor { bytes, i: 0 };
         let magic = cur.take(8)?;
-        if magic != b"AEJSCEL1" {
-            return Err(SnapshotError::CodecError("bad JsCell magic".to_owned()));
-        }
+        let version = match magic {
+            b"AEJSCEL1" => 1,
+            b"AEJSCEL2" => 2,
+            _ => return Err(SnapshotError::CodecError("bad JsCell magic".to_owned())),
+        };
         let mut cell = Self::blank(cur.u8()?);
         cell.extensible = cur.u8()? == 1;
         cell.strict = cur.u8()? == 1;
@@ -597,13 +632,19 @@ impl SnapshotCodec for JsCell {
             let index = cur.u32()?;
             let imm = cur.u64()?;
             let edge = cur.u32()?;
-            cell.elements.insert(
-                index,
-                Slot {
+            let mut element = Element {
+                slot: Slot {
                     imm,
                     edge: edges.field(CompressedPtr::from_raw(edge)),
                 },
-            );
+                ..Element::default()
+            };
+            if version >= 2 {
+                element.writable = cur.u8()? == 1;
+                element.enumerable = cur.u8()? == 1;
+                element.configurable = cur.u8()? == 1;
+            }
+            cell.elements.insert(index, element);
         }
         let bind_len = cur.u32()?;
         for _ in 0..bind_len {
@@ -660,6 +701,9 @@ impl SnapshotCodec for JsCell {
         }
         if cur.i < cur.bytes.len() {
             cell.fn_name_deleted = cur.u8()? == 1;
+        }
+        if version >= 2 && cur.i < cur.bytes.len() {
+            cell.length_writable = cur.u8()? == 1;
         }
         if cur.i != cur.bytes.len() {
             return Err(truncated());

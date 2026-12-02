@@ -826,8 +826,9 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     let bad_func = module_bytes(&[section(9, &[1, 0x01, 0x00, 1, 0])?]);
     assert!(matches!(
         Module::parse(&bad_func),
-        Err(Error::Invalid {
-            detail: "function index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown function",
+            index: 0
         })
     ));
     let past = module_bytes(&[
@@ -1098,8 +1099,9 @@ fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&past),
-        Err(Error::Invalid {
-            detail: "function index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown function",
+            index: 1
         })
     ));
 
@@ -1411,8 +1413,9 @@ fn declarative_element_prefix_07_is_not_copied() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&past_func),
-        Err(Error::Invalid {
-            detail: "function index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown function",
+            index: 1
         })
     ));
 

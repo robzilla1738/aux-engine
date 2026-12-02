@@ -31,6 +31,7 @@
 )]
 
 use super::{Sexp, WastModule, WastModuleBody, lex_wast, parse_float_bits, parse_sexpressions};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Diagnostic category produced while compiling text to binary.
@@ -165,6 +166,14 @@ fn head(items: &[Sexp]) -> Option<&str> {
 
 fn atom(items: &[Sexp], at: usize) -> Option<&str> {
     items.get(at)?.as_atom()
+}
+
+fn is_index_atom(atom: &str) -> bool {
+    atom.starts_with('$')
+        || atom
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_digit())
 }
 
 fn malformed_integer() -> WatError {
@@ -847,7 +856,7 @@ struct Compiler {
     type_entries: Vec<TypeEntry>,
     explicit_type_count: u32,
     type_names: BTreeMap<String, u32>,
-    implicit_func_types: Vec<(Vec<Vt>, Vec<Vt>)>,
+    implicit_func_types: RefCell<Vec<(Vec<Vt>, Vec<Vt>)>>,
     funcs: Vec<Option<FuncDecl>>,
     func_imports: Vec<bool>,
     tables: Vec<Option<TableDecl>>,
@@ -1121,7 +1130,7 @@ impl Compiler {
             type_entries,
             explicit_type_count,
             type_names,
-            implicit_func_types: Vec::new(),
+            implicit_func_types: RefCell::new(Vec::new()),
             funcs: Vec::new(),
             func_imports: Vec::new(),
             tables: Vec::new(),
@@ -1207,43 +1216,12 @@ impl Compiler {
             }
             result.parse_entity(seed)?;
         }
-        result.prepare_block_types()?;
         result.finish_function_types()?;
         Ok(result)
     }
 
-    fn lookup_func_type(&self, params: &[Vt], results: &[Vt]) -> Option<u32> {
-        let mut base = 0u32;
-        for entry in &self.type_entries {
-            let types: &[SubType] = match entry {
-                TypeEntry::One(one) => std::slice::from_ref(one),
-                TypeEntry::Rec(group) => group,
-            };
-            for subtype in types {
-                if let Composite::Func {
-                    params: p,
-                    results: r,
-                } = &subtype.composite
-                {
-                    if subtype.supers.is_empty() && p == params && r == results {
-                        return Some(base);
-                    }
-                }
-                base += 1;
-            }
-        }
-        for (index, (p, r)) in self.implicit_func_types.iter().enumerate() {
-            if p == params && r == results {
-                return self
-                    .explicit_type_count
-                    .checked_add(u32::try_from(index).ok()?);
-            }
-        }
-        None
-    }
-
     fn func_type_index(
-        &mut self,
+        &self,
         type_use: Option<u32>,
         params: &[Vt],
         results: &[Vt],
@@ -1284,17 +1262,20 @@ impl Compiler {
                 }
             }
         }
-        for (index, (p, r)) in self.implicit_func_types.iter().enumerate() {
-            if p == params && r == results {
-                return Ok(self.explicit_type_count
-                    + u32::try_from(index).map_err(|_| WatError::invalid("too many types"))?);
+        {
+            let implicit = self.implicit_func_types.borrow();
+            for (index, (p, r)) in implicit.iter().enumerate() {
+                if p == params && r == results {
+                    return Ok(self.explicit_type_count
+                        + u32::try_from(index)
+                            .map_err(|_| WatError::invalid("too many types"))?);
+                }
             }
         }
-        self.implicit_func_types
-            .push((params.to_vec(), results.to_vec()));
+        let mut implicit = self.implicit_func_types.borrow_mut();
+        implicit.push((params.to_vec(), results.to_vec()));
         Ok(self.explicit_type_count
-            + u32::try_from(self.implicit_func_types.len() - 1)
-                .map_err(|_| WatError::invalid("too many types"))?)
+            + u32::try_from(implicit.len() - 1).map_err(|_| WatError::invalid("too many types"))?)
     }
 
     fn explicit_composite(&self, index: u32) -> Option<&Composite> {
@@ -1754,126 +1735,6 @@ impl Compiler {
         Ok(())
     }
 
-    fn prepare_block_types(&mut self) -> Result<(), WatError> {
-        let bodies: Vec<Vec<Sexp>> = self
-            .funcs
-            .iter()
-            .flatten()
-            .map(|func| func.body.clone())
-            .collect();
-        for body in bodies {
-            self.prepare_block_types_in(&body)?;
-        }
-        Ok(())
-    }
-
-    fn prepare_block_types_in(&mut self, nodes: &[Sexp]) -> Result<(), WatError> {
-        for node in nodes {
-            let Sexp::List(items) = node else { continue };
-            // Type-use suffixes occur in both folded `(call_indirect ...)` nodes and flat
-            // `call_indirect (type ..)` instruction streams. Scan atom positions in every list
-            // so implicit types exist before binary encoding.
-            for position in 0..items.len() {
-                let Some(Sexp::Atom(op)) = items.get(position) else {
-                    continue;
-                };
-                if !matches!(op.as_str(), "call_indirect" | "return_call_indirect") {
-                    continue;
-                }
-                let mut at = position + 1;
-                if matches!(items.get(at), Some(Sexp::Atom(atom)) if atom != "end" && atom != "else")
-                {
-                    at += 1;
-                }
-                let mut explicit_type = None;
-                if let Some(Sexp::List(part)) = items.get(at) {
-                    if head(part) == Some("type") && part.len() == 2 {
-                        let mut type_at = 1;
-                        explicit_type =
-                            Some(parse_type_use_index(part, &mut type_at, &self.type_names)?);
-                        at += 1;
-                    }
-                }
-                let mut params = Vec::new();
-                let mut results = Vec::new();
-                while let Some(Sexp::List(part)) = items.get(at) {
-                    match head(part) {
-                        Some("param") => append_params(part, &self.type_names, &mut params, None)?,
-                        Some("result") => {
-                            for value in &part[1..] {
-                                results.push(parse_valtype_node(value, &self.type_names)?);
-                            }
-                        }
-                        _ => break,
-                    }
-                    at += 1;
-                }
-                if explicit_type.is_none() {
-                    let _ = self.func_type_index(None, &params, &results)?;
-                }
-            }
-            if matches!(
-                head(items),
-                Some("call_indirect") | Some("return_call_indirect")
-            ) {
-                let mut at = 1;
-                // In folded form an atom here is the optional table index; type-use lists follow.
-                if matches!(items.get(at), Some(Sexp::Atom(_))) {
-                    at += 1;
-                }
-                let mut explicit_type = None;
-                if let Some(Sexp::List(part)) = items.get(at) {
-                    if head(part) == Some("type") && part.len() == 2 {
-                        let mut type_at = 1;
-                        explicit_type =
-                            Some(parse_type_use_index(part, &mut type_at, &self.type_names)?);
-                        at += 1;
-                    }
-                }
-                let mut params = Vec::new();
-                let mut results = Vec::new();
-                while let Some(Sexp::List(part)) = items.get(at) {
-                    match head(part) {
-                        Some("param") => append_params(part, &self.type_names, &mut params, None)?,
-                        Some("result") => {
-                            for value in &part[1..] {
-                                results.push(parse_valtype_node(value, &self.type_names)?);
-                            }
-                        }
-                        _ => break,
-                    }
-                    at += 1;
-                }
-                if explicit_type.is_none() {
-                    let _ = self.func_type_index(None, &params, &results)?;
-                }
-            }
-            if matches!(head(items), Some("block") | Some("loop") | Some("if")) {
-                let mut at = 1;
-                let _ = read_id(items, &mut at)?;
-                let mut params = Vec::new();
-                let mut results = Vec::new();
-                while let Some(Sexp::List(part)) = items.get(at) {
-                    match head(part) {
-                        Some("param") => append_params(part, &self.type_names, &mut params, None)?,
-                        Some("result") => {
-                            for value in &part[1..] {
-                                results.push(parse_valtype_node(value, &self.type_names)?);
-                            }
-                        }
-                        _ => break,
-                    }
-                    at += 1;
-                }
-                if !params.is_empty() || results.len() > 1 {
-                    let _ = self.func_type_index(None, &params, &results)?;
-                }
-            }
-            self.prepare_block_types_in(items)?;
-        }
-        Ok(())
-    }
-
     fn finish_function_types(&mut self) -> Result<(), WatError> {
         let total = self.total_types();
         for composite_index in 0..total {
@@ -1885,7 +1746,8 @@ impl Compiler {
     }
 
     fn total_types(&self) -> u32 {
-        self.explicit_type_count + u32::try_from(self.implicit_func_types.len()).unwrap_or(u32::MAX)
+        self.explicit_type_count
+            + u32::try_from(self.implicit_func_types.borrow().len()).unwrap_or(u32::MAX)
     }
 
     fn composite(&self, index: u32) -> Option<Composite> {
@@ -1894,6 +1756,7 @@ impl Compiler {
         }
         let implicit = index.checked_sub(self.explicit_type_count)? as usize;
         self.implicit_func_types
+            .borrow()
             .get(implicit)
             .map(|(params, results)| Composite::Func {
                 params: params.clone(),
@@ -1902,6 +1765,11 @@ impl Compiler {
     }
 
     fn encode(&mut self) -> Result<Vec<u8>, WatError> {
+        // Instruction bodies create implicit function types lazily for bare indirect-call
+        // type uses and multi-value block types. Encode the code section first so those
+        // types exist when the type section is emitted, then append sections in binary order.
+        let mut code = Vec::new();
+        self.encode_code(&mut code)?;
         let mut out = Vec::new();
         out.extend_from_slice(&[0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]);
         self.encode_types(&mut out)?;
@@ -1915,7 +1783,7 @@ impl Compiler {
         self.encode_start(&mut out)?;
         self.encode_elems(&mut out)?;
         self.encode_datacount(&mut out)?;
-        self.encode_code(&mut out)?;
+        out.extend_from_slice(&code);
         self.encode_datas(&mut out)?;
         Ok(out)
     }
@@ -1925,7 +1793,7 @@ impl Compiler {
         for entry in &self.type_entries {
             entries.push(entry.clone());
         }
-        for (params, results) in &self.implicit_func_types {
+        for (params, results) in self.implicit_func_types.borrow().iter() {
             entries.push(TypeEntry::One(SubType {
                 final_: true,
                 supers: Vec::new(),
@@ -2807,8 +2675,7 @@ impl InstrCompiler<'_, '_> {
             {
                 let opname = name.clone();
                 let mut end = *at + 1;
-                if matches!(seq.get(end), Some(Sexp::Atom(atom)) if atom != "end" && atom != "else")
-                {
+                if matches!(seq.get(end), Some(Sexp::Atom(atom)) if is_index_atom(atom)) {
                     end += 1;
                 }
                 while let Some(Sexp::List(part)) = seq.get(end) {
@@ -3045,33 +2912,8 @@ impl InstrCompiler<'_, '_> {
             return Ok((BlockType::Value(results[0]), consumed));
         }
         let sig = (params, results);
-        for index in 0..self.module.explicit_type_count {
-            if let Some(Composite::Func {
-                params: p,
-                results: r,
-            }) = self.module.composite(index)
-            {
-                if p == sig.0 && r == sig.1 {
-                    return Ok((BlockType::Type(index), consumed));
-                }
-            }
-        }
-        for (index, (p, r)) in self.module.implicit_func_types.iter().enumerate() {
-            if *p == sig.0 && *r == sig.1 {
-                return Ok((
-                    BlockType::Type(
-                        self.module.explicit_type_count
-                            + u32::try_from(index)
-                                .map_err(|_| WatError::invalid("too many types"))?,
-                    ),
-                    consumed,
-                ));
-            }
-        }
-        Err(WatError::unsupported(
-            "multi-value block types",
-            "multi-value block type requires a type declaration",
-        ))
+        let index = self.module.func_type_index(None, &sig.0, &sig.1)?;
+        Ok((BlockType::Type(index), consumed))
     }
 
     fn encode_block_type(&mut self, bt: BlockType) {
@@ -3763,9 +3605,7 @@ impl InstrCompiler<'_, '_> {
             }
             index
         } else {
-            self.module
-                .lookup_func_type(&params, &results)
-                .ok_or_else(|| WatError::invalid("unknown type"))?
+            self.module.func_type_index(None, &params, &results)?
         };
         Ok((type_index, table_index))
     }

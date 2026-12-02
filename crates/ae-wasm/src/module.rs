@@ -1791,7 +1791,7 @@ fn read_elem_ref_funcs(
             0xD2 => {
                 let index = reader.u32()?;
                 let Some(func) = module.funcs.get(to_index(index)?) else {
-                    return Err(Error::invalid("function index"));
+                    return Err(Error::invalid_indexed("unknown function", index));
                 };
                 let actual = ValType::Ref(RefType {
                     nullable: false,
@@ -1929,7 +1929,7 @@ fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<ElemI
     for _ in 0..count {
         let index = reader.u32()?;
         if to_index(index)? >= module.funcs.len() {
-            return Err(Error::invalid("function index"));
+            return Err(Error::invalid_indexed("unknown function", index));
         }
         funcs.push(ElemItem::Func(Some(index)));
     }

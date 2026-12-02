@@ -1,11 +1,19 @@
-//! Static ranges and one document selection.
+//! Boundary-point ranges and one document selection.
 //!
-//! Spec: WHATWG DOM §5 (boundary points and range stringification). A range does
-//! not track mutations. [`Document::extract_selection`] reads the tree at call time.
+//! Spec: WHATWG DOM §5.2 (boundary points), §5.6 (live ranges and range
+//! stringification), and §4.2.3 (tree mutation). Registered ranges are live and
+//! document-owned. The existing [`Range`] value remains a snapshot type, while
+//! the document selection's stored points track insertion and removal.
 //! Offsets are UTF-16 code units. An offset that would split a supplementary
-//! scalar is [`crate::DomError::IndexSize`].
+//! scalar is [`crate::DomError::IndexSize`]. Character-data mutation,
+//! `normalize()`, `split()`, `moveBefore()`, composed selection, and the
+//! content-affecting `Range` methods are absent.
 
+mod live;
 mod utf16;
+
+pub use live::LiveRangeId;
+pub(crate) use live::LiveRangeRegistry;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -27,6 +35,8 @@ pub enum CollapseTo {
 }
 
 /// A boundary point. Validity is checked when a range is set or read.
+///
+/// Spec: WHATWG DOM §5.2 (boundary points).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryPoint {
     /// Node that anchors the point.
@@ -35,7 +45,12 @@ pub struct BoundaryPoint {
     pub offset: u32,
 }
 
-/// An ordered static range. The start is not after the end at the time of [`Range::set`].
+/// An ordered range value. The start is not after the end at the time of [`Range::set`].
+///
+/// This value is a snapshot boundary-point pair. Document-owned ranges created
+/// with [`Document::create_range`] are live; copying this value does not register it.
+///
+/// Spec: WHATWG DOM §5.3 (ranges) and §5.6 (live ranges).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     start: BoundaryPoint,
@@ -56,7 +71,11 @@ enum PointOrder {
 }
 
 impl Selection {
-    /// The stored range, if [`Document::set_selection`] has been called.
+    /// The range stored in this selection value, if one has been set.
+    ///
+    /// Tree mutations update the document's selection. Call [`Document::selection`]
+    /// again after a mutation; an already copied [`Selection`] value cannot move by
+    /// itself.
     #[must_use]
     pub const fn range(self) -> Option<Range> {
         self.range
@@ -124,6 +143,9 @@ impl Range {
 impl Document {
     /// Replaces the selection with an ordered range.
     ///
+    /// The stored boundary points are live for later tree insertion and removal,
+    /// using the mutation rules in WHATWG DOM §4.2.3 and §5.6.
+    ///
     /// # Errors
     /// Returns the same errors as [`Range::set`].
     pub fn set_selection(
@@ -143,7 +165,10 @@ impl Document {
         Ok(())
     }
 
-    /// The current selection.
+    /// A snapshot of the current selection.
+    ///
+    /// The document's stored selection is live, but this returned value is not;
+    /// call this method again after tree mutation.
     #[must_use]
     pub const fn selection(&self) -> Selection {
         self.selection

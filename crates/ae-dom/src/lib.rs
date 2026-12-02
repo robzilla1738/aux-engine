@@ -13,9 +13,9 @@
 //! attributes, `AbortSignal` listeners, `characterData` records, trusted-event legacy
 //! aliases, and running a custom element constructor as JavaScript `this`.
 //!
-//! [`forms`], [`editing`], and [`ime`] cover form controls, static ranges, and an
-//! edit session. Contenteditable, `EditContext`, constraint validation, and the
-//! `AppKit` `NSTextInputClient` binding are absent.
+//! [`forms`], [`editing`], and [`ime`] cover form controls, live ranges and
+//! selection, and an edit session. Contenteditable, `EditContext`, constraint
+//! validation, and the `AppKit` `NSTextInputClient` binding are absent.
 
 mod custom;
 mod document;
@@ -29,7 +29,7 @@ mod observe;
 mod types;
 
 pub use document::Document;
-pub use editing::{BoundaryPoint, CollapseTo, Range, Selection};
+pub use editing::{BoundaryPoint, CollapseTo, LiveRangeId, Range, Selection};
 pub use error::DomError;
 pub use forms::{FormEntry, SelectPhase, SelectPopup};
 pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};

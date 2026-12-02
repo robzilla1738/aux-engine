@@ -3648,6 +3648,11 @@ fn init_elements(
         }
         module.elements[index].funcs = Vec::new();
     }
+    for segment in &mut module.elements {
+        if matches!(segment.mode, ElemMode::Declarative) {
+            segment.funcs = Vec::new();
+        }
+    }
     ensure_nonnull_slots(module, tables)
 }
 

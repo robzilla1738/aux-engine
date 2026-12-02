@@ -241,8 +241,7 @@ pub(crate) fn check_elem_indices(
                 return Err(Error::invalid("element index"));
             };
             match segment.mode {
-                ElemMode::Active { .. } | ElemMode::Passive => {}
-                ElemMode::Declarative => return Err(Error::invalid("passive element")),
+                ElemMode::Active { .. } | ElemMode::Passive | ElemMode::Declarative => {}
             }
             let Some(table) = table else {
                 continue;

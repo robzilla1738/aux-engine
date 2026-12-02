@@ -1060,7 +1060,7 @@ impl Compiler {
                             )
                             .is_some()
                         {
-                            return Err(WatError::malformed("duplicate identifier"));
+                            return Err(WatError::malformed("duplicate elem segment"));
                         }
                     }
                     elems.push(items.to_vec());
@@ -2247,7 +2247,7 @@ impl Compiler {
             mode = 7;
             at += 1;
         } else if let Some(Sexp::List(off)) = items.get(at) {
-            if !matches!(head(off), Some("table") | Some("offset")) {
+            if !matches!(head(off), Some("table") | Some("offset") | Some("ref")) {
                 offset = Some(vec![Sexp::List(off.clone())]);
                 at += 1;
                 mode = 0;
@@ -2286,6 +2286,9 @@ impl Compiler {
             mode = 2;
         }
 
+        if at == items.len() && matches!(mode, 1 | 2 | 7) {
+            return Err(WatError::malformed("unexpected token"));
+        }
         let mut use_exprs = false;
         let mut elem_type = Vt::Ref {
             nullable: true,
@@ -2372,12 +2375,8 @@ impl Compiler {
                     out.push(0);
                 }
                 7 => {
-                    if func_indices.is_empty() {
-                        out.push(7);
-                    } else {
-                        out.push(3);
-                        out.push(0);
-                    }
+                    out.push(3);
+                    out.push(0);
                 }
                 _ => {
                     return Err(WatError::unsupported(
@@ -2422,7 +2421,7 @@ impl Compiler {
             ) => 5,
             (false, false, false, _) => 5,
             (false, false, true, _) => 7,
-            (true, false, false, _) => 4,
+            (true, false, false, _) => 6,
             (true, true, false, _) => 6,
             _ => 5,
         };
@@ -2436,12 +2435,8 @@ impl Compiler {
             )?,
             5 | 7 => elem_type.encode(out),
             6 => {
-                uleb(
-                    out,
-                    table
-                        .ok_or_else(|| WatError::malformed("unexpected token"))?
-                        .resolve(&self.table_names, "table")?,
-                );
+                let table = table.clone().unwrap_or(Idx::Num(0));
+                uleb(out, table.resolve(&self.table_names, "table")?);
                 self.encode_const_expr(
                     out,
                     offset
@@ -3336,14 +3331,24 @@ impl InstrCompiler<'_, '_> {
             "table.init" => {
                 self.out.push(0xFC);
                 uleb(self.out, 12);
+                // Text syntax is `table.init table? elem`; with one index the
+                // table defaults to zero. Binary immediates are elem then table.
+                let (table_node, elem_node) = if args.len() >= 2 {
+                    (args.first(), args.get(1))
+                } else {
+                    (None, args.first())
+                };
                 uleb(
                     self.out,
-                    self.resolve_index(args.first(), &self.module.elem_names, "element segment")?,
+                    self.resolve_index(elem_node, &self.module.elem_names, "element segment")?,
                 );
-                uleb(
-                    self.out,
-                    self.resolve_index(args.get(1), &self.module.table_names, "table")?,
-                );
+                let table = match table_node {
+                    Some(node) => {
+                        self.resolve_index(Some(node), &self.module.table_names, "table")?
+                    }
+                    None => 0,
+                };
+                uleb(self.out, table);
                 Ok(())
             }
             "elem.drop" => {

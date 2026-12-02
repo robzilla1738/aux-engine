@@ -1006,12 +1006,7 @@ fn declarative_element_prefix_03_is_not_copied() -> Result<(), Error> {
             0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
         ]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&init),
-        Err(Error::Invalid {
-            detail: "passive element"
-        })
-    ));
+    assert!(Module::parse(&init).is_ok());
 
     let dropped = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
@@ -1019,12 +1014,7 @@ fn declarative_element_prefix_03_is_not_copied() -> Result<(), Error> {
         section(9, &[1, 0x03, 0x00, 1, 0])?,
         code(&[&[0x00, 0xFC, 0x0D, 0x00, 0x0b]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&dropped),
-        Err(Error::Invalid {
-            detail: "passive element"
-        })
-    ));
+    assert!(Module::parse(&dropped).is_ok());
 
     let kind = module_bytes(&[section(9, &[1, 0x03, 0x01])?]);
     assert!(matches!(
@@ -1380,12 +1370,7 @@ fn declarative_element_prefix_07_is_not_copied() -> Result<(), Error> {
             0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
         ]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&init),
-        Err(Error::Invalid {
-            detail: "passive element"
-        })
-    ));
+    assert!(Module::parse(&init).is_ok());
 
     let dropped = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
@@ -1393,12 +1378,7 @@ fn declarative_element_prefix_07_is_not_copied() -> Result<(), Error> {
         section(9, &[1, 0x07, 0x70, 1, 0xD2, 0x00, 0x0b])?,
         code(&[&[0x00, 0xFC, 0x0D, 0x00, 0x0b]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&dropped),
-        Err(Error::Invalid {
-            detail: "passive element"
-        })
-    ));
+    assert!(Module::parse(&dropped).is_ok());
 
     let externref = module_bytes(&[section(9, &[1, 0x07, 0x6F])?]);
     assert!(matches!(
@@ -1546,12 +1526,7 @@ fn element_item_ref_null_writes_a_null_slot() -> Result<(), Error> {
             0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
         ]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&init_declarative),
-        Err(Error::Invalid {
-            detail: "passive element"
-        })
-    ));
+    assert!(Module::parse(&init_declarative).is_ok());
 
     let offset_04 = module_bytes(&[
         section(4, &[1, 0x70, 0x00, 1])?,
@@ -1727,12 +1702,7 @@ fn element_item_global_get_writes_the_funcref() -> Result<(), Error> {
             0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
         ]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&init_declarative),
-        Err(Error::Invalid {
-            detail: "passive element"
-        })
-    ));
+    assert!(Module::parse(&init_declarative).is_ok());
 
     let mutable = module_bytes(&[
         section(6, &[1, 0x70, 0x01, 0xD0, 0x70, 0x0B])?,
@@ -1878,12 +1848,7 @@ fn nonnull_element_segment_copies_a_function() -> Result<(), Error> {
             0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xFC, 0x0C, 0x00, 0x00, 0x0b,
         ]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&init_declarative),
-        Err(Error::Invalid {
-            detail: "passive element"
-        })
-    ));
+    assert!(Module::parse(&init_declarative).is_ok());
 
     let null_item = module_bytes(&[section(9, &[1, 0x05, 0x64, 0x70, 1, 0xD0, 0x70, 0x0b])?]);
     assert!(matches!(

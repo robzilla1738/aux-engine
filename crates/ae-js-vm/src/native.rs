@@ -1,4 +1,4 @@
-//! Core builtins (ECMA-262 §19–§22, §23.2 typed arrays, §24.1 `Map`, §24.2 `Set`, §24.3 `WeakMap`, §24.4 `WeakSet`, §25.1 `ArrayBuffer`, §25.3 `DataView`, §25.4 `JSON`, Annex B.2.1–B.2.2).
+//! Core builtins (ECMA-262 §19–§22, §23.2 typed arrays, §24.1 `Map`, §24.2 `Set`, §24.3 `WeakMap`, §24.4 `WeakSet`, §25.1 `ArrayBuffer`, §25.3 `DataView`, §25.4 `JSON`, §27.2 `Promise`, Annex B.2.1–B.2.2).
 //!
 //! Native ids are stable: they are stored on function cells and restored with the heap.
 //! `0` is a bytecode function. Class `[[Call]]` for a base constructor is the one gap
@@ -140,6 +140,14 @@ pub(crate) const N_TA_LAST_INDEX_OF: u32 = 191;
 pub(crate) const N_TA_TO_REVERSED: u32 = 192;
 pub(crate) const N_TA_TO_SORTED: u32 = 193;
 pub(crate) const N_TA_WITH: u32 = 194;
+pub(crate) const N_PROMISE: u32 = 195;
+pub(crate) const N_PROMISE_RESOLVE: u32 = 196;
+pub(crate) const N_PROMISE_REJECT: u32 = 197;
+pub(crate) const N_PROMISE_THEN: u32 = 198;
+pub(crate) const N_PROMISE_CATCH: u32 = 199;
+pub(crate) const N_PROMISE_RESOLVE_FUNCTION: u32 = 200;
+pub(crate) const N_PROMISE_REJECT_FUNCTION: u32 = 201;
+pub(crate) const N_PROMISE_CAPABILITY_EXECUTOR: u32 = 202;
 pub(crate) const N_DATA_VIEW: u32 = 169;
 pub(crate) const N_DV_BUFFER: u32 = 170;
 pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
@@ -258,6 +266,8 @@ pub(crate) struct Boot {
     pub weak_set_proto: Root<JsCell>,
     pub array_buffer_proto: Root<JsCell>,
     pub data_view_proto: Root<JsCell>,
+    pub promise_proto: Root<JsCell>,
+    pub promise_ctor: Root<JsCell>,
     pub typed_array_proto: Root<JsCell>,
     pub typed_protos: [Root<JsCell>; 11],
     pub symbol_keys: Root<JsCell>,
@@ -1044,6 +1054,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     set_proto(scope, weak_set_proto, object_proto)?;
     let weak_set_ctor = install_weak_set(scope, weak_set_proto, string_proto, function_proto)?;
     let buffers = install_buffers(scope, object_proto, string_proto, function_proto)?;
+    let (promise_proto, promise_ctor) =
+        install_promise(scope, object_proto, string_proto, function_proto)?;
     let symbol_keys = blank(scope, KIND_ARRAY)?;
 
     let global = ordinary(scope)?;
@@ -1071,6 +1083,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("WeakSet", weak_set_ctor),
         ("ArrayBuffer", buffers.array_buffer_ctor),
         ("DataView", buffers.data_view_ctor),
+        ("Promise", promise_ctor),
         ("Math", math),
         ("JSON", json),
     ];
@@ -1203,6 +1216,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         weak_set_proto: scope.root(weak_set_proto)?,
         array_buffer_proto: scope.root(buffers.array_buffer_proto)?,
         data_view_proto: scope.root(buffers.data_view_proto)?,
+        promise_proto: scope.root(promise_proto)?,
+        promise_ctor: scope.root(promise_ctor)?,
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
         typed_protos: rooted_typed_protos(scope, buffers.typed_protos)?,
         symbol_keys: scope.root(symbol_keys)?,
@@ -1423,6 +1438,16 @@ pub(crate) fn call<'gc>(
         N_ERR_TO_STRING => error_to_string(vm, this),
         N_SYM_FOR => symbol_for(vm, arg(0)),
         N_SYM_KEY_FOR => symbol_key_for(vm, arg(0)),
+        N_PROMISE => vm.promise_constructor(arg(0), construct, new_target),
+        N_PROMISE_RESOLVE => vm.promise_static_resolve(this, arg(0), construct),
+        N_PROMISE_REJECT => vm.promise_static_reject(this, arg(0), construct),
+        N_PROMISE_THEN => vm.promise_then(this, arg(0), arg(1), construct),
+        N_PROMISE_CATCH => vm.promise_catch(this, arg(0), construct),
+        N_PROMISE_RESOLVE_FUNCTION => vm.promise_resolve_function(callee, arg(0), construct),
+        N_PROMISE_REJECT_FUNCTION => vm.promise_reject_function(callee, arg(0), construct),
+        N_PROMISE_CAPABILITY_EXECUTOR => {
+            vm.promise_capability_executor(callee, arg(0), arg(1), construct)
+        }
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
@@ -4013,6 +4038,53 @@ fn def_brand<'gc>(
     )
 }
 
+/// Spec: ECMA-262 §27.2.3, §27.2.4.6–7, and §27.2.5.1/§27.2.5.4.
+/// `Promise.prototype.finally`, combinator statics (`all`, `race`, `allSettled`,
+/// `any`, `try`, `withResolvers`), `@@species`, and `Symbol` statics are not
+/// installed in this tier.
+fn install_promise<'gc>(
+    scope: &mut GcScope<'gc>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(Gc<'gc, JsCell>, Gc<'gc, JsCell>), GcError> {
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, object_proto)?;
+    let promise_ctor = ctor(scope, "Promise", 1, N_PROMISE, function_proto, proto)?;
+    install(
+        scope,
+        proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "then",
+                id: N_PROMISE_THEN,
+                length: 2,
+            },
+            Method {
+                name: "catch",
+                id: N_PROMISE_CATCH,
+                length: 1,
+            },
+        ],
+    )?;
+    let resolve = make_fn(
+        scope,
+        "resolve",
+        1,
+        N_PROMISE_RESOLVE,
+        function_proto,
+        false,
+    )?;
+    let reject = make_fn(scope, "reject", 1, N_PROMISE_REJECT, function_proto, false)?;
+    def_gc(scope, promise_ctor, "resolve", resolve, true, false, true)?;
+    def_gc(scope, promise_ctor, "reject", reject, true, false, true)?;
+    def_brand(scope, proto, string_proto, "Promise")?;
+    Ok((proto, promise_ctor))
+}
+
 /// Spec: ECMA-262 §24.4.2 and §24.4.3. No `size`, `clear`, `forEach`, or `@@iterator`.
 fn install_weak_set<'gc>(
     scope: &mut GcScope<'gc>,
@@ -4389,6 +4461,54 @@ pub(crate) fn restore_bigint_prototype(
     };
     let proto = install_bigint_prototype(scope, ctor, object_proto, string_proto, function_proto)?;
     Ok(Some(scope.root(proto)?))
+}
+
+/// Recover Promise intrinsics when restoring a snapshot written before they had roots.
+/// The constructor and prototype are recreated with stable native ids; because a
+/// pre-Promise image cannot contain a native `%Promise%`, any prior user binding named
+/// `Promise` is replaced by the intrinsic just as a fresh realm binding would be.
+type PromiseRoots = (Root<JsCell>, Root<JsCell>);
+
+pub(crate) fn restore_promise_intrinsics(
+    scope: &mut GcScope<'_>,
+) -> Result<Option<PromiseRoots>, GcError> {
+    match scope.handle_from_named_root::<JsCell>("promise.proto") {
+        Ok(_) => return Ok(None),
+        Err(GcError::InvalidRoot) => {}
+        Err(err) => return Err(err),
+    }
+    let global = scope.handle_from_named_root::<JsCell>("global")?;
+    let object_proto = scope.handle_from_named_root::<JsCell>("object.proto")?;
+    let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
+    let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+    let (proto, ctor) = install_promise(scope, object_proto, string_proto, function_proto)?;
+    mutate(scope, global, |cell, token| {
+        if let Some(prop) = cell
+            .props
+            .iter_mut()
+            .find(|prop| matches!(&prop.key, Key::Str(name) if name == "Promise"))
+        {
+            prop.accessor = false;
+            prop.value.imm = value::heap_bits(ctor.compressed().raw());
+            prop.value.edge = token.field(ctor);
+            prop.getter = ae_gc::GcField::null();
+            prop.setter = ae_gc::GcField::null();
+            prop.writable = true;
+            prop.enumerable = false;
+            prop.configurable = true;
+        } else {
+            let mut prop = Prop::data(
+                Key::Str("Promise".to_owned()),
+                value::heap_bits(ctor.compressed().raw()),
+            );
+            prop.value.edge = token.field(ctor);
+            prop.writable = true;
+            prop.enumerable = false;
+            prop.configurable = true;
+            cell.props.push(prop);
+        }
+    })?;
+    Ok(Some((scope.root(proto)?, scope.root(ctor)?)))
 }
 
 fn ordinary<'gc>(scope: &mut GcScope<'gc>) -> Result<Gc<'gc, JsCell>, GcError> {

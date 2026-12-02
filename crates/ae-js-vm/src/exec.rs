@@ -6,6 +6,7 @@
 //! One script runs inside one [`ae_gc::GcHeap::mutate`] epoch. Object edges are
 //! [`ae_gc::GcField`]s; NaN-box bits are rebuilt from those edges after a move.
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use ae_gc::cage::CompressedPtr;
@@ -341,6 +342,15 @@ impl Realm {
             heap.register_named_root(native::BIGINT_PROTO_ROOT, &proto)
                 .map_err(host_gc)?;
         }
+        if let Some((proto, ctor)) = heap
+            .mutate(|mut scope| native::restore_promise_intrinsics(&mut scope))
+            .map_err(host_gc)?
+        {
+            heap.register_named_root("promise.proto", &proto)
+                .map_err(host_gc)?;
+            heap.register_named_root("promise.ctor", &ctor)
+                .map_err(host_gc)?;
+        }
         let buffer_registry = rehydrate_buffers(&mut heap, buffers)?;
         self.heap = heap;
         self.program = program;
@@ -427,6 +437,8 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("weak.set.proto", &boot.weak_set_proto),
         ("array.buffer.proto", &boot.array_buffer_proto),
         ("data.view.proto", &boot.data_view_proto),
+        ("promise.proto", &boot.promise_proto),
+        ("promise.ctor", &boot.promise_ctor),
         ("typed.array.proto", &boot.typed_array_proto),
         (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
     ];
@@ -712,7 +724,7 @@ enum Hint {
     String,
 }
 
-enum PKey {
+pub(crate) enum PKey {
     Index(u32),
     Str(String),
     Sym(u32),
@@ -783,6 +795,23 @@ struct Meta {
     field_inits: Vec<u32>,
 }
 
+/// One ECMA-262 promise job queued for the realm microtask checkpoint.
+pub(crate) enum Microtask<'gc> {
+    /// `NewPromiseReactionJob` closure state (ECMA-262 §27.2.2.1).
+    Reaction {
+        handler: Val<'gc>,
+        capability: Gc<'gc, JsCell>,
+        rejection: bool,
+        argument: Val<'gc>,
+    },
+    /// `NewPromiseResolveThenableJob` closure state (ECMA-262 §27.2.2.2).
+    Thenable {
+        promise: Gc<'gc, JsCell>,
+        thenable: Val<'gc>,
+        then: Val<'gc>,
+    },
+}
+
 /// Mutable interpreter state for one mutation epoch.
 pub(crate) struct Interp<'gc> {
     scope: GcScope<'gc>,
@@ -807,6 +836,8 @@ pub(crate) struct Interp<'gc> {
     weak_set_proto: Gc<'gc, JsCell>,
     array_buffer_proto: Gc<'gc, JsCell>,
     data_view_proto: Gc<'gc, JsCell>,
+    promise_proto: Gc<'gc, JsCell>,
+    promise_ctor: Gc<'gc, JsCell>,
     typed_protos: [Gc<'gc, JsCell>; 11],
     buffer_registry: ae_gc::FinalizationRegistryId,
     pub(crate) error_proto: Gc<'gc, JsCell>,
@@ -827,7 +858,9 @@ pub(crate) struct Interp<'gc> {
     throw_floor: usize,
     closed_iters: Vec<u32>,
     debugger_hits: u32,
+    microtasks: VecDeque<Microtask<'gc>>,
 }
 
 mod exec_eval;
 mod exec_run;
+mod promise;

@@ -270,6 +270,12 @@ impl<'gc> Interp<'gc> {
         let data_view_proto = scope
             .handle_from_named_root::<JsCell>("data.view.proto")
             .map_err(host_gc)?;
+        let promise_proto = scope
+            .handle_from_named_root::<JsCell>("promise.proto")
+            .map_err(host_gc)?;
+        let promise_ctor = scope
+            .handle_from_named_root::<JsCell>("promise.ctor")
+            .map_err(host_gc)?;
         let mut typed_slots: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
         for element in crate::buffer::ELEMENTS {
             let proto = scope
@@ -321,6 +327,8 @@ impl<'gc> Interp<'gc> {
             weak_set_proto,
             array_buffer_proto,
             data_view_proto,
+            promise_proto,
+            promise_ctor,
             typed_protos,
             buffer_registry,
             frames: Vec::new(),
@@ -332,14 +340,21 @@ impl<'gc> Interp<'gc> {
             throw_floor: 0,
             closed_iters: Vec::new(),
             debugger_hits: 0,
+            microtasks: std::collections::VecDeque::new(),
         })
     }
 
     pub(crate) fn run(&mut self, main: u32) -> Result<EvalOutcome, VmError> {
-        if let Err(fail) = self.push_script(main) {
+        let script_result = self.push_script(main).and_then(|()| self.run_loop());
+        // ECMA-262 §27.2 jobs are checkpointed after the outermost script, even
+        // when that script completed abruptly. Promise reaction jobs catch script
+        // exceptions into their derived promise; a drain error here is therefore
+        // a host failure or an abrupt custom capability call.
+        let drain_result = self.drain_microtasks();
+        if let Err(fail) = drain_result {
             return Err(self.fail_to_vm(fail));
         }
-        if let Err(fail) = self.run_loop() {
+        if let Err(fail) = script_result {
             return Err(self.fail_to_vm(fail));
         }
         let value = self.returned.unwrap_or_else(Val::undef);

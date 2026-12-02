@@ -2365,8 +2365,28 @@ impl Checker<'_> {
         }
     }
 
-    /// GC-prefixed instructions. Struct allocation and field access are
-    /// implemented; array instructions remain unsupported.
+    /// Element storage type of the array type at `index`.
+    fn array_storage(&self, index: u32) -> Result<StorageType, Error> {
+        Ok(self.array_storage_mut(index)?.0)
+    }
+
+    /// Element storage type and mutability of the array type at `index`.
+    fn array_storage_mut(&self, index: u32) -> Result<(StorageType, bool), Error> {
+        let Some(ty) = self.types.get(to_index(index)?) else {
+            return Err(Error::invalid("type mismatch"));
+        };
+        match &ty.composite {
+            Composite::Array(array) => Ok((
+                array.field.storage,
+                matches!(array.field.mutability, Mutability::Var),
+            )),
+            _ => Err(Error::invalid("type mismatch")),
+        }
+    }
+
+    /// GC-prefixed instructions. Struct allocation and field access plus the
+    /// core array allocation/element forms are implemented; bulk array and
+    /// cast instructions remain unsupported.
     fn gc_prefixed(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
             0x00 => {
@@ -2396,6 +2416,85 @@ impl Checker<'_> {
                     heap: HeapType::Index(type_index),
                 }))?;
                 self.ops.push(Op::StructNewDefault(type_index));
+            }
+            sub @ (0x06 | 0x07) => {
+                let type_index = reader.u32()?;
+                let storage = self.array_storage(type_index)?;
+                if sub == 0x06 {
+                    self.pop_expect(ValType::I32)?;
+                    self.pop_expect(unpacked_storage(storage))?;
+                    self.ops.push(Op::ArrayNew(type_index));
+                } else {
+                    if !defaultable_storage(storage) {
+                        return Err(Error::invalid("type mismatch"));
+                    }
+                    self.pop_expect(ValType::I32)?;
+                    self.ops.push(Op::ArrayNewDefault(type_index));
+                }
+                self.push_val(ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(type_index),
+                }))?;
+            }
+            0x08 => {
+                let type_index = reader.u32()?;
+                let count = reader.u32()?;
+                let storage = self.array_storage(type_index)?;
+                for _ in 0..count {
+                    self.pop_expect(unpacked_storage(storage))?;
+                }
+                self.push_val(ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.ops.push(Op::ArrayNewFixed { type_index, count });
+            }
+            sub @ (0x0B..=0x0D) => {
+                let type_index = reader.u32()?;
+                let storage = self.array_storage(type_index)?;
+                let packed = !matches!(storage, StorageType::Val(_));
+                if sub == 0x0B && packed {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                if sub != 0x0B && !packed {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.push_val(unpacked_storage(storage))?;
+                self.ops.push(Op::ArrayGet {
+                    type_index,
+                    sign: match sub {
+                        0x0C => Some(true),
+                        0x0D => Some(false),
+                        _ => None,
+                    },
+                });
+            }
+            0x0E => {
+                let type_index = reader.u32()?;
+                let (storage, mutable) = self.array_storage_mut(type_index)?;
+                if !mutable {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                self.pop_expect(unpacked_storage(storage))?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.ops.push(Op::ArraySet(type_index));
+            }
+            0x0F => {
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Abstract(AbstractHeap::Array),
+                }))?;
+                self.push_val(ValType::I32)?;
+                self.ops.push(Op::ArrayLen);
             }
             sub @ (0x02..=0x04) => {
                 let type_index = reader.u32()?;

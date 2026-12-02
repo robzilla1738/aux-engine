@@ -646,13 +646,25 @@ fn parse_composite(items: &[Sexp], types: &BTreeMap<String, u32>) -> Result<Comp
         }
         Some("array") => {
             let mut at = 1;
-            let mutable = if atom(items, at) == Some("mut") {
-                at += 1;
-                true
-            } else {
-                false
+            let node = items
+                .get(at)
+                .ok_or(WatError::malformed("unexpected token"))?;
+            let (mutable, storage_node) = match node.as_list() {
+                Some(inner) if head(inner) == Some("mut") => {
+                    if inner.len() != 2 {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    (
+                        true,
+                        inner
+                            .get(1)
+                            .ok_or(WatError::malformed("unexpected token"))?,
+                    )
+                }
+                _ => (false, node),
             };
-            let elem = parse_valtype_list(items, &mut at, types)?;
+            at += 1;
+            let elem = parse_storage_node(storage_node, types)?;
             if at != items.len() {
                 return Err(WatError::malformed("unexpected token"));
             }
@@ -3543,6 +3555,41 @@ impl InstrCompiler<'_, '_> {
                 uleb(self.out, 0x1C);
                 Ok(())
             }
+            name @ ("array.new" | "array.new_default" | "array.new_fixed" | "array.get"
+            | "array.get_s" | "array.get_u" | "array.set" | "array.len") => {
+                let sub = match name {
+                    "array.new" => 0x06,
+                    "array.new_default" => 0x07,
+                    "array.new_fixed" => 0x08,
+                    "array.get" => 0x0B,
+                    "array.get_s" => 0x0C,
+                    "array.get_u" => 0x0D,
+                    "array.set" => 0x0E,
+                    _ => 0x0F,
+                };
+                self.out.push(0xFB);
+                uleb(self.out, sub);
+                if name == "array.len" {
+                    return Ok(());
+                }
+                let Some(type_node) = args.first() else {
+                    return Err(WatError::malformed(
+                        "array instruction expects a type index",
+                    ));
+                };
+                let type_index = Idx::parse(type_node)?.resolve(&self.module.type_names, "type")?;
+                uleb(self.out, type_index);
+                if name == "array.new_fixed" {
+                    let Some(count_node) = args.get(1) else {
+                        return Err(WatError::malformed(
+                            "array.new_fixed expects an element count",
+                        ));
+                    };
+                    let count = Idx::parse(count_node)?.resolve(&BTreeMap::new(), "count")?;
+                    uleb(self.out, count);
+                }
+                Ok(())
+            }
             name @ ("struct.new" | "struct.new_default" | "struct.get" | "struct.get_s"
             | "struct.get_u" | "struct.set") => {
                 let sub = match name {
@@ -3584,7 +3631,11 @@ impl InstrCompiler<'_, '_> {
                 uleb(self.out, if name == "i31.get_s" { 0x1D } else { 0x1E });
                 Ok(())
             }
-            _ if name.starts_with("array.")
+            _ if name.starts_with("array.copy")
+                || name.starts_with("array.fill")
+                || name.starts_with("array.init")
+                || name.starts_with("array.new_data")
+                || name.starts_with("array.new_elem")
                 || name.starts_with("ref.cast")
                 || name.starts_with("ref.test")
                 || name.starts_with("br_on_cast") =>

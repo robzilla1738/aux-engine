@@ -127,6 +127,8 @@ pub enum Value {
     I31Ref(u32),
     /// Non-null struct reference: index into the store-wide object arena.
     StructRef(u32),
+    /// Non-null array reference: index into the store-wide array arena.
+    ArrayRef(u32),
 }
 
 /// Host function invoked for one imported function. It cannot re-enter the instance.
@@ -490,6 +492,15 @@ pub(crate) struct StoreInner {
     /// Objects are never collected: collection is unobservable because
     /// references compare by arena identity rather than by reuse.
     structs: Vec<StructObj>,
+    /// Garbage-collected array objects, indexed by `Value::ArrayRef`.
+    arrays: Vec<ArrayObj>,
+}
+
+/// Allocated array object. Packed `i8`/`i16` elements hold their low bits
+/// in `I32` values, mirroring struct field storage.
+#[derive(Debug)]
+struct ArrayObj {
+    elements: Vec<Value>,
 }
 
 /// Allocated struct object. Field storage mirrors validation: packed
@@ -1377,7 +1388,8 @@ impl StoreInner {
             | Value::V128(_)
             | Value::ExnRef(_)
             | Value::I31Ref(_)
-            | Value::StructRef(_) => Err(Error::broken("table")),
+            | Value::StructRef(_)
+            | Value::ArrayRef(_) => Err(Error::broken("table")),
         }
     }
 
@@ -1577,6 +1589,64 @@ impl StoreInner {
             crate::types::Composite::Struct(strukt) => Ok(strukt.fields.clone()),
             _ => Err(Error::broken("struct type")),
         }
+    }
+
+    /// Element storage type of one array type in the executing module.
+    fn array_elem_storage(
+        &self,
+        env: usize,
+        type_index: u32,
+    ) -> Result<crate::types::StorageType, Error> {
+        let ty = self
+            .env(env)?
+            .module
+            .types
+            .get(to_index(type_index)?)
+            .ok_or(Error::broken("array type"))?;
+        match &ty.composite {
+            crate::types::Composite::Array(array) => Ok(array.field.storage),
+            _ => Err(Error::broken("array type")),
+        }
+    }
+
+    /// Allocate one array object in the store arena.
+    fn alloc_array(&mut self, elements: Vec<Value>) -> Result<u32, Error> {
+        let index = u32::try_from(self.arrays.len()).map_err(|_| Error::broken("array arena"))?;
+        self.arrays.push(ArrayObj { elements });
+        Ok(index)
+    }
+
+    /// Length of an allocated array object.
+    fn array_len(&self, index: u32) -> Result<u32, Error> {
+        let len = self
+            .arrays
+            .get(to_index(index)?)
+            .ok_or(Error::broken("array object"))?
+            .elements
+            .len();
+        u32::try_from(len).map_err(|_| Error::broken("array object"))
+    }
+
+    /// Read one element of an allocated array object.
+    fn array_elem(&self, index: u32, elem: usize) -> Result<Value, Error> {
+        self.arrays
+            .get(to_index(index)?)
+            .and_then(|obj| obj.elements.get(elem))
+            .copied()
+            .ok_or(Error::broken("array object"))
+    }
+
+    /// Write one element of an allocated array object.
+    fn set_array_elem(&mut self, index: u32, elem: usize, value: Value) -> Result<(), Error> {
+        let slot = self
+            .arrays
+            .get_mut(to_index(index)?)
+            .ok_or(Error::broken("array object"))?
+            .elements
+            .get_mut(elem)
+            .ok_or(Error::broken("array element"))?;
+        *slot = value;
+        Ok(())
     }
 
     /// Allocate one struct object in the store arena.
@@ -1900,7 +1970,7 @@ impl StoreInner {
                     HeapRef::Exn(exn) => exn.is_none(),
                     HeapRef::Extern(reference) => reference.is_none(),
                     HeapRef::Null(_) => true,
-                    HeapRef::I31(_) | HeapRef::Struct(_) => false,
+                    HeapRef::I31(_) | HeapRef::Struct(_) | HeapRef::Array(_) => false,
                 };
                 stack.push(Value::I32(u32::from(null)));
             }
@@ -1926,7 +1996,11 @@ impl StoreInner {
                     };
                     stack.push(Value::I32(value));
                 }
-                HeapRef::Func(_) | HeapRef::Exn(_) | HeapRef::Extern(_) | HeapRef::Struct(_) => {
+                HeapRef::Func(_)
+                | HeapRef::Exn(_)
+                | HeapRef::Extern(_)
+                | HeapRef::Struct(_)
+                | HeapRef::Array(_) => {
                     return Err(Error::broken("i31 operand"));
                 }
                 HeapRef::Null(_) => return Err(Trap::NullI31Reference.into()),
@@ -1996,6 +2070,83 @@ impl StoreInner {
                 };
                 self.set_struct_field(index, to_index(field)?, value)?;
             }
+            Op::ArrayNew(type_index) => {
+                let _ = self.array_elem_storage(env, type_index)?;
+                let length = pop_i32(stack)?;
+                let init = pop(stack)?;
+                let elements = vec![init; to_index(length)?];
+                let index = self.alloc_array(elements)?;
+                stack.push(Value::ArrayRef(index));
+            }
+            Op::ArrayNewDefault(type_index) => {
+                let storage = self.array_elem_storage(env, type_index)?;
+                let length = pop_i32(stack)?;
+                let elements = vec![default_storage_value(storage); to_index(length)?];
+                let index = self.alloc_array(elements)?;
+                stack.push(Value::ArrayRef(index));
+            }
+            Op::ArrayNewFixed { type_index, count } => {
+                let _ = self.array_elem_storage(env, type_index)?;
+                let mut elements = Vec::with_capacity(to_index(count)?);
+                for _ in 0..count {
+                    elements.push(pop(stack)?);
+                }
+                elements.reverse();
+                let index = self.alloc_array(elements)?;
+                stack.push(Value::ArrayRef(index));
+            }
+            Op::ArrayGet { type_index, sign } => {
+                let storage = self.array_elem_storage(env, type_index)?;
+                let index = pop_i32(stack)?;
+                let array = match pop_heap_ref(stack)? {
+                    HeapRef::Array(array) => array,
+                    HeapRef::Null(_) => return Err(Trap::NullArrayReference.into()),
+                    _ => return Err(Error::broken("array operand")),
+                };
+                let length = self.array_len(array)?;
+                if index >= length {
+                    return Err(Trap::OutOfBoundsArray.into());
+                }
+                let value = self.array_elem(array, to_index(index)?)?;
+                let value = match (sign, storage) {
+                    (Some(true), crate::types::StorageType::I8) => unpacked_packed(value, 8, true)?,
+                    (Some(false), crate::types::StorageType::I8) => {
+                        unpacked_packed(value, 8, false)?
+                    }
+                    (Some(true), crate::types::StorageType::I16) => {
+                        unpacked_packed(value, 16, true)?
+                    }
+                    (Some(false), crate::types::StorageType::I16) => {
+                        unpacked_packed(value, 16, false)?
+                    }
+                    _ => value,
+                };
+                stack.push(value);
+            }
+            Op::ArraySet(type_index) => {
+                let _ = self.array_elem_storage(env, type_index)?;
+                let value = pop(stack)?;
+                let index = pop_i32(stack)?;
+                let array = match pop_heap_ref(stack)? {
+                    HeapRef::Array(array) => array,
+                    HeapRef::Null(_) => return Err(Trap::NullArrayReference.into()),
+                    _ => return Err(Error::broken("array operand")),
+                };
+                let length = self.array_len(array)?;
+                if index >= length {
+                    return Err(Trap::OutOfBoundsArray.into());
+                }
+                self.set_array_elem(array, to_index(index)?, value)?;
+            }
+            Op::ArrayLen => {
+                let array = match pop_heap_ref(stack)? {
+                    HeapRef::Array(array) => array,
+                    HeapRef::Null(_) => return Err(Trap::NullArrayReference.into()),
+                    _ => return Err(Error::broken("array operand")),
+                };
+                let length = self.array_len(array)?;
+                stack.push(Value::I32(length));
+            }
             Op::RefEq => {
                 let right = pop_heap_ref(stack)?;
                 let left = pop_heap_ref(stack)?;
@@ -2004,7 +2155,8 @@ impl StoreInner {
                     | HeapRef::Exn(Some(_))
                     | HeapRef::Extern(Some(_))
                     | HeapRef::I31(_)
-                    | HeapRef::Struct(_) => true,
+                    | HeapRef::Struct(_)
+                    | HeapRef::Array(_) => true,
                     HeapRef::Func(None)
                     | HeapRef::Exn(None)
                     | HeapRef::Extern(None)
@@ -2013,6 +2165,7 @@ impl StoreInner {
                 let equal = match (&left, &right) {
                     (HeapRef::I31(a), HeapRef::I31(b)) => a == b,
                     (HeapRef::Struct(a), HeapRef::Struct(b)) => a == b,
+                    (HeapRef::Array(a), HeapRef::Array(b)) => a == b,
                     _ => !nonnull(&left) && !nonnull(&right),
                 };
                 stack.push(Value::I32(u32::from(equal)));
@@ -3073,7 +3226,8 @@ fn pop_v128(stack: &mut Vec<Value>) -> Result<[u8; 16], Error> {
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
-        | Value::StructRef(_) => Err(Error::broken("v128 operand")),
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("v128 operand")),
     }
 }
 
@@ -3849,6 +4003,19 @@ fn fits(value: Value, ty: ValType) -> bool {
         Value::ExternRef(None) => ty.is_nullable_externref(),
         Value::ExternRef(Some(_)) => ty.is_externref(),
         Value::NullRef(heap) => null_fits(heap, ty),
+        Value::ArrayRef(_) => {
+            let ValType::Ref(ty) = ty else {
+                return false;
+            };
+            matches!(
+                ty.heap,
+                crate::types::HeapType::Abstract(
+                    crate::types::AbstractHeap::Array
+                        | crate::types::AbstractHeap::Eq
+                        | crate::types::AbstractHeap::Any
+                )
+            )
+        }
         Value::StructRef(_) => {
             let ValType::Ref(ty) = ty else {
                 return false;
@@ -4266,7 +4433,8 @@ fn elem_offset(
                 | Value::ExternRef(_)
                 | Value::NullRef(_)
                 | Value::I31Ref(_)
-                | Value::StructRef(_),
+                | Value::StructRef(_)
+                | Value::ArrayRef(_),
             )
             | None => Err(Error::broken("element offset")),
         },
@@ -4285,7 +4453,8 @@ fn elem_offset(
                 | Value::ExternRef(_)
                 | Value::NullRef(_)
                 | Value::I31Ref(_)
-                | Value::StructRef(_) => Err(Error::broken("element offset")),
+                | Value::StructRef(_)
+                | Value::ArrayRef(_) => Err(Error::broken("element offset")),
             }
         }
     }
@@ -4650,7 +4819,8 @@ fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
-        | Value::StructRef(_) => Err(Error::broken("i32 operand")),
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("i32 operand")),
     }
 }
 
@@ -4661,6 +4831,7 @@ enum HeapRef {
     Null(crate::types::AbstractHeap),
     I31(u32),
     Struct(u32),
+    Array(u32),
 }
 
 fn pop_heap_ref(stack: &mut Vec<Value>) -> Result<HeapRef, Error> {
@@ -4669,6 +4840,7 @@ fn pop_heap_ref(stack: &mut Vec<Value>) -> Result<HeapRef, Error> {
         Value::ExnRef(exn) => Ok(HeapRef::Exn(exn)),
         Value::ExternRef(reference) => Ok(HeapRef::Extern(reference)),
         Value::StructRef(index) => Ok(HeapRef::Struct(index)),
+        Value::ArrayRef(index) => Ok(HeapRef::Array(index)),
         Value::NullRef(heap) => Ok(HeapRef::Null(heap)),
         Value::I31Ref(bits) => Ok(HeapRef::I31(bits)),
         Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::V128(_) => {
@@ -4685,6 +4857,7 @@ fn push_heap_ref(stack: &mut Vec<Value>, value: HeapRef) {
         HeapRef::Null(heap) => stack.push(Value::NullRef(heap)),
         HeapRef::I31(bits) => stack.push(Value::I31Ref(bits)),
         HeapRef::Struct(index) => stack.push(Value::StructRef(index)),
+        HeapRef::Array(index) => stack.push(Value::ArrayRef(index)),
     }
 }
 
@@ -4701,7 +4874,8 @@ fn pop_funcref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
-        | Value::StructRef(_) => Err(Error::broken("funcref operand")),
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("funcref operand")),
     }
 }
 
@@ -4718,7 +4892,8 @@ fn pop_externref(stack: &mut Vec<Value>) -> Result<Option<u64>, Error> {
         | Value::FuncRef(_)
         | Value::ExnRef(_)
         | Value::I31Ref(_)
-        | Value::StructRef(_) => Err(Error::broken("externref operand")),
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("externref operand")),
     }
 }
 
@@ -4735,7 +4910,8 @@ fn pop_exnref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
         | Value::FuncRef(_)
         | Value::ExternRef(_)
         | Value::I31Ref(_)
-        | Value::StructRef(_) => Err(Error::broken("exnref operand")),
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("exnref operand")),
     }
 }
 
@@ -5665,7 +5841,8 @@ fn i32_bits(value: Value) -> Result<u32, Error> {
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
-        | Value::StructRef(_) => Err(Error::broken("convert")),
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5681,7 +5858,8 @@ fn i64_bits(value: Value) -> Result<u64, Error> {
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
-        | Value::StructRef(_) => Err(Error::broken("convert")),
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5697,7 +5875,8 @@ fn f32_bits(value: Value) -> Result<u32, Error> {
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
-        | Value::StructRef(_) => Err(Error::broken("convert")),
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5713,7 +5892,8 @@ fn f64_bits(value: Value) -> Result<u64, Error> {
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
-        | Value::StructRef(_) => Err(Error::broken("convert")),
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("convert")),
     }
 }
 

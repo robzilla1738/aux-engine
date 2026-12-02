@@ -2274,6 +2274,14 @@ fn scan_const_expr(reader: &Reader<'_>) -> Result<(), Error> {
                     scan.u32()?;
                     scan.u32()?;
                 }
+                0x06 | 0x07 | 0x0B..=0x0E => {
+                    scan.u32()?;
+                }
+                0x08 => {
+                    scan.u32()?;
+                    scan.u32()?;
+                }
+                0x0F => {}
                 0x1C..=0x1E => {}
                 _ => return Err(Error::unsupported("instruction")),
             },

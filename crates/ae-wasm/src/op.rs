@@ -655,6 +655,26 @@ pub(crate) enum Op {
         type_index: u32,
         field: u32,
     },
+    /// `array.new`: pop the length and one initialization value, then
+    /// allocate an array of that length with every element initialized.
+    ArrayNew(u32),
+    /// `array.new_default`: pop the length and allocate a zero/null array.
+    ArrayNewDefault(u32),
+    /// `array.new_fixed`: pop `count` elements and allocate them in order.
+    ArrayNewFixed {
+        type_index: u32,
+        count: u32,
+    },
+    /// `array.get`/`array.get_s`/`array.get_u`: read one element, trapping
+    /// on null or an out-of-bounds index.
+    ArrayGet {
+        type_index: u32,
+        sign: Option<bool>,
+    },
+    /// `array.set`: write one element of a mutable array.
+    ArraySet(u32),
+    /// `array.len`: length of any array reference, trapping on null.
+    ArrayLen,
     Drop,
     Select,
     LocalGet(u32),

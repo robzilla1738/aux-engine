@@ -86,6 +86,10 @@ pub enum Trap {
     NullI31Reference,
     /// `struct.get`/`struct.set` popped a null struct reference.
     NullStructReference,
+    /// An array instruction popped a null array reference.
+    NullArrayReference,
+    /// `array.get`/`array.set` indexed outside the array length.
+    OutOfBoundsArray,
     /// `throw` left the function with no catching handler.
     UncaughtException,
 }
@@ -172,6 +176,8 @@ impl fmt::Display for Trap {
             Self::NullReference => "null reference",
             Self::NullI31Reference => "null i31 reference",
             Self::NullStructReference => "null structure reference",
+            Self::NullArrayReference => "null array reference",
+            Self::OutOfBoundsArray => "out of bounds array access",
             Self::UncaughtException => "uncaught exception",
         })
     }

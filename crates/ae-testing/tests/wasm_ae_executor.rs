@@ -453,3 +453,45 @@ fn struct_values_allocate_access_and_compare() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn array_values_allocate_access_and_trap() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (type $ia (array (mut i32)))
+          (type $pa (array (mut i8)))
+          (func (export "sum") (param i32) (result i32)
+            (local (ref null $ia))
+            (local.set 1 (array.new $ia (i32.const 5) (local.get 0)))
+            (i32.add (array.get $ia (local.get 1) (i32.const 0)) (array.len (local.get 1))))
+          (func (export "fixed") (result i32)
+            (array.get $ia (array.new_fixed $ia 3 (i32.const 10) (i32.const 20) (i32.const 30)) (i32.const 2)))
+          (func (export "settest") (result i32)
+            (local (ref null $ia))
+            (local.set 0 (array.new_default $ia (i32.const 2)))
+            (array.set $ia (local.get 0) (i32.const 1) (i32.const 42))
+            (array.get $ia (local.get 0) (i32.const 1)))
+          (func (export "packed") (result i32 i32)
+            (local (ref null $pa))
+            (local.set 0 (array.new $pa (i32.const 0xff) (i32.const 1)))
+            (array.get_s $pa (local.get 0) (i32.const 0))
+            (array.get_u $pa (local.get 0) (i32.const 0)))
+          (func (export "oob") (result i32)
+            (array.get $ia (array.new_fixed $ia 1 (i32.const 1)) (i32.const 5)))
+          (func (export "nullget") (result i32)
+            (array.get $ia (ref.null $ia) (i32.const 0)))
+        )
+        (assert_return (invoke "sum" (i32.const 4)) (i32.const 9))
+        (assert_return (invoke "fixed") (i32.const 30))
+        (assert_return (invoke "settest") (i32.const 42))
+        (assert_return (invoke "packed") (i32.const -1) (i32.const 255))
+        (assert_trap (invoke "oob") "out of bounds array access")
+        (assert_trap (invoke "nullget") "null array reference")
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

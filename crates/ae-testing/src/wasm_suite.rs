@@ -333,6 +333,8 @@ pub enum WasmValue {
     /// Non-null struct reference. Struct identity is invisible to the core
     /// test format, so the payload only distinguishes allocation order.
     RefStruct(u32),
+    /// Non-null array reference, with the same identity-only visibility.
+    RefArray(u32),
 }
 
 /// Classification of an executor-reported error.
@@ -739,6 +741,9 @@ pub fn result_matches(pattern: &WasmConst, value: &WasmValue) -> bool {
         }
         (WasmConst::RefNonNull(heap), WasmValue::RefStruct(_)) => {
             matches!(heap.as_str(), "ref.struct" | "ref.eq" | "ref.any")
+        }
+        (WasmConst::RefNonNull(heap), WasmValue::RefArray(_)) => {
+            matches!(heap.as_str(), "ref.array" | "ref.eq" | "ref.any")
         }
         (WasmConst::RefI31(expected), WasmValue::RefI31(actual)) => expected == actual,
         (WasmConst::Either(alternatives), actual) => alternatives

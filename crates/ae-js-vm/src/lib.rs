@@ -1333,6 +1333,8 @@ mod tests {
             "Object.getOwnPropertyDescriptor(Symbol, 'species').writable === false",
             "typeof Symbol.hasInstance === 'symbol' && typeof Symbol.asyncIterator === 'symbol'",
             "typeof Symbol.match === 'symbol' && typeof Symbol.replace === 'symbol'",
+            "Promise[Symbol.species] === Promise",
+            "var ps=Object.getOwnPropertyDescriptor(Promise, Symbol.species); typeof ps.get === 'function' && ps.set === undefined && !ps.enumerable && ps.configurable",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

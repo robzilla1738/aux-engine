@@ -251,6 +251,7 @@ pub(crate) const N_SYM_TO_STRING: u32 = 222;
 pub(crate) const N_SYM_VALUE_OF: u32 = 223;
 pub(crate) const N_SYM_DESCRIPTION: u32 = 224;
 pub(crate) const N_SYM_TO_PRIMITIVE: u32 = 225;
+pub(crate) const N_PROMISE_SPECIES: u32 = 226;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -1674,6 +1675,7 @@ pub(crate) fn call<'gc>(
         N_PROMISE_CAPABILITY_EXECUTOR => {
             vm.promise_capability_executor(callee, arg(0), arg(1), construct)
         }
+        N_PROMISE_SPECIES => Ok(this),
         N_BOUND => bound_call(vm, callee, args, new_target, construct),
         id if is_buffer_native(id) => {
             vm.buffer_native(id, callee, this, args, new_target, construct)
@@ -4622,6 +4624,23 @@ fn install_promise<'gc>(
     let reject = make_fn(scope, "reject", 1, N_PROMISE_REJECT, function_proto, false)?;
     def_gc(scope, promise_ctor, "resolve", resolve, true, false, true)?;
     def_gc(scope, promise_ctor, "reject", reject, true, false, true)?;
+    // Spec: ECMA-262 §27.2.4.6 (`get Promise[@@species]`). The constructor
+    // owns a configurable, non-enumerable getter that returns its receiver.
+    let species = make_fn(
+        scope,
+        "get [Symbol.species]",
+        0,
+        N_PROMISE_SPECIES,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair_key(
+        scope,
+        promise_ctor,
+        Key::Sym(SYM_SPECIES),
+        Some(species),
+        None,
+    )?;
     def_brand(scope, proto, string_proto, "Promise")?;
     Ok((proto, promise_ctor))
 }
@@ -5301,8 +5320,18 @@ fn def_accessor_pair<'gc>(
     getter: Option<Gc<'gc, JsCell>>,
     setter: Option<Gc<'gc, JsCell>>,
 ) -> Result<(), GcError> {
+    def_accessor_pair_key(scope, obj, Key::Str(key.to_owned()), getter, setter)
+}
+
+fn def_accessor_pair_key<'gc>(
+    scope: &mut GcScope<'gc>,
+    obj: Gc<'gc, JsCell>,
+    key: Key,
+    getter: Option<Gc<'gc, JsCell>>,
+    setter: Option<Gc<'gc, JsCell>>,
+) -> Result<(), GcError> {
     scope.mutate_cell(obj, |cell, token| {
-        let mut prop = Prop::data(Key::Str(key.to_owned()), value::undef());
+        let mut prop = Prop::data(key, value::undef());
         prop.accessor = true;
         prop.writable = false;
         prop.enumerable = false;

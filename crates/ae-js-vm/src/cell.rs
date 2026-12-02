@@ -87,6 +87,10 @@ pub(crate) const KIND_SYMBOL: u8 = 26;
 /// Web Storage legacy platform object (WHATWG HTML §12.2.1). `primitive_id`
 /// is 1 for local storage and 2 for session storage.
 pub(crate) const KIND_WEB_STORAGE: u8 = 27;
+/// Internal suspended async-function continuation (ECMA-262 §25.7.5). The
+/// flattened frame is stored in indexed slots so every register, environment,
+/// pending completion, and result promise remains an ordinary traced edge.
+pub(crate) const KIND_ASYNC_CONTINUATION: u8 = 28;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

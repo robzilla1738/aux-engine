@@ -198,6 +198,9 @@ pub(crate) const N_OBJ_ENTRIES: u32 = 252;
 pub(crate) const N_OBJ_VALUES: u32 = 253;
 pub(crate) const N_OBJ_GET_OWN_DESCS: u32 = 254;
 pub(crate) const N_OBJ_IS: u32 = 255;
+pub(crate) const N_ASYNC_RESUME_FULFILL: u32 = 269;
+pub(crate) const N_ASYNC_RESUME_REJECT: u32 = 270;
+pub(crate) const N_ASYNC_FUNCTION: u32 = 271;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -332,6 +335,8 @@ pub(crate) struct Boot {
     pub lexical: Root<JsCell>,
     pub object_proto: Root<JsCell>,
     pub function_proto: Root<JsCell>,
+    pub async_function_proto: Root<JsCell>,
+    pub async_function_ctor: Root<JsCell>,
     pub array_proto: Root<JsCell>,
     pub string_proto: Root<JsCell>,
     pub number_proto: Root<JsCell>,
@@ -443,6 +448,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         function_proto,
         function_proto,
     )?;
+    let (async_function_proto, async_function_ctor) =
+        install_async_function_intrinsics(scope, function_proto, function_ctor, string_proto)?;
     let array_ctor = ctor(scope, "Array", 1, N_ARRAY, function_proto, array_proto)?;
     let string_ctor = ctor(scope, "String", 1, N_STRING, function_proto, string_proto)?;
     let number_ctor = ctor(scope, "Number", 1, N_NUMBER, function_proto, number_proto)?;
@@ -1616,6 +1623,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         lexical: scope.root(lexical)?,
         object_proto: scope.root(object_proto)?,
         function_proto: scope.root(function_proto)?,
+        async_function_proto: scope.root(async_function_proto)?,
+        async_function_ctor: scope.root(async_function_ctor)?,
         array_proto: scope.root(array_proto)?,
         string_proto: scope.root(string_proto)?,
         number_proto: scope.root(number_proto)?,
@@ -1660,7 +1669,7 @@ pub(crate) fn call<'gc>(
     match id {
         N_NOP => Ok(Val::undef()),
         N_OBJECT => object_ctor(vm, arg(0), construct, new_target),
-        N_FUNCTION => Err(vm.type_error("Function constructor is not available")),
+        N_FUNCTION => vm.create_dynamic_function(args, false, callee, new_target, construct),
         N_ARRAY => array_ctor(vm, args, construct, new_target),
         N_STRING => string_ctor(vm, arg(0), args.is_empty(), construct),
         N_NUMBER => number_ctor(vm, arg(0), args.is_empty(), construct),
@@ -1955,6 +1964,9 @@ pub(crate) fn call<'gc>(
         N_PROMISE_FINALLY_CATCH => vm.promise_finally_closure(callee, arg(0), false, construct),
         N_PROMISE_VALUE_THUNK => vm.promise_value_thunk(callee, construct),
         N_PROMISE_REASON_THROWER => vm.promise_reason_thrower(callee, construct),
+        N_ASYNC_RESUME_FULFILL => vm.async_resume(callee, arg(0), false, construct),
+        N_ASYNC_RESUME_REJECT => vm.async_resume(callee, arg(0), true, construct),
+        N_ASYNC_FUNCTION => vm.create_dynamic_function(args, true, callee, new_target, construct),
         N_STORAGE => vm.storage_constructor(),
         N_STORAGE_LENGTH => vm.storage_length_method(this),
         N_STORAGE_KEY => vm.storage_key_method(this, arg(0)),
@@ -5763,6 +5775,37 @@ pub(crate) fn restore_promise_intrinsics(
     Ok(Some((scope.root(proto)?, scope.root(ctor)?)))
 }
 
+/// Recovers `%AsyncFunction%` intrinsics in snapshots written before they had
+/// roots. `Ok(None)` means the image already carries the roots.
+type AsyncFunctionRoots = (Root<JsCell>, Root<JsCell>);
+
+pub(crate) fn restore_async_function_intrinsics(
+    scope: &mut GcScope<'_>,
+) -> Result<Option<AsyncFunctionRoots>, GcError> {
+    match scope.handle_from_named_root::<JsCell>("async.function.proto") {
+        Ok(_) => return Ok(None),
+        Err(GcError::InvalidRoot) => {}
+        Err(err) => return Err(err),
+    }
+    let global = scope.handle_from_named_root::<JsCell>("global")?;
+    let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
+    let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+    let slot = scope.get(global)?.props.iter().position(|prop| {
+        matches!(&prop.key, Key::Str(name) if name == "Function") && !prop.accessor
+    });
+    let existing = slot
+        .map(|index| scope.read_field(global, |cell| &cell.props[index].value.edge))
+        .transpose()?
+        .flatten();
+    let function_ctor = match existing {
+        Some(ctor) if scope.get(ctor)?.native_id == N_FUNCTION => ctor,
+        _ => function_proto,
+    };
+    let (proto, ctor) =
+        install_async_function_intrinsics(scope, function_proto, function_ctor, string_proto)?;
+    Ok(Some((scope.root(proto)?, scope.root(ctor)?)))
+}
+
 /// Spec: ECMA-262 §20.5.7. Restores the `%AggregateError.prototype%` root and
 /// the constructor binding for snapshots written before the constructor was
 /// installed, mirroring the promise restore path. `Ok(None)` means the realm
@@ -5881,6 +5924,55 @@ fn make_fn<'gc>(
         true,
     )?;
     Ok(func)
+}
+
+/// Installs the `%AsyncFunction%` constructor/prototype pair specified by
+/// ECMA-262 §27.7. The constructor is intentionally not a global binding; it is
+/// reached through async function instances. Dynamic source compilation is a
+/// separate eval capability, so invocation remains an explicit capability error.
+fn install_async_function_intrinsics<'gc>(
+    scope: &mut GcScope<'gc>,
+    function_proto: Gc<'gc, JsCell>,
+    function_ctor: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+) -> Result<(Gc<'gc, JsCell>, Gc<'gc, JsCell>), GcError> {
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, function_proto)?;
+    let ctor = ctor(
+        scope,
+        "AsyncFunction",
+        1,
+        N_ASYNC_FUNCTION,
+        function_ctor,
+        proto,
+    )?;
+    def_str(
+        scope,
+        ctor,
+        string_proto,
+        "name",
+        "AsyncFunction",
+        false,
+        false,
+        true,
+    )?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "AsyncFunction".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok((proto, ctor))
 }
 
 fn ctor<'gc>(

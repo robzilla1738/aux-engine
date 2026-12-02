@@ -63,8 +63,9 @@ use crate::error::Error;
 use crate::op::Op;
 use crate::types::{
     AbstractHeap, ArrayType, Composite, DefType, FieldType, FuncType, GlobalType, HeapType,
-    MemType, Mutability, RefType, StorageType, StructType, ValType, canonicalize, check_i32_limits,
-    check_valtype_heap, executable_type, func_heap, null_heap_class, val_subtype, validate_types,
+    MemType, Mutability, RefType, StorageType, StructType, ValType, canonicalize,
+    check_memory_limits, check_valtype_heap, executable_type, func_heap, null_heap_class,
+    val_subtype, validate_types,
 };
 use crate::validate::{Body, check_data_indices, check_elem_indices, compile};
 use std::collections::BTreeSet;
@@ -130,8 +131,10 @@ pub(crate) enum ElemKind {
 /// `(ref extern)`. Those tables have no null default.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Table {
-    pub minimum: u32,
-    pub maximum: Option<u32>,
+    pub minimum: u64,
+    pub maximum: Option<u64>,
+    /// Memory64-style 64-bit index type: table operands are `i64`.
+    pub table64: bool,
     pub imported: bool,
     pub kind: ElemKind,
     pub nullable: bool,
@@ -143,6 +146,8 @@ pub(crate) struct Table {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ElemOffset {
     I32(u32),
+    /// Memory64 active data offsets are 64-bit.
+    I64(u64),
     /// Imported immutable i32 global.
     Global(u32),
     /// `i32.add`, `i32.sub`, or `i32.mul` of constants and immutable i32 globals.
@@ -627,7 +632,7 @@ impl Module {
 
     /// Declared limits of an imported memory as `(minimum, maximum)` pages.
     #[must_use]
-    pub fn imported_memory_limits(&self, import: &Import) -> Option<(u32, Option<u32>)> {
+    pub fn imported_memory_limits(&self, import: &Import) -> Option<(u64, Option<u64>)> {
         if import.kind != ImportKind::Memory {
             return None;
         }
@@ -638,7 +643,10 @@ impl Module {
 
     /// Declared limits and element type of an imported table.
     #[must_use]
-    pub fn imported_table_type(&self, import: &Import) -> Option<(u32, Option<u32>, ValType)> {
+    pub fn imported_table_type(
+        &self,
+        import: &Import,
+    ) -> Option<(u64, Option<u64>, ValType, bool)> {
         if import.kind != ImportKind::Table {
             return None;
         }
@@ -652,13 +660,14 @@ impl Module {
                         nullable: table.nullable,
                         heap: table.heap,
                     }),
+                    table.table64,
                 )
             })
     }
 
     /// Declared limits of an exported memory as `(minimum, maximum)` pages.
     #[must_use]
-    pub fn exported_memory_limits(&self, name: &str) -> Option<(u32, Option<u32>)> {
+    pub fn exported_memory_limits(&self, name: &str) -> Option<(u64, Option<u64>)> {
         let export = self
             .exports
             .iter()
@@ -669,7 +678,7 @@ impl Module {
 
     /// Declared limits of an exported table as `(minimum, maximum)` elements.
     #[must_use]
-    pub fn exported_table_limits(&self, name: &str) -> Option<(u32, Option<u32>)> {
+    pub fn exported_table_limits(&self, name: &str) -> Option<(u64, Option<u64>)> {
         let export = self
             .exports
             .iter()
@@ -1281,13 +1290,18 @@ fn abstract_heap(tag: u8) -> Option<AbstractHeap> {
 fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
     let offset = reader.abs();
     match reader.u8()? {
-        0x00 => check_i32_limits(reader.u64()?, None),
+        0x00 => check_memory_limits(reader.u64()?, None, false),
         0x01 => {
             let min = reader.u64()?;
             let max = reader.u64()?;
-            check_i32_limits(min, Some(max))
+            check_memory_limits(min, Some(max), false)
         }
-        0x04 | 0x05 => Err(Error::unsupported("memory64")),
+        0x04 => check_memory_limits(reader.u64()?, None, true),
+        0x05 => {
+            let min = reader.u64()?;
+            let max = reader.u64()?;
+            check_memory_limits(min, Some(max), true)
+        }
         _ => Err(Error::malformed(offset, "malformed limits flags")),
     }
 }
@@ -1447,17 +1461,24 @@ fn parse_table(
     }
     let reftype_first = if with_init { reader.u8()? } else { first };
     let (kind, nullable, heap) = parse_table_reftype(reftype_first, reader, &module.types)?;
-    let (minimum, maximum) = match reader.u8()? {
-        0x00 => (reader.u32()?, None),
-        0x01 => {
-            let minimum = reader.u32()?;
-            let maximum = reader.u32()?;
-            if minimum > maximum {
-                return Err(Error::invalid("table maximum"));
-            }
-            (minimum, Some(maximum))
+    let flags_at = reader.abs();
+    let flags = reader.u8()?;
+    if flags & 0xFA != 0 {
+        return Err(Error::malformed(flags_at, "malformed limits flags"));
+    }
+    if flags & 0x02 != 0 {
+        return Err(Error::unsupported("shared table"));
+    }
+    let table64 = flags & 0x04 != 0;
+    let minimum = reader.u64()?;
+    let maximum = if flags & 0x01 != 0 {
+        let maximum = reader.u64()?;
+        if minimum > maximum {
+            return Err(Error::invalid("table maximum"));
         }
-        _ => return Err(Error::malformed(reader.abs(), "malformed limits flags")),
+        Some(maximum)
+    } else {
+        None
     };
     let init = if with_init {
         let ty = GlobalType {
@@ -1471,6 +1492,7 @@ fn parse_table(
     Ok(Table {
         minimum,
         maximum,
+        table64,
         imported,
         kind,
         nullable,
@@ -1640,8 +1662,20 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
     Ok(())
 }
 
+/// Expected type of an active element segment's offset expression: `i64`
+/// when the target table has a 64-bit index type, `i32` otherwise. Unknown
+/// tables fall back to `i32` so the existing diagnostic precedence is
+/// unchanged.
+fn elem_offset_type(module: &Module, table: u32) -> ValType {
+    let is64 = module
+        .tables
+        .get(to_index(table).unwrap_or(usize::MAX))
+        .is_some_and(|tab| tab.table64);
+    if is64 { ValType::I64 } else { ValType::I32 }
+}
+
 fn parse_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
-    let offset = parse_elem_offset(reader, module)?;
+    let offset = parse_elem_offset(reader, module, elem_offset_type(module, 0))?;
     let funcs = read_elem_funcs(reader, module)?;
     require_table_elem(
         module,
@@ -1705,7 +1739,7 @@ fn parse_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resul
 /// Elemkind other than `0x00` is `"element kind"`.
 fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let index = reader.u32()?;
-    let offset = parse_elem_offset(reader, module)?;
+    let offset = parse_elem_offset(reader, module, elem_offset_type(module, index))?;
     let kind_at = reader.abs();
     if reader.u8()? != 0x00 {
         return Err(Error::malformed(kind_at, "element kind"));
@@ -1717,7 +1751,7 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
         ElemKind::Func,
         HeapType::Abstract(AbstractHeap::Func),
         false,
-        "table index",
+        "unknown table",
     )?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active {
@@ -1743,7 +1777,7 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
 /// The offset may be `i32.add`, `i32.sub`, or `i32.mul`.
 /// The segment requires a table. An element offset `ref.null` is not an item.
 fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
-    let offset = parse_elem_offset(reader, module)?;
+    let offset = parse_elem_offset(reader, module, elem_offset_type(module, 0))?;
     let funcs = read_elem_ref_funcs(
         reader,
         module,
@@ -1809,10 +1843,10 @@ fn parse_expr_indexed_active_elem(
     module: &mut Module,
 ) -> Result<(), Error> {
     let index = reader.u32()?;
-    let offset = parse_elem_offset(reader, module)?;
+    let offset = parse_elem_offset(reader, module, elem_offset_type(module, index))?;
     let (kind, nonnull, heap) = parse_elem_reftype(reader, &module.types)?;
     let funcs = read_elem_ref_funcs(reader, module, kind, heap, nonnull)?;
-    require_table_elem(module, index, kind, heap, !nonnull, "table index")?;
+    require_table_elem(module, index, kind, heap, !nonnull, "unknown table")?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active {
             table: index,
@@ -2068,7 +2102,8 @@ fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
 /// out-of-range index is invalid.
 fn parse_indexed_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let index = reader.u32()?;
-    let offset = parse_elem_offset(reader, module)?;
+    let ty = data_offset_type(module, index);
+    let offset = parse_elem_offset(reader, module, ty)?;
     let bytes = read_data_bytes(reader)?;
     if to_index(index)? >= module.memories.len() {
         return Err(Error::invalid_indexed("unknown memory", index));
@@ -2083,8 +2118,21 @@ fn parse_indexed_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Re
     Ok(())
 }
 
+/// Expected type of an active data segment's offset expression: `i64` when
+/// the target memory is a memory64 memory, `i32` otherwise. Unknown memories
+/// fall back to `i32` so the existing unknown-memory diagnostic precedence
+/// is unchanged.
+fn data_offset_type(module: &Module, memory: u32) -> ValType {
+    let is64 = module
+        .memories
+        .get(to_index(memory).unwrap_or(usize::MAX))
+        .is_some_and(|mem| mem.ty.memory64);
+    if is64 { ValType::I64 } else { ValType::I32 }
+}
+
 fn parse_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
-    let offset = parse_elem_offset(reader, module)?;
+    let ty = data_offset_type(module, 0);
+    let offset = parse_elem_offset(reader, module, ty)?;
     let bytes = read_data_bytes(reader)?;
     if module.memories.is_empty() {
         return Err(Error::invalid_indexed("unknown memory", 0));
@@ -2628,21 +2676,17 @@ fn push_binop(
     Ok(())
 }
 
-fn parse_elem_offset(reader: &mut Reader<'_>, module: &mut Module) -> Result<ElemOffset, Error> {
-    match parse_global_init(
-        reader,
-        module,
-        GlobalType {
-            mutable: false,
-            ty: ValType::I32,
-        },
-        true,
-    )? {
+fn parse_elem_offset(
+    reader: &mut Reader<'_>,
+    module: &mut Module,
+    ty: ValType,
+) -> Result<ElemOffset, Error> {
+    match parse_global_init(reader, module, GlobalType { mutable: false, ty }, true)? {
         GlobalInit::I32(value) => Ok(ElemOffset::I32(value)),
+        GlobalInit::I64(value) => Ok(ElemOffset::I64(value)),
         GlobalInit::GlobalGet(index) => Ok(ElemOffset::Global(index)),
         GlobalInit::Expr(index) => Ok(ElemOffset::Expr(index)),
         GlobalInit::Import
-        | GlobalInit::I64(_)
         | GlobalInit::F32(_)
         | GlobalInit::F64(_)
         | GlobalInit::V128(_)
@@ -2731,10 +2775,15 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
                 heap: elem.heap,
             })
             .collect::<Vec<_>>();
+        let memory_types = module
+            .memories
+            .iter()
+            .map(|memory| memory.ty)
+            .collect::<Vec<_>>();
         let body = compile(
             &module.types,
             &module.funcs,
-            module.memories.len(),
+            &memory_types,
             &module.tables,
             &module.globals,
             &module.tags,

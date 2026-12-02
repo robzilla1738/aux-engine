@@ -45,6 +45,7 @@ struct ExecutorState {
     store: Store,
     spectest_memory: Option<SharedMemory>,
     spectest_table: Option<SharedTable>,
+    spectest_table64: Option<SharedTable>,
     instances: Vec<Rc<RefCell<InstanceEntry>>>,
     named_instances: BTreeMap<String, usize>,
     module_definitions: BTreeMap<String, StoredModule>,
@@ -458,7 +459,7 @@ fn spectest_import_compatible(
         | "print_f64_f64" => ae_wasm::ImportKind::Func,
         "global_i32" | "global_i64" | "global_f32" | "global_f64" => ae_wasm::ImportKind::Global,
         "memory" => ae_wasm::ImportKind::Memory,
-        "table" => ae_wasm::ImportKind::Table,
+        "table" | "table64" => ae_wasm::ImportKind::Table,
         _ => return Err(unknown()),
     };
     if import.kind != expected_kind {
@@ -501,11 +502,18 @@ fn spectest_import_compatible(
             limits_match(required, (1, Some(2)))
         }
         ae_wasm::ImportKind::Table => {
-            let Some((minimum, maximum, element)) = importing_module.imported_table_type(import)
+            let Some((minimum, maximum, element, table64)) =
+                importing_module.imported_table_type(import)
             else {
                 return Err(incompatible());
             };
-            limits_match((minimum, maximum), (10, Some(20)))
+            let width_matches = match import.name.as_str() {
+                "table" => !table64,
+                "table64" => table64,
+                _ => false,
+            };
+            width_matches
+                && limits_match((minimum, maximum), (10, Some(20)))
                 && element
                     == ValType::Ref(ae_wasm::RefType {
                         nullable: true,
@@ -517,7 +525,7 @@ fn spectest_import_compatible(
     if matches { Ok(()) } else { Err(incompatible()) }
 }
 
-fn limits_match(required: (u32, Option<u32>), actual: (u32, Option<u32>)) -> bool {
+fn limits_match(required: (u64, Option<u64>), actual: (u64, Option<u64>)) -> bool {
     actual.0 >= required.0
         && match required.1 {
             None => true,
@@ -584,6 +592,22 @@ fn spectest_import(
             }
             Some(Ok(ImportValue::SharedTable(
                 state.spectest_table.as_ref()?.clone(),
+            )))
+        }
+        ("table64", ae_wasm::ImportKind::Table) => {
+            if state.spectest_table64.is_none() {
+                let created = state
+                    .store
+                    .clone()
+                    .new_funcref_table64(10, Some(20))
+                    .map_err(|err| engine_error(err, Phase::Instantiation));
+                match created {
+                    Ok(table) => state.spectest_table64 = Some(table),
+                    Err(err) => return Some(Err(err)),
+                }
+            }
+            Some(Ok(ImportValue::SharedTable(
+                state.spectest_table64.as_ref()?.clone(),
             )))
         }
         _ => None,

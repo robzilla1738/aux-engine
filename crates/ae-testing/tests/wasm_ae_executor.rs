@@ -796,3 +796,87 @@ fn br_on_cast_carries_label_prefixes_and_arrays_covary() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn memory64_addresses_and_sizes_are_index_typed() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (memory i64 1)
+          (memory $m32 i32 1)
+          (data (i64.const 16) "\2a\2b\2c\2d")
+          (data $passive "\01\02\03\04")
+          (func (export "size") (result i64)
+            (memory.size))
+          (func (export "grow") (param i64) (result i64)
+            (memory.grow (local.get 0)))
+          (func (export "store") (param i64 i64)
+            (i64.store (local.get 0) (local.get 1)))
+          (func (export "load") (param i64) (result i64)
+            (i64.load (local.get 0)))
+          (func (export "read_active") (result i32)
+            (i32.load8_u (i64.const 16)))
+          (func (export "init") (param i64)
+            (memory.init $passive (local.get 0) (i32.const 0) (i32.const 4)))
+          (func (export "fill") (param i64 i32 i64)
+            (memory.fill (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "copy") (param i64 i64 i64)
+            (memory.copy (local.get 0) (local.get 1) (local.get 2)))
+        )
+        (assert_return (invoke "size") (i64.const 1))
+        (assert_return (invoke "store" (i64.const 0) (i64.const 0x1122334455667788)))
+        (assert_return (invoke "load" (i64.const 0)) (i64.const 0x1122334455667788))
+        (assert_return (invoke "read_active") (i32.const 42))
+        (assert_return (invoke "init" (i64.const 100)))
+        (assert_return (invoke "grow" (i64.const 1)) (i64.const 1))
+        (assert_return (invoke "size") (i64.const 2))
+        (assert_return (invoke "store" (i64.const 65536) (i64.const 42)))
+        (assert_return (invoke "load" (i64.const 65536)) (i64.const 42))
+        (assert_return (invoke "fill" (i64.const 200) (i32.const 7) (i64.const 10)))
+        (assert_return (invoke "copy" (i64.const 300) (i64.const 200) (i64.const 10)))
+        (assert_trap (invoke "load" (i64.const 131072)) "out of bounds memory access")
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}
+
+#[test]
+fn memory64_validation_keys_on_index_types() -> Result<(), String> {
+    let report = run(r#"
+        (assert_invalid
+          (module
+            (memory i64 1)
+            (func (result i64) (i64.load (i32.const 0))))
+          "type mismatch")
+        (assert_invalid
+          (module
+            (memory 1)
+            (func (result i64) (i64.load (i64.const 0))))
+          "type mismatch")
+        (assert_invalid
+          (module
+            (memory i64 1)
+            (func (result i32) (memory.size)))
+          "type mismatch")
+        (assert_invalid
+          (module
+            (memory i64 1)
+            (memory $m i32 1)
+            (func (memory.copy 0 1 (i64.const 0) (i32.const 0) (i64.const 1))))
+          "type mismatch")
+        (assert_invalid
+          (module
+            (memory 1)
+            (func (result i64) (i64.load offset=0x100000000 (i32.const 0))))
+          "offset out of range")
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

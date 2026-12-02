@@ -1634,15 +1634,20 @@ impl Compiler {
         if at != rest.len() {
             return Err(WatError::malformed("unexpected token"));
         }
-        if addr == AddrType::I32 {
-            if min > 65_536 || max.is_some_and(|limit| limit > 65_536) {
-                return Err(WatError::invalid("memory size"));
-            }
-            if max.is_some_and(|limit| min > limit) {
-                return Err(WatError::invalid(
-                    "size minimum must not be greater than maximum",
-                ));
-            }
+        // Page bounds and ordering follow upstream diagnostics: ordering is
+        // checked before bounds, memory64 memories bind at 2^48 pages.
+        if max.is_some_and(|limit| min > limit) {
+            return Err(WatError::invalid(
+                "size minimum must not be greater than maximum",
+            ));
+        }
+        let bound = if addr == AddrType::I64 {
+            1u64 << 48
+        } else {
+            65_536
+        };
+        if min > bound || max.is_some_and(|limit| limit > bound) {
+            return Err(WatError::invalid("memory size"));
         }
         let index =
             usize::try_from(seed.index).map_err(|_| WatError::invalid("too many memories"))?;
@@ -1724,15 +1729,20 @@ impl Compiler {
             if min > limit || max.is_some_and(|max| max > limit) {
                 return Err(WatError::invalid("table size"));
             }
-            if max.is_some_and(|max| min > max) {
-                return Err(WatError::invalid(
-                    "size minimum must not be greater than maximum",
-                ));
-            }
+        }
+        if max.is_some_and(|max| min > max) {
+            return Err(WatError::invalid(
+                "size minimum must not be greater than maximum",
+            ));
         }
         let index32 = seed.index;
         let index = usize::try_from(index32).map_err(|_| WatError::invalid("too many tables"))?;
         if let Some(part) = &inline_elem {
+            let offset_op = if addr == AddrType::I64 {
+                "i64.const"
+            } else {
+                "i32.const"
+            };
             let mut synthetic = vec![
                 Sexp::Atom("elem".to_string()),
                 Sexp::List(vec![
@@ -1742,7 +1752,7 @@ impl Compiler {
                 Sexp::List(vec![
                     Sexp::Atom("offset".to_string()),
                     Sexp::List(vec![
-                        Sexp::Atom("i32.const".to_string()),
+                        Sexp::Atom(offset_op.to_string()),
                         Sexp::Atom("0".to_string()),
                     ]),
                 ]),
@@ -2260,9 +2270,15 @@ impl Compiler {
             self.encode_data(&mut payload, data)?;
         }
         for (memory, bytes) in &self.inline_datas {
-            let _ = memory;
+            // The active-segment offset constant uses the memory's index
+            // type: memory64 memories require `i64.const` offsets.
+            let is64 = usize::try_from(*memory)
+                .ok()
+                .and_then(|index| self.memories.get(index))
+                .and_then(|slot| slot.as_ref())
+                .is_some_and(|decl| decl.addr == AddrType::I64);
             payload.push(0);
-            payload.push(0x41); // i32.const 0
+            payload.push(if is64 { 0x42 } else { 0x41 });
             payload.push(0);
             payload.push(0x0B);
             uleb(
@@ -3467,7 +3483,8 @@ impl InstrCompiler<'_, '_> {
                 self.out.push(0xFC);
                 uleb(self.out, 10);
                 self.memarg_index(args)?;
-                self.memarg_index(&args[1..])?;
+                let rest = if args.is_empty() { args } else { &args[1..] };
+                self.memarg_index(rest)?;
                 Ok(())
             }
             "memory.fill" => {
@@ -3511,14 +3528,21 @@ impl InstrCompiler<'_, '_> {
             "table.copy" => {
                 self.out.push(0xFC);
                 uleb(self.out, 14);
-                uleb(
-                    self.out,
-                    self.resolve_index(args.first(), &self.module.table_names, "table")?,
-                );
-                uleb(
-                    self.out,
-                    self.resolve_index(args.get(1), &self.module.table_names, "table")?,
-                );
+                // Both table indices default to zero when omitted.
+                let dst = match args.first() {
+                    Some(node) => {
+                        self.resolve_index(Some(node), &self.module.table_names, "table")?
+                    }
+                    None => 0,
+                };
+                uleb(self.out, dst);
+                let src = match args.get(1) {
+                    Some(node) => {
+                        self.resolve_index(Some(node), &self.module.table_names, "table")?
+                    }
+                    None => 0,
+                };
+                uleb(self.out, src);
                 Ok(())
             }
             "table.grow" => {

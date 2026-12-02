@@ -396,7 +396,7 @@ pub(crate) enum SimdOp {
     Mem {
         op: SimdMemOp,
         mem: u32,
-        offset: u32,
+        offset: u64,
     },
     Const([u8; 16]),
     Shuffle([u8; 16]),
@@ -742,7 +742,7 @@ pub(crate) enum Op {
     Mem {
         op: MemOp,
         mem: u32,
-        offset: u32,
+        offset: u64,
     },
     MemorySize(u32),
     MemoryGrow(u32),

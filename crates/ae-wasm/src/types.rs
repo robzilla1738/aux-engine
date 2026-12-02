@@ -187,13 +187,15 @@ pub struct GlobalType {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemType {
-    pub minimum: u32,
-    pub maximum: Option<u32>,
+    pub minimum: u64,
+    pub maximum: Option<u64>,
+    /// Memory64: addresses, sizes, and limits for this memory are 64-bit.
+    pub memory64: bool,
 }
 
 impl MemType {
     pub(crate) fn matches_import(self, actual: Self) -> bool {
-        if actual.minimum < self.minimum {
+        if self.memory64 != actual.memory64 || actual.minimum < self.minimum {
             return false;
         }
         match self.maximum {
@@ -201,21 +203,43 @@ impl MemType {
             Some(max) => matches!(actual.maximum, Some(actual_max) if actual_max <= max),
         }
     }
+
+    /// Index type of memory operands: `i64` for memory64 memories.
+    pub(crate) fn index_type(self) -> ValType {
+        if self.memory64 {
+            ValType::I64
+        } else {
+            ValType::I32
+        }
+    }
 }
 
-pub(crate) fn check_i32_limits(min: u64, max: Option<u64>) -> Result<MemType, Error> {
-    if min > MAX_I32_PAGES {
+/// Maximum page count of a memory64 memory: 2^48 pages of 64 KiB.
+pub(crate) const MAX_I64_PAGES: u64 = 1 << 48;
+
+pub(crate) fn check_memory_limits(
+    min: u64,
+    max: Option<u64>,
+    memory64: bool,
+) -> Result<MemType, Error> {
+    let bound = if memory64 {
+        MAX_I64_PAGES
+    } else {
+        MAX_I32_PAGES
+    };
+    if min > bound {
         return Err(Error::invalid("memory minimum"));
     }
-    let minimum = u32::try_from(min).map_err(|_| Error::invalid("memory minimum"))?;
     let maximum = match max {
         None => None,
-        Some(max) if min <= max && max <= MAX_I32_PAGES => {
-            Some(u32::try_from(max).map_err(|_| Error::invalid("memory maximum"))?)
-        }
+        Some(max) if min <= max && max <= bound => Some(max),
         Some(_) => return Err(Error::invalid("memory maximum")),
     };
-    Ok(MemType { minimum, maximum })
+    Ok(MemType {
+        minimum: min,
+        maximum,
+        memory64,
+    })
 }
 
 /// Spec: WebAssembly 3.0 §3.3. Each declared supertype is an earlier type, is

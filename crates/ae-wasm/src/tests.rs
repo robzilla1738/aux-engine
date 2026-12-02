@@ -654,8 +654,9 @@ fn table_size_returns_the_declared_length() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&wrong_table),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
 
@@ -666,8 +667,9 @@ fn table_size_returns_the_declared_length() -> Result<(), Error> {
     )?;
     assert!(matches!(
         Module::parse(&no_table),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
 
@@ -843,8 +845,9 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&past),
-        Err(Error::Invalid {
-            detail: "element index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown elem segment",
+            ..
         })
     ));
     let missing_elem = module_bytes(&[
@@ -858,8 +861,9 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&missing_elem),
-        Err(Error::Invalid {
-            detail: "element index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown elem segment",
+            ..
         })
     ));
     let bad_table = module_bytes(&[
@@ -874,8 +878,9 @@ fn table_init_copies_passive_element() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&bad_table),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     let short_stack = module_bytes(&[
@@ -951,7 +956,7 @@ fn active_element_prefix_02_initializes_table_0() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&rejected),
         Err(Error::Invalid {
-            detail: "table index"
+            detail: "unknown table"
         })
     ));
 
@@ -964,7 +969,7 @@ fn active_element_prefix_02_initializes_table_0() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&no_table),
         Err(Error::Invalid {
-            detail: "table index"
+            detail: "unknown table"
         })
     ));
 
@@ -1041,8 +1046,9 @@ fn declarative_element_prefix_03_is_not_copied() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&past),
-        Err(Error::Invalid {
-            detail: "element index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown elem segment",
+            ..
         })
     ));
     Ok(())
@@ -1287,7 +1293,7 @@ fn active_element_prefix_06_copies_ref_func() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&table_one),
         Err(Error::Invalid {
-            detail: "table index"
+            detail: "unknown table"
         })
     ));
 
@@ -1303,7 +1309,7 @@ fn active_element_prefix_06_copies_ref_func() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&no_table),
         Err(Error::Invalid {
-            detail: "table index"
+            detail: "unknown table"
         })
     ));
 
@@ -1430,8 +1436,9 @@ fn declarative_element_prefix_07_is_not_copied() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&past),
-        Err(Error::Invalid {
-            detail: "element index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown elem segment",
+            ..
         })
     ));
     Ok(())
@@ -2011,8 +2018,9 @@ fn elem_drop_empties_the_segment() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&past),
-        Err(Error::Invalid {
-            detail: "element index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown elem segment",
+            ..
         })
     ));
     let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0D])?;
@@ -2164,8 +2172,9 @@ fn table_copy_moves_slots_including_overlap() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&bad_dst),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     let bad_src = module_bytes(&[
@@ -2179,8 +2188,9 @@ fn table_copy_moves_slots_including_overlap() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&bad_src),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     let no_table = single(
@@ -2192,8 +2202,9 @@ fn table_copy_moves_slots_including_overlap() -> Result<(), Error> {
     )?;
     assert!(matches!(
         Module::parse(&no_table),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     let short_stack = module_bytes(&[
@@ -2279,8 +2290,9 @@ fn table_get_and_set_move_funcrefs() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&wrong_table),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     let no_table = single(
@@ -2290,8 +2302,9 @@ fn table_get_and_set_move_funcrefs() -> Result<(), Error> {
     )?;
     assert!(matches!(
         Module::parse(&no_table),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     let past = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD2, 0x01, 0x1A, 0x0b])?;
@@ -2437,8 +2450,9 @@ fn table_grow_and_fill_the_funcref_table() -> Result<(), Error> {
     )?;
     assert!(matches!(
         Module::parse(&missing),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     let index_one = module_bytes(&[
@@ -2450,8 +2464,9 @@ fn table_grow_and_fill_the_funcref_table() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&index_one),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     Ok(())
@@ -2740,8 +2755,9 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     )?;
     assert!(matches!(
         Module::parse(&missing),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     let wrong_table = module_bytes(&[
@@ -2753,8 +2769,9 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     ]);
     assert!(matches!(
         Module::parse(&wrong_table),
-        Err(Error::Invalid {
-            detail: "table index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown table",
+            ..
         })
     ));
     let href = module_bytes(&[
@@ -2770,7 +2787,7 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
             detail: "type mismatch"
         })
     ));
-    let limits = module_bytes(&[section(4, &[1, 0x70, 0x04, 1])?]);
+    let limits = module_bytes(&[section(4, &[1, 0x70, 0x08, 1])?]);
     assert!(matches!(
         Module::parse(&limits),
         Err(Error::Malformed {
@@ -4372,8 +4389,9 @@ fn memory_fill_and_copy() -> Result<(), Error> {
     let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0B, 0x00, 0x0B])?;
     assert!(matches!(
         Module::parse(&missing),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            ..
         })
     ));
     let bad_fill = module_bytes(&[
@@ -4385,8 +4403,9 @@ fn memory_fill_and_copy() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&bad_fill),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            ..
         })
     ));
     let bad_copy = module_bytes(&[
@@ -4398,8 +4417,9 @@ fn memory_fill_and_copy() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&bad_copy),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            ..
         })
     ));
     let bad_copy_dst = module_bytes(&[
@@ -4411,8 +4431,9 @@ fn memory_fill_and_copy() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&bad_copy_dst),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            ..
         })
     ));
     let truncated = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x0A, 0x80])?;
@@ -4917,8 +4938,9 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&bad_index),
-        Err(Error::Invalid {
-            detail: "data index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown data segment",
+            ..
         })
     ));
     let missing_segment = module_bytes(&[
@@ -4933,8 +4955,9 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&missing_segment),
-        Err(Error::Invalid {
-            detail: "data index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown data segment",
+            ..
         })
     ));
     let bad_mem = module_bytes(&[
@@ -4950,8 +4973,9 @@ fn memory_init_copies_passive_segment() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&bad_mem),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            ..
         })
     ));
     let short_stack = module_bytes(&[
@@ -5099,8 +5123,9 @@ fn data_drop_empties_the_segment() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&bad_index),
-        Err(Error::Invalid {
-            detail: "data index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown data segment",
+            ..
         })
     ));
     let missing = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xFC, 0x09])?;
@@ -7301,8 +7326,9 @@ fn multiple_tables_reject_missing_indices() -> Result<(), Error> {
         ]);
         assert!(matches!(
             Module::parse(&bytes),
-            Err(Error::Invalid {
-                detail: "table index"
+            Err(Error::InvalidIndexed {
+                detail: "unknown table",
+                ..
             })
         ));
     }
@@ -7317,7 +7343,7 @@ fn multiple_tables_reject_missing_indices() -> Result<(), Error> {
         assert!(matches!(
             Module::parse(&bytes),
             Err(Error::Invalid {
-                detail: "table index"
+                detail: "unknown table"
             })
         ));
     }
@@ -8652,8 +8678,9 @@ fn malformed_and_invalid_memargs_are_distinguished() -> Result<(), Error> {
     });
     assert!(matches!(
         Module::parse(&module_with_memories(&bad_index)?),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            ..
         })
     ));
 
@@ -8682,22 +8709,25 @@ fn malformed_and_invalid_memargs_are_distinguished() -> Result<(), Error> {
     let bad_size_index: &[u8] = &[0x00, 0x3F, 0x02, 0x0B];
     assert!(matches!(
         Module::parse(&module_with_memories(bad_size_index)?),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            ..
         })
     ));
     let bad_grow_index: &[u8] = &[0x00, 0x41, 0x00, 0x40, 0x02, 0x0B];
     assert!(matches!(
         Module::parse(&module_with_memories(bad_grow_index)?),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            ..
         })
     ));
     Ok(())
 }
 
 #[test]
-fn memory64_is_unsupported_and_non_core_limits_are_malformed() -> Result<(), Error> {
+fn memory64_is_supported_and_non_core_limits_are_malformed() -> Result<(), Error> {
+    // Flags 0x04/0x05 declare memory64 memories with 64-bit index types.
     for flag in [0x04, 0x05] {
         let payload = if flag & 0x01 == 0 {
             vec![1, flag, 0]
@@ -8705,10 +8735,8 @@ fn memory64_is_unsupported_and_non_core_limits_are_malformed() -> Result<(), Err
             vec![1, flag, 0, 0]
         };
         let bytes = module_bytes(&[section(5, &payload)?]);
-        assert!(matches!(
-            Module::parse(&bytes),
-            Err(Error::Unsupported { detail: "memory64" })
-        ));
+        let module = Module::parse(&bytes)?;
+        assert!(module.memories.first().is_some_and(|mem| mem.ty.memory64));
     }
     for flag in [0x02, 0x03, 0x06, 0x07, 0x08] {
         let payload = if flag & 0x01 == 0 {
@@ -10135,8 +10163,9 @@ fn simd_malformed_truncated_const_and_missing_memory() -> Result<(), Error> {
     let module = single(&[1, 0x60, 0, 1, 0x7B], "run", &body)?;
     assert!(matches!(
         Module::parse(&module),
-        Err(Error::Invalid {
-            detail: "memory index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown memory",
+            ..
         })
     ));
     Ok(())

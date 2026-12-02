@@ -48,7 +48,7 @@ use crate::op::{
     SimdConvert, SimdMemOp, SimdOp, SimdShape, SimdShift, SimdUnary, Un, Width,
 };
 use crate::types::{
-    AbstractHeap, Composite, DefType, FieldType, FuncType, HeapType, Mutability, RefType,
+    AbstractHeap, Composite, DefType, FieldType, FuncType, HeapType, MemType, Mutability, RefType,
     StorageType, ValType, check_valtype_heap, executable_type, null_heap_class, val_subtype,
 };
 
@@ -153,7 +153,7 @@ struct Ctrl {
 struct Checker<'a> {
     types: &'a [DefType],
     funcs: &'a [Func],
-    memories: usize,
+    memory_types: &'a [MemType],
     tables: &'a [Table],
     globals: &'a [Global],
     tags: &'a [u32],
@@ -172,10 +172,10 @@ struct Checker<'a> {
     catches: Vec<Catch>,
 }
 
-pub(crate) fn compile(
-    types: &[DefType],
-    funcs: &[Func],
-    memories: usize,
+pub(crate) fn compile<'a>(
+    types: &'a [DefType],
+    funcs: &'a [Func],
+    memory_types: &'a [MemType],
     tables: &[Table],
     globals: &[Global],
     tags: &[u32],
@@ -191,7 +191,7 @@ pub(crate) fn compile(
     let mut checker = Checker {
         types,
         funcs,
-        memories,
+        memory_types,
         tables,
         globals,
         tags,
@@ -257,7 +257,10 @@ pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<()
                 return Err(Error::invalid("data index"));
             };
             if index >= data_count {
-                return Err(Error::invalid("data index"));
+                return Err(Error::invalid_indexed(
+                    "unknown data segment",
+                    u32::try_from(index).unwrap_or(u32::MAX),
+                ));
             }
         }
     }
@@ -291,10 +294,10 @@ pub(crate) fn check_elem_indices(
                 _ => continue,
             };
             let Ok(index) = usize::try_from(*elem) else {
-                return Err(Error::invalid("element index"));
+                return Err(Error::invalid_indexed("unknown elem segment", *elem));
             };
             let Some(segment) = elements.get(index) else {
-                return Err(Error::invalid("element index"));
+                return Err(Error::invalid_indexed("unknown elem segment", *elem));
             };
             match segment.mode {
                 ElemMode::Active { .. } | ElemMode::Passive | ElemMode::Declarative => {}
@@ -304,7 +307,7 @@ pub(crate) fn check_elem_indices(
             };
             let table_ty = tables
                 .get(to_index(table)?)
-                .ok_or(Error::invalid("table index"))?;
+                .ok_or(Error::invalid_indexed("unknown table", table))?;
             let segment_ty = ValType::Ref(RefType {
                 nullable: segment.nullable,
                 heap: segment.heap,
@@ -571,16 +574,15 @@ impl Checker<'_> {
             0x28..=0x3E => self.memory(reader, opcode),
             0x3F => {
                 let index = reader.u32()?;
-                self.memory_index(index)?;
-                self.push_val(ValType::I32)?;
+                self.push_val(self.memory_type(index)?.index_type())?;
                 self.ops.push(Op::MemorySize(index));
                 Ok(false)
             }
             0x40 => {
                 let index = reader.u32()?;
-                self.memory_index(index)?;
-                self.pop_expect(ValType::I32)?;
-                self.push_val(ValType::I32)?;
+                let ty = self.memory_type(index)?.index_type();
+                self.pop_expect(ty)?;
+                self.push_val(ty)?;
                 self.ops.push(Op::MemoryGrow(index));
                 Ok(false)
             }
@@ -1139,7 +1141,8 @@ impl Checker<'_> {
         }
         let params = sig.params.clone();
         let results = sig.results.clone();
-        self.pop_expect(ValType::I32)?;
+        let at = self.table_index_type(table_index)?;
+        self.pop_expect(at)?;
         self.pop_types(&params)?;
         self.push_types(&results)?;
         self.ops.push(Op::CallIndirect {
@@ -1293,7 +1296,7 @@ impl Checker<'_> {
         if op.is_store() {
             self.pop_expect(ty)?;
         }
-        self.pop_expect(ValType::I32)?;
+        self.pop_expect(self.memory_type(mem)?.index_type())?;
         if !op.is_store() {
             self.push_val(ty)?;
         }
@@ -1308,7 +1311,7 @@ impl Checker<'_> {
     /// memory index and use memory 0; values `0x40..0x7F` encode an explicit
     /// `memidx` before the offset. Values at or above `0x80` have no binary
     /// grammar production and are malformed.
-    fn memarg(&self, reader: &mut Reader<'_>, access: u32) -> Result<(u32, u32), Error> {
+    fn memarg(&self, reader: &mut Reader<'_>, access: u32) -> Result<(u32, u64), Error> {
         let at = reader.abs();
         let flags = reader.u32()?;
         if flags >= 128 {
@@ -1324,19 +1327,24 @@ impl Checker<'_> {
         if !alignment_ok(align, access) {
             return Err(Error::invalid("alignment"));
         }
-        if offset > u64::from(u32::MAX) {
+        if !self.memory_type(mem)?.memory64 && offset > u64::from(u32::MAX) {
             return Err(Error::invalid("offset out of range"));
         }
-        let offset = u32::try_from(offset).map_err(|_| Error::invalid("memory offset"))?;
         Ok((mem, offset))
     }
 
     fn memory_index(&self, index: u32) -> Result<(), Error> {
-        if to_index(index)? < self.memories {
-            Ok(())
-        } else {
-            Err(Error::invalid("memory index"))
-        }
+        self.memory_type(index)?;
+        Ok(())
+    }
+
+    /// Type of one memory in the index space. Address operand validation is
+    /// keyed on its index type: `i64` for memory64 memories.
+    fn memory_type(&self, index: u32) -> Result<MemType, Error> {
+        self.memory_types
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Error::invalid_indexed("unknown memory", index))
     }
 
     fn require_local_init(&self, index: u32, ty: ValType) -> Result<(), Error> {
@@ -2290,11 +2298,11 @@ impl Checker<'_> {
     /// Apply the validation type of one decoded SIMD instruction.
     fn validate_simd_type(&mut self, op: SimdOp) -> Result<(), Error> {
         match op {
-            SimdOp::Mem { op, .. } => {
+            SimdOp::Mem { op, mem, .. } => {
                 if op.is_store() || op.is_lane() {
                     self.pop_expect(ValType::V128)?;
                 }
-                self.pop_expect(ValType::I32)?;
+                self.pop_expect(self.memory_type(mem)?.index_type())?;
                 if !op.is_store() {
                     self.push_val(ValType::V128)?;
                 }
@@ -2876,9 +2884,13 @@ impl Checker<'_> {
         let elem = reader.u32()?;
         let table = reader.u32()?;
         self.elem_kind(table)?;
+        let at = self.table_index_type(table)?;
+        // Upstream types table.init as `[at i32 i32]`: the destination
+        // index uses the table index type; segment offset and length are
+        // always i32.
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ValType::I32)?;
-        self.pop_expect(ValType::I32)?;
+        self.pop_expect(at)?;
         self.ops.push(Op::TableInit { elem, table });
         Ok(false)
     }
@@ -2909,11 +2921,11 @@ impl Checker<'_> {
         let dst_table = self
             .tables
             .get(to_index(dst)?)
-            .ok_or(Error::invalid("table index"))?;
+            .ok_or(Error::invalid_indexed("unknown table", dst))?;
         let src_table = self
             .tables
             .get(to_index(src)?)
-            .ok_or(Error::invalid("table index"))?;
+            .ok_or(Error::invalid_indexed("unknown table", src))?;
         let src_ty = ValType::Ref(RefType {
             nullable: src_table.nullable,
             heap: src_table.heap,
@@ -2925,9 +2937,17 @@ impl Checker<'_> {
         if dst_table.kind != src_table.kind || !val_subtype(self.types, src_ty, dst_ty) {
             return Err(Error::invalid("type mismatch"));
         }
-        self.pop_expect(ValType::I32)?;
-        self.pop_expect(ValType::I32)?;
-        self.pop_expect(ValType::I32)?;
+        let dst_at = self.table_index_type(dst)?;
+        let src_at = self.table_index_type(src)?;
+        // The length operand uses the narrower of the two index types.
+        let len_ty = if dst_at == ValType::I64 && src_at == ValType::I64 {
+            ValType::I64
+        } else {
+            ValType::I32
+        };
+        self.pop_expect(len_ty)?;
+        self.pop_expect(src_at)?;
+        self.pop_expect(dst_at)?;
         self.ops.push(Op::TableCopy { dst, src });
         Ok(false)
     }
@@ -2941,7 +2961,8 @@ impl Checker<'_> {
     fn table_get(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
         let ty = self.table_val(index)?;
-        self.pop_expect(ValType::I32)?;
+        let at = self.table_index_type(index)?;
+        self.pop_expect(at)?;
         self.push_val(ty)?;
         self.ops.push(Op::TableGet(index));
         Ok(false)
@@ -2955,8 +2976,9 @@ impl Checker<'_> {
     fn table_set(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
         let ty = self.table_val(index)?;
+        let at = self.table_index_type(index)?;
         self.pop_expect(ty)?;
-        self.pop_expect(ValType::I32)?;
+        self.pop_expect(at)?;
         self.ops.push(Op::TableSet(index));
         Ok(false)
     }
@@ -3158,9 +3180,10 @@ impl Checker<'_> {
     fn table_grow(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
         let ty = self.table_val(index)?;
-        self.pop_expect(ValType::I32)?;
+        let at = self.table_index_type(index)?;
+        self.pop_expect(at)?;
         self.pop_expect(ty)?;
-        self.push_val(ValType::I32)?;
+        self.push_val(at)?;
         self.ops.push(Op::TableGrow(index));
         Ok(false)
     }
@@ -3173,9 +3196,10 @@ impl Checker<'_> {
     fn table_fill(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
         let ty = self.table_val(index)?;
-        self.pop_expect(ValType::I32)?;
+        let at = self.table_index_type(index)?;
+        self.pop_expect(at)?;
         self.pop_expect(ty)?;
-        self.pop_expect(ValType::I32)?;
+        self.pop_expect(at)?;
         self.ops.push(Op::TableFill(index));
         Ok(false)
     }
@@ -3187,7 +3211,8 @@ impl Checker<'_> {
     fn table_size(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let table_index = reader.u32()?;
         self.elem_kind(table_index)?;
-        self.push_types(&[ValType::I32])?;
+        let at = self.table_index_type(table_index)?;
+        self.push_types(&[at])?;
         self.ops.push(Op::TableSize(table_index));
         Ok(false)
     }
@@ -3197,15 +3222,28 @@ impl Checker<'_> {
         self.tables
             .get(to_index(index)?)
             .map(|table| table.kind)
-            .ok_or(Error::invalid("table index"))
+            .ok_or(Error::invalid_indexed("unknown table", index))
     }
 
     /// Reference type stored by table `index`, including nullability.
+    /// Index type of one table's operands: `i64` for memory64-style tables.
+    fn table_index_type(&self, index: u32) -> Result<ValType, Error> {
+        let table = self
+            .tables
+            .get(to_index(index)?)
+            .ok_or(Error::invalid_indexed("unknown table", index))?;
+        Ok(if table.table64 {
+            ValType::I64
+        } else {
+            ValType::I32
+        })
+    }
+
     fn table_val(&self, index: u32) -> Result<ValType, Error> {
         let table = self
             .tables
             .get(to_index(index)?)
-            .ok_or(Error::invalid("table index"))?;
+            .ok_or(Error::invalid_indexed("unknown table", index))?;
         Ok(ValType::Ref(RefType {
             nullable: table.nullable,
             heap: table.heap,
@@ -3218,10 +3256,13 @@ impl Checker<'_> {
     fn memory_init(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let data = reader.u32()?;
         let mem = reader.u32()?;
-        self.memory_index(mem)?;
+        let at = self.memory_type(mem)?.index_type();
+        // Upstream types memory.init as `[at i32 i32]`: the destination
+        // address uses the memory index type; segment offset and length
+        // are always i32.
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ValType::I32)?;
-        self.pop_expect(ValType::I32)?;
+        self.pop_expect(at)?;
         self.ops.push(Op::MemoryInit { data, mem });
         Ok(false)
     }
@@ -3239,10 +3280,10 @@ impl Checker<'_> {
     /// `memory.fill`: one memory index, then `n`, `value`, and `dest` on the stack.
     fn memory_fill(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let index = reader.u32()?;
-        self.memory_index(index)?;
+        let at = self.memory_type(index)?.index_type();
+        self.pop_expect(at)?;
         self.pop_expect(ValType::I32)?;
-        self.pop_expect(ValType::I32)?;
-        self.pop_expect(ValType::I32)?;
+        self.pop_expect(at)?;
         self.ops.push(Op::MemoryFill(index));
         Ok(false)
     }
@@ -3251,11 +3292,17 @@ impl Checker<'_> {
     fn memory_copy(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         let dst = reader.u32()?;
         let src = reader.u32()?;
-        self.memory_index(dst)?;
-        self.memory_index(src)?;
-        self.pop_expect(ValType::I32)?;
-        self.pop_expect(ValType::I32)?;
-        self.pop_expect(ValType::I32)?;
+        let dst_ty = self.memory_type(dst)?;
+        let src_ty = self.memory_type(src)?;
+        // The length operand uses the narrower of the two index types.
+        let len_ty = if dst_ty.memory64 && src_ty.memory64 {
+            ValType::I64
+        } else {
+            ValType::I32
+        };
+        self.pop_expect(len_ty)?;
+        self.pop_expect(src_ty.index_type())?;
+        self.pop_expect(dst_ty.index_type())?;
         self.ops.push(Op::MemoryCopy { dst, src });
         Ok(false)
     }

@@ -314,8 +314,9 @@ impl fmt::Debug for HostFn {
 #[derive(Clone, Debug)]
 pub(crate) struct LinearMemory {
     bytes: Vec<u8>,
-    pages: u32,
-    maximum: Option<u32>,
+    pages: u64,
+    maximum: Option<u64>,
+    memory64: bool,
 }
 
 #[derive(Debug)]
@@ -343,8 +344,10 @@ impl TableSlots {
 #[derive(Debug)]
 pub(crate) struct TableInstance {
     slots: TableSlots,
-    maximum: Option<u32>,
+    maximum: Option<u64>,
     nullable: bool,
+    /// Memory64-style 64-bit index type: operands and sizes are `i64`.
+    table64: bool,
 }
 
 impl TableInstance {
@@ -435,14 +438,15 @@ impl Store {
         if !bytes.len().is_multiple_of(65_536) {
             return Err(Error::invalid("memory maximum"));
         }
-        let pages = u32::try_from(bytes.len() / 65_536).map_err(|_| Error::resource("memory"))?;
-        if maximum.is_some_and(|max| pages > max || u64::from(max) > MAX_I32_PAGES) {
+        let pages = u64::try_from(bytes.len() / 65_536).map_err(|_| Error::resource("memory"))?;
+        if maximum.is_some_and(|max| pages > u64::from(max) || u64::from(max) > MAX_I32_PAGES) {
             return Err(Error::invalid("memory maximum"));
         }
         Ok(SharedMemory::new(LinearMemory {
             bytes,
             pages,
-            maximum,
+            maximum: maximum.map(u64::from),
+            memory64: false,
         }))
     }
 
@@ -458,8 +462,35 @@ impl Store {
         Ok(SharedTable::new(
             TableInstance {
                 slots,
+                maximum: maximum.map(u64::from),
+                nullable: true,
+                table64: false,
+            },
+            self.identity,
+        ))
+    }
+
+    /// Allocate a host funcref table with a 64-bit index type: operands and
+    /// `table.size`/`table.grow` results are `i64` in importing modules.
+    ///
+    /// # Errors
+    /// The length exceeds the maximum or cannot fit in memory.
+    pub fn new_funcref_table64(
+        &self,
+        len: u64,
+        maximum: Option<u64>,
+    ) -> Result<SharedTable, Error> {
+        if maximum.is_some_and(|max| len > max) {
+            return Err(Error::invalid("table maximum"));
+        }
+        let len32 = u32::try_from(len).map_err(|_| Error::resource("table"))?;
+        let slots = null_slots(ElemKind::Func, to_index(len32)?)?;
+        Ok(SharedTable::new(
+            TableInstance {
+                slots,
                 maximum,
                 nullable: true,
+                table64: true,
             },
             self.identity,
         ))
@@ -725,6 +756,7 @@ impl Instance {
                     bytes: Vec::new(),
                     pages: 0,
                     maximum: None,
+                    memory64: memory.ty.memory64,
                 }));
                 if !memory.imported {
                     let index = memories.len() - 1;
@@ -756,13 +788,14 @@ impl Instance {
                 let len = if declared.imported {
                     0
                 } else {
-                    to_index(declared.minimum)?
+                    usize::try_from(declared.minimum).map_err(|_| Error::resource("table"))?
                 };
                 tables.push(SharedTable::new(
                     TableInstance {
                         slots: null_slots(declared.kind, len)?,
                         maximum: declared.maximum,
                         nullable: declared.nullable,
+                        table64: declared.table64,
                     },
                     store.identity(),
                 ));
@@ -823,8 +856,9 @@ impl Instance {
                         *table = SharedTable::new(
                             TableInstance {
                                 slots: TableSlots::Func(slots),
-                                maximum,
+                                maximum: maximum.map(u64::from),
                                 nullable: declared.nullable,
+                                table64: false,
                             },
                             store.identity(),
                         );
@@ -843,8 +877,9 @@ impl Instance {
                         *table = SharedTable::new(
                             TableInstance {
                                 slots: TableSlots::Extern(slots),
-                                maximum,
+                                maximum: maximum.map(u64::from),
                                 nullable: declared.nullable,
+                                table64: false,
                             },
                             store.identity(),
                         );
@@ -1404,10 +1439,10 @@ impl StoreInner {
             .ok_or(Error::broken("table"))
     }
 
-    fn table_func(&self, env: usize, table: u32, index: u32) -> Result<u32, Error> {
+    fn table_func(&self, env: usize, table: u32, index: u64) -> Result<u32, Error> {
         let shared = self.table_instance(env, table)?;
         let len = shared.borrow().len();
-        if to_index(index)? >= len {
+        if usize::try_from(index).unwrap_or(usize::MAX) >= len {
             return Err(Trap::UndefinedElement.into());
         }
         match self.table_get(env, table, index)? {
@@ -1428,8 +1463,8 @@ impl StoreInner {
     }
 
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.get`).
-    fn table_get(&self, env: usize, table: u32, index: u32) -> Result<Value, Error> {
-        let at = to_index(index)?;
+    fn table_get(&self, env: usize, table: u32, index: u64) -> Result<Value, Error> {
+        let at = usize::try_from(index).unwrap_or(usize::MAX);
         let shared = self.table_instance(env, table)?;
         match &shared.borrow().slots {
             TableSlots::Func(slots) => slots
@@ -1449,7 +1484,7 @@ impl StoreInner {
         &mut self,
         env: usize,
         table: u32,
-        index: u32,
+        index: u64,
         value: Option<u32>,
     ) -> Result<(), Error> {
         let shared = self.table_instance(env, table)?;
@@ -1458,7 +1493,7 @@ impl StoreInner {
             return Err(Error::broken("table"));
         };
         let slot = slots
-            .get_mut(to_index(index)?)
+            .get_mut(usize::try_from(index).map_err(|_| Trap::OutOfBoundsTable)?)
             .ok_or(Trap::OutOfBoundsTable)?;
         *slot = value;
         Ok(())
@@ -1468,7 +1503,7 @@ impl StoreInner {
         &mut self,
         env: usize,
         table: u32,
-        index: u32,
+        index: u64,
         value: Option<u64>,
     ) -> Result<(), Error> {
         let shared = self.table_instance(env, table)?;
@@ -1477,7 +1512,7 @@ impl StoreInner {
             return Err(Error::broken("table"));
         };
         let slot = slots
-            .get_mut(to_index(index)?)
+            .get_mut(usize::try_from(index).map_err(|_| Trap::OutOfBoundsTable)?)
             .ok_or(Trap::OutOfBoundsTable)?;
         *slot = value;
         Ok(())
@@ -2072,7 +2107,7 @@ impl StoreInner {
                 type_index,
                 table_index,
             } => {
-                let index = pop_i32(stack)?;
+                let index = pop_addr(stack)?;
                 let expected = self.func_type_at(env, type_index)?;
                 let args = pop_args(stack, expected.params.len())?;
                 if args
@@ -2092,7 +2127,7 @@ impl StoreInner {
                 type_index,
                 table_index,
             } => {
-                let index = pop_i32(stack)?;
+                let index = pop_addr(stack)?;
                 let expected = self.func_type_at(env, type_index)?;
                 let args = pop_args(stack, expected.params.len())?;
                 if args
@@ -2118,16 +2153,22 @@ impl StoreInner {
             }
             Op::TableSize(table) => {
                 let shared = self.table_instance(env, table)?;
-                let len =
-                    u32::try_from(shared.borrow().len()).map_err(|_| Error::broken("table"))?;
-                stack.push(Value::I32(len));
+                let table_ref = shared.borrow();
+                let len = u64::try_from(table_ref.len()).map_err(|_| Error::broken("table"))?;
+                if table_ref.table64 {
+                    stack.push(Value::I64(len));
+                } else {
+                    stack.push(Value::I32(
+                        u32::try_from(len).map_err(|_| Error::broken("table"))?,
+                    ));
+                }
             }
             Op::TableInit { elem, table } => self.table_init(env, stack, elem, table)?,
             Op::TableCopy { dst, src } => self.table_copy(env, stack, dst, src)?,
             Op::TableGrow(table) => self.table_grow(env, stack, table)?,
             Op::TableFill(table) => self.table_fill(env, stack, table)?,
             Op::TableGet(table) => {
-                let index = pop_i32(stack)?;
+                let index = pop_addr(stack)?;
                 stack.push(self.table_get(env, table, index)?);
             }
             Op::TableSet(table) => {
@@ -2137,13 +2178,13 @@ impl StoreInner {
                     ElemKind::Func => {
                         let value = pop_funcref(stack)?;
                         reject_null_write(nullable, value.is_some())?;
-                        let index = pop_i32(stack)?;
+                        let index = pop_addr(stack)?;
                         self.write_func(env, table, index, value)?;
                     }
                     ElemKind::Extern => {
                         let value = pop_externref(stack)?;
                         reject_null_write(nullable, value.is_some())?;
-                        let index = pop_i32(stack)?;
+                        let index = pop_addr(stack)?;
                         self.write_extern(env, table, index, value)?;
                     }
                 }
@@ -2576,24 +2617,37 @@ impl StoreInner {
             }
             Op::Mem { op, mem, offset } => self.memory_op(env, stack, op, mem, offset)?,
             Op::MemorySize(index) => {
-                let pages = self
+                let memory = self
                     .env(env)?
                     .memories
                     .get(to_index(index)?)
                     .ok_or(Error::broken("memory"))?
                     .borrow()
-                    .pages;
-                stack.push(Value::I32(pages));
+                    .clone();
+                if memory.memory64 {
+                    stack.push(Value::I64(memory.pages));
+                } else {
+                    let pages = u32::try_from(memory.pages).map_err(|_| Error::broken("memory"))?;
+                    stack.push(Value::I32(pages));
+                }
             }
             Op::MemoryGrow(index) => {
-                let delta = pop_i32(stack)?;
                 let memory = self
                     .env(env)?
                     .memories
                     .get(to_index(index)?)
                     .ok_or(Error::broken("memory"))?;
                 let mut memory = memory.borrow_mut();
-                stack.push(Value::I32(grow(&mut memory, delta)));
+                let delta = pop_addr(stack)?;
+                let result = grow(&mut memory, delta);
+                if memory.memory64 {
+                    stack.push(Value::I64(result));
+                } else {
+                    // Successful growth of an i32 memory never exceeds the
+                    // i32 page bound; the u64::MAX failure sentinel truncates
+                    // to the u32::MAX failure sentinel exactly.
+                    stack.push(Value::I32(u32::try_from(result).unwrap_or(u32::MAX)));
+                }
             }
             Op::MemoryFill(index) => self.memory_fill(env, stack, index)?,
             Op::MemoryCopy { dst, src } => self.memory_copy(env, stack, dst, src)?,
@@ -3007,12 +3061,12 @@ impl StoreInner {
         stack: &mut Vec<Value>,
         op: SimdMemOp,
         mem: u32,
-        offset: u32,
+        offset: u64,
     ) -> Result<(), Error> {
         let size = usize::try_from(op.access_size()).map_err(|_| Error::broken("simd memory"))?;
         if op.is_store() {
             let vector = pop_v128(stack)?;
-            let addr = pop_i32(stack)?;
+            let addr = pop_addr(stack)?;
             let memory = self
                 .env(env)?
                 .memories
@@ -3044,7 +3098,7 @@ impl StoreInner {
         } else {
             None
         };
-        let addr = pop_i32(stack)?;
+        let addr = pop_addr(stack)?;
         let memory = self
             .env(env)?
             .memories
@@ -3099,12 +3153,12 @@ impl StoreInner {
         stack: &mut Vec<Value>,
         op: MemOp,
         mem: u32,
-        offset: u32,
+        offset: u64,
     ) -> Result<(), Error> {
         let size = to_index(op.access_size())?;
         if op.is_store() {
             let value = pop(stack)?;
-            let addr = pop_i32(stack)?;
+            let addr = pop_addr(stack)?;
             let memory = self
                 .env(env)?
                 .memories
@@ -3122,7 +3176,7 @@ impl StoreInner {
             dest.copy_from_slice(src);
             return Ok(());
         }
-        let addr = pop_i32(stack)?;
+        let addr = pop_addr(stack)?;
         let memory = self
             .env(env)?
             .memories
@@ -3139,9 +3193,9 @@ impl StoreInner {
     }
 
     fn memory_fill(&mut self, env: usize, stack: &mut Vec<Value>, index: u32) -> Result<(), Error> {
-        let len = pop_i32(stack)?;
+        let len = pop_addr(stack)?;
         let value = pop_i32(stack)?;
-        let dest = pop_i32(stack)?;
+        let dest = pop_addr(stack)?;
         let memory = self
             .env(env)?
             .memories
@@ -3173,9 +3227,9 @@ impl StoreInner {
         dst: u32,
         src: u32,
     ) -> Result<(), Error> {
-        let len = pop_i32(stack)?;
-        let src_addr = pop_i32(stack)?;
-        let dest_addr = pop_i32(stack)?;
+        let len = pop_addr(stack)?;
+        let src_addr = pop_addr(stack)?;
+        let dest_addr = pop_addr(stack)?;
         let dst_at = to_index(dst)?;
         let src_at = to_index(src)?;
         let dst_shared = self
@@ -3220,7 +3274,7 @@ impl StoreInner {
     ) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let src = pop_i32(stack)?;
-        let dest = pop_i32(stack)?;
+        let dest = pop_addr(stack)?;
         let mem_at = to_index(mem)?;
         let data_at = to_index(data)?;
         let shared = self
@@ -3237,8 +3291,8 @@ impl StoreInner {
             .ok_or(Error::broken("data"))?
             .bytes
             .len();
-        range_fits(dest, len, mem_len)?;
-        range_fits(src, len, seg_len)?;
+        range_fits(dest, u64::from(len), mem_len)?;
+        range_fits(u64::from(src), u64::from(len), seg_len)?;
         let start = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
         let from = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
@@ -3266,7 +3320,7 @@ impl StoreInner {
     ) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let src = pop_i32(stack)?;
-        let dest = pop_i32(stack)?;
+        let dest = pop_addr(stack)?;
         let elem_at = to_index(elem)?;
         let shared = self.table_instance(env, table)?;
         let (table_len, table_kind, table_nullable) = {
@@ -3283,11 +3337,12 @@ impl StoreInner {
         if table_kind != segment.kind || (!table_nullable && segment.nullable) {
             return Err(Error::broken("element"));
         }
-        table_range_fits(dest, len, table_len)?;
-        table_range_fits(src, len, seg_len)?;
+        table_range_fits(dest, u64::from(len), table_len)?;
+        table_range_fits(u64::from(src), u64::from(len), seg_len)?;
         let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
         let from = usize::try_from(src).map_err(|_| Error::broken("table"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
+        let (start, from, count) = (start, from, count);
         let values = env_ref
             .globals
             .iter()
@@ -3313,9 +3368,9 @@ impl StoreInner {
         dst: u32,
         src: u32,
     ) -> Result<(), Error> {
-        let len = pop_i32(stack)?;
-        let src_index = pop_i32(stack)?;
-        let dest_index = pop_i32(stack)?;
+        let len = pop_addr(stack)?;
+        let src_index = pop_addr(stack)?;
+        let dest_index = pop_addr(stack)?;
         let dst_shared = self.table_instance(env, dst)?;
         let src_shared = self.table_instance(env, src)?;
         let (dst_len, dst_kind, dst_nullable) = {
@@ -3342,9 +3397,9 @@ impl StoreInner {
                 }
             };
         }
-        let dest_index = to_index(dest_index)?;
-        let src_index = to_index(src_index)?;
-        let len = to_index(len)?;
+        let dest_index = usize::try_from(dest_index).map_err(|_| Error::broken("table"))?;
+        let src_index = usize::try_from(src_index).map_err(|_| Error::broken("table"))?;
+        let len = usize::try_from(len).map_err(|_| Error::broken("table"))?;
         let dest_end = dest_index.checked_add(len).ok_or(Error::broken("table"))?;
         let src_end = src_index.checked_add(len).ok_or(Error::broken("table"))?;
         let mut dst_table = dst_shared.borrow_mut();
@@ -3384,13 +3439,25 @@ impl StoreInner {
 
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.grow`).
     fn table_grow(&mut self, env: usize, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
-        let delta = pop_i32(stack)?;
+        let delta = pop_addr(stack)?;
         let shared = self.table_instance(env, table)?;
         let (nullable, kind, old, maximum) = {
             let table = shared.borrow();
-            let old = u32::try_from(table.len()).map_err(|_| Error::broken("table"))?;
-            (table.nullable, table.kind(), old, table.maximum)
+            let old = u64::try_from(table.len()).map_err(|_| Error::broken("table"))?;
+            // A 32-bit table can never exceed u32::MAX slots even without a
+            // declared maximum: fold that width cap into the growth bound.
+            let maximum = if table.table64 {
+                table.maximum
+            } else {
+                Some(
+                    table
+                        .maximum
+                        .map_or(u64::from(u32::MAX), |max| max.min(u64::from(u32::MAX))),
+                )
+            };
+            (table.nullable, table.kind(), old, maximum)
         };
+        let wide = shared.borrow().table64;
         let grown = match kind {
             ElemKind::Func => {
                 let filler = pop_funcref(stack)?;
@@ -3399,7 +3466,7 @@ impl StoreInner {
                 let TableSlots::Func(slots) = &mut table.slots else {
                     return Err(Error::broken("table"));
                 };
-                grow_into(slots, old, delta, maximum, filler)
+                grow_into(slots, old, delta, maximum, filler, wide)
             }
             ElemKind::Extern => {
                 let filler = pop_externref(stack)?;
@@ -3408,16 +3475,20 @@ impl StoreInner {
                 let TableSlots::Extern(slots) = &mut table.slots else {
                     return Err(Error::broken("table"));
                 };
-                grow_into(slots, old, delta, maximum, filler)
+                grow_into(slots, old, delta, maximum, filler, wide)
             }
         };
-        stack.push(Value::I32(grown));
+        if shared.borrow().table64 {
+            stack.push(Value::I64(grown));
+        } else {
+            stack.push(Value::I32(u32::try_from(grown).unwrap_or(u32::MAX)));
+        }
         Ok(())
     }
 
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.fill`).
     fn table_fill(&mut self, env: usize, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
-        let len = pop_i32(stack)?;
+        let len = pop_addr(stack)?;
         let shared = self.table_instance(env, table)?;
         let (nullable, kind) = {
             let table = shared.borrow();
@@ -3427,7 +3498,7 @@ impl StoreInner {
             ElemKind::Func => {
                 let filler = pop_funcref(stack)?;
                 reject_null_write(nullable, filler.is_some())?;
-                let dest = pop_i32(stack)?;
+                let dest = pop_addr(stack)?;
                 let mut table = shared.borrow_mut();
                 let TableSlots::Func(slots) = &mut table.slots else {
                     return Err(Error::broken("table"));
@@ -3437,7 +3508,7 @@ impl StoreInner {
             ElemKind::Extern => {
                 let filler = pop_externref(stack)?;
                 reject_null_write(nullable, filler.is_some())?;
-                let dest = pop_i32(stack)?;
+                let dest = pop_addr(stack)?;
                 let mut table = shared.borrow_mut();
                 let TableSlots::Extern(slots) = &mut table.slots else {
                     return Err(Error::broken("table"));
@@ -4591,7 +4662,7 @@ fn ensure_nonnull_slots(module: &Module, tables: &[SharedTable]) -> Result<(), E
         let shared = tables.get(index).ok_or(Error::broken("table"))?;
         let table = shared.borrow();
         let slots = &table.slots;
-        let minimum = to_index(declared.minimum)?;
+        let minimum = usize::try_from(declared.minimum).map_err(|_| Error::broken("table"))?;
         let missing = match slots {
             TableSlots::Func(values) => prefix_has_null(values, minimum)?,
             TableSlots::Extern(values) => prefix_has_null(values, minimum)?,
@@ -4641,7 +4712,7 @@ fn init_data(
             .get(to_index(memory_index)?)
             .ok_or(Error::invalid("data memory"))?;
         let mut memory = memory.borrow_mut();
-        range_fits(offset, len, memory.bytes.len())?;
+        range_fits(offset, u64::from(len), memory.bytes.len())?;
         let start = usize::try_from(offset).map_err(|_| Error::broken("memory"))?;
         let end = start
             .checked_add(module.data[index].bytes.len())
@@ -4775,14 +4846,15 @@ fn elem_offset(
     globals: &[Value],
     funcs: &[u32],
     offset: ElemOffset,
-) -> Result<u32, Error> {
+) -> Result<u64, Error> {
     match offset {
-        ElemOffset::I32(bits) => Ok(bits),
+        ElemOffset::I32(bits) => Ok(u64::from(bits)),
+        ElemOffset::I64(bits) => Ok(bits),
         ElemOffset::Global(index) => match globals.get(to_index(index)?) {
-            Some(Value::I32(bits)) => Ok(*bits),
+            Some(Value::I32(bits)) => Ok(u64::from(*bits)),
+            Some(Value::I64(bits)) => Ok(*bits),
             Some(
-                Value::I64(_)
-                | Value::F32(_)
+                Value::F32(_)
                 | Value::F64(_)
                 | Value::V128(_)
                 | Value::FuncRef(_)
@@ -4800,9 +4872,9 @@ fn elem_offset(
                 .get(to_index(index)?)
                 .ok_or(Error::broken("element offset"))?;
             match eval_const(ops, globals, funcs)? {
-                Value::I32(bits) => Ok(bits),
-                Value::I64(_)
-                | Value::F32(_)
+                Value::I32(bits) => Ok(u64::from(bits)),
+                Value::I64(bits) => Ok(bits),
+                Value::F32(_)
                 | Value::F64(_)
                 | Value::V128(_)
                 | Value::FuncRef(_)
@@ -4828,6 +4900,7 @@ fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
         bytes: storage,
         pages: ty.minimum,
         maximum: ty.maximum,
+        memory64: ty.memory64,
     })
 }
 
@@ -4854,10 +4927,13 @@ fn check_shared_table(
         return Err(Error::link("table import"));
     }
     let table = shared.borrow();
-    if table.kind() != declared.kind || (!declared.nullable && table.nullable) {
+    if table.kind() != declared.kind
+        || (!declared.nullable && table.nullable)
+        || table.table64 != declared.table64
+    {
         return Err(Error::link("table import"));
     }
-    if u32::try_from(table.len()).unwrap_or(0) < declared.minimum {
+    if u64::try_from(table.len()).unwrap_or(0) < declared.minimum {
         return Err(Error::link("table import"));
     }
     let maximum_fits = match declared.maximum {
@@ -4888,13 +4964,16 @@ fn link_table(
     if declared.kind != kind {
         return Err(Error::link("import kind"));
     }
-    let len = u32::try_from(len).map_err(|_| Error::link("table import"))?;
-    if maximum.is_some_and(|max| len > max) || len < declared.minimum {
+    if declared.table64 {
+        return Err(Error::link("table import"));
+    }
+    let len = u64::try_from(len).map_err(|_| Error::link("table import"))?;
+    if maximum.is_some_and(|max| len > u64::from(max)) || len < declared.minimum {
         return Err(Error::link("table import"));
     }
     let maximum_fits = match declared.maximum {
         None => true,
-        Some(max) => matches!(maximum, Some(host) if host <= max),
+        Some(max) => matches!(maximum, Some(host) if u64::from(host) <= max),
     };
     if !maximum_fits {
         return Err(Error::link("table import"));
@@ -4963,6 +5042,7 @@ fn check_shared_memory(declared: MemType, shared: &SharedMemory) -> Result<(), E
     let actual = MemType {
         minimum: memory.pages,
         maximum: memory.maximum,
+        memory64: memory.memory64,
     };
     if !declared.matches_import(actual) {
         return Err(Error::link("memory import"));
@@ -4978,13 +5058,17 @@ fn import_memory(
     if !bytes.len().is_multiple_of(65_536) {
         return Err(Error::link("memory import"));
     }
-    let pages = u32::try_from(bytes.len() / 65_536).map_err(|_| Error::link("memory import"))?;
-    if maximum.is_some_and(|max| pages > max || u64::from(max) > MAX_I32_PAGES) {
+    if declared.memory64 {
+        return Err(Error::link("memory import"));
+    }
+    let pages = u64::try_from(bytes.len() / 65_536).map_err(|_| Error::link("memory import"))?;
+    if maximum.is_some_and(|max| pages > u64::from(max) || u64::from(max) > MAX_I32_PAGES) {
         return Err(Error::link("memory import"));
     }
     let actual = MemType {
         minimum: pages,
-        maximum,
+        maximum: maximum.map(u64::from),
+        memory64: false,
     };
     if !declared.matches_import(actual) {
         return Err(Error::link("memory import"));
@@ -4992,30 +5076,34 @@ fn import_memory(
     Ok(LinearMemory {
         bytes,
         pages,
-        maximum,
+        maximum: maximum.map(u64::from),
+        memory64: false,
     })
 }
 
-fn pages_to_bytes(pages: u32) -> Result<usize, Error> {
-    let bytes = u64::from(pages)
-        .checked_mul(PAGE)
-        .ok_or(Error::resource("memory"))?;
+fn pages_to_bytes(pages: u64) -> Result<usize, Error> {
+    let bytes = pages.checked_mul(PAGE).ok_or(Error::resource("memory"))?;
     usize::try_from(bytes).map_err(|_| Error::resource("memory"))
 }
 
-fn grow(memory: &mut LinearMemory, delta: u32) -> u32 {
-    let Some(new_pages) = memory.pages.checked_add(delta) else {
-        return u32::MAX;
+fn grow(memory: &mut LinearMemory, delta: u64) -> u64 {
+    let bound = if memory.memory64 {
+        crate::types::MAX_I64_PAGES
+    } else {
+        MAX_I32_PAGES
     };
-    if u64::from(new_pages) > MAX_I32_PAGES || memory.maximum.is_some_and(|max| new_pages > max) {
-        return u32::MAX;
+    let Some(new_pages) = memory.pages.checked_add(delta) else {
+        return u64::MAX;
+    };
+    if new_pages > bound || memory.maximum.is_some_and(|max| new_pages > max) {
+        return u64::MAX;
     }
     let Ok(bytes) = pages_to_bytes(new_pages) else {
-        return u32::MAX;
+        return u64::MAX;
     };
     let extra = bytes.saturating_sub(memory.bytes.len());
     if memory.bytes.try_reserve(extra).is_err() {
-        return u32::MAX;
+        return u64::MAX;
     }
     memory.bytes.resize(bytes, 0);
     let old = memory.pages;
@@ -5164,6 +5252,17 @@ fn pop(stack: &mut Vec<Value>) -> Result<Value, Error> {
     stack.pop().ok_or(Error::broken("operand stack"))
 }
 
+/// Pop a memory address or size operand. Validation keys operand types on
+/// the memory's index type, so both widths are sound here: `i32` operands
+/// zero-extend and `i64` operands are already full width.
+fn pop_addr(stack: &mut Vec<Value>) -> Result<u64, Error> {
+    match pop(stack)? {
+        Value::I32(bits) => Ok(u64::from(bits)),
+        Value::I64(bits) => Ok(bits),
+        _ => Err(Error::broken("memory operand")),
+    }
+}
+
 fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
     match pop(stack)? {
         Value::I32(bits) => Ok(bits),
@@ -5284,8 +5383,8 @@ fn pop_args(stack: &mut Vec<Value>, count: usize) -> Result<Vec<Value>, Error> {
 /// Spec: WebAssembly 3.0 §2.4.5 (Memory Instructions) and §4.6.5. The dynamic
 /// address and static offset are added without wrapping; any byte outside the
 /// current memory traps.
-fn address(addr: u32, offset: u32, size: usize, len: usize) -> Result<usize, Trap> {
-    let start = u64::from(addr) + u64::from(offset);
+fn address(addr: u64, offset: u64, size: usize, len: usize) -> Result<usize, Trap> {
+    let start = addr.checked_add(offset).ok_or(Trap::OutOfBoundsMemory)?;
     let size = u64::try_from(size).map_err(|_| Trap::OutOfBoundsMemory)?;
     let end = start.checked_add(size).ok_or(Trap::OutOfBoundsMemory)?;
     let len = u64::try_from(len).map_err(|_| Trap::OutOfBoundsMemory)?;
@@ -5301,7 +5400,7 @@ fn address(addr: u32, offset: u32, size: usize, len: usize) -> Result<usize, Tra
 /// The sum is `u64` addition, not wrapping `u32` addition. `len == 0` and
 /// `offset == memory_len` fits and writes nothing. `len == 0` and
 /// `offset > memory_len` traps.
-fn range_fits(offset: u32, len: u32, memory_len: usize) -> Result<(), Error> {
+fn range_fits(offset: u64, len: u64, memory_len: usize) -> Result<(), Error> {
     let bytes = u64::try_from(memory_len).map_err(|_| Error::broken("memory"))?;
     if u64::from(offset) + u64::from(len) > bytes {
         Err(Trap::OutOfBoundsMemory.into())
@@ -5315,7 +5414,7 @@ fn range_fits(offset: u32, len: u32, memory_len: usize) -> Result<(), Error> {
 /// The sum is `u64` addition, not wrapping `u32` addition. `len == 0` and
 /// `offset == slots` fits and writes nothing. `len == 0` and `offset > slots`
 /// traps. The trap is `OutOfBoundsTable`, not `OutOfBoundsMemory`.
-fn table_range_fits(offset: u32, len: u32, slots: usize) -> Result<(), Error> {
+fn table_range_fits(offset: u64, len: u64, slots: usize) -> Result<(), Error> {
     let slots = u64::try_from(slots).map_err(|_| Error::broken("table"))?;
     if u64::from(offset) + u64::from(len) > slots {
         Err(Trap::OutOfBoundsTable.into())
@@ -5408,37 +5507,42 @@ fn elem_extern(globals: &[Value], item: ElemItem) -> Result<Option<u64>, Error> 
 /// the table is already that long.
 fn grow_into<T: Copy>(
     slots: &mut Vec<T>,
-    old: u32,
-    delta: u32,
-    maximum: Option<u32>,
+    old: u64,
+    delta: u64,
+    maximum: Option<u64>,
     filler: T,
-) -> u32 {
-    if i32::from_ne_bytes(delta.to_ne_bytes()) < 0 {
-        return u32::MAX;
+    wide: bool,
+) -> u64 {
+    // Growth failure is implementation-defined: a single-step demand whose
+    // index-width sign bit is set exceeds any memory-resident table, so it
+    // fails deterministically before the overcommit-prone reservation.
+    let sign_bit = if wide { 1u64 << 63 } else { 1u64 << 31 };
+    if delta & sign_bit != 0 {
+        return u64::MAX;
     }
     let Some(new_len) = old.checked_add(delta) else {
-        return u32::MAX;
+        return u64::MAX;
     };
     if maximum.is_some_and(|max| new_len > max) {
-        return u32::MAX;
+        return u64::MAX;
     }
     if delta == 0 {
         return old;
     }
     let Ok(extra) = usize::try_from(delta) else {
-        return u32::MAX;
+        return u64::MAX;
     };
     let Ok(len) = usize::try_from(new_len) else {
-        return u32::MAX;
+        return u64::MAX;
     };
     if slots.try_reserve(extra).is_err() {
-        return u32::MAX;
+        return u64::MAX;
     }
     slots.resize(len, filler);
     old
 }
 
-fn fill_range<T: Copy>(slots: &mut [T], dest: u32, len: u32, filler: T) -> Result<(), Error> {
+fn fill_range<T: Copy>(slots: &mut [T], dest: u64, len: u64, filler: T) -> Result<(), Error> {
     table_range_fits(dest, len, slots.len())?;
     let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
     let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
@@ -5452,9 +5556,9 @@ fn fill_range<T: Copy>(slots: &mut [T], dest: u32, len: u32, filler: T) -> Resul
 fn copy_between_memories(
     dst_memory: &mut [u8],
     src_memory: &[u8],
-    dest: u32,
-    src: u32,
-    len: u32,
+    dest: u64,
+    src: u64,
+    len: u64,
 ) -> Result<(), Error> {
     let dest = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
     let src = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
@@ -5484,7 +5588,7 @@ fn copy_from_segment(
 }
 
 /// Move `len` bytes inside one memory, like `memmove`.
-fn copy_within_memory(bytes: &mut [u8], dest: u32, src: u32, len: u32) -> Result<(), Error> {
+fn copy_within_memory(bytes: &mut [u8], dest: u64, src: u64, len: u64) -> Result<(), Error> {
     let dest = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
     let src = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
     let len = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
@@ -5520,7 +5624,7 @@ fn move_byte(bytes: &mut [u8], dest: usize, src: usize) -> Result<(), Error> {
 /// slot stays empty. Callers reject an out-of-range access before this runs,
 /// so a trap writes nothing. The table length does not change and no second
 /// table is allocated.
-fn copy_within_slots<T: Copy>(slots: &mut [T], dest: u32, src: u32, len: u32) -> Result<(), Error> {
+fn copy_within_slots<T: Copy>(slots: &mut [T], dest: u64, src: u64, len: u64) -> Result<(), Error> {
     let dest = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
     let src = usize::try_from(src).map_err(|_| Error::broken("table"))?;
     let len = usize::try_from(len).map_err(|_| Error::broken("table"))?;

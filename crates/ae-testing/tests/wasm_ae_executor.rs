@@ -759,3 +759,40 @@ fn type_tests_honor_width_subtyping_and_function_hierarchy() -> Result<(), Strin
     );
     Ok(())
 }
+
+#[test]
+fn br_on_cast_carries_label_prefixes_and_arrays_covary() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (type $small (sub (struct (field i32))))
+          (type $big (sub $small (struct (field i32) (field i32))))
+          (type $arr_small (sub (array (ref $small))))
+          (type $arr_big (sub $arr_small (array (ref $big))))
+          (func (export "multi_label") (result i32)
+            (block $b (result i32 (ref $small))
+              (i32.const 40)
+              (struct.new $big (i32.const 2) (i32.const 3))
+              (br_on_cast $b (ref any) (ref $small))
+              drop
+              (struct.new $small (i32.const 0))
+            )
+            (struct.get $small 0)
+            (i32.add)
+          )
+          (func (export "arr_covariant") (result i32)
+            (ref.test (ref $arr_small)
+              (array.new_fixed $arr_big 1 (struct.new $big (i32.const 1) (i32.const 2)))))
+          (func (export "i31_indexed") (result i32)
+            (ref.test (ref $small) (ref.i31 (i32.const 1))))
+        )
+        (assert_return (invoke "multi_label") (i32.const 42))
+        (assert_return (invoke "arr_covariant") (i32.const 1))
+        (assert_return (invoke "i31_indexed") (i32.const 0))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

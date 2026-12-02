@@ -356,7 +356,7 @@ impl Checker<'_> {
             }
             total = total
                 .checked_add(group)
-                .ok_or(Error::resource("too many locals"))?;
+                .ok_or(Error::malformed(0, "too many locals"))?;
             self.groups.push(LocalGroup { count: group, ty });
         }
         Ok(())

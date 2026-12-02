@@ -2777,8 +2777,9 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     let limits = module_bytes(&[section(4, &[1, 0x70, 0x04, 1])?]);
     assert!(matches!(
         Module::parse(&limits),
-        Err(Error::Unsupported {
-            detail: "table limits"
+        Err(Error::Malformed {
+            detail: "malformed limits flags",
+            ..
         })
     ));
     let backwards = module_bytes(&[section(4, &[1, 0x70, 0x01, 2, 1])?]);
@@ -4685,7 +4686,7 @@ fn start_function_runs_after_initialization() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&trailing),
         Err(Error::Malformed {
-            detail: "trailing bytes",
+            detail: "section size mismatch",
             ..
         })
     ));
@@ -4715,16 +4716,18 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&count_zero),
-        Err(Error::Invalid {
-            detail: "data count"
+        Err(Error::Malformed {
+            detail: "data count",
+            ..
         })
     ));
 
     let no_data = module_bytes(&[section(12, &[1])?]);
     assert!(matches!(
         Module::parse(&no_data),
-        Err(Error::Invalid {
-            detail: "data count"
+        Err(Error::Malformed {
+            detail: "data count",
+            ..
         })
     ));
 
@@ -4735,8 +4738,9 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&count_two),
-        Err(Error::Invalid {
-            detail: "data count"
+        Err(Error::Malformed {
+            detail: "data count",
+            ..
         })
     ));
 
@@ -4763,7 +4767,7 @@ fn data_count_matches_data_segments() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&module_bytes(&[section(12, &[0, 0])?])),
         Err(Error::Malformed {
-            detail: "trailing bytes",
+            detail: "section size mismatch",
             ..
         })
     ));
@@ -5927,7 +5931,7 @@ fn uncaught_throw_traps() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&import),
         Err(Error::Malformed {
-            detail: "truncated",
+            detail: "unexpected end of section or function",
             ..
         })
     ));
@@ -8708,7 +8712,7 @@ fn memory64_is_unsupported_and_non_core_limits_are_malformed() -> Result<(), Err
         assert!(matches!(
             Module::parse(&bytes),
             Err(Error::Malformed {
-                detail: "memory limits",
+                detail: "malformed limits flags",
                 ..
             })
         ));

@@ -830,11 +830,18 @@ const SECTION_ORDER: [u8; 13] = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11];
 
 fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     let mut reader = Reader::new(bytes);
-    let magic = reader.take(4).map_err(|_| Error::malformed(0, "magic"))?;
+    if bytes.len() < 4 {
+        return Err(Error::malformed(0, "unexpected end"));
+    }
+    let magic = reader
+        .take(4)
+        .map_err(|_| Error::malformed(0, "unexpected end"))?;
     if magic != b"\0asm" {
         return Err(Error::malformed(0, "magic"));
     }
-    let version = reader.take(4).map_err(|_| Error::malformed(4, "version"))?;
+    let version = reader
+        .take(4)
+        .map_err(|_| Error::malformed(4, "unexpected end"))?;
     if version != [1, 0, 0, 0] {
         return Err(Error::malformed(4, "version"));
     }
@@ -898,13 +905,13 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
         .iter()
         .any(|func| matches!(func.kind, FuncKind::Pending))
     {
-        return Err(Error::invalid("function body count"));
+        return Err(Error::malformed(0, "function body count"));
     }
     // Section 12 is optional. Compare only a present count, after data is decoded.
     // No data section leaves `data` empty, so a declared 0 matches and 1 does not.
     if let Some(declared) = module.data_count {
         if to_index(declared)? != module.data.len() {
-            return Err(Error::invalid("data count"));
+            return Err(Error::malformed(0, "data count"));
         }
     }
     // Code precedes the data section, so `memory.init` indices are checked here.
@@ -1225,7 +1232,7 @@ fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
             check_i32_limits(min, Some(max))
         }
         0x04 | 0x05 => Err(Error::unsupported("memory64")),
-        _ => Err(Error::malformed(offset, "memory limits")),
+        _ => Err(Error::malformed(offset, "malformed limits flags")),
     }
 }
 
@@ -1394,7 +1401,7 @@ fn parse_table(
             }
             (minimum, Some(maximum))
         }
-        _ => return Err(Error::unsupported("table limits")),
+        _ => return Err(Error::malformed(reader.abs(), "malformed limits flags")),
     };
     let init = if with_init {
         let ty = GlobalType {
@@ -2387,7 +2394,7 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
         .count();
     let pending = module.funcs.len() - imports;
     if bodies != pending {
-        return Err(Error::invalid("function body count"));
+        return Err(Error::malformed(0, "function body count"));
     }
     for slot in 0..bodies {
         let offset = reader.abs();

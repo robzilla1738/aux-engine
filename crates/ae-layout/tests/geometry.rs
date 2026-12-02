@@ -496,6 +496,473 @@ fn flex_align_items_centers_on_the_cross_axis() -> Result<(), String> {
     Ok(())
 }
 
+fn lay_elements<'a>(
+    root_style: &'a ComputedStyle,
+    item_styles: &[&'a ComputedStyle],
+) -> Result<ae_layout::LayoutResult, String> {
+    let children = item_styles
+        .iter()
+        .map(|style| Node::Element(element(style, Vec::new())))
+        .collect();
+    let root = element(root_style, children);
+    layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0)).map_err(|err| err.to_string())
+}
+
+#[test]
+fn flex_row_both_auto_margins_split_positive_free_space() -> Result<(), String> {
+    let root_style = styles(&[("display", "flex"), ("width", "200px"), ("height", "40px")]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "50px"),
+        ("height", "20px"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 75.0)?;
+    near("width", item.rect.width, 50.0)?;
+    near(
+        "right margin edge",
+        200.0 - (item.rect.x + item.rect.width),
+        75.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn flex_row_single_auto_margin_wins_over_justify_content() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("justify-content", "flex-end"),
+        ("width", "200px"),
+        ("height", "40px"),
+    ]);
+    let first_style = styles(&[("display", "block"), ("width", "30px"), ("height", "20px")]);
+    let second_style = styles(&[
+        ("display", "block"),
+        ("width", "30px"),
+        ("height", "20px"),
+        ("margin-left", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&first_style, &second_style])?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first x", kids[0].rect.x, 0.0)?;
+    near("second x", kids[1].rect.x, 170.0)?;
+    near("second end", kids[1].rect.x + kids[1].rect.width, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_row_auto_margins_share_free_space_across_items() -> Result<(), String> {
+    let root_style = styles(&[("display", "flex"), ("width", "200px"), ("height", "30px")]);
+    let first_style = styles(&[
+        ("display", "block"),
+        ("width", "20px"),
+        ("height", "20px"),
+        ("margin-right", "auto"),
+    ]);
+    let second_style = styles(&[
+        ("display", "block"),
+        ("width", "20px"),
+        ("height", "20px"),
+        ("margin-left", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&first_style, &second_style])?;
+    let kids = &laid.fragment_tree.root.children;
+    near("first x", kids[0].rect.x, 0.0)?;
+    near("second x", kids[1].rect.x, 180.0)?;
+    near(
+        "shared gap",
+        kids[1].rect.x - (kids[0].rect.x + kids[0].rect.width),
+        160.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn flex_row_definite_margin_stays_and_end_auto_absorbs_the_rest() -> Result<(), String> {
+    let root_style = styles(&[("display", "flex"), ("width", "200px"), ("height", "40px")]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "50px"),
+        ("height", "20px"),
+        ("margin-left", "10px"),
+        ("margin-right", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 10.0)?;
+    near("width", item.rect.width, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_column_auto_margins_split_positive_main_free_space() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("width", "80px"),
+        ("height", "200px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "20px"),
+        ("height", "50px"),
+        ("margin-top", "auto"),
+        ("margin-bottom", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("y", item.rect.y, 75.0)?;
+    near("height", item.rect.height, 50.0)?;
+    near(
+        "bottom margin edge",
+        200.0 - (item.rect.y + item.rect.height),
+        75.0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn flex_auto_margins_are_zero_at_zero_and_negative_main_free_space() -> Result<(), String> {
+    let zero_root = styles(&[("display", "flex"), ("width", "100px"), ("height", "20px")]);
+    let zero_item = styles(&[
+        ("display", "block"),
+        ("width", "100px"),
+        ("height", "20px"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+    ]);
+    let laid = lay_elements(&zero_root, &[&zero_item])?;
+    near(
+        "zero free x",
+        laid.fragment_tree.root.children[0].rect.x,
+        0.0,
+    )?;
+
+    let negative_root = styles(&[("display", "flex"), ("width", "100px"), ("height", "20px")]);
+    let negative_item = styles(&[
+        ("display", "block"),
+        ("width", "120px"),
+        ("height", "20px"),
+        ("flex-shrink", "0"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+    ]);
+    let laid = lay_elements(&negative_root, &[&negative_item])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("negative free x", item.rect.x, 0.0)?;
+    near("negative free width", item.rect.width, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_growth_consumes_positive_free_space_before_auto_margins() -> Result<(), String> {
+    let root_style = styles(&[("display", "flex"), ("width", "200px"), ("height", "30px")]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("flex-grow", "1"),
+        ("flex-basis", "50px"),
+        ("height", "20px"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 0.0)?;
+    near("width", item.rect.width, 200.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_row_cross_auto_margin_wins_over_align_items() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "center"),
+        ("width", "200px"),
+        ("height", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "50px"),
+        ("height", "20px"),
+        ("margin-top", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("y", item.rect.y, 80.0)?;
+    near("height", item.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_column_cross_auto_margins_center_and_prevent_stretch() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "column"),
+        ("width", "100px"),
+        ("height", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("height", "30px"),
+        ("align-self", "flex-end"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 50.0)?;
+    near("width", item.rect.width, 0.0)?;
+    near("height", item.rect.height, 30.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_cross_auto_margin_overflows_toward_cross_end() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("align-items", "center"),
+        ("width", "100px"),
+        ("height", "20px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "30px"),
+        ("height", "40px"),
+        ("margin-top", "auto"),
+        ("margin-bottom", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("y", item.rect.y, 0.0)?;
+    near("height", item.rect.height, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn flex_row_reverse_auto_main_start_margin_pushes_toward_main_end() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "flex"),
+        ("flex-direction", "row-reverse"),
+        ("width", "100px"),
+        ("height", "30px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "20px"),
+        ("height", "20px"),
+        ("margin-right", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 0.0)?;
+    near("width", item.rect.width, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_inline_auto_margins_split_positive_free_space() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("height", "100px"),
+        ("grid-template-columns", "200px"),
+        ("grid-template-rows", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "50px"),
+        ("height", "20px"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 75.0)?;
+    near("width", item.rect.width, 50.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_block_auto_margins_split_positive_free_space() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("height", "100px"),
+        ("grid-template-columns", "200px"),
+        ("grid-template-rows", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "50px"),
+        ("height", "20px"),
+        ("margin-top", "auto"),
+        ("margin-bottom", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("y", item.rect.y, 40.0)?;
+    near("height", item.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_single_auto_margin_leaves_a_definite_opposite_margin() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("height", "100px"),
+        ("grid-template-columns", "200px"),
+        ("grid-template-rows", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "50px"),
+        ("height", "20px"),
+        ("margin-left", "auto"),
+        ("margin-right", "10px"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 140.0)?;
+    near("end margin", 200.0 - (item.rect.x + item.rect.width), 10.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_auto_margins_disable_stretch_sizing() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("height", "100px"),
+        ("grid-template-columns", "200px"),
+        ("grid-template-rows", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+        ("margin-top", "auto"),
+        ("margin-bottom", "auto"),
+    ]);
+    let child_style = styles(&[("display", "block"), ("width", "30px"), ("height", "20px")]);
+    let item_node = element(
+        &item_style,
+        vec![Node::Element(element(&child_style, Vec::new()))],
+    );
+    let root = element(&root_style, vec![Node::Element(item_node)]);
+    let laid = layout(&root, &fonts()?, &ConstraintSpace::horizontal(400.0))
+        .map_err(|err| err.to_string())?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 85.0)?;
+    near("y", item.rect.y, 40.0)?;
+    near("width", item.rect.width, 30.0)?;
+    near("height", item.rect.height, 20.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_auto_margins_win_over_self_alignment() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("height", "100px"),
+        ("grid-template-columns", "200px"),
+        ("grid-template-rows", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "50px"),
+        ("height", "20px"),
+        ("justify-self", "end"),
+        ("align-self", "end"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+        ("margin-top", "auto"),
+        ("margin-bottom", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 75.0)?;
+    near("y", item.rect.y, 40.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_auto_margins_are_zero_at_zero_free_space() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("height", "100px"),
+        ("grid-template-columns", "200px"),
+        ("grid-template-rows", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "200px"),
+        ("height", "100px"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+        ("margin-top", "auto"),
+        ("margin-bottom", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, 0.0)?;
+    near("y", item.rect.y, 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_negative_free_space_uses_alignment_with_zero_auto_margins() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "200px"),
+        ("height", "100px"),
+        ("grid-template-columns", "200px"),
+        ("grid-template-rows", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("width", "240px"),
+        ("height", "120px"),
+        ("justify-self", "center"),
+        ("align-self", "end"),
+        ("margin-left", "auto"),
+        ("margin-right", "auto"),
+        ("margin-top", "auto"),
+        ("margin-bottom", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    let item = &laid.fragment_tree.root.children[0];
+    near("x", item.rect.x, -20.0)?;
+    near("y", item.rect.y, -20.0)?;
+    near("width", item.rect.width, 240.0)?;
+    near("height", item.rect.height, 120.0)?;
+    Ok(())
+}
+
+#[test]
+fn grid_track_sizing_treats_auto_margins_as_zero() -> Result<(), String> {
+    let root_style = styles(&[
+        ("display", "grid"),
+        ("width", "100px"),
+        ("grid-template-columns", "100px"),
+    ]);
+    let item_style = styles(&[
+        ("display", "block"),
+        ("height", "20px"),
+        ("margin-top", "auto"),
+        ("margin-bottom", "auto"),
+    ]);
+    let laid = lay_elements(&root_style, &[&item_style])?;
+    near("root height", laid.fragment_tree.root.rect.height, 20.0)?;
+    near("item y", laid.fragment_tree.root.children[0].rect.y, 0.0)?;
+    Ok(())
+}
+
 #[test]
 fn grid_fr_tracks_leave_the_gap() -> Result<(), String> {
     let root_style = styles(&[

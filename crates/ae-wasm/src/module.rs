@@ -1086,7 +1086,7 @@ fn parse_mut(reader: &mut Reader<'_>) -> Result<Mutability, Error> {
     match reader.u8()? {
         0x00 => Ok(Mutability::Const),
         0x01 => Ok(Mutability::Var),
-        _ => Err(Error::malformed(reader.abs(), "mutability")),
+        _ => Err(Error::malformed(reader.abs(), "malformed mutability")),
     }
 }
 

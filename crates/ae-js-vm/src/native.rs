@@ -2640,8 +2640,13 @@ fn object_create<'gc>(
 }
 
 fn prevent<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-    if vm.is_object(obj)? {
-        vm.prevent_extensions(obj)?;
+    // Spec: ECMA-262 §20.1.2.20. Primitives return unchanged; a false
+    // [[PreventExtensions]] result is a TypeError here rather than a Boolean.
+    if !vm.is_object(obj)? {
+        return Ok(obj);
+    }
+    if !vm.prevent_extensions(obj)? {
+        return Err(vm.type_error("Cannot prevent extensions"));
     }
     Ok(obj)
 }

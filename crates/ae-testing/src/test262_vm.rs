@@ -612,7 +612,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
         "Intl" => Some("Intl"),
         "Iterator" => Some("Iterator"),
         "Proxy" => Some("Proxy"),
-        "Reflect" => Some("Reflect"),
         "ShadowRealm" => Some("ShadowRealm"),
         "SharedArrayBuffer" => Some("SharedArrayBuffer"),
         "Temporal" => Some("Temporal"),
@@ -1123,6 +1122,21 @@ mod tests {
                 "{} did not contain {expected:?}",
                 error.message
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reflect_features_execute_instead_of_capability_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("reflect-capability")?;
+        let executor = fixture.executor()?;
+        for feature in ["Reflect", "Reflect.construct", "Reflect.set"] {
+            let source = format!(
+                "/*---\ndescription: reflect capability\nfeatures: [{feature}]\n---*/\nvar reflected = Reflect.construct(function() {{ this.x = 1; }}, []);\nif (reflected.x !== 1) {{ throw new Test262Error('bad Reflect.construct result'); }}\n"
+            );
+            let outcome = execute(&executor, &source)??;
+            assert_eq!(outcome, JsCompletion::Normal, "{feature}");
         }
         Ok(())
     }

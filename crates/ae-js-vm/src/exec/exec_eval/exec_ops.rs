@@ -616,8 +616,9 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `ObjectDefineProperties` (ECMA-262 §20.1.2.3.1). Enumerable own string
-    /// and symbol keys of the properties object are read in own-key order and
-    /// each descriptor is validated/applied before the next one is observed.
+    /// and symbol keys of the properties object are read in own-key order;
+    /// every descriptor object is observed and converted before any target
+    /// definition is applied.
     pub(crate) fn object_define_properties(
         &mut self,
         obj: Val<'gc>,
@@ -636,18 +637,17 @@ impl<'gc> Interp<'gc> {
             if !enumerable {
                 continue;
             }
-            let desc = self.get(props, key.clone(), props)?;
-            let key_value = match &key {
-                PKey::Index(index) => self.new_string(&index.to_string())?,
-                PKey::Str(text) => self.new_string(text)?,
-                PKey::Sym(id) => Val::symbol(*id),
-            };
-            descriptors.push((key_value, desc));
+            let desc_obj = self.get(props, key.clone(), props)?;
+            let desc = self.property_descriptor(desc_obj)?;
+            descriptors.push((key, desc));
         }
-        // ObjectDefineProperties reads every descriptor before defining any of
-        // them, so definitions cannot affect subsequent descriptor observation.
-        for (key_value, desc) in descriptors {
-            self.define_property(obj, key_value, desc)?;
+        // ObjectDefineProperties reads and converts every descriptor before
+        // defining any of them, so definitions cannot affect subsequent
+        // descriptor observation or conversion.
+        for (key, desc) in descriptors {
+            if !self.define_own_property(obj, &key, desc)? {
+                return Err(self.type_error("Cannot define property"));
+            }
         }
         Ok(obj)
     }

@@ -237,6 +237,7 @@ name = "ae-regex"
 version = "0.1.0"
 dependencies = [
  "icu_casemap",
+ "icu_collections",
  "icu_locale_core",
  "icu_properties",
 ]
@@ -823,6 +824,7 @@ dependencies = [
  "icu_locale_core",
  "icu_properties_data",
  "icu_provider",
+ "serde",
  "zerotrie",
  "zerovec",
 ]

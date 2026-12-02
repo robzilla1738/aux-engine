@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 icu_properties = { workspace = true }
+icu_collections = { workspace = true }
 icu_casemap = { workspace = true }
 icu_locale_core = { workspace = true }
 

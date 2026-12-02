@@ -53,8 +53,11 @@
 
 mod ast;
 mod backtrack;
+mod classset;
+mod emoji_sequences;
 mod nfa;
 mod parse;
+mod props;
 mod text;
 
 use std::fmt;
@@ -124,6 +127,8 @@ pub struct Flags {
     pub dot_all: bool,
     /// `u`
     pub unicode: bool,
+    /// `v` (`unicodeSets`). Mutually exclusive with `u` (ECMA-262 §22.2.3.2 step 7).
+    pub unicode_sets: bool,
     /// `y`
     pub sticky: bool,
     /// `d` — accepted. Match indices are the capture spans already returned.
@@ -133,8 +138,12 @@ pub struct Flags {
 impl Flags {
     /// Parses a flags string.
     ///
+    /// Spec: ECMA-262 §22.2.3.2 (`RegExp` construction) steps 4-7 — duplicate
+    /// flags are a syntax error, and the flags string may not contain both
+    /// `u` and `v`.
+    ///
     /// # Errors
-    /// Duplicate or unknown flags.
+    /// Duplicate or unknown flags, or the mutually exclusive `u`/`v` pair.
     pub fn parse(text: &str) -> Result<Self, RegexError> {
         let mut flags = Self {
             global: false,
@@ -142,6 +151,7 @@ impl Flags {
             multiline: false,
             dot_all: false,
             unicode: false,
+            unicode_sets: false,
             sticky: false,
             has_indices: false,
         };
@@ -152,6 +162,7 @@ impl Flags {
                 'm' => &mut flags.multiline,
                 's' => &mut flags.dot_all,
                 'u' => &mut flags.unicode,
+                'v' => &mut flags.unicode_sets,
                 'y' => &mut flags.sticky,
                 'd' => &mut flags.has_indices,
                 _ => {
@@ -169,7 +180,21 @@ impl Flags {
             }
             *bit = true;
         }
+        if flags.unicode && flags.unicode_sets {
+            return Err(RegexError {
+                message: "flags 'u' and 'v' are mutually exclusive".to_owned(),
+                offset: None,
+            });
+        }
         Ok(flags)
+    }
+
+    /// `HasEitherUnicodeFlag` — true when `u` or `v` is set.
+    ///
+    /// Spec: ECMA-262 §22.2.2 (`HasEitherUnicodeFlag`). Everywhere the pattern
+    /// grammar uses the `[UnicodeMode]` parameter, either flag enables it.
+    pub(crate) fn unicode_mode(self) -> bool {
+        self.unicode || self.unicode_sets
     }
 }
 
@@ -589,7 +614,9 @@ mod tests {
         let validate_error = error_from(RegExp::validate(r"(?<bad", ""), "validate")?;
         assert_eq!(compile_error, validate_error);
         assert!(RegExp::validate("a", "ii").is_err());
-        assert!(RegExp::validate("a", "v").is_err());
+        assert!(RegExp::validate("a", "v").is_ok());
+        assert!(RegExp::validate("a", "uv").is_err());
+        assert!(RegExp::validate("a", "vu").is_err());
         Ok(())
     }
 

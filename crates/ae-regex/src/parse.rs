@@ -10,6 +10,7 @@ use icu_properties::CodePointSetData;
 use icu_properties::props::{IdContinue, IdStart};
 
 use crate::ast::{Anchor, Class, Kind, NamedCapture, Node, Parsed};
+use crate::classset::ClassSet;
 use crate::{Flags, RegexError};
 
 struct Parser {
@@ -284,6 +285,9 @@ impl Parser {
     }
 
     fn class(&mut self) -> Result<Node, RegexError> {
+        if self.flags.unicode_sets {
+            return self.class_v();
+        }
         let negated = if self.peek() == Some(u32::from('^')) {
             self.eat();
             true
@@ -311,12 +315,19 @@ impl Parser {
                         ClassAtom::Shorthand(shorthand) => {
                             self.apply_shorthand(&mut class, shorthand)
                         }
+                        ClassAtom::Property(ranges) => self.apply_property(&mut class, &ranges),
                     }
                     self.push_class_char(&mut class, u32::from('-'));
                     continue;
                 }
                 if let ClassAtom::Shorthand(s) = start {
                     self.apply_shorthand(&mut class, s);
+                    self.push_class_char(&mut class, u32::from('-'));
+                    let _ = dash;
+                    continue;
+                }
+                if let ClassAtom::Property(ranges) = start {
+                    self.apply_property(&mut class, &ranges);
                     self.push_class_char(&mut class, u32::from('-'));
                     let _ = dash;
                     continue;
@@ -334,12 +345,18 @@ impl Parser {
                         self.push_class_char(&mut class, u32::from('-'));
                         self.apply_shorthand(&mut class, shorthand);
                     }
+                    (ClassAtom::Char(a), ClassAtom::Property(ranges)) => {
+                        self.push_class_char(&mut class, a);
+                        self.push_class_char(&mut class, u32::from('-'));
+                        self.apply_property(&mut class, &ranges);
+                    }
                     _ => return Err(self.err("invalid class range")),
                 }
             } else {
                 match start {
                     ClassAtom::Char(c) => self.push_class_char(&mut class, c),
                     ClassAtom::Shorthand(s) => self.apply_shorthand(&mut class, s),
+                    ClassAtom::Property(ranges) => self.apply_property(&mut class, &ranges),
                 }
             }
         }
@@ -411,6 +428,16 @@ impl Parser {
             return Err(self.err("unterminated character class"));
         };
         if cp == u32::from('\\') {
+            if self.flags.unicode_mode()
+                && matches!(self.peek().and_then(char::from_u32), Some('p' | 'P'))
+                && self.units.get(self.i + 1).copied() == Some(u32::from('{'))
+            {
+                // `ClassEscape :: CharacterClassEscape` in Unicode mode
+                // (ECMA-262 §22.2.1). Properties of strings are rejected in
+                // `u` mode by the property lookup itself.
+                let (set, _) = self.unicode_class_escape()?;
+                return Ok(ClassAtom::Property(set.ranges));
+            }
             if let Some(s) = self.shorthand_peek() {
                 self.eat();
                 return Ok(ClassAtom::Shorthand(s));
@@ -419,6 +446,15 @@ impl Parser {
             return Ok(ClassAtom::Char(ch));
         }
         Ok(ClassAtom::Char(cp))
+    }
+
+    /// Merges the canonical image of a property range list into a legacy
+    /// (`u`-mode) class, using the same endpoint-significant canonicalization
+    /// as finite class ranges.
+    fn apply_property(&mut self, class: &mut Class, ranges: &[(u32, u32)]) {
+        for &(first, last) in ranges {
+            self.push_range(class, first, last);
+        }
     }
 
     fn shorthand_peek(&self) -> Option<Shorthand> {
@@ -447,6 +483,505 @@ impl Parser {
         }
     }
 
+    // ===== `v` (unicodeSets) class set expressions =====
+    //
+    // Spec: ECMA-262 §22.2.1 (`ClassContents[+UnicodeSetsMode]`,
+    // `ClassSetExpression`, `ClassUnion`, `ClassIntersection`,
+    // `ClassSubtraction`, `ClassSetRange`, `ClassSetOperand`, `NestedClass`,
+    // `ClassStringDisjunction`, `ClassSetCharacter`) and §22.2.2
+    // (`CompileToCharSet`). Union, intersection, and subtraction are mutually
+    // exclusive at one level; operands of `&&`/`--` are single operands, never
+    // ranges or unions, so mixing forms such as `[a-b&&c]` or `[ab&&c]` is a
+    // syntax error.
+
+    /// Parses a `[...]` character class when the `v` flag is set. The opening
+    /// bracket has been consumed.
+    fn class_v(&mut self) -> Result<Node, RegexError> {
+        let negated = if self.peek() == Some(u32::from('^')) {
+            self.eat();
+            true
+        } else {
+            false
+        };
+        let (set, may_contain_strings) = if self.peek() == Some(u32::from(']')) {
+            // `ClassContents :: [empty]` — `[]` matches nothing, `[^]` everything.
+            (ClassSet::new(), false)
+        } else {
+            self.class_set_expression()?
+        };
+        if self.peek() != Some(u32::from(']')) {
+            return Err(self.err("unterminated character class"));
+        }
+        self.eat();
+        let set = if negated {
+            // ECMA-262 §22.2.1.1: a negated class whose contents may contain
+            // strings is an early error.
+            if may_contain_strings {
+                return Err(self.err("negated class may not contain strings"));
+            }
+            set.complement()
+        } else {
+            set
+        };
+        Ok(self.class_set_node(set))
+    }
+
+    /// Parses a `ClassSetExpression`, stopping before the closing `]` of the
+    /// enclosing class. Returns the compiled set and the syntactic
+    /// `MayContainStrings` fact (ECMA-262 §22.2.1.1).
+    fn class_set_expression(&mut self) -> Result<(ClassSet, bool), RegexError> {
+        let first = self.class_set_item()?;
+        if let Some(operator) = self.peek_set_operator() {
+            if first.is_range {
+                return Err(self.err("invalid set operation: a range is not an operand"));
+            }
+            return self.class_set_operation(first, operator);
+        }
+        let mut set = first.set;
+        let mut may = first.may_contain_strings;
+        loop {
+            if self.peek().is_none() || self.peek() == Some(u32::from(']')) {
+                break;
+            }
+            if self.peek_set_operator().is_some() {
+                return Err(
+                    self.err("invalid set operation: union operands cannot mix with && or --")
+                );
+            }
+            let item = self.class_set_item()?;
+            set = set.union(&item.set);
+            may = may || item.may_contain_strings;
+        }
+        Ok((set, may))
+    }
+
+    /// Parses a left-associative chain of intersections or subtractions. The
+    /// two operators may not mix at one level (ECMA-262 §22.2.1 grammar).
+    fn class_set_operation(
+        &mut self,
+        first: ClassSetItem,
+        operator: u32,
+    ) -> Result<(ClassSet, bool), RegexError> {
+        let mut set = first.set;
+        let mut may = first.may_contain_strings;
+        loop {
+            // `ClassIntersection :: ClassSetOperand && [lookahead != &] ClassSetOperand`.
+            self.eat();
+            self.eat();
+            if operator == u32::from('&') && self.peek() == Some(u32::from('&')) {
+                return Err(self.err("invalid set operation"));
+            }
+            let (operand, operand_may) = self.class_set_operand()?;
+            if operator == u32::from('&') {
+                set = set.intersection(&operand);
+                // `MayContainStrings` of an intersection is true only when both
+                // operands may contain strings.
+                may = may && operand_may;
+            } else {
+                set = set.subtraction(&operand);
+                // `MayContainStrings` of a subtraction is inherited from the left.
+            }
+            match self.peek_set_operator() {
+                Some(next) if next == operator => {}
+                Some(_) => {
+                    return Err(self.err("invalid set operation: cannot mix && and --"));
+                }
+                None => break,
+            }
+        }
+        if self.peek().is_some_and(|cp| cp != u32::from(']')) {
+            return Err(self.err("invalid set operation: expected an operator or ']'"));
+        }
+        Ok((set, may))
+    }
+
+    /// `&&` or `--` at the current position, without consuming anything.
+    fn peek_set_operator(&self) -> Option<u32> {
+        let cp = self.peek()?;
+        if cp != u32::from('&') && cp != u32::from('-') {
+            return None;
+        }
+        if self.units.get(self.i + 1).copied() == Some(cp) {
+            Some(cp)
+        } else {
+            None
+        }
+    }
+
+    /// Parses one union item: either a `ClassSetRange` or a `ClassSetOperand`.
+    fn class_set_item(&mut self) -> Result<ClassSetItem, RegexError> {
+        if self.at_operand_start() {
+            let (set, may) = self.class_set_operand()?;
+            return Ok(ClassSetItem {
+                set,
+                may_contain_strings: may,
+                is_range: false,
+            });
+        }
+        let first = self.class_set_character()?;
+        if self.peek() == Some(u32::from('-')) {
+            let after = self.units.get(self.i + 1).copied();
+            let after2 = self.units.get(self.i + 2).copied();
+            if after == Some(u32::from('-')) {
+                // `--` starts a subtraction; the character is a lone operand.
+                return Ok(ClassSetItem {
+                    set: ClassSet::singleton(first, self.flags),
+                    may_contain_strings: false,
+                    is_range: false,
+                });
+            }
+            if after.is_none() || after == Some(u32::from(']')) {
+                return Err(self.err("invalid character in character class"));
+            }
+            self.eat();
+            if after == Some(u32::from('\\'))
+                && after2.is_some_and(|cp| {
+                    matches!(
+                        char::from_u32(cp),
+                        Some('d' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P' | 'q')
+                    )
+                })
+            {
+                return Err(
+                    self.err("invalid character in character class range: expected a character")
+                );
+            }
+            let last = self.class_set_character()?;
+            if last < first {
+                // ECMA-262 §22.2.1.1: `ClassSetRange` endpoints out of order.
+                return Err(self.err("range out of order in character class"));
+            }
+            return Ok(ClassSetItem {
+                set: ClassSet::range(first, last, self.flags),
+                may_contain_strings: false,
+                is_range: true,
+            });
+        }
+        Ok(ClassSetItem {
+            set: ClassSet::singleton(first, self.flags),
+            may_contain_strings: false,
+            is_range: false,
+        })
+    }
+
+    /// True when the current position starts a non-character operand: a nested
+    /// class, a string disjunction, or a character class escape.
+    fn at_operand_start(&self) -> bool {
+        match self.peek() {
+            Some(cp) if cp == u32::from('[') => true,
+            Some(cp) if cp == u32::from('\\') => {
+                matches!(
+                    self.units.get(self.i + 1).copied().and_then(char::from_u32),
+                    Some('d' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P')
+                ) || (self.units.get(self.i + 1).copied() == Some(u32::from('q'))
+                    && self.units.get(self.i + 2).copied() == Some(u32::from('{')))
+            }
+            _ => false,
+        }
+    }
+
+    /// Parses one `ClassSetOperand` (never a range).
+    fn class_set_operand(&mut self) -> Result<(ClassSet, bool), RegexError> {
+        match self.peek() {
+            Some(cp) if cp == u32::from('[') => self.nested_class_v(),
+            Some(cp) if cp == u32::from('\\') => {
+                let next = self.units.get(self.i + 1).copied();
+                if next == Some(u32::from('q'))
+                    && self.units.get(self.i + 2).copied() == Some(u32::from('{'))
+                {
+                    return self.string_disjunction();
+                }
+                if next.is_some_and(|cp| {
+                    matches!(
+                        char::from_u32(cp),
+                        Some('d' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P')
+                    )
+                }) {
+                    self.eat();
+                    return self.unicode_class_escape();
+                }
+                let ch = self.class_set_character()?;
+                Ok((ClassSet::singleton(ch, self.flags), false))
+            }
+            _ => {
+                let ch = self.class_set_character()?;
+                Ok((ClassSet::singleton(ch, self.flags), false))
+            }
+        }
+    }
+
+    /// Parses a `NestedClass`: `[...]`, `[^...]`, with the same grammar as an
+    /// outer `v`-mode class. Spec: ECMA-262 §22.2.1 (`NestedClass`).
+    fn nested_class_v(&mut self) -> Result<(ClassSet, bool), RegexError> {
+        self.expect('[')?;
+        let negated = if self.peek() == Some(u32::from('^')) {
+            self.eat();
+            true
+        } else {
+            false
+        };
+        let (set, may) = if self.peek() == Some(u32::from(']')) {
+            (ClassSet::new(), false)
+        } else {
+            self.class_set_expression()?
+        };
+        if self.peek() != Some(u32::from(']')) {
+            return Err(self.err("unterminated nested character class"));
+        }
+        self.eat();
+        if negated {
+            // ECMA-262 §22.2.1.1: `NestedClass :: [^ ClassContents ]` is an
+            // early error when the contents may contain strings.
+            if may {
+                return Err(self.err("negated class may not contain strings"));
+            }
+            Ok((set.complement(), false))
+        } else {
+            Ok((set, may))
+        }
+    }
+
+    /// Parses `\q{...}` after the reverse solidus has been seen but not
+    /// consumed. Spec: ECMA-262 §22.2.1 (`ClassStringDisjunction`). Empty
+    /// alternatives are legal and contribute the empty string.
+    fn string_disjunction(&mut self) -> Result<(ClassSet, bool), RegexError> {
+        self.expect('\\')?;
+        self.expect('q')?;
+        self.expect('{')?;
+        let mut set = ClassSet::new();
+        let mut may = false;
+        let mut current: Vec<u32> = Vec::new();
+        let mut alternatives: Vec<Vec<u32>> = Vec::new();
+        loop {
+            let Some(cp) = self.peek() else {
+                return Err(self.err("unterminated string disjunction"));
+            };
+            if cp == u32::from('}') {
+                self.eat();
+                alternatives.push(std::mem::take(&mut current));
+                break;
+            }
+            if cp == u32::from('|') {
+                self.eat();
+                alternatives.push(std::mem::take(&mut current));
+                continue;
+            }
+            let ch = self.class_set_character()?;
+            current.push(ch);
+        }
+        for alternative in &alternatives {
+            // `MayContainStrings` of a ClassString is true unless it is exactly
+            // one character long.
+            if alternative.len() != 1 {
+                may = true;
+            }
+            set = set.union(&ClassSet::string(alternative, self.flags));
+        }
+        Ok((set, may))
+    }
+
+    /// Parses one `ClassSetCharacter`.
+    ///
+    /// Spec: ECMA-262 §22.2.1 — unescaped characters may not be
+    /// `ClassSetSyntaxCharacter`s `( ) [ ] { } / - \ |`, and no character may
+    /// start either half of a `ClassSetReservedDoublePunctuator`. Reverse
+    /// solidus introduces a `CharacterEscape[+UnicodeMode]`, an escaped
+    /// `ClassSetReservedPunctuator`, or `\b` (backspace).
+    fn class_set_character(&mut self) -> Result<u32, RegexError> {
+        let Some(cp) = self.peek() else {
+            return Err(self.err("unterminated character class"));
+        };
+        if cp == u32::from('\\') {
+            self.eat();
+            let Some(next) = self.peek() else {
+                return Err(self.err("trailing backslash in character class"));
+            };
+            if matches!(
+                char::from_u32(next),
+                Some(
+                    '&' | '-'
+                        | '!'
+                        | '#'
+                        | '%'
+                        | ','
+                        | ':'
+                        | ';'
+                        | '<'
+                        | '='
+                        | '>'
+                        | '@'
+                        | '`'
+                        | '~'
+                )
+            ) {
+                self.eat();
+                return Ok(next);
+            }
+            return self.escape_char();
+        }
+        if matches!(
+            char::from_u32(cp),
+            Some('(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '|')
+        ) {
+            return Err(self.err("invalid character in character class"));
+        }
+        let next = self.units.get(self.i + 1).copied();
+        if next == Some(cp)
+            && matches!(
+                char::from_u32(cp),
+                Some(
+                    '&' | '!'
+                        | '#'
+                        | '$'
+                        | '%'
+                        | '*'
+                        | '+'
+                        | ','
+                        | '.'
+                        | ':'
+                        | ';'
+                        | '<'
+                        | '='
+                        | '>'
+                        | '?'
+                        | '@'
+                        | '^'
+                        | '`'
+                        | '~'
+                )
+            )
+        {
+            return Err(self.err("invalid doubled punctuator in character class"));
+        }
+        self.eat();
+        Ok(cp)
+    }
+
+    /// `CompileToCharSet` of a `CharacterClassEscape` in Unicode mode. The
+    /// reverse solidus has been consumed; the escape letter is current.
+    /// Returns the set and its syntactic `MayContainStrings` fact.
+    ///
+    /// Spec: ECMA-262 §22.2.2 (`CharacterClassEscape`). `\w` is
+    /// `MaybeSimpleCaseFolding(WordCharacters)`: the non-ASCII extras of
+    /// `WordCharacters` all simple-case-fold into the ASCII word characters,
+    /// so the folded set is exactly the ASCII word characters in every flag
+    /// configuration. `\P` may not name a property of strings (§22.2.1.1).
+    fn unicode_class_escape(&mut self) -> Result<(ClassSet, bool), RegexError> {
+        let Some(cp) = self.eat() else {
+            return Err(self.err("trailing backslash"));
+        };
+        let ch = char::from_u32(cp);
+        let shorthand = match ch {
+            Some('d' | 'D') => Some((digit_prop(), matches!(ch, Some('D')))),
+            Some('s' | 'S') => Some((space_prop(), matches!(ch, Some('S')))),
+            Some('w' | 'W') => Some((word_prop(), matches!(ch, Some('W')))),
+            Some('p' | 'P') => None,
+            _ => return Err(self.err("invalid character class escape")),
+        };
+        if let Some((base, negated)) = shorthand {
+            let set = ClassSet::property(&base, self.flags);
+            let set = if negated { set.complement() } else { set };
+            return Ok((set, false));
+        }
+        self.expect('{')?;
+        let expression = self.property_expression()?;
+        self.expect('}')?;
+        let set = ClassSet::property(&expression, self.flags);
+        if cp == u32::from('P') {
+            if expression.is_string_property {
+                return Err(self.err("\\P may not name a property of strings"));
+            }
+            return Ok((set.complement(), false));
+        }
+        Ok((set, expression.is_string_property))
+    }
+
+    /// Parses a `UnicodePropertyValueExpression` body (between `\p{` and `}`).
+    ///
+    /// Spec: ECMA-262 §22.2.1 — names are ASCII letters and `_`; values may
+    /// also contain digits.
+    fn property_expression(&mut self) -> Result<crate::props::PropertySet, RegexError> {
+        let start = self.i;
+        while self.peek().is_some_and(|cp| {
+            char::from_u32(cp).is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        }) {
+            self.eat();
+        }
+        if self.i == start {
+            return Err(self.err("expected a unicode property name"));
+        }
+        let name: String = self.units[start..self.i]
+            .iter()
+            .filter_map(|cp| char::from_u32(*cp))
+            .collect();
+        if self.peek() == Some(u32::from('=')) {
+            self.eat();
+            let value_start = self.i;
+            while self.peek().is_some_and(|cp| {
+                char::from_u32(cp).is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            }) {
+                self.eat();
+            }
+            if self.i == value_start {
+                return Err(self.err("expected a unicode property value"));
+            }
+            let value: String = self.units[value_start..self.i]
+                .iter()
+                .filter_map(|cp| char::from_u32(*cp))
+                .collect();
+            return crate::props::name_value_property(&name, &value)
+                .map_err(|message| self.err_at(start, message));
+        }
+        crate::props::lone_property(&name, self.flags.unicode_sets)
+            .map_err(|message| self.err_at(start, message))
+    }
+
+    /// Lowers a compiled `ClassSet` into AST nodes.
+    ///
+    /// Spec: ECMA-262 §22.2.2.7 (`CompileAtom` for `CharacterClass`) and the
+    /// matching `AtomEscape :: CharacterClassEscape` step: sequences of two or
+    /// more code points are matched longest-first, each as a sequence of
+    /// per-character matchers; then one matcher for all single characters;
+    /// then the empty matcher when the set contains the empty sequence. The
+    /// prioritized alternation built here is exactly that construction, so
+    /// both engines (NFA and backtracker) inherit the specified ordering,
+    /// capture, and backtracking behavior without engine-level changes.
+    fn class_set_node(&mut self, set: ClassSet) -> Node {
+        let has_strings = !set.strings.is_empty();
+        if !has_strings {
+            let mut class = Class::empty(false);
+            class.ranges = set.ranges;
+            return self.node(Kind::Class(class));
+        }
+        let mut multi: Vec<&Vec<u32>> = set.strings.iter().filter(|s| s.len() > 1).collect();
+        multi.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        let has_empty = set.strings.iter().any(|s| s.is_empty());
+        let mut branches: Vec<Node> = Vec::new();
+        for sequence in multi {
+            let chars: Vec<Node> = sequence
+                .iter()
+                .map(|&cp| self.node(Kind::Char(cp)))
+                .collect();
+            branches.push(concat(self, chars));
+        }
+        if !set.ranges.is_empty() {
+            let mut class = Class::empty(false);
+            class.ranges = set.ranges;
+            branches.push(self.node(Kind::Class(class)));
+        }
+        if has_empty {
+            branches.push(self.node(Kind::Empty));
+        }
+        match branches.len() {
+            0 => {
+                let class = Class::empty(false);
+                self.node(Kind::Class(class))
+            }
+            1 => branches.pop().unwrap_or_else(|| self.node(Kind::Empty)),
+            _ => self.node(Kind::Alt(branches)),
+        }
+    }
+
     fn escape(&mut self, in_class: bool) -> Result<Node, RegexError> {
         let _ = in_class;
         if let Some(s) = self.shorthand_peek() {
@@ -461,6 +996,16 @@ impl Parser {
                 Shorthand::Space | Shorthand::NonSpace => class.space = true,
             }
             return Ok(self.node(Kind::Class(class)));
+        }
+        if self.flags.unicode_mode()
+            && matches!(self.peek().and_then(char::from_u32), Some('p' | 'P'))
+            && self.units.get(self.i + 1).copied() == Some(u32::from('{'))
+        {
+            // `AtomEscape :: CharacterClassEscape` in Unicode mode. In `v` mode a
+            // property of strings lowers to the specified longest-first
+            // alternation of sequence matchers (ECMA-262 §22.2.2.7).
+            let (set, _) = self.unicode_class_escape()?;
+            return Ok(self.class_set_node(set));
         }
         if self.peek().is_some_and(crate::text::is_ascii_digit_cp) {
             return self.backref_or_octal();
@@ -520,7 +1065,7 @@ impl Parser {
             {
                 group = u16::try_from(acc).unwrap_or(0);
                 used = idx + 1;
-            } else if self.flags.unicode {
+            } else if self.flags.unicode_mode() {
                 break;
             }
         }
@@ -529,7 +1074,7 @@ impl Parser {
             self.has_backref = true;
             return Ok(self.node(Kind::BackRef(group)));
         }
-        if self.flags.unicode {
+        if self.flags.unicode_mode() {
             self.i = start;
             return Err(self.err("backreference to a missing group"));
         }
@@ -557,23 +1102,40 @@ impl Parser {
         Ok(self.node(Kind::Char(octal)))
     }
 
+    /// Parses a `CharacterEscape` after the reverse solidus.
+    ///
+    /// Spec: ECMA-262 §22.2.1. In Unicode mode (`u` or `v`) the strict
+    /// productions apply: `\\c` requires an ASCII letter, `\\0` may not be
+    /// followed by a decimal digit, an identity escape is only a syntax
+    /// character or `/`, and `\\u` is the `+UnicodeMode`
+    /// `RegExpUnicodeEscapeSequence` — a lead surrogate followed by
+    /// `\\u` + trail surrogate forms one code point. `\\b` is the backspace
+    /// character inside classes (it is an assertion outside them, handled
+    /// before this point).
     fn escape_char(&mut self) -> Result<u32, RegexError> {
         let Some(cp) = self.eat() else {
             return Err(self.err("trailing backslash"));
         };
         let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+        let unicode = self.flags.unicode_mode();
         let mapped = match ch {
             'f' => Some(0x0c),
             'n' => Some(0x0a),
             'r' => Some(0x0d),
             't' => Some(0x09),
             'v' => Some(0x0b),
-            '0' => Some(0),
+            'b' => Some(0x08),
+            '0' => {
+                if unicode && self.peek().is_some_and(crate::text::is_ascii_digit_cp) {
+                    return Err(self.err("invalid decimal escape after \\0"));
+                }
+                Some(0)
+            }
             'x' => return self.hex_digits(2),
             'u' => {
                 if self.peek() == Some(u32::from('{')) {
-                    if !self.flags.unicode {
-                        return Err(self.err("\\u{...} requires the unicode flag"));
+                    if !unicode {
+                        return Err(self.err("\\u{...} requires a unicode flag"));
                     }
                     self.eat();
                     let cp = self.hex_run(1, 6)?;
@@ -583,12 +1145,16 @@ impl Parser {
                     }
                     return Ok(cp);
                 }
-                return self.hex_digits(4);
+                return self.unicode_escape_sequence(unicode);
             }
             'c' => {
-                let Some(ctrl) = self.eat() else {
+                let Some(ctrl) = self.peek() else {
                     return Err(self.err("bad control escape"));
                 };
+                if unicode && !char::from_u32(ctrl).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    return Err(self.err("invalid unicode escape: \\c requires a letter"));
+                }
+                self.eat();
                 return Ok(ctrl & 0x1f);
             }
             _ => None,
@@ -596,7 +1162,57 @@ impl Parser {
         if let Some(v) = mapped {
             return Ok(v);
         }
+        if unicode {
+            // `IdentityEscape[+UnicodeMode] :: SyntaxCharacter | /`.
+            let valid = matches!(
+                char::from_u32(cp),
+                Some(
+                    '^' | '$'
+                        | '\\'
+                        | '.'
+                        | '*'
+                        | '+'
+                        | '?'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '|'
+                        | '/'
+                )
+            );
+            if !valid {
+                return Err(self.err("invalid escape"));
+            }
+        }
         Ok(cp)
+    }
+
+    /// Parses the `u` escape body of a `RegExpUnicodeEscapeSequence` (the `u`
+    /// has been consumed). In Unicode mode a lead surrogate pairs with an
+    /// immediately following `\\u` trail surrogate into one code point
+    /// (ECMA-262 §22.2.1).
+    fn unicode_escape_sequence(&mut self, unicode: bool) -> Result<u32, RegexError> {
+        let first = self.hex_digits(4)?;
+        if !unicode || !(0xD800..=0xDBFF).contains(&first) {
+            return Ok(first);
+        }
+        if self.peek() == Some(u32::from('\\'))
+            && self.units.get(self.i + 1).copied() == Some(u32::from('u'))
+        {
+            let saved = self.i;
+            self.eat();
+            self.eat();
+            if let Ok(trail) = self.hex_digits(4) {
+                if (0xDC00..=0xDFFF).contains(&trail) {
+                    return Ok(0x1_0000 + ((first - 0xD800) << 10) + (trail - 0xDC00));
+                }
+            }
+            self.i = saved;
+        }
+        Ok(first)
     }
 
     fn hex_digits(&mut self, n: usize) -> Result<u32, RegexError> {
@@ -725,6 +1341,66 @@ impl Parser {
 enum ClassAtom {
     Char(u32),
     Shorthand(Shorthand),
+    /// Ranges contributed by a Unicode property escape in Unicode mode.
+    Property(Vec<(u32, u32)>),
+}
+
+/// One parsed union item of a `v`-mode class set expression.
+struct ClassSetItem {
+    set: ClassSet,
+    may_contain_strings: bool,
+    is_range: bool,
+}
+
+/// The ASCII digits, as in `CharacterClassEscape :: d` (ECMA-262 §22.2.2).
+fn digit_set() -> Vec<(u32, u32)> {
+    vec![(0x30, 0x39)]
+}
+
+/// White space and line terminators, as in `CharacterClassEscape :: s`.
+fn space_set() -> Vec<(u32, u32)> {
+    vec![
+        (0x09, 0x0D),
+        (0x20, 0x20),
+        (0xA0, 0xA0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200A),
+        (0x2028, 0x2029),
+        (0x202F, 0x202F),
+        (0x205F, 0x205F),
+        (0x3000, 0x3000),
+        (0xFEFF, 0xFEFF),
+    ]
+}
+
+/// The ASCII word characters, as in `WordCharacters` before the case-folding
+/// closure (ECMA-262 §22.2.2.9.3).
+fn word_set() -> Vec<(u32, u32)> {
+    vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)]
+}
+
+fn digit_prop() -> crate::props::PropertySet {
+    crate::props::PropertySet {
+        ranges: digit_set(),
+        strings: Vec::new(),
+        is_string_property: false,
+    }
+}
+
+fn space_prop() -> crate::props::PropertySet {
+    crate::props::PropertySet {
+        ranges: space_set(),
+        strings: Vec::new(),
+        is_string_property: false,
+    }
+}
+
+fn word_prop() -> crate::props::PropertySet {
+    crate::props::PropertySet {
+        ranges: word_set(),
+        strings: Vec::new(),
+        is_string_property: false,
+    }
 }
 
 #[derive(Clone, Copy)]

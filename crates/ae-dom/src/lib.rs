@@ -31,7 +31,7 @@ mod types;
 pub use document::Document;
 pub use editing::{BoundaryPoint, CollapseTo, LiveRangeId, Range, Selection};
 pub use error::DomError;
-pub use forms::{FormEntry, SelectPhase, SelectPopup};
+pub use forms::{FormEntry, SelectPhase, SelectPopup, ValidationReport, ValidityState};
 pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};
 pub use types::{
     CustomElementDefinition, CustomElementState, DispatchOutcome, DispatchRecord, EventInit,

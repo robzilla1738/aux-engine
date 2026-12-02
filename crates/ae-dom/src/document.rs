@@ -417,7 +417,8 @@ impl Document {
         }
         self.write_attribute(index, &stored, value)?;
         self.queue_attribute(element, &stored, old.clone());
-        self.note_attribute(element, &stored, old, Some(value.to_owned()));
+        self.note_attribute(element, &stored, old.clone(), Some(value.to_owned()));
+        self.forms_attribute_changed(element, &stored, old.as_deref(), Some(value))?;
         Ok(())
     }
 
@@ -434,7 +435,8 @@ impl Document {
             return Ok(());
         };
         self.queue_attribute(element, &stored, Some(old.clone()));
-        self.note_attribute(element, &stored, Some(old), None);
+        self.note_attribute(element, &stored, Some(old.clone()), None);
+        self.forms_attribute_changed(element, &stored, Some(&old), None)?;
         Ok(())
     }
 
@@ -857,6 +859,7 @@ impl Document {
             }
             self.link(parent, inserted, child)?;
             self.on_inserted(inserted)?;
+            self.forms_inserted(inserted)?;
         }
         if !suppress {
             self.queue_child_list(parent, &nodes, &[], previous, child);
@@ -874,6 +877,7 @@ impl Document {
         self.live_range_pre_remove(node)?;
         self.unlink(node)?;
         self.on_removed(node, parent_connected)?;
+        self.forms_removed(node, parent)?;
         if !suppress {
             self.queue_child_list(parent, &[], &[node], previous, next);
         }

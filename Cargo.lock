@@ -60,6 +60,8 @@ dependencies = [
  "ae-base",
  "ae-gc",
  "ae-html",
+ "ae-regex",
+ "ae-url",
  "ae-webidl",
 ]
 

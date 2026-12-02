@@ -1,9 +1,12 @@
-//! HTML form control state and the form data set.
+//! HTML form control state, ownership, reset behavior, and constraint validation.
+//!
+//! This module keeps the IDL value/checkedness state separate from content
+//! attributes and stores the HTML form owner rather than recomputing it.
+//! Spec: WHATWG HTML §4.10.18–§4.10.23.
 //!
 //! Spec: WHATWG HTML "construct the entry list". Controls are `input`,
-//! `textarea`, `button`, and `select`. The first read copies content attributes
-//! into IDL state; later writes stay on that state. Shadow-tree association,
-//! constraint validation, and datalist are absent. An image submitter is
+//! `textarea`, `button`, and `select`. Shadow-tree association and datalist
+//! integration are outside this module's DOM-tree representation. An image submitter is
 //! [`crate::DomError::NotSupported`] rather than a fabricated coordinate pair.
 //! A customizable select uses this popup state machine. Its `appearance` comes
 //! from style, which this lane does not own.
@@ -12,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 use ae_base::NodeSlot;
 use ae_html::Namespace;
+use ae_html::forms::InputType;
 
 use crate::DomError;
 use crate::document::{Document, NodeKind};
@@ -55,18 +59,54 @@ struct SelectState {
     customizable: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ControlFlags(u8);
+
+impl ControlFlags {
+    const CHECKED: Self = Self(1 << 0);
+    const DISABLED: Self = Self(1 << 1);
+    const DIRTY_VALUE: Self = Self(1 << 2);
+    const USER_EDITED: Self = Self(1 << 3);
+    const USER_VALIDITY: Self = Self(1 << 4);
+
+    fn new(checked: bool, disabled: bool) -> Self {
+        let mut flags = Self::default();
+        flags.set(Self::CHECKED, checked);
+        flags.set(Self::DISABLED, disabled);
+        flags
+    }
+
+    const fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 != 0
+    }
+
+    fn set(&mut self, flag: Self, value: bool) {
+        if value {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Control {
     value: String,
-    checked: bool,
-    disabled: bool,
+    flags: ControlFlags,
     select: Option<SelectState>,
+    custom_validity: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct FormAssociation {
+    pub(crate) owner: Option<NodeSlot>,
 }
 
 /// IDL state for form controls, keyed by live [`NodeSlot`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Controls {
     entries: HashMap<NodeSlot, Control>,
+    pub(crate) associations: HashMap<NodeSlot, FormAssociation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +139,11 @@ enum HighlightDir {
     Next,
     Previous,
 }
+
+mod ownership;
+mod validation;
+
+pub use validation::{ValidationReport, ValidityState};
 
 impl Document {
     /// Sets the IDL value. A file input accepts only `""`.
@@ -176,7 +221,7 @@ impl Document {
             .entries
             .get_mut(&node)
             .ok_or(DomError::InvalidNode)?;
-        entry.disabled = disabled;
+        entry.flags.set(ControlFlags::DISABLED, disabled);
         Ok(())
     }
 
@@ -189,7 +234,7 @@ impl Document {
         self.controls
             .entries
             .get(&node)
-            .map(|entry| entry.disabled)
+            .map(|entry| entry.flags.contains(ControlFlags::DISABLED))
             .ok_or(DomError::InvalidNode)
     }
 
@@ -362,28 +407,31 @@ impl Document {
         match self.control_kind(node)? {
             ControlKind::Select => Ok(Control {
                 value: String::new(),
-                checked: false,
-                disabled,
+                flags: ControlFlags::new(false, disabled),
                 select: Some(SelectState::default()),
+                custom_validity: String::new(),
             }),
             ControlKind::TextArea => Ok(Control {
                 value: newline_normalize(&self.descendant_text(node)?),
-                checked: false,
-                disabled,
+                flags: ControlFlags::new(false, disabled),
                 select: None,
+                custom_validity: String::new(),
             }),
             ControlKind::Button(_) => Ok(Control {
                 value: self.attribute(node, "value")?.unwrap_or("").to_owned(),
-                checked: false,
-                disabled,
+                flags: ControlFlags::new(false, disabled),
                 select: None,
+                custom_validity: String::new(),
             }),
             ControlKind::Input(kind) => Ok(Control {
                 value: self.input_snapshot_value(node, kind)?,
-                checked: matches!(kind, InputKind::Checkable { .. })
-                    && self.attribute(node, "checked")?.is_some(),
-                disabled,
+                flags: ControlFlags::new(
+                    matches!(kind, InputKind::Checkable { .. })
+                        && self.attribute(node, "checked")?.is_some(),
+                    disabled,
+                ),
                 select: None,
+                custom_validity: String::new(),
             }),
         }
     }
@@ -435,7 +483,7 @@ impl Document {
     }
 
     fn is_radio(
-        &self,
+        &mut self,
         node: NodeSlot,
         name: &str,
         owner: Option<NodeSlot>,
@@ -653,52 +701,12 @@ impl Document {
         Ok(trim_ascii_ws(&self.descendant_text(option)?).to_owned())
     }
 
-    fn form_owner(&self, control: NodeSlot) -> Result<Option<NodeSlot>, DomError> {
-        if let Some(id) = self.attribute(control, "form")? {
-            let Some(candidate) = self.element_by_id(id)? else {
-                return Ok(None);
-            };
-            if self.is_html(candidate, "form")? {
-                return Ok(Some(candidate));
-            }
-            return Ok(None);
-        }
-        let mut current = self.parent(control)?;
-        let limit = self.columns.kind.len().saturating_add(1);
-        for _ in 0..limit {
-            let Some(node) = current else {
-                return Ok(None);
-            };
-            if self.is_html(node, "form")? {
-                return Ok(Some(node));
-            }
-            current = self.parent(node)?;
-        }
-        Err(DomError::InvalidNode)
-    }
-
-    fn element_by_id(&self, id: &str) -> Result<Option<NodeSlot>, DomError> {
-        if id.is_empty() {
-            return Ok(None);
-        }
-        for node in preorder(self, self.root())? {
-            let index = self.must(node)?;
-            if self.columns.kind[index] != NodeKind::Element {
-                continue;
-            }
-            if self.attribute(node, "id")? == Some(id) {
-                return Ok(Some(node));
-            }
-        }
-        Ok(None)
-    }
-
     fn effectively_disabled(&self, control: NodeSlot) -> Result<bool, DomError> {
         if self
             .controls
             .entries
             .get(&control)
-            .is_some_and(|entry| entry.disabled)
+            .is_some_and(|entry| entry.flags.contains(ControlFlags::DISABLED))
         {
             return Ok(true);
         }
@@ -795,6 +803,10 @@ impl Document {
         })
     }
 
+    fn input_type(&self, node: NodeSlot) -> Result<InputType, DomError> {
+        Ok(InputType::from_attribute(self.attribute(node, "type")?))
+    }
+
     fn button_kind(&self, node: NodeSlot) -> Result<ButtonKind, DomError> {
         let kind = self
             .attribute(node, "type")?
@@ -829,11 +841,38 @@ impl Document {
     }
 
     fn stored_value(&self, node: NodeSlot) -> Result<String, DomError> {
-        self.controls
+        let entry = self
+            .controls
             .entries
             .get(&node)
-            .map(|entry| entry.value.clone())
-            .ok_or(DomError::InvalidNode)
+            .ok_or(DomError::InvalidNode)?;
+        match self.control_kind(node)? {
+            ControlKind::TextArea if !entry.flags.contains(ControlFlags::DIRTY_VALUE) => {
+                Ok(newline_normalize(&self.descendant_text(node)?))
+            }
+            ControlKind::Button(_) => Ok(self.attribute(node, "value")?.unwrap_or("").to_owned()),
+            ControlKind::Input(kind) => {
+                let input_type = self.input_type(node)?;
+                match input_type.value_mode() {
+                    ae_html::forms::InputValueMode::Default
+                    | ae_html::forms::InputValueMode::DefaultOn => {
+                        self.input_snapshot_value(node, kind)
+                    }
+                    ae_html::forms::InputValueMode::Filename
+                        if !entry.flags.contains(ControlFlags::DIRTY_VALUE) =>
+                    {
+                        Ok(String::new())
+                    }
+                    ae_html::forms::InputValueMode::Value
+                        if !entry.flags.contains(ControlFlags::DIRTY_VALUE) =>
+                    {
+                        self.input_snapshot_value(node, kind)
+                    }
+                    _ => Ok(entry.value.clone()),
+                }
+            }
+            _ => Ok(entry.value.clone()),
+        }
     }
 
     fn set_stored_value(&mut self, node: NodeSlot, value: String) -> Result<(), DomError> {
@@ -843,6 +882,7 @@ impl Document {
             .get_mut(&node)
             .ok_or(DomError::InvalidNode)?;
         entry.value = value;
+        entry.flags.set(ControlFlags::DIRTY_VALUE, true);
         Ok(())
     }
 
@@ -850,7 +890,7 @@ impl Document {
         self.controls
             .entries
             .get(&node)
-            .map(|entry| entry.checked)
+            .map(|entry| entry.flags.contains(ControlFlags::CHECKED))
             .ok_or(DomError::InvalidNode)
     }
 
@@ -860,7 +900,7 @@ impl Document {
             .entries
             .get_mut(&node)
             .ok_or(DomError::InvalidNode)?;
-        entry.checked = checked;
+        entry.flags.set(ControlFlags::CHECKED, checked);
         Ok(())
     }
 
@@ -1029,7 +1069,7 @@ mod tests {
 
         assert_eq!(document.control_value(text)?, "old");
         document.set_attribute(text, "value", "attr")?;
-        assert_eq!(document.control_value(text)?, "old");
+        assert_eq!(document.control_value(text)?, "attr");
         document.set_control_value(text, "new")?;
         assert_eq!(document.attribute(text, "value")?, Some("attr"));
         assert_eq!(document.control_value(area)?, "a\nb");
@@ -1213,6 +1253,130 @@ mod tests {
         document.set_control_value(select, "missing")?;
         assert_eq!(document.control_value(select)?, "");
         assert_eq!(document.submit_form(form, None)?, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn stored_owner_tracks_insertion_id_and_removal() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let outer = document.create_element("form")?;
+        let input = document.create_element("input")?;
+        let host = document.create_element("div")?;
+        document.set_attribute(input, "form", "late")?;
+        document.append_child(outer, input)?;
+        document.append_child(host, outer)?;
+        document.append_child(document.root(), host)?;
+        assert_eq!(document.form_owner(input)?, None);
+        let late = document.create_element("form")?;
+        document.set_attribute(late, "id", "late")?;
+        document.append_child(host, late)?;
+        assert_eq!(document.form_owner(input)?, Some(late));
+        document.set_attribute(late, "id", "other")?;
+        assert_eq!(document.form_owner(input)?, None);
+        document.remove_attribute(input, "form")?;
+        assert_eq!(document.form_owner(input)?, Some(outer));
+        document.remove_child(outer, input)?;
+        assert_eq!(document.form_owner(input)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn reset_restores_defaults_checkedness_and_select_selectedness() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let form = document.create_element("form")?;
+        let text = document.create_element("input")?;
+        document.set_attribute(text, "value", "initial")?;
+        let check = document.create_element("input")?;
+        document.set_attribute(check, "type", "checkbox")?;
+        document.set_attribute(check, "checked", "")?;
+        let select = document.create_element("select")?;
+        let first = option(&mut document, "a", false)?;
+        document.set_attribute(first, "selected", "")?;
+        let second = option(&mut document, "b", false)?;
+        document.append_child(select, first)?;
+        document.append_child(select, second)?;
+        document.append_child(form, text)?;
+        document.append_child(form, check)?;
+        document.append_child(form, select)?;
+        document.append_child(document.root(), form)?;
+        document.set_control_value(text, "changed")?;
+        document.set_checked(check, false)?;
+        document.set_control_value(select, "b")?;
+        document.reset_form(form)?;
+        assert_eq!(document.control_value(text)?, "initial");
+        assert!(document.is_checked(check)?);
+        assert_eq!(document.control_value(select)?, "a");
+        Ok(())
+    }
+
+    #[test]
+    fn validation_covers_required_types_ranges_pattern_custom_and_events() -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let form = document.create_element("form")?;
+        let required = document.create_element("input")?;
+        document.set_attribute(required, "required", "")?;
+        let url = document.create_element("input")?;
+        document.set_attribute(url, "type", "url")?;
+        let number = document.create_element("input")?;
+        document.set_attribute(number, "type", "number")?;
+        document.set_attribute(number, "min", "2")?;
+        document.set_attribute(number, "max", "8")?;
+        document.set_attribute(number, "step", "2")?;
+        let pattern = document.create_element("input")?;
+        document.set_attribute(pattern, "pattern", "[0-9]+")?;
+        for node in [required, url, number, pattern] {
+            document.append_child(form, node)?;
+        }
+        document.append_child(document.root(), form)?;
+        assert!(!document.check_validity(form)?);
+        assert!(document.validity(required)?.value_missing());
+        document.set_control_value(required, "ok")?;
+        document.set_control_value(url, "not a url")?;
+        document.set_control_value(number, "5")?;
+        document.set_control_value(pattern, "abc")?;
+        assert!(document.validity(url)?.type_mismatch());
+        let number_flags = document.validity(number)?;
+        assert!(number_flags.step_mismatch());
+        assert!(document.validity(pattern)?.pattern_mismatch());
+        document.set_control_value(number, "9")?;
+        assert!(document.validity(number)?.range_overflow());
+        document.set_custom_validity(pattern, "custom wrong")?;
+        assert!(document.validity(pattern)?.custom_error());
+        assert_eq!(document.validation_message(pattern)?, "custom wrong");
+        let report = document.report_validity(form)?;
+        assert!(!report.valid);
+        assert!(report.report_to_user);
+        assert_ne!(report.unhandled.len(), 0);
+        document.set_control_value(url, "https://example.com/")?;
+        document.set_control_value(number, "4")?;
+        document.set_control_value(pattern, "123")?;
+        document.set_custom_validity(pattern, "")?;
+        assert!(document.check_validity(form)?);
+        Ok(())
+    }
+
+    #[test]
+    fn length_constraints_apply_only_to_dirty_user_edits_and_candidates_are_barred()
+    -> Result<(), DomError> {
+        let mut document = Document::new()?;
+        let form = document.create_element("form")?;
+        let input = document.create_element("input")?;
+        document.set_attribute(input, "minlength", "3")?;
+        document.set_attribute(input, "maxlength", "4")?;
+        let hidden = document.create_element("input")?;
+        document.set_attribute(hidden, "type", "hidden")?;
+        document.append_child(form, input)?;
+        document.append_child(form, hidden)?;
+        document.append_child(document.root(), form)?;
+        document.set_control_value(input, "x")?;
+        assert!(!document.validity(input)?.too_short());
+        document.set_control_value_from_user(input, "x")?;
+        assert!(document.validity(input)?.too_short());
+        document.set_control_value_from_user(input, "xxxxx")?;
+        assert!(document.validity(input)?.too_long());
+        assert!(!document.will_validate(hidden)?);
+        document.set_attribute(input, "readonly", "")?;
+        assert!(!document.will_validate(input)?);
         Ok(())
     }
 }

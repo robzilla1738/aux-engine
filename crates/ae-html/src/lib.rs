@@ -8,6 +8,7 @@
 pub mod dom;
 pub mod entities;
 pub mod fast_path;
+pub mod forms;
 pub mod preload;
 pub mod serializer;
 pub mod tokenizer;

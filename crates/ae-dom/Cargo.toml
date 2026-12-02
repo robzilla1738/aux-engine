@@ -10,6 +10,8 @@ publish.workspace = true
 ae-base = { workspace = true }
 ae-gc = { workspace = true }
 ae-html = { workspace = true }
+ae-regex = { workspace = true }
+ae-url = { workspace = true }
 ae-webidl = { workspace = true }
 
 [lints]

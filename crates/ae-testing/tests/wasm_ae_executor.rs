@@ -341,3 +341,26 @@ fn shared_tables_preserve_cross_instance_function_identity() -> Result<(), Strin
     );
     Ok(())
 }
+
+#[test]
+fn spectest_memory_is_shared_across_importing_modules() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (memory (import "spectest" "memory") 1 2)
+          (data (i32.const 8) "shared")
+        )
+        (module
+          (memory (import "spectest" "memory") 1 2)
+          (func (export "load") (result i32) (i32.load8_u (i32.const 8)))
+          (func (export "size") (result i32) (memory.size))
+        )
+        (assert_return (invoke "load") (i32.const 115))
+        (assert_return (invoke "size") (i32.const 1))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

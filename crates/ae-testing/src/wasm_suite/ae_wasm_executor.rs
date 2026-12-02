@@ -23,8 +23,8 @@ use super::{
     WasmConst, WasmExecutionError, WasmExecutionErrorKind, WasmExecutor, WasmValue, WastModule,
 };
 use ae_wasm::{
-    AbstractHeap, Error as EngineError, HeapType, ImportValue, Instance, Module, Store, Trap,
-    ValType, Value,
+    AbstractHeap, Error as EngineError, HeapType, ImportValue, Instance, Module, SharedMemory,
+    SharedTable, Store, Trap, ValType, Value,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -43,6 +43,8 @@ struct StoredModule {
 #[derive(Default)]
 struct ExecutorState {
     store: Store,
+    spectest_memory: Option<SharedMemory>,
+    spectest_table: Option<SharedTable>,
     instances: Vec<Rc<RefCell<InstanceEntry>>>,
     named_instances: BTreeMap<String, usize>,
     module_definitions: BTreeMap<String, StoredModule>,
@@ -124,12 +126,16 @@ impl AeWasmExecutor {
         for import in descriptors {
             if import.module == "spectest" {
                 spectest_import_compatible(module, &import)?;
-                imports.push(spectest_import(&import.name, import.kind).ok_or_else(|| {
-                    WasmExecutionError {
-                        kind: WasmExecutionErrorKind::Unlinkable,
-                        message: "incompatible import type".to_string(),
-                    }
-                })?);
+                let value = {
+                    let mut state = self.state.borrow_mut();
+                    spectest_import(&mut state, &import.name, import.kind).ok_or_else(|| {
+                        WasmExecutionError {
+                            kind: WasmExecutionErrorKind::Unlinkable,
+                            message: "incompatible import type".to_string(),
+                        }
+                    })?
+                };
+                imports.push(value?);
                 continue;
             }
             let instance_index = {
@@ -517,7 +523,11 @@ fn limits_match(required: (u32, Option<u32>), actual: (u32, Option<u32>)) -> boo
         }
 }
 
-fn spectest_import(name: &str, kind: ae_wasm::ImportKind) -> Option<ImportValue> {
+fn spectest_import(
+    state: &mut ExecutorState,
+    name: &str,
+    kind: ae_wasm::ImportKind,
+) -> Option<Result<ImportValue, WasmExecutionError>> {
     match (name, kind) {
         ("print", ae_wasm::ImportKind::Func)
         | ("print_i32", ae_wasm::ImportKind::Func)
@@ -526,24 +536,52 @@ fn spectest_import(name: &str, kind: ae_wasm::ImportKind) -> Option<ImportValue>
         | ("print_f64", ae_wasm::ImportKind::Func)
         | ("print_i32_f32", ae_wasm::ImportKind::Func)
         | ("print_f64_f64", ae_wasm::ImportKind::Func) => {
-            Some(ImportValue::Func(Box::new(|_args| Ok(Vec::new()))))
+            Some(Ok(ImportValue::Func(Box::new(|_args| Ok(Vec::new())))))
         }
-        ("global_i32", ae_wasm::ImportKind::Global) => Some(ImportValue::Global(Value::I32(666))),
-        ("global_i64", ae_wasm::ImportKind::Global) => Some(ImportValue::Global(Value::I64(666))),
+        ("global_i32", ae_wasm::ImportKind::Global) => {
+            Some(Ok(ImportValue::Global(Value::I32(666))))
+        }
+        ("global_i64", ae_wasm::ImportKind::Global) => {
+            Some(Ok(ImportValue::Global(Value::I64(666))))
+        }
         ("global_f32", ae_wasm::ImportKind::Global) => {
-            Some(ImportValue::Global(Value::F32(666.6f32.to_bits())))
+            Some(Ok(ImportValue::Global(Value::F32(666.6f32.to_bits()))))
         }
         ("global_f64", ae_wasm::ImportKind::Global) => {
-            Some(ImportValue::Global(Value::F64(666.6f64.to_bits())))
+            Some(Ok(ImportValue::Global(Value::F64(666.6f64.to_bits()))))
         }
-        ("memory", ae_wasm::ImportKind::Memory) => Some(ImportValue::Memory {
-            bytes: vec![0; 65_536],
-            maximum: Some(2),
-        }),
-        ("table", ae_wasm::ImportKind::Table) => Some(ImportValue::Table {
-            slots: vec![None; 10],
-            maximum: Some(20),
-        }),
+        ("memory", ae_wasm::ImportKind::Memory) => {
+            if state.spectest_memory.is_none() {
+                let created = state
+                    .store
+                    .clone()
+                    .new_memory(vec![0; 65_536], Some(2))
+                    .map_err(|err| engine_error(err, Phase::Instantiation));
+                match created {
+                    Ok(memory) => state.spectest_memory = Some(memory),
+                    Err(err) => return Some(Err(err)),
+                }
+            }
+            Some(Ok(ImportValue::SharedMemory(
+                state.spectest_memory.as_ref()?.clone(),
+            )))
+        }
+        ("table", ae_wasm::ImportKind::Table) => {
+            if state.spectest_table.is_none() {
+                let created = state
+                    .store
+                    .clone()
+                    .new_funcref_table(10, Some(20))
+                    .map_err(|err| engine_error(err, Phase::Instantiation));
+                match created {
+                    Ok(table) => state.spectest_table = Some(table),
+                    Err(err) => return Some(Err(err)),
+                }
+            }
+            Some(Ok(ImportValue::SharedTable(
+                state.spectest_table.as_ref()?.clone(),
+            )))
+        }
         _ => None,
     }
 }

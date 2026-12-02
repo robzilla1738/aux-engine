@@ -412,6 +412,51 @@ impl Store {
         }
     }
 
+    /// Create host-owned linear memory in this store.
+    ///
+    /// This is intended for host-defined modules whose memory must be shared
+    /// by several WebAssembly instances. `bytes.len()` must be page-aligned
+    /// and within `maximum`, when one is supplied.
+    ///
+    /// # Errors
+    /// The image is not page-aligned, exceeds its maximum, or uses an invalid
+    /// memory maximum.
+    pub fn new_memory(&self, bytes: Vec<u8>, maximum: Option<u32>) -> Result<SharedMemory, Error> {
+        if !bytes.len().is_multiple_of(65_536) {
+            return Err(Error::invalid("memory maximum"));
+        }
+        let pages = u32::try_from(bytes.len() / 65_536).map_err(|_| Error::resource("memory"))?;
+        if maximum.is_some_and(|max| pages > max || u64::from(max) > MAX_I32_PAGES) {
+            return Err(Error::invalid("memory maximum"));
+        }
+        Ok(SharedMemory::new(LinearMemory {
+            bytes,
+            minimum: pages,
+            pages,
+            maximum,
+        }))
+    }
+
+    /// Create an empty nullable funcref table owned by this store.
+    ///
+    /// # Errors
+    /// The length exceeds the maximum or cannot fit in memory.
+    pub fn new_funcref_table(&self, len: u32, maximum: Option<u32>) -> Result<SharedTable, Error> {
+        if maximum.is_some_and(|max| len > max) {
+            return Err(Error::invalid("table maximum"));
+        }
+        let slots = null_slots(ElemKind::Func, to_index(len)?)?;
+        Ok(SharedTable::new(
+            TableInstance {
+                slots,
+                minimum: len,
+                maximum,
+                nullable: true,
+            },
+            self.identity,
+        ))
+    }
+
     pub(crate) fn borrow(&self) -> std::cell::Ref<'_, StoreInner> {
         self.inner.borrow()
     }

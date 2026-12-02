@@ -5701,21 +5701,21 @@ fn exported_funcref_table_returns_its_slots() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&index_one),
         Err(Error::Invalid {
-            detail: "export index"
+            detail: "unknown table"
         })
     ));
     let no_table = module_bytes(&[exports(&[("t", 1, 0)])?]);
     assert!(matches!(
         Module::parse(&no_table),
         Err(Error::Invalid {
-            detail: "export index"
+            detail: "unknown table"
         })
     ));
     let tag = module_bytes(&[section(4, &[1, 0x70, 0x00, 1])?, exports(&[("t", 4, 0)])?]);
     assert!(matches!(
         Module::parse(&tag),
         Err(Error::Invalid {
-            detail: "export index"
+            detail: "unknown tag"
         })
     ));
     let duplicate = module_bytes(&[
@@ -6158,14 +6158,14 @@ fn exported_tag_returns_its_index() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&missing),
         Err(Error::Invalid {
-            detail: "export index"
+            detail: "unknown tag"
         })
     ));
     let none = module_bytes(&[exports(&[("a", 4, 0)])?]);
     assert!(matches!(
         Module::parse(&none),
         Err(Error::Invalid {
-            detail: "export index"
+            detail: "unknown tag"
         })
     ));
     let bad_kind = module_bytes(&[

@@ -2323,7 +2323,14 @@ fn parse_exports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
             ExportKind::Tag => module.tags.len(),
         };
         if to_index(index)? >= len {
-            return Err(Error::invalid("export index"));
+            let detail = match kind {
+                ExportKind::Func => "unknown function",
+                ExportKind::Table => "unknown table",
+                ExportKind::Memory => "unknown memory",
+                ExportKind::Global => "unknown global",
+                ExportKind::Tag => "unknown tag",
+            };
+            return Err(Error::invalid(detail));
         }
         if kind == ExportKind::Func {
             module.refs.insert(index);

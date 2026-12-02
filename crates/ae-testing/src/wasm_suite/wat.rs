@@ -276,7 +276,14 @@ enum Vt {
     F32,
     F64,
     V128,
-    Ref { nullable: bool, ht: Ht },
+    Ref {
+        nullable: bool,
+        ht: Ht,
+    },
+    /// Packed `i8`/`i16` field storage, valid only in struct and array
+    /// field positions rather than value-type positions.
+    I8,
+    I16,
 }
 
 impl Vt {
@@ -287,6 +294,8 @@ impl Vt {
             Self::F32 => out.push(0x7D),
             Self::F64 => out.push(0x7C),
             Self::V128 => out.push(0x7B),
+            Self::I8 => out.push(0x78),
+            Self::I16 => out.push(0x77),
             Self::Ref { nullable, ht } => {
                 match ht {
                     Ht::Abs(code) => {
@@ -430,6 +439,19 @@ fn parse_valtype_node(node: &Sexp, types: &BTreeMap<String, u32>) -> Result<Vt, 
         }
         _ => Err(WatError::malformed("unexpected token")),
     }
+}
+
+/// Field storage types extend value types with the packed `i8`/`i16`
+/// encodings, which are valid only in struct and array field positions.
+fn parse_storage_node(node: &Sexp, types: &BTreeMap<String, u32>) -> Result<Vt, WatError> {
+    if let Some(name) = node.as_atom() {
+        match name {
+            "i8" => return Ok(Vt::I8),
+            "i16" => return Ok(Vt::I16),
+            _ => {}
+        }
+    }
+    parse_valtype_node(node, types)
 }
 
 fn parse_valtype_list(
@@ -576,15 +598,25 @@ fn parse_composite(items: &[Sexp], types: &BTreeMap<String, u32>) -> Result<Comp
                 }
                 let mut at = 1;
                 let field_name = read_id(part, &mut at)?;
-                let mutable = if atom(part, at) == Some("mut") {
-                    at += 1;
-                    true
-                } else {
-                    false
-                };
                 let mut local_fields = Vec::new();
                 while at < part.len() {
-                    local_fields.push((mutable, parse_valtype_list(part, &mut at, types)?));
+                    let node = part
+                        .get(at)
+                        .ok_or(WatError::malformed("unexpected token"))?;
+                    let mutable_storage = node.as_list().filter(|inner| head(inner) == Some("mut"));
+                    if let Some(inner) = mutable_storage {
+                        if inner.len() != 2 {
+                            return Err(WatError::malformed("unexpected token"));
+                        }
+                        let storage = inner
+                            .get(1)
+                            .ok_or(WatError::malformed("unexpected token"))?;
+                        at += 1;
+                        local_fields.push((true, parse_storage_node(storage, types)?));
+                    } else {
+                        at += 1;
+                        local_fields.push((false, parse_storage_node(node, types)?));
+                    }
                 }
                 if local_fields.is_empty() {
                     return Err(WatError::malformed("unexpected token"));
@@ -872,6 +904,8 @@ fn valtype_node(vt: Vt) -> Sexp {
         Vt::F32 => Sexp::Atom("f32".to_string()),
         Vt::F64 => Sexp::Atom("f64".to_string()),
         Vt::V128 => Sexp::Atom("v128".to_string()),
+        Vt::I8 => return Sexp::Atom("i8".to_string()),
+        Vt::I16 => return Sexp::Atom("i16".to_string()),
         Vt::Ref { nullable, ht } => {
             let heap = match ht {
                 Ht::Type(index) => index.to_string(),
@@ -901,10 +935,30 @@ fn valtype_node(vt: Vt) -> Sexp {
     }
 }
 
+/// Field-name resolution map of one subtype: struct types merge their
+/// per-field entries, everything else contributes an empty map.
+fn struct_field_map(subtype: &SubType) -> BTreeMap<String, u32> {
+    match &subtype.composite {
+        Composite::Struct { field_names, .. } => {
+            let mut merged = BTreeMap::new();
+            for entry in field_names {
+                for (name, index) in entry {
+                    merged.insert(name.clone(), *index);
+                }
+            }
+            merged
+        }
+        _ => BTreeMap::new(),
+    }
+}
+
 struct Compiler {
     type_entries: Vec<TypeEntry>,
     explicit_type_count: u32,
     type_names: BTreeMap<String, u32>,
+    /// Field-name maps for explicit struct types in type-index order.
+    /// Function and array entries contribute empty maps so indices align.
+    struct_field_names: Vec<BTreeMap<String, u32>>,
     implicit_func_types: RefCell<Vec<(Vec<Vt>, Vec<Vt>)>>,
     funcs: Vec<Option<FuncDecl>>,
     func_imports: Vec<bool>,
@@ -938,6 +992,7 @@ impl Compiler {
     fn analyze(fields: &[Sexp]) -> Result<Self, WatError> {
         let (type_names, explicit_type_count) = scan_type_names(fields)?;
         let mut type_entries = Vec::new();
+        let mut struct_field_seeds: Vec<BTreeMap<String, u32>> = Vec::new();
         let mut seeds = Vec::new();
         let mut elems = Vec::new();
         let mut datas = Vec::new();
@@ -957,6 +1012,7 @@ impl Compiler {
                     let mut at = 1;
                     let _ = read_id(items, &mut at)?;
                     let subtype = parse_subtype(&items[at..], &type_names)?;
+                    struct_field_seeds.push(struct_field_map(&subtype));
                     type_entries.push(TypeEntry::One(subtype));
                 }
                 Some("rec") => {
@@ -975,6 +1031,9 @@ impl Compiler {
                     // An empty rec group is a no-op in the text format; the
                     // binary format forbids it outright.
                     if !group.is_empty() {
+                        for subtype in &group {
+                            struct_field_seeds.push(struct_field_map(subtype));
+                        }
                         type_entries.push(TypeEntry::Rec(group));
                     }
                 }
@@ -1185,6 +1244,7 @@ impl Compiler {
             type_entries,
             explicit_type_count,
             type_names,
+            struct_field_names: struct_field_seeds,
             implicit_func_types: RefCell::new(Vec::new()),
             funcs: Vec::new(),
             func_imports: Vec::new(),
@@ -3483,13 +3543,48 @@ impl InstrCompiler<'_, '_> {
                 uleb(self.out, 0x1C);
                 Ok(())
             }
+            name @ ("struct.new" | "struct.new_default" | "struct.get" | "struct.get_s"
+            | "struct.get_u" | "struct.set") => {
+                let sub = match name {
+                    "struct.new" => 0x00,
+                    "struct.new_default" => 0x01,
+                    "struct.get" => 0x02,
+                    "struct.get_s" => 0x03,
+                    "struct.get_u" => 0x04,
+                    _ => 0x05,
+                };
+                let Some(type_node) = args.first() else {
+                    return Err(WatError::malformed(
+                        "struct instruction expects a type index",
+                    ));
+                };
+                let type_index = Idx::parse(type_node)?.resolve(&self.module.type_names, "type")?;
+                self.out.push(0xFB);
+                uleb(self.out, sub);
+                uleb(self.out, type_index);
+                if !matches!(name, "struct.new" | "struct.new_default") {
+                    let Some(field_node) = args.get(1) else {
+                        return Err(WatError::malformed(
+                            "struct field instruction expects a field index",
+                        ));
+                    };
+                    let field_names = self
+                        .module
+                        .struct_field_names
+                        .get(usize::try_from(type_index).unwrap_or(usize::MAX))
+                        .cloned()
+                        .unwrap_or_default();
+                    let field_index = Idx::parse(field_node)?.resolve(&field_names, "field")?;
+                    uleb(self.out, field_index);
+                }
+                Ok(())
+            }
             "i31.get_s" | "i31.get_u" => {
                 self.out.push(0xFB);
                 uleb(self.out, if name == "i31.get_s" { 0x1D } else { 0x1E });
                 Ok(())
             }
-            _ if name.starts_with("struct.")
-                || name.starts_with("array.")
+            _ if name.starts_with("array.")
                 || name.starts_with("ref.cast")
                 || name.starts_with("ref.test")
                 || name.starts_with("br_on_cast") =>

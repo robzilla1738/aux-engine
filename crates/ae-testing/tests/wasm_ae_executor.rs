@@ -401,3 +401,55 @@ fn table_initializer_expressions_fill_tables_before_elements() -> Result<(), Str
     );
     Ok(())
 }
+
+#[test]
+fn struct_values_allocate_access_and_compare() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (type $point (struct (field $x (mut i32)) (field $y (mut i32)) (field i64) (field i8)))
+          (type $hidden (struct (field (mut i32))))
+          (func (export "make") (param i32 i32) (result (ref $point))
+            (struct.new $point (local.get 0) (local.get 1) (i64.const 7) (i32.const 255)))
+          (func (export "xy") (param i32 i32) (result i32)
+            (local (ref null $point))
+            (local.set 2 (struct.new $point (local.get 0) (local.get 1) (i64.const 7) (i32.const 255)))
+            (i32.add (struct.get $point $x (local.get 2)) (struct.get $point $y (local.get 2))))
+          (func (export "setx") (param i32 i32) (result i32)
+            (local (ref null $point))
+            (local.set 2 (struct.new $point (local.get 0) (local.get 1) (i64.const 7) (i32.const 255)))
+            (struct.set $point $x (local.get 2) (i32.const 99))
+            (struct.get $point $x (local.get 2)))
+          (func (export "packed") (result i32 i32)
+            (local (ref null $point))
+            (local.set 0 (struct.new $point (i32.const 0) (i32.const 0) (i64.const 0) (i32.const 0xff)))
+            (struct.get_s $point 3 (local.get 0))
+            (struct.get_u $point 3 (local.get 0)))
+          (func (export "deflt") (result i32)
+            (struct.get $hidden 0 (struct.new_default $hidden)))
+          (func (export "nullget") (result i32)
+            (struct.get $point 0 (ref.null $point)))
+          (func (export "selfeq") (result i32)
+            (local (ref null $point))
+            (local.set 0 (struct.new $point (i32.const 1) (i32.const 2) (i64.const 3) (i32.const 4)))
+            (ref.eq (local.get 0) (local.get 0)))
+          (func (export "disteq") (result i32)
+            (ref.eq
+              (struct.new $point (i32.const 1) (i32.const 2) (i64.const 3) (i32.const 4))
+              (struct.new $point (i32.const 1) (i32.const 2) (i64.const 3) (i32.const 4))))
+        )
+        (assert_return (invoke "make" (i32.const 3) (i32.const 4)) (ref.struct))
+        (assert_return (invoke "xy" (i32.const 3) (i32.const 4)) (i32.const 7))
+        (assert_return (invoke "setx" (i32.const 3) (i32.const 4)) (i32.const 99))
+        (assert_return (invoke "packed") (i32.const -1) (i32.const 255))
+        (assert_return (invoke "deflt") (i32.const 0))
+        (assert_trap (invoke "nullget") "null structure reference")
+        (assert_return (invoke "selfeq") (i32.const 1))
+        (assert_return (invoke "disteq") (i32.const 0))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

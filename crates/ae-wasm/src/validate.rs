@@ -47,9 +47,28 @@ use crate::op::{
     SimdConvert, SimdMemOp, SimdOp, SimdShape, SimdShift, SimdUnary, Un, Width,
 };
 use crate::types::{
-    AbstractHeap, Composite, DefType, FuncType, HeapType, RefType, ValType, check_valtype_heap,
-    executable_type, null_heap_class, val_subtype,
+    AbstractHeap, Composite, DefType, FieldType, FuncType, HeapType, Mutability, RefType,
+    StorageType, ValType, check_valtype_heap, executable_type, null_heap_class, val_subtype,
 };
+
+/// Operatand type of one struct or array field: packed `i8`/`i16` storage is
+/// exchanged as `i32` on the operand stack.
+fn unpacked_storage(storage: StorageType) -> ValType {
+    match storage {
+        StorageType::Val(ty) => ty,
+        StorageType::I8 | StorageType::I16 => ValType::I32,
+    }
+}
+
+/// Whether a field can be produced by `struct.new_default`: every numeric and
+/// nullable reference field defaults; non-null references do not.
+fn defaultable_storage(storage: StorageType) -> bool {
+    match storage {
+        StorageType::I8 | StorageType::I16 => true,
+        StorageType::Val(ValType::Ref(ty)) => ty.nullable,
+        StorageType::Val(_) => true,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Body {
@@ -2335,10 +2354,98 @@ impl Checker<'_> {
         Ok(false)
     }
 
-    /// GC-prefixed instructions. Only the `i31` reference instructions are
-    /// implemented; struct and array instructions remain unsupported.
+    /// Field types of the struct type at `index`, or invalid `"type mismatch"`.
+    fn struct_fields(&self, index: u32) -> Result<Vec<FieldType>, Error> {
+        let Some(ty) = self.types.get(to_index(index)?) else {
+            return Err(Error::invalid("type mismatch"));
+        };
+        match &ty.composite {
+            Composite::Struct(strukt) => Ok(strukt.fields.clone()),
+            _ => Err(Error::invalid("type mismatch")),
+        }
+    }
+
+    /// GC-prefixed instructions. Struct allocation and field access are
+    /// implemented; array instructions remain unsupported.
     fn gc_prefixed(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
+            0x00 => {
+                let type_index = reader.u32()?;
+                let fields = self.struct_fields(type_index)?;
+                let structref = ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(type_index),
+                });
+                for field in fields.iter().rev() {
+                    self.pop_expect(unpacked_storage(field.storage))?;
+                }
+                self.push_val(structref)?;
+                self.ops.push(Op::StructNew(type_index));
+            }
+            0x01 => {
+                let type_index = reader.u32()?;
+                let fields = self.struct_fields(type_index)?;
+                if fields
+                    .iter()
+                    .any(|field| !defaultable_storage(field.storage))
+                {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                self.push_val(ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.ops.push(Op::StructNewDefault(type_index));
+            }
+            sub @ (0x02..=0x04) => {
+                let type_index = reader.u32()?;
+                let field_index = reader.u32()?;
+                let fields = self.struct_fields(type_index)?;
+                let Some(field) = fields.get(to_index(field_index)?) else {
+                    return Err(Error::invalid("type mismatch"));
+                };
+                let packed = !matches!(field.storage, StorageType::Val(_));
+                if sub == 0x02 && packed {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                if sub != 0x02 && !packed {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.push_val(unpacked_storage(field.storage))?;
+                self.ops.push(Op::StructGet {
+                    type_index,
+                    field: field_index,
+                    sign: match sub {
+                        0x03 => Some(true),
+                        0x04 => Some(false),
+                        _ => None,
+                    },
+                });
+            }
+            0x05 => {
+                let type_index = reader.u32()?;
+                let field_index = reader.u32()?;
+                let fields = self.struct_fields(type_index)?;
+                let Some(field) = fields.get(to_index(field_index)?) else {
+                    return Err(Error::invalid("type mismatch"));
+                };
+                if !matches!(field.mutability, Mutability::Var) {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                self.pop_expect(unpacked_storage(field.storage))?;
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.ops.push(Op::StructSet {
+                    type_index,
+                    field: field_index,
+                });
+            }
             0x1C => {
                 self.pop_expect(ValType::I32)?;
                 self.push_val(ValType::Ref(RefType {

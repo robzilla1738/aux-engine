@@ -753,6 +753,7 @@ fn wasm_value(value: Value) -> WasmValue {
         }
         Value::ExternRef(None) => WasmValue::RefNull("extern".to_string()),
         Value::I31Ref(bits) => WasmValue::RefI31(bits),
+        Value::StructRef(index) => WasmValue::RefStruct(index),
         Value::NullRef(heap) => WasmValue::RefNull(
             match heap {
                 AbstractHeap::Any => "any",

@@ -330,6 +330,9 @@ pub enum WasmValue {
     RefHost(u32),
     /// Non-null unboxed `i31` reference payload.
     RefI31(u32),
+    /// Non-null struct reference. Struct identity is invisible to the core
+    /// test format, so the payload only distinguishes allocation order.
+    RefStruct(u32),
 }
 
 /// Classification of an executor-reported error.
@@ -733,6 +736,9 @@ pub fn result_matches(pattern: &WasmConst, value: &WasmValue) -> bool {
         (WasmConst::RefNonNull(_), WasmValue::RefFunc) => true,
         (WasmConst::RefNonNull(heap), WasmValue::RefI31(_)) => {
             heap == "ref.i31" || heap == "ref.eq"
+        }
+        (WasmConst::RefNonNull(heap), WasmValue::RefStruct(_)) => {
+            matches!(heap.as_str(), "ref.struct" | "ref.eq" | "ref.any")
         }
         (WasmConst::RefI31(expected), WasmValue::RefI31(actual)) => expected == actual,
         (WasmConst::Either(alternatives), actual) => alternatives

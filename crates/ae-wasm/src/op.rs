@@ -639,6 +639,22 @@ pub(crate) enum Op {
     /// `ref.eq`: equality of two nullable `eq` references. Nulls compare
     /// equal to each other; `i31` payloads compare bitwise.
     RefEq,
+    /// `struct.new`: pop each field value in order and allocate a struct.
+    StructNew(u32),
+    /// `struct.new_default`: allocate a struct with default field values.
+    StructNewDefault(u32),
+    /// `struct.get`/`struct.get_s`/`struct.get_u`: read one field, trapping
+    /// on null. `sign` is `Some` for packed `i8`/`i16` storage.
+    StructGet {
+        type_index: u32,
+        field: u32,
+        sign: Option<bool>,
+    },
+    /// `struct.set`: write one mutable field, trapping on null.
+    StructSet {
+        type_index: u32,
+        field: u32,
+    },
     Drop,
     Select,
     LocalGet(u32),

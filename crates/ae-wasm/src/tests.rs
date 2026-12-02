@@ -6608,7 +6608,8 @@ fn exn_id(value: Value) -> Result<u32, Error> {
         | Value::ExternRef(_)
         | Value::FuncRef(_)
         | Value::NullRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("exception")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("exception")),
     }
 }
 

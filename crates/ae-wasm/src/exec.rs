@@ -125,6 +125,8 @@ pub enum Value {
     /// Non-null unboxed 31-bit integer reference, the low bits in the `i31`
     /// hierarchy. Null `i31` values are `NullRef` like other internal nulls.
     I31Ref(u32),
+    /// Non-null struct reference: index into the store-wide object arena.
+    StructRef(u32),
 }
 
 /// Host function invoked for one imported function. It cannot re-enter the instance.
@@ -484,6 +486,17 @@ pub(crate) struct StoreInner {
     funcs: Vec<FuncInst>,
     instances: Vec<InstanceEnv>,
     exceptions: Vec<Exception>,
+    /// Garbage-collected struct objects, indexed by `Value::StructRef`.
+    /// Objects are never collected: collection is unobservable because
+    /// references compare by arena identity rather than by reuse.
+    structs: Vec<StructObj>,
+}
+
+/// Allocated struct object. Field storage mirrors validation: packed
+/// `i8`/`i16` fields hold their low bits in an `I32` value.
+#[derive(Debug)]
+struct StructObj {
+    fields: Vec<Value>,
 }
 
 struct FuncInst {
@@ -1363,7 +1376,8 @@ impl StoreInner {
             | Value::F64(_)
             | Value::V128(_)
             | Value::ExnRef(_)
-            | Value::I31Ref(_) => Err(Error::broken("table")),
+            | Value::I31Ref(_)
+            | Value::StructRef(_) => Err(Error::broken("table")),
         }
     }
 
@@ -1545,6 +1559,53 @@ impl StoreInner {
             return Err(Trap::HostSignature.into());
         }
         Ok(results)
+    }
+
+    /// Validated field layout of one struct type in the executing module.
+    fn struct_field_types(
+        &self,
+        env: usize,
+        type_index: u32,
+    ) -> Result<Vec<crate::types::FieldType>, Error> {
+        let ty = self
+            .env(env)?
+            .module
+            .types
+            .get(to_index(type_index)?)
+            .ok_or(Error::broken("struct type"))?;
+        match &ty.composite {
+            crate::types::Composite::Struct(strukt) => Ok(strukt.fields.clone()),
+            _ => Err(Error::broken("struct type")),
+        }
+    }
+
+    /// Allocate one struct object in the store arena.
+    fn alloc_struct(&mut self, fields: Vec<Value>) -> Result<u32, Error> {
+        let index = u32::try_from(self.structs.len()).map_err(|_| Error::broken("struct arena"))?;
+        self.structs.push(StructObj { fields });
+        Ok(index)
+    }
+
+    /// Read one field of an allocated struct object.
+    fn struct_field(&self, index: u32, field: usize) -> Result<Value, Error> {
+        self.structs
+            .get(to_index(index)?)
+            .and_then(|obj| obj.fields.get(field))
+            .copied()
+            .ok_or(Error::broken("struct object"))
+    }
+
+    /// Write one field of an allocated struct object.
+    fn set_struct_field(&mut self, index: u32, field: usize, value: Value) -> Result<(), Error> {
+        let obj = self
+            .structs
+            .get_mut(to_index(index)?)
+            .ok_or(Error::broken("struct object"))?
+            .fields
+            .get_mut(field)
+            .ok_or(Error::broken("struct field"))?;
+        *obj = value;
+        Ok(())
     }
 
     fn body(&self, env: usize, index: usize) -> Result<Body, Error> {
@@ -1839,7 +1900,7 @@ impl StoreInner {
                     HeapRef::Exn(exn) => exn.is_none(),
                     HeapRef::Extern(reference) => reference.is_none(),
                     HeapRef::Null(_) => true,
-                    HeapRef::I31(_) => false,
+                    HeapRef::I31(_) | HeapRef::Struct(_) => false,
                 };
                 stack.push(Value::I32(u32::from(null)));
             }
@@ -1865,11 +1926,76 @@ impl StoreInner {
                     };
                     stack.push(Value::I32(value));
                 }
-                HeapRef::Func(_) | HeapRef::Exn(_) | HeapRef::Extern(_) => {
+                HeapRef::Func(_) | HeapRef::Exn(_) | HeapRef::Extern(_) | HeapRef::Struct(_) => {
                     return Err(Error::broken("i31 operand"));
                 }
                 HeapRef::Null(_) => return Err(Trap::NullI31Reference.into()),
             },
+            Op::StructNew(type_index) => {
+                let fields = self.struct_field_types(env, type_index)?;
+                let mut values = Vec::with_capacity(fields.len());
+                for _ in &fields {
+                    values.push(pop(stack)?);
+                }
+                values.reverse();
+                let index = self.alloc_struct(values)?;
+                stack.push(Value::StructRef(index));
+            }
+            Op::StructNewDefault(type_index) => {
+                let fields = self.struct_field_types(env, type_index)?;
+                let values = fields
+                    .iter()
+                    .map(|field| default_storage_value(field.storage))
+                    .collect();
+                let index = self.alloc_struct(values)?;
+                stack.push(Value::StructRef(index));
+            }
+            Op::StructGet {
+                type_index,
+                field,
+                sign,
+            } => {
+                let fields = self.struct_field_types(env, type_index)?;
+                let index = match pop_heap_ref(stack)? {
+                    HeapRef::Struct(index) => index,
+                    HeapRef::Null(_) => return Err(Trap::NullStructReference.into()),
+                    _ => return Err(Error::broken("struct operand")),
+                };
+                let storage = fields
+                    .get(to_index(field)?)
+                    .ok_or(Error::broken("struct field"))?
+                    .storage;
+                let value = self.struct_field(index, to_index(field)?)?;
+                let value = match (sign, storage) {
+                    (Some(true), crate::types::StorageType::I8) => unpacked_packed(value, 8, true)?,
+                    (Some(false), crate::types::StorageType::I8) => {
+                        unpacked_packed(value, 8, false)?
+                    }
+                    (Some(true), crate::types::StorageType::I16) => {
+                        unpacked_packed(value, 16, true)?
+                    }
+                    (Some(false), crate::types::StorageType::I16) => {
+                        unpacked_packed(value, 16, false)?
+                    }
+                    _ => value,
+                };
+                stack.push(value);
+            }
+            Op::StructSet { type_index, field } => {
+                let fields = self.struct_field_types(env, type_index)?;
+                let storage = fields
+                    .get(to_index(field)?)
+                    .ok_or(Error::broken("struct field"))?
+                    .storage;
+                let value = pop(stack)?;
+                let _ = storage;
+                let index = match pop_heap_ref(stack)? {
+                    HeapRef::Struct(index) => index,
+                    HeapRef::Null(_) => return Err(Trap::NullStructReference.into()),
+                    _ => return Err(Error::broken("struct operand")),
+                };
+                self.set_struct_field(index, to_index(field)?, value)?;
+            }
             Op::RefEq => {
                 let right = pop_heap_ref(stack)?;
                 let left = pop_heap_ref(stack)?;
@@ -1877,7 +2003,8 @@ impl StoreInner {
                     HeapRef::Func(Some(_))
                     | HeapRef::Exn(Some(_))
                     | HeapRef::Extern(Some(_))
-                    | HeapRef::I31(_) => true,
+                    | HeapRef::I31(_)
+                    | HeapRef::Struct(_) => true,
                     HeapRef::Func(None)
                     | HeapRef::Exn(None)
                     | HeapRef::Extern(None)
@@ -1885,6 +2012,7 @@ impl StoreInner {
                 };
                 let equal = match (&left, &right) {
                     (HeapRef::I31(a), HeapRef::I31(b)) => a == b,
+                    (HeapRef::Struct(a), HeapRef::Struct(b)) => a == b,
                     _ => !nonnull(&left) && !nonnull(&right),
                 };
                 stack.push(Value::I32(u32::from(equal)));
@@ -2944,7 +3072,8 @@ fn pop_v128(stack: &mut Vec<Value>) -> Result<[u8; 16], Error> {
         | Value::ExnRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("v128 operand")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("v128 operand")),
     }
 }
 
@@ -3720,6 +3849,23 @@ fn fits(value: Value, ty: ValType) -> bool {
         Value::ExternRef(None) => ty.is_nullable_externref(),
         Value::ExternRef(Some(_)) => ty.is_externref(),
         Value::NullRef(heap) => null_fits(heap, ty),
+        Value::StructRef(_) => {
+            let ValType::Ref(ty) = ty else {
+                return false;
+            };
+            // Indexed struct types would need the type identity of the object
+            // resolved against the expecting module; the host-boundary use of
+            // `fits` has no such context, so indexed types are conservatively
+            // rejected while the abstract struct/eq/any hierarchies are exact.
+            matches!(
+                ty.heap,
+                crate::types::HeapType::Abstract(
+                    crate::types::AbstractHeap::Struct
+                        | crate::types::AbstractHeap::Eq
+                        | crate::types::AbstractHeap::Any
+                )
+            )
+        }
         Value::I31Ref(_) => matches!(
             ty,
             ValType::Ref(RefType {
@@ -4119,7 +4265,8 @@ fn elem_offset(
                 | Value::ExnRef(_)
                 | Value::ExternRef(_)
                 | Value::NullRef(_)
-                | Value::I31Ref(_),
+                | Value::I31Ref(_)
+                | Value::StructRef(_),
             )
             | None => Err(Error::broken("element offset")),
         },
@@ -4137,7 +4284,8 @@ fn elem_offset(
                 | Value::ExnRef(_)
                 | Value::ExternRef(_)
                 | Value::NullRef(_)
-                | Value::I31Ref(_) => Err(Error::broken("element offset")),
+                | Value::I31Ref(_)
+                | Value::StructRef(_) => Err(Error::broken("element offset")),
             }
         }
     }
@@ -4501,7 +4649,8 @@ fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
         | Value::ExnRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("i32 operand")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("i32 operand")),
     }
 }
 
@@ -4511,6 +4660,7 @@ enum HeapRef {
     Extern(Option<u64>),
     Null(crate::types::AbstractHeap),
     I31(u32),
+    Struct(u32),
 }
 
 fn pop_heap_ref(stack: &mut Vec<Value>) -> Result<HeapRef, Error> {
@@ -4518,6 +4668,7 @@ fn pop_heap_ref(stack: &mut Vec<Value>) -> Result<HeapRef, Error> {
         Value::FuncRef(func) => Ok(HeapRef::Func(func)),
         Value::ExnRef(exn) => Ok(HeapRef::Exn(exn)),
         Value::ExternRef(reference) => Ok(HeapRef::Extern(reference)),
+        Value::StructRef(index) => Ok(HeapRef::Struct(index)),
         Value::NullRef(heap) => Ok(HeapRef::Null(heap)),
         Value::I31Ref(bits) => Ok(HeapRef::I31(bits)),
         Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::V128(_) => {
@@ -4533,6 +4684,7 @@ fn push_heap_ref(stack: &mut Vec<Value>, value: HeapRef) {
         HeapRef::Extern(reference) => stack.push(Value::ExternRef(reference)),
         HeapRef::Null(heap) => stack.push(Value::NullRef(heap)),
         HeapRef::I31(bits) => stack.push(Value::I31Ref(bits)),
+        HeapRef::Struct(index) => stack.push(Value::StructRef(index)),
     }
 }
 
@@ -4548,7 +4700,8 @@ fn pop_funcref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
         | Value::ExnRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("funcref operand")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("funcref operand")),
     }
 }
 
@@ -4564,7 +4717,8 @@ fn pop_externref(stack: &mut Vec<Value>) -> Result<Option<u64>, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("externref operand")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("externref operand")),
     }
 }
 
@@ -4580,7 +4734,8 @@ fn pop_exnref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExternRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("exnref operand")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("exnref operand")),
     }
 }
 
@@ -5509,7 +5664,8 @@ fn i32_bits(value: Value) -> Result<u32, Error> {
         | Value::ExnRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("convert")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5524,7 +5680,8 @@ fn i64_bits(value: Value) -> Result<u64, Error> {
         | Value::ExnRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("convert")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5539,7 +5696,8 @@ fn f32_bits(value: Value) -> Result<u32, Error> {
         | Value::ExnRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("convert")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5554,7 +5712,8 @@ fn f64_bits(value: Value) -> Result<u64, Error> {
         | Value::ExnRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
-        | Value::I31Ref(_) => Err(Error::broken("convert")),
+        | Value::I31Ref(_)
+        | Value::StructRef(_) => Err(Error::broken("convert")),
     }
 }
 
@@ -5670,4 +5829,42 @@ fn sat_f64_i64_s(bits: u64) -> u64 {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn sat_f64_i64_u(bits: u64) -> u64 {
     f64::from_bits(bits) as u64
+}
+/// Zero or null default for one field storage class.
+fn default_storage_value(storage: crate::types::StorageType) -> Value {
+    match storage {
+        crate::types::StorageType::I8 | crate::types::StorageType::I16 => Value::I32(0),
+        crate::types::StorageType::Val(ValType::I32) => Value::I32(0),
+        crate::types::StorageType::Val(ValType::I64) => Value::I64(0),
+        crate::types::StorageType::Val(ValType::F32) => Value::F32(0),
+        crate::types::StorageType::Val(ValType::F64) => Value::F64(0),
+        crate::types::StorageType::Val(ValType::V128) => Value::V128([0; 16]),
+        crate::types::StorageType::Val(ValType::Ref(ty)) => null_value(ty.heap),
+    }
+}
+
+/// Sign- or zero-extend the low `width` bits of a packed field value.
+fn unpacked_packed(value: Value, width: u32, signed: bool) -> Result<Value, Error> {
+    let Value::I32(bits) = value else {
+        return Err(Error::broken("packed field"));
+    };
+    let shift = 32 - width;
+    let out = if signed {
+        ((bits << shift).cast_signed() >> shift).cast_unsigned()
+    } else {
+        (bits << shift) >> shift
+    };
+    Ok(Value::I32(out))
+}
+
+/// Null value of one heap type for `struct.new_default` field initialization.
+fn null_value(heap: crate::types::HeapType) -> Value {
+    use crate::types::{AbstractHeap, HeapType};
+    match heap {
+        HeapType::Abstract(AbstractHeap::Func) => Value::FuncRef(None),
+        HeapType::Abstract(AbstractHeap::Extern) => Value::ExternRef(None),
+        HeapType::Abstract(AbstractHeap::Exn) => Value::ExnRef(None),
+        HeapType::Abstract(abstract_heap) => Value::NullRef(abstract_heap),
+        HeapType::Index(_) => Value::NullRef(AbstractHeap::Any),
+    }
 }

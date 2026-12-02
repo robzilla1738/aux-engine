@@ -84,6 +84,8 @@ pub enum Trap {
     NullReference,
     /// `i31.get_s`/`i31.get_u` popped a null `i31` reference.
     NullI31Reference,
+    /// `struct.get`/`struct.set` popped a null struct reference.
+    NullStructReference,
     /// `throw` left the function with no catching handler.
     UncaughtException,
 }
@@ -169,6 +171,7 @@ impl fmt::Display for Trap {
             Self::HostSignature => "host import signature",
             Self::NullReference => "null reference",
             Self::NullI31Reference => "null i31 reference",
+            Self::NullStructReference => "null structure reference",
             Self::UncaughtException => "uncaught exception",
         })
     }

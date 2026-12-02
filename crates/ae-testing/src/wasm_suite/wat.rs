@@ -845,6 +845,7 @@ impl Compiler {
         let mut exports = Vec::new();
         let mut start = None;
         let mut datacount = None;
+        let mut first_definition: Option<&'static str> = None;
 
         for field in fields {
             let Some(items) = field.as_list() else {
@@ -872,12 +873,107 @@ impl Compiler {
                     }
                     type_entries.push(TypeEntry::Rec(group));
                 }
-                Some("func") => seeds.push(scan_seed(EntKind::Func, items, None)?),
-                Some("table") => seeds.push(scan_seed(EntKind::Table, items, None)?),
-                Some("memory") => seeds.push(scan_seed(EntKind::Memory, items, None)?),
-                Some("global") => seeds.push(scan_seed(EntKind::Global, items, None)?),
-                Some("tag") => seeds.push(scan_seed(EntKind::Tag, items, None)?),
+                Some("func") => {
+                    let seed = scan_seed(EntKind::Func, items, None)?;
+                    if seed.imported {
+                        if let Some(kind) = first_definition {
+                            let detail = match kind {
+                                "func" => "import after function",
+                                "global" => "import after global",
+                                "table" => "import after table",
+                                "memory" => "import after memory",
+                                _ => "import after tag",
+                            };
+                            return Err(WatError::malformed(detail));
+                        }
+                    } else if first_definition.is_none() {
+                        first_definition = Some("func");
+                    }
+                    seeds.push(seed);
+                }
+                Some("table") => {
+                    let seed = scan_seed(EntKind::Table, items, None)?;
+                    if seed.imported {
+                        if let Some(kind) = first_definition {
+                            let detail = match kind {
+                                "func" => "import after function",
+                                "global" => "import after global",
+                                "table" => "import after table",
+                                "memory" => "import after memory",
+                                _ => "import after tag",
+                            };
+                            return Err(WatError::malformed(detail));
+                        }
+                    } else if first_definition.is_none() {
+                        first_definition = Some("table");
+                    }
+                    seeds.push(seed);
+                }
+                Some("memory") => {
+                    let seed = scan_seed(EntKind::Memory, items, None)?;
+                    if seed.imported {
+                        if let Some(kind) = first_definition {
+                            let detail = match kind {
+                                "func" => "import after function",
+                                "global" => "import after global",
+                                "table" => "import after table",
+                                "memory" => "import after memory",
+                                _ => "import after tag",
+                            };
+                            return Err(WatError::malformed(detail));
+                        }
+                    } else if first_definition.is_none() {
+                        first_definition = Some("memory");
+                    }
+                    seeds.push(seed);
+                }
+                Some("global") => {
+                    let seed = scan_seed(EntKind::Global, items, None)?;
+                    if seed.imported {
+                        if let Some(kind) = first_definition {
+                            let detail = match kind {
+                                "func" => "import after function",
+                                "global" => "import after global",
+                                "table" => "import after table",
+                                "memory" => "import after memory",
+                                _ => "import after tag",
+                            };
+                            return Err(WatError::malformed(detail));
+                        }
+                    } else if first_definition.is_none() {
+                        first_definition = Some("global");
+                    }
+                    seeds.push(seed);
+                }
+                Some("tag") => {
+                    let seed = scan_seed(EntKind::Tag, items, None)?;
+                    if seed.imported {
+                        if let Some(kind) = first_definition {
+                            let detail = match kind {
+                                "func" => "import after function",
+                                "global" => "import after global",
+                                "table" => "import after table",
+                                "memory" => "import after memory",
+                                _ => "import after tag",
+                            };
+                            return Err(WatError::malformed(detail));
+                        }
+                    } else if first_definition.is_none() {
+                        first_definition = Some("tag");
+                    }
+                    seeds.push(seed);
+                }
                 Some("import") => {
+                    if let Some(kind) = first_definition {
+                        let detail = match kind {
+                            "func" => "import after function",
+                            "global" => "import after global",
+                            "table" => "import after table",
+                            "memory" => "import after memory",
+                            _ => "import after tag",
+                        };
+                        return Err(WatError::malformed(detail));
+                    }
                     if items.len() != 4 {
                         return Err(WatError::malformed("unexpected token"));
                     }

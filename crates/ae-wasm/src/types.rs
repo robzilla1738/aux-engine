@@ -396,19 +396,24 @@ pub(crate) fn validate_types(types: &[DefType], groups: &[(u32, u32)]) -> Result
     for (index, ty) in types.iter().enumerate() {
         check_indices(types, ty, index, groups)?;
     }
-    for ty in types {
+    for (index, ty) in types.iter().enumerate() {
         let Some(super_index) = ty.supers.first().copied() else {
             continue;
         };
-        let super_at = usize::try_from(super_index).map_err(|_| Error::invalid("supertype"))?;
+        // Upstream: the supertype index must precede the subtype's own index —
+        // a forward reference is invalid even within one recursive group.
+        if usize::try_from(super_index).map_or(true, |at| at >= index) {
+            return Err(Error::invalid("forward use of type"));
+        }
+        let super_at = usize::try_from(super_index).map_err(|_| Error::invalid("unknown type"))?;
         let Some(sup) = types.get(super_at) else {
-            return Err(Error::invalid("supertype"));
+            return Err(Error::invalid("unknown type"));
         };
         if sup.is_final {
-            return Err(Error::invalid("subtype of a final type"));
+            return Err(Error::invalid("sub type of a final type"));
         }
         if !composite_matches(types, &ty.composite, &sup.composite) {
-            return Err(Error::invalid("subtype does not match its supertype"));
+            return Err(Error::invalid("sub type does not match its supertype"));
         }
     }
     Ok(())
@@ -531,6 +536,10 @@ fn field_matches(types: &[DefType], sub: FieldType, sup: FieldType) -> bool {
             sub.mutability == Mutability::Const && storage_subtype(types, sub.storage, sup.storage)
         }
     }
+}
+
+pub(crate) fn storage_subtype_pub(types: &[DefType], sub: StorageType, sup: StorageType) -> bool {
+    storage_subtype(types, sub, sup)
 }
 
 fn storage_subtype(types: &[DefType], sub: StorageType, sup: StorageType) -> bool {

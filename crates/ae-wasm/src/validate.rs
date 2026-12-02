@@ -1473,7 +1473,10 @@ impl Checker<'_> {
         }
         Ok(match actual {
             Stk::Val(ValType::Ref(ty)) => ty.nullable,
-            _ => true,
+            // Unknown (bottom) inputs validate as the non-null bottom
+            // reference, matching upstream `peek_ref`: the conversion's
+            // output then satisfies any non-null result type.
+            _ => false,
         })
     }
 
@@ -2469,7 +2472,7 @@ impl Checker<'_> {
         ) {
             Ok(storage)
         } else {
-            Err(Error::invalid("type mismatch"))
+            Err(Error::invalid("array type is not numeric or vector"))
         }
     }
 
@@ -2586,7 +2589,7 @@ impl Checker<'_> {
                 let type_index = reader.u32()?;
                 let (storage, mutable) = self.array_storage_mut(type_index)?;
                 if !mutable {
-                    return Err(Error::invalid("type mismatch"));
+                    return Err(Error::invalid("immutable array"));
                 }
                 self.pop_expect(unpacked_storage(storage))?;
                 self.pop_expect(ValType::I32)?;
@@ -2624,7 +2627,7 @@ impl Checker<'_> {
                 let type_index = reader.u32()?;
                 let (storage, mutable) = self.array_storage_mut(type_index)?;
                 if !mutable {
-                    return Err(Error::invalid("type mismatch"));
+                    return Err(Error::invalid("immutable array"));
                 }
                 self.pop_expect(ValType::I32)?;
                 self.pop_expect(unpacked_storage(storage))?;
@@ -2640,11 +2643,11 @@ impl Checker<'_> {
                 let src = reader.u32()?;
                 let (dst_storage, mutable) = self.array_storage_mut(dst)?;
                 if !mutable {
-                    return Err(Error::invalid("type mismatch"));
+                    return Err(Error::invalid("immutable array"));
                 }
                 let src_storage = self.array_storage(src)?;
-                if unpacked_storage(src_storage) != unpacked_storage(dst_storage) {
-                    return Err(Error::invalid("type mismatch"));
+                if !crate::types::storage_subtype_pub(self.types, src_storage, dst_storage) {
+                    return Err(Error::invalid("array types do not match"));
                 }
                 self.pop_expect(ValType::I32)?;
                 self.pop_expect(ValType::I32)?;
@@ -2664,7 +2667,7 @@ impl Checker<'_> {
                 let segment = reader.u32()?;
                 let (_storage, mutable) = self.array_storage_mut(type_index)?;
                 if !mutable {
-                    return Err(Error::invalid("type mismatch"));
+                    return Err(Error::invalid("immutable array"));
                 }
                 if sub == 0x12 {
                     let _ = self.numeric_array_storage(type_index)?;
@@ -2735,7 +2738,7 @@ impl Checker<'_> {
                     return Err(Error::invalid("type mismatch"));
                 };
                 if !matches!(field.mutability, Mutability::Var) {
-                    return Err(Error::invalid("type mismatch"));
+                    return Err(Error::invalid("immutable field"));
                 }
                 self.pop_expect(unpacked_storage(field.storage))?;
                 self.pop_expect(ValType::Ref(RefType {

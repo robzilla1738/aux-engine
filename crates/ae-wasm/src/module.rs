@@ -1126,9 +1126,8 @@ fn parse_subtype(reader: &mut Reader<'_>, types: &mut Vec<DefType>, tag: u8) -> 
             let mut supers = Vec::new();
             if count == 1 {
                 let index = reader.u32()?;
-                if to_index(index)? >= types.len() {
-                    return Err(Error::invalid("supertype"));
-                }
+                // Forward-use and unknown-type rejection is validation, not
+                // parsing: recursive groups name siblings not yet parsed.
                 supers.push(index);
             }
             let composite = parse_composite(reader)?;
@@ -2902,8 +2901,33 @@ fn finish_const_ops(
     loop {
         match next {
             0x0B => break,
-            0x43 | 0x44 | 0xD0 | 0xD2 => {
-                return Err(Error::unsupported("extended constant expression"));
+            0x43 => {
+                ops.push(ConstOp::F32(reader.f32_bits()?));
+                stack.push(ValType::F32);
+            }
+            0x44 => {
+                ops.push(ConstOp::F64(reader.f64_bits()?));
+                stack.push(ValType::F64);
+            }
+            0xD0 => {
+                let item_heap = const_heap_type(reader.s33()?)?;
+                ops.push(elem_null_op(&module.types, item_heap));
+                stack.push(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: item_heap,
+                }));
+            }
+            0xD2 => {
+                let index = reader.u32()?;
+                let func = module
+                    .funcs
+                    .get(to_index(index)?)
+                    .ok_or(Error::invalid_indexed("unknown function", index))?;
+                ops.push(ConstOp::RefFunc(index));
+                stack.push(ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(func.type_index),
+                }));
             }
             0xFB => {
                 read_elem_gc_op(reader, module, ops, stack)?;

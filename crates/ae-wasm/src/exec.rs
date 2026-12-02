@@ -765,7 +765,14 @@ impl Instance {
                             .func_def_type(import.index)
                             .map(|ty| ty.canon_key.clone())
                             .unwrap_or_default();
-                        if actual.canon_key != want {
+                        // Import compatibility is subtyping: the actual type's
+                        // canonical key is the wanted key or descends from it.
+                        if actual.canon_key != want
+                            && !inner
+                                .type_ancestors
+                                .get(&actual.canon_key)
+                                .is_some_and(|ancestors| ancestors.contains(&want))
+                        {
                             return Err(Error::link("function type"));
                         }
                         address
@@ -1551,6 +1558,21 @@ impl StoreInner {
             .ok_or(Error::broken("call_indirect"))
     }
 
+    /// Spec: WebAssembly 3.0 §4.2.5 — `call_indirect` succeeds when the
+    /// function's canonical type is a subtype of the target type, which holds
+    /// exactly when the target key is the function key or one of its ancestors.
+    fn canon_key_subtype(&self, address: u32, env: usize, type_index: u32) -> Result<bool, Error> {
+        let key = self.func_canon_key(address)?;
+        let target = self.type_canon_key(env, type_index)?;
+        if key == target {
+            return Ok(true);
+        }
+        Ok(self
+            .type_ancestors
+            .get(&key)
+            .is_some_and(|ancestors| ancestors.contains(&target)))
+    }
+
     fn func_canon_key(&self, address: u32) -> Result<Box<str>, Error> {
         self.funcs
             .get(to_index(address)?)
@@ -2326,7 +2348,7 @@ impl StoreInner {
                     return Err(Error::broken("call"));
                 }
                 let func = self.table_func(env, table_index, index)?;
-                if self.func_canon_key(func)? != self.type_canon_key(env, type_index)? {
+                if !self.canon_key_subtype(func, env, type_index)? {
                     return Err(Trap::IndirectCallTypeMismatch.into());
                 }
                 return Ok(Flow::Call(func, args));
@@ -2404,6 +2426,8 @@ impl StoreInner {
                                 | Value::StructRef(_)
                                 | Value::ArrayRef(_)
                                 | Value::ExnRef(_)
+                                | Value::ExternRef(_)
+                                | Value::FuncRef(_)
                         ) {
                             return Err(Error::broken("table"));
                         }
@@ -4728,7 +4752,18 @@ fn fits(types: &[DefType], value: Value, ty: ValType) -> bool {
         Value::ExnRef(None) => ty.is_nullable_exnref(),
         Value::ExnRef(Some(_)) => ty.is_exnref(),
         Value::ExternRef(None) => ty.is_nullable_externref(),
-        Value::ExternRef(Some(_)) => ty.is_externref(),
+        // Host references are members of both the extern hierarchy and, once
+        // internalized, the `any` hierarchy — never `eq` or below.
+        Value::ExternRef(Some(_)) => {
+            ty.is_externref()
+                || matches!(
+                    ty,
+                    ValType::Ref(RefType {
+                        heap: HeapType::Abstract(crate::types::AbstractHeap::Any),
+                        ..
+                    })
+                )
+        }
         Value::NullRef(heap) => null_fits(heap, ty),
         Value::ArrayRef(_) => {
             let ValType::Ref(ty) = ty else {
@@ -4839,10 +4874,26 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
             };
             Ok(Value::NullRef(heap))
         }
+        ValType::Ref(reference) if matches!(reference.heap, HeapType::Index(_)) => {
+            // Indexed references use internal-hierarchy nulls: validation
+            // compiles `ref.null` of an indexed type to `NullRef` of the
+            // hierarchy bottom. locals refine the class in local_zero_of.
+            Ok(Value::NullRef(crate::types::AbstractHeap::None))
+        }
         _ if ty.is_nullable_funcref() => Ok(Value::FuncRef(None)),
         _ if ty.is_nullable_exnref() => Ok(Value::ExnRef(None)),
         _ if ty.is_nullable_externref() => Ok(Value::ExternRef(None)),
-        _ => Err(Error::broken("value type")),
+        ValType::Ref(reference) if reference.nullable => {
+            // Nullable indexed references zero to the internal hierarchy's
+            // bottom null, which fits every indexed type. Spec: null is the
+            // default value of every nullable reference type.
+            Ok(Value::NullRef(crate::types::AbstractHeap::None))
+        }
+        // Non-null references have no default value. This placeholder only
+        // backs non-null globals whose initializer always overwrites it before
+        // observation — validation requires the initializer — and non-null
+        // locals, which validation rejects outright.
+        ValType::Ref(_) => Ok(Value::NullRef(crate::types::AbstractHeap::None)),
     }
 }
 
@@ -5806,23 +5857,18 @@ fn grow(memory: &mut LinearMemory, delta: u64) -> u64 {
 /// it exists only so initialized slots have a representation before their
 /// first validating `local.set` or `local.tee`.
 fn local_zero_of(types: &[DefType], ty: ValType) -> Result<Value, Error> {
-    if let Ok(value) = zero_of(ty) {
-        return Ok(value);
+    if let ValType::Ref(reference) = ty {
+        if matches!(reference.heap, HeapType::Index(_)) {
+            return Ok(match null_heap_class(types, reference.heap) {
+                AbstractHeap::Func | AbstractHeap::NoFunc => Value::FuncRef(None),
+                AbstractHeap::Exn | AbstractHeap::NoExn => Value::ExnRef(None),
+                AbstractHeap::Extern | AbstractHeap::NoExtern => Value::ExternRef(None),
+                heap => Value::NullRef(heap),
+            });
+        }
     }
-    let ValType::Ref(reference) = ty else {
-        return Err(Error::broken("value type"));
-    };
-    if reference.nullable {
-        return Err(Error::broken("value type"));
-    }
-    match null_heap_class(types, reference.heap) {
-        AbstractHeap::Func | AbstractHeap::NoFunc => Ok(Value::FuncRef(None)),
-        AbstractHeap::Exn | AbstractHeap::NoExn => Ok(Value::ExnRef(None)),
-        AbstractHeap::Extern | AbstractHeap::NoExtern => Ok(Value::ExternRef(None)),
-        heap => Ok(Value::NullRef(heap)),
-    }
+    zero_of(ty)
 }
-
 fn materialize(
     types: &[DefType],
     sig: &FuncType,
@@ -7196,13 +7242,18 @@ fn abstract_hierarchy(value: &Value, heap: crate::types::AbstractHeap) -> bool {
         Value::I31Ref(_) | Value::StructRef(_) | Value::ArrayRef(_)
     );
     match heap {
-        Ah::Any | Ah::Eq => any_side,
+        // Internalized host references stay in their extern representation but
+        // are direct members of the `any` hierarchy — not of `eq` or below.
+        Ah::Any => any_side || matches!(value, Value::ExternRef(Some(_))),
+        Ah::Eq => any_side,
         Ah::I31 => matches!(value, Value::I31Ref(_)),
         Ah::Struct => matches!(value, Value::StructRef(_)),
         Ah::Array => matches!(value, Value::ArrayRef(_)),
-        Ah::Func => matches!(value, Value::FuncRef(_)),
-        Ah::Extern => matches!(value, Value::ExternRef(_)),
-        Ah::Exn => matches!(value, Value::ExnRef(_)),
+        // Null representations never match a non-bottom heap type; nullability
+        // is the caller's concern, layered on top of this hierarchy test.
+        Ah::Func => matches!(value, Value::FuncRef(Some(_))),
+        Ah::Extern => matches!(value, Value::ExternRef(Some(_))),
+        Ah::Exn => matches!(value, Value::ExnRef(Some(_))),
         Ah::None | Ah::NoFunc | Ah::NoExtern | Ah::NoExn => false,
     }
 }

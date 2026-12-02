@@ -718,6 +718,7 @@ fn const_to_value(value: &WasmConst) -> Result<Value, WasmExecutionError> {
         WasmConst::F32Bits(bits) => Ok(Value::F32(*bits)),
         WasmConst::F64Bits(bits) => Ok(Value::F64(*bits)),
         WasmConst::RefExtern(identity) => Ok(Value::ExternRef(Some(u64::from(*identity)))),
+        WasmConst::RefHost(identity) => Ok(Value::ExternRef(Some(u64::from(*identity)))),
         WasmConst::RefNull(heap) => match heap.as_deref() {
             Some("extern") | None => Ok(Value::ExternRef(None)),
             Some("func") => Ok(Value::FuncRef(None)),
@@ -748,7 +749,6 @@ fn const_to_value(value: &WasmConst) -> Result<Value, WasmExecutionError> {
         WasmConst::RefNonNull(heap) if heap == "extern" => Ok(Value::ExternRef(Some(0))),
         WasmConst::RefFunc
         | WasmConst::RefNonNull(_)
-        | WasmConst::RefHost(_)
         | WasmConst::Either(_)
         | WasmConst::F32CanonicalNan
         | WasmConst::F32ArithmeticNan

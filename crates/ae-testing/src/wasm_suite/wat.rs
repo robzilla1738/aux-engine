@@ -617,14 +617,17 @@ fn parse_composite(items: &[Sexp], types: &BTreeMap<String, u32>) -> Result<Comp
                         local_fields.push((false, parse_storage_node(node, types)?));
                     }
                 }
-                if local_fields.is_empty() {
-                    return Err(WatError::malformed("unexpected token"));
-                }
                 if field_name.is_some() && local_fields.len() != 1 {
                     return Err(WatError::malformed("unexpected token"));
                 }
                 for (mutable_field, vt) in local_fields {
                     if let Some(name) = &field_name {
+                        if field_names
+                            .iter()
+                            .any(|prior: &BTreeMap<String, u32>| prior.contains_key(name))
+                        {
+                            return Err(WatError::malformed("duplicate field"));
+                        }
                         let mut one = BTreeMap::new();
                         one.insert(
                             name.clone(),
@@ -3603,36 +3606,36 @@ impl InstrCompiler<'_, '_> {
                 Ok(())
             }
             "br_on_cast" | "br_on_cast_fail" => {
-                // Immediates: optional label atom first, then two reftype
-                // lists encoding the source and target types.
+                if args.len() != 3 {
+                    return Err(WatError::malformed("unexpected token"));
+                }
                 let mut flags = 0u8;
                 let mut heap_types = Vec::new();
-                let mut label_node = None;
-                for node in args {
-                    match node {
-                        Sexp::Atom(_) => {
-                            if label_node.is_some() {
-                                return Err(WatError::malformed("unexpected token"));
-                            }
-                            label_node = Some(node.clone());
+                for node in &args[1..] {
+                    let pair = if let Sexp::Atom(_) = node {
+                        match parse_valtype_node(node, &self.module.type_names) {
+                            Ok(Vt::Ref { nullable, ht }) => (nullable, ht),
+                            _ => return Err(WatError::malformed("unexpected token")),
                         }
-                        Sexp::List(part) => {
-                            if head(part) != Some("ref") {
-                                return Err(WatError::malformed("unexpected token"));
-                            }
-                            let mut at = 1;
-                            let nullable = if atom(part, at) == Some("null") {
-                                at += 1;
-                                true
-                            } else {
-                                false
-                            };
-                            let ht = parse_heap_type(part, &mut at, &self.module.type_names)?;
-                            heap_types.push((nullable, ht));
+                    } else if let Sexp::List(part) = node {
+                        if head(part) != Some("ref") {
+                            return Err(WatError::malformed("unexpected token"));
                         }
-                        Sexp::String(_) => return Err(WatError::malformed("unexpected token")),
-                    }
+                        let mut at = 1;
+                        let nullable = if atom(part, at) == Some("null") {
+                            at += 1;
+                            true
+                        } else {
+                            false
+                        };
+                        let ht = parse_heap_type(part, &mut at, &self.module.type_names)?;
+                        (nullable, ht)
+                    } else {
+                        return Err(WatError::malformed("unexpected token"));
+                    };
+                    heap_types.push(pair);
                 }
+                let label_node = args.first();
                 if heap_types.len() != 2 {
                     return Err(WatError::malformed("unexpected token"));
                 }
@@ -3642,7 +3645,7 @@ impl InstrCompiler<'_, '_> {
                 if heap_types[1].0 {
                     flags |= 2;
                 }
-                let label = self.resolve_label(label_node.as_ref().or(None))?;
+                let label = self.resolve_label(label_node)?;
                 self.out.push(0xFB);
                 uleb(self.out, if name == "br_on_cast" { 0x18 } else { 0x19 });
                 self.out.push(flags);
@@ -3655,20 +3658,29 @@ impl InstrCompiler<'_, '_> {
                 let Some(node) = args.first() else {
                     return Err(WatError::malformed("type test expects a reference type"));
                 };
-                let Some(items) = node.as_list() else {
-                    return Err(WatError::malformed("type test expects a reference type"));
-                };
-                if head(items) != Some("ref") {
-                    return Err(WatError::malformed("type test expects a reference type"));
-                }
-                let mut at = 1;
-                let nullable = if atom(items, at) == Some("null") {
-                    at += 1;
-                    true
+                let (nullable, ht) = if let Some(items) = node.as_list() {
+                    if head(items) != Some("ref") {
+                        return Err(WatError::malformed("type test expects a reference type"));
+                    }
+                    let mut at = 1;
+                    let nullable = if atom(items, at) == Some("null") {
+                        at += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    let ht = parse_heap_type(items, &mut at, &self.module.type_names)?;
+                    (nullable, ht)
+                } else if node.as_atom().is_some() {
+                    let Vt::Ref { nullable, ht } =
+                        parse_valtype_node(node, &self.module.type_names)?
+                    else {
+                        return Err(WatError::malformed("type test expects a reference type"));
+                    };
+                    (nullable, ht)
                 } else {
-                    false
+                    return Err(WatError::malformed("type test expects a reference type"));
                 };
-                let ht = parse_heap_type(items, &mut at, &self.module.type_names)?;
                 let base = if name == "ref.test" { 0x14 } else { 0x16 };
                 self.out.push(0xFB);
                 uleb(self.out, if nullable { base + 1 } else { base });

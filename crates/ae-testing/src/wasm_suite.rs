@@ -754,6 +754,10 @@ pub fn result_matches(pattern: &WasmConst, value: &WasmValue) -> bool {
             .any(|alternative| result_matches(alternative, actual)),
         (WasmConst::RefExtern(expected), WasmValue::RefExtern(actual)) => expected == actual,
         (WasmConst::RefHost(expected), WasmValue::RefHost(actual)) => expected == actual,
+        // An internalized host reference reads back in its extern
+        // representation; identity equality is the host-reference contract.
+        (WasmConst::RefHost(expected), WasmValue::RefExtern(actual)) => expected == actual,
+        (WasmConst::RefNonNull(heap), WasmValue::RefExtern(_)) => heap == "extern",
         _ => false,
     }
 }

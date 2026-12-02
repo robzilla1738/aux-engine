@@ -336,6 +336,13 @@ impl Realm {
             return Err(VmError::Host("trailing realm snapshot bytes".to_owned()));
         }
         if let Some(proto) = heap
+            .mutate(|mut scope| native::restore_symbol_prototype(&mut scope))
+            .map_err(host_gc)?
+        {
+            heap.register_named_root(native::SYMBOL_PROTO_ROOT, &proto)
+                .map_err(host_gc)?;
+        }
+        if let Some(proto) = heap
             .mutate(|mut scope| native::restore_bigint_prototype(&mut scope))
             .map_err(host_gc)?
         {
@@ -421,6 +428,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("string.proto", &boot.string_proto),
         ("number.proto", &boot.number_proto),
         ("boolean.proto", &boot.boolean_proto),
+        (native::SYMBOL_PROTO_ROOT, &boot.symbol_proto),
         (native::BIGINT_PROTO_ROOT, &boot.bigint_proto),
         ("error.proto", &boot.error_proto),
         ("type_error.proto", &boot.type_error_proto),
@@ -603,28 +611,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Own property attributes exposed to intrinsic constructors.
-///
-/// Spec: ECMA-262 §6.1.7.1 (property attributes) and §20.1.2.6
-/// (`Object.getOwnPropertyDescriptor`).
-#[derive(Clone, Copy)]
-pub(crate) struct OwnPropertyDesc<'gc> {
-    /// Data value, or `undefined` for an accessor.
-    pub value: Val<'gc>,
-    /// Getter, or `undefined`.
-    pub getter: Val<'gc>,
-    /// Setter, or `undefined`.
-    pub setter: Val<'gc>,
-    /// Whether this is an accessor property.
-    pub accessor: bool,
-    /// `[[Writable]]` for data properties.
-    pub writable: bool,
-    /// `[[Enumerable]]`.
-    pub enumerable: bool,
-    /// `[[Configurable]]`.
-    pub configurable: bool,
-}
-
 /// NaN-box bits plus the only object capability.
 #[derive(Clone, Copy)]
 pub(crate) struct Val<'gc> {
@@ -661,7 +647,7 @@ impl<'gc> Val<'gc> {
         }
     }
 
-    fn symbol(id: u32) -> Self {
+    pub(crate) fn symbol(id: u32) -> Self {
         Self {
             bits: value::symbol_bits(id),
             cell: None,
@@ -733,6 +719,17 @@ pub(crate) enum CallMode {
     Call,
 }
 
+/// Own property attributes exposed to the Object builtins.
+pub(crate) struct OwnProperty<'gc> {
+    pub(crate) value: Val<'gc>,
+    pub(crate) getter: Option<Val<'gc>>,
+    pub(crate) setter: Option<Val<'gc>>,
+    pub(crate) writable: bool,
+    pub(crate) enumerable: bool,
+    pub(crate) configurable: bool,
+    pub(crate) accessor: bool,
+}
+
 /// One regexp match. `groups` are captures after the full match.
 pub(crate) struct ReMatch {
     pub start: usize,
@@ -746,6 +743,7 @@ enum Hint {
     String,
 }
 
+#[derive(Clone)]
 pub(crate) enum PKey {
     Index(u32),
     Str(String),
@@ -851,6 +849,7 @@ pub(crate) struct Interp<'gc> {
     string_proto: Gc<'gc, JsCell>,
     number_proto: Gc<'gc, JsCell>,
     boolean_proto: Gc<'gc, JsCell>,
+    symbol_proto: Gc<'gc, JsCell>,
     bigint_proto: Gc<'gc, JsCell>,
     map_proto: Gc<'gc, JsCell>,
     set_proto: Gc<'gc, JsCell>,

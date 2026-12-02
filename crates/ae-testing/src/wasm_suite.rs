@@ -852,6 +852,27 @@ fn lex_wast(input: &str) -> Result<Vec<LexToken>, WastError> {
             b'"' => LexKind::String(lex_string(
                 input, &mut pos, &mut line, &mut col, token_line, token_col,
             )?),
+            b'$' if bytes.get(pos + 1) == Some(&b'"') => {
+                // A quoted identifier: the decoded string bytes are the name,
+                // so `$"fh"` and `$fh` resolve identically. A string that
+                // does not lex leaves a bare `$`, which is the upstream
+                // "empty identifier" failure; so is an empty decode.
+                // Spec: WebAssembly 3.0 §6.1.1 (Text Format — Names).
+                advance_position(byte, &mut pos, &mut line, &mut col);
+                let data = lex_string(input, &mut pos, &mut line, &mut col, token_line, token_col)
+                    .map_err(|_| WastError::lexical(token_line, token_col, "empty identifier"))?;
+                let text = String::from_utf8(data).map_err(|_| {
+                    WastError::lexical(token_line, token_col, "malformed UTF-8 encoding")
+                })?;
+                if text.is_empty() {
+                    return Err(WastError::lexical(
+                        token_line,
+                        token_col,
+                        "empty identifier",
+                    ));
+                }
+                LexKind::Atom(format!("${text}"))
+            }
             _ => LexKind::Atom(lex_atom(
                 bytes, &mut pos, &mut line, &mut col, token_line, token_col, byte,
             )?),

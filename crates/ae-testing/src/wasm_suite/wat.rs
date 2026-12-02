@@ -247,17 +247,16 @@ fn read_id(items: &[Sexp], at: &mut usize) -> Result<Option<String>, WatError> {
     if first.len() > 1 {
         return validate_id(&first[1..]).map(Some);
     }
-    let Some(Sexp::String(bytes)) = items.get(*at) else {
-        return Err(WatError::malformed("empty identifier"));
-    };
-    *at += 1;
-    let text =
-        std::str::from_utf8(bytes).map_err(|_| WatError::malformed("malformed UTF-8 encoding"))?;
-    validate_id(text).map(Some)
+    // A bare `$` is never a valid identifier. Quoted identifiers are decoded
+    // into single atoms by the lexer, so no string pairing happens here.
+    Err(WatError::malformed("empty identifier"))
 }
 
 fn validate_id(text: &str) -> Result<String, WatError> {
-    if text.is_empty() || text.chars().any(char::is_control) {
+    // Control characters are valid here: they can only reach an atom through
+    // a quoted identifier, whose entire purpose is carrying otherwise
+    // invalid bytes. Bare atoms cannot contain them lexically.
+    if text.is_empty() {
         return Err(WatError::malformed("empty identifier"));
     }
     Ok(text.to_string())
@@ -838,10 +837,15 @@ impl Idx {
         match node {
             Sexp::Atom(text) => {
                 if let Some(name) = text.strip_prefix('$') {
-                    // Tokens with characters outside the identifier grammar
-                    // are not label operands at all; the reference lexer
-                    // reports them as unknown operators.
-                    if name.is_empty() || !name.chars().all(is_id_char) {
+                    // Whitespace or control characters can only reach an atom
+                    // through a quoted identifier, where any bytes are valid;
+                    // accept those verbatim. Otherwise characters outside the
+                    // identifier grammar are not label operands at all — the
+                    // reference lexer reports them as unknown operators.
+                    let quoted_only = name
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control() || !ch.is_ascii());
+                    if name.is_empty() || (!quoted_only && !name.chars().all(is_id_char)) {
                         return Err(WatError::malformed("unknown operator"));
                     }
                     Ok(Self::Name(name.to_string()))

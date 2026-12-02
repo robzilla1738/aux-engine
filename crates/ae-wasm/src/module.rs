@@ -844,9 +844,7 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     while !reader.is_empty() {
         let offset = reader.abs();
         let id = reader.u8()?;
-        let size = reader
-            .u32()
-            .map_err(|_| Error::malformed(offset, "section size"))?;
+        let size = reader.u32()?;
         let size = to_index(size).map_err(|_| Error::malformed(offset, "section size"))?;
         let mut body = reader.split(size)?;
         if id == 0 {
@@ -1508,7 +1506,7 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
         .map_err(|_| Error::resource("elements"))?;
     for _ in 0..count {
         let offset = reader.abs();
-        match reader.u8()? {
+        match reader.u32()? {
             0x00 => parse_active_elem(reader, module)?,
             0x01 => parse_passive_elem(reader, module)?,
             0x02 => parse_indexed_active_elem(reader, module)?,
@@ -1940,7 +1938,7 @@ fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
         .map_err(|_| Error::resource("data"))?;
     for _ in 0..count {
         let offset = reader.abs();
-        match reader.u8()? {
+        match reader.u32()? {
             0x00 => parse_active_data(reader, module)?,
             0x01 => {
                 let bytes = read_data_bytes(reader)?;

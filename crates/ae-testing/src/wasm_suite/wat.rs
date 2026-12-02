@@ -3562,7 +3562,7 @@ impl InstrCompiler<'_, '_> {
                         .ok_or_else(|| WatError::malformed("unexpected token"))?;
                     align = parse_memarg_natural(value)?;
                     if align == 0 || !align.is_power_of_two() {
-                        return Err(WatError::malformed("alignment must be a power of two"));
+                        return Err(WatError::malformed("alignment"));
                     }
                 }
                 Sexp::Atom(text) if text.starts_with("offset=") => {

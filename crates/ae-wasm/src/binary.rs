@@ -125,8 +125,11 @@ impl<'a> Reader<'a> {
                 .map_err(|_| Error::malformed(start, "truncated leb128"))?;
             let piece = u32::from(byte & 0x7F);
             if i == 4 {
-                if byte & 0x80 != 0 || piece > 0x0F {
-                    return Err(Error::malformed(start, "leb128 overflow"));
+                if byte & 0x80 != 0 {
+                    return Err(Error::malformed(start, "integer representation too long"));
+                }
+                if piece > 0x0F {
+                    return Err(Error::malformed(start, "integer too large"));
                 }
                 return Ok(result | (piece << 28));
             }
@@ -149,8 +152,11 @@ impl<'a> Reader<'a> {
                 .map_err(|_| Error::malformed(start, "truncated leb128"))?;
             let piece = u64::from(byte & 0x7F);
             if i == 9 {
-                if byte & 0x80 != 0 || piece > 1 {
-                    return Err(Error::malformed(start, "leb128 overflow"));
+                if byte & 0x80 != 0 {
+                    return Err(Error::malformed(start, "integer representation too long"));
+                }
+                if piece > 1 {
+                    return Err(Error::malformed(start, "integer too large"));
                 }
                 return Ok(result | (piece << 63));
             }
@@ -204,8 +210,11 @@ impl<'a> Reader<'a> {
                 } else {
                     unused == unused_mask
                 };
-                if byte & 0x80 != 0 || !sign_ok {
-                    return Err(Error::malformed(start, "leb128 overflow"));
+                if byte & 0x80 != 0 {
+                    return Err(Error::malformed(start, "integer representation too long"));
+                }
+                if !sign_ok {
+                    return Err(Error::malformed(start, "integer too large"));
                 }
                 result |= (piece & payload_mask) << shift;
                 if sign != 0 && bits < 64 {

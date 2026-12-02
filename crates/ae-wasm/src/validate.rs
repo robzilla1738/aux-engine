@@ -695,9 +695,11 @@ impl Checker<'_> {
             0xD0 => self.ref_null(reader, offset),
             0xD1 => self.ref_is_null(),
             0xD2 => self.ref_func(reader),
+            0xD3 => self.ref_eq(),
             0xD4 => self.ref_as_non_null(),
             0xD5 => self.br_on_null(reader),
             0xD6 => self.br_on_non_null(reader),
+            0xFB => self.gc_prefixed(reader),
             0xFC => self.trunc_sat(reader),
             0xFD => self.simd(reader, offset),
             byte if unsupported_opcode(byte) => Err(Error::unsupported("instruction")),
@@ -2318,6 +2320,48 @@ impl Checker<'_> {
     /// memory. Any other immediate stays unsupported. A missing immediate, or
     /// a missing `table.size`, `table.init`, `elem.drop`, `table.copy`,
     /// `table.grow`, or `table.fill` index, is malformed.
+    /// `ref.eq`: both operands are nullable `eq` references; the result is `i32`.
+    ///
+    /// Spec: WebAssembly 3.0 §3.3.4 (Reference Instructions).
+    fn ref_eq(&mut self) -> Result<bool, Error> {
+        let eq = ValType::Ref(RefType {
+            nullable: true,
+            heap: HeapType::Abstract(AbstractHeap::Eq),
+        });
+        self.pop_expect(eq)?;
+        self.pop_expect(eq)?;
+        self.push_val(ValType::I32)?;
+        self.ops.push(Op::RefEq);
+        Ok(false)
+    }
+
+    /// GC-prefixed instructions. Only the `i31` reference instructions are
+    /// implemented; struct and array instructions remain unsupported.
+    fn gc_prefixed(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        match reader.u32()? {
+            0x1C => {
+                self.pop_expect(ValType::I32)?;
+                self.push_val(ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Abstract(AbstractHeap::I31),
+                }))?;
+                self.ops.push(Op::RefI31);
+            }
+            sub @ (0x1D | 0x1E) => {
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Abstract(AbstractHeap::I31),
+                }))?;
+                self.push_val(ValType::I32)?;
+                self.ops.push(Op::I31Get {
+                    signed: sub == 0x1D,
+                });
+            }
+            _ => return Err(Error::unsupported("instruction")),
+        }
+        Ok(false)
+    }
+
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
         match reader.u32()? {
             0x00 => self.cvt(Cvt::I32TruncSatF32S),
@@ -2884,5 +2928,6 @@ fn simd_scalar(shape: SimdShape) -> ValType {
 }
 
 fn unsupported_opcode(opcode: u8) -> bool {
-    matches!(opcode, 0xD3 | 0xFB)
+    let _ = opcode;
+    false
 }

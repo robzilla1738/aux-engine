@@ -297,6 +297,8 @@ pub enum WasmConst {
     RefFunc,
     /// Non-null reference of an opaque heap-type pattern (`ref.array`, `ref.struct`, `ref.i31`).
     RefNonNull(String),
+    /// Exact `i31` reference payload literal.
+    RefI31(u32),
     /// Official nondeterministic `(either ...)` result pattern.
     Either(Vec<WasmConst>),
     /// External host reference.
@@ -326,6 +328,8 @@ pub enum WasmValue {
     RefExtern(u32),
     /// Host reference.
     RefHost(u32),
+    /// Non-null unboxed `i31` reference payload.
+    RefI31(u32),
 }
 
 /// Classification of an executor-reported error.
@@ -727,6 +731,10 @@ pub fn result_matches(pattern: &WasmConst, value: &WasmValue) -> bool {
             .is_none_or(|expected| null_heap_matches(actual, expected)),
         (WasmConst::RefFunc, WasmValue::RefFunc) => true,
         (WasmConst::RefNonNull(_), WasmValue::RefFunc) => true,
+        (WasmConst::RefNonNull(heap), WasmValue::RefI31(_)) => {
+            heap == "ref.i31" || heap == "ref.eq"
+        }
+        (WasmConst::RefI31(expected), WasmValue::RefI31(actual)) => expected == actual,
         (WasmConst::Either(alternatives), actual) => alternatives
             .iter()
             .any(|alternative| result_matches(alternative, actual)),
@@ -1558,33 +1566,11 @@ fn parse_const(sexp: &Sexp, result_pattern: bool) -> Result<WasmConst, WastError
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(WasmConst::Either(alternatives))
         }
-        kind @ ("ref.array" | "ref.struct" | "ref.i31" | "ref.eq") if result_pattern => {
-            if items.len() != 1 {
-                return Err(WastError::structure(format!(
-                    "bare {kind} reference pattern takes no operand"
-                )));
-            }
-            Ok(WasmConst::RefNonNull(kind.to_owned()))
-        }
-        "ref.null" => {
-            if items.len() == 1 && result_pattern {
-                return Ok(WasmConst::RefNull(None));
-            }
-            if items.len() != 2 {
-                return Err(WastError::structure("ref.null expects one heap type"));
-            }
-            Ok(WasmConst::RefNull(Some(
-                atom_item(items.get(1), "ref.null heap type")?.to_owned(),
-            )))
-        }
-        "ref.func" => {
-            if items.len() == 1 && result_pattern {
-                Ok(WasmConst::RefFunc)
-            } else {
-                Err(WastError::structure(
-                    "bare ref.func is supported only as an assert_return result pattern",
-                ))
-            }
+        kind if matches!(kind, "ref.null" | "ref.func")
+            || (result_pattern
+                && matches!(kind, "ref.array" | "ref.struct" | "ref.eq" | "ref.i31")) =>
+        {
+            parse_ref_pattern(items, kind)
         }
         "ref.extern" | "ref.host" => {
             if items.len() == 1 && result_pattern && kind == "ref.extern" {
@@ -1606,6 +1592,56 @@ fn parse_const(sexp: &Sexp, result_pattern: bool) -> Result<WasmConst, WastError
         other => Err(WastError::structure(format!(
             "unsupported constant/result pattern '{other}'"
         ))),
+    }
+}
+
+/// Reference result patterns: bare heap-type patterns match any non-null
+/// reference of the hierarchy, `(ref.i31 N)` matches an exact payload, and
+/// `(ref.null ...)` matches nulls.
+fn parse_ref_pattern(items: &[Sexp], kind: &str) -> Result<WasmConst, WastError> {
+    match kind {
+        "ref.array" | "ref.struct" | "ref.eq" => {
+            if items.len() != 1 {
+                return Err(WastError::structure(format!(
+                    "bare {kind} reference pattern takes no operand"
+                )));
+            }
+            Ok(WasmConst::RefNonNull(kind.to_owned()))
+        }
+        "ref.i31" => {
+            if items.len() == 1 {
+                return Ok(WasmConst::RefNonNull("ref.i31".to_owned()));
+            }
+            if items.len() != 2 {
+                return Err(WastError::structure("ref.i31 expects one payload literal"));
+            }
+            let literal = atom_item(items.get(1), "i31 payload")?;
+            let value = parse_natural(literal)?;
+            if value > 0x7FFF_FFFF {
+                return Err(WastError::structure("i31 payload out of range"));
+            }
+            Ok(WasmConst::RefI31(value))
+        }
+        "ref.null" => {
+            if items.len() == 1 {
+                return Ok(WasmConst::RefNull(None));
+            }
+            if items.len() != 2 {
+                return Err(WastError::structure("ref.null expects one heap type"));
+            }
+            Ok(WasmConst::RefNull(Some(
+                atom_item(items.get(1), "ref.null heap type")?.to_owned(),
+            )))
+        }
+        _ => {
+            if items.len() == 1 {
+                Ok(WasmConst::RefFunc)
+            } else {
+                Err(WastError::structure(
+                    "bare ref.func is supported only as an assert_return result pattern",
+                ))
+            }
+        }
     }
 }
 

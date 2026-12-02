@@ -2266,6 +2266,10 @@ fn scan_const_expr(reader: &Reader<'_>) -> Result<(), Error> {
             0xD0 => {
                 scan.s33()?;
             }
+            0xFB => match scan.u32()? {
+                0x1C..=0x1E => {}
+                _ => return Err(Error::unsupported("instruction")),
+            },
             0xFC => match scan.u32()? {
                 0x00..=0x07 => {}
                 0x08 | 0x0A | 0x0C | 0x0E => {
@@ -2281,7 +2285,7 @@ fn scan_const_expr(reader: &Reader<'_>) -> Result<(), Error> {
                 let at = scan.abs();
                 scan_simd(&mut scan, at)?
             }
-            0xD3 | 0xFB => return Err(Error::unsupported("instruction")),
+            0xD3 => {}
             byte => {
                 return Err(Error::malformed_owned(
                     offset,

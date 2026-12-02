@@ -715,6 +715,7 @@ fn const_to_value(value: &WasmConst) -> Result<Value, WasmExecutionError> {
             }),
         },
         WasmConst::V128(bytes) => Ok(Value::V128(*bytes)),
+        WasmConst::RefI31(bits) => Ok(Value::I31Ref(*bits)),
         WasmConst::V128Lanes(_) => Err(WasmExecutionError {
             kind: WasmExecutionErrorKind::Unsupported,
             message: "lane-pattern SIMD constants are assertion expectations, not concrete inputs"
@@ -751,6 +752,7 @@ fn wasm_value(value: Value) -> WasmValue {
             WasmValue::RefExtern(u32::try_from(identity).unwrap_or(u32::MAX))
         }
         Value::ExternRef(None) => WasmValue::RefNull("extern".to_string()),
+        Value::I31Ref(bits) => WasmValue::RefI31(bits),
         Value::NullRef(heap) => WasmValue::RefNull(
             match heap {
                 AbstractHeap::Any => "any",

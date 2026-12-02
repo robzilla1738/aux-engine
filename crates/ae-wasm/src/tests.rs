@@ -3111,11 +3111,12 @@ fn br_on_null_branches_only_when_null() -> Result<(), Error> {
             detail: "type mismatch"
         })
     ));
+    // `ref.eq` is implemented, so an empty operand stack is a type mismatch.
     let ref_eq = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xD3])?;
     assert!(matches!(
         Module::parse(&ref_eq),
-        Err(Error::Unsupported {
-            detail: "instruction"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     Ok(())
@@ -3968,12 +3969,9 @@ fn i32_add_initializes_the_global_and_the_offsets() -> Result<(), Error> {
         })
     ));
     let gc = module_bytes(&[section(6, &[1, 0x7f, 0x00, 0x41, 0x01, 0xFB])?]);
-    assert!(matches!(
-        Module::parse(&gc),
-        Err(Error::Unsupported {
-            detail: "instruction"
-        })
-    ));
+    // The truncated `0xFB` sub-opcode is a malformed stream before the
+    // unsupported-instruction classification can apply.
+    assert!(matches!(Module::parse(&gc), Err(Error::Malformed { .. })));
     Ok(())
 }
 
@@ -6609,7 +6607,8 @@ fn exn_id(value: Value) -> Result<u32, Error> {
         | Value::V128(_)
         | Value::ExternRef(_)
         | Value::FuncRef(_)
-        | Value::NullRef(_) => Err(Error::broken("exception")),
+        | Value::NullRef(_)
+        | Value::I31Ref(_) => Err(Error::broken("exception")),
     }
 }
 

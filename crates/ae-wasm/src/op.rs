@@ -628,6 +628,17 @@ pub(crate) enum Op {
     RefAsNonNull,
     /// `ref.func` of a function index in this module.
     RefFunc(u32),
+    /// `ref.i31`: convert the low 31 bits of an `i32` into a non-null
+    /// unboxed `i31` reference.
+    RefI31,
+    /// `i31.get_s` / `i31.get_u`: extract the payload of an `i31` reference,
+    /// trapping on null. Signed extraction sign-extends from bit 30.
+    I31Get {
+        signed: bool,
+    },
+    /// `ref.eq`: equality of two nullable `eq` references. Nulls compare
+    /// equal to each other; `i31` payloads compare bitwise.
+    RefEq,
     Drop,
     Select,
     LocalGet(u32),

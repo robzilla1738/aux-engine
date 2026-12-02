@@ -3156,6 +3156,7 @@ impl InstrCompiler<'_, '_> {
                 return Ok(());
             }
             "ref.is_null" => op!(0xD1),
+            "ref.eq" => op!(0xD3),
             "ref.as_non_null" => op!(0xD4),
             "throw_ref" => op!(0x0A),
             _ => {}
@@ -3477,17 +3478,25 @@ impl InstrCompiler<'_, '_> {
                 );
                 Ok(())
             }
+            "ref.i31" => {
+                self.out.push(0xFB);
+                uleb(self.out, 0x1C);
+                Ok(())
+            }
+            "i31.get_s" | "i31.get_u" => {
+                self.out.push(0xFB);
+                uleb(self.out, if name == "i31.get_s" { 0x1D } else { 0x1E });
+                Ok(())
+            }
             _ if name.starts_with("struct.")
                 || name.starts_with("array.")
                 || name.starts_with("ref.cast")
                 || name.starts_with("ref.test")
-                || name.starts_with("br_on_cast")
-                || name.starts_with("ref.i31")
-                || name.starts_with("i31.") =>
+                || name.starts_with("br_on_cast") =>
             {
                 Err(WatError::unsupported(
                     "gc",
-                    "GC reference-value execution is not implemented by ae-wasm",
+                    "GC struct/array reference-value execution is not implemented by ae-wasm",
                 ))
             }
             "current_memory"

@@ -561,7 +561,30 @@ pub(crate) struct StoreInner {
     /// to the keys of every type it is a declared subtype of, including
     /// itself. Entries are structural and therefore valid across modules.
     type_ancestors: BTreeMap<Box<str>, BTreeSet<Box<str>>>,
+    /// Internal objects externalized by `extern.convert_any`, in the order
+    /// their extern identities were issued. Identity `EXTERN_BASE + index`
+    /// refers to entry `index`.
+    extern_objects: Vec<InternedObject>,
+    /// Reverse interning map so repeated conversions of the same object
+    /// yield the same extern identity.
+    extern_intern: BTreeMap<InternedObject, u64>,
 }
+
+/// An internal reference externalized through `extern.convert_any`. Copies
+/// compare by object identity — arena indices — which is exactly the
+/// reference equality the spec requires of round-tripped conversions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InternedObject {
+    Struct(u32),
+    Array(u32),
+    I31(u32),
+}
+
+/// Extern identities issued to internalized objects start here and count
+/// upward. Host identities are small embedder-chosen values by contract, so
+/// the ranges never collide in practice; the reverse map is authoritative,
+/// meaning any extern value in this range denotes the interned object.
+pub(crate) const EXTERN_BASE: u64 = 1 << 62;
 
 /// Allocated array object. Packed `i8`/`i16` elements hold their low bits
 /// in `I32` values, mirroring struct field storage.
@@ -996,9 +1019,16 @@ impl Instance {
                     instances,
                     arrays,
                     structs,
+                    extern_objects,
+                    extern_intern,
                     ..
                 } = &mut *inner;
-                let mut arenas = GcArenas { arrays, structs };
+                let mut arenas = GcArenas {
+                    arrays,
+                    structs,
+                    extern_objects,
+                    extern_intern,
+                };
                 let env = instances.get(env_index).ok_or(Error::broken("instance"))?;
                 let values = env
                     .globals
@@ -1052,12 +1082,19 @@ impl Instance {
                     instances,
                     arrays,
                     structs,
+                    extern_objects,
+                    extern_intern,
                     ..
                 } = &mut *inner;
                 let env = instances
                     .get_mut(env_index)
                     .ok_or(Error::broken("instance"))?;
-                let mut arenas = GcArenas { arrays, structs };
+                let mut arenas = GcArenas {
+                    arrays,
+                    structs,
+                    extern_objects,
+                    extern_intern,
+                };
                 init_table_initializers(
                     &env.module,
                     &values,
@@ -1451,6 +1488,32 @@ impl StoreInner {
     fn signature(&self, env: usize, index: usize) -> Result<FuncType, Error> {
         let index = u32::try_from(index).map_err(|_| Error::broken("function"))?;
         self.env(env)?.module.func_type(index).cloned()
+    }
+
+    /// Extern identity of an internal object, allocating one on first
+    /// conversion. Repeated conversions of the same object intern to the
+    /// same identity, preserving reference equality through the extern
+    /// hierarchy exactly as the spec requires.
+    fn intern_extern(&mut self, object: InternedObject) -> Result<u64, Error> {
+        if let Some(id) = self.extern_intern.get(&object) {
+            return Ok(*id);
+        }
+        let index =
+            u64::try_from(self.extern_objects.len()).map_err(|_| Error::resource("externs"))?;
+        let id = EXTERN_BASE
+            .checked_add(index)
+            .ok_or(Error::resource("externs"))?;
+        self.extern_objects.push(object);
+        self.extern_intern.insert(object, id);
+        Ok(id)
+    }
+
+    /// The internal object behind an extern identity, when it interned one.
+    fn extern_object(&self, id: u64) -> Option<InternedObject> {
+        let index = id.checked_sub(EXTERN_BASE)?;
+        self.extern_objects
+            .get(usize::try_from(index).ok()?)
+            .copied()
     }
 
     /// Representation-family conformance of a value against a type, with the
@@ -2625,14 +2688,40 @@ impl StoreInner {
             // the extern and any hierarchies, but nulls are hierarchy-tagged,
             // so the conversions re-tag only null representations.
             Op::AnyConvertExtern => {
-                if matches!(stack.last(), Some(Value::ExternRef(None))) {
-                    *stack.last_mut().ok_or(Error::broken("convert"))? =
-                        Value::NullRef(crate::types::AbstractHeap::None);
+                // Interned identities restore their original object, so a
+                // round trip through the extern hierarchy preserves identity.
+                let restore = match stack.last() {
+                    Some(Value::ExternRef(None)) => {
+                        Some(Value::NullRef(crate::types::AbstractHeap::None))
+                    }
+                    Some(Value::ExternRef(Some(id))) => match self.extern_object(*id) {
+                        Some(InternedObject::Struct(index)) => Some(Value::StructRef(index)),
+                        Some(InternedObject::Array(index)) => Some(Value::ArrayRef(index)),
+                        Some(InternedObject::I31(bits)) => Some(Value::I31Ref(bits)),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                if let Some(value) = restore {
+                    *stack.last_mut().ok_or(Error::broken("convert"))? = value;
                 }
             }
             Op::ExternConvertAny => {
-                if matches!(stack.last(), Some(Value::NullRef(_))) {
-                    *stack.last_mut().ok_or(Error::broken("convert"))? = Value::ExternRef(None);
+                let convert = match stack.last() {
+                    Some(Value::NullRef(_)) => Some(Value::ExternRef(None)),
+                    Some(Value::StructRef(index)) => Some(Value::ExternRef(Some(
+                        self.intern_extern(InternedObject::Struct(*index))?,
+                    ))),
+                    Some(Value::ArrayRef(index)) => Some(Value::ExternRef(Some(
+                        self.intern_extern(InternedObject::Array(*index))?,
+                    ))),
+                    Some(Value::I31Ref(bits)) => Some(Value::ExternRef(Some(
+                        self.intern_extern(InternedObject::I31(*bits))?,
+                    ))),
+                    _ => None,
+                };
+                if let Some(value) = convert {
+                    *stack.last_mut().ok_or(Error::broken("convert"))? = value;
                 }
             }
             Op::RefTest { nullable, heap } => {
@@ -4934,6 +5023,24 @@ fn eval_elem_item(
 struct GcArenas<'a, 'b> {
     arrays: &'a mut Vec<ArrayObj>,
     structs: &'b mut Vec<StructObj>,
+    extern_objects: &'a mut Vec<InternedObject>,
+    extern_intern: &'a mut BTreeMap<InternedObject, u64>,
+}
+
+/// Intern an object during instantiation-time constant evaluation, mirroring
+/// `StoreInner::intern_extern`.
+fn intern_extern_in(arenas: &mut GcArenas<'_, '_>, object: InternedObject) -> Result<u64, Error> {
+    if let Some(id) = arenas.extern_intern.get(&object) {
+        return Ok(*id);
+    }
+    let index =
+        u64::try_from(arenas.extern_objects.len()).map_err(|_| Error::resource("externs"))?;
+    let id = EXTERN_BASE
+        .checked_add(index)
+        .ok_or(Error::resource("externs"))?;
+    arenas.extern_objects.push(object);
+    arenas.extern_intern.insert(object, id);
+    Ok(id)
 }
 
 /// Evaluate an element segment's constant expression. Unlike numeric extended
@@ -5086,15 +5193,44 @@ fn eval_elem_const(
                 stack.push(Value::ArrayRef(index));
             }
             ConstOp::ExternConvertAny => {
-                if matches!(stack.last(), Some(Value::NullRef(_))) {
-                    *stack.last_mut().ok_or(Error::broken("element item"))? =
-                        Value::ExternRef(None);
+                let convert =
+                    match stack.last() {
+                        Some(Value::NullRef(_)) => Some(Value::ExternRef(None)),
+                        Some(Value::StructRef(index)) => Some(Value::ExternRef(Some(
+                            intern_extern_in(arenas, InternedObject::Struct(*index))?,
+                        ))),
+                        Some(Value::ArrayRef(index)) => Some(Value::ExternRef(Some(
+                            intern_extern_in(arenas, InternedObject::Array(*index))?,
+                        ))),
+                        Some(Value::I31Ref(bits)) => Some(Value::ExternRef(Some(
+                            intern_extern_in(arenas, InternedObject::I31(*bits))?,
+                        ))),
+                        _ => None,
+                    };
+                if let Some(value) = convert {
+                    *stack.last_mut().ok_or(Error::broken("element item"))? = value;
                 }
             }
             ConstOp::AnyConvertExtern => {
-                if matches!(stack.last(), Some(Value::ExternRef(None))) {
-                    *stack.last_mut().ok_or(Error::broken("element item"))? =
-                        Value::NullRef(crate::types::AbstractHeap::None);
+                let restore = match stack.last() {
+                    Some(Value::ExternRef(None)) => {
+                        Some(Value::NullRef(crate::types::AbstractHeap::None))
+                    }
+                    Some(Value::ExternRef(Some(id))) => {
+                        let index = id.checked_sub(EXTERN_BASE);
+                        match index.and_then(|i| {
+                            arenas.extern_objects.get(usize::try_from(i).ok()?).copied()
+                        }) {
+                            Some(InternedObject::Struct(index)) => Some(Value::StructRef(index)),
+                            Some(InternedObject::Array(index)) => Some(Value::ArrayRef(index)),
+                            Some(InternedObject::I31(bits)) => Some(Value::I31Ref(bits)),
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(value) = restore {
+                    *stack.last_mut().ok_or(Error::broken("element item"))? = value;
                 }
             }
         }

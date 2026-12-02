@@ -130,7 +130,11 @@
 //! a non-null exnref parameter or result.
 //! Nullable externref values can cross host calls and be stored in locals and
 //! globals. Non-null externref parameters, results, and globals are supported.
-//! Nullable externref tables store those same host identities. A non-null
+//! Nullable externref tables store those same host identities. Objects
+//! externalized by `extern.convert_any` intern to extern identities in the
+//! `1 << 62` range, so embedders should keep host identities small; the
+//! interning is authoritative and round-trips object identity exactly.
+//! A non-null
 //! funcref or externref table has no null default. Active elements must
 //! initialize every index in `0..minimum`, and `table.set`, `table.grow`, and
 //! `table.fill` reject null. `0x63 0x70` and `0x63 0x6F` stay nullable.

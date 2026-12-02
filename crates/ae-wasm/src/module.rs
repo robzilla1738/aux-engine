@@ -43,8 +43,8 @@
 //! An active element segment is dropped after its instantiation copy. The
 //! start section (§5.5.11) is one function index. That function runs once
 //! after element and data initialization, and its type has no parameters and
-//! no results. Prefix `0x02` is active on memory 0, and a non-zero memory
-//! index is rejected. The data count section is optional. A present count
+//! no results. Prefix `0x02` is active on its explicit memory index, which
+//! may be nonzero. The data count section is optional. A present count
 //! must equal the number of data segments. A tag section sits after memory and
 //! before global. Each tag is attribute `0x00` and a function type with no
 //! results. `throw` pops those parameters. A `try_table` catch branches to its
@@ -187,11 +187,15 @@ pub(crate) struct DataSegment {
     pub bytes: Vec<u8>,
 }
 
-/// Active on memory 0, or passive. Passive does not require a memory.
+/// Active on its selected memory, or passive. Passive does not require a memory.
+///
+/// Spec: WebAssembly 3.0 §2.5.8 (Data Segments). The memory index is explicit
+/// in prefix `0x02` and is 0 for prefix `0x00`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DataMode {
-    /// Constant i32 offset, same expression as an active element offset.
-    Active(ElemOffset),
+    /// Memory index and constant i32 offset. The offset uses the same
+    /// expression form as an active element offset.
+    Active { memory: u32, offset: ElemOffset },
     /// Not copied at instantiation.
     Passive,
 }
@@ -678,6 +682,12 @@ fn abstract_heap(tag: u8) -> Option<AbstractHeap> {
     })
 }
 
+/// Parse one memory type.
+///
+/// Spec: WebAssembly 3.0 §5.3.9 (Limits) and §5.3.12 (Memory Types). Core
+/// 3.0 encodes i32 memories with flags `0x00` and `0x01`; flags `0x04` and
+/// `0x05` are the memory64 grammar productions and are outside ae-wasm's
+/// supported i32-memory subset. All other flags are malformed in core 3.0.
 fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
     let offset = reader.abs();
     match reader.u8()? {
@@ -687,8 +697,7 @@ fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
             let max = reader.u64()?;
             check_i32_limits(min, Some(max))
         }
-        0x02 | 0x03 => Err(Error::unsupported("shared memory")),
-        0x04..=0x07 => Err(Error::unsupported("memory64")),
+        0x04 | 0x05 => Err(Error::unsupported("memory64")),
         _ => Err(Error::malformed(offset, "memory limits")),
     }
 }
@@ -1290,9 +1299,10 @@ fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<ElemI
     Ok(funcs)
 }
 
-/// Spec: WebAssembly 3.0 §5.5.14. Prefix `0x00` is active on memory 0.
-/// Prefix `0x01` is passive and does not require a memory. Prefix `0x02`
-/// is active on memory 0. A non-zero memory index is rejected.
+/// Spec: WebAssembly 3.0 §5.5.14 (Data Section). Prefix `0x00` is active
+/// on memory 0. Prefix `0x01` is passive and does not require a memory.
+/// Prefix `0x02` is active on its explicit memory index, which may be
+/// nonzero and must exist in the memory index space.
 fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     module
@@ -1319,19 +1329,21 @@ fn parse_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
 
 /// Prefix `0x02`: `memidx`, then the same offset and bytes as prefix `0x00`.
 ///
-/// Only memory 0 is copied. The index is valid when `to_index(index)` is
-/// inside `module.memories`, and only index 0 is accepted. A second memory
-/// is not a data target. No memory, and any other index, is `"memory index"`.
+/// Spec: WebAssembly 3.0 §5.5.14 (Data Section). The memory index may name
+/// any imported or defined memory in the module's memory index space. An
+/// out-of-range index is invalid.
 fn parse_indexed_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let index = reader.u32()?;
     let offset = parse_elem_offset(reader, module)?;
     let bytes = read_data_bytes(reader)?;
-    let memory_ok = to_index(index)? < module.memories.len();
-    if !memory_ok || index != 0 {
+    if to_index(index)? >= module.memories.len() {
         return Err(Error::invalid("memory index"));
     }
     module.data.push(DataSegment {
-        mode: DataMode::Active(offset),
+        mode: DataMode::Active {
+            memory: index,
+            offset,
+        },
         bytes,
     });
     Ok(())
@@ -1344,7 +1356,7 @@ fn parse_active_data(reader: &mut Reader<'_>, module: &mut Module) -> Result<(),
         return Err(Error::invalid("data memory"));
     }
     module.data.push(DataSegment {
-        mode: DataMode::Active(offset),
+        mode: DataMode::Active { memory: 0, offset },
         bytes,
     });
     Ok(())
@@ -1363,6 +1375,10 @@ fn read_data_bytes(reader: &mut Reader<'_>) -> Result<Vec<u8>, Error> {
 
 fn parse_memories(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
+    module
+        .memories
+        .try_reserve(count)
+        .map_err(|_| Error::resource("memories"))?;
     for _ in 0..count {
         let ty = parse_memtype(reader)?;
         module.memories.push(Memory {

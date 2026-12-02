@@ -48,13 +48,15 @@
 //! operators, min, max, copysign, little-endian f32/f64 loads and stores,
 //! non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, saturating truncations, `memory.fill`,
-//! `memory.copy`, and `memory.init` on the one linear memory. `data.drop`
-//! empties one segment and does not write memory. Active data segments with
-//! prefix `0x00` initialize memory 0 at instantiation and are then dropped.
-//! Passive segments with prefix `0x01` stay until `memory.init` copies them or
-//! `data.drop` empties them. Prefix `0x02` is active on memory 0, and a
-//! non-zero memory index is rejected. The data count section is optional. A
-//! present count must equal the number of data segments. A tag section sits
+//! `memory.copy`, and `memory.init` on every linear memory in the module's
+//! memory index space. `data.drop` empties one segment and does not write
+//! memory. Active data segments with prefix `0x00` initialize memory 0 at
+//! instantiation and are then dropped. Passive segments with prefix `0x01`
+//! stay until `memory.init` copies them or `data.drop` empties them. Prefix
+//! `0x02` is active on its explicit memory index, which may be nonzero.
+//! Memory loads, stores, size, grow, fill, copy, and init select their memory
+//! according to WebAssembly 3.0 §5.4.5, §3.4.5, and §4.6.5. The data count
+//! section is optional. A present count must equal the number of data segments. A tag section sits
 //! after memory and before global. Each tag is attribute `0x00` and a function
 //! type with no results. `throw` pops those parameters. A `try_table` catch
 //! branches to its label with them. `catch_all` branches with no values.
@@ -140,7 +142,8 @@
 //! Spec: SPEC.md §15.
 //!
 //! Struct and array types are decoded. Structs are allocated in `ae-gc`.
-//! Array values, GC opcodes, and machine code are outside this slice.
+//! Memory64 (`0x04` and `0x05` limits flags), array values, GC opcodes, and
+//! machine code are outside this slice.
 //! This crate does not run the WebAssembly specification suite or WPT.
 
 mod binary;

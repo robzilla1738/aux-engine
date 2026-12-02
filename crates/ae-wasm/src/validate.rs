@@ -1231,21 +1231,29 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    /// Decode a load/store memory argument.
+    ///
+    /// Spec: WebAssembly 3.0 §5.4.5 (Memory Instructions). Bit 6 of the
+    /// flags value is the multi-memory flag: values below `0x40` encode no
+    /// memory index and use memory 0; values `0x40..0x7F` encode an explicit
+    /// `memidx` before the offset. Values at or above `0x80` have no binary
+    /// grammar production and are malformed.
     fn memarg(&self, reader: &mut Reader<'_>, access: u32) -> Result<(u32, u32), Error> {
+        let at = reader.abs();
         let flags = reader.u32()?;
         if flags >= 128 {
-            return Err(Error::unsupported("memory immediate"));
+            return Err(Error::malformed(at, "memory immediate"));
         }
         let (align, mem) = if flags >= 64 {
             (flags - 64, reader.u32()?)
         } else {
             (flags, 0)
         };
+        let offset = reader.u64()?;
         self.memory_index(mem)?;
         if !alignment_ok(align, access) {
             return Err(Error::invalid("alignment"));
         }
-        let offset = reader.u64()?;
         if offset > u64::from(u32::MAX) {
             return Err(Error::invalid("memory offset"));
         }

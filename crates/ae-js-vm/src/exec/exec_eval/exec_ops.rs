@@ -406,6 +406,43 @@ impl<'gc> Interp<'gc> {
         self.set_str(obj, "length", Val::number(len), true)
     }
 
+    /// `ObjectDefineProperties` (ECMA-262 §20.1.2.3.1). Enumerable own string
+    /// and symbol keys of the properties object are read in own-key order and
+    /// each descriptor is validated/applied before the next one is observed.
+    pub(crate) fn object_define_properties(
+        &mut self,
+        obj: Val<'gc>,
+        props: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(obj)? {
+            return Err(self.type_error("Object.defineProperties target is not an object"));
+        }
+        let props = self.to_object(props)?;
+        let keys = self.own_property_keys(props)?;
+        let mut descriptors = Vec::new();
+        for key in keys {
+            let enumerable = self
+                .own_property(props, &key)?
+                .is_some_and(|desc| desc.enumerable);
+            if !enumerable {
+                continue;
+            }
+            let desc = self.get(props, key.clone(), props)?;
+            let key_value = match &key {
+                PKey::Index(index) => self.new_string(&index.to_string())?,
+                PKey::Str(text) => self.new_string(text)?,
+                PKey::Sym(id) => Val::symbol(*id),
+            };
+            descriptors.push((key_value, desc));
+        }
+        // ObjectDefineProperties reads every descriptor before defining any of
+        // them, so definitions cannot affect subsequent descriptor observation.
+        for (key_value, desc) in descriptors {
+            self.define_property(obj, key_value, desc)?;
+        }
+        Ok(obj)
+    }
+
     pub(crate) fn own_keys(
         &mut self,
         obj: Val<'gc>,

@@ -193,6 +193,7 @@ pub(crate) const N_STORAGE_SET: u32 = 247;
 pub(crate) const N_STORAGE_REMOVE: u32 = 248;
 pub(crate) const N_STORAGE_CLEAR: u32 = 249;
 pub(crate) const N_WINDOW_STORAGE: u32 = 250;
+pub(crate) const N_OBJ_DEFINE_PROPERTIES: u32 = 251;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -1091,6 +1092,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 3,
             },
             Method {
+                name: "defineProperties",
+                id: N_OBJ_DEFINE_PROPERTIES,
+                length: 2,
+            },
+            Method {
                 name: "create",
                 id: N_OBJ_CREATE,
                 length: 2,
@@ -1596,6 +1602,7 @@ pub(crate) fn call<'gc>(
         N_OBJ_GET_PROTO => get_proto_builtin(vm, arg(0)),
         N_OBJ_SET_PROTO => set_proto_builtin(vm, arg(0), arg(1)),
         N_OBJ_DEFINE => define_property(vm, arg(0), arg(1), arg(2)),
+        N_OBJ_DEFINE_PROPERTIES => vm.object_define_properties(arg(0), arg(1)),
         N_OBJ_CREATE => object_create(vm, arg(0), arg(1)),
         N_OBJ_PREVENT => prevent(vm, arg(0)),
         N_OBJ_IS_EXT => is_extensible(vm, arg(0)),
@@ -2278,12 +2285,7 @@ fn object_create<'gc>(
     let obj = vm.new_object()?;
     vm.set_prototype(obj, proto, true)?;
     if !vm.is_undefined(props) {
-        let keys = vm.own_keys(props, true)?;
-        for key in keys {
-            let desc = vm.get_str(props, &key)?;
-            let key_val = vm.new_string(&key)?;
-            vm.define_property(obj, key_val, desc)?;
-        }
+        vm.object_define_properties(obj, props)?;
     }
     Ok(obj)
 }

@@ -665,6 +665,13 @@ fn execute_target(
     }
 }
 
+/// The reference test runner accepts a failure when the produced message
+/// starts with the expected text: suite expectations are minimum prefixes,
+/// not exact strings. Spec: wasm-spec test harness `assert_message`.
+fn error_message_matches(actual: &str, expected: &str) -> bool {
+    actual.starts_with(expected)
+}
+
 fn expect_error(
     outcome: Result<Vec<WasmValue>, WasmExecutionError>,
     expected_kind: WasmExecutionErrorKind,
@@ -677,10 +684,12 @@ fn expect_error(
             actual: err.kind,
             message: err.message,
         },
-        Err(err) if err.message != expected_message => WastCommandStatus::ErrorMessageMismatch {
-            expected: expected_message.to_owned(),
-            actual: err.message,
-        },
+        Err(err) if !error_message_matches(&err.message, expected_message) => {
+            WastCommandStatus::ErrorMessageMismatch {
+                expected: expected_message.to_owned(),
+                actual: err.message,
+            }
+        }
         Err(_) => WastCommandStatus::Match,
     }
 }

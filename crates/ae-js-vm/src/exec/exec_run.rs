@@ -39,11 +39,6 @@ fn canonical_index(text: &str) -> Option<u32> {
 }
 
 pub(crate) fn parse_key(text: &str) -> PKey {
-    if let Some(rest) = text.strip_prefix('\0') {
-        if let Ok(id) = rest.parse::<u32>() {
-            return PKey::Sym(id);
-        }
-    }
     if let Some(index) = canonical_index(text) {
         return PKey::Index(index);
     }

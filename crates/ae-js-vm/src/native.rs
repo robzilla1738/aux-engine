@@ -120,6 +120,8 @@ pub(crate) const N_TA_INDEX_OF: u32 = 165;
 pub(crate) const N_TA_INCLUDES: u32 = 166;
 pub(crate) const N_TA_FOR_EACH: u32 = 167;
 pub(crate) const N_TA_VALUES: u32 = 168;
+pub(crate) const N_TA_KEYS: u32 = 175;
+pub(crate) const N_TA_ENTRIES: u32 = 176;
 pub(crate) const N_DATA_VIEW: u32 = 169;
 pub(crate) const N_DV_BUFFER: u32 = 170;
 pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
@@ -128,7 +130,7 @@ pub(crate) const N_DV_GET: u32 = 173;
 pub(crate) const N_DV_SET: u32 = 174;
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
-    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
+    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id) || id == N_TA_KEYS || id == N_TA_ENTRIES
 }
 
 /// Hidden array of canonical cells for symbol WeakMap keys.
@@ -3521,7 +3523,7 @@ fn rooted_typed_protos<'gc>(
 }
 
 /// Spec: ECMA-262 §23.2, §25.1, and §25.3.
-/// `map`, `filter`, `reduce`, `sort`, `find`, `keys`, `entries`, `from`, and `of` are absent.
+/// `map`, `filter`, `reduce`, `sort`, `find`, `from`, and `of` are absent.
 /// `@@species` is absent. `SharedArrayBuffer` and `Atomics` are not installed.
 fn install_buffers<'gc>(
     scope: &mut GcScope<'gc>,
@@ -3673,6 +3675,16 @@ fn install_buffers<'gc>(
                 name: "forEach",
                 id: N_TA_FOR_EACH,
                 length: 1,
+            },
+            Method {
+                name: "keys",
+                id: N_TA_KEYS,
+                length: 0,
+            },
+            Method {
+                name: "entries",
+                id: N_TA_ENTRIES,
+                length: 0,
             },
         ],
     )?;

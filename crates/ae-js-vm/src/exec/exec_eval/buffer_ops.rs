@@ -11,7 +11,10 @@ use crate::bigint::BigInt;
 use crate::buffer::{
     self, EL_BIGINT64, element_is_bigint, element_name, element_size, is_auto_length,
 };
-use crate::cell::{JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_TYPED_ARRAY};
+use crate::cell::{
+    ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ITER,
+    KIND_TYPED_ARRAY,
+};
 use crate::native::{self, SYM_ITERATOR};
 
 use super::super::exec_run::{canonical_numeric_index, fail_gc};
@@ -86,6 +89,8 @@ impl<'gc> Interp<'gc> {
             native::N_TA_INCLUDES => self.ta_search(this, arg(0), arg(1), true),
             native::N_TA_FOR_EACH => self.ta_for_each(this, arg(0), arg(1)),
             native::N_TA_VALUES => self.ta_values(this),
+            native::N_TA_KEYS => self.typed_iterator(this, ITER_TA_KEY),
+            native::N_TA_ENTRIES => self.typed_iterator(this, ITER_TA_ENTRY),
             native::N_DATA_VIEW => {
                 self.data_view_ctor(arg(0), arg(1), arg(2), args.len(), new_target, construct)
             }
@@ -743,10 +748,23 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ta_values(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.typed_iterator(this, 0)
+    }
+
+    /// Spec: ECMA-262 §23.2.3.16 and §23.2.3.7. Validate before creating the cursor.
+    fn typed_iterator(&mut self, this: Val<'gc>, mode: u32) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
         let view = self.typed_view(cell)?;
         self.require_attached(view.buffer)?;
-        self.make_iterator(this)
+        let proto = self.iter_proto;
+        let iter = self.alloc_with(|token| {
+            let mut cursor = JsCell::blank(KIND_ITER);
+            cursor.proto = token.field(proto);
+            cursor.target = token.field(cell);
+            cursor.primitive_id = mode;
+            cursor
+        })?;
+        Ok(Val::from_cell(iter))
     }
 
     fn ta_at(&mut self, this: Val<'gc>, index: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

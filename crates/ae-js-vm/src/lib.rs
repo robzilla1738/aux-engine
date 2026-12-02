@@ -56,7 +56,7 @@
 //! Absent from this tier: modules, `async`, generators, `Proxy`,
 //! `Intl`, `Promise`, `Temporal`, `Date`, `SharedArrayBuffer`, `Atomics`,
 //! `@@species`, and `TypedArray` `from`, `of`, `map`, `filter`, `reduce`,
-//! `sort`, `find`, `keys`, and `entries`. `DataView` and the eleven typed-array
+//! `sort`, and `find`. `keys` and `entries` are present. `DataView` and the eleven typed-array
 //! kinds, including `BigInt64Array` and `BigUint64Array`, are present.
 //! Direct `eval` into the caller environment, and an x86-64 or executing JIT, are absent.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
@@ -999,7 +999,9 @@ mod tests {
         for source in [
             "typeof Uint8Array === 'function' && Uint8Array.BYTES_PER_ELEMENT === 1 && BigInt64Array.BYTES_PER_ELEMENT === 8",
             "Uint8Array.prototype.BYTES_PER_ELEMENT === 1 && Object.getPrototypeOf(Uint8Array.prototype) !== Object.prototype",
-            "Uint8Array.prototype.map === undefined && Uint8Array.prototype.filter === undefined && Uint8Array.prototype.reduce === undefined && Uint8Array.prototype.sort === undefined && Uint8Array.prototype.find === undefined && Uint8Array.prototype.keys === undefined && Uint8Array.prototype.entries === undefined && Uint8Array.from === undefined && Uint8Array.of === undefined",
+            "Uint8Array.prototype.map === undefined && Uint8Array.prototype.filter === undefined && Uint8Array.prototype.reduce === undefined && Uint8Array.prototype.sort === undefined && Uint8Array.prototype.find === undefined && Uint8Array.from === undefined && Uint8Array.of === undefined",
+            "var keyed = new Uint8Array([10, 20, 30]); var ks = []; for (const k of keyed.keys()) ks.push(k); var es = []; for (const e of keyed.entries()) es.push(e[0] + ':' + e[1]); ks.join(',') === '0,1,2' && es.join(',') === '0:10,1:20,2:30'",
+            "var detached = new Uint8Array([1, 2]); var cursor = detached.keys(); var first = cursor.next().value; detached.buffer.transfer(); var threw = false; try { cursor.next(); } catch (e) { threw = e instanceof TypeError; } var created = false; try { detached.entries(); } catch (e) { created = e instanceof TypeError; } first === 0 && threw && created",
             "typeof SharedArrayBuffer === 'undefined' && typeof Atomics === 'undefined'",
             "Array.isArray(new Uint8Array(1)) === false && Array.isArray([])",
             "var u32 = new Uint32Array([0x04030201]); var bytes = new Uint8Array(u32.buffer); bytes[0] === 1 && bytes[1] === 2 && bytes[2] === 3 && bytes[3] === 4",

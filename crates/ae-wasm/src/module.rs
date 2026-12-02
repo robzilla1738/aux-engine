@@ -133,6 +133,8 @@ pub(crate) struct Table {
     pub kind: ElemKind,
     pub nullable: bool,
     pub heap: HeapType,
+    /// Optional constant initializer applied to every slot at instantiation.
+    pub init: Option<GlobalInit>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1310,9 +1312,8 @@ fn parse_tables(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Erro
         .try_reserve(count)
         .map_err(|_| Error::resource("tables"))?;
     for _ in 0..count {
-        module
-            .tables
-            .push(parse_table(reader, false, &module.types)?);
+        let table = parse_table(reader, false, module)?;
+        module.tables.push(table);
     }
     Ok(())
 }
@@ -1323,8 +1324,23 @@ fn parse_tables(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Erro
 /// externref. `0x63` then a heap type is `(ref null ht)`. `0x64` then a heap
 /// type is `(ref ht)`. Only func (`-16`) and extern (`-17`) are accepted.
 /// Eq, struct, array, exn, and type indices stay `"table type"`.
-fn parse_table(reader: &mut Reader<'_>, imported: bool, types: &[DefType]) -> Result<Table, Error> {
-    let (kind, nullable, heap) = parse_table_reftype(reader, types)?;
+fn parse_table(
+    reader: &mut Reader<'_>,
+    imported: bool,
+    module: &mut Module,
+) -> Result<Table, Error> {
+    let first = reader.u8()?;
+    let with_init = first == 0x40;
+    if with_init {
+        if imported {
+            return Err(Error::unsupported("table type"));
+        }
+        if reader.u8()? != 0x00 {
+            return Err(Error::malformed(reader.abs(), "table type"));
+        }
+    }
+    let reftype_first = if with_init { reader.u8()? } else { first };
+    let (kind, nullable, heap) = parse_table_reftype(reftype_first, reader, &module.types)?;
     let (minimum, maximum) = match reader.u8()? {
         0x00 => (reader.u32()?, None),
         0x01 => {
@@ -1337,6 +1353,15 @@ fn parse_table(reader: &mut Reader<'_>, imported: bool, types: &[DefType]) -> Re
         }
         _ => return Err(Error::unsupported("table limits")),
     };
+    let init = if with_init {
+        let ty = GlobalType {
+            mutable: false,
+            ty: ValType::Ref(RefType { nullable, heap }),
+        };
+        Some(parse_global_init(reader, module, ty)?)
+    } else {
+        None
+    };
     Ok(Table {
         minimum,
         maximum,
@@ -1344,14 +1369,15 @@ fn parse_table(reader: &mut Reader<'_>, imported: bool, types: &[DefType]) -> Re
         kind,
         nullable,
         heap,
+        init,
     })
 }
-
 fn parse_table_reftype(
+    first: u8,
     reader: &mut Reader<'_>,
     types: &[DefType],
 ) -> Result<(ElemKind, bool, HeapType), Error> {
-    match reader.u8()? {
+    match first {
         0x70 => Ok((ElemKind::Func, true, HeapType::Abstract(AbstractHeap::Func))),
         0x6F => Ok((
             ElemKind::Extern,
@@ -1399,7 +1425,7 @@ fn parse_table_import(
     module_name: &str,
     import_name: &str,
 ) -> Result<(), Error> {
-    let table = parse_table(reader, true, &module.types)?;
+    let table = parse_table(reader, true, module)?;
     let index = u32::try_from(module.tables.len()).map_err(|_| Error::resource("tables"))?;
     module.tables.push(table);
     module.imports.push(Import {
@@ -1436,7 +1462,11 @@ fn require_table_elem(
 /// offset is a constant `i32`. A non-constant offset is checked at instantiation.
 fn check_nonnull_tables(module: &Module) -> Result<(), Error> {
     for (index, table) in module.tables.iter().enumerate() {
-        if table.nullable || table.imported || table_init_deferred(module, index)? {
+        if table.nullable
+            || table.imported
+            || table.init.is_some()
+            || table_init_deferred(module, index)?
+        {
             continue;
         }
         let mut ranges = Vec::new();

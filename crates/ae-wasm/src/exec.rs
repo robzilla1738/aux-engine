@@ -893,6 +893,7 @@ impl Instance {
                     .instances
                     .get_mut(env_index)
                     .ok_or(Error::broken("instance"))?;
+                init_table_initializers(&env.module, &values, &env.tables, &env.funcs)?;
                 init_elements(&mut env.module, &values, &mut env.tables, &env.funcs)?;
                 init_data(&mut env.module, &values, &mut env.memories, &env.funcs)?;
             }
@@ -3560,6 +3561,32 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
 /// global's reference. After a successful copy,
 /// `segment.funcs` is emptied. The table is not grown. A later failure drops
 /// this table and returns no instance.
+fn init_table_initializers(
+    module: &Module,
+    globals: &[Value],
+    tables: &[SharedTable],
+    funcs: &[u32],
+) -> Result<(), Error> {
+    for (index, declared) in module.tables.iter().enumerate() {
+        let Some(init) = declared.init else {
+            continue;
+        };
+        let value = eval_global_init(&module.const_exprs, init, globals, funcs)?;
+        let shared = tables
+            .get(index)
+            .ok_or(Error::broken("table initializer"))?;
+        let mut table = shared.borrow_mut();
+        match (&mut table.slots, value) {
+            (TableSlots::Func(slots), Value::FuncRef(func)) => slots.fill(func),
+            (TableSlots::Extern(slots), Value::ExternRef(reference)) => slots.fill(reference),
+            (TableSlots::Func(_) | TableSlots::Extern(_), _) => {
+                return Err(Error::broken("table initializer"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn init_elements(
     module: &mut Module,
     globals: &[Value],

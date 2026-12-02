@@ -364,3 +364,26 @@ fn spectest_memory_is_shared_across_importing_modules() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn table_initializer_expressions_fill_tables_before_elements() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (type $f (func (result i32)))
+          (func $f (type $f) (i32.const 7))
+          (table $t 4 (ref null $f) (ref.func $f))
+          (elem (table $t) (i32.const 1) func $f)
+          (func (export "call") (param i32) (result i32)
+            (call_indirect $t (type $f) (local.get 0)))
+        )
+        (assert_return (invoke "call" (i32.const 0)) (i32.const 7))
+        (assert_return (invoke "call" (i32.const 1)) (i32.const 7))
+        (assert_return (invoke "call" (i32.const 3)) (i32.const 7))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

@@ -1311,6 +1311,10 @@ mod tests {
             "Number(new Number(void 0)) !== Number(new Number(void 0))",
             "String() === ''",
             "String(undefined) === 'undefined'",
+            "new Object('x').constructor === String",
+            "new Object(1).constructor === Number",
+            "new Object(true).constructor === Boolean",
+            "Object(null).constructor === Object",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

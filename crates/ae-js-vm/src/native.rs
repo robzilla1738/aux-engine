@@ -1516,13 +1516,10 @@ fn object_ctor<'gc>(
     construct: bool,
     new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    if !construct && !vm.is_nullish(value) {
-        return vm.to_object(value);
-    }
-    if construct && vm.is_object(value)? {
-        return Ok(value);
-    }
-    if !vm.is_nullish(value) && !construct {
+    // Spec: ECMA-262 §20.1.1.1. Both `Object(value)` and `new Object(value)`
+    // return `ToObject(value)` for every non-nullish input; only nullish or
+    // absent input creates a fresh ordinary object.
+    if !vm.is_nullish(value) {
         return vm.to_object(value);
     }
     let obj = vm.new_object()?;

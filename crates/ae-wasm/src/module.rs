@@ -1879,6 +1879,7 @@ fn read_elem_ref_funcs(
         .try_reserve(count)
         .map_err(|_| Error::resource("elements"))?;
     for _ in 0..count {
+        scan_const_expr(reader)?;
         let item = match reader.u8()? {
             0xD2 => {
                 let index = reader.u32()?;
@@ -2159,12 +2160,227 @@ fn const_heap_type(value: i64) -> Result<HeapType, Error> {
     Ok(HeapType::Abstract(heap))
 }
 
+/// Typeless structural scan of a constant expression's instruction sequence.
+///
+/// The reference decoder parses every constant expression with the full
+/// instruction decoder before validation: truncated streams, illegal opcodes,
+/// and block-structure violations are malformed decoding errors that preempt
+/// every validation error, including `"constant expression required"` for a
+/// non-constant instruction earlier in the sequence. This scan mirrors the
+/// engine's own instruction decoder exactly — same opcode space, same
+/// immediate shapes, same malformed diagnostics — but tracks only block
+/// nesting, never types. It runs on a fork of the reader; the validating
+/// parsers then re-read the expression unchanged.
+fn scan_const_expr(reader: &Reader<'_>) -> Result<(), Error> {
+    let mut scan = reader.fork();
+    let mut frames: Vec<ScanFrame> = Vec::new();
+    loop {
+        let offset = scan.abs();
+        let opcode = scan.u8()?;
+        match opcode {
+            0x0B => {
+                if frames.pop().is_none() {
+                    return Ok(());
+                }
+            }
+            0x05 => match frames.last_mut() {
+                Some(frame @ ScanFrame::IfThen) => *frame = ScanFrame::IfElse,
+                _ => return Err(Error::malformed(offset, "END opcode expected")),
+            },
+            0x02 | 0x03 => {
+                scan_blocktype(&mut scan)?;
+                frames.push(ScanFrame::Plain);
+            }
+            0x04 => {
+                scan_blocktype(&mut scan)?;
+                frames.push(ScanFrame::IfThen);
+            }
+            0x1F => {
+                scan_blocktype(&mut scan)?;
+                let count = scan.vec_len()?;
+                for _ in 0..count {
+                    match scan.u8()? {
+                        0x00 | 0x01 => {
+                            scan.u32()?;
+                            scan.u32()?;
+                        }
+                        0x02 | 0x03 => {
+                            scan.u32()?;
+                        }
+                        other => {
+                            return Err(Error::malformed_owned(
+                                scan.abs(),
+                                format!("illegal opcode {other:02x}"),
+                            ));
+                        }
+                    }
+                }
+                frames.push(ScanFrame::Plain);
+            }
+            0x00 | 0x01 | 0x0A | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 | 0xD4 => {}
+            0x08
+            | 0x0C
+            | 0x0D
+            | 0x10
+            | 0x12
+            | 0x14
+            | 0x15
+            | 0x20..=0x26
+            | 0x3F
+            | 0x40
+            | 0xD2
+            | 0xD5
+            | 0xD6 => {
+                scan.u32()?;
+            }
+            0x11 | 0x13 => {
+                scan.u32()?;
+                scan.u32()?;
+            }
+            0x0E => {
+                let count = scan.vec_len()?;
+                for _ in 0..count {
+                    scan.u32()?;
+                }
+                scan.u32()?;
+            }
+            0x1C => {
+                let count = scan.vec_len()?;
+                for _ in 0..count {
+                    parse_valtype(&mut scan)?;
+                }
+            }
+            0x28..=0x3E => scan_memarg(&mut scan)?,
+            0x41 => {
+                scan.s32()?;
+            }
+            0x42 => {
+                scan.s64()?;
+            }
+            0x43 => {
+                scan.f32_bits()?;
+            }
+            0x44 => {
+                scan.f64_bits()?;
+            }
+            0xD0 => {
+                scan.s33()?;
+            }
+            0xFC => match scan.u32()? {
+                0x00..=0x07 => {}
+                0x08 | 0x0A | 0x0C | 0x0E => {
+                    scan.u32()?;
+                    scan.u32()?;
+                }
+                0x09 | 0x0B | 0x0D | 0x0F | 0x10 | 0x11 => {
+                    scan.u32()?;
+                }
+                _ => return Err(Error::unsupported("instruction")),
+            },
+            0xFD => {
+                let at = scan.abs();
+                scan_simd(&mut scan, at)?
+            }
+            0xD3 | 0xFB => return Err(Error::unsupported("instruction")),
+            byte => {
+                return Err(Error::malformed_owned(
+                    offset,
+                    format!("illegal opcode {byte:02x}"),
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanFrame {
+    Plain,
+    IfThen,
+    IfElse,
+}
+
+/// Same byte consumption as the validating decoder's block types: empty,
+/// one inline value type, or a non-negative signed type index.
+fn scan_blocktype(scan: &mut Reader<'_>) -> Result<(), Error> {
+    let offset = scan.abs();
+    match scan.peek()? {
+        0x40 => {
+            scan.u8()?;
+        }
+        0x63 | 0x64 | 0x69..=0x74 | 0x7B..=0x7F => {
+            parse_valtype(scan)?;
+        }
+        _ => {
+            u32::try_from(scan.s33()?).map_err(|_| Error::malformed(offset, "block type"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Memory access immediates: flags, an optional memory index when bit 6 is
+/// set, and the offset. Flags at or above 128 are malformed.
+fn scan_memarg(scan: &mut Reader<'_>) -> Result<(), Error> {
+    let at = scan.abs();
+    let flags = scan.u32()?;
+    if flags >= 128 {
+        return Err(Error::malformed(at, "malformed memop flags"));
+    }
+    if flags >= 64 {
+        scan.u32()?;
+    }
+    scan.u64()?;
+    Ok(())
+}
+
+/// SIMD instructions after the `0xFD` prefix: sub-opcode, then memory
+/// immediate, lane index, or 16 immediate bytes according to the sub-opcode.
+fn scan_simd(scan: &mut Reader<'_>, at: usize) -> Result<(), Error> {
+    let sub = scan.u32()?;
+    if (256..=275).contains(&sub) {
+        return Err(Error::unsupported("relaxed simd"));
+    }
+    if (0..=11).contains(&sub) || (84..=93).contains(&sub) {
+        scan_memarg(scan)?;
+        if (84..=91).contains(&sub) {
+            scan.u8()?;
+        }
+        return Ok(());
+    }
+    match sub {
+        12 | 13 => {
+            scan.take(16)?;
+        }
+        21..=34 => {
+            scan.u8()?;
+        }
+        12..=83
+        | 94..=153
+        | 155..=161
+        | 163
+        | 164
+        | 167..=174
+        | 177
+        | 181..=186
+        | 188..=193
+        | 195
+        | 196
+        | 199..=206
+        | 209
+        | 213..=225
+        | 227..=237
+        | 239..=255 => {}
+        _ => return Err(Error::malformed(at, "simd opcode")),
+    }
+    Ok(())
+}
+
 fn parse_global_init(
     reader: &mut Reader<'_>,
     module: &mut Module,
     ty: GlobalType,
     indexed_unknown_global: bool,
 ) -> Result<GlobalInit, Error> {
+    scan_const_expr(reader)?;
     let offset = reader.abs();
     let opcode = reader.u8()?;
     let init = match (opcode, ty.ty) {

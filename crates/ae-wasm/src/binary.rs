@@ -27,6 +27,16 @@ impl<'a> Reader<'a> {
         self.base + self.pos
     }
 
+    /// An independent copy at the same position. Speculative scans fork the
+    /// reader so a successful scan leaves the original position untouched.
+    pub(crate) const fn fork(&self) -> Self {
+        Self {
+            bytes: self.bytes,
+            pos: self.pos,
+            base: self.base,
+        }
+    }
+
     pub(crate) const fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.pos)
     }

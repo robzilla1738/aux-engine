@@ -1125,11 +1125,11 @@ fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
         section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0xD2, 0x00, 0x01])?,
         code(&[&[0x00, 0x0b]])?,
     ]);
+    // The element expression is missing its END byte, so decoding overruns
+    // into the following sections and fails before constness validation.
     assert!(matches!(
         Module::parse(&missing_end),
-        Err(Error::Invalid {
-            detail: "constant expression required"
-        })
+        Err(Error::Malformed { .. })
     ));
 
     let extended = module_bytes(&[
@@ -3971,7 +3971,7 @@ fn i32_add_initializes_the_global_and_the_offsets() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&gc),
         Err(Error::Unsupported {
-            detail: "extended constant expression"
+            detail: "instruction"
         })
     ));
     Ok(())
@@ -4519,18 +4519,16 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
         Err(Error::Malformed { .. })
     ));
     let f32_offset = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x00, 0x43])?]);
+    // The truncated f32.const immediate is a malformed stream before the
+    // type mismatch can be validated.
     assert!(matches!(
         Module::parse(&f32_offset),
-        Err(Error::Invalid {
-            detail: "type mismatch"
-        })
+        Err(Error::Malformed { .. })
     ));
     let f64_offset = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x00, 0x44])?]);
     assert!(matches!(
         Module::parse(&f64_offset),
-        Err(Error::Invalid {
-            detail: "type mismatch"
-        })
+        Err(Error::Malformed { .. })
     ));
     assert!(matches!(
         Module::parse(&module_bytes(&[section(8, &[0])?])),

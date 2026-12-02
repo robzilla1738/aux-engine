@@ -274,6 +274,9 @@ impl<'gc> Interp<'gc> {
         let promise_ctor = scope
             .handle_from_named_root::<JsCell>("promise.ctor")
             .map_err(host_gc)?;
+        let aggregate_error_proto = scope
+            .handle_from_named_root::<JsCell>("aggregate.error.proto")
+            .map_err(host_gc)?;
         let mut typed_slots: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
         for element in crate::buffer::ELEMENTS {
             let proto = scope
@@ -328,6 +331,7 @@ impl<'gc> Interp<'gc> {
             data_view_proto,
             promise_proto,
             promise_ctor,
+            aggregate_error_proto,
             typed_protos,
             buffer_registry,
             frames: Vec::new(),

@@ -406,6 +406,13 @@ impl Realm {
             heap.register_named_root("promise.ctor", &ctor)
                 .map_err(host_gc)?;
         }
+        if let Some(proto) = heap
+            .mutate(|mut scope| native::restore_aggregate_error_intrinsics(&mut scope))
+            .map_err(host_gc)?
+        {
+            heap.register_named_root("aggregate.error.proto", &proto)
+                .map_err(host_gc)?;
+        }
         let buffer_registry = rehydrate_buffers(&mut heap, buffers)?;
         self.heap = heap;
         self.program = program;
@@ -495,6 +502,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("data.view.proto", &boot.data_view_proto),
         ("promise.proto", &boot.promise_proto),
         ("promise.ctor", &boot.promise_ctor),
+        ("aggregate.error.proto", &boot.aggregate_error_proto),
         ("typed.array.proto", &boot.typed_array_proto),
         (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
     ];
@@ -907,6 +915,7 @@ pub(crate) struct Interp<'gc> {
     data_view_proto: Gc<'gc, JsCell>,
     promise_proto: Gc<'gc, JsCell>,
     promise_ctor: Gc<'gc, JsCell>,
+    aggregate_error_proto: Gc<'gc, JsCell>,
     typed_protos: [Gc<'gc, JsCell>; 11],
     buffer_registry: ae_gc::FinalizationRegistryId,
     pub(crate) error_proto: Gc<'gc, JsCell>,
@@ -935,3 +944,5 @@ mod exec_eval;
 mod exec_run;
 mod promise;
 mod web_storage;
+
+pub(crate) use promise::CombinatorKind;

@@ -426,7 +426,7 @@ impl Compiler {
             Stmt::Switch {
                 discriminant,
                 cases,
-            } => self.compile_switch(discriminant, cases),
+            } => self.compile_switch(discriminant, cases, Vec::new()),
             Stmt::Label { name, body } => self.compile_label(name, body),
             Stmt::With { object, body } => {
                 if self.functions[self.current].strict {
@@ -882,9 +882,14 @@ impl Compiler {
             .loops
             .iter()
             .rev()
-            .find(|frame| match label {
-                Some(name) => frame.labels.iter().any(|found| found == name),
-                None => true,
+            .find(|frame| {
+                if is_continue && !frame.can_continue {
+                    return false;
+                }
+                match label {
+                    Some(name) => frame.labels.iter().any(|found| found == name),
+                    None => true,
+                }
             })
             .ok_or_else(|| {
                 if is_continue {
@@ -893,9 +898,6 @@ impl Compiler {
                     err("'break' has no target")
                 }
             })?;
-        if is_continue && !frame.can_continue {
-            return Err(err("'continue' has no loop target"));
-        }
         let depth = if is_continue {
             frame.continue_depth
         } else {
@@ -910,9 +912,14 @@ impl Compiler {
             self.loops
                 .iter_mut()
                 .rev()
-                .find(|frame| match label {
-                    Some(name) => frame.labels.iter().any(|found| found == name),
-                    None => true,
+                .find(|frame| {
+                    if !frame.can_continue {
+                        return false;
+                    }
+                    match label {
+                        Some(name) => frame.labels.iter().any(|found| found == name),
+                        None => true,
+                    }
                 })
                 .ok_or_else(|| err("'continue' outside of a loop"))?
                 .continues
@@ -950,6 +957,10 @@ impl Compiler {
             } => self.compile_for(init.as_ref(), test.as_ref(), update.as_ref(), body, labels),
             Stmt::ForIn { left, right, body } => self.compile_for_in(left, right, body, labels),
             Stmt::ForOf { left, right, body } => self.compile_for_of(left, right, body, labels),
+            Stmt::Switch {
+                discriminant,
+                cases,
+            } => self.compile_switch(discriminant, cases, labels),
             other => {
                 self.push_loop(labels, self.env_depth, self.env_depth, false, None);
                 self.compile_stmt(other)?;
@@ -1025,6 +1036,7 @@ impl Compiler {
         &mut self,
         discriminant: &Expr,
         cases: &[SwitchCase],
+        labels: Vec<String>,
     ) -> Result<(), CompileError> {
         let value = self.compile_expr(discriminant)?;
         self.enter();
@@ -1035,6 +1047,10 @@ impl Compiler {
         let strict = self.functions[self.current].strict;
         check_scope(&flat, &[], strict)?;
         self.declare_lexicals(&flat, strict)?;
+        // Keep the switch's own lexical environment; the trailing LeaveEnv at
+        // the end of the switch closes it after any nested case scopes unwind.
+        let break_depth = self.env_depth;
+        self.push_loop(labels, break_depth, self.env_depth, false, None);
         let mut jumps = Vec::new();
         let mut default_jump = None;
         for (case_index, case) in cases.iter().enumerate() {
@@ -1075,6 +1091,7 @@ impl Compiler {
             self.patch(jump, pc)?;
         }
         self.patch(fallthrough_end, end_pc)?;
+        self.finish_breaks(end_pc)?;
         self.leave();
         Ok(())
     }

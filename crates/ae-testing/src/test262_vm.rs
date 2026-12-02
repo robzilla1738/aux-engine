@@ -91,7 +91,7 @@ impl AeJsVmTest262Executor {
         }
         if case.metadata.flags.contains("async") {
             return Err(execution_error(
-                "async execution is unavailable: ae-js-vm has no Promise implementation or job queue",
+                "async execution is unavailable: ae-js-vm has no async completion observer or host job integration",
             ));
         }
         if let Some((feature, reason)) = case
@@ -425,8 +425,11 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
     if feature.starts_with("Intl.") || feature == "intl-normative-optional" {
         return Some("ECMA-402 Intl is absent from ae-js-vm");
     }
-    if feature.starts_with("Promise") || feature.starts_with("promise-") {
-        return Some("Promise and the job queue are absent from ae-js-vm");
+    if matches!(
+        feature,
+        "Promise.allSettled" | "Promise.any" | "Promise.try" | "Promise.withResolvers"
+    ) {
+        return Some("the requested Promise combinator is absent from ae-js-vm");
     }
     if feature.starts_with("Reflect") {
         return Some("Reflect is absent from ae-js-vm");
@@ -547,7 +550,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
         "FinalizationRegistry" => Some("FinalizationRegistry"),
         "Intl" => Some("Intl"),
         "Iterator" => Some("Iterator"),
-        "Promise" => Some("Promise"),
         "Proxy" => Some("Proxy"),
         "Reflect" => Some("Reflect"),
         "ShadowRealm" => Some("ShadowRealm"),
@@ -1040,8 +1042,8 @@ mod tests {
                 "async execution is unavailable",
             ),
             (
-                "/*---\ndescription: promise feature\nfeatures: [Promise]\n---*/\n1;\n",
-                "feature 'Promise' is unavailable",
+                "/*---\ndescription: promise feature\nfeatures: [Promise.any]\n---*/\n1;\n",
+                "feature 'Promise.any' is unavailable",
             ),
             (
                 "/*---\ndescription: eval\n---*/\neval('1');\n",

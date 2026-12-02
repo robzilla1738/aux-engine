@@ -62,6 +62,8 @@ pub enum Trap {
     OutOfBoundsMemory,
     /// An index fell outside the funcref table or an element segment.
     OutOfBoundsTable,
+    /// An indirect call index lay outside the table.
+    UndefinedElement,
     /// An empty table slot, or a null funcref popped by `call_ref`.
     UninitializedElement,
     /// The callee's type does not match the `call_indirect` or `call_ref` type.
@@ -130,6 +132,7 @@ impl fmt::Display for Trap {
             Self::InvalidConversionToInteger => "invalid conversion to integer",
             Self::OutOfBoundsMemory => "out of bounds memory access",
             Self::OutOfBoundsTable => "out of bounds table access",
+            Self::UndefinedElement => "undefined element",
             Self::UninitializedElement => "uninitialized element",
             Self::IndirectCallTypeMismatch => "indirect call type mismatch",
             Self::HostSignature => "host import signature",

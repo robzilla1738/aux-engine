@@ -65,3 +65,60 @@ fn simd_is_reported_as_unimplemented_not_faked() -> Result<(), String> {
     ));
     Ok(())
 }
+
+#[test]
+fn guest_recursion_exhausts_at_documented_activation_guard() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (func $runaway (export "runaway") (call $runaway))
+          (func $tail (export "tail") (param i64) (result i64)
+            (if (result i64) (i64.eqz (local.get 0))
+              (then (i64.const 0))
+              (else (return_call $tail (i64.sub (local.get 0) (i64.const 1))))))
+        )
+        (assert_exhaustion (invoke "runaway") "call stack exhausted")
+        (assert_return (invoke "tail" (i64.const 1000000)) (i64.const 0))
+        "#)?;
+    assert_eq!(report.matched, 3, "failures: {:?}", report.failures);
+    Ok(())
+}
+
+#[test]
+fn typed_function_references_use_reference_subtyping() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (type $t (func))
+          (func $tf)
+          (table $t0 (ref null $t) (elem $tf))
+          (func (export "meet") (param i32) (result (ref null func))
+            (block $l1 (result (ref null func))
+              (block $l2 (result (ref null $t))
+                (br_table $l1 $l2 $l1 (table.get $t0 (i32.const 0)) (local.get 0))))
+          )
+          (func $nulls (result (ref null $t)) (ref.null $t))
+          (func (export "tail-null") (result funcref) (return_call $nulls))
+        )
+        (assert_return (invoke "meet" (i32.const 0)) (ref.func))
+        (assert_return (invoke "meet" (i32.const 1)) (ref.func))
+        (assert_return (invoke "tail-null") (ref.null func))
+        "#)?;
+    assert_eq!(report.matched, 4, "failures: {:?}", report.failures);
+    Ok(())
+}
+
+#[test]
+fn declarative_legacy_elements_and_tag_sections_compile() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (tag (export "tag"))
+          (func $f)
+          (elem declare func $f)
+          (table funcref (elem $f))
+          (func (export "select-ref") (param funcref funcref i32) (result funcref)
+            (select (result funcref) (local.get 0) (local.get 1) (local.get 2)))
+        )
+        (assert_return (invoke "select-ref" (ref.null func) (ref.null func) (i32.const 1)) (ref.null func))
+        "#)?;
+    assert_eq!(report.matched, 2, "failures: {:?}", report.failures);
+    Ok(())
+}

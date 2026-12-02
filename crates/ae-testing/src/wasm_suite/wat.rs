@@ -793,7 +793,9 @@ struct GlobalDecl {
 }
 
 #[derive(Debug, Clone)]
-struct TagDecl {}
+struct TagDecl {
+    type_index: u32,
+}
 
 struct Compiler {
     type_entries: Vec<TypeEntry>,
@@ -1546,7 +1548,7 @@ impl Compiler {
         let type_index = self.func_type_index(type_use, &params, &results)?;
         let index = usize::try_from(seed.index).map_err(|_| WatError::invalid("too many tags"))?;
         if let Some(slot) = self.tags.get_mut(index) {
-            *slot = Some(TagDecl {});
+            *slot = Some(TagDecl { type_index });
         }
         if seed.imported {
             self.imports.push(ImportEntry {
@@ -1713,6 +1715,7 @@ impl Compiler {
         self.encode_funcs(&mut out)?;
         self.encode_tables(&mut out)?;
         self.encode_memories(&mut out)?;
+        self.encode_tags(&mut out)?;
         self.encode_globals(&mut out)?;
         self.encode_exports(&mut out)?;
         self.encode_start(&mut out)?;
@@ -1879,6 +1882,29 @@ impl Compiler {
             encode_memory_type(&mut payload, memory);
         }
         section(out, 5, &payload);
+        Ok(())
+    }
+
+    fn encode_tags(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        let defined: Vec<&TagDecl> = self
+            .tags
+            .iter()
+            .zip(&self.tag_imports)
+            .filter_map(|(tag, imported)| if *imported { None } else { tag.as_ref() })
+            .collect();
+        if defined.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(defined.len()).map_err(|_| WatError::invalid("too many tags"))?,
+        );
+        for tag in defined {
+            payload.push(0);
+            uleb(&mut payload, tag.type_index);
+        }
+        section(out, 13, &payload);
         Ok(())
     }
 
@@ -2070,8 +2096,10 @@ impl Compiler {
                 if let Some(Sexp::List(expr)) = items.get(at) {
                     if head(expr) == Some("offset") {
                         offset = Some(expr[1..].to_vec());
-                        at += 1;
+                    } else {
+                        offset = Some(vec![Sexp::List(expr.clone())]);
                     }
+                    at += 1;
                 }
                 mode = 2;
             } else if head(off) == Some("offset") {
@@ -2086,8 +2114,10 @@ impl Compiler {
             if let Some(Sexp::List(expr)) = items.get(at) {
                 if head(expr) == Some("offset") {
                     offset = Some(expr[1..].to_vec());
-                    at += 1;
+                } else {
+                    offset = Some(vec![Sexp::List(expr.clone())]);
                 }
+                at += 1;
             }
             mode = 2;
         }
@@ -2174,7 +2204,14 @@ impl Compiler {
                     )?;
                     out.push(0);
                 }
-                7 => out.push(7),
+                7 => {
+                    if func_indices.is_empty() {
+                        out.push(7);
+                    } else {
+                        out.push(3);
+                        out.push(0);
+                    }
+                }
                 _ => {
                     return Err(WatError::unsupported(
                         "element segment form",

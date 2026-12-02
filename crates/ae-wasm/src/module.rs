@@ -63,7 +63,7 @@ use crate::error::Error;
 use crate::types::{
     AbstractHeap, ArrayType, Composite, DefType, FieldType, FuncType, GlobalType, HeapType,
     MemType, Mutability, RefType, StorageType, StructType, ValType, check_i32_limits,
-    validate_types,
+    executable_type, validate_types,
 };
 use crate::validate::{Body, check_data_indices, check_elem_indices, compile};
 
@@ -129,6 +129,7 @@ pub(crate) struct Table {
     pub imported: bool,
     pub kind: ElemKind,
     pub nullable: bool,
+    pub heap: HeapType,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -719,19 +720,14 @@ fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
     }
 }
 
-fn parse_globaltype(reader: &mut Reader<'_>) -> Result<GlobalType, Error> {
+fn parse_globaltype(reader: &mut Reader<'_>, types: &[DefType]) -> Result<GlobalType, Error> {
     let ty = parse_valtype(reader)?;
     let mutable = match parse_mut(reader)? {
         Mutability::Var => true,
         Mutability::Const => false,
     };
     // Non-null exnref globals are outside the supported initializer subset.
-    if !ty.is_num()
-        && ty != ValType::V128
-        && !ty.is_funcref()
-        && !ty.is_nullable_exnref()
-        && !ty.is_externref()
-    {
+    if !executable_type(types, ty) {
         return Err(Error::unsupported("non-integer global"));
     }
     Ok(GlobalType { mutable, ty })
@@ -748,7 +744,7 @@ fn require_executable_func(types: &[DefType], index: u32) -> Result<(), Error> {
         .params
         .iter()
         .chain(func.results.iter())
-        .any(|ty| !ty.is_executable())
+        .any(|ty| !executable_type(types, *ty))
     {
         return Err(Error::unsupported("non-integer function"));
     }
@@ -792,7 +788,7 @@ fn parse_imports(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
                 });
             }
             0x03 => {
-                let ty = parse_globaltype(reader)?;
+                let ty = parse_globaltype(reader, &module.types)?;
                 let index =
                     u32::try_from(module.globals.len()).map_err(|_| Error::resource("globals"))?;
                 module.globals.push(Global {
@@ -849,7 +845,9 @@ fn parse_tables(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Erro
         .try_reserve(count)
         .map_err(|_| Error::resource("tables"))?;
     for _ in 0..count {
-        module.tables.push(parse_table(reader, false)?);
+        module
+            .tables
+            .push(parse_table(reader, false, &module.types)?);
     }
     Ok(())
 }
@@ -860,8 +858,8 @@ fn parse_tables(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Erro
 /// externref. `0x63` then a heap type is `(ref null ht)`. `0x64` then a heap
 /// type is `(ref ht)`. Only func (`-16`) and extern (`-17`) are accepted.
 /// Eq, struct, array, exn, and type indices stay `"table type"`.
-fn parse_table(reader: &mut Reader<'_>, imported: bool) -> Result<Table, Error> {
-    let (kind, nullable) = parse_table_reftype(reader)?;
+fn parse_table(reader: &mut Reader<'_>, imported: bool, types: &[DefType]) -> Result<Table, Error> {
+    let (kind, nullable, heap) = parse_table_reftype(reader, types)?;
     let (minimum, maximum) = match reader.u8()? {
         0x00 => (reader.u32()?, None),
         0x01 => {
@@ -880,25 +878,53 @@ fn parse_table(reader: &mut Reader<'_>, imported: bool) -> Result<Table, Error> 
         imported,
         kind,
         nullable,
+        heap,
     })
 }
 
-fn parse_table_reftype(reader: &mut Reader<'_>) -> Result<(ElemKind, bool), Error> {
+fn parse_table_reftype(
+    reader: &mut Reader<'_>,
+    types: &[DefType],
+) -> Result<(ElemKind, bool, HeapType), Error> {
     match reader.u8()? {
-        0x70 => Ok((ElemKind::Func, true)),
-        0x6F => Ok((ElemKind::Extern, true)),
-        0x63 => parse_table_heap(reader, true),
-        0x64 => parse_table_heap(reader, false),
+        0x70 => Ok((ElemKind::Func, true, HeapType::Abstract(AbstractHeap::Func))),
+        0x6F => Ok((
+            ElemKind::Extern,
+            true,
+            HeapType::Abstract(AbstractHeap::Extern),
+        )),
+        0x63 => parse_table_heap(reader, true, types),
+        0x64 => parse_table_heap(reader, false, types),
         _ => Err(Error::unsupported("table type")),
     }
 }
 
-fn parse_table_heap(reader: &mut Reader<'_>, nullable: bool) -> Result<(ElemKind, bool), Error> {
-    match reader.s33()? {
-        -16 => Ok((ElemKind::Func, nullable)),
-        -17 => Ok((ElemKind::Extern, nullable)),
-        _ => Err(Error::unsupported("table type")),
+fn parse_table_heap(
+    reader: &mut Reader<'_>,
+    nullable: bool,
+    types: &[DefType],
+) -> Result<(ElemKind, bool, HeapType), Error> {
+    let value = reader.s33()?;
+    let heap = if value >= 0 {
+        let index = u32::try_from(value).map_err(|_| Error::unsupported("table type"))?;
+        HeapType::Index(index)
+    } else {
+        match value {
+            -16 => HeapType::Abstract(AbstractHeap::Func),
+            -17 => HeapType::Abstract(AbstractHeap::Extern),
+            _ => return Err(Error::unsupported("table type")),
+        }
+    };
+    let ty = ValType::Ref(RefType { nullable, heap });
+    if !executable_type(types, ty) {
+        return Err(Error::unsupported("table type"));
     }
+    let kind = if matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) {
+        ElemKind::Extern
+    } else {
+        ElemKind::Func
+    };
+    Ok((kind, nullable, heap))
 }
 
 /// Spec: WebAssembly 3.0 §5.5.5 (Imports). Nullable funcref and externref tables are supported.
@@ -908,7 +934,7 @@ fn parse_table_import(
     module_name: &str,
     import_name: &str,
 ) -> Result<(), Error> {
-    let table = parse_table(reader, true)?;
+    let table = parse_table(reader, true, &module.types)?;
     let index = u32::try_from(module.tables.len()).map_err(|_| Error::resource("tables"))?;
     module.tables.push(table);
     module.imports.push(Import {
@@ -1429,7 +1455,7 @@ fn parse_memories(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
 fn parse_globals(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let count = reader.vec_len()?;
     for _ in 0..count {
-        let ty = parse_globaltype(reader)?;
+        let ty = parse_globaltype(reader, &module.types)?;
         let init = parse_global_init(reader, module, ty)?;
         module.globals.push(Global {
             ty,

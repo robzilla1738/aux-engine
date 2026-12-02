@@ -8,8 +8,13 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut stdout = io::stdout().lock();
     let mut paths = Vec::new();
+    let mut full_failures = false;
     for arg in env::args().skip(1) {
-        paths.push(arg);
+        if arg == "--full-failures" {
+            full_failures = true;
+        } else {
+            paths.push(arg);
+        }
     }
     if paths.is_empty() {
         let _ = writeln!(stdout, "usage: wast_runner <file.wast>...");
@@ -38,7 +43,12 @@ fn main() -> ExitCode {
             "{path}: matched={}/{} failures={} unimplemented={}",
             report.matched, report.total, real_failures, unimplemented
         );
-        for failure in report.failures.iter().take(40) {
+        let shown = if full_failures {
+            report.failures.len()
+        } else {
+            report.failures.len().min(40)
+        };
+        for failure in report.failures.iter().take(shown) {
             let _ = writeln!(
                 stdout,
                 "  directive {}: {:?}",

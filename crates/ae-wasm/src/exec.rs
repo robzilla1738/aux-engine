@@ -237,6 +237,15 @@ struct Frame {
     catches: Option<(u32, u32)>,
 }
 
+/// Documented host guard on simultaneous non-tail WebAssembly activations.
+///
+/// WebAssembly leaves implementation resource limits outside the core semantic
+/// machine. ae-wasm stores frames in host memory rather than on the Rust call
+/// stack; this fixed depth makes unbounded guest recursion fail deterministically
+/// as exhaustion before host memory pressure. Tail calls replace their frame and
+/// therefore do not consume this budget.
+const MAX_WASM_ACTIVATIONS: usize = 16384;
+
 struct Activation {
     func: usize,
     locals: Vec<Value>,
@@ -620,6 +629,10 @@ impl Instance {
     }
 
     fn table_func(&self, table: u32, index: u32) -> Result<u32, Error> {
+        let len = self.table_instance(table)?.len();
+        if to_index(index)? >= len {
+            return Err(Trap::UndefinedElement.into());
+        }
         match self.table_get(table, index)? {
             Value::FuncRef(Some(func)) => Ok(func),
             Value::FuncRef(None) => Err(Trap::UninitializedElement.into()),
@@ -722,6 +735,9 @@ impl Instance {
         index: u32,
         args: Vec<Value>,
     ) -> Result<Option<Vec<Value>>, Error> {
+        if activations.len() >= MAX_WASM_ACTIVATIONS {
+            return Err(Error::resource("call depth"));
+        }
         let at = to_index(index)?;
         let imported = matches!(
             self.module

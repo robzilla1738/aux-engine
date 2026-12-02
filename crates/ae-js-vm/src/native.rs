@@ -6,6 +6,7 @@
 
 use ae_gc::{Gc, GcBarrierToken, GcError, GcScope, Root};
 
+use crate::bigint::BigInt;
 use crate::cell::{
     ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
     KIND_ARRAY, KIND_BOOL, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER, KIND_REGEXP,
@@ -1522,7 +1523,8 @@ pub(crate) fn call<'gc>(
             let text = vm.string_of(this)?;
             vm.new_string(&text)
         }
-        N_NUM_TO_STRING | N_NUM_VALUE_OF => Ok(Val::number(vm.number_of(this)?)),
+        N_NUM_TO_STRING => number_to_string_impl(vm, this, arg(0), args.is_empty()),
+        N_NUM_VALUE_OF => Ok(Val::number(vm.number_of(this)?)),
         N_BOOL_TO_STRING | N_BOOL_VALUE_OF => Ok(Val::bool(vm.bool_of(this)?)),
         N_RE_TEST => regexp_test(vm, this, arg(0)),
         N_RE_EXEC => regexp_exec_builtin(vm, this, arg(0)),
@@ -1901,6 +1903,72 @@ fn object_own_descriptor<'gc>(
     vm.set_str(out, "enumerable", Val::bool(desc.enumerable), true)?;
     vm.set_str(out, "configurable", Val::bool(desc.configurable), true)?;
     Ok(out)
+}
+
+fn number_to_string_impl<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    radix_value: Val<'gc>,
+    missing_radix: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    // Spec: ECMA-262 §21.1.3.6. The receiver is the Number primitive or
+    // wrapper value; only the radix argument is converted.
+    let number = vm.number_of(this)?;
+    let radix = if missing_radix {
+        10
+    } else {
+        let converted = vm.to_integer(radix_value)?;
+        if !(2.0..=36.0).contains(&converted) {
+            return Err(vm.range_error("radix must be between 2 and 36"));
+        }
+        u32::try_from(converted as u64).map_err(|_| host("radix conversion"))?
+    };
+    if number.is_nan() {
+        return vm.new_string("NaN");
+    }
+    if number == f64::INFINITY {
+        return vm.new_string("Infinity");
+    }
+    if number == f64::NEG_INFINITY {
+        return vm.new_string("-Infinity");
+    }
+    if radix == 10 {
+        return vm.new_string(&value::display_number(number));
+    }
+    if number == 0.0 {
+        return vm.new_string("0");
+    }
+    let negative = number.is_sign_negative();
+    let magnitude = number.abs();
+    let integer = magnitude.trunc();
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if integer != 0.0 {
+        let bigint = BigInt::from_number(integer).ok_or_else(|| host("integer conversion"))?;
+        out.push_str(&bigint.to_string_radix(radix));
+    } else {
+        out.push('0');
+    }
+    let mut fraction = magnitude.fract();
+    if fraction != 0.0 {
+        out.push('.');
+        // Enough significant digits to represent the binary double in the
+        // requested radix; terminate early for exactly representable values.
+        let digits = (54.0 / f64::from(radix).log2()).ceil() as usize + 1;
+        for _ in 0..digits {
+            fraction *= f64::from(radix);
+            let digit = fraction.floor();
+            let digit = u32::try_from(digit as u64).map_err(|_| host("radix digit"))?;
+            out.push(char::from_digit(digit, radix).ok_or_else(|| host("radix digit"))?);
+            fraction -= f64::from(digit);
+            if fraction == 0.0 {
+                break;
+            }
+        }
+    }
+    vm.new_string(&out)
 }
 
 fn object_keys<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

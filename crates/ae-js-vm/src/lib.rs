@@ -1320,6 +1320,11 @@ mod tests {
             "Number.isInteger(1) && !Number.isInteger(1.5) && !Number.isInteger('1')",
             "Number.isSafeInteger(9007199254740991) && !Number.isSafeInteger(9007199254740992)",
             "Number.parseInt('42px') === 42 && Number.parseFloat('1.5x') === 1.5",
+            "(255).toString(16) === 'ff'",
+            "(-255).toString(16) === '-ff'",
+            "(0.5).toString(2) === '0.1'",
+            "(123).toString() === '123'",
+            "NaN.toString(2) === 'NaN'",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

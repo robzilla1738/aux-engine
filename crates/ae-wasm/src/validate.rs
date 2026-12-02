@@ -40,11 +40,16 @@ use crate::error::Error;
 use crate::module::{
     ElemKind, ElemMode, ElemSegment, Func, FuncKind, Global, Table, parse_valtype, to_index,
 };
+use std::collections::BTreeSet;
+
 use crate::op::{
     Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, SimdBinary, SimdCmp,
     SimdConvert, SimdMemOp, SimdOp, SimdShape, SimdShift, SimdUnary, Un, Width,
 };
-use crate::types::{AbstractHeap, Composite, DefType, FuncType, HeapType, RefType, ValType};
+use crate::types::{
+    AbstractHeap, Composite, DefType, FuncType, HeapType, RefType, ValType, executable_type,
+    val_subtype,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Body {
@@ -76,21 +81,8 @@ pub(crate) struct LocalGroup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stk {
-    I32,
-    I64,
-    F32,
-    F64,
-    V128,
-    /// Nullable funcref.
-    FuncRef,
-    /// Non-null funcref. This is a subtype of [`Stk::FuncRef`].
-    NonNullFuncRef,
-    /// Nullable exnref.
-    ExnRef,
-    /// Non-null exnref. This is a subtype of [`Stk::ExnRef`].
-    NonNullExnRef,
-    ExternRef,
-    NonNullExternRef,
+    Val(ValType),
+    /// Unknown type produced by the bottom of an unreachable polymorphic stack.
     Unknown,
 }
 
@@ -120,6 +112,7 @@ struct Checker<'a> {
     tables: &'a [Table],
     globals: &'a [Global],
     tags: &'a [u32],
+    refs: &'a BTreeSet<u32>,
     params: Vec<ValType>,
     groups: Vec<LocalGroup>,
     stack: Vec<Stk>,
@@ -136,12 +129,13 @@ pub(crate) fn compile(
     tables: &[Table],
     globals: &[Global],
     tags: &[u32],
+    refs: &BTreeSet<u32>,
     type_index: u32,
     reader: &mut Reader<'_>,
 ) -> Result<Body, Error> {
     let func = func_type(types, type_index)?;
     for ty in func.params.iter().chain(func.results.iter()) {
-        require_executable(*ty)?;
+        require_executable(types, *ty)?;
     }
     let mut checker = Checker {
         types,
@@ -150,6 +144,7 @@ pub(crate) fn compile(
         tables,
         globals,
         tags,
+        refs,
         params: func.params.clone(),
         groups: Vec::new(),
         stack: Vec::new(),
@@ -279,26 +274,12 @@ fn require_num(ty: ValType) -> Result<(), Error> {
 }
 
 /// A function parameter or result may be a number, a funcref, or an exnref.
-fn require_executable(ty: ValType) -> Result<(), Error> {
-    if ty.is_executable() {
+fn require_executable(types: &[DefType], ty: ValType) -> Result<(), Error> {
+    if executable_type(types, ty) {
         Ok(())
     } else {
         Err(Error::unsupported("non-integer function"))
     }
-}
-
-fn nullable_funcref() -> ValType {
-    ValType::Ref(RefType {
-        nullable: true,
-        heap: HeapType::Abstract(AbstractHeap::Func),
-    })
-}
-
-fn nonnull_funcref() -> ValType {
-    ValType::Ref(RefType {
-        nullable: false,
-        heap: HeapType::Abstract(AbstractHeap::Func),
-    })
 }
 
 fn nullable_exnref() -> ValType {
@@ -315,54 +296,22 @@ fn nonnull_exnref() -> ValType {
     })
 }
 
-fn externref(nullable: bool) -> ValType {
-    ValType::Ref(RefType {
-        nullable,
-        heap: HeapType::Abstract(AbstractHeap::Extern),
-    })
-}
-
-fn stk_of(ty: ValType) -> Result<Stk, Error> {
+fn stk_of(types: &[DefType], ty: ValType) -> Result<Stk, Error> {
     match ty {
-        ValType::I32 => Ok(Stk::I32),
-        ValType::I64 => Ok(Stk::I64),
-        ValType::F32 => Ok(Stk::F32),
-        ValType::F64 => Ok(Stk::F64),
-        ValType::V128 => Ok(Stk::V128),
-        ValType::Ref(_) if ty == nullable_funcref() => Ok(Stk::FuncRef),
-        ValType::Ref(_) if ty == nonnull_funcref() => Ok(Stk::NonNullFuncRef),
-        ValType::Ref(_) if ty == nullable_exnref() => Ok(Stk::ExnRef),
-        ValType::Ref(_) if ty == nonnull_exnref() => Ok(Stk::NonNullExnRef),
-        ValType::Ref(_) if ty == externref(true) => Ok(Stk::ExternRef),
-        ValType::Ref(_) if ty == externref(false) => Ok(Stk::NonNullExternRef),
+        ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64 | ValType::V128 => {
+            Ok(Stk::Val(ty))
+        }
+        ValType::Ref(_) if executable_type(types, ty) => Ok(Stk::Val(ty)),
         _ => Err(Error::unsupported("non-integer value")),
     }
 }
 
-fn ty_of(stk: Stk) -> Option<ValType> {
-    match stk {
-        Stk::I32 => Some(ValType::I32),
-        Stk::I64 => Some(ValType::I64),
-        Stk::F32 => Some(ValType::F32),
-        Stk::F64 => Some(ValType::F64),
-        Stk::V128 => Some(ValType::V128),
-        Stk::FuncRef => Some(nullable_funcref()),
-        Stk::NonNullFuncRef => Some(nonnull_funcref()),
-        Stk::ExnRef => Some(nullable_exnref()),
-        Stk::NonNullExnRef => Some(nonnull_exnref()),
-        Stk::ExternRef => Some(externref(true)),
-        Stk::NonNullExternRef => Some(externref(false)),
-        Stk::Unknown => None,
+/// Reference subtyping, with unreachable-stack unknowns accepted polymorphically.
+fn accepts(types: &[DefType], actual: Stk, expected: Stk) -> bool {
+    match (actual, expected) {
+        (Stk::Unknown, _) | (_, Stk::Unknown) => true,
+        (Stk::Val(actual), Stk::Val(expected)) => val_subtype(types, actual, expected),
     }
-}
-
-/// A non-null reference satisfies the nullable form of the same heap type.
-fn accepts(actual: Stk, expected: Stk) -> bool {
-    actual == Stk::Unknown
-        || actual == expected
-        || (actual == Stk::NonNullFuncRef && expected == Stk::FuncRef)
-        || (actual == Stk::NonNullExnRef && expected == Stk::ExnRef)
-        || (actual == Stk::NonNullExternRef && expected == Stk::ExternRef)
 }
 
 impl Checker<'_> {
@@ -375,11 +324,14 @@ impl Checker<'_> {
         for _ in 0..count {
             let group = reader.u32()?;
             let ty = parse_valtype(reader)?;
-            if ty != ValType::V128
-                && ty != nullable_funcref()
-                && ty != nullable_exnref()
-                && !ty.is_nullable_externref()
-            {
+            // Locals are initialized with their type's default value. Every
+            // nullable reference is defaultable, including a nullable concrete
+            // function-reference type; non-null references are not defaultable.
+            // Whether an indexed heap type belongs to the executable function
+            // hierarchy is necessarily module-type-aware here.
+            let defaultable_ref = matches!(ty, ValType::Ref(RefType { nullable: true, .. }))
+                && executable_type(self.types, ty);
+            if ty != ValType::V128 && !defaultable_ref {
                 require_num(ty)?;
             }
             total = total
@@ -732,7 +684,7 @@ impl Checker<'_> {
             }
             0x63 | 0x64 | 0x69..=0x74 | 0x7B..=0x7F => {
                 let ty = parse_valtype(reader)?;
-                require_executable(ty)?;
+                require_executable(self.types, ty)?;
                 Ok((Vec::new(), vec![ty]))
             }
             _ => {
@@ -740,7 +692,7 @@ impl Checker<'_> {
                     .map_err(|_| Error::malformed(offset, "block type"))?;
                 let func = func_type(self.types, index)?;
                 for ty in func.params.iter().chain(func.results.iter()) {
-                    stk_of(*ty)?;
+                    stk_of(self.types, *ty)?;
                 }
                 Ok((func.params.clone(), func.results.clone()))
             }
@@ -890,20 +842,34 @@ impl Checker<'_> {
             self.br_table.push(reader.u32()?);
         }
         let default = reader.u32()?;
-        let expected = self.label_types(default)?;
+        let default_types = self.label_types(default)?;
         let start_at = to_index(start)?;
         let labels = self
             .br_table
             .get(start_at..)
             .ok_or(Error::broken("br_table"))?
             .to_vec();
+        let mut targets = Vec::with_capacity(labels.len() + 1);
+        targets.push(default_types.clone());
         for label in labels {
-            if self.label_types(label)? != expected {
-                return Err(Error::invalid("br_table type"));
+            let types = self.label_types(label)?;
+            if types.len() != default_types.len() {
+                return Err(Error::invalid("type mismatch"));
             }
+            targets.push(types);
         }
         self.pop_expect(ValType::I32)?;
-        self.pop_types(&expected)?;
+        // One runtime label choice must not narrow the supplied values differently per
+        // target. Validate each operand against every target type using reference subtyping.
+        for position in 0..default_types.len() {
+            let actual = self.pop_stk()?;
+            for target in &targets {
+                let expected = target[target.len() - 1 - position];
+                if !accepts(self.types, actual, stk_of(self.types, expected)?) {
+                    return Err(Error::invalid("type mismatch"));
+                }
+            }
+        }
         self.mark_unreachable()?;
         let len = count_u32(count)?;
         self.ops.push(Op::BrTable {
@@ -927,7 +893,7 @@ impl Checker<'_> {
             .ok_or(Error::invalid("tag index"))?;
         let params = func_type(self.types, type_index)?.params.clone();
         for ty in &params {
-            require_executable(*ty)?;
+            require_executable(self.types, *ty)?;
         }
         self.pop_types(&params)?;
         self.ops.push(Op::Throw(index));
@@ -1035,7 +1001,7 @@ impl Checker<'_> {
         let params = sig.params.clone();
         let results = sig.results.clone();
         for ty in params.iter().chain(results.iter()) {
-            require_executable(*ty)?;
+            require_executable(self.types, *ty)?;
         }
         self.pop_types(&params)?;
         self.push_types(&results)?;
@@ -1051,7 +1017,7 @@ impl Checker<'_> {
             .type_index;
         let sig = func_type(self.types, type_index)?;
         for ty in sig.params.iter().chain(sig.results.iter()) {
-            require_executable(*ty)?;
+            require_executable(self.types, *ty)?;
         }
         let params = sig.params.clone();
         let results = sig.results.clone();
@@ -1071,7 +1037,7 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !ty.is_executable())
+            .any(|ty| !executable_type(self.types, *ty))
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -1096,7 +1062,7 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !ty.is_executable())
+            .any(|ty| !executable_type(self.types, *ty))
         {
             return Err(Error::unsupported("non-integer function"));
         }
@@ -1122,13 +1088,16 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !ty.is_executable())
+            .any(|ty| !executable_type(self.types, *ty))
         {
             return Err(Error::unsupported("non-integer function"));
         }
         let params = sig.params.clone();
         let results = sig.results.clone();
-        self.pop_expect(nullable_funcref())?;
+        self.pop_expect(ValType::Ref(RefType {
+            nullable: true,
+            heap: HeapType::Index(type_index),
+        }))?;
         self.pop_types(&params)?;
         self.push_types(&results)?;
         self.ops.push(Op::CallRef { type_index });
@@ -1145,13 +1114,16 @@ impl Checker<'_> {
             .params
             .iter()
             .chain(sig.results.iter())
-            .any(|ty| !ty.is_executable())
+            .any(|ty| !executable_type(self.types, *ty))
         {
             return Err(Error::unsupported("non-integer function"));
         }
         let params = sig.params.clone();
         let results = sig.results.clone();
-        self.pop_expect(nullable_funcref())?;
+        self.pop_expect(ValType::Ref(RefType {
+            nullable: true,
+            heap: HeapType::Index(type_index),
+        }))?;
         self.pop_types(&params)?;
         self.same_func_results(&results)?;
         self.mark_unreachable()?;
@@ -1166,7 +1138,12 @@ impl Checker<'_> {
         if ctrl.kind != Kind::Func {
             return Err(Error::broken("control"));
         }
-        if ctrl.results != results {
+        if ctrl.results.len() != results.len()
+            || !results
+                .iter()
+                .zip(&ctrl.results)
+                .all(|(actual, expected)| val_subtype(self.types, *actual, *expected))
+        {
             return Err(Error::invalid("type mismatch"));
         }
         Ok(())
@@ -1176,23 +1153,7 @@ impl Checker<'_> {
         self.pop_expect(ValType::I32)?;
         let left = self.pop_stk()?;
         let right = self.pop_stk()?;
-        if matches!(
-            left,
-            Stk::FuncRef
-                | Stk::NonNullFuncRef
-                | Stk::ExnRef
-                | Stk::NonNullExnRef
-                | Stk::ExternRef
-                | Stk::NonNullExternRef
-        ) || matches!(
-            right,
-            Stk::FuncRef
-                | Stk::NonNullFuncRef
-                | Stk::ExnRef
-                | Stk::NonNullExnRef
-                | Stk::ExternRef
-                | Stk::NonNullExternRef
-        ) {
+        if matches!(left, Stk::Val(ValType::Ref(_))) || matches!(right, Stk::Val(ValType::Ref(_))) {
             return Err(Error::invalid("type mismatch"));
         }
         let result = match (left, right) {
@@ -1200,9 +1161,9 @@ impl Checker<'_> {
             (left, right) if left == right => left,
             _ => return Err(Error::invalid("type mismatch")),
         };
-        match ty_of(result) {
-            Some(ty) => self.push_val(ty)?,
-            None => self.stack.push(Stk::Unknown),
+        match result {
+            Stk::Val(ty) => self.push_val(ty)?,
+            Stk::Unknown => self.stack.push(Stk::Unknown),
         }
         self.ops.push(Op::Select);
         Ok(())
@@ -1218,7 +1179,7 @@ impl Checker<'_> {
             return Err(Error::invalid("select type"));
         }
         let ty = parse_valtype(reader)?;
-        stk_of(ty)?;
+        stk_of(self.types, ty)?;
         self.pop_expect(ValType::I32)?;
         self.pop_expect(ty)?;
         self.pop_expect(ty)?;
@@ -1253,7 +1214,7 @@ impl Checker<'_> {
         let at = reader.abs();
         let flags = reader.u32()?;
         if flags >= 128 {
-            return Err(Error::malformed(at, "memory immediate"));
+            return Err(Error::malformed(at, "malformed memop flags"));
         }
         let (align, mem) = if flags >= 64 {
             (flags - 64, reader.u32()?)
@@ -1266,7 +1227,7 @@ impl Checker<'_> {
             return Err(Error::invalid("alignment"));
         }
         if offset > u64::from(u32::MAX) {
-            return Err(Error::invalid("memory offset"));
+            return Err(Error::invalid("offset out of range"));
         }
         let offset = u32::try_from(offset).map_err(|_| Error::invalid("memory offset"))?;
         Ok((mem, offset))
@@ -1332,7 +1293,7 @@ impl Checker<'_> {
 
     fn pop_expect(&mut self, expected: ValType) -> Result<(), Error> {
         let actual = self.pop_stk()?;
-        if accepts(actual, stk_of(expected)?) {
+        if accepts(self.types, actual, stk_of(self.types, expected)?) {
             Ok(())
         } else {
             Err(Error::invalid("type mismatch"))
@@ -1366,7 +1327,7 @@ impl Checker<'_> {
     }
 
     fn push_val(&mut self, ty: ValType) -> Result<(), Error> {
-        self.stack.push(stk_of(ty)?);
+        self.stack.push(stk_of(self.types, ty)?);
         Ok(())
     }
 
@@ -2337,11 +2298,32 @@ impl Checker<'_> {
     /// Spec: WebAssembly 3.0 §3.3.4 (Reference Instructions).
     /// Push a null of the decoded reference heap.
     fn ref_null(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
-        let (ty, op) = match reader.s33()? {
-            -16 => (nullable_funcref(), Op::RefNull),
-            -17 => (externref(true), Op::RefNullExtern),
-            -23 => (nullable_exnref(), Op::RefNullExn),
-            _ => return Err(Error::unsupported("reference type")),
+        let value = reader.s33()?;
+        let heap = if value >= 0 {
+            let index = u32::try_from(value).map_err(|_| Error::unsupported("reference type"))?;
+            match self.types.get(to_index(index)?).map(|ty| &ty.composite) {
+                Some(Composite::Func(_)) => HeapType::Index(index),
+                _ => return Err(Error::unsupported("reference type")),
+            }
+        } else {
+            match value {
+                -16 => HeapType::Abstract(AbstractHeap::Func),
+                -17 => HeapType::Abstract(AbstractHeap::Extern),
+                -23 => HeapType::Abstract(AbstractHeap::Exn),
+                -19 => HeapType::Abstract(AbstractHeap::NoFunc),
+                -20 => HeapType::Abstract(AbstractHeap::NoExtern),
+                -27 => HeapType::Abstract(AbstractHeap::NoExn),
+                _ => return Err(Error::unsupported("reference type")),
+            }
+        };
+        let ty = ValType::Ref(RefType {
+            nullable: true,
+            heap,
+        });
+        let op = match heap {
+            HeapType::Abstract(AbstractHeap::Extern | AbstractHeap::NoExtern) => Op::RefNullExtern,
+            HeapType::Abstract(AbstractHeap::Exn | AbstractHeap::NoExn) => Op::RefNullExn,
+            _ => Op::RefNull,
         };
         self.push_val(ty)?;
         self.ops.push(op);
@@ -2351,51 +2333,53 @@ impl Checker<'_> {
     /// Pop a value from a supported reference heap.
     fn pop_ref(&mut self) -> Result<Stk, Error> {
         let actual = self.pop_stk()?;
-        if matches!(
-            actual,
-            Stk::FuncRef
-                | Stk::NonNullFuncRef
-                | Stk::ExnRef
-                | Stk::NonNullExnRef
-                | Stk::ExternRef
-                | Stk::NonNullExternRef
-                | Stk::Unknown
-        ) {
-            Ok(actual)
-        } else {
-            Err(Error::invalid("type mismatch"))
+        match actual {
+            Stk::Unknown => Ok(actual),
+            Stk::Val(ValType::Ref(_)) => Ok(actual),
+            _ => Err(Error::invalid("type mismatch")),
+        }
+    }
+
+    fn nonnull(ty: ValType) -> Result<ValType, Error> {
+        match ty {
+            ValType::Ref(RefType { nullable: _, heap }) => Ok(ValType::Ref(RefType {
+                nullable: false,
+                heap,
+            })),
+            _ => Err(Error::invalid("type mismatch")),
         }
     }
 
     /// Push the non-null form of `actual`. Unknown stays unknown.
     fn push_nonnull(&mut self, actual: Stk) -> Result<(), Error> {
-        let stk = match actual {
-            Stk::FuncRef | Stk::NonNullFuncRef => Stk::NonNullFuncRef,
-            Stk::ExnRef | Stk::NonNullExnRef => Stk::NonNullExnRef,
-            Stk::ExternRef | Stk::NonNullExternRef => Stk::NonNullExternRef,
-            Stk::Unknown => Stk::Unknown,
-            _ => return Err(Error::invalid("type mismatch")),
-        };
-        match ty_of(stk) {
-            Some(ty) => self.push_val(ty)?,
-            None => self.stack.push(stk),
+        match actual {
+            Stk::Unknown => self.stack.push(Stk::Unknown),
+            Stk::Val(ty) => {
+                let ty = Self::nonnull(ty)?;
+                self.push_val(ty)?;
+            }
         }
         Ok(())
     }
 
-    /// The label's last type is the non-null form of the popped heap.
+    /// The label's last type must accept the non-null narrowing of the operand.
     fn same_nonnull(&self, actual: Stk, expected: ValType) -> bool {
-        let Ok(expected) = stk_of(expected) else {
+        let Ok(expected) = stk_of(self.types, expected) else {
             return false;
         };
-        match actual {
-            Stk::Unknown => matches!(
-                expected,
-                Stk::NonNullFuncRef | Stk::NonNullExnRef | Stk::NonNullExternRef
-            ),
-            Stk::FuncRef | Stk::NonNullFuncRef => expected == Stk::NonNullFuncRef,
-            Stk::ExnRef | Stk::NonNullExnRef => expected == Stk::NonNullExnRef,
-            Stk::ExternRef | Stk::NonNullExternRef => expected == Stk::NonNullExternRef,
+        match (actual, expected) {
+            (
+                Stk::Unknown,
+                Stk::Val(ValType::Ref(RefType {
+                    nullable: false, ..
+                })),
+            ) => true,
+            (Stk::Val(actual), Stk::Val(expected)) => {
+                let Ok(narrowed) = Self::nonnull(actual) else {
+                    return false;
+                };
+                val_subtype(self.types, narrowed, expected)
+            }
             _ => false,
         }
     }
@@ -2465,7 +2449,18 @@ impl Checker<'_> {
         if to_index(index)? >= self.funcs.len() {
             return Err(Error::invalid("function index"));
         }
-        self.push_val(nullable_funcref())?;
+        if !self.refs.contains(&index) {
+            return Err(Error::invalid("undeclared function reference"));
+        }
+        let type_index = self
+            .funcs
+            .get(to_index(index)?)
+            .ok_or(Error::invalid("function index"))?
+            .type_index;
+        self.push_val(ValType::Ref(RefType {
+            nullable: false,
+            heap: HeapType::Index(type_index),
+        }))?;
         self.ops.push(Op::RefFunc(index));
         Ok(false)
     }
@@ -2528,11 +2523,10 @@ impl Checker<'_> {
             .tables
             .get(to_index(index)?)
             .ok_or(Error::invalid("table index"))?;
-        Ok(match table.kind {
-            ElemKind::Func if table.nullable => nullable_funcref(),
-            ElemKind::Func => nonnull_funcref(),
-            ElemKind::Extern => externref(table.nullable),
-        })
+        Ok(ValType::Ref(RefType {
+            nullable: table.nullable,
+            heap: table.heap,
+        }))
     }
 
     /// `memory.init`: data index, then memory index. Stack is `n`, `src`, `dest`.

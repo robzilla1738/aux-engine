@@ -36,8 +36,17 @@ const PRINT_PRELUDE: &str = r#"(function(output) {
     enumerable: false,
     configurable: false
   });
+  var defineProperty = Object.defineProperty;
+  var toString = String;
   Object.defineProperty(globalThis, "print", {
-    value: function(message) { output.push(String(message)); },
+    value: function(message) {
+      defineProperty(output, output.length, {
+        value: toString(message),
+        writable: true,
+        enumerable: true,
+        configurable: true
+      });
+    },
     writable: true,
     enumerable: false,
     configurable: true

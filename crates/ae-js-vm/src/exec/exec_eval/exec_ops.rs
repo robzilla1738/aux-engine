@@ -354,6 +354,25 @@ impl<'gc> Interp<'gc> {
         self.set(obj, PKey::Index(index), value, obj, true)
     }
 
+    /// Writes one array index as `CreateDataProperty` does when building a
+    /// specification-internal array from a list (ECMA-262 §7.3.17). Unlike an
+    /// ordinary `[[Set]]`, this never invokes inherited accessor setters.
+    pub(crate) fn create_data_index(
+        &mut self,
+        array: Val<'gc>,
+        index: u32,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let Some(cell) = array.cell else {
+            return Err(host("CreateArrayFromList target without a cell"));
+        };
+        if self.kind(cell)? != KIND_ARRAY {
+            return Err(host("CreateArrayFromList target is not an array"));
+        }
+        self.write_element(cell, index, value)?;
+        self.set_array_length_min(cell, index.saturating_add(1))
+    }
+
     pub(crate) fn has_index(&mut self, obj: Val<'gc>, index: u32) -> Result<bool, Fail<'gc>> {
         self.has(obj, &PKey::Index(index))
     }
@@ -987,7 +1006,7 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
         let len = value::to_uint32(self.length_of(arr)?);
-        self.set_index(arr, len, value)
+        self.create_data_index(arr, len, value)
     }
 
     pub(crate) fn array_hole(&mut self, arr: Val<'gc>) -> Result<(), Fail<'gc>> {
@@ -1234,7 +1253,7 @@ impl<'gc> Interp<'gc> {
         let mut index = 0u32;
         if let Some(tail) = args.get(start..) {
             for arg in tail {
-                self.set_index(array, index, *arg)?;
+                self.create_data_index(array, index, *arg)?;
                 index = index.saturating_add(1);
             }
         }

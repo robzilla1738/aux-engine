@@ -2277,4 +2277,20 @@ mod tests {
         assert_eq!(eval(&mut realm, "finSnap")?, "done:through");
         Ok(())
     }
+
+    #[test]
+    fn internal_array_creation_bypasses_prototype_index_setters() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var setterCalls = 0; Object.defineProperty(Array.prototype, 0, { set: function() { setterCalls++; }, configurable: true }); var direct = []; direct[0] = 1; var setterOnce = setterCalls === 1 ? 'ok' : 'bad';",
+        )?;
+        assert_eq!(eval(&mut realm, "setterOnce")?, "ok");
+        eval(
+            &mut realm,
+            "setterCalls = 0; var allBypass = 'pending'; Promise.all([42]).then(function(values) { allBypass = values[0] === 42 && setterCalls === 0 ? 'ok' : 'bad'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "allBypass")?, "ok");
+        Ok(())
+    }
 }

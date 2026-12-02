@@ -994,7 +994,10 @@ impl<'gc> Interp<'gc> {
                 return Ok(promise);
             };
             let values = self.combinator_values(state)?;
-            self.array_push_value(values, Val::undef())?;
+            if index >= 4_294_967_295.0 {
+                return Err(self.range_error("Promise combinator index exceeds array range"));
+            }
+            self.create_data_index(values, index as u32, Val::undef())?;
             let next_promise =
                 self.call_value(promise_resolve, constructor, &[next], CallMode::Call)?;
             let on_fulfilled = self.make_element_function(state, index, N_PROMISE_ALL_ELEMENT)?;
@@ -1024,7 +1027,10 @@ impl<'gc> Interp<'gc> {
                 return Ok(promise);
             };
             let values = self.combinator_values(state)?;
-            self.array_push_value(values, Val::undef())?;
+            if index >= 4_294_967_295.0 {
+                return Err(self.range_error("Promise combinator index exceeds array range"));
+            }
+            self.create_data_index(values, index as u32, Val::undef())?;
             let next_promise =
                 self.call_value(promise_resolve, constructor, &[next], CallMode::Call)?;
             let on_fulfilled =
@@ -1058,7 +1064,10 @@ impl<'gc> Interp<'gc> {
                 return Ok(promise);
             };
             let errors = self.combinator_values(state)?;
-            self.array_push_value(errors, Val::undef())?;
+            if index >= 4_294_967_295.0 {
+                return Err(self.range_error("Promise combinator index exceeds array range"));
+            }
+            self.create_data_index(errors, index as u32, Val::undef())?;
             let next_promise =
                 self.call_value(promise_resolve, constructor, &[next], CallMode::Call)?;
             let on_rejected = self.make_element_function(state, index, N_PROMISE_ANY_ELEMENT)?;
@@ -1104,7 +1113,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         };
         let values = self.combinator_values(state)?;
-        self.set_index(values, index, value)?;
+        self.create_data_index(values, index, value)?;
         self.count_down_and_maybe_resolve(state)?;
         Ok(Val::undef())
     }
@@ -1132,7 +1141,7 @@ impl<'gc> Interp<'gc> {
         let key = if fulfill { "value" } else { "reason" };
         self.set_str(obj, key, argument, true)?;
         let values = self.combinator_values(state)?;
-        self.set_index(values, index, obj)?;
+        self.create_data_index(values, index, obj)?;
         self.count_down_and_maybe_resolve(state)?;
         Ok(Val::undef())
     }
@@ -1151,7 +1160,7 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::undef());
         };
         let errors = self.combinator_values(state)?;
-        self.set_index(errors, index, error)?;
+        self.create_data_index(errors, index, error)?;
         self.count_down_and_maybe_reject_any(state)?;
         Ok(Val::undef())
     }

@@ -58,8 +58,9 @@
 //! and `@@species`. Typed-array `map`, `filter`, `slice`, and `subarray` use
 //! the receiver's constructor because `@@species` is undefined. `from`, `of`,
 //! `reduce`, `reduceRight`, `sort`, `find`, `findIndex`, `some`, `every`,
-//! `keys`, and `entries` are present. `findLast`, `toReversed`, `toSorted`,
-//! and `with` are absent. `DataView` and the eleven typed-array kinds,
+//! `keys`, `entries`, `findLast`, `findLastIndex`, `copyWithin`, `lastIndexOf`,
+//! `toReversed`, `toSorted`, and `with` are present. `toReversed`, `toSorted`,
+//! and `with` keep the same element type. `DataView` and the eleven typed-array kinds,
 //! including `BigInt64Array` and `BigUint64Array`, are present.
 //! Direct `eval` into the caller environment, and an x86-64 or executing JIT, are absent.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
@@ -1147,6 +1148,53 @@ mod tests {
             )?,
             "3,1,2"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn typed_array_find_last_copy_within_and_change_by_copy() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §23.2.3.6, §23.2.3.13, §23.2.3.14, §23.2.3.20,
+        // §23.2.3.32, §23.2.3.33, §23.2.3.36, and §23.2.4.2.
+        for source in [
+            "new Uint8Array([1, 2, 3, 2]).findLast(function(v) { return v === 2; }) === 2",
+            "new Uint8Array([1, 2, 3]).findLast(function(v) { return v > 9; }) === undefined",
+            "new Uint8Array([1, 2, 3, 2]).findLastIndex(function(v) { return v === 2; }) === 3",
+            "new Uint8Array([1, 2, 3]).findLastIndex(function(v) { return v > 9; }) === -1",
+            "new Uint8Array().findLast(function() { return true; }) === undefined && new Uint8Array().findLastIndex(function() { return true; }) === -1",
+            "new Uint8Array([1, 2, 3, 2]).lastIndexOf(2) === 3 && new Uint8Array([1, 2, 1]).lastIndexOf(1, 0) === 0 && new Uint8Array([1, 2, 1]).lastIndexOf(1, 99) === 2",
+            "new Uint8Array([1, 2, 1]).lastIndexOf(1, -1) === 2 && new Uint8Array([7, 7]).lastIndexOf(7, -Infinity) === -1 && new Float64Array([1, NaN]).lastIndexOf(NaN) === -1",
+            "new Float64Array([1, -0]).lastIndexOf(0) === 1 && new Float64Array([-0, 1]).lastIndexOf(-0) === 0",
+            "var overlap = new Uint8Array([1, 2, 3, 4]); overlap.copyWithin(1, 0); overlap.join(',') === '1,1,2,3'",
+            "var forward = new Uint8Array([1, 2, 3, 4, 5]); forward.copyWithin(0, 3); forward.join(',') === '4,5,3,4,5'",
+            "var windowed = new Uint8Array([1, 2, 3, 4, 5]); windowed.copyWithin(3, 0, 2); windowed.join(',') === '1,2,3,1,2'",
+            "var src = new Uint8Array([1, 2, 3]); var rev = src.toReversed(); rev.join(',') === '3,2,1' && src.join(',') === '1,2,3' && rev.buffer !== src.buffer",
+            "class U extends Uint8Array {} var branded = new U([1, 2, 3]); branded.toReversed() instanceof Uint8Array && branded.toReversed() instanceof U === false && branded.toReversed().constructor === Uint8Array && branded.toSorted().constructor === Uint8Array && branded.with(0, 9).constructor === Uint8Array",
+            "var unsorted = new Uint8Array([3, 1, 2]); var sorted = unsorted.toSorted(); sorted.join(',') === '1,2,3' && unsorted.join(',') === '3,1,2'",
+            "new Uint8Array([1, 3, 2]).toSorted(function(a, b) { return b - a; }).join(',') === '3,2,1'",
+            "var zeros = new Float64Array([0, -0]); var ordered = zeros.toSorted(); 1 / ordered[0] === -Infinity && 1 / ordered[1] === Infinity && 1 / zeros[0] === Infinity",
+            "var replaced = new Uint8Array([1, 2, 3]); var next = replaced.with(1, 9); next.join(',') === '1,9,3' && replaced.join(',') === '1,2,3'",
+            "new Uint8Array([1, 2, 3]).with(-1, 8).join(',') === '1,2,8' && new BigInt64Array([1n, 2n]).with(0, 5n)[0] === 5n",
+            "var kept = new Uint8Array([3, 1, 2]); var failed = false; try { kept.toSorted(1); } catch (e) { failed = e instanceof TypeError; } failed && kept.join(',') === '3,1,2'",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        for source in [
+            "new Uint8Array([1]).findLast(1)",
+            "new Uint8Array([1]).toSorted(1)",
+            "new Uint8Array([1]).with(0, 1n)",
+            "var detached = new Uint8Array([1, 2]); detached.buffer.transfer(); detached.toReversed()",
+            "var detachedCopy = new Uint8Array([1, 2, 3]); detachedCopy.buffer.transfer(); detachedCopy.copyWithin(0, 1)",
+        ] {
+            assert_throws(&mut realm, source, "TypeError")?;
+        }
+        for source in [
+            "new Uint8Array([1, 2, 3]).with(3, 1)",
+            "new Uint8Array([1, 2, 3]).with(-4, 1)",
+            "new Uint8Array().with(0, 1)",
+        ] {
+            assert_throws(&mut realm, source, "RangeError")?;
+        }
         Ok(())
     }
 

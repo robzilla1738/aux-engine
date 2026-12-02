@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use ae_testing::test262::{
     Test262Case, collect_test262_files, load_test262_case, load_test262_cases,
-    run_test262_parity_matrix, test262_parity_matrix_json,
+    run_test262_parity_matrix_parallel, test262_parity_matrix_json,
 };
 use ae_testing::test262_vm::AeJsVmTest262Executor;
 
@@ -29,7 +29,7 @@ fn run() -> Result<(), String> {
     let options = RunnerOptions::parse(&args)?;
     let executor = AeJsVmTest262Executor::new(&options.harness).map_err(|err| err.message)?;
     let cases = load_selected_cases(&options)?;
-    let matrix = run_test262_parity_matrix(&cases, &executor);
+    let matrix = run_test262_parity_matrix_parallel(&cases, &executor, options.jobs);
     if let Some(parent) = options.out.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
     }
@@ -44,6 +44,7 @@ struct RunnerOptions {
     out: PathBuf,
     limit: Option<usize>,
     filter: Option<String>,
+    jobs: usize,
 }
 
 impl RunnerOptions {
@@ -53,6 +54,7 @@ impl RunnerOptions {
         let mut out = None;
         let mut limit = None;
         let mut filter = None;
+        let mut jobs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let mut index = 1;
         while index < args.len() {
             let name = args[index].as_str();
@@ -73,13 +75,22 @@ impl RunnerOptions {
                     limit = Some(parsed);
                 }
                 "--filter" => filter = Some(value.clone()),
+                "--jobs" => {
+                    let parsed = value
+                        .parse::<usize>()
+                        .map_err(|_| "--jobs must be a positive integer".to_owned())?;
+                    if parsed == 0 {
+                        return Err("--jobs must be a positive integer".to_owned());
+                    }
+                    jobs = parsed;
+                }
                 _ if name.starts_with('-') => return Err(format!("unknown option {name}")),
                 _ => return Err(format!("unexpected positional argument {name}")),
             }
             index += 2;
         }
         let usage = || {
-            "usage: test262_runner --tests PATH --harness PATH --out FILE [--limit N] [--filter TEXT]"
+            "usage: test262_runner --tests PATH --harness PATH --out FILE [--limit N] [--filter TEXT] [--jobs N]"
                 .to_owned()
         };
         Ok(Self {
@@ -88,6 +99,7 @@ impl RunnerOptions {
             out: out.ok_or_else(usage)?,
             limit,
             filter,
+            jobs,
         })
     }
 }
@@ -215,6 +227,7 @@ mod tests {
         assert_eq!(options.out, PathBuf::from("out.json"));
         assert_eq!(options.limit, Some(7));
         assert_eq!(options.filter.as_deref(), Some("language/"));
+        assert!(options.jobs > 0);
         Ok(())
     }
 
@@ -233,6 +246,7 @@ mod tests {
             out: fixture.root.join("out.json"),
             limit: Some(1),
             filter: Some("z/".to_owned()),
+            jobs: 1,
         };
         let cases = load_selected_cases(&options)?;
         assert_eq!(cases.len(), 1);

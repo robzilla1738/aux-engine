@@ -545,7 +545,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
         "Atomics" => Some("Atomics"),
         "Date" => Some("Date"),
         "FinalizationRegistry" => Some("FinalizationRegistry"),
-        "Function" => Some("Function"),
         "Intl" => Some("Intl"),
         "Iterator" => Some("Iterator"),
         "Promise" => Some("Promise"),

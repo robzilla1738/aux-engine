@@ -726,6 +726,25 @@ impl<'gc> Interp<'gc> {
         self.strict_eq(left, right)
     }
 
+    /// `SameValue` (ECMA-262 §7.2.11): NaN is the same value as itself,
+    /// while positive and negative zero remain distinct.
+    pub(crate) fn same_value(
+        &mut self,
+        left: Val<'gc>,
+        right: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        if let (Some(a), Some(b)) = (self.as_number(left), self.as_number(right)) {
+            if a.is_nan() || b.is_nan() {
+                return Ok(a.is_nan() && b.is_nan());
+            }
+            if a == 0.0 && b == 0.0 {
+                return Ok(a.is_sign_negative() == b.is_sign_negative());
+            }
+            return Ok(a == b);
+        }
+        self.strict_eq(left, right)
+    }
+
     fn loose_eq(&mut self, left: Val<'gc>, right: Val<'gc>) -> Result<bool, Fail<'gc>> {
         if self.strict_eq(left, right)? {
             return Ok(true);

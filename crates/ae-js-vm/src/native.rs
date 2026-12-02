@@ -194,6 +194,10 @@ pub(crate) const N_STORAGE_REMOVE: u32 = 248;
 pub(crate) const N_STORAGE_CLEAR: u32 = 249;
 pub(crate) const N_WINDOW_STORAGE: u32 = 250;
 pub(crate) const N_OBJ_DEFINE_PROPERTIES: u32 = 251;
+pub(crate) const N_OBJ_ENTRIES: u32 = 252;
+pub(crate) const N_OBJ_VALUES: u32 = 253;
+pub(crate) const N_OBJ_GET_OWN_DESCS: u32 = 254;
+pub(crate) const N_OBJ_IS: u32 = 255;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -1097,6 +1101,26 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 2,
             },
             Method {
+                name: "entries",
+                id: N_OBJ_ENTRIES,
+                length: 1,
+            },
+            Method {
+                name: "values",
+                id: N_OBJ_VALUES,
+                length: 1,
+            },
+            Method {
+                name: "getOwnPropertyDescriptors",
+                id: N_OBJ_GET_OWN_DESCS,
+                length: 1,
+            },
+            Method {
+                name: "is",
+                id: N_OBJ_IS,
+                length: 2,
+            },
+            Method {
                 name: "create",
                 id: N_OBJ_CREATE,
                 length: 2,
@@ -1603,6 +1627,10 @@ pub(crate) fn call<'gc>(
         N_OBJ_SET_PROTO => set_proto_builtin(vm, arg(0), arg(1)),
         N_OBJ_DEFINE => define_property(vm, arg(0), arg(1), arg(2)),
         N_OBJ_DEFINE_PROPERTIES => vm.object_define_properties(arg(0), arg(1)),
+        N_OBJ_ENTRIES => vm.object_values_or_entries(arg(0), true),
+        N_OBJ_VALUES => vm.object_values_or_entries(arg(0), false),
+        N_OBJ_GET_OWN_DESCS => vm.object_get_own_property_descriptors(arg(0)),
+        N_OBJ_IS => Ok(Val::bool(vm.same_value(arg(0), arg(1))?)),
         N_OBJ_CREATE => object_create(vm, arg(0), arg(1)),
         N_OBJ_PREVENT => prevent(vm, arg(0)),
         N_OBJ_IS_EXT => is_extensible(vm, arg(0)),
@@ -2443,19 +2471,7 @@ fn object_get_own_property_descriptor<'gc>(
     let Some(desc) = vm.own_property(obj, &key)? else {
         return Ok(Val::undef());
     };
-    let out = vm.new_object()?;
-    if desc.accessor {
-        let getter = desc.getter.unwrap_or_else(Val::undef);
-        let setter = desc.setter.unwrap_or_else(Val::undef);
-        vm.set_str(out, "get", getter, true)?;
-        vm.set_str(out, "set", setter, true)?;
-    } else {
-        vm.set_str(out, "value", desc.value, true)?;
-        vm.set_str(out, "writable", Val::bool(desc.writable), true)?;
-    }
-    vm.set_str(out, "enumerable", Val::bool(desc.enumerable), true)?;
-    vm.set_str(out, "configurable", Val::bool(desc.configurable), true)?;
-    Ok(out)
+    vm.property_descriptor_object(&desc)
 }
 
 /// Spec: ECMA-262 §20.1.2.10–11 and §20.1.2.11.1 (`GetOwnPropertyKeys`).

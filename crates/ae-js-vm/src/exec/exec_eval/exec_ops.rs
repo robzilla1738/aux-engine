@@ -406,6 +406,121 @@ impl<'gc> Interp<'gc> {
         self.set_str(obj, "length", Val::number(len), true)
     }
 
+    /// Enumerable string-keyed values or key/value pairs used by
+    /// `Object.values` and `Object.entries` (ECMA-262 §20.1.2.21–22).
+    pub(crate) fn object_values_or_entries(
+        &mut self,
+        source: Val<'gc>,
+        entries: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let source = self.to_object(source)?;
+        let keys = self.own_property_keys(source)?;
+        let out = self.new_array()?;
+        let mut out_index = 0u32;
+        for key in keys {
+            let key_text = match &key {
+                PKey::Index(index) => index.to_string(),
+                PKey::Str(text) => text.clone(),
+                PKey::Sym(_) => continue,
+            };
+            let enumerable = self
+                .own_property(source, &key)?
+                .is_some_and(|desc| desc.enumerable);
+            if !enumerable {
+                continue;
+            }
+            let value = self.get(source, key, source)?;
+            let item = if entries {
+                let key_value = self.new_string(&key_text)?;
+                let pair = self.new_array()?;
+                self.create_data_index(pair, 0, key_value)?;
+                self.create_data_index(pair, 1, value)?;
+                pair
+            } else {
+                value
+            };
+            self.create_data_index(out, out_index, item)?;
+            out_index = out_index.saturating_add(1);
+        }
+        Ok(out)
+    }
+
+    /// `FromPropertyDescriptor` (ECMA-262 §6.2.6.4) for ordinary descriptor objects.
+    pub(crate) fn property_descriptor_object(
+        &mut self,
+        desc: &OwnProperty<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let out = self.new_object()?;
+        let Some(cell) = out.cell else {
+            return Err(host("descriptor object without a cell"));
+        };
+        if desc.accessor {
+            let getter = desc.getter.unwrap_or_else(Val::undef);
+            let setter = desc.setter.unwrap_or_else(Val::undef);
+            self.def_val(cell, &PKey::Str("get".to_owned()), getter, true, true, true)?;
+            self.def_val(cell, &PKey::Str("set".to_owned()), setter, true, true, true)?;
+        } else {
+            self.def_val(
+                cell,
+                &PKey::Str("value".to_owned()),
+                desc.value,
+                true,
+                true,
+                true,
+            )?;
+            self.def_val(
+                cell,
+                &PKey::Str("writable".to_owned()),
+                Val::bool(desc.writable),
+                true,
+                true,
+                true,
+            )?;
+        }
+        self.def_val(
+            cell,
+            &PKey::Str("enumerable".to_owned()),
+            Val::bool(desc.enumerable),
+            true,
+            true,
+            true,
+        )?;
+        self.def_val(
+            cell,
+            &PKey::Str("configurable".to_owned()),
+            Val::bool(desc.configurable),
+            true,
+            true,
+            true,
+        )?;
+        Ok(out)
+    }
+
+    /// `Object.getOwnPropertyDescriptors` (ECMA-262 §20.1.2.9): every own key,
+    /// including symbols, receives its own descriptor object.
+    pub(crate) fn object_get_own_property_descriptors(
+        &mut self,
+        source: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let source = self.to_object(source)?;
+        let out = self.new_object()?;
+        let Some(out_cell) = out.cell else {
+            return Err(host("descriptor result object without a cell"));
+        };
+        for key in self.own_property_keys(source)? {
+            let Some(desc) = self.own_property(source, &key)? else {
+                continue;
+            };
+            let desc_obj = self.property_descriptor_object(&desc)?;
+            let key = match key {
+                PKey::Index(index) => PKey::Str(index.to_string()),
+                other => other,
+            };
+            self.def_val(out_cell, &key, desc_obj, true, true, true)?;
+        }
+        Ok(out)
+    }
+
     /// `ObjectDefineProperties` (ECMA-262 §20.1.2.3.1). Enumerable own string
     /// and symbol keys of the properties object are read in own-key order and
     /// each descriptor is validated/applied before the next one is observed.

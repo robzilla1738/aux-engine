@@ -567,7 +567,7 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         | "Iterator.prototype.join" => Some("iterator helper objects are absent from ae-js-vm"),
         "json-parse-with-source" => Some("JSON parse source text access is absent from ae-js-vm"),
         "Math.sumPrecise" => Some("Math.sumPrecise is absent from ae-js-vm"),
-        "Object.fromEntries" | "Object.is" => {
+        "Object.fromEntries" => {
             Some("the requested Object constructor capability is absent from ae-js-vm")
         }
         "Proxy" | "proxy-missing-checks" => Some("Proxy is absent from ae-js-vm"),

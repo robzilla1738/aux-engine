@@ -2373,7 +2373,18 @@ impl Compiler {
                     };
                 }
                 _ if word.starts_with('$') => {}
-                _ => {}
+                _ => {
+                    // Any other reference-type atom — `anyref`, `arrayref`,
+                    // `structref`, `eqref`, `i31ref`, `exnref`, and the bottom
+                    // names — is the element type in expression-item form.
+                    if let Ok(Vt::Ref { nullable, ht }) =
+                        parse_valtype_node(&Sexp::Atom(word.clone()), &self.type_names)
+                    {
+                        at += 1;
+                        use_exprs = true;
+                        elem_type = Vt::Ref { nullable, ht };
+                    }
+                }
             }
         } else if let Some(Sexp::List(rt)) = items.get(at) {
             if head(rt) == Some("ref") {

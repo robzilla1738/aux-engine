@@ -123,6 +123,8 @@ pub(crate) enum ElemKind {
     Func,
     /// Host identity. Null is `None`.
     Extern,
+    /// Internal-hierarchy reference value. Null is a hierarchy-tagged null.
+    Refs,
 }
 
 /// A table declaration. `maximum` is the declared limit.
@@ -162,6 +164,12 @@ pub(crate) enum ElemItem {
     Func(Option<u32>),
     ExternNull,
     Global(u32),
+    /// `ref.null` of an internal-hierarchy or bottom heap. The value is the
+    /// hierarchy-bottom null; the heap is retained for validation fidelity.
+    NullRef(crate::types::AbstractHeap),
+    /// Index into `Module::const_exprs`. Extended constant expression items
+    /// such as `array.new_default` evaluate once at instantiation.
+    Expr(u32),
 }
 
 /// One element segment. Index prefixes `0x00`–`0x03` are funcref and store only
@@ -271,6 +279,21 @@ pub(crate) enum ConstOp {
     I64Add,
     I64Sub,
     I64Mul,
+    /// `ref.i31`: pop an `i32`, push the internalized reference.
+    RefI31,
+    /// `struct.new`/`struct.new_default` of the type index. Fields are the
+    /// operand values; defaults come from the field types.
+    StructNew(u32),
+    StructNewDefault(u32),
+    /// `array.new`/`array.new_default` of the type index. `array.new` pops
+    /// the element and length; `array.new_default` pops the length.
+    ArrayNew(u32),
+    ArrayNewDefault(u32),
+    /// `array.new_fixed` of the type index with `count` element operands.
+    ArrayNewFixed(u32, u32),
+    /// `extern.convert_any` / `any.convert_extern` identity conversions.
+    ExternConvertAny,
+    AnyConvertExtern,
 }
 
 #[derive(Clone, Debug)]
@@ -1514,6 +1537,19 @@ fn parse_table_reftype(
         )),
         0x63 => parse_table_heap(reader, true, types),
         0x64 => parse_table_heap(reader, false, types),
+        // Nullable shorthands for the remaining abstract heaps share the
+        // reference-type byte encoding. Each maps to its nullable abstract
+        // heap; the storage class follows the heap's hierarchy.
+        0x69 | 0x6A | 0x6B | 0x6C | 0x6D | 0x6E | 0x71 | 0x72 | 0x73 | 0x74 => {
+            let Some(heap) = abstract_heap(first) else {
+                return Err(Error::unsupported("table type"));
+            };
+            Ok((
+                storage_kind(types, HeapType::Abstract(heap)),
+                true,
+                HeapType::Abstract(heap),
+            ))
+        }
         _ => Err(Error::unsupported("table type")),
     }
 }
@@ -1529,9 +1565,19 @@ fn parse_table_heap(
         HeapType::Index(index)
     } else {
         match value {
+            -12 => HeapType::Abstract(AbstractHeap::NoExn),
+            -13 => HeapType::Abstract(AbstractHeap::NoFunc),
+            -14 => HeapType::Abstract(AbstractHeap::NoExtern),
+            -15 => HeapType::Abstract(AbstractHeap::None),
             -16 => HeapType::Abstract(AbstractHeap::Func),
             -17 => HeapType::Abstract(AbstractHeap::Extern),
-            _ => return Err(Error::unsupported("table type")),
+            -18 => HeapType::Abstract(AbstractHeap::Any),
+            -19 => HeapType::Abstract(AbstractHeap::Eq),
+            -20 => HeapType::Abstract(AbstractHeap::I31),
+            -21 => HeapType::Abstract(AbstractHeap::Struct),
+            -22 => HeapType::Abstract(AbstractHeap::Array),
+            -23 => HeapType::Abstract(AbstractHeap::Exn),
+            _ => return Err(Error::malformed(reader.abs(), "heap type")),
         }
     };
     let ty = ValType::Ref(RefType { nullable, heap });
@@ -1539,12 +1585,23 @@ fn parse_table_heap(
     // Non-executable heaps are still represented: validation must see the
     // real table type so element and indirect-call mismatches fire before the
     // unsupported-feature rejection, which happens after validation.
-    let kind = if func_heap(types, heap) {
+    Ok((storage_kind(types, heap), nullable, heap))
+}
+
+/// The runtime storage class of a table or segment heap type. Function
+/// hierarchies store store-wide function addresses, extern hierarchies store
+/// host identities, and every internal or exception heap stores typed values.
+fn storage_kind(types: &[DefType], heap: HeapType) -> ElemKind {
+    if func_heap(types, heap) {
         ElemKind::Func
-    } else {
+    } else if matches!(
+        heap,
+        HeapType::Abstract(AbstractHeap::Extern | AbstractHeap::NoExtern)
+    ) {
         ElemKind::Extern
-    };
-    Ok((kind, nullable, heap))
+    } else {
+        ElemKind::Refs
+    }
 }
 
 /// Spec: WebAssembly 3.0 §5.5.5 (Imports). Nullable funcref and externref tables are supported.
@@ -1598,14 +1655,6 @@ fn require_table_elem(
 /// defining instance or host.
 fn check_nonnull_tables(module: &Module) -> Result<(), Error> {
     for table in &module.tables {
-        // Tables outside the executable surface are rejected only now, after
-        // validation, so genuinely invalid modules report their invalidness.
-        let heap = table.heap;
-        if !matches!(heap, HeapType::Abstract(AbstractHeap::Extern))
-            && !func_heap(&module.types, heap)
-        {
-            return Err(Error::unsupported("table type"));
-        }
         if !table.nullable && !table.imported && table.init.is_none() {
             return Err(Error::invalid("type mismatch"));
         }
@@ -1902,7 +1951,7 @@ fn elem_ref_type(heap: HeapType, nullable: bool) -> ValType {
 
 fn read_elem_ref_funcs(
     reader: &mut Reader<'_>,
-    module: &Module,
+    module: &mut Module,
     kind: ElemKind,
     heap: HeapType,
     nonnull: bool,
@@ -1914,36 +1963,51 @@ fn read_elem_ref_funcs(
         .map_err(|_| Error::resource("elements"))?;
     for _ in 0..count {
         scan_const_expr(reader)?;
-        let item = match reader.u8()? {
+        funcs.push(read_elem_item(reader, module, kind, heap, nonnull)?);
+    }
+    Ok(funcs)
+}
+
+/// Parse one element item as a typed constant expression. Items evaluate once
+/// at instantiation, so any constant instruction the GC type system admits is
+/// valid here — numeric constants, `global.get` of immutable globals,
+/// reference constructors, and the extended-const arithmetic operators.
+///
+/// Spec: WebAssembly 3.0 §2.4.8 (Element Segments) and §3.4.10 (Constant
+/// Expressions), plus the GC specification's reference-typed constant
+/// instructions.
+fn read_elem_item(
+    reader: &mut Reader<'_>,
+    module: &mut Module,
+    kind: ElemKind,
+    heap: HeapType,
+    nonnull: bool,
+) -> Result<ElemItem, Error> {
+    let expected = elem_ref_type(heap, !nonnull);
+    let mut ops: Vec<ConstOp> = Vec::new();
+    let mut stack: Vec<ValType> = Vec::new();
+    loop {
+        let opcode = reader.u8()?;
+        match opcode {
+            0x0B => break,
             0xD2 => {
                 let index = reader.u32()?;
                 let Some(func) = module.funcs.get(to_index(index)?) else {
                     return Err(Error::invalid_indexed("unknown function", index));
                 };
-                let actual = ValType::Ref(RefType {
+                ops.push(ConstOp::RefFunc(index));
+                stack.push(ValType::Ref(RefType {
                     nullable: false,
                     heap: HeapType::Index(func.type_index),
-                });
-                let expected = elem_ref_type(heap, !nonnull);
-                if !val_subtype(&module.types, actual, expected) {
-                    return Err(Error::invalid("type mismatch"));
-                }
-                ElemItem::Func(Some(index))
+                }));
             }
             0xD0 => {
                 let item_heap = const_heap_type(reader.s33()?)?;
-                let actual = ValType::Ref(RefType {
+                ops.push(elem_null_op(&module.types, item_heap));
+                stack.push(ValType::Ref(RefType {
                     nullable: true,
                     heap: item_heap,
-                });
-                let expected = elem_ref_type(heap, !nonnull);
-                if !val_subtype(&module.types, actual, expected) {
-                    return Err(Error::invalid("type mismatch"));
-                }
-                match kind {
-                    ElemKind::Func => ElemItem::Func(None),
-                    ElemKind::Extern => ElemItem::ExternNull,
-                }
+                }));
             }
             0x23 => {
                 let index = reader.u32()?;
@@ -1954,24 +2018,292 @@ fn read_elem_ref_funcs(
                 if global.ty.mutable {
                     return Err(Error::invalid("constant expression required"));
                 }
-                let expected = elem_ref_type(heap, !nonnull);
-                if !val_subtype(&module.types, global.ty.ty, expected) {
-                    return Err(Error::invalid("type mismatch"));
+                ops.push(ConstOp::GlobalGet(index));
+                stack.push(global.ty.ty);
+            }
+            0x41 => {
+                let value = reader.s32()?;
+                ops.push(ConstOp::I32(u32::from_ne_bytes(value.to_ne_bytes())));
+                stack.push(ValType::I32);
+            }
+            0x42 => {
+                let value = reader.s64()?;
+                ops.push(ConstOp::I64(u64::from_ne_bytes(value.to_ne_bytes())));
+                stack.push(ValType::I64);
+            }
+            0x43 => {
+                ops.push(ConstOp::F32(reader.f32_bits()?));
+                stack.push(ValType::F32);
+            }
+            0x44 => {
+                ops.push(ConstOp::F64(reader.f64_bits()?));
+                stack.push(ValType::F64);
+            }
+            0xFD => {
+                if reader.u32()? != 12 {
+                    return Err(Error::unsupported("extended constant expression"));
                 }
-                ElemItem::Global(index)
+                let bytes = <[u8; 16]>::try_from(reader.take(16)?)
+                    .map_err(|_| Error::broken("v128 const"))?;
+                ops.push(ConstOp::V128(bytes));
+                stack.push(ValType::V128);
             }
-            0x41 | 0x42 | 0x43 | 0x44 | 0xFD => {
-                return Err(Error::invalid("type mismatch"));
-            }
-            opcode if opcode < 0xFC => {
+            0x6A => elem_binop(&mut ops, &mut stack, ConstOp::I32Add, ValType::I32)?,
+            0x6B => elem_binop(&mut ops, &mut stack, ConstOp::I32Sub, ValType::I32)?,
+            0x6C => elem_binop(&mut ops, &mut stack, ConstOp::I32Mul, ValType::I32)?,
+            0x7C => elem_binop(&mut ops, &mut stack, ConstOp::I64Add, ValType::I64)?,
+            0x7D => elem_binop(&mut ops, &mut stack, ConstOp::I64Sub, ValType::I64)?,
+            0x7E => elem_binop(&mut ops, &mut stack, ConstOp::I64Mul, ValType::I64)?,
+            0xFB => read_elem_gc_op(reader, module, &mut ops, &mut stack)?,
+            op if op < 0xFC => {
+                if ops.is_empty() {
+                    return Err(Error::invalid("constant expression required"));
+                }
                 return Err(Error::invalid("constant expression required"));
             }
-            _ => return Err(Error::unsupported("constant expression")),
-        };
-        expect_const_end(reader)?;
-        funcs.push(item);
+            _ => {
+                if ops.is_empty() {
+                    return Err(Error::unsupported("constant expression"));
+                }
+                return Err(Error::invalid("constant expression"));
+            }
+        }
     }
-    Ok(funcs)
+    if stack.len() != 1 || !val_subtype(&module.types, stack[0], expected) {
+        return Err(Error::invalid("type mismatch"));
+    }
+    // Legacy single-instruction items keep their specialized representation so
+    // instantiation and tooling see no behavioral difference.
+    if ops.len() == 1 {
+        match ops[0] {
+            ConstOp::RefFunc(index) => return Ok(ElemItem::Func(Some(index))),
+            ConstOp::RefNull if kind == ElemKind::Func => return Ok(ElemItem::Func(None)),
+            ConstOp::RefNullExtern if kind == ElemKind::Extern => {
+                return Ok(ElemItem::ExternNull);
+            }
+            ConstOp::NullRef(bottom) if kind == ElemKind::Refs => {
+                return Ok(ElemItem::NullRef(bottom));
+            }
+            ConstOp::GlobalGet(index) => return Ok(ElemItem::Global(index)),
+            _ => {}
+        }
+    }
+    let index = u32::try_from(module.const_exprs.len()).map_err(|_| Error::resource("elements"))?;
+    module
+        .const_exprs
+        .try_reserve(1)
+        .map_err(|_| Error::resource("elements"))?;
+    module.const_exprs.push(ops);
+    Ok(ElemItem::Expr(index))
+}
+
+/// Map a `ref.null` heap type to its constant-operation encoding, mirroring
+/// the runtime instruction selection: function-hierarchy nulls use the
+/// specialized function/extern/exn slots, everything else is a typed internal
+/// null carrying its hierarchy class.
+fn elem_null_op(types: &[DefType], heap: HeapType) -> ConstOp {
+    match heap {
+        HeapType::Abstract(AbstractHeap::Extern) => ConstOp::RefNullExtern,
+        HeapType::Abstract(AbstractHeap::Exn) => ConstOp::RefNullExn,
+        HeapType::Abstract(AbstractHeap::Func) => ConstOp::RefNull,
+        HeapType::Index(index)
+            if types
+                .get(to_index(index).unwrap_or(usize::MAX))
+                .is_some_and(|ty| matches!(ty.composite, Composite::Func(_))) =>
+        {
+            ConstOp::RefNull
+        }
+        _ => ConstOp::NullRef(null_heap_class(types, heap)),
+    }
+}
+
+/// Pop the top of the constant-expression type stack, requiring a subtype of
+/// `expected`. Numeric types match exactly because they have no subtypes.
+fn elem_pop(types: &[DefType], stack: &mut Vec<ValType>, expected: ValType) -> Result<(), Error> {
+    let Some(actual) = stack.pop() else {
+        return Err(Error::invalid("type mismatch"));
+    };
+    if !val_subtype(types, actual, expected) {
+        return Err(Error::invalid("type mismatch"));
+    }
+    Ok(())
+}
+
+fn elem_binop(
+    ops: &mut Vec<ConstOp>,
+    stack: &mut Vec<ValType>,
+    op: ConstOp,
+    ty: ValType,
+) -> Result<(), Error> {
+    elem_pop(&[], stack, ty)?;
+    elem_pop(&[], stack, ty)?;
+    ops.push(op);
+    stack.push(ty);
+    Ok(())
+}
+
+/// Parse one GC-prefixed constant instruction inside an element item. Only
+/// the reference constructors are constant; other GC instructions reject as
+/// non-constant exactly as upstream validation does.
+fn read_elem_gc_op(
+    reader: &mut Reader<'_>,
+    module: &Module,
+    ops: &mut Vec<ConstOp>,
+    stack: &mut Vec<ValType>,
+) -> Result<(), Error> {
+    let sub = reader.u32()?;
+    match sub {
+        0x00 | 0x01 => {
+            let type_index = reader.u32()?;
+            let ty = module
+                .types
+                .get(to_index(type_index)?)
+                .ok_or(Error::invalid_indexed("unknown type", type_index))?;
+            let Composite::Struct(struct_type) = &ty.composite else {
+                return Err(Error::invalid("type mismatch"));
+            };
+            if sub == 0x00 {
+                for field in struct_type.fields.iter().rev() {
+                    elem_pop(&module.types, stack, unpacked_storage_ty(field.storage))?;
+                }
+                ops.push(ConstOp::StructNew(type_index));
+            } else {
+                if !struct_type
+                    .fields
+                    .iter()
+                    .all(|field| defaultable_storage(field.storage))
+                {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                ops.push(ConstOp::StructNewDefault(type_index));
+            }
+            stack.push(ValType::Ref(RefType {
+                nullable: false,
+                heap: HeapType::Index(type_index),
+            }));
+        }
+        0x06 | 0x07 => {
+            let type_index = reader.u32()?;
+            let ty = module
+                .types
+                .get(to_index(type_index)?)
+                .ok_or(Error::invalid_indexed("unknown type", type_index))?;
+            let Composite::Array(array_type) = &ty.composite else {
+                return Err(Error::invalid("type mismatch"));
+            };
+            if sub == 0x06 {
+                elem_pop(&[], stack, ValType::I32)?;
+                elem_pop(
+                    &module.types,
+                    stack,
+                    unpacked_storage_ty(array_type.field.storage),
+                )?;
+                ops.push(ConstOp::ArrayNew(type_index));
+            } else {
+                if !defaultable_storage(array_type.field.storage) {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                elem_pop(&[], stack, ValType::I32)?;
+                ops.push(ConstOp::ArrayNewDefault(type_index));
+            }
+            stack.push(ValType::Ref(RefType {
+                nullable: false,
+                heap: HeapType::Index(type_index),
+            }));
+        }
+        0x08 => {
+            let type_index = reader.u32()?;
+            let count = reader.u32()?;
+            let ty = module
+                .types
+                .get(to_index(type_index)?)
+                .ok_or(Error::invalid_indexed("unknown type", type_index))?;
+            let Composite::Array(array_type) = &ty.composite else {
+                return Err(Error::invalid("type mismatch"));
+            };
+            for _ in 0..count {
+                elem_pop(
+                    &module.types,
+                    stack,
+                    unpacked_storage_ty(array_type.field.storage),
+                )?;
+            }
+            ops.push(ConstOp::ArrayNewFixed(type_index, count));
+            stack.push(ValType::Ref(RefType {
+                nullable: false,
+                heap: HeapType::Index(type_index),
+            }));
+        }
+        0x1A | 0x1B => {
+            let (from, to) = if sub == 0x1A {
+                (AbstractHeap::Extern, AbstractHeap::Any)
+            } else {
+                (AbstractHeap::Any, AbstractHeap::Extern)
+            };
+            let nullable = elem_pop_nullable_ref(&module.types, stack, from)?;
+            ops.push(if sub == 0x1A {
+                ConstOp::AnyConvertExtern
+            } else {
+                ConstOp::ExternConvertAny
+            });
+            stack.push(ValType::Ref(RefType {
+                nullable,
+                heap: HeapType::Abstract(to),
+            }));
+        }
+        0x1C => {
+            elem_pop(&[], stack, ValType::I32)?;
+            ops.push(ConstOp::RefI31);
+            stack.push(ValType::Ref(RefType {
+                nullable: false,
+                heap: HeapType::Abstract(AbstractHeap::I31),
+            }));
+        }
+        _ => return Err(Error::invalid("constant expression required")),
+    }
+    Ok(())
+}
+
+/// Pop a reference type in the abstract hierarchy `from`, returning its
+/// nullability, mirroring validation's `pop_nullable_ref`.
+fn elem_pop_nullable_ref(
+    types: &[DefType],
+    stack: &mut Vec<ValType>,
+    from: AbstractHeap,
+) -> Result<bool, Error> {
+    let Some(actual) = stack.pop() else {
+        return Err(Error::invalid("type mismatch"));
+    };
+    let ValType::Ref(reference) = actual else {
+        return Err(Error::invalid("type mismatch"));
+    };
+    let expected = ValType::Ref(RefType {
+        nullable: true,
+        heap: HeapType::Abstract(from),
+    });
+    if !val_subtype(types, ValType::Ref(reference), expected) {
+        return Err(Error::invalid("type mismatch"));
+    }
+    Ok(reference.nullable)
+}
+
+/// Unpacked value type of a storage type for operand typing, mirroring
+/// validation's `unpacked_storage`.
+fn unpacked_storage_ty(storage: StorageType) -> ValType {
+    match storage {
+        StorageType::Val(ty) => ty,
+        StorageType::I8 | StorageType::I16 => ValType::I32,
+    }
+}
+
+/// Whether a storage type admits `struct.new_default`/`array.new_default`,
+/// mirroring validation's `defaultable_storage`.
+fn defaultable_storage(storage: StorageType) -> bool {
+    match storage {
+        StorageType::I8 | StorageType::I16 => true,
+        StorageType::Val(ValType::Ref(reference)) => reference.nullable,
+        StorageType::Val(_) => true,
+    }
 }
 
 /// Same end byte as `parse_global_init`. `0x0B` closes the expression.
@@ -2001,8 +2333,20 @@ fn parse_elem_reftype(
         )),
         0x63 => parse_elem_heap(reader, false, types),
         0x64 => parse_elem_heap(reader, true, types),
-        0x69..=0x74 => Err(Error::unsupported("element type")),
-        _ => Err(Error::malformed(reader.abs(), "malformed reference type")),
+        byte => {
+            let Some(heap) = abstract_heap(byte) else {
+                return Err(Error::malformed(reader.abs(), "malformed reference type"));
+            };
+            let heap = HeapType::Abstract(heap);
+            let ty = ValType::Ref(RefType {
+                nullable: true,
+                heap,
+            });
+            if !executable_type(types, ty) {
+                return Err(Error::unsupported("element type"));
+            }
+            Ok((storage_kind(types, heap), false, heap))
+        }
     }
 }
 
@@ -2016,39 +2360,17 @@ fn parse_elem_heap(
         let index = u32::try_from(value).map_err(|_| Error::unsupported("element type"))?;
         HeapType::Index(index)
     } else {
-        match value {
-            -16 => HeapType::Abstract(AbstractHeap::Func),
-            -17 => HeapType::Abstract(AbstractHeap::Extern),
-            _ => return Err(Error::unsupported("element type")),
-        }
+        const_heap_type(value).map_err(|_| Error::unsupported("element type"))?
     };
     let ty = ValType::Ref(RefType {
         nullable: !nonnull,
         heap,
     });
     check_valtype_heap(types, ty)?;
-    if !executable_type(types, ty)
-        || (!matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) && !func_heap(types, heap))
-    {
+    if !executable_type(types, ty) {
         return Err(Error::unsupported("element type"));
     }
-    let kind = if matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) {
-        ElemKind::Extern
-    } else {
-        ElemKind::Func
-    };
-    Ok((kind, nonnull, heap))
-}
-
-fn expect_const_end(reader: &mut Reader<'_>) -> Result<(), Error> {
-    match reader.u8()? {
-        0x0B => Ok(()),
-        0x41 | 0x42 | 0x43 | 0x44 | 0x23 | 0xD0 | 0xD2 | 0xFB => {
-            Err(Error::invalid("type mismatch"))
-        }
-        opcode if opcode < 0xFC => Err(Error::invalid("constant expression required")),
-        _ => Err(Error::invalid("constant expression")),
-    }
+    Ok((storage_kind(types, heap), nonnull, heap))
 }
 
 fn read_elem_funcs(reader: &mut Reader<'_>, module: &Module) -> Result<Vec<ElemItem>, Error> {

@@ -1894,14 +1894,9 @@ fn nonnull_element_segment_copies_a_function() -> Result<(), Error> {
             detail: "constant expression required"
         })
     ));
-    // `(ref extern)` is a real element type. Eq stays unsupported.
-    let wrong_heap = module_bytes(&[section(9, &[1, 0x05, 0x64, 0x6D])?]);
-    assert!(matches!(
-        Module::parse(&wrong_heap),
-        Err(Error::Unsupported {
-            detail: "element type"
-        })
-    ));
+    // `(ref extern)` and `(ref eq)` are both real element types under GC.
+    let wrong_heap = module_bytes(&[section(9, &[1, 0x05, 0x64, 0x6D, 0x00])?]);
+    assert!(Module::parse(&wrong_heap).is_ok());
     let externref = module_bytes(&[section(9, &[1, 0x05, 0x6F])?]);
     assert!(matches!(
         Module::parse(&externref),
@@ -2675,17 +2670,13 @@ fn imported_funcref_table_keeps_host_slots() -> Result<(), Error> {
 
     let externref = module_bytes(&[section(2, &[1, 1, b'e', 1, b't', 0x01, 0x6f, 0x00, 1])?]);
     assert!(Module::parse(&externref).is_ok());
-    // `(ref func)` is a real table type. Eq stays unsupported.
+    // `(ref func)` and `(ref eq)` are both real table types: any reference
+    // heap type may type a table under GC.
     let eqref = module_bytes(&[section(
         2,
         &[1, 1, b'e', 1, b't', 0x01, 0x64, 0x6D, 0x00, 1],
     )?]);
-    assert!(matches!(
-        Module::parse(&eqref),
-        Err(Error::Unsupported {
-            detail: "table type"
-        })
-    ));
+    assert!(Module::parse(&eqref).is_ok());
     let second = module_bytes(&[
         section(2, &[1, 1, b'e', 1, b't', 0x01, 0x70, 0x00, 1])?,
         section(4, &[1, 0x70, 0x00, 1])?,
@@ -5599,13 +5590,10 @@ fn malformed_and_invalid_modules_are_errors() -> Result<(), Error> {
     ));
     let table = module_bytes(&[section(4, &[0])?]);
     assert!(Module::parse(&table).is_ok());
+    // `0x71` is nullable `none` — the bottom of the internal hierarchy — and
+    // a valid, if useless, table element type under GC.
     let not_funcref = module_bytes(&[section(4, &[1, 0x71, 0x00, 0])?]);
-    assert!(matches!(
-        Module::parse(&not_funcref),
-        Err(Error::Unsupported {
-            detail: "table type"
-        })
-    ));
+    assert!(Module::parse(&not_funcref).is_ok());
     let reference = single(&[1, 0x60, 0, 0], "run", &[0x00, 0xd0, 0x0b])?;
     assert!(matches!(
         Module::parse(&reference),
@@ -8230,21 +8218,28 @@ fn ref_null_encoding_keeps_a_nullable_funcref_table() -> Result<(), Error> {
     assert_eq!(extern_null.extern_table("t")?, &[None]);
     assert_eq!(extern_null.invoke("get", &[])?, [Value::ExternRef(None)]);
 
+    // Non-null internal-hierarchy element types — `eq`, `struct`, `array`,
+    // and `exn` heaps — are real table types under GC. Declared without an
+    // initializer the table's implicit `ref.null` does not match the
+    // non-null type, so validation rejects with a type mismatch exactly as
+    // upstream does.
     for payload in [
         &[1, 0x64, 0x6D, 0x00, 0][..],
         &[1, 0x64, 0x6B, 0x00, 0],
         &[1, 0x64, 0x6A, 0x00, 0],
         &[1, 0x64, 0x69, 0x00, 0],
-        &[1, 0x63, 0x6D, 0x00, 0],
     ] {
         let bytes = module_bytes(&[section(4, payload)?]);
         assert!(matches!(
             Module::parse(&bytes),
-            Err(Error::Unsupported {
-                detail: "table type"
+            Err(Error::Invalid {
+                detail: "type mismatch"
             })
         ));
     }
+    // The nullable forms instantiate null-filled and parse fine.
+    let nullable_eq = module_bytes(&[section(4, &[1, 0x63, 0x6D, 0x00, 0])?]);
+    assert!(Module::parse(&nullable_eq).is_ok());
     let unknown_concrete = module_bytes(&[section(4, &[1, 0x64, 0x00])?]);
     assert!(matches!(
         Module::parse(&unknown_concrete),

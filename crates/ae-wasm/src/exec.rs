@@ -323,6 +323,9 @@ pub(crate) struct LinearMemory {
 enum TableSlots {
     Func(Vec<Option<u32>>),
     Extern(Vec<Option<u64>>),
+    /// Internal-hierarchy or exception reference values. Nulls carry their
+    /// hierarchy bottom tag, so slots are fully typed values.
+    Refs(Vec<Value>),
 }
 
 impl TableSlots {
@@ -330,6 +333,7 @@ impl TableSlots {
         match self {
             Self::Func(slots) => slots.len(),
             Self::Extern(slots) => slots.len(),
+            Self::Refs(slots) => slots.len(),
         }
     }
 
@@ -337,7 +341,34 @@ impl TableSlots {
         match self {
             Self::Func(_) => ElemKind::Func,
             Self::Extern(_) => ElemKind::Extern,
+            Self::Refs(_) => ElemKind::Refs,
         }
+    }
+}
+
+/// Shared storage for one element segment's evaluated references.
+///
+/// Element items evaluate once at instantiation into references. `table.init`
+/// copies those references and `elem.drop` empties the segment, so the same
+/// object identity is observed by every copy.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedElem {
+    inner: Rc<RefCell<Vec<Value>>>,
+}
+
+impl SharedElem {
+    fn new(values: Vec<Value>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(values)),
+        }
+    }
+
+    fn borrow(&self) -> std::cell::Ref<'_, Vec<Value>> {
+        self.inner.borrow()
+    }
+
+    fn borrow_mut(&self) -> std::cell::RefMut<'_, Vec<Value>> {
+        self.inner.borrow_mut()
     }
 }
 
@@ -586,6 +617,10 @@ pub(crate) struct InstanceEnv {
     /// Module-local function index to store function instance address.
     funcs: Vec<u32>,
     tables: Vec<SharedTable>,
+    /// Evaluated reference storage of each element segment, indexed by the
+    /// segment's module index. Emptied by `elem.drop` and after active or
+    /// declarative segments finish instantiation.
+    elements: Vec<SharedElem>,
     /// Linked identity of each module-local tag index.
     tag_identities: Vec<u32>,
 }
@@ -944,6 +979,7 @@ impl Instance {
                 globals,
                 funcs: funcs_map.clone(),
                 tables,
+                elements: Vec::new(),
                 tag_identities,
             });
 
@@ -995,12 +1031,28 @@ impl Instance {
                     .collect::<Vec<_>>()
             };
             {
-                let env = inner
-                    .instances
+                // Element items allocate in the store's GC arenas while the
+                // instance is still assembling, so the arenas and the
+                // instance list borrow as disjoint fields.
+                let StoreInner {
+                    instances,
+                    arrays,
+                    structs,
+                    ..
+                } = &mut *inner;
+                let env = instances
                     .get_mut(env_index)
                     .ok_or(Error::broken("instance"))?;
+                let mut arenas = GcArenas { arrays, structs };
                 init_table_initializers(&env.module, &values, &env.tables, &env.funcs)?;
-                init_elements(&mut env.module, &values, &mut env.tables, &env.funcs)?;
+                init_elements(
+                    &mut env.module,
+                    &values,
+                    &mut env.tables,
+                    &env.funcs,
+                    &mut env.elements,
+                    &mut arenas,
+                )?;
                 init_data(&mut env.module, &values, &mut env.memories, &env.funcs)?;
             }
         }
@@ -1117,7 +1169,7 @@ impl Instance {
             .ok_or(Error::invalid("table export"))?;
         match &table.borrow().slots {
             TableSlots::Func(slots) => Ok(slots.clone()),
-            TableSlots::Extern(_) => Err(Error::invalid("table export")),
+            TableSlots::Extern(_) | TableSlots::Refs(_) => Err(Error::invalid("table export")),
         }
     }
 
@@ -1155,7 +1207,7 @@ impl Instance {
             .ok_or(Error::invalid("table export"))?;
         match &table.borrow().slots {
             TableSlots::Extern(slots) => Ok(slots.clone()),
-            TableSlots::Func(_) => Err(Error::invalid("table export")),
+            TableSlots::Func(_) | TableSlots::Refs(_) => Err(Error::invalid("table export")),
         }
     }
 
@@ -1477,6 +1529,7 @@ impl StoreInner {
                 .copied()
                 .map(Value::ExternRef)
                 .ok_or(Trap::OutOfBoundsTable.into()),
+            TableSlots::Refs(slots) => slots.get(at).cloned().ok_or(Trap::OutOfBoundsTable.into()),
         }
     }
 
@@ -1509,6 +1562,24 @@ impl StoreInner {
         let shared = self.table_instance(env, table)?;
         let mut table = shared.borrow_mut();
         let TableSlots::Extern(slots) = &mut table.slots else {
+            return Err(Error::broken("table"));
+        };
+        let slot = slots
+            .get_mut(usize::try_from(index).map_err(|_| Trap::OutOfBoundsTable)?)
+            .ok_or(Trap::OutOfBoundsTable)?;
+        *slot = value;
+        Ok(())
+    }
+    fn write_refs(
+        &mut self,
+        env: usize,
+        table: u32,
+        index: u64,
+        value: Value,
+    ) -> Result<(), Error> {
+        let shared = self.table_instance(env, table)?;
+        let mut table = shared.borrow_mut();
+        let TableSlots::Refs(slots) = &mut table.slots else {
             return Err(Error::broken("table"));
         };
         let slot = slots
@@ -1780,33 +1851,26 @@ impl StoreInner {
     fn elem_segment_len(&self, env: usize, elem: u32) -> Result<usize, Error> {
         Ok(self
             .env(env)?
-            .module
             .elements
             .get(to_index(elem)?)
             .ok_or(Error::broken("element"))?
-            .funcs
+            .borrow()
             .len())
     }
 
     /// Evaluate one item of an element segment to its reference value.
     fn elem_segment_value(&self, env: usize, elem: u32, item: u32) -> Result<Value, Error> {
-        let env_ref = self.env(env)?;
-        let segment = env_ref
-            .module
+        // Items evaluate once at instantiation, so reads copy the stored
+        // reference — object identity survives repeated `table.init` and
+        // `array.new_elem` exactly as the spec requires.
+        self.env(env)?
             .elements
             .get(to_index(elem)?)
-            .ok_or(Error::broken("element"))?;
-        let entry = segment
-            .funcs
+            .ok_or(Error::broken("element"))?
+            .borrow()
             .get(to_index(item)?)
             .copied()
-            .ok_or(Error::broken("element"))?;
-        let globals = env_ref
-            .globals
-            .iter()
-            .map(SharedGlobal::get)
-            .collect::<Vec<_>>();
-        elem_item_value(entry, &globals, &env_ref.funcs)
+            .ok_or(Error::broken("element"))
     }
 
     /// Allocate one array object in the store arena.
@@ -2186,6 +2250,22 @@ impl StoreInner {
                         reject_null_write(nullable, value.is_some())?;
                         let index = pop_addr(stack)?;
                         self.write_extern(env, table, index, value)?;
+                    }
+                    ElemKind::Refs => {
+                        let value = pop(stack)?;
+                        if !matches!(
+                            value,
+                            Value::NullRef(_)
+                                | Value::I31Ref(_)
+                                | Value::StructRef(_)
+                                | Value::ArrayRef(_)
+                                | Value::ExnRef(_)
+                        ) {
+                            return Err(Error::broken("table"));
+                        }
+                        reject_null_write(nullable, !ref_is_null(&value))?;
+                        let index = pop_addr(stack)?;
+                        self.write_refs(env, table, index, value)?;
                     }
                 }
             }
@@ -3333,31 +3413,24 @@ impl StoreInner {
             .elements
             .get(elem_at)
             .ok_or(Error::broken("element"))?;
-        let seg_len = segment.funcs.len();
         if table_kind != segment.kind || (!table_nullable && segment.nullable) {
             return Err(Error::broken("element"));
         }
+        let storage = env_ref
+            .elements
+            .get(elem_at)
+            .cloned()
+            .ok_or(Error::broken("element"))?;
+        let items = storage.borrow();
+        let seg_len = items.len();
         table_range_fits(dest, u64::from(len), table_len)?;
         table_range_fits(u64::from(src), u64::from(len), seg_len)?;
         let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
         let from = usize::try_from(src).map_err(|_| Error::broken("table"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
         let (start, from, count) = (start, from, count);
-        let values = env_ref
-            .globals
-            .iter()
-            .map(SharedGlobal::get)
-            .collect::<Vec<_>>();
         let mut table = shared.borrow_mut();
-        copy_items(
-            &mut table.slots,
-            segment.funcs.as_slice(),
-            &values,
-            &env_ref.funcs,
-            start,
-            from,
-            count,
-        )
+        copy_values(&mut table.slots, &items, start, from, count)
     }
 
     /// Copy `n` slots from `src` to `dest` within or between matching tables.
@@ -3395,6 +3468,9 @@ impl StoreInner {
                 TableSlots::Extern(slots) => {
                     copy_within_slots(slots.as_mut_slice(), dest_index, src_index, len)
                 }
+                TableSlots::Refs(slots) => {
+                    copy_within_slots(slots.as_mut_slice(), dest_index, src_index, len)
+                }
             };
         }
         let dest_index = usize::try_from(dest_index).map_err(|_| Error::broken("table"))?;
@@ -3429,8 +3505,19 @@ impl StoreInner {
                 }
                 to.copy_from_slice(from);
             }
-            (TableSlots::Func(_), TableSlots::Extern(_))
-            | (TableSlots::Extern(_), TableSlots::Func(_)) => {
+            (TableSlots::Refs(dest), TableSlots::Refs(source)) => {
+                let to = dest
+                    .get_mut(dest_index..dest_end)
+                    .ok_or(Error::broken("table"))?;
+                let from = source
+                    .get(src_index..src_end)
+                    .ok_or(Error::broken("table"))?;
+                if to.len() != from.len() {
+                    return Err(Error::broken("table"));
+                }
+                to.clone_from_slice(from);
+            }
+            _ => {
                 return Err(Error::broken("table"));
             }
         }
@@ -3477,6 +3564,25 @@ impl StoreInner {
                 };
                 grow_into(slots, old, delta, maximum, filler, wide)
             }
+            ElemKind::Refs => {
+                let filler = pop(stack)?;
+                if !matches!(
+                    filler,
+                    Value::NullRef(_)
+                        | Value::I31Ref(_)
+                        | Value::StructRef(_)
+                        | Value::ArrayRef(_)
+                        | Value::ExnRef(_)
+                ) {
+                    return Err(Error::broken("table"));
+                }
+                reject_null_write(nullable, !ref_is_null(&filler))?;
+                let mut table = shared.borrow_mut();
+                let TableSlots::Refs(slots) = &mut table.slots else {
+                    return Err(Error::broken("table"));
+                };
+                grow_into(slots, old, delta, maximum, filler, wide)
+            }
         };
         if shared.borrow().table64 {
             stack.push(Value::I64(grown));
@@ -3515,6 +3621,26 @@ impl StoreInner {
                 };
                 fill_range(slots, dest, len, filler)
             }
+            ElemKind::Refs => {
+                let filler = pop(stack)?;
+                if !matches!(
+                    filler,
+                    Value::NullRef(_)
+                        | Value::I31Ref(_)
+                        | Value::StructRef(_)
+                        | Value::ArrayRef(_)
+                        | Value::ExnRef(_)
+                ) {
+                    return Err(Error::broken("table"));
+                }
+                reject_null_write(nullable, !ref_is_null(&filler))?;
+                let dest = pop_addr(stack)?;
+                let mut table = shared.borrow_mut();
+                let TableSlots::Refs(slots) = &mut table.slots else {
+                    return Err(Error::broken("table"));
+                };
+                fill_range(slots, dest, len, filler)
+            }
         }
     }
 
@@ -3536,13 +3662,13 @@ impl StoreInner {
 
     /// Empty one element segment. The table is not written. A second drop succeeds.
     fn elem_drop(&mut self, env: usize, elem: u32) -> Result<(), Error> {
-        let segment = self
-            .env_mut(env)?
-            .module
+        let storage = self
+            .env(env)?
             .elements
-            .get_mut(to_index(elem)?)
+            .get(to_index(elem)?)
+            .cloned()
             .ok_or(Error::broken("element"))?;
-        segment.funcs = Vec::new();
+        storage.borrow_mut().clear();
         Ok(())
     }
 }
@@ -4575,7 +4701,19 @@ fn init_table_initializers(
         match (&mut table.slots, value) {
             (TableSlots::Func(slots), Value::FuncRef(func)) => slots.fill(func),
             (TableSlots::Extern(slots), Value::ExternRef(reference)) => slots.fill(reference),
-            (TableSlots::Func(_) | TableSlots::Extern(_), _) => {
+            (TableSlots::Refs(slots), value)
+                if matches!(
+                    value,
+                    Value::NullRef(_)
+                        | Value::I31Ref(_)
+                        | Value::StructRef(_)
+                        | Value::ArrayRef(_)
+                        | Value::ExnRef(_)
+                ) =>
+            {
+                slots.fill(value);
+            }
+            (TableSlots::Func(_) | TableSlots::Extern(_) | TableSlots::Refs(_), _) => {
                 return Err(Error::broken("table initializer"));
             }
         }
@@ -4588,7 +4726,22 @@ fn init_elements(
     globals: &[Value],
     tables: &mut [SharedTable],
     funcs: &[u32],
+    elements: &mut Vec<SharedElem>,
+    arenas: &mut GcArenas<'_, '_>,
 ) -> Result<(), Error> {
+    // Evaluate every segment's items once. References in passive segments keep
+    // their identity across later `table.init` copies, as instantiation
+    // semantics require.
+    for segment in &module.elements {
+        let mut values = Vec::new();
+        values
+            .try_reserve(segment.funcs.len())
+            .map_err(|_| Error::resource("elements"))?;
+        for item in &segment.funcs {
+            values.push(eval_elem_item(module, globals, funcs, *item, arenas)?);
+        }
+        elements.push(SharedElem::new(values));
+    }
     for index in 0..module.elements.len() {
         let ElemMode::Active {
             table,
@@ -4614,8 +4767,11 @@ fn init_elements(
             return Err(Error::broken("element"));
         }
         let offset = elem_offset(&module.const_exprs, globals, funcs, offset_expr)?;
-        let count = u64::try_from(module.elements[index].funcs.len())
-            .map_err(|_| Error::resource("elements"))?;
+        let storage = elements
+            .get(index)
+            .ok_or(Error::broken("element"))?
+            .borrow();
+        let count = u64::try_from(storage.len()).map_err(|_| Error::resource("elements"))?;
         let end = u64::from(offset)
             .checked_add(count)
             .ok_or(Error::Trap(Trap::OutOfBoundsTable))?;
@@ -4625,31 +4781,300 @@ fn init_elements(
             return Err(Error::Trap(Trap::OutOfBoundsTable));
         }
         let start = usize::try_from(offset).map_err(|_| Error::Trap(Trap::OutOfBoundsTable))?;
-        let len = module.elements[index].funcs.len();
-        for delta in 0..len {
-            let item = module.elements[index].funcs[delta];
+        for delta in 0..storage.len() {
+            let value = storage[delta];
             let slot = start.checked_add(delta).ok_or(Error::broken("table"))?;
             match slots {
                 TableSlots::Func(table) => {
-                    let func = elem_func(globals, funcs, item)?;
+                    let Value::FuncRef(func) = value else {
+                        return Err(Error::broken("element item"));
+                    };
                     let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
                     *entry = func;
                 }
                 TableSlots::Extern(table) => {
-                    let value = elem_extern(globals, item)?;
+                    let Value::ExternRef(reference) = value else {
+                        return Err(Error::broken("element item"));
+                    };
+                    let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
+                    *entry = reference;
+                }
+                TableSlots::Refs(table) => {
+                    if !matches!(
+                        value,
+                        Value::NullRef(_)
+                            | Value::I31Ref(_)
+                            | Value::StructRef(_)
+                            | Value::ArrayRef(_)
+                            | Value::ExnRef(_)
+                    ) {
+                        return Err(Error::broken("element item"));
+                    }
                     let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
                     *entry = value;
                 }
             }
         }
+        drop(storage);
+        drop(table_instance);
+        elements
+            .get(index)
+            .ok_or(Error::broken("element"))?
+            .borrow_mut()
+            .clear();
         module.elements[index].funcs = Vec::new();
     }
-    for segment in &mut module.elements {
+    for (index, segment) in module.elements.iter_mut().enumerate() {
         if matches!(segment.mode, ElemMode::Declarative) {
             segment.funcs = Vec::new();
+            if let Some(storage) = elements.get(index) {
+                storage.borrow_mut().clear();
+            }
         }
     }
     ensure_nonnull_slots(module, tables)
+}
+
+/// Evaluate one element item at instantiation. Expression items are not yet
+/// constructed by the parser, so reaching one here is a broken invariant.
+fn eval_elem_item(
+    module: &Module,
+    globals: &[Value],
+    funcs: &[u32],
+    item: ElemItem,
+    arenas: &mut GcArenas<'_, '_>,
+) -> Result<Value, Error> {
+    match item {
+        ElemItem::Func(func) => Ok(Value::FuncRef(match func {
+            Some(local) => Some(
+                *funcs
+                    .get(to_index(local)?)
+                    .ok_or(Error::broken("element item"))?,
+            ),
+            None => None,
+        })),
+        ElemItem::ExternNull => Ok(Value::ExternRef(None)),
+        ElemItem::Global(index) => {
+            let value = globals
+                .get(to_index(index)?)
+                .copied()
+                .ok_or(Error::broken("element item"))?;
+            if !matches!(
+                value,
+                Value::FuncRef(_)
+                    | Value::ExternRef(_)
+                    | Value::ExnRef(_)
+                    | Value::NullRef(_)
+                    | Value::I31Ref(_)
+                    | Value::StructRef(_)
+                    | Value::ArrayRef(_)
+            ) {
+                return Err(Error::broken("element item"));
+            }
+            Ok(value)
+        }
+        ElemItem::NullRef(heap) => Ok(Value::NullRef(heap)),
+        ElemItem::Expr(expr) => {
+            let ops = module
+                .const_exprs
+                .get(to_index(expr)?)
+                .ok_or(Error::broken("element item"))?;
+            eval_elem_const(module, ops, globals, funcs, arenas)
+        }
+    }
+}
+
+/// Mutable access to the store's GC object arenas while an instance is still
+/// being assembled. Element constant expressions allocate before the instance
+/// exists, so the arenas pass separately from the instance list.
+struct GcArenas<'a, 'b> {
+    arrays: &'a mut Vec<ArrayObj>,
+    structs: &'b mut Vec<StructObj>,
+}
+
+/// Evaluate an element segment's constant expression. Unlike numeric extended
+/// constant expressions, element items may construct references, so this
+/// evaluator allocates in the store arenas exactly as the runtime GC
+/// instructions do. Type-key resolution uses the module's canonical keys,
+/// which are structural and therefore identical to the executing instance's.
+fn eval_elem_const(
+    module: &Module,
+    ops: &[crate::module::ConstOp],
+    globals: &[Value],
+    funcs: &[u32],
+    arenas: &mut GcArenas<'_, '_>,
+) -> Result<Value, Error> {
+    use crate::module::ConstOp;
+    let mut stack = Vec::new();
+    for op in ops {
+        match *op {
+            ConstOp::I32(bits) => stack.push(Value::I32(bits)),
+            ConstOp::I64(bits) => stack.push(Value::I64(bits)),
+            ConstOp::F32(bits) => stack.push(Value::F32(bits)),
+            ConstOp::F64(bits) => stack.push(Value::F64(bits)),
+            ConstOp::V128(bits) => stack.push(Value::V128(bits)),
+            ConstOp::RefNull => stack.push(Value::FuncRef(None)),
+            ConstOp::RefNullExn => stack.push(Value::ExnRef(None)),
+            ConstOp::RefNullExtern => stack.push(Value::ExternRef(None)),
+            ConstOp::NullRef(heap) => stack.push(Value::NullRef(heap)),
+            ConstOp::RefFunc(func) => stack.push(Value::FuncRef(Some(
+                *funcs
+                    .get(to_index(func)?)
+                    .ok_or(Error::broken("element item"))?,
+            ))),
+            ConstOp::GlobalGet(index) => stack.push(
+                globals
+                    .get(to_index(index)?)
+                    .copied()
+                    .ok_or(Error::broken("element item"))?,
+            ),
+            ConstOp::I32Add => const_binop(&mut stack, u32::wrapping_add)?,
+            ConstOp::I32Sub => const_binop(&mut stack, u32::wrapping_sub)?,
+            ConstOp::I32Mul => const_binop(&mut stack, u32::wrapping_mul)?,
+            ConstOp::I64Add => const_binop64(&mut stack, u64::wrapping_add)?,
+            ConstOp::I64Sub => const_binop64(&mut stack, u64::wrapping_sub)?,
+            ConstOp::I64Mul => const_binop64(&mut stack, u64::wrapping_mul)?,
+            ConstOp::RefI31 => {
+                let Some(Value::I32(bits)) = stack.pop() else {
+                    return Err(Error::broken("element item"));
+                };
+                stack.push(Value::I31Ref(bits & 0x7FFF_FFFF));
+            }
+            ConstOp::StructNew(type_index) | ConstOp::StructNewDefault(type_index) => {
+                let ty = module
+                    .types
+                    .get(to_index(type_index)?)
+                    .ok_or(Error::broken("element item"))?;
+                let crate::types::Composite::Struct(struct_type) = &ty.composite else {
+                    return Err(Error::broken("element item"));
+                };
+                let fields = if matches!(op, ConstOp::StructNewDefault(_)) {
+                    struct_type
+                        .fields
+                        .iter()
+                        .map(|field| default_storage_value(field.storage))
+                        .collect()
+                } else {
+                    let count = struct_type.fields.len();
+                    if stack.len() < count {
+                        return Err(Error::broken("element item"));
+                    }
+                    stack.split_off(stack.len() - count)
+                };
+                let key = ty.canon_key.clone();
+                let index =
+                    u32::try_from(arenas.structs.len()).map_err(|_| Error::resource("structs"))?;
+                arenas.structs.push(StructObj {
+                    type_key: key,
+                    fields,
+                });
+                stack.push(Value::StructRef(index));
+            }
+            ConstOp::ArrayNew(type_index) => {
+                let Some(Value::I32(len)) = stack.pop() else {
+                    return Err(Error::broken("element item"));
+                };
+                let Some(element) = stack.pop() else {
+                    return Err(Error::broken("element item"));
+                };
+                let ty = module
+                    .types
+                    .get(to_index(type_index)?)
+                    .ok_or(Error::broken("element item"))?;
+                let count = to_index(len)?;
+                let mut elements = Vec::new();
+                elements
+                    .try_reserve(count)
+                    .map_err(|_| Error::resource("array"))?;
+                elements.resize(count, element);
+                let key = ty.canon_key.clone();
+                let index =
+                    u32::try_from(arenas.arrays.len()).map_err(|_| Error::resource("arrays"))?;
+                arenas.arrays.push(ArrayObj {
+                    type_key: key,
+                    elements,
+                });
+                stack.push(Value::ArrayRef(index));
+            }
+            ConstOp::ArrayNewDefault(type_index) => {
+                let Some(Value::I32(len)) = stack.pop() else {
+                    return Err(Error::broken("element item"));
+                };
+                let ty = module
+                    .types
+                    .get(to_index(type_index)?)
+                    .ok_or(Error::broken("element item"))?;
+                let crate::types::Composite::Array(array_type) = &ty.composite else {
+                    return Err(Error::broken("element item"));
+                };
+                let count = to_index(len)?;
+                let mut elements = Vec::new();
+                elements
+                    .try_reserve(count)
+                    .map_err(|_| Error::resource("array"))?;
+                elements.resize(count, default_storage_value(array_type.field.storage));
+                let key = ty.canon_key.clone();
+                let index =
+                    u32::try_from(arenas.arrays.len()).map_err(|_| Error::resource("arrays"))?;
+                arenas.arrays.push(ArrayObj {
+                    type_key: key,
+                    elements,
+                });
+                stack.push(Value::ArrayRef(index));
+            }
+            ConstOp::ArrayNewFixed(type_index, count) => {
+                let ty = module
+                    .types
+                    .get(to_index(type_index)?)
+                    .ok_or(Error::broken("element item"))?;
+                let count = to_index(count)?;
+                if stack.len() < count {
+                    return Err(Error::broken("element item"));
+                }
+                let elements = stack.split_off(stack.len() - count);
+                let key = ty.canon_key.clone();
+                let index =
+                    u32::try_from(arenas.arrays.len()).map_err(|_| Error::resource("arrays"))?;
+                arenas.arrays.push(ArrayObj {
+                    type_key: key,
+                    elements,
+                });
+                stack.push(Value::ArrayRef(index));
+            }
+            ConstOp::ExternConvertAny => {
+                if matches!(stack.last(), Some(Value::NullRef(_))) {
+                    *stack.last_mut().ok_or(Error::broken("element item"))? =
+                        Value::ExternRef(None);
+                }
+            }
+            ConstOp::AnyConvertExtern => {
+                if matches!(stack.last(), Some(Value::ExternRef(None))) {
+                    *stack.last_mut().ok_or(Error::broken("element item"))? =
+                        Value::NullRef(crate::types::AbstractHeap::None);
+                }
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return Err(Error::broken("element item"));
+    }
+    stack.pop().ok_or(Error::broken("element item"))
+}
+
+fn const_binop(stack: &mut Vec<Value>, op: impl FnOnce(u32, u32) -> u32) -> Result<(), Error> {
+    let (Some(Value::I32(rhs)), Some(Value::I32(lhs))) = (stack.pop(), stack.pop()) else {
+        return Err(Error::broken("constant expression"));
+    };
+    stack.push(Value::I32(op(lhs, rhs)));
+    Ok(())
+}
+
+fn const_binop64(stack: &mut Vec<Value>, op: impl FnOnce(u64, u64) -> u64) -> Result<(), Error> {
+    let (Some(Value::I64(rhs)), Some(Value::I64(lhs))) = (stack.pop(), stack.pop()) else {
+        return Err(Error::broken("constant expression"));
+    };
+    stack.push(Value::I64(op(lhs, rhs)));
+    Ok(())
 }
 
 /// A non-null table has no null default. Any slot in `0..minimum` that is still
@@ -4666,6 +5091,12 @@ fn ensure_nonnull_slots(module: &Module, tables: &[SharedTable]) -> Result<(), E
         let missing = match slots {
             TableSlots::Func(values) => prefix_has_null(values, minimum)?,
             TableSlots::Extern(values) => prefix_has_null(values, minimum)?,
+            TableSlots::Refs(values) => {
+                let Some(prefix) = values.get(..minimum) else {
+                    return Err(Trap::UninitializedElement.into());
+                };
+                prefix.iter().any(ref_is_null)
+            }
         };
         if missing {
             return Err(Trap::UninitializedElement.into());
@@ -4811,6 +5242,19 @@ fn eval_const(ops: &[ConstOp], globals: &[Value], funcs: &[u32]) -> Result<Value
             ConstOp::I64Add => push_i64(&mut stack, u64::wrapping_add)?,
             ConstOp::I64Sub => push_i64(&mut stack, u64::wrapping_sub)?,
             ConstOp::I64Mul => push_i64(&mut stack, u64::wrapping_mul)?,
+            // Reference-constructing operations parse only inside element
+            // segment items, which evaluate through `eval_elem_const` with
+            // store access. A global initializer can never contain one.
+            ConstOp::RefI31
+            | ConstOp::StructNew(_)
+            | ConstOp::StructNewDefault(_)
+            | ConstOp::ArrayNew(_)
+            | ConstOp::ArrayNewDefault(_)
+            | ConstOp::ArrayNewFixed(..)
+            | ConstOp::ExternConvertAny
+            | ConstOp::AnyConvertExtern => {
+                return Err(Error::broken("constant expression"));
+            }
         }
     }
     if stack.len() != 1 {
@@ -4996,6 +5440,16 @@ fn reject_null_slots<T>(module: &Module, index: u32, slots: &[Option<T>]) -> Res
 
 /// Validation rejects a null operand on a non-null table. Reaching one is broken
 /// and must not write.
+/// Whether a reference value stored in an internal-hierarchy table is null.
+/// `I31Ref`, `StructRef`, and `ArrayRef` are never null.
+fn ref_is_null(value: &Value) -> bool {
+    match value {
+        Value::NullRef(_) => true,
+        Value::ExnRef(reference) => reference.is_none(),
+        _ => false,
+    }
+}
+
 fn reject_null_write(nullable: bool, present: bool) -> Result<(), Error> {
     if !nullable && !present {
         Err(Error::broken("table"))
@@ -5033,6 +5487,14 @@ fn null_slots(kind: ElemKind, len: usize) -> Result<TableSlots, Error> {
                 .map_err(|_| Error::resource("table"))?;
             slots.resize(len, None);
             Ok(TableSlots::Extern(slots))
+        }
+        ElemKind::Refs => {
+            let mut slots = Vec::new();
+            slots
+                .try_reserve(len)
+                .map_err(|_| Error::resource("table"))?;
+            slots.resize(len, Value::NullRef(crate::types::AbstractHeap::None));
+            Ok(TableSlots::Refs(slots))
         }
     }
 }
@@ -5402,109 +5864,13 @@ fn address(addr: u64, offset: u64, size: usize, len: usize) -> Result<usize, Tra
 /// `offset > memory_len` traps.
 fn range_fits(offset: u64, len: u64, memory_len: usize) -> Result<(), Error> {
     let bytes = u64::try_from(memory_len).map_err(|_| Error::broken("memory"))?;
-    if u64::from(offset) + u64::from(len) > bytes {
+    let end = offset.checked_add(len).ok_or(Trap::OutOfBoundsMemory)?;
+    if end > bytes {
         Err(Trap::OutOfBoundsMemory.into())
     } else {
         Ok(())
     }
 }
-
-/// Traps when `offset + len` does not fit in `slots`.
-///
-/// The sum is `u64` addition, not wrapping `u32` addition. `len == 0` and
-/// `offset == slots` fits and writes nothing. `len == 0` and `offset > slots`
-/// traps. The trap is `OutOfBoundsTable`, not `OutOfBoundsMemory`.
-fn table_range_fits(offset: u64, len: u64, slots: usize) -> Result<(), Error> {
-    let slots = u64::try_from(slots).map_err(|_| Error::broken("table"))?;
-    if u64::from(offset) + u64::from(len) > slots {
-        Err(Trap::OutOfBoundsTable.into())
-    } else {
-        Ok(())
-    }
-}
-
-/// Copy `len` element items into `slots`. The buffers do not alias.
-///
-/// Callers reject an out-of-range access before this runs, so a trap writes
-/// nothing. No second copy of `funcs` is allocated. A kind mismatch is broken
-/// and writes nothing.
-fn copy_items(
-    slots: &mut TableSlots,
-    items: &[ElemItem],
-    globals: &[Value],
-    funcs: &[u32],
-    dest: usize,
-    src: usize,
-    len: usize,
-) -> Result<(), Error> {
-    let dest_end = dest.checked_add(len).ok_or(Error::broken("table"))?;
-    let src_end = src.checked_add(len).ok_or(Error::broken("table"))?;
-    let from = items.get(src..src_end).ok_or(Error::broken("element"))?;
-    match slots {
-        TableSlots::Func(table) => {
-            let to = table
-                .get_mut(dest..dest_end)
-                .ok_or(Error::broken("table"))?;
-            if to.len() != from.len() {
-                return Err(Error::broken("table"));
-            }
-            for (slot, item) in to.iter_mut().zip(from) {
-                *slot = elem_func(globals, funcs, *item)?;
-            }
-        }
-        TableSlots::Extern(table) => {
-            let to = table
-                .get_mut(dest..dest_end)
-                .ok_or(Error::broken("table"))?;
-            if to.len() != from.len() {
-                return Err(Error::broken("table"));
-            }
-            for (slot, item) in to.iter_mut().zip(from) {
-                *slot = elem_extern(globals, *item)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// `Func` is already a funcref. `Global` reads an immutable nullable funcref.
-fn elem_func(globals: &[Value], funcs: &[u32], item: ElemItem) -> Result<Option<u32>, Error> {
-    match item {
-        ElemItem::Func(func) => match func {
-            Some(local) => Ok(Some(
-                *funcs
-                    .get(to_index(local)?)
-                    .ok_or(Error::broken("element item"))?,
-            )),
-            None => Ok(None),
-        },
-        ElemItem::Global(index) => match globals.get(to_index(index)?).copied() {
-            Some(Value::FuncRef(func)) => Ok(func),
-            _ => Err(Error::broken("element item")),
-        },
-        ElemItem::ExternNull => Err(Error::broken("element item")),
-    }
-}
-
-/// `ExternNull` is a null host reference. `Global` reads an immutable externref.
-fn elem_extern(globals: &[Value], item: ElemItem) -> Result<Option<u64>, Error> {
-    match item {
-        ElemItem::ExternNull => Ok(None),
-        ElemItem::Global(index) => match globals.get(to_index(index)?).copied() {
-            Some(Value::ExternRef(value)) => Ok(value),
-            _ => Err(Error::broken("element item")),
-        },
-        ElemItem::Func(_) => Err(Error::broken("element item")),
-    }
-}
-
-/// Append `delta` copies of `filler`, or return `u32::MAX` without writing.
-///
-/// A negative `delta` fails. A non-negative delta fails only when
-/// `checked_add` overflows, the new length is above the table maximum,
-/// or `try_reserve` fails. There is no element cap. `u32::MAX` is the
-/// grow failure result, which is also a legal length when delta is 0 and
-/// the table is already that long.
 fn grow_into<T: Copy>(
     slots: &mut Vec<T>,
     old: u64,
@@ -5549,6 +5915,80 @@ fn fill_range<T: Copy>(slots: &mut [T], dest: u64, len: u64, filler: T) -> Resul
     let end = start.checked_add(count).ok_or(Error::broken("table"))?;
     let region = slots.get_mut(start..end).ok_or(Error::broken("table"))?;
     region.fill(filler);
+    Ok(())
+}
+
+fn table_range_fits(offset: u64, len: u64, slots: usize) -> Result<(), Error> {
+    let slots = u64::try_from(slots).map_err(|_| Error::broken("table"))?;
+    let end = offset.checked_add(len).ok_or(Trap::OutOfBoundsTable)?;
+    if end > slots {
+        Err(Trap::OutOfBoundsTable.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn copy_values(
+    slots: &mut TableSlots,
+    items: &[Value],
+    dest: usize,
+    src: usize,
+    len: usize,
+) -> Result<(), Error> {
+    let dest_end = dest.checked_add(len).ok_or(Error::broken("table"))?;
+    let src_end = src.checked_add(len).ok_or(Error::broken("table"))?;
+    let from = items.get(src..src_end).ok_or(Error::broken("element"))?;
+    match slots {
+        TableSlots::Func(table) => {
+            let to = table
+                .get_mut(dest..dest_end)
+                .ok_or(Error::broken("table"))?;
+            if to.len() != from.len() {
+                return Err(Error::broken("table"));
+            }
+            for (slot, value) in to.iter_mut().zip(from) {
+                let Value::FuncRef(func) = value else {
+                    return Err(Error::broken("element item"));
+                };
+                *slot = *func;
+            }
+        }
+        TableSlots::Extern(table) => {
+            let to = table
+                .get_mut(dest..dest_end)
+                .ok_or(Error::broken("table"))?;
+            if to.len() != from.len() {
+                return Err(Error::broken("table"));
+            }
+            for (slot, value) in to.iter_mut().zip(from) {
+                let Value::ExternRef(reference) = value else {
+                    return Err(Error::broken("element item"));
+                };
+                *slot = *reference;
+            }
+        }
+        TableSlots::Refs(table) => {
+            let to = table
+                .get_mut(dest..dest_end)
+                .ok_or(Error::broken("table"))?;
+            if to.len() != from.len() {
+                return Err(Error::broken("table"));
+            }
+            for (slot, value) in to.iter_mut().zip(from) {
+                if !matches!(
+                    value,
+                    Value::NullRef(_)
+                        | Value::I31Ref(_)
+                        | Value::StructRef(_)
+                        | Value::ArrayRef(_)
+                        | Value::ExnRef(_)
+                ) {
+                    return Err(Error::broken("element item"));
+                }
+                *slot = *value;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -5624,7 +6064,12 @@ fn move_byte(bytes: &mut [u8], dest: usize, src: usize) -> Result<(), Error> {
 /// slot stays empty. Callers reject an out-of-range access before this runs,
 /// so a trap writes nothing. The table length does not change and no second
 /// table is allocated.
-fn copy_within_slots<T: Copy>(slots: &mut [T], dest: u64, src: u64, len: u64) -> Result<(), Error> {
+fn copy_within_slots<T: Clone>(
+    slots: &mut [T],
+    dest: u64,
+    src: u64,
+    len: u64,
+) -> Result<(), Error> {
     let dest = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
     let src = usize::try_from(src).map_err(|_| Error::broken("table"))?;
     let len = usize::try_from(len).map_err(|_| Error::broken("table"))?;
@@ -5633,7 +6078,7 @@ fn copy_within_slots<T: Copy>(slots: &mut [T], dest: u64, src: u64, len: u64) ->
         while index < len {
             let from = src.checked_add(index).ok_or(Error::broken("table"))?;
             let to = dest.checked_add(index).ok_or(Error::broken("table"))?;
-            let slot = *slots.get(from).ok_or(Error::broken("table"))?;
+            let slot = slots.get(from).ok_or(Error::broken("table"))?.clone();
             *slots.get_mut(to).ok_or(Error::broken("table"))? = slot;
             index = index.checked_add(1).ok_or(Error::broken("table"))?;
         }
@@ -5643,7 +6088,7 @@ fn copy_within_slots<T: Copy>(slots: &mut [T], dest: u64, src: u64, len: u64) ->
             index = index.checked_sub(1).ok_or(Error::broken("table"))?;
             let from = src.checked_add(index).ok_or(Error::broken("table"))?;
             let to = dest.checked_add(index).ok_or(Error::broken("table"))?;
-            let slot = *slots.get(from).ok_or(Error::broken("table"))?;
+            let slot = slots.get(from).ok_or(Error::broken("table"))?.clone();
             *slots.get_mut(to).ok_or(Error::broken("table"))? = slot;
         }
     }
@@ -6571,24 +7016,5 @@ fn decode_storage_value(slice: &[u8], storage: crate::types::StorageType) -> Res
             Ok(Value::V128(raw))
         }
         StorageType::Val(ValType::Ref(_)) => Err(Error::broken("data element")),
-    }
-}
-
-/// Evaluate one element segment item to its reference value.
-fn elem_item_value(entry: ElemItem, globals: &[Value], funcs: &[u32]) -> Result<Value, Error> {
-    match entry {
-        ElemItem::Func(index) => match index {
-            Some(local) => Ok(Value::FuncRef(Some(
-                *funcs
-                    .get(to_index(local)?)
-                    .ok_or(Error::broken("element item"))?,
-            ))),
-            None => Ok(Value::FuncRef(None)),
-        },
-        ElemItem::ExternNull => Ok(Value::ExternRef(None)),
-        ElemItem::Global(index) => globals
-            .get(to_index(index)?)
-            .copied()
-            .ok_or(Error::broken("element")),
     }
 }

@@ -69,6 +69,10 @@ pub(crate) const ITER_MAP_ENTRY: u32 = 3;
 pub(crate) const ITER_SET_VALUE: u32 = 4;
 /// `Set.prototype.entries` iterator. Each yield is `[value, value]`.
 pub(crate) const ITER_SET_ENTRY: u32 = 5;
+/// `%TypedArray%.prototype.keys`. `0` on a [`KIND_ITER`] stays the value cursor.
+pub(crate) const ITER_TA_KEY: u32 = 6;
+/// `%TypedArray%.prototype.entries`. Each yield is `[index, value]`.
+pub(crate) const ITER_TA_ENTRY: u32 = 7;
 
 /// `var`
 pub(crate) const BIND_VAR: u8 = 0;

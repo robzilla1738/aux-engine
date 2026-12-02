@@ -18,10 +18,10 @@ use ae_regex::RegExp;
 use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY,
-    ITER_SET_VALUE, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ARRAY_BUFFER, KIND_DATA_VIEW,
-    KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_REGEXP, KIND_SET,
-    KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, Key, MapEntry, Prop,
-    Slot,
+    ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARGUMENTS, KIND_ARRAY,
+    KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_MAP,
+    KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX,
+    KIND_WEAKMAP, KIND_WEAKSET, Key, MapEntry, Prop, Slot,
 };
 use crate::native::{
     self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES, WEAK_SYMBOL_KEYS,
@@ -1193,6 +1193,9 @@ impl<'gc> Interp<'gc> {
             return self.iter_result(Val::undef(), true);
         }
         let mode = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        if mode == ITER_TA_KEY || mode == ITER_TA_ENTRY {
+            return self.typed_array_iterator_step(cell, mode);
+        }
         if mode != 0 {
             return self.map_iterator_step(cell, mode);
         }
@@ -1226,6 +1229,46 @@ impl<'gc> Interp<'gc> {
         let value = self.get_index(target_val, index)?;
         self.bump_iter(cell)?;
         self.iter_result(value, false)
+    }
+
+    /// `%TypedArray%.prototype.keys` and `entries` (ECMA-262 §23.2.3.16, §23.2.3.7).
+    /// A detached buffer throws. An out-of-bounds view has length zero.
+    fn typed_array_iterator_step(
+        &mut self,
+        iter: Gc<'gc, JsCell>,
+        mode: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let index = self.scope.get(iter).map_err(fail_gc)?.iter_index;
+        let Some(target) = self
+            .scope
+            .read_field(iter, |object| &object.target)
+            .map_err(fail_gc)?
+        else {
+            self.finish_iter(iter)?;
+            return self.iter_result(Val::undef(), true);
+        };
+        if self.kind(target)? != KIND_TYPED_ARRAY {
+            self.finish_iter(iter)?;
+            return self.iter_result(Val::undef(), true);
+        }
+        let target_val = Val::from_cell(target);
+        let len = value::to_uint32(self.length_of(target_val)?);
+        if index >= len {
+            self.finish_iter(iter)?;
+            return self.iter_result(Val::undef(), true);
+        }
+        let key = Val::number(f64::from(index));
+        let yielded = if mode == ITER_TA_KEY {
+            key
+        } else {
+            let value = self.get_index(target_val, index)?;
+            let pair = self.new_array()?;
+            self.set_index(pair, 0, key)?;
+            self.set_index(pair, 1, value)?;
+            pair
+        };
+        self.bump_iter(iter)?;
+        self.iter_result(yielded, false)
     }
 
     /// `Map.prototype.set` (ECMA-262 §24.1.3.9). An existing key is updated in place.

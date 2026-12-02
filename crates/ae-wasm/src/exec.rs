@@ -568,6 +568,10 @@ pub(crate) struct StoreInner {
     /// Reverse interning map so repeated conversions of the same object
     /// yield the same extern identity.
     extern_intern: BTreeMap<InternedObject, u64>,
+    /// Exception payload in flight while unwinding across activation frames.
+    /// Set when a function boundary is hit with no local handler, consumed by
+    /// the caller frame if it catches, cleared when the stack is exhausted.
+    pending_exception: Option<(u32, Vec<Value>, Option<u32>)>,
 }
 
 /// An internal reference externalized through `extern.convert_any`. Copies
@@ -1702,7 +1706,7 @@ impl StoreInner {
                 let func = frame.func;
                 let op = self.op_at(env, func, frame.pc)?;
                 frame.pc += 1;
-                self.step(
+                match self.step(
                     env,
                     func,
                     op,
@@ -1710,7 +1714,46 @@ impl StoreInner {
                     &mut frame.stack,
                     &mut frame.ctrls,
                     &mut frame.locals,
-                )?
+                ) {
+                    Ok(flow) => flow,
+                    Err(error) if matches!(error, Error::Trap(Trap::UncaughtException)) => {
+                        let mut uncaught = error;
+                        loop {
+                            activations.pop();
+                            let Some(parent) = activations.last_mut() else {
+                                self.pending_exception = None;
+                                return Err(uncaught);
+                            };
+                            let Some((tag, args, exn)) = self.pending_exception.take() else {
+                                return Err(uncaught);
+                            };
+                            let penv = parent.env;
+                            let pfunc = parent.func;
+                            match self.dispatch_exception(
+                                penv,
+                                pfunc,
+                                tag,
+                                args,
+                                exn,
+                                &mut parent.pc,
+                                &mut parent.stack,
+                                &mut parent.ctrls,
+                            ) {
+                                Ok(()) => break Flow::Next,
+                                Err(again)
+                                    if matches!(again, Error::Trap(Trap::UncaughtException)) =>
+                                {
+                                    uncaught = again;
+                                }
+                                Err(other) => {
+                                    self.pending_exception = None;
+                                    return Err(other);
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             };
             let tail = matches!(flow, Flow::ReturnCall(_, _));
             match flow {
@@ -2942,7 +2985,10 @@ impl StoreInner {
                 stack.push(Value::ExnRef(Some(exn)));
                 jump(depth, stack, ctrls, pc)?;
             }
-            None => return Err(Trap::UncaughtException.into()),
+            None => {
+                self.pending_exception = Some((tag, args, exn));
+                return Err(Trap::UncaughtException.into());
+            }
         }
         Ok(())
     }
@@ -5843,7 +5889,12 @@ enum Caught {
 
 fn handler_depth(offset: usize, label: u32) -> Result<u32, Error> {
     let rel = to_index(label)?;
-    let depth = offset.checked_add(rel).ok_or(Error::broken("catch"))?;
+    // Catch labels are encoded in the context outside the `try_table` itself,
+    // so the target sits one frame past the handler's own frame.
+    let depth = offset
+        .checked_add(1)
+        .and_then(|base| base.checked_add(rel))
+        .ok_or(Error::broken("catch"))?;
     u32::try_from(depth).map_err(|_| Error::broken("catch"))
 }
 

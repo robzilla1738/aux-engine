@@ -2964,7 +2964,6 @@ impl InstrCompiler<'_, '_> {
                 at += consumed;
                 self.out.push(0x1F);
                 self.encode_block_type(bt);
-                self.labels.push(label);
                 let mut catches = Vec::new();
                 let mut count = 0u32;
                 while let Some(Sexp::List(part)) = items.get(at) {
@@ -2978,6 +2977,7 @@ impl InstrCompiler<'_, '_> {
                 }
                 uleb(self.out, count);
                 self.out.extend_from_slice(&catches);
+                self.labels.push(label);
                 self.encode_seq(&items[at..], false)?;
                 self.out.push(0x0B);
                 let _ = self.labels.pop();

@@ -1032,7 +1032,8 @@ impl Checker<'_> {
                     let tag = reader.u32()?;
                     let label = reader.u32()?;
                     let params = self.tag_params(tag)?;
-                    if self.label_types(label)? != params {
+                    let want = self.catch_label_types(label)?;
+                    if !self.catch_types_match(&params, &want) {
                         return Err(Error::invalid("catch type"));
                     }
                     self.catches.push(Catch::Tag { tag, label });
@@ -1042,21 +1043,23 @@ impl Checker<'_> {
                     let label = reader.u32()?;
                     let mut expected = self.tag_params(tag)?;
                     expected.push(nonnull_exnref());
-                    if self.label_types(label)? != expected {
+                    let want = self.catch_label_types(label)?;
+                    if !self.catch_types_match(&expected, &want) {
                         return Err(Error::invalid("catch type"));
                     }
                     self.catches.push(Catch::Ref { tag, label });
                 }
                 0x02 => {
                     let label = reader.u32()?;
-                    if !self.label_types(label)?.is_empty() {
+                    if !self.catch_label_types(label)?.is_empty() {
                         return Err(Error::invalid("catch type"));
                     }
                     self.catches.push(Catch::All { label });
                 }
                 0x03 => {
                     let label = reader.u32()?;
-                    if self.label_types(label)?.as_slice() != [nonnull_exnref()] {
+                    let want = self.catch_label_types(label)?;
+                    if !self.catch_types_match(&[nonnull_exnref()], &want) {
                         return Err(Error::invalid("catch type"));
                     }
                     self.catches.push(Catch::AllRef { label });
@@ -1078,6 +1081,22 @@ impl Checker<'_> {
             _ => return Err(Error::broken("try_table")),
         }
         Ok(false)
+    }
+
+    /// Catch-clause labels are resolved in the context outside the
+    /// `try_table` itself, so the encoded depth counts one fewer frame than
+    /// the control stack does at this point. Spec: check_catch runs in the
+    /// pre-push context.
+    fn catch_label_types(&self, depth: u32) -> Result<Vec<ValType>, Error> {
+        self.label_types(depth.saturating_add(1))
+    }
+
+    fn catch_types_match(&self, pushed: &[ValType], label: &[ValType]) -> bool {
+        pushed.len() == label.len()
+            && pushed
+                .iter()
+                .zip(label.iter())
+                .all(|(sub, sup)| val_subtype(self.types, *sub, *sup))
     }
 
     fn tag_params(&self, index: u32) -> Result<Vec<ValType>, Error> {

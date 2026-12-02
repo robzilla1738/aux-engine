@@ -14,6 +14,8 @@ pub(crate) const TAG_RECORD: u8 = 3;
 pub(crate) const TAG_INDEX: u8 = 4;
 pub(crate) const TAG_OPFS: u8 = 5;
 pub(crate) const TAG_CACHE: u8 = 6;
+pub(crate) const TAG_WEB_STORAGE: u8 = 7;
+pub(crate) const TAG_WEB_STORAGE_META: u8 = 8;
 
 pub(crate) fn key_with(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();

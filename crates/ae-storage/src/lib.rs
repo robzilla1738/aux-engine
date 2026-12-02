@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `IndexedDB`-shaped object stores, an OPFS-shaped file map, and a Cache API,
+//! `IndexedDB`-shaped object stores, an OPFS-shaped file map, Web Storage areas, and a Cache API,
 //! plus `WebCrypto` and a `WebAuthn` ceremony.
 //!
 //! Spec: Aux Engine SPEC §17. Object stores follow the `IndexedDB` model of
@@ -28,11 +28,13 @@ mod codec;
 mod error;
 mod idb;
 mod opfs;
+mod web_storage;
 
 pub use cache::{CacheMatch, CacheRequest, CacheResponse};
 pub use error::StorageError;
 pub use idb::IndexSpec;
 pub use opfs::SyncHandle;
+pub use web_storage::{WebStorageArea, WebStorageItem, WebStorageKind, WebStorageSet};
 
 /// How a [`StorageTx`] may use its overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

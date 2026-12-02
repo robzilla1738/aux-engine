@@ -815,13 +815,16 @@ impl Module {
                 else {
                     return false;
                 };
-                let (Some(required), Some(actual)) = (
-                    type_func(&import_module.types, *required_index),
-                    type_func(&self.types, *actual_index),
-                ) else {
-                    return false;
-                };
-                func_type_matches(import_module, required, self, actual)
+                // Tag types are generative: import compatibility is exact
+                // canonical identity, never structural subtyping.
+                import_module
+                    .types
+                    .get(usize::try_from(*required_index).ok().unwrap_or(usize::MAX))
+                    .zip(
+                        self.types
+                            .get(usize::try_from(*actual_index).ok().unwrap_or(usize::MAX)),
+                    )
+                    .is_some_and(|(required, actual)| required.canon_key == actual.canon_key)
             }
         }
     }

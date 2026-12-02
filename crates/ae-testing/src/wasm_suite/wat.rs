@@ -1870,7 +1870,7 @@ impl Compiler {
             }
         }
         if !results.is_empty() {
-            return Err(WatError::invalid("tag result type must be empty"));
+            return Err(WatError::invalid("non-empty tag result type"));
         }
         let type_index = self.func_type_index(type_use, &params, &results)?;
         let index = usize::try_from(seed.index).map_err(|_| WatError::invalid("too many tags"))?;
@@ -2284,7 +2284,13 @@ impl Compiler {
                 .and_then(|index| self.memories.get(index))
                 .and_then(|slot| slot.as_ref())
                 .is_some_and(|decl| decl.addr == AddrType::I64);
-            payload.push(0);
+            if *memory == 0 {
+                payload.push(0);
+            } else {
+                // Kind 2 carries an explicit memory index for multi-memory.
+                payload.push(2);
+                uleb(&mut payload, *memory);
+            }
             payload.push(if is64 { 0x42 } else { 0x41 });
             payload.push(0);
             payload.push(0x0B);
@@ -3480,11 +3486,18 @@ impl InstrCompiler<'_, '_> {
                 self.module.uses_data_ops.set(true);
                 self.out.push(0xFC);
                 uleb(self.out, 8);
+                // Text form is `(memory.init memidx? dataidx ...)`; the binary
+                // encodes the data index before the memory index.
+                let (data_arg, mem_args) = if args.len() >= 2 {
+                    (args.get(1), &args[..1])
+                } else {
+                    (args.first(), &args[1..])
+                };
                 uleb(
                     self.out,
-                    self.resolve_index(args.first(), &self.module.data_names, "data segment")?,
+                    self.resolve_index(data_arg, &self.module.data_names, "data segment")?,
                 );
-                self.memarg_index(&args[1..])?;
+                self.memarg_index(mem_args)?;
                 Ok(())
             }
             "data.drop" => {
@@ -3827,6 +3840,11 @@ impl InstrCompiler<'_, '_> {
             | "i32.trunc_s:sat/f32"
             | "f32x4.convert_s/i32x4" => {
                 Err(WatError::malformed(format!("unknown operator {name}")))
+            }
+            // The catch keywords are reserved lexer tokens that only appear
+            // inside try_table; as instructions they are unexpected tokens.
+            "catch" | "catch_ref" | "catch_all" | "catch_all_ref" => {
+                Err(WatError::malformed("unexpected token"))
             }
             _ => Err(WatError::malformed("unknown operator")),
         }

@@ -34,6 +34,92 @@ fn leb(mut value: u32) -> Vec<u8> {
     out
 }
 
+fn leb64(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let low = value & 0x7F;
+        value >>= 7;
+        let mut byte = u8::try_from(low).unwrap_or(0);
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn sleb32(mut value: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = u8::try_from(value & 0x7F).unwrap_or(0);
+        value >>= 7;
+        let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
+        if !done {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if done {
+            break;
+        }
+    }
+    out
+}
+
+fn push_i32_const(body: &mut Vec<u8>, value: i32) {
+    body.push(0x41);
+    body.extend(sleb32(value));
+}
+
+fn test_body(build: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut body = vec![0x00];
+    build(&mut body);
+    body.push(0x0B);
+    body
+}
+
+fn push_memarg(body: &mut Vec<u8>, memory: Option<u32>, align: u32, offset: u64) {
+    let flags = memory.map_or(align, |_| align + 0x40);
+    body.extend(leb(flags));
+    if let Some(memory) = memory {
+        body.extend(leb(memory));
+    }
+    body.extend(leb64(offset));
+}
+
+fn push_load_store(body: &mut Vec<u8>, opcode: u8, memory: Option<u32>, align: u32, offset: u64) {
+    body.push(opcode);
+    push_memarg(body, memory, align, offset);
+}
+
+fn push_memory_fill(body: &mut Vec<u8>, memory: u32, dest: i32, value: i32, len: i32) {
+    push_i32_const(body, dest);
+    push_i32_const(body, value);
+    push_i32_const(body, len);
+    body.extend([0xFC, 0x0B]);
+    body.extend(leb(memory));
+}
+
+fn push_memory_copy(body: &mut Vec<u8>, dst: u32, src: u32, dest: i32, source: i32, len: i32) {
+    push_i32_const(body, dest);
+    push_i32_const(body, source);
+    push_i32_const(body, len);
+    body.extend([0xFC, 0x0A]);
+    body.extend(leb(dst));
+    body.extend(leb(src));
+}
+
+fn push_memory_init(body: &mut Vec<u8>, memory: u32, data: u32, dest: i32, source: i32, len: i32) {
+    push_i32_const(body, dest);
+    push_i32_const(body, source);
+    push_i32_const(body, len);
+    body.extend([0xFC, 0x08]);
+    body.extend(leb(data));
+    body.extend(leb(memory));
+}
+
 fn section(id: u8, payload: &[u8]) -> Result<Vec<u8>, Error> {
     let len = u32::try_from(payload.len()).map_err(|_| Error::resource("section"))?;
     let mut out = vec![id];
@@ -4480,7 +4566,7 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
 }
 
 #[test]
-fn active_data_prefix_02_initializes_memory_0() -> Result<(), Error> {
+fn active_data_prefix_02_initializes_the_selected_memory() -> Result<(), Error> {
     // No start section. memory.init of the dropped segment: n=1 traps, n=0 does not.
     let init_n1: &[u8] = &[
         0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xFC, 0x08, 0x00, 0x00, 0x0B,
@@ -4521,14 +4607,12 @@ fn active_data_prefix_02_initializes_memory_0() -> Result<(), Error> {
 
     let second = module_bytes(&[
         section(5, &[2, 0x00, 1, 0x00, 1])?,
+        exports(&[("mem0", 2, 0), ("mem1", 2, 1)])?,
         section(11, &[1, 0x02, 0x01, 0x41, 0x01, 0x0b, 1, 0x11])?,
     ]);
-    assert!(matches!(
-        instantiate(&second),
-        Err(Error::Invalid {
-            detail: "memory index"
-        })
-    ));
+    let second = instantiate(&second)?;
+    assert_eq!(second.memory("mem0")?[1], 0);
+    assert_eq!(second.memory("mem1")?[1], 0x11);
 
     let no_memory = module_bytes(&[section(11, &[1, 0x02, 0x00, 0x41, 0x01, 0x0b, 1, 0x11])?]);
     assert!(matches!(
@@ -8264,6 +8348,513 @@ fn nonnull_table_copy_fills_a_nullable_table() -> Result<(), Error> {
         Err(Error::Invalid {
             detail: "type mismatch"
         })
+    ));
+    Ok(())
+}
+
+#[test]
+fn multiple_memories_data_and_memargs_are_independent() -> Result<(), Error> {
+    let store = test_body(|body| {
+        push_i32_const(body, 3);
+        push_i32_const(body, 42);
+        push_load_store(body, 0x36, Some(1), 2, 0);
+    });
+    let load1 = test_body(|body| {
+        push_i32_const(body, 1);
+        push_load_store(body, 0x28, Some(1), 2, 2);
+    });
+    let load0_explicit = test_body(|body| {
+        push_i32_const(body, 3);
+        push_load_store(body, 0x28, Some(0), 2, 0);
+    });
+    let load0_default = test_body(|body| {
+        push_i32_const(body, 3);
+        push_load_store(body, 0x28, None, 2, 0);
+    });
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 0, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 1, 1, 1])?,
+        section(5, &[2, 0x00, 1, 0x00, 1])?,
+        exports(&[
+            ("store", 0, 0),
+            ("load1", 0, 1),
+            ("load0_explicit", 0, 2),
+            ("load0_default", 0, 3),
+            ("mem0", 2, 0),
+            ("mem1", 2, 1),
+        ])?,
+        code(&[
+            store.as_slice(),
+            load1.as_slice(),
+            load0_explicit.as_slice(),
+            load0_default.as_slice(),
+        ])?,
+        section(
+            11,
+            &[
+                2, 0x00, 0x41, 0x00, 0x0b, 1, 0x11, 0x02, 0x81, 0x80, 0x80, 0x00, 0x41, 0x01, 0x0b,
+                1, 0x22,
+            ],
+        )?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(instance.memory("mem0")?[0], 0x11);
+    assert_eq!(instance.memory("mem0")?[1], 0);
+    assert_eq!(instance.memory("mem1")?[0], 0);
+    assert_eq!(instance.memory("mem1")?[1], 0x22);
+
+    instance.invoke("store", &[])?;
+    assert_eq!(only_i32(instance.invoke("load1", &[])?)?, 42);
+    assert_eq!(only_i32(instance.invoke("load0_explicit", &[])?)?, 0);
+    assert_eq!(only_i32(instance.invoke("load0_default", &[])?)?, 0);
+    assert_eq!(&instance.memory("mem1")?[3..7], &42i32.to_le_bytes());
+    assert_eq!(&instance.memory("mem0")?[3..7], &[0, 0, 0, 0]);
+    assert_eq!(instance.memory("mem1")?[1], 0x22);
+    Ok(())
+}
+
+#[test]
+fn memory_size_and_grow_use_the_selected_memory() -> Result<(), Error> {
+    let size0: &[u8] = &[0x00, 0x3F, 0x00, 0x0B];
+    let size1: &[u8] = &[0x00, 0x3F, 0x01, 0x0B];
+    let grow0 = test_body(|body| {
+        push_i32_const(body, 1);
+        body.extend([0x40, 0x00]);
+    });
+    let grow1 = test_body(|body| {
+        push_i32_const(body, 1);
+        body.extend([0x40, 0x01]);
+    });
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7f])?,
+        func_section(&[0, 0, 0, 0])?,
+        section(5, &[2, 0x01, 1, 2, 0x01, 0, 1])?,
+        exports(&[
+            ("size0", 0, 0),
+            ("size1", 0, 1),
+            ("grow0", 0, 2),
+            ("grow1", 0, 3),
+        ])?,
+        code(&[size0, size1, grow0.as_slice(), grow1.as_slice()])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(only_i32(instance.invoke("size0", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("size1", &[])?)?, 0);
+    assert_eq!(only_i32(instance.invoke("grow0", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("size0", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("size1", &[])?)?, 0);
+    assert_eq!(only_i32(instance.invoke("grow1", &[])?)?, 0);
+    assert_eq!(only_i32(instance.invoke("size0", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("size1", &[])?)?, 1);
+    assert_eq!(only_i32(instance.invoke("grow0", &[])?)?, u32::MAX);
+    assert_eq!(only_i32(instance.invoke("grow1", &[])?)?, u32::MAX);
+    assert_eq!(only_i32(instance.invoke("size0", &[])?)?, 2);
+    assert_eq!(only_i32(instance.invoke("size1", &[])?)?, 1);
+    Ok(())
+}
+
+#[test]
+fn memory_fill_and_copy_cross_independent_memories() -> Result<(), Error> {
+    let copy_forward = test_body(|body| push_memory_copy(body, 0, 1, 5, 1, 3));
+    let copy_back = test_body(|body| push_memory_copy(body, 1, 0, 10, 5, 3));
+    let fill = test_body(|body| push_memory_fill(body, 1, 20, 0x1AB, 3));
+    let copy_oob = test_body(|body| push_memory_copy(body, 0, 1, 65_535, 0, 2));
+    let copy_zero_end = test_body(|body| push_memory_copy(body, 0, 1, 65_536, 0, 0));
+    let copy_zero_oob_src = test_body(|body| push_memory_copy(body, 0, 1, 0, 65_537, 0));
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0, 0, 0, 0, 0, 0])?,
+        section(5, &[2, 0x00, 1, 0x00, 1])?,
+        exports(&[
+            ("copy_forward", 0, 0),
+            ("copy_back", 0, 1),
+            ("fill", 0, 2),
+            ("copy_oob", 0, 3),
+            ("copy_zero_end", 0, 4),
+            ("copy_zero_oob_src", 0, 5),
+            ("mem0", 2, 0),
+            ("mem1", 2, 1),
+        ])?,
+        code(&[
+            copy_forward.as_slice(),
+            copy_back.as_slice(),
+            fill.as_slice(),
+            copy_oob.as_slice(),
+            copy_zero_end.as_slice(),
+            copy_zero_oob_src.as_slice(),
+        ])?,
+        section(11, &[1, 0x02, 0x01, 0x41, 0x00, 0x0b, 4, 1, 2, 3, 4])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    instance.invoke("copy_forward", &[])?;
+    assert_eq!(&instance.memory("mem0")?[5..8], &[2, 3, 4]);
+    assert_eq!(&instance.memory("mem1")?[5..8], &[0, 0, 0]);
+    instance.invoke("copy_back", &[])?;
+    assert_eq!(&instance.memory("mem1")?[10..13], &[2, 3, 4]);
+    instance.invoke("fill", &[])?;
+    assert_eq!(&instance.memory("mem1")?[20..23], &[0xAB, 0xAB, 0xAB]);
+    assert_eq!(&instance.memory("mem0")?[20..23], &[0, 0, 0]);
+
+    expect_trap(instance.invoke("copy_oob", &[]), Trap::OutOfBoundsMemory)?;
+    assert_eq!(instance.memory("mem0")?[65_535], 0);
+    assert_eq!(instance.invoke("copy_zero_end", &[])?, Vec::<Value>::new());
+    expect_trap(
+        instance.invoke("copy_zero_oob_src", &[]),
+        Trap::OutOfBoundsMemory,
+    )?;
+    assert_eq!(&instance.memory("mem0")?[5..8], &[2, 3, 4]);
+    Ok(())
+}
+
+#[test]
+fn memory_init_targets_a_nonzero_memory() -> Result<(), Error> {
+    let init0 = test_body(|body| push_memory_init(body, 0, 0, 4, 0, 2));
+    let init1 = test_body(|body| push_memory_init(body, 1, 0, 1, 1, 2));
+    let init_oob = test_body(|body| push_memory_init(body, 1, 0, 65_535, 0, 2));
+    let init_src_oob = test_body(|body| push_memory_init(body, 1, 0, 0, 4, 1));
+    let init_zero_end = test_body(|body| push_memory_init(body, 1, 0, 65_536, 0, 0));
+    let init_zero_src_end = test_body(|body| push_memory_init(body, 1, 0, 0, 4, 0));
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0, 0, 0, 0, 0, 0])?,
+        section(5, &[2, 0x00, 1, 0x00, 1])?,
+        exports(&[
+            ("init0", 0, 0),
+            ("init1", 0, 1),
+            ("init_oob", 0, 2),
+            ("init_src_oob", 0, 3),
+            ("init_zero_end", 0, 4),
+            ("init_zero_src_end", 0, 5),
+            ("mem0", 2, 0),
+            ("mem1", 2, 1),
+        ])?,
+        code(&[
+            init0.as_slice(),
+            init1.as_slice(),
+            init_oob.as_slice(),
+            init_src_oob.as_slice(),
+            init_zero_end.as_slice(),
+            init_zero_src_end.as_slice(),
+        ])?,
+        section(11, &[1, 0x01, 4, 0xAA, 0xBB, 0xCC, 0xDD])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    instance.invoke("init1", &[])?;
+    assert_eq!(&instance.memory("mem1")?[1..3], &[0xBB, 0xCC]);
+    assert_eq!(&instance.memory("mem0")?[1..3], &[0, 0]);
+    instance.invoke("init0", &[])?;
+    assert_eq!(&instance.memory("mem0")?[4..6], &[0xAA, 0xBB]);
+    assert_eq!(&instance.memory("mem1")?[4..6], &[0, 0]);
+    expect_trap(instance.invoke("init_oob", &[]), Trap::OutOfBoundsMemory)?;
+    assert_eq!(instance.memory("mem1")?[65_535], 0);
+    expect_trap(
+        instance.invoke("init_src_oob", &[]),
+        Trap::OutOfBoundsMemory,
+    )?;
+    assert_eq!(instance.memory("mem1")?[0], 0);
+    assert_eq!(instance.invoke("init_zero_end", &[])?, Vec::<Value>::new());
+    assert_eq!(
+        instance.invoke("init_zero_src_end", &[])?,
+        Vec::<Value>::new()
+    );
+    Ok(())
+}
+
+#[test]
+fn multiple_memory_imports_and_exports_use_their_indices() -> Result<(), Error> {
+    let store1 = test_body(|body| {
+        push_i32_const(body, 1);
+        push_i32_const(body, 0x33);
+        push_load_store(body, 0x3A, Some(1), 0, 0);
+    });
+    let load0 = test_body(|body| {
+        push_i32_const(body, 0);
+        push_load_store(body, 0x2D, Some(0), 0, 0);
+    });
+    let load1 = test_body(|body| {
+        push_i32_const(body, 0);
+        push_load_store(body, 0x2D, Some(1), 0, 0);
+    });
+    let load2 = test_body(|body| {
+        push_i32_const(body, 0);
+        push_load_store(body, 0x2D, Some(2), 0, 0);
+    });
+    let bytes = module_bytes(&[
+        section(1, &[2, 0x60, 0, 0, 0x60, 0, 1, 0x7f])?,
+        section(
+            2,
+            &[
+                2, 3, b'e', b'n', b'v', 2, b'm', b'0', 0x02, 0x00, 1, 3, b'e', b'n', b'v', 2, b'm',
+                b'1', 0x02, 0x01, 1, 2,
+            ],
+        )?,
+        func_section(&[0, 1, 1, 1])?,
+        section(5, &[1, 0x00, 1])?,
+        exports(&[
+            ("store1", 0, 0),
+            ("load0", 0, 1),
+            ("load1", 0, 2),
+            ("load2", 0, 3),
+            ("e0", 2, 0),
+            ("e1", 2, 1),
+            ("e2", 2, 2),
+        ])?,
+        code(&[
+            store1.as_slice(),
+            load0.as_slice(),
+            load1.as_slice(),
+            load2.as_slice(),
+        ])?,
+        section(11, &[1, 0x02, 0x01, 0x41, 0x02, 0x0b, 1, 0x44])?,
+    ]);
+    let module = Module::parse(&bytes)?;
+    let mut host0 = vec![0; 65_536];
+    host0[0] = 0x11;
+    let mut host1 = vec![0; 65_536];
+    host1[0] = 0x22;
+    let mut instance = Instance::instantiate(
+        &module,
+        vec![
+            ImportValue::Memory {
+                bytes: host0,
+                maximum: None,
+            },
+            ImportValue::Memory {
+                bytes: host1,
+                maximum: Some(2),
+            },
+        ],
+    )?;
+    assert_eq!(only_i32(instance.invoke("load0", &[])?)?, 0x11);
+    assert_eq!(only_i32(instance.invoke("load1", &[])?)?, 0x22);
+    assert_eq!(only_i32(instance.invoke("load2", &[])?)?, 0);
+    instance.invoke("store1", &[])?;
+    assert_eq!(instance.memory("e0")?[1], 0);
+    assert_eq!(instance.memory("e1")?[1], 0x33);
+    assert_eq!(instance.memory("e2")?[1], 0);
+    assert_eq!(instance.memory("e0")?[0], 0x11);
+    assert_eq!(instance.memory("e1")?[0], 0x22);
+    assert_eq!(instance.memory("e0")?[2], 0);
+    assert_eq!(instance.memory("e1")?[2], 0x44);
+    assert_eq!(instance.memory("e2")?[2], 0);
+
+    let mismatch = Instance::instantiate(
+        &module,
+        vec![
+            ImportValue::Memory {
+                bytes: vec![0; 65_536],
+                maximum: None,
+            },
+            ImportValue::Memory {
+                bytes: vec![0; 65_536],
+                maximum: None,
+            },
+        ],
+    );
+    assert!(matches!(mismatch, Err(Error::Link { .. })));
+    let unaligned = Instance::instantiate(
+        &module,
+        vec![
+            ImportValue::Memory {
+                bytes: vec![0; 65_536],
+                maximum: None,
+            },
+            ImportValue::Memory {
+                bytes: vec![0; 100],
+                maximum: Some(2),
+            },
+        ],
+    );
+    assert!(matches!(unaligned, Err(Error::Link { .. })));
+    Ok(())
+}
+
+#[test]
+fn malformed_and_invalid_memargs_are_distinguished() -> Result<(), Error> {
+    let module_with_memories = |body: &[u8]| -> Result<Vec<u8>, Error> {
+        Ok(module_bytes(&[
+            section(1, &[1, 0x60, 0, 1, 0x7f])?,
+            func_section(&[0])?,
+            section(5, &[2, 0x00, 1, 0x00, 1])?,
+            exports(&[("run", 0, 0)])?,
+            code(&[body])?,
+        ]))
+    };
+
+    let flags_128 = test_body(|body| {
+        push_i32_const(body, 0);
+        body.extend([0x28, 0x80, 0x01, 0x00, 0x00]);
+    });
+    assert!(matches!(
+        Module::parse(&module_with_memories(&flags_128)?),
+        Err(Error::Malformed {
+            detail: "memory immediate",
+            ..
+        })
+    ));
+
+    let missing_memidx = vec![0x00, 0x41, 0x00, 0x28, 0x40];
+    assert!(matches!(
+        Module::parse(&module_with_memories(&missing_memidx)?),
+        Err(Error::Malformed { .. })
+    ));
+
+    let missing_offset_after_bad_memidx = vec![0x00, 0x41, 0x00, 0x28, 0x40, 0x02];
+    assert!(matches!(
+        Module::parse(&module_with_memories(&missing_offset_after_bad_memidx)?),
+        Err(Error::Malformed { .. })
+    ));
+
+    let bad_index = test_body(|body| {
+        push_i32_const(body, 0);
+        push_load_store(body, 0x28, Some(2), 2, 0);
+    });
+    assert!(matches!(
+        Module::parse(&module_with_memories(&bad_index)?),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
+    ));
+
+    let bad_alignment = test_body(|body| {
+        push_i32_const(body, 0);
+        push_load_store(body, 0x28, Some(1), 63, 0);
+    });
+    assert!(matches!(
+        Module::parse(&module_with_memories(&bad_alignment)?),
+        Err(Error::Invalid {
+            detail: "alignment"
+        })
+    ));
+
+    let wide_offset = test_body(|body| {
+        push_i32_const(body, 0);
+        push_load_store(body, 0x28, Some(1), 2, 1_u64 << 32);
+    });
+    assert!(matches!(
+        Module::parse(&module_with_memories(&wide_offset)?),
+        Err(Error::Invalid {
+            detail: "memory offset"
+        })
+    ));
+
+    let bad_size_index: &[u8] = &[0x00, 0x3F, 0x02, 0x0B];
+    assert!(matches!(
+        Module::parse(&module_with_memories(bad_size_index)?),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
+    ));
+    let bad_grow_index: &[u8] = &[0x00, 0x41, 0x00, 0x40, 0x02, 0x0B];
+    assert!(matches!(
+        Module::parse(&module_with_memories(bad_grow_index)?),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn memory64_is_unsupported_and_non_core_limits_are_malformed() -> Result<(), Error> {
+    for flag in [0x04, 0x05] {
+        let payload = if flag & 0x01 == 0 {
+            vec![1, flag, 0]
+        } else {
+            vec![1, flag, 0, 0]
+        };
+        let bytes = module_bytes(&[section(5, &payload)?]);
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Unsupported { detail: "memory64" })
+        ));
+    }
+    for flag in [0x02, 0x03, 0x06, 0x07, 0x08] {
+        let payload = if flag & 0x01 == 0 {
+            vec![1, flag, 0]
+        } else {
+            vec![1, flag, 0, 0]
+        };
+        let bytes = module_bytes(&[section(5, &payload)?]);
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Malformed {
+                detail: "memory limits",
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn nonzero_memory_bounds_use_unwrapped_effective_addresses() -> Result<(), Error> {
+    let load_offset = test_body(|body| {
+        body.extend([0x20, 0x00]);
+        push_load_store(body, 0x28, Some(1), 2, 1);
+    });
+    let load_end = test_body(|body| {
+        push_i32_const(body, 65_535);
+        push_load_store(body, 0x2D, Some(1), 0, 0);
+    });
+    let load_end_offset = test_body(|body| {
+        push_i32_const(body, 65_535);
+        push_load_store(body, 0x2D, Some(1), 0, 1);
+    });
+    let bytes = module_bytes(&[
+        section(1, &[1, 0x60, 1, 0x7f, 1, 0x7f])?,
+        func_section(&[0, 0, 0])?,
+        section(5, &[2, 0x00, 0, 0x00, 1])?,
+        exports(&[
+            ("load_offset", 0, 0),
+            ("load_end", 0, 1),
+            ("load_end_offset", 0, 2),
+        ])?,
+        code(&[
+            load_offset.as_slice(),
+            load_end.as_slice(),
+            load_end_offset.as_slice(),
+        ])?,
+    ]);
+    let mut instance = instantiate(&bytes)?;
+    assert_eq!(
+        only_i32(instance.invoke("load_offset", &[i32(65_531)])?)?,
+        0
+    );
+    expect_trap(
+        instance.invoke("load_offset", &[i32(65_534)]),
+        Trap::OutOfBoundsMemory,
+    )?;
+    expect_trap(
+        instance.invoke("load_offset", &[i32(-1)]),
+        Trap::OutOfBoundsMemory,
+    )?;
+    assert_eq!(only_i32(instance.invoke("load_end", &[i32(0)])?)?, 0);
+    expect_trap(
+        instance.invoke("load_end_offset", &[i32(0)]),
+        Trap::OutOfBoundsMemory,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn active_data_uses_the_selected_memory_bounds() -> Result<(), Error> {
+    let fits = module_bytes(&[
+        section(5, &[2, 0x00, 0, 0x00, 1])?,
+        exports(&[("mem0", 2, 0), ("mem1", 2, 1)])?,
+        section(11, &[1, 0x02, 0x01, 0x41, 0x00, 0x0b, 1, 0x11])?,
+    ]);
+    let fits = instantiate(&fits)?;
+    assert_eq!(fits.memory("mem0")?.len(), 0);
+    assert_eq!(fits.memory("mem1")?[0], 0x11);
+
+    let too_small = module_bytes(&[
+        section(5, &[2, 0x00, 1, 0x00, 0])?,
+        section(11, &[1, 0x02, 0x01, 0x41, 0x00, 0x0b, 1, 0x11])?,
+    ]);
+    assert!(matches!(
+        instantiate(&too_small),
+        Err(Error::Trap(Trap::OutOfBoundsMemory))
     ));
     Ok(())
 }

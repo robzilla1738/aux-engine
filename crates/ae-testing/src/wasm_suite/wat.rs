@@ -2328,8 +2328,10 @@ impl Compiler {
                 if let Some(Sexp::List(off)) = items.get(at) {
                     if head(off) == Some("offset") {
                         offset = Some(off[1..].to_vec());
-                        at += 1;
+                    } else {
+                        offset = Some(vec![Sexp::List(off.clone())]);
                     }
+                    at += 1;
                 }
                 mode = 2;
             } else if head(expr) == Some("offset") {
@@ -2347,8 +2349,10 @@ impl Compiler {
             if let Some(Sexp::List(off)) = items.get(at) {
                 if head(off) == Some("offset") {
                     offset = Some(off[1..].to_vec());
-                    at += 1;
+                } else {
+                    offset = Some(vec![Sexp::List(off.clone())]);
                 }
+                at += 1;
             }
             mode = 2;
         }

@@ -287,3 +287,21 @@ fn memory_imports_share_bytes_and_growth() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn active_data_accepts_memory_index_before_plain_offset_expression() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (memory 1)
+          (data (memory 0) (i32.const 10) "\10")
+          (func (export "load") (param i32) (result i32) (i32.load (local.get 0)))
+        )
+        (assert_return (invoke "load" (i32.const 10)) (i32.const 16))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

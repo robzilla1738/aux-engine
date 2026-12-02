@@ -667,3 +667,52 @@ fn br_on_cast_branches_on_runtime_type_matches() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn type_identity_is_structural_across_modules() -> Result<(), String> {
+    let report = run(r#"
+        (module $a
+          (type $point (struct (field $x (mut i32))))
+          (func (export "make") (result anyref)
+            (struct.new $point (i32.const 42)))
+          (type $shape (sub (struct)))
+          (type $rect (sub $shape (struct (field $w (mut i32)))))
+          (func (export "make_rect") (result anyref)
+            (struct.new $rect (i32.const 3)))
+        )
+        (register "a" $a)
+        (module $b
+          (type $point2 (struct (field $x (mut i32))))
+          (type $shape2 (sub (struct)))
+          (func (export "test") (param anyref) (result i32)
+            (ref.test (ref $point2) (local.get 0)))
+          (func (export "test_shape") (param anyref) (result i32)
+            (ref.test (ref $shape2) (local.get 0)))
+          (func (export "cast_read") (param anyref) (result i32)
+            (struct.get $point2 0 (ref.cast (ref $point2) (local.get 0))))
+        )
+        (register "b" $b)
+        (module $c
+          (import "a" "make" (func $make (result anyref)))
+          (import "a" "make_rect" (func $make_rect (result anyref)))
+          (import "b" "test" (func $test (param anyref) (result i32)))
+          (import "b" "test_shape" (func $test_shape (param anyref) (result i32)))
+          (import "b" "cast_read" (func $cast_read (param anyref) (result i32)))
+          (func (export "structural") (result i32)
+            (call $test (call $make)))
+          (func (export "subtype") (result i32)
+            (call $test_shape (call $make_rect)))
+          (func (export "read") (result i32)
+            (call $cast_read (call $make)))
+        )
+        (assert_return (invoke "structural") (i32.const 1))
+        (assert_return (invoke "subtype") (i32.const 1))
+        (assert_return (invoke "read") (i32.const 42))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

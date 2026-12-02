@@ -824,7 +824,7 @@ impl Checker<'_> {
             return Err(Error::broken("control"));
         };
         if ctrl.kind == Kind::If && ctrl.else_at.is_none() && ctrl.params != ctrl.results {
-            return Err(Error::invalid("if without else"));
+            return Err(Error::invalid("type mismatch"));
         }
         let results = ctrl.results.clone();
         let height = ctrl.height;

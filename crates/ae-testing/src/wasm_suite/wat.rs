@@ -2855,19 +2855,30 @@ impl InstrCompiler<'_, '_> {
                 let mut then_part = Vec::new();
                 let mut else_part = Vec::new();
                 let mut saw_then = false;
+                let mut saw_else = false;
                 for node in &items[at..] {
                     if let Sexp::List(part) = node {
                         if head(part) == Some("then") {
+                            if saw_then || saw_else {
+                                return Err(WatError::malformed("unexpected token"));
+                            }
                             saw_then = true;
                             then_part.extend_from_slice(&part[1..]);
                             continue;
                         }
                         if head(part) == Some("else") {
+                            if saw_else {
+                                return Err(WatError::malformed("unexpected token"));
+                            }
+                            saw_else = true;
                             else_part.extend_from_slice(&part[1..]);
                             continue;
                         }
                     }
                     if !saw_then && else_part.is_empty() {
+                        if !matches!(node, Sexp::List(_)) {
+                            return Err(WatError::malformed("unexpected token"));
+                        }
                         condition.push(node.clone());
                     } else if !else_part.is_empty() {
                         else_part.push(node.clone());
@@ -2941,11 +2952,23 @@ impl InstrCompiler<'_, '_> {
                 consumed = 1;
             }
         }
+        let mut seen_result = false;
         for node in &items[consumed..] {
             let Sexp::List(part) = node else { break };
             match head(part) {
-                Some("param") => append_params(part, &self.module.type_names, &mut params, None)?,
+                Some("type") => return Err(WatError::malformed("unexpected token")),
+                Some("param") => {
+                    if seen_result
+                        || part[1..]
+                            .iter()
+                            .any(|node| matches!(node, Sexp::Atom(atom) if atom.starts_with('$')))
+                    {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    append_params(part, &self.module.type_names, &mut params, None)?;
+                }
                 Some("result") => {
+                    seen_result = true;
                     for value in &part[1..] {
                         results.push(parse_valtype_node(value, &self.module.type_names)?);
                     }

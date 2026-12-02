@@ -1657,9 +1657,6 @@ impl Compiler {
         if seed.imported && at != rest.len() {
             return Err(WatError::malformed("unexpected token"));
         }
-        if !seed.imported && init.is_empty() {
-            return Err(WatError::malformed("unexpected token"));
-        }
         let index =
             usize::try_from(seed.index).map_err(|_| WatError::invalid("too many globals"))?;
         let decl = GlobalDecl { mutable, vt, init };

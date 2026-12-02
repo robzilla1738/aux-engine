@@ -1368,7 +1368,7 @@ fn parse_table(
             mutable: false,
             ty: ValType::Ref(RefType { nullable, heap }),
         };
-        Some(parse_global_init(reader, module, ty)?)
+        Some(parse_global_init(reader, module, ty, false)?)
     } else {
         None
     };
@@ -2020,7 +2020,7 @@ fn parse_globals(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Err
     let count = reader.vec_len()?;
     for _ in 0..count {
         let ty = parse_globaltype(reader, &module.types)?;
-        let init = parse_global_init(reader, module, ty)?;
+        let init = parse_global_init(reader, module, ty, false)?;
         module.globals.push(Global {
             ty,
             imported: false,
@@ -2057,6 +2057,7 @@ fn parse_global_init(
     reader: &mut Reader<'_>,
     module: &mut Module,
     ty: GlobalType,
+    indexed_unknown_global: bool,
 ) -> Result<GlobalInit, Error> {
     let offset = reader.abs();
     let opcode = reader.u8()?;
@@ -2125,10 +2126,13 @@ fn parse_global_init(
         }
         (0x23, _) => {
             let index = reader.u32()?;
-            let global = module
-                .globals
-                .get(to_index(index)?)
-                .ok_or(Error::invalid_indexed("unknown global", index))?;
+            let global = module.globals.get(to_index(index)?).ok_or_else(|| {
+                if indexed_unknown_global {
+                    Error::invalid_indexed("unknown global", index)
+                } else {
+                    Error::invalid("unknown global")
+                }
+            })?;
             if global.ty.mutable {
                 return Err(Error::invalid("constant expression required"));
             }
@@ -2282,6 +2286,7 @@ fn parse_elem_offset(reader: &mut Reader<'_>, module: &mut Module) -> Result<Ele
             mutable: false,
             ty: ValType::I32,
         },
+        true,
     )? {
         GlobalInit::I32(value) => Ok(ElemOffset::I32(value)),
         GlobalInit::GlobalGet(index) => Ok(ElemOffset::Global(index)),

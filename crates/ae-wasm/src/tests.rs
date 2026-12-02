@@ -3692,9 +3692,8 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
     let itself = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0B])?]);
     assert!(matches!(
         Module::parse(&itself),
-        Err(Error::InvalidIndexed {
-            detail: "unknown global",
-            ..
+        Err(Error::Invalid {
+            detail: "unknown global"
         })
     ));
     let forward = module_bytes(&[section(
@@ -3705,9 +3704,8 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
     )?]);
     assert!(matches!(
         Module::parse(&forward),
-        Err(Error::InvalidIndexed {
-            detail: "unknown global",
-            ..
+        Err(Error::Invalid {
+            detail: "unknown global"
         })
     ));
     let bare_set = module_bytes(&[
@@ -3846,9 +3844,8 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
     let itself = module_bytes(&[section(6, &[1, 0x7f, 0x00, 0x23, 0x00, 0x0b])?]);
     assert!(matches!(
         Module::parse(&itself),
-        Err(Error::InvalidIndexed {
-            detail: "unknown global",
-            ..
+        Err(Error::Invalid {
+            detail: "unknown global"
         })
     ));
     let forward = module_bytes(&[section(
@@ -3859,9 +3856,8 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
     )?]);
     assert!(matches!(
         Module::parse(&forward),
-        Err(Error::InvalidIndexed {
-            detail: "unknown global",
-            ..
+        Err(Error::Invalid {
+            detail: "unknown global"
         })
     ));
     Ok(())

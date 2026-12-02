@@ -1,10 +1,11 @@
 //! Flex layout for `horizontal-tb`.
 //!
-//! Spec: CSS Flexbox Level 1 §9. `justify-content` other than start packing, and
-//! `align-content` other than stretch or start, are rejected. The automatic
-//! minimum size is the content minimum. Items are monolithic.
+//! Spec: CSS Flexbox Level 1 §4.2, §8.1, and §9. `align-content` other than
+//! stretch or start is rejected. The automatic minimum size is the content
+//! minimum. Items are monolithic.
 
 use ae_style::computed::ComputedStyle;
+use ae_text::BaseDirection;
 
 use crate::block::{self, BoxEnv, FlowState};
 use crate::error::LayoutError;
@@ -12,8 +13,8 @@ use crate::flow::{self, EPS, shift_fragment, unit_px};
 use crate::fragment::Fragment;
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
 use crate::used::{
-    self, BoxSizing, Display, Inherited, Role, Specified, SpecifiedPx, UsedStyle, resolve,
-    resolve_specified,
+    self, BoxSizing, Display, Inherited, Role, Specified, SpecifiedPx, UsedMargin, UsedStyle,
+    resolve, resolve_specified,
 };
 
 pub(crate) fn layout(
@@ -62,7 +63,10 @@ struct FlexCtx<'a> {
     direction: Direction,
     wrap: WrapMode,
     align: Align,
+    justify: Justify,
     align_content: ContentAlign,
+    main_axis: Axis,
+    cross_axis: Axis,
     main_gap: f64,
     cross_gap: f64,
     main_limit: Option<f64>,
@@ -72,6 +76,7 @@ struct FlexCtx<'a> {
 impl<'a> FlexCtx<'a> {
     fn new(element: &ElementNode<'_>, env: &'a BoxEnv<'a>) -> Result<Self, LayoutError> {
         let direction = flex_direction(element.style)?;
+        let wrap = flex_wrap(element.style)?;
         let style = env.style;
         let metrics = env.metrics;
         let main_basis = if direction.row {
@@ -84,12 +89,34 @@ impl<'a> FlexCtx<'a> {
         } else {
             Some(metrics.solved.content)
         };
+        let ltr = style.direction == BaseDirection::Ltr;
+        let main_positive = if direction.row {
+            if direction.reverse { !ltr } else { ltr }
+        } else {
+            !direction.reverse
+        };
+        let cross_positive = if direction.row {
+            !wrap.reverse
+        } else if wrap.reverse {
+            !ltr
+        } else {
+            ltr
+        };
         Ok(Self {
             inherited: env.ctx.inherited.child(style),
             direction,
-            wrap: flex_wrap(element.style)?,
+            wrap,
             align: item_align(element.style, "align-items")?,
+            justify: justify_content(element.style)?,
             align_content: content_align(element.style)?,
+            main_axis: Axis {
+                vertical: !direction.row,
+                positive: main_positive,
+            },
+            cross_axis: Axis {
+                vertical: direction.row,
+                positive: cross_positive,
+            },
             main_gap: used::gap_px(
                 element.style,
                 if direction.row {
@@ -139,25 +166,57 @@ enum Align {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Justify {
+    Start,
+    End,
+    Center,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ContentAlign {
     Stretch,
     Start,
+}
+
+/// Physical axis direction for a logical flex axis in `horizontal-tb`.
+///
+/// `positive` means the logical start-to-end direction is left-to-right or
+/// top-to-bottom. Otherwise it is right-to-left or bottom-to-top.
+///
+/// Spec: CSS Flexbox Level 1 Appendix A.
+#[derive(Clone, Copy)]
+struct Axis {
+    vertical: bool,
+    positive: bool,
+}
+
+impl Axis {
+    /// Converts a border edge's logical axis position into physical
+    /// coordinates relative to the physical minimum edge of `extent`.
+    fn physical(self, extent: f64, logical: f64, size: f64) -> f64 {
+        if self.positive {
+            logical
+        } else {
+            extent - logical - size
+        }
+    }
 }
 
 struct FlexItem<'a> {
     index: usize,
     order: i32,
     element: &'a ElementNode<'a>,
+    align: Align,
     grow: f64,
     shrink: f64,
     base: f64,
     min: f64,
     max: Option<f64>,
     hypothetical: f64,
-    margin_main_start: f64,
-    margin_main_end: f64,
-    margin_cross_start: f64,
-    margin_cross_end: f64,
+    margin_main_start: UsedMargin,
+    margin_main_end: UsedMargin,
+    margin_cross_start: UsedMargin,
+    margin_cross_end: UsedMargin,
     border_padding_main: f64,
     border_padding_cross: f64,
     cross_content: Option<f64>,
@@ -208,7 +267,11 @@ fn flex_wrap(style: &ComputedStyle) -> Result<WrapMode, LayoutError> {
 }
 
 fn item_align(style: &ComputedStyle, name: &str) -> Result<Align, LayoutError> {
-    Ok(match used::keyword_of(style, name, "normal")?.as_str() {
+    align_keyword(name, &used::keyword_of(style, name, "normal")?)
+}
+
+fn align_keyword(name: &str, keyword: &str) -> Result<Align, LayoutError> {
+    Ok(match keyword {
         "normal" | "stretch" => Align::Stretch,
         "flex-start" | "start" | "self-start" => Align::Start,
         "flex-end" | "end" | "self-end" => Align::End,
@@ -217,11 +280,33 @@ fn item_align(style: &ComputedStyle, name: &str) -> Result<Align, LayoutError> {
     })
 }
 
-fn content_align(style: &ComputedStyle) -> Result<ContentAlign, LayoutError> {
-    let justify = used::keyword_of(style, "justify-content", "normal")?;
-    if !matches!(justify.as_str(), "normal" | "flex-start" | "start" | "left") {
-        return Err(LayoutError::unsupported("justify-content", &justify));
+/// Resolves one item's cross-axis self-alignment.
+///
+/// Spec: CSS Flexbox Level 1 §8.3. `align-self: auto` uses the container's
+/// `align-items` value.
+fn self_align(style: &ComputedStyle, container: Align) -> Result<Align, LayoutError> {
+    if style.get("align-self").is_none() {
+        return Ok(container);
     }
+    let keyword = used::keyword_of(style, "align-self", "auto")?;
+    if keyword == "auto" {
+        return Ok(container);
+    }
+    align_keyword("align-self", &keyword)
+}
+
+fn justify_content(style: &ComputedStyle) -> Result<Justify, LayoutError> {
+    Ok(
+        match used::keyword_of(style, "justify-content", "normal")?.as_str() {
+            "normal" | "flex-start" | "start" | "left" => Justify::Start,
+            "flex-end" | "end" => Justify::End,
+            "center" => Justify::Center,
+            other => return Err(LayoutError::unsupported("justify-content", other)),
+        },
+    )
+}
+
+fn content_align(style: &ComputedStyle) -> Result<ContentAlign, LayoutError> {
     Ok(
         match used::keyword_of(style, "align-content", "normal")?.as_str() {
             "normal" | "stretch" => ContentAlign::Stretch,
@@ -258,7 +343,6 @@ fn flex_item<'a>(
     used: &UsedStyle,
     ctx: &FlexCtx<'_>,
 ) -> Result<FlexItem<'a>, LayoutError> {
-    reject_auto_margin(used)?;
     let row = ctx.direction.row;
     let basis = match element.style.get("flex-basis") {
         None => Specified::Auto,
@@ -290,8 +374,8 @@ fn flex_item<'a>(
     };
     let main_extra = axis_padding_border(used, ctx, row);
     let cross_extra = axis_padding_border(used, ctx, !row);
-    let (margin_main_start, margin_main_end) = axis_margins(used, ctx, row);
-    let (margin_cross_start, margin_cross_end) = axis_margins(used, ctx, !row);
+    let (margin_main_start, margin_main_end) = axis_margins(used, ctx, ctx.main_axis);
+    let (margin_cross_start, margin_cross_end) = axis_margins(used, ctx, ctx.cross_axis);
     let base = match definite_content(&main_spec, used, main_extra, main_basis) {
         Some(value) => value,
         None if row => block::content_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)?.1,
@@ -316,6 +400,7 @@ fn flex_item<'a>(
         index,
         order: used::integer_of(element.style, "order", 0)?,
         element,
+        align: self_align(element.style, ctx.align)?,
         grow: used::number_of(element.style, "flex-grow", 0.0)?,
         shrink: used::number_of(element.style, "flex-shrink", 1.0)?,
         base,
@@ -340,10 +425,11 @@ fn measure_block_main(
     cross_spec: &Specified,
 ) -> Result<f64, LayoutError> {
     let cross_basis = Some(ctx.env.metrics.solved.content);
-    let (cross_start, cross_end) = axis_margins(used, ctx, true);
+    let (cross_start, cross_end) = axis_margins(used, ctx, ctx.cross_axis);
+    let fixed_cross_margins = cross_start.fixed + cross_end.fixed;
     let forced_cross = definite_content(cross_spec, used, cross_extra, cross_basis).or_else(|| {
         ctx.cross_limit
-            .map(|limit| (limit - cross_extra - cross_start - cross_end).max(0.0))
+            .map(|limit| (limit - cross_extra - fixed_cross_margins).max(0.0))
     });
     let laid = block::layout_in_context(
         element,
@@ -358,21 +444,21 @@ fn measure_block_main(
 }
 
 fn vertical_padding(used: &UsedStyle, ctx: &FlexCtx<'_>) -> f64 {
-    pad(used, false, ctx.env.metrics.content_height.unwrap_or(0.0))
+    pad(used, false, ctx.env.metrics.solved.content)
 }
 
+/// Returns border plus padding on one physical axis.
+///
+/// Spec: CSS Flexbox Level 1 §4.2. In horizontal writing modes, even vertical
+/// percentage padding on a flex item resolves against the containing block's
+/// inline size.
 fn axis_padding_border(used: &UsedStyle, ctx: &FlexCtx<'_>, inline: bool) -> f64 {
     let border = if inline {
         used.border.horizontal()
     } else {
         used.border.vertical()
     };
-    let basis = if inline {
-        ctx.env.metrics.solved.content
-    } else {
-        ctx.env.metrics.content_height.unwrap_or(0.0)
-    };
-    border + pad(used, inline, basis)
+    border + pad(used, inline, ctx.env.metrics.solved.content)
 }
 
 fn pad(used: &UsedStyle, inline: bool, basis: f64) -> f64 {
@@ -387,21 +473,26 @@ fn pad(used: &UsedStyle, inline: bool, basis: f64) -> f64 {
     }
 }
 
-fn axis_margins(used: &UsedStyle, ctx: &FlexCtx<'_>, inline: bool) -> (f64, f64) {
-    let basis = if inline {
-        ctx.env.metrics.solved.content
-    } else {
-        ctx.env.metrics.content_height.unwrap_or(0.0)
-    };
-    let (start, end) = if inline {
-        (&used.margin.left, &used.margin.right)
-    } else {
-        (&used.margin.top, &used.margin.bottom)
-    };
-    (
-        used::margin_px(start, used.font_size, used.root_font_size, basis).unwrap_or(0.0),
-        used::margin_px(end, used.font_size, used.root_font_size, basis).unwrap_or(0.0),
-    )
+/// Maps physical margin longhands onto a logical flex axis.
+///
+/// Spec: CSS Flexbox Level 1 §4.2 and Appendix A. Percentages use the
+/// containing block's inline size in horizontal writing modes. `auto` stays
+/// marked as `auto`; it is treated as zero only while flex bases, flexible
+/// lengths, and line sizes are calculated (CSS Flexbox Level 1 §8.1).
+fn axis_margins(used: &UsedStyle, ctx: &FlexCtx<'_>, axis: Axis) -> (UsedMargin, UsedMargin) {
+    let basis = ctx.env.metrics.solved.content;
+    let font = used.font_size;
+    let root = used.root_font_size;
+    let top = used::margin_edge(&used.margin.top, font, root, basis);
+    let right = used::margin_edge(&used.margin.right, font, root, basis);
+    let bottom = used::margin_edge(&used.margin.bottom, font, root, basis);
+    let left = used::margin_edge(&used.margin.left, font, root, basis);
+    match (axis.vertical, axis.positive) {
+        (true, true) => (top, bottom),
+        (true, false) => (bottom, top),
+        (false, true) => (left, right),
+        (false, false) => (right, left),
+    }
 }
 
 fn definite_content(
@@ -419,22 +510,6 @@ fn definite_content(
     }
 }
 
-fn reject_auto_margin(used: &UsedStyle) -> Result<(), LayoutError> {
-    let auto = [
-        &used.margin.top,
-        &used.margin.right,
-        &used.margin.bottom,
-        &used.margin.left,
-    ]
-    .into_iter()
-    .any(|margin| matches!(margin, Specified::Auto));
-    if auto {
-        Err(LayoutError::unsupported("margin", "auto"))
-    } else {
-        Ok(())
-    }
-}
-
 fn clamp_size(value: f64, min: f64, max: Option<f64>) -> f64 {
     match max {
         Some(max) => value.clamp(min, max.max(min)),
@@ -443,7 +518,10 @@ fn clamp_size(value: f64, min: f64, max: Option<f64>) -> f64 {
 }
 
 fn outer_main(item: &FlexItem<'_>) -> f64 {
-    item.hypothetical + item.border_padding_main + item.margin_main_start + item.margin_main_end
+    item.hypothetical
+        + item.border_padding_main
+        + item.margin_main_start.fixed
+        + item.margin_main_end.fixed
 }
 
 fn pack(items: &[FlexItem<'_>], main_limit: Option<f64>, wrap: bool, gap: f64) -> Vec<Vec<usize>> {
@@ -491,7 +569,7 @@ fn flex_line(
         .iter()
         .map(|index| {
             let item = &items[*index];
-            item.border_padding_main + item.margin_main_start + item.margin_main_end
+            item.border_padding_main + item.margin_main_start.fixed + item.margin_main_end.fixed
         })
         .sum();
     let gaps = gap * unit_px(indexes.len().saturating_sub(1));
@@ -641,7 +719,7 @@ fn item_outer_cross(
     main_content: f64,
     ctx: &FlexCtx<'_>,
 ) -> Result<f64, LayoutError> {
-    let margin = item.margin_cross_start + item.margin_cross_end;
+    let margin = item.margin_cross_start.fixed + item.margin_cross_end.fixed;
     if let Some(content) = item.cross_content {
         return Ok(content + item.border_padding_cross + margin);
     }
@@ -649,8 +727,17 @@ fn item_outer_cross(
         let laid = layout_item(item, ctx, Some(main_content), None)?;
         return Ok(laid.fragment.rect.height + margin);
     }
-    let (_, max) = block::content_intrinsic(item.element, ctx.env.ctx.fonts, &ctx.inherited)?;
-    Ok(max + item.border_padding_cross + margin)
+    let (min, max) = block::content_intrinsic(item.element, ctx.env.ctx.fonts, &ctx.inherited)?;
+    // Spec: CSS Flexbox Level 1 §9.4. The hypothetical cross size is
+    // fit-content for an automatic cross size in a column container.
+    let content = match ctx.cross_limit {
+        Some(limit) => {
+            let available = (limit - item.border_padding_cross - margin).max(0.0);
+            min.max(available).min(max.max(min))
+        }
+        None => max,
+    };
+    Ok(content + item.border_padding_cross + margin)
 }
 
 fn stretch_lines(sizes: &mut [f64], limit: f64, gap: f64) {
@@ -700,8 +787,8 @@ fn main_span(items: &[FlexItem<'_>], lines: &[Vec<usize>], flexed: &[Vec<f64>], 
             let item = &items[*index];
             total += sizes[offset]
                 + item.border_padding_main
-                + item.margin_main_start
-                + item.margin_main_end;
+                + item.margin_main_start.fixed
+                + item.margin_main_end.fixed;
         }
         max_line = max_line.max(total);
     }
@@ -728,31 +815,15 @@ fn place_lines(
 ) -> Result<(), LayoutError> {
     let content_cross = cross_span(packed.line_cross, ctx.cross_gap);
     let cross_box = ctx.cross_limit.unwrap_or(content_cross);
-    let mut cursor = if ctx.wrap.reverse {
-        cross_box - content_cross
-    } else {
-        0.0
-    };
     let origin_x = ctx.env.style.border.left + ctx.env.metrics.padding.left;
+    let mut cursor = 0.0;
     for slot in 0..packed.lines.len() {
-        if ctx.wrap.reverse {
-            cursor += packed.line_cross[slot];
-        }
-        let cross_at = if ctx.wrap.reverse {
-            cursor - packed.line_cross[slot]
-        } else {
-            cursor
-        };
-        place_line(ctx, packed, slot, origin_x, origin_y + cross_at, out)?;
-        if ctx.wrap.reverse {
-            if slot + 1 != packed.lines.len() {
-                cursor -= ctx.cross_gap;
-            }
-        } else {
-            cursor += packed.line_cross[slot];
-            if slot + 1 != packed.lines.len() {
-                cursor += ctx.cross_gap;
-            }
+        let line_cross = packed.line_cross[slot];
+        let line_at = ctx.cross_axis.physical(cross_box, cursor, line_cross);
+        place_line(ctx, packed, slot, origin_x, origin_y, line_at, out)?;
+        cursor += line_cross;
+        if slot + 1 != packed.lines.len() {
+            cursor += ctx.cross_gap;
         }
     }
     Ok(())
@@ -764,6 +835,7 @@ fn place_line(
     slot: usize,
     origin_x: f64,
     origin_y: f64,
+    line_at: f64,
     out: &mut FlexOut<'_>,
 ) -> Result<(), LayoutError> {
     let indexes = &packed.lines[slot];
@@ -777,41 +849,70 @@ fn place_line(
             ctx.main_gap,
         )
     });
-    let mut main_cursor = if ctx.direction.reverse {
-        main_extent
+    let gaps = ctx.main_gap * unit_px(indexes.len().saturating_sub(1));
+    let inflexible_main: f64 = indexes
+        .iter()
+        .enumerate()
+        .map(|(offset, index)| {
+            let item = &packed.items[*index];
+            contents[offset]
+                + item.border_padding_main
+                + item.margin_main_start.fixed
+                + item.margin_main_end.fixed
+        })
+        .sum();
+    let free = main_extent - gaps - inflexible_main;
+    let auto_count = indexes
+        .iter()
+        .map(|index| &packed.items[*index])
+        .filter(|item| item.margin_main_start.auto || item.margin_main_end.auto)
+        .map(|item| {
+            usize::from(item.margin_main_start.auto) + usize::from(item.margin_main_end.auto)
+        })
+        .sum::<usize>();
+    let auto_share = if free > EPS && auto_count != 0 {
+        free / unit_px(auto_count)
     } else {
         0.0
+    };
+    // Spec: CSS Flexbox Level 1 §9.5. Positive remaining free space is
+    // distributed equally to main-axis auto margins before justify-content.
+    // Only space left after that distribution participates in packing.
+    let packing_free = if auto_share > 0.0 { 0.0 } else { free };
+    let mut main_cursor = match ctx.justify {
+        Justify::Start => 0.0,
+        Justify::End => packing_free,
+        Justify::Center => packing_free / 2.0,
     };
     for (offset, index) in indexes.iter().enumerate() {
         let item = &packed.items[*index];
         let content_main = contents[offset];
-        let outer =
-            content_main + item.border_padding_main + item.margin_main_start + item.margin_main_end;
-        if ctx.direction.reverse {
-            main_cursor -= outer;
-        }
-        let margin_cross = item.margin_cross_start + item.margin_cross_end;
-        let margin_box = margin_box_cross(item, content_main, line_cross, ctx)?;
-        let cross_offset = match ctx.align {
-            Align::Start | Align::Stretch => 0.0,
-            Align::End => line_cross - margin_box,
-            Align::Center => (line_cross - margin_box) / 2.0,
-        };
-        let border_main = main_cursor + item.margin_main_start;
-        let border_cross = cross_offset + item.margin_cross_start;
-        let cross_content =
-            ((margin_box - margin_cross).max(0.0) - item.border_padding_cross).max(0.0);
+        let margin_main_start = item.margin_main_start.with_auto_share(auto_share);
+        let margin_main_end = item.margin_main_end.with_auto_share(auto_share);
+        let border_main = content_main + item.border_padding_main;
+        let outer = border_main + margin_main_start + margin_main_end;
+        let (logical_border_cross, border_cross) =
+            cross_geometry(item, content_main, line_cross, ctx)?;
+        let logical_border_main = main_cursor + margin_main_start;
+        let main_at = ctx
+            .main_axis
+            .physical(main_extent, logical_border_main, border_main);
+        let cross_in_line = ctx
+            .cross_axis
+            .physical(line_cross, logical_border_cross, border_cross);
+        let cross_at = line_at + cross_in_line;
+        let cross_content = (border_cross - item.border_padding_cross).max(0.0);
         let (x, y, forced_width, forced_height) = if ctx.direction.row {
             (
-                origin_x + border_main,
-                origin_y + border_cross,
+                origin_x + main_at,
+                origin_y + cross_at,
                 Some(content_main),
                 Some(cross_content),
             )
         } else {
             (
-                origin_x + border_cross,
-                origin_y + border_main,
+                origin_x + cross_at,
+                origin_y + main_at,
                 Some(cross_content),
                 Some(content_main),
             )
@@ -823,13 +924,68 @@ fn place_line(
         }
         out.containers.append(&mut laid.containers);
         out.fragments.push(laid.fragment);
-        if ctx.direction.reverse {
-            main_cursor -= ctx.main_gap;
-        } else {
-            main_cursor += outer + ctx.main_gap;
-        }
+        main_cursor += outer + ctx.main_gap;
     }
     Ok(())
+}
+
+/// Returns the logical cross position and border-box cross size of one item.
+fn cross_geometry(
+    item: &FlexItem<'_>,
+    main_content: f64,
+    line_cross: f64,
+    ctx: &FlexCtx<'_>,
+) -> Result<(f64, f64), LayoutError> {
+    let margin_box = margin_box_cross(item, main_content, line_cross, ctx)?;
+    let fixed_cross = item.margin_cross_start.fixed + item.margin_cross_end.fixed;
+    let border_cross = (margin_box - fixed_cross).max(0.0);
+    let (margin_cross_start, margin_cross_end) =
+        resolve_cross_margins(item, border_cross, line_cross);
+    if has_cross_auto(item) {
+        return Ok((margin_cross_start, border_cross));
+    }
+    let margin_box_cross = border_cross + margin_cross_start + margin_cross_end;
+    let cross_free = line_cross - margin_box_cross;
+    let cross_offset = match item.align {
+        Align::Start | Align::Stretch => 0.0,
+        Align::End => cross_free,
+        Align::Center => cross_free / 2.0,
+    };
+    Ok((cross_offset + margin_cross_start, border_cross))
+}
+
+fn has_cross_auto(item: &FlexItem<'_>) -> bool {
+    item.margin_cross_start.auto || item.margin_cross_end.auto
+}
+
+/// Resolves cross-axis auto margins for one item.
+///
+/// Spec: CSS Flexbox Level 1 §9.6. Positive slack in the line is distributed
+/// equally to the auto margins. Otherwise the cross-start auto margin is zero;
+/// when the cross-end margin is auto, it is adjusted so the outer cross size
+/// equals the line, which makes an overflowing item spill toward cross-end.
+fn resolve_cross_margins(item: &FlexItem<'_>, border_cross: f64, line_cross: f64) -> (f64, f64) {
+    if !has_cross_auto(item) {
+        return (item.margin_cross_start.fixed, item.margin_cross_end.fixed);
+    }
+    let fixed = item.margin_cross_start.fixed + item.margin_cross_end.fixed;
+    let free = line_cross - border_cross - fixed;
+    if free > EPS {
+        let count =
+            usize::from(item.margin_cross_start.auto) + usize::from(item.margin_cross_end.auto);
+        let share = free / unit_px(count);
+        return (
+            item.margin_cross_start.with_auto_share(share),
+            item.margin_cross_end.with_auto_share(share),
+        );
+    }
+    let start = item.margin_cross_start.fixed;
+    let end = if item.margin_cross_end.auto {
+        line_cross - border_cross - start
+    } else {
+        item.margin_cross_end.fixed
+    };
+    (start, end)
 }
 
 fn margin_box_cross(
@@ -838,11 +994,13 @@ fn margin_box_cross(
     line_cross: f64,
     ctx: &FlexCtx<'_>,
 ) -> Result<f64, LayoutError> {
-    let margin = item.margin_cross_start + item.margin_cross_end;
+    let margin = item.margin_cross_start.fixed + item.margin_cross_end.fixed;
     if let Some(content) = item.cross_content {
         return Ok(content + item.border_padding_cross + margin);
     }
-    if ctx.align == Align::Stretch {
+    // Spec: CSS Flexbox Level 1 §9.4. Stretch applies to an auto cross size
+    // only when neither cross-axis margin is auto.
+    if item.align == Align::Stretch && !has_cross_auto(item) {
         return Ok(line_cross);
     }
     item_outer_cross(item, main_content, ctx)

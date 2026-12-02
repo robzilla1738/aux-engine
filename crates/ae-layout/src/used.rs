@@ -162,6 +162,23 @@ impl Edges<f64> {
     }
 }
 
+/// A margin edge with `auto` kept distinct from a definite zero.
+///
+/// Formatting contexts resolve the `auto` part themselves: block, flex, and
+/// grid assign different meanings to it. `fixed` is the used definite length,
+/// or zero when the edge is `auto`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UsedMargin {
+    pub fixed: f64,
+    pub auto: bool,
+}
+
+impl UsedMargin {
+    pub(crate) fn with_auto_share(self, share: f64) -> f64 {
+        self.fixed + if self.auto { share } else { 0.0 }
+    }
+}
+
 /// CSS `position` values this formatter lays out.
 ///
 /// Spec: CSS 2.2 §9.3.1, §9.6, §9.7. `sticky` is rejected.
@@ -474,6 +491,18 @@ pub(crate) fn margin_px(spec: &Specified, font_size: f64, root: f64, basis: f64)
     match resolve_specified(spec, font_size, root, Some(basis)) {
         SpecifiedPx::Px(value) => Some(value),
         SpecifiedPx::Auto | SpecifiedPx::None => None,
+    }
+}
+
+pub(crate) fn margin_edge(spec: &Specified, font_size: f64, root: f64, basis: f64) -> UsedMargin {
+    let auto = matches!(spec, Specified::Auto);
+    UsedMargin {
+        fixed: if auto {
+            0.0
+        } else {
+            margin_px(spec, font_size, root, basis).unwrap_or(0.0)
+        },
+        auto,
     }
 }
 

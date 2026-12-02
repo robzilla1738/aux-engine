@@ -1,15 +1,15 @@
 //! Grid layout for explicit tracks in `horizontal-tb`.
 //!
-//! Spec: CSS Grid 1 §8–§9. Subgrid, `minmax`, `repeat`, named lines, and content
-//! tracks are rejected. Items are monolithic. Sparse auto-placement skips occupied
-//! cells; explicit areas may overlap.
+//! Spec: CSS Grid 1 §6.2, §6.4, §8–§9, and §10.2. Subgrid, `minmax`, `repeat`,
+//! named lines, and content tracks are rejected. Items are monolithic. Sparse
+//! auto-placement skips occupied cells; explicit areas may overlap.
 
 use crate::block::{self, BoxEnv, FlowState};
 use crate::error::LayoutError;
 use crate::flow::{self, content_width_spec, shift_fragment, unit_px};
 use crate::fragment::Fragment;
 use crate::tree::{ElementNode, LaidQueryContainer, Node};
-use crate::used::{self, Role, UsedStyle, resolve, resolve_specified};
+use crate::used::{self, Role, UsedMargin, UsedStyle, resolve, resolve_specified};
 use ae_css::{ComponentValue, LengthPercentage, LengthUnit, Token};
 use ae_style::computed::{ComputedStyle, PropertyValue};
 
@@ -56,8 +56,13 @@ struct GridCtx<'a> {
     rows: Vec<Track>,
     col_gap: f64,
     row_gap: f64,
-    items: StretchAxes,
+    items: ItemAxes,
     tracks: StretchAxes,
+}
+
+struct ItemAxes {
+    inline: ItemAlign,
+    block: ItemAlign,
 }
 
 struct StretchAxes {
@@ -90,9 +95,9 @@ impl<'a> GridCtx<'a> {
             )?,
             col_gap: used::gap_px(element.style, "column-gap", font, root, Some(content_width))?,
             row_gap: used::gap_px(element.style, "row-gap", font, root, content_height)?,
-            items: StretchAxes {
-                inline: axis_stretch(element.style, "justify-items")?,
-                block: axis_stretch(element.style, "align-items")?,
+            items: ItemAxes {
+                inline: axis_alignment(element.style, "justify-items")?,
+                block: axis_alignment(element.style, "align-items")?,
             },
             tracks: StretchAxes {
                 inline: content_stretch(element.style, "justify-content")?,
@@ -109,6 +114,22 @@ impl<'a> GridCtx<'a> {
 enum Track {
     Px(f64),
     Fr(f64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemAlign {
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Clone, Copy)]
+struct GridMargins {
+    top: UsedMargin,
+    right: UsedMargin,
+    bottom: UsedMargin,
+    left: UsedMargin,
 }
 
 struct Placed<'a> {
@@ -294,7 +315,6 @@ fn collect<'a>(
         if used.float_side.is_some() {
             return Err(LayoutError::unsupported("float", "grid-item"));
         }
-        reject_auto_margin(&used)?;
         let (col_start, col_end) = axis_lines(
             child.style,
             "grid-column",
@@ -429,10 +449,13 @@ fn measure(
     for item in items {
         let area = span_size(columns, item.col, item.col_end, ctx.col_gap);
         let used = resolve(item.element.style, &ctx.inherited)?;
-        let stretch = self_stretch(item.element.style, "justify-self", ctx.items.inline)?;
-        let width = force_width(item.element, &used, area, stretch, ctx)?;
-        let laid = layout_item(item, ctx, width, None)?;
-        let outer = laid.fragment.rect.height + margin_sum(&used, true, ctx.content_width);
+        let margins = item_margins(&used, area);
+        let align = self_alignment(item.element.style, "justify-self", ctx.items.inline)?;
+        let width = force_width(item.element, &used, area, align, ctx, &margins)?;
+        let laid = layout_item(item, ctx, width, None, area)?;
+        // Spec: CSS Grid 1 §10.2. Auto margins are zero while track sizes
+        // are calculated; definite margins still contribute.
+        let outer = laid.fragment.rect.height + margins.top.fixed + margins.bottom.fixed;
         add_content(&mut bases, ctx.rows.len(), item.row, item.row_end, outer);
     }
     Ok(bases)
@@ -463,18 +486,31 @@ fn put_items(
     for item in items {
         let used = resolve(item.element.style, &ctx.inherited)?;
         let area_w = span_size(tracks.columns, item.col, item.col_end, ctx.col_gap);
+        let margins = item_margins(&used, area_w);
         let area_h = span_size(tracks.rows, item.row, item.row_end, ctx.row_gap);
-        let stretch_w = self_stretch(item.element.style, "justify-self", ctx.items.inline)?;
-        let stretch_h = self_stretch(item.element.style, "align-self", ctx.items.block)?;
-        let width = force_width(item.element, &used, area_w, stretch_w, ctx)?;
-        let height = force_height(&used, area_h, stretch_h, ctx);
-        let mut laid = layout_item(item, ctx, width, height)?;
-        let x = origin_x
-            + track_offset(tracks.columns, item.col, ctx.col_gap)
-            + margin_start(&used, false, ctx.content_width);
-        let y = origin_y
-            + track_offset(tracks.rows, item.row, ctx.row_gap)
-            + margin_start(&used, true, ctx.content_width);
+        let align_w = self_alignment(item.element.style, "justify-self", ctx.items.inline)?;
+        let align_h = self_alignment(item.element.style, "align-self", ctx.items.block)?;
+        let width = force_width(item.element, &used, area_w, align_w, ctx, &margins)?;
+        let height = force_height(&used, area_h, align_h, &margins, area_w);
+        let mut laid = layout_item(item, ctx, width, height, area_w)?;
+        let area_x = origin_x + track_offset(tracks.columns, item.col, ctx.col_gap);
+        let area_y = origin_y + track_offset(tracks.rows, item.row, ctx.row_gap);
+        let x = area_x
+            + axis_border_offset(
+                area_w,
+                laid.fragment.rect.width,
+                margins.left,
+                margins.right,
+                align_w,
+            );
+        let y = area_y
+            + axis_border_offset(
+                area_h,
+                laid.fragment.rect.height,
+                margins.top,
+                margins.bottom,
+                align_h,
+            );
         shift_fragment(&mut laid.fragment, x, y);
         for container in &mut laid.containers {
             container.path.insert(0, item.index);
@@ -485,58 +521,94 @@ fn put_items(
     Ok(())
 }
 
+/// Lays out an item with the grid area as its percentage inline-size basis.
+///
+/// Spec: CSS Grid 1 §6.2 and §6.4. The grid area is the item's containing
+/// block, so its margin and padding percentages use the area's inline size.
 fn layout_item(
     item: &Placed<'_>,
     ctx: &GridCtx<'_>,
     width: Option<f64>,
     height: Option<f64>,
+    area_width: f64,
 ) -> Result<crate::block::LaidBox, LayoutError> {
-    block::layout_in_context(
+    block::layout_in_context_with_inline_basis(
         item.element,
         ctx.env,
         &ctx.inherited,
         Role::GridItem,
         width,
         height,
+        area_width,
     )
 }
 
+/// Resolves the automatic inline size of a grid item.
+///
+/// Spec: CSS Grid 1 §6.2 and CSS Box Alignment 3 §6.1. `stretch` fills the
+/// grid area only when neither inline margin is `auto`; otherwise an automatic
+/// size uses fit-content sizing. Definite sizes are unchanged.
 fn force_width(
     element: &ElementNode<'_>,
     used: &UsedStyle,
     area: f64,
-    stretch: bool,
+    align: ItemAlign,
     ctx: &GridCtx<'_>,
+    margins: &GridMargins,
 ) -> Result<Option<f64>, LayoutError> {
     if let Some(content) = block::definite_content_width(used, Some(area)) {
         return Ok(Some(content.max(0.0)));
     }
-    if stretch {
-        return Ok(Some(fill_content(area, used, ctx.content_width, false)));
+    if align == ItemAlign::Stretch && !margins.left.auto && !margins.right.auto {
+        return Ok(Some(fill_content(area, used, area, false, margins)));
     }
-    let (_, max) = block::content_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)?;
-    Ok(Some(max.max(0.0)))
+    let (min, max) = block::content_intrinsic(element, ctx.env.ctx.fonts, &ctx.inherited)?;
+    let available =
+        (area - margins.left.fixed - margins.right.fixed - edge_sum(used, false, area)).max(0.0);
+    let fit = min.max(available).min(max.max(min));
+    Ok(Some(fit.max(0.0)))
 }
 
-fn force_height(used: &UsedStyle, area: f64, stretch: bool, ctx: &GridCtx<'_>) -> Option<f64> {
+/// Resolves the automatic block size of a grid item.
+///
+/// Spec: CSS Grid 1 §6.2 and CSS Box Alignment 3 §6.2. As in the inline axis,
+/// an auto margin disables stretch sizing in this axis.
+fn force_height(
+    used: &UsedStyle,
+    area: f64,
+    align: ItemAlign,
+    margins: &GridMargins,
+    inline_basis: f64,
+) -> Option<f64> {
     let spec = resolve_specified(
         &used.height,
         used.font_size,
         used.root_font_size,
         Some(area),
     );
-    let extra = edge_sum(used, true, ctx.content_width);
+    let extra = edge_sum(used, true, inline_basis);
     if let Some(content) = content_width_spec(spec, used.box_sizing, extra) {
         return Some(content.max(0.0));
     }
-    if stretch {
-        return Some(fill_content(area, used, ctx.content_width, true));
+    if align == ItemAlign::Stretch && !margins.top.auto && !margins.bottom.auto {
+        return Some(fill_content(area, used, inline_basis, true, margins));
     }
     None
 }
 
-fn fill_content(area: f64, used: &UsedStyle, basis: f64, vertical: bool) -> f64 {
-    (area - margin_sum(used, vertical, basis) - edge_sum(used, vertical, basis)).max(0.0)
+fn fill_content(
+    area: f64,
+    used: &UsedStyle,
+    basis: f64,
+    vertical: bool,
+    margins: &GridMargins,
+) -> f64 {
+    let margin = if vertical {
+        margins.top.fixed + margins.bottom.fixed
+    } else {
+        margins.left.fixed + margins.right.fixed
+    };
+    (area - margin - edge_sum(used, vertical, basis)).max(0.0)
 }
 
 fn span_size(tracks: &[f64], start: usize, end: usize, gap: f64) -> f64 {
@@ -551,26 +623,45 @@ fn track_offset(tracks: &[f64], index: usize, gap: f64) -> f64 {
     tracks.iter().take(index).sum::<f64>() + gap * unit_px(index)
 }
 
-fn margin_sum(used: &UsedStyle, vertical: bool, basis: f64) -> f64 {
-    margin_start(used, vertical, basis) + margin_end(used, vertical, basis)
+/// Resolves item margins against the grid area's inline size.
+///
+/// Spec: CSS Grid 1 §6.4. In horizontal writing modes all percentage margins,
+/// including top and bottom margins, use the containing block's inline size.
+fn item_margins(used: &UsedStyle, basis: f64) -> GridMargins {
+    let font = used.font_size;
+    let root = used.root_font_size;
+    GridMargins {
+        top: used::margin_edge(&used.margin.top, font, root, basis),
+        right: used::margin_edge(&used.margin.right, font, root, basis),
+        bottom: used::margin_edge(&used.margin.bottom, font, root, basis),
+        left: used::margin_edge(&used.margin.left, font, root, basis),
+    }
 }
 
-fn margin_start(used: &UsedStyle, vertical: bool, basis: f64) -> f64 {
-    let spec = if vertical {
-        &used.margin.top
-    } else {
-        &used.margin.left
+/// Returns a border-box offset inside a grid area on one axis.
+///
+/// Spec: CSS Grid 1 §10.2. Positive free space is distributed equally to auto
+/// margins before self-alignment, so any distributed margin disables the
+/// alignment property in that axis. If the free space is zero or negative,
+/// auto margins are zero and the item overflows according to its alignment.
+fn axis_border_offset(
+    area: f64,
+    border_box: f64,
+    start: UsedMargin,
+    end: UsedMargin,
+    align: ItemAlign,
+) -> f64 {
+    let free = area - border_box - start.fixed - end.fixed;
+    let auto_count = usize::from(start.auto) + usize::from(end.auto);
+    if free > flow::EPS && auto_count != 0 {
+        return start.with_auto_share(free / unit_px(auto_count));
+    }
+    let alignment_offset = match align {
+        ItemAlign::Stretch | ItemAlign::Start => 0.0,
+        ItemAlign::Center => free / 2.0,
+        ItemAlign::End => free,
     };
-    used::margin_px(spec, used.font_size, used.root_font_size, basis).unwrap_or(0.0)
-}
-
-fn margin_end(used: &UsedStyle, vertical: bool, basis: f64) -> f64 {
-    let spec = if vertical {
-        &used.margin.bottom
-    } else {
-        &used.margin.right
-    };
-    used::margin_px(spec, used.font_size, used.root_font_size, basis).unwrap_or(0.0)
+    start.fixed + alignment_offset
 }
 
 fn edge_sum(used: &UsedStyle, vertical: bool, basis: f64) -> f64 {
@@ -589,26 +680,16 @@ fn edge_sum(used: &UsedStyle, vertical: bool, basis: f64) -> f64 {
         + used::padding_px(end, used.font_size, used.root_font_size, basis)
 }
 
-fn reject_auto_margin(used: &UsedStyle) -> Result<(), LayoutError> {
-    let auto = [
-        &used.margin.top,
-        &used.margin.right,
-        &used.margin.bottom,
-        &used.margin.left,
-    ]
-    .into_iter()
-    .any(|margin| matches!(margin, crate::used::Specified::Auto));
-    if auto {
-        Err(LayoutError::unsupported("margin", "auto"))
-    } else {
-        Ok(())
-    }
+fn axis_alignment(style: &ComputedStyle, name: &str) -> Result<ItemAlign, LayoutError> {
+    item_align_keyword(name, &used::keyword_of(style, name, "normal")?)
 }
 
-fn axis_stretch(style: &ComputedStyle, name: &str) -> Result<bool, LayoutError> {
-    match used::keyword_of(style, name, "normal")?.as_str() {
-        "normal" | "stretch" => Ok(true),
-        "start" | "flex-start" | "self-start" | "left" => Ok(false),
+fn item_align_keyword(name: &str, keyword: &str) -> Result<ItemAlign, LayoutError> {
+    match keyword {
+        "normal" | "stretch" => Ok(ItemAlign::Stretch),
+        "start" | "flex-start" | "self-start" | "left" => Ok(ItemAlign::Start),
+        "center" => Ok(ItemAlign::Center),
+        "end" | "flex-end" | "self-end" | "right" => Ok(ItemAlign::End),
         other => Err(LayoutError::unsupported(name, other)),
     }
 }
@@ -621,7 +702,15 @@ fn content_stretch(style: &ComputedStyle, name: &str) -> Result<bool, LayoutErro
     }
 }
 
-fn self_stretch(style: &ComputedStyle, name: &str, container: bool) -> Result<bool, LayoutError> {
+/// Resolves `justify-self` or `align-self` against the container default.
+///
+/// Spec: CSS Box Alignment 3 §6.1.5 and §6.2.5. `auto` uses the corresponding
+/// `justify-items` or `align-items` value.
+fn self_alignment(
+    style: &ComputedStyle,
+    name: &str,
+    container: ItemAlign,
+) -> Result<ItemAlign, LayoutError> {
     let keyword = match style.get(name) {
         None => "auto",
         Some(PropertyValue::Keyword(keyword)) => keyword.as_str(),
@@ -630,11 +719,7 @@ fn self_stretch(style: &ComputedStyle, name: &str, container: bool) -> Result<bo
     if keyword == "auto" {
         return Ok(container);
     }
-    match keyword {
-        "normal" | "stretch" => Ok(true),
-        "start" | "flex-start" | "self-start" | "left" => Ok(false),
-        other => Err(LayoutError::unsupported(name, other)),
-    }
+    item_align_keyword(name, keyword)
 }
 
 #[derive(Clone, Copy)]

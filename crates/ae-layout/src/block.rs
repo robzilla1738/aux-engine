@@ -1883,10 +1883,30 @@ pub(crate) fn layout_in_context(
     forced_width: Option<f64>,
     forced_height: Option<f64>,
 ) -> Result<LaidBox, LayoutError> {
+    layout_in_context_with_inline_basis(
+        element,
+        env,
+        inherited,
+        role,
+        forced_width,
+        forced_height,
+        env.metrics.solved.content,
+    )
+}
+
+pub(crate) fn layout_in_context_with_inline_basis(
+    element: &ElementNode<'_>,
+    env: &BoxEnv<'_>,
+    inherited: &Inherited,
+    role: Role,
+    forced_width: Option<f64>,
+    forced_height: Option<f64>,
+    percentage_inline_basis: f64,
+) -> Result<LaidBox, LayoutError> {
     let constraint = ConstraintSpace {
         available_inline: env.metrics.solved.content,
         available_block: env.metrics.content_height,
-        percentage_inline_basis: env.metrics.solved.content,
+        percentage_inline_basis,
         percentage_block_basis: env
             .metrics
             .content_height

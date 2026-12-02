@@ -816,6 +816,10 @@ impl<'a> Lexer<'a> {
                 });
             }
             if ch == '$' && self.eat('{') {
+                // A substitution switches the lexer back to ordinary ECMAScript
+                // input until the parser reaches the closing brace and resumes
+                // template scanning (ECMA-262 §12.8.6).
+                self.template = false;
                 return Ok(Token {
                     kind: Tok::Template {
                         cooked,

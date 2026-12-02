@@ -116,6 +116,18 @@ mod tests {
     }
 
     #[test]
+    fn template_substitutions_use_expression_lexing() -> Result<(), SyntaxError> {
+        // Spec: ECMA-262 §12.8.6. The closing brace of a substitution is the
+        // first unmatched `}` in expression mode; template scanning resumes only after it.
+        let parsed = script("const prefix = message ? `${message}: ` : '';")?;
+        assert!(matches!(parsed.body.first(), Some(Stmt::Var { .. })));
+        script("`${`${a}`}`;")?;
+        script("`${{ a: 1 }.a}`;")?;
+        script("`${a ? { b: 1 }.b : '}'}`;")?;
+        Ok(())
+    }
+
+    #[test]
     fn annex_b_comments_hashbang_and_rejected_syntax() -> Result<(), SyntaxError> {
         let commented = script("#!shebang\n<!-- html\nvar x = 1;\n-->\nx;")?;
         assert!(matches!(commented.body.first(), Some(Stmt::Var { .. })));

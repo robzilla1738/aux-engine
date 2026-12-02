@@ -1531,7 +1531,59 @@ impl Checker<'_> {
     fn simd(&mut self, reader: &mut Reader<'_>, offset: usize) -> Result<bool, Error> {
         let sub = reader.u32()?;
         if (256..=275).contains(&sub) {
-            return Err(Error::unsupported("relaxed simd"));
+            // Relaxed SIMD. The reference interpreter resolves every relaxed
+            // corner case to a deterministic behavior; aliased strict ops are
+            // exactly those behaviors, and only the fused and dot-product
+            // instructions need their own evaluation.
+            let op = match sub {
+                256 => SimdOp::Swizzle,
+                257 => SimdOp::Convert(SimdConvert::TruncSatF32x4S),
+                258 => SimdOp::Convert(SimdConvert::TruncSatF32x4U),
+                259 => SimdOp::Convert(SimdConvert::TruncSatF64x2SZero),
+                260 => SimdOp::Convert(SimdConvert::TruncSatF64x2UZero),
+                261 => SimdOp::RelaxedMadd {
+                    shape: SimdShape::F32x4,
+                    negated: false,
+                },
+                262 => SimdOp::RelaxedMadd {
+                    shape: SimdShape::F32x4,
+                    negated: true,
+                },
+                263 => SimdOp::RelaxedMadd {
+                    shape: SimdShape::F64x2,
+                    negated: false,
+                },
+                264 => SimdOp::RelaxedMadd {
+                    shape: SimdShape::F64x2,
+                    negated: true,
+                },
+                265..=268 => SimdOp::Bitselect,
+                269 => SimdOp::Binary {
+                    shape: SimdShape::F32x4,
+                    op: SimdBinary::Min,
+                },
+                270 => SimdOp::Binary {
+                    shape: SimdShape::F32x4,
+                    op: SimdBinary::Max,
+                },
+                271 => SimdOp::Binary {
+                    shape: SimdShape::F64x2,
+                    op: SimdBinary::Min,
+                },
+                272 => SimdOp::Binary {
+                    shape: SimdShape::F64x2,
+                    op: SimdBinary::Max,
+                },
+                273 => SimdOp::Binary {
+                    shape: SimdShape::I16x8,
+                    op: SimdBinary::Q15MulrSatS,
+                },
+                274 => SimdOp::RelaxedDotI8x16S,
+                _ => SimdOp::RelaxedDotAddI8x16S,
+            };
+            self.validate_simd_type(op)?;
+            self.ops.push(Op::Simd(op));
+            return Ok(false);
         }
         if let Some(memop) = simd_mem_op(sub) {
             let (mem, memory_offset) = self.memarg(reader, memop.access_size())?;
@@ -2205,12 +2257,13 @@ impl Checker<'_> {
             | SimdOp::Binary { .. }
             | SimdOp::Narrow { .. }
             | SimdOp::ExtMul { .. }
-            | SimdOp::DotI16x8S => {
+            | SimdOp::DotI16x8S
+            | SimdOp::RelaxedDotI8x16S => {
                 self.pop_expect(ValType::V128)?;
                 self.pop_expect(ValType::V128)?;
                 self.push_val(ValType::V128)?;
             }
-            SimdOp::Bitselect => {
+            SimdOp::Bitselect | SimdOp::RelaxedMadd { .. } | SimdOp::RelaxedDotAddI8x16S => {
                 self.pop_expect(ValType::V128)?;
                 self.pop_expect(ValType::V128)?;
                 self.pop_expect(ValType::V128)?;

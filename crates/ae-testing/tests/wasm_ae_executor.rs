@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use ae_testing::wasm_suite::{AeWasmExecutor, WastCommandStatus, parse_wast, run_wast_directives};
+use ae_testing::wasm_suite::{AeWasmExecutor, parse_wast, run_wast_directives};
 
 fn run(source: &str) -> Result<ae_testing::wasm_suite::WastRunReport, String> {
     let directives = parse_wast(source).map_err(|err| err.to_string())?;
@@ -118,18 +118,32 @@ fn simd_text_diagnostics_are_precise() -> Result<(), String> {
 }
 
 #[test]
-fn relaxed_simd_is_reported_as_unimplemented_not_faked() -> Result<(), String> {
-    let report = run(r"
-        (module (func (result v128)
-          (i8x16.relaxed_swizzle
-            (v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
-            (v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))))
-        ")?;
-    assert_eq!(report.failures.len(), 1);
-    assert!(matches!(
-        report.failures[0].status,
-        WastCommandStatus::Unimplemented(_)
-    ));
+fn relaxed_simd_executes_through_the_wat_pipeline() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (func (export "swz") (result v128)
+            (i8x16.relaxed_swizzle
+              (v128.const i8x16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+              (v128.const i8x16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 -1)))
+          (func (export "dot") (result v128)
+            (i32x4.relaxed_dot_i8x16_i7x16_add_s
+              (v128.const i8x16 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+              (v128.const i8x16 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+              (v128.const i32x4 0 0 0 0)))
+          (func (export "madd") (result v128)
+            (f32x4.relaxed_madd
+              (v128.const f32x4 2 3 4 5)
+              (v128.const f32x4 5 4 3 2)
+              (v128.const f32x4 1 1 1 1))))
+        (assert_return (invoke "swz") (v128.const i8x16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0))
+        (assert_return (invoke "dot") (v128.const i32x4 30 174 446 846))
+        (assert_return (invoke "madd") (v128.const f32x4 11 13 13 11))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
     Ok(())
 }
 

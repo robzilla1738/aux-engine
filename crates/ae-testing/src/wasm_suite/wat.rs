@@ -3164,11 +3164,8 @@ impl InstrCompiler<'_, '_> {
         if let Some(subopcode) = fixed_simd_opcode(name) {
             return self.encode_simd(name, args, subopcode);
         }
-        if is_relaxed_simd_mnemonic(name) {
-            return Err(WatError::unsupported(
-                "relaxed simd",
-                "relaxed SIMD execution is not implemented by ae-wasm",
-            ));
+        if let Some(subopcode) = relaxed_simd_opcode(name) {
+            return self.encode_simd(name, args, subopcode);
         }
         if let Some(opcode) = plain_opcode(name) {
             self.out.push(opcode);
@@ -4084,31 +4081,36 @@ fn fixed_simd_opcode(name: &str) -> Option<u32> {
         .find_map(|(subopcode, candidate)| (*candidate == name).then_some(*subopcode))
 }
 
-fn is_relaxed_simd_mnemonic(name: &str) -> bool {
-    matches!(
-        name,
-        "i8x16.relaxed_swizzle"
-            | "i32x4.relaxed_trunc_f32x4_s"
-            | "i32x4.relaxed_trunc_f32x4_u"
-            | "i32x4.relaxed_trunc_f64x2_s_zero"
-            | "i32x4.relaxed_trunc_f64x2_u_zero"
-            | "f32x4.relaxed_madd"
-            | "f32x4.relaxed_nmadd"
-            | "f64x2.relaxed_madd"
-            | "f64x2.relaxed_nmadd"
-            | "i8x16.relaxed_laneselect"
-            | "i16x8.relaxed_laneselect"
-            | "i32x4.relaxed_laneselect"
-            | "i64x2.relaxed_laneselect"
-            | "f32x4.relaxed_min"
-            | "f32x4.relaxed_max"
-            | "f64x2.relaxed_min"
-            | "f64x2.relaxed_max"
-            | "i16x8.relaxed_q15mulr_s"
-            | "i16x8.relaxed_dot_i8x16_i7x16_s"
-            | "i32x4.relaxed_dot_i8x16_i7x16_add_s"
-    )
+fn relaxed_simd_opcode(name: &str) -> Option<u32> {
+    RELAXED_SIMD_OPCODES
+        .iter()
+        .find_map(|(subopcode, candidate)| (*candidate == name).then_some(*subopcode))
 }
+
+/// Relaxed SIMD mnemonics in sub-opcode order, `0xFD 0x100` through
+/// `0xFD 0x113`. None of these instructions has an immediate.
+const RELAXED_SIMD_OPCODES: &[(u32, &str)] = &[
+    (256, "i8x16.relaxed_swizzle"),
+    (257, "i32x4.relaxed_trunc_f32x4_s"),
+    (258, "i32x4.relaxed_trunc_f32x4_u"),
+    (259, "i32x4.relaxed_trunc_f64x2_s_zero"),
+    (260, "i32x4.relaxed_trunc_f64x2_u_zero"),
+    (261, "f32x4.relaxed_madd"),
+    (262, "f32x4.relaxed_nmadd"),
+    (263, "f64x2.relaxed_madd"),
+    (264, "f64x2.relaxed_nmadd"),
+    (265, "i8x16.relaxed_laneselect"),
+    (266, "i16x8.relaxed_laneselect"),
+    (267, "i32x4.relaxed_laneselect"),
+    (268, "i64x2.relaxed_laneselect"),
+    (269, "f32x4.relaxed_min"),
+    (270, "f32x4.relaxed_max"),
+    (271, "f64x2.relaxed_min"),
+    (272, "f64x2.relaxed_max"),
+    (273, "i16x8.relaxed_q15mulr_s"),
+    (274, "i16x8.relaxed_dot_i8x16_i7x16_s"),
+    (275, "i32x4.relaxed_dot_i8x16_i7x16_add_s"),
+];
 
 fn simd_memory_access_size(subopcode: u32) -> Option<u64> {
     Some(match subopcode {

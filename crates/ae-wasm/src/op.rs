@@ -456,6 +456,19 @@ pub(crate) enum SimdOp {
     },
     DotI16x8S,
     Convert(SimdConvert),
+    /// Relaxed fused multiply-add `a * b + c` lane-wise. `negated` negates
+    /// the first operand before the fused operation, matching the reference
+    /// interpreter's deterministic choice among the relaxed behaviors.
+    RelaxedMadd {
+        shape: SimdShape,
+        negated: bool,
+    },
+    /// `i16x8.relaxed_dot_i8x16_i7x16_s`: sign-extended byte pairs multiply
+    /// and add into wrapping `i16` lanes, the reference behavior.
+    RelaxedDotI8x16S,
+    /// `i32x4.relaxed_dot_i8x16_i7x16_add_s`: the `i16` dot lanes sign-extend
+    /// pairwise into `i32` sums plus the accumulator operand lane-wise.
+    RelaxedDotAddI8x16S,
 }
 
 /// A validated instruction. Branch targets are instruction indices.

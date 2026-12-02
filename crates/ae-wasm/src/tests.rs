@@ -8928,6 +8928,174 @@ fn simd_shuffle_swizzle_and_bitwise() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn relaxed_simd_instructions_decode_and_execute() -> Result<(), Error> {
+    // relaxed_swizzle matches strict swizzle in the reference interpreter.
+    let left = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let indices = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 255];
+    assert_eq!(
+        run_simd_nullary(256, &[left, indices])?,
+        [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    );
+
+    // Relaxed truncations saturate exactly like their strict counterparts.
+    let floats = lanes32([
+        1.5f32.to_bits(),
+        (-2.5f32).to_bits(),
+        3e10f32.to_bits(),
+        f32::NAN.to_bits(),
+    ]);
+    assert_eq!(
+        run_simd_nullary(257, &[floats])?,
+        lanes32([1, (-2i32).cast_unsigned(), 2_147_483_647, 0])
+    );
+    assert_eq!(
+        run_simd_nullary(258, &[floats])?,
+        lanes32([1, 0, 4_294_967_295, 0])
+    );
+    let doubles = lanes64([1.5f64.to_bits(), (-2.5f64).to_bits()]);
+    assert_eq!(
+        run_simd_nullary(259, &[doubles])?,
+        lanes32([1, (-2i32).cast_unsigned(), 0, 0])
+    );
+    let udoubles = lanes64([1.5f64.to_bits(), 2.5f64.to_bits()]);
+    assert_eq!(run_simd_nullary(260, &[udoubles])?, lanes32([1, 2, 0, 0]));
+
+    // Fused multiply-add lane-wise; the reference evaluates unfused.
+    let a32 = lanes32([
+        2.0f32.to_bits(),
+        3.0f32.to_bits(),
+        4.0f32.to_bits(),
+        5.0f32.to_bits(),
+    ]);
+    let b32 = lanes32([
+        5.0f32.to_bits(),
+        4.0f32.to_bits(),
+        3.0f32.to_bits(),
+        2.0f32.to_bits(),
+    ]);
+    let c32 = lanes32([
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    assert_eq!(
+        run_simd_nullary(261, &[a32, b32, c32])?,
+        lanes32([
+            11.0f32.to_bits(),
+            13.0f32.to_bits(),
+            13.0f32.to_bits(),
+            11.0f32.to_bits()
+        ])
+    );
+    assert_eq!(
+        run_simd_nullary(262, &[a32, b32, c32])?,
+        lanes32([
+            (-9.0f32).to_bits(),
+            (-11.0f32).to_bits(),
+            (-11.0f32).to_bits(),
+            (-9.0f32).to_bits()
+        ])
+    );
+    let a64 = lanes64([2.0f64.to_bits(), 3.0f64.to_bits()]);
+    let b64 = lanes64([5.0f64.to_bits(), 4.0f64.to_bits()]);
+    let c64 = lanes64([1.0f64.to_bits(), 1.0f64.to_bits()]);
+    assert_eq!(
+        run_simd_nullary(263, &[a64, b64, c64])?,
+        lanes64([11.0f64.to_bits(), 13.0f64.to_bits()])
+    );
+    assert_eq!(
+        run_simd_nullary(264, &[a64, b64, c64])?,
+        lanes64([(-9.0f64).to_bits(), (-11.0f64).to_bits()])
+    );
+
+    // Every relaxed laneselect shape is the bitwise laneselect.
+    let bits_a = [0xF0; 16];
+    let bits_b = [0xCC; 16];
+    let mask = [
+        0xFF, 0, 0xFF, 0, 0, 0xFF, 0, 0xFF, 0xFF, 0, 0xFF, 0, 0, 0xFF, 0, 0xFF,
+    ];
+    let expected_select = [
+        0xF0, 0xCC, 0xF0, 0xCC, 0xCC, 0xF0, 0xCC, 0xF0, 0xF0, 0xCC, 0xF0, 0xCC, 0xCC, 0xF0, 0xCC,
+        0xF0,
+    ];
+    for sub in 265..=268 {
+        assert_eq!(
+            run_simd_nullary(sub, &[bits_a, bits_b, mask])?,
+            expected_select
+        );
+    }
+
+    // Floating min/max follow the strict lane semantics.
+    let mina = lanes32([
+        1.0f32.to_bits(),
+        5.0f32.to_bits(),
+        (-2.0f32).to_bits(),
+        8.0f32.to_bits(),
+    ]);
+    let minb = lanes32([
+        2.0f32.to_bits(),
+        3.0f32.to_bits(),
+        (-1.0f32).to_bits(),
+        7.0f32.to_bits(),
+    ]);
+    assert_eq!(
+        run_simd_nullary(269, &[mina, minb])?,
+        lanes32([
+            1.0f32.to_bits(),
+            3.0f32.to_bits(),
+            (-2.0f32).to_bits(),
+            7.0f32.to_bits()
+        ])
+    );
+    assert_eq!(
+        run_simd_nullary(270, &[mina, minb])?,
+        lanes32([
+            2.0f32.to_bits(),
+            5.0f32.to_bits(),
+            (-1.0f32).to_bits(),
+            8.0f32.to_bits()
+        ])
+    );
+
+    // q15 rounding multiplication with saturation at the -1.0 * -1.0 corner.
+    let q = lanes16([0x4000; 8]);
+    assert_eq!(run_simd_nullary(273, &[q, q])?, lanes16([0x2000; 8]));
+    let neg = lanes16([0x8000; 8]);
+    assert_eq!(run_simd_nullary(273, &[neg, neg])?, lanes16([0x7FFF; 8]));
+
+    // The byte dot product sign-extends both operands and wraps in 16 bits.
+    let small: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    assert_eq!(
+        run_simd_nullary(274, &[small, small])?,
+        lanes16([5, 25, 61, 113, 181, 265, 365, 481])
+    );
+    let negbytes = [0x80; 16];
+    assert_eq!(
+        run_simd_nullary(274, &[negbytes, negbytes])?,
+        lanes16([0x8000; 8])
+    );
+
+    // The accumulating dot sign-extends the wrapping i16 lanes pairwise into
+    // i32 and adds the accumulator lane-wise.
+    let zero = [0; 16];
+    assert_eq!(
+        run_simd_nullary(275, &[small, small, zero])?,
+        lanes32([30, 174, 446, 846])
+    );
+    let ones = lanes32([1, 1, 1, 1]);
+    assert_eq!(
+        run_simd_nullary(275, &[small, small, ones])?,
+        lanes32([31, 175, 447, 847])
+    );
+    assert_eq!(
+        run_simd_nullary(275, &[negbytes, negbytes, zero])?,
+        lanes32([0xFFFF0000; 4])
+    );
+    Ok(())
+}
+
 fn run_simd_i32_nullary(sub: u32, inputs: &[[u8; 16]]) -> Result<u32, Error> {
     let mut body = vec![0x00];
     for input in inputs {
@@ -9882,6 +10050,8 @@ fn simd_validation_rejects_bad_lane_type_alignment_and_opcode() -> Result<(), Er
         })
     ));
 
+    // Relaxed SIMD is implemented, so a missing operand is a plain type
+    // mismatch rather than an unsupported-instruction rejection.
     let mut body = vec![0x00];
     push_v128_const(&mut body, [0; 16]);
     simd(&mut body, 256);
@@ -9889,8 +10059,8 @@ fn simd_validation_rejects_bad_lane_type_alignment_and_opcode() -> Result<(), Er
     let module = single(&[1, 0x60, 0, 0], "run", &body)?;
     assert!(matches!(
         Module::parse(&module),
-        Err(Error::Unsupported {
-            detail: "relaxed simd"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
 

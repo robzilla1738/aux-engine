@@ -2294,6 +2294,28 @@ impl StoreInner {
                 stack.push(Value::V128(simd_convert(op, &vector)?));
                 Ok(())
             }
+            SimdOp::RelaxedMadd { shape, negated } => {
+                let addend = pop_v128(stack)?;
+                let right = pop_v128(stack)?;
+                let left = pop_v128(stack)?;
+                stack.push(Value::V128(simd_relaxed_madd(
+                    shape, negated, &left, &right, &addend,
+                )?));
+                Ok(())
+            }
+            SimdOp::RelaxedDotI8x16S => {
+                let right = pop_v128(stack)?;
+                let left = pop_v128(stack)?;
+                stack.push(Value::V128(simd_relaxed_dot(&left, &right)?));
+                Ok(())
+            }
+            SimdOp::RelaxedDotAddI8x16S => {
+                let acc = pop_v128(stack)?;
+                let right = pop_v128(stack)?;
+                let left = pop_v128(stack)?;
+                stack.push(Value::V128(simd_relaxed_dot_add(&left, &right, &acc)?));
+                Ok(())
+            }
         }
     }
 
@@ -3436,6 +3458,102 @@ fn simd_dot_i16x8(left: &[u8; 16], right: &[u8; 16]) -> Result<[u8; 16], Error> 
         }
         let wrapped = u64::from_ne_bytes(sum.to_ne_bytes()) & 0xffff_ffff;
         set_lane(&mut out, 32, lane, wrapped)?;
+    }
+    Ok(out)
+}
+
+/// Lane-wise relaxed fused multiply-add. The reference interpreter evaluates
+/// this unfused - `add (mul x y) z` with intermediate rounding - which is one
+/// of the behaviors the relaxed specification permits. NaN propagation then
+/// matches the strict floating arithmetic exactly.
+fn simd_relaxed_madd(
+    shape: SimdShape,
+    negated: bool,
+    left: &[u8; 16],
+    right: &[u8; 16],
+    addend: &[u8; 16],
+) -> Result<[u8; 16], Error> {
+    let mut out = [0; 16];
+    match shape {
+        SimdShape::F32x4 => {
+            for lane in 0..4 {
+                let mut a = f32::from_bits(
+                    u32::try_from(get_lane(left, 32, lane)?).map_err(|_| Error::broken("lane"))?,
+                );
+                let b = f32::from_bits(
+                    u32::try_from(get_lane(right, 32, lane)?).map_err(|_| Error::broken("lane"))?,
+                );
+                let c = f32::from_bits(
+                    u32::try_from(get_lane(addend, 32, lane)?)
+                        .map_err(|_| Error::broken("lane"))?,
+                );
+                if negated {
+                    a = -a;
+                }
+                let product = a * b;
+                set_lane(&mut out, 32, lane, u64::from((product + c).to_bits()))?;
+            }
+        }
+        SimdShape::F64x2 => {
+            for lane in 0..2 {
+                let mut a = f64::from_bits(get_lane(left, 64, lane)?);
+                let b = f64::from_bits(get_lane(right, 64, lane)?);
+                let c = f64::from_bits(get_lane(addend, 64, lane)?);
+                if negated {
+                    a = -a;
+                }
+                let product = a * b;
+                set_lane(&mut out, 64, lane, (product + c).to_bits())?;
+            }
+        }
+        _ => return Err(Error::broken("relaxed madd shape")),
+    }
+    Ok(out)
+}
+
+/// `i16x8.relaxed_dot_i8x16_i7x16_s` per the reference interpreter: both
+/// operands sign-extend from bytes, adjacent pairs multiply and add with
+/// wrapping 16-bit arithmetic.
+fn simd_relaxed_dot(left: &[u8; 16], right: &[u8; 16]) -> Result<[u8; 16], Error> {
+    let mut out = [0; 16];
+    for lane in 0..8 {
+        let mut sum = 0i32;
+        for pair in 0..2 {
+            let at = lane * 2 + pair;
+            let a = i32::from(left[at].cast_signed());
+            let b = i32::from(right[at].cast_signed());
+            sum = sum.wrapping_add(a.wrapping_mul(b));
+        }
+        let wrapped = sum.cast_unsigned() & 0xffff;
+        set_lane(&mut out, 16, lane, u64::from(wrapped))?;
+    }
+    Ok(out)
+}
+
+/// `i32x4.relaxed_dot_i8x16_i7x16_add_s` per the reference interpreter: the
+/// wrapping `i16` dot lanes sign-extend and add pairwise into `i32`, then the
+/// accumulator adds lane-wise.
+fn simd_relaxed_dot_add(
+    left: &[u8; 16],
+    right: &[u8; 16],
+    acc: &[u8; 16],
+) -> Result<[u8; 16], Error> {
+    let dot = simd_relaxed_dot(left, right)?;
+    let mut out = [0; 16];
+    for lane in 0..4 {
+        let mut sum = 0i64;
+        for pair in 0..2 {
+            let at = lane * 2 + pair;
+            sum = sum.wrapping_add(i64::from(signed_lane(get_lane(&dot, 16, at)?, 16)));
+        }
+        let narrow = u64::from_ne_bytes(sum.to_ne_bytes()) & 0xffff_ffff;
+        let acc_lane = get_lane(acc, 32, lane)?;
+        set_lane(
+            &mut out,
+            32,
+            lane,
+            narrow.wrapping_add(acc_lane) & 0xffff_ffff,
+        )?;
     }
     Ok(out)
 }

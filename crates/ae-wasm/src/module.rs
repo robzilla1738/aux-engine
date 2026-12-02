@@ -2337,7 +2337,7 @@ fn scan_memarg(scan: &mut Reader<'_>) -> Result<(), Error> {
 fn scan_simd(scan: &mut Reader<'_>, at: usize) -> Result<(), Error> {
     let sub = scan.u32()?;
     if (256..=275).contains(&sub) {
-        return Err(Error::unsupported("relaxed simd"));
+        return Ok(());
     }
     if (0..=11).contains(&sub) || (84..=93).contains(&sub) {
         scan_memarg(scan)?;

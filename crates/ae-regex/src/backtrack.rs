@@ -388,7 +388,7 @@ fn counter_view(thread: &Thread, id: u16, len: usize) -> (u128, u128) {
 }
 
 fn eat_char(input: &[u16], ip: usize, cp: u32, flags: Flags, backward: bool) -> Option<usize> {
-    let unicode = flags.unicode || cp > 0xFFFF;
+    let unicode = flags.unicode_mode() || cp > 0xFFFF;
     if backward {
         let (got, n) = prev_atom(input, ip, unicode)?;
         text::fold_eq(got, cp, flags).then_some(ip.checked_sub(n)?)
@@ -400,7 +400,7 @@ fn eat_char(input: &[u16], ip: usize, cp: u32, flags: Flags, backward: bool) -> 
 
 fn eat_dot(input: &[u16], ip: usize, flags: Flags, backward: bool) -> Option<usize> {
     if backward {
-        let (cp, n) = prev_atom(input, ip, flags.unicode)?;
+        let (cp, n) = prev_atom(input, ip, flags.unicode_mode())?;
         if !flags.dot_all && text::is_line_terminator(cp) {
             return None;
         }
@@ -418,10 +418,10 @@ fn eat_class(
     backward: bool,
 ) -> Option<usize> {
     if backward {
-        let (cp, n) = prev_atom(input, ip, flags.unicode)?;
+        let (cp, n) = prev_atom(input, ip, flags.unicode_mode())?;
         class_matches(class, cp, flags).then_some(ip.checked_sub(n)?)
     } else {
-        let (cp, n) = read_atom(input, ip, flags.unicode)?;
+        let (cp, n) = read_atom(input, ip, flags.unicode_mode())?;
         class_matches(class, cp, flags).then_some(ip.checked_add(n)?)
     }
 }
@@ -443,7 +443,7 @@ fn eat_backref(
     if start > end || end > input.len() {
         return Some(ip);
     }
-    if flags.unicode {
+    if flags.unicode_mode() {
         return eat_backref_unicode(input, ip, start, end, flags, backward);
     }
     let cap = input.get(start..end)?;
@@ -585,7 +585,7 @@ impl Compiler {
         match &node.kind {
             Kind::Empty => Ok(()),
             Kind::Char(cp) => {
-                for unit in expand_units(*cp, self.flags.unicode, self.backward) {
+                for unit in expand_units(*cp, self.flags.unicode_mode(), self.backward) {
                     self.emit(Ins::Char(unit))?;
                 }
                 Ok(())

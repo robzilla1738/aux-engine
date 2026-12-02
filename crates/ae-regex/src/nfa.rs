@@ -341,8 +341,8 @@ fn advance(input: &[u16], ip: usize, pred: &Pred, flags: Flags, backward: bool) 
 
 fn atom_unicode(pred: &Pred, flags: Flags) -> bool {
     match pred {
-        Pred::Char(cp) => flags.unicode || *cp > 0xFFFF,
-        Pred::Dot | Pred::Class(_) => flags.unicode,
+        Pred::Char(cp) => flags.unicode_mode() || *cp > 0xFFFF,
+        Pred::Dot | Pred::Class(_) => flags.unicode_mode(),
     }
 }
 
@@ -663,7 +663,7 @@ impl Compiler {
     }
 
     fn chars(&mut self, cp: u32) -> Frag {
-        let units = expand_units(cp, self.flags.unicode, self.backward);
+        let units = expand_units(cp, self.flags.unicode_mode(), self.backward);
         let mut frag: Option<Frag> = None;
         for unit in units {
             let next = self.consume(Pred::Char(unit));

@@ -13,21 +13,30 @@ use std::sync::OnceLock;
 
 use crate::Flags;
 
+/// The Unicode simple case-folding mapping of one code point.
+///
+/// Spec: ECMA-262 §22.2.2 (`Canonicalize` in Unicode mode and the scf references
+/// of `MaybeSimpleCaseFolding`, both §22.2.2). Code points that are not Unicode
+/// scalar values (lone surrogates) fold to themselves.
+pub(crate) fn simple_fold(cp: u32) -> u32 {
+    char::from_u32(cp).map_or(cp, |ch| {
+        u32::from(CaseMapperBorrowed::new().simple_fold(ch))
+    })
+}
+
 /// Canonical comparison character for ECMA-262 case-insensitive matching.
 ///
-/// Spec: ECMA-262 §22.2.2.7.3 (`Canonicalize`). Unicode patterns use the
-/// Unicode simple case-folding mapping from ICU4X. BMP patterns use the root
-/// Unicode Default Case Conversion to uppercase, keep the original character
-/// when that mapping is not exactly one UTF-16 code unit, and never map a
-/// non-ASCII character into ASCII.
+/// Spec: ECMA-262 §22.2.2.7.3 (`Canonicalize`). Unicode patterns (`u` or `v`,
+/// per `HasEitherUnicodeFlag`) use the Unicode simple case-folding mapping
+/// from ICU4X. BMP patterns use the root Unicode Default Case Conversion to
+/// uppercase, keep the original character when that mapping is not exactly
+/// one UTF-16 code unit, and never map a non-ASCII character into ASCII.
 pub(crate) fn canonicalize(cp: u32, flags: Flags) -> u32 {
     if !flags.ignore_case {
         return cp;
     }
-    if flags.unicode {
-        return char::from_u32(cp).map_or(cp, |ch| {
-            u32::from(CaseMapperBorrowed::new().simple_fold(ch))
-        });
+    if flags.unicode_mode() {
+        return simple_fold(cp);
     }
     if cp > 0xFFFF {
         return cp;
@@ -109,7 +118,7 @@ pub(crate) fn is_word_char(cp: u32, flags: Flags) -> bool {
     if is_ascii_word(cp) {
         return true;
     }
-    flags.unicode && flags.ignore_case && is_ascii_word(canonicalize(cp, flags))
+    flags.unicode_mode() && flags.ignore_case && is_ascii_word(canonicalize(cp, flags))
 }
 
 pub(crate) fn read_unit(input: &[u16], ip: usize) -> Option<u32> {
@@ -134,7 +143,7 @@ pub(crate) fn read_atom(input: &[u16], ip: usize, unicode: bool) -> Option<(u32,
 }
 
 pub(crate) fn eat_dot(input: &[u16], ip: usize, flags: Flags) -> Option<usize> {
-    let (cp, n) = read_atom(input, ip, flags.unicode)?;
+    let (cp, n) = read_atom(input, ip, flags.unicode_mode())?;
     if !flags.dot_all && is_line_terminator(cp) {
         return None;
     }
@@ -238,8 +247,10 @@ pub(crate) fn anchor_matches(
 }
 
 fn word_boundary(input: &[u16], ip: usize, flags: Flags) -> bool {
-    let left = prev_atom(input, ip, flags.unicode).is_some_and(|(cp, _)| is_word_char(cp, flags));
-    let right = read_atom(input, ip, flags.unicode).is_some_and(|(cp, _)| is_word_char(cp, flags));
+    let left =
+        prev_atom(input, ip, flags.unicode_mode()).is_some_and(|(cp, _)| is_word_char(cp, flags));
+    let right =
+        read_atom(input, ip, flags.unicode_mode()).is_some_and(|(cp, _)| is_word_char(cp, flags));
     left != right
 }
 

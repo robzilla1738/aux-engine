@@ -372,55 +372,154 @@ pub fn run_test262_parity_matrix(
     cases: &[Test262Case],
     executor: &dyn Test262Executor,
 ) -> Test262ParityMatrix {
-    let mut rows = Vec::with_capacity(cases.len());
+    let rows = cases
+        .iter()
+        .map(|case| execute_case_matrix(case, executor))
+        .collect::<Vec<_>>();
+    summarize_case_matrix(rows)
+}
+
+/// Runs the four-tier matrix with cases distributed over worker threads.
+///
+/// Case order in the returned matrix remains the input order regardless of
+/// completion timing. `jobs` is clamped to the nonempty input length; zero is
+/// treated as one rather than silently disabling execution.
+#[must_use]
+pub fn run_test262_parity_matrix_parallel<E>(
+    cases: &[Test262Case],
+    executor: &E,
+    jobs: usize,
+) -> Test262ParityMatrix
+where
+    E: Test262Executor + Sync,
+{
+    if cases.is_empty() {
+        return summarize_case_matrix(Vec::new());
+    }
+    let jobs = jobs.clamp(1, cases.len());
+    if jobs == 1 {
+        return run_test262_parity_matrix(cases, executor);
+    }
+    let chunk_len = cases.len().div_ceil(jobs);
+    let rows =
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for chunk in cases.chunks(chunk_len) {
+                let test_ids = chunk
+                    .iter()
+                    .map(|case| case.test_id.clone())
+                    .collect::<Vec<_>>();
+                workers.push((
+                    test_ids,
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|case| execute_case_matrix_catching(case, executor))
+                            .collect::<Vec<_>>()
+                    }),
+                ));
+            }
+            let mut rows = Vec::with_capacity(cases.len());
+            for (test_ids, worker) in workers {
+                match worker.join() {
+                    Ok(mut chunk_rows) => rows.append(&mut chunk_rows),
+                    Err(_) => rows.extend(test_ids.into_iter().map(|test_id| {
+                        harness_error_case_matrix(test_id, "worker thread panicked")
+                    })),
+                }
+            }
+            rows
+        });
+    summarize_case_matrix(rows)
+}
+
+fn execute_case_matrix_catching(
+    case: &Test262Case,
+    executor: &dyn Test262Executor,
+) -> Test262CaseMatrix {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_case_matrix(case, executor)
+    }))
+    .unwrap_or_else(|_| {
+        harness_error_case_matrix(
+            case.test_id.clone(),
+            "engine panicked while executing Test262 case",
+        )
+    })
+}
+
+fn harness_error_case_matrix(test_id: String, message: &str) -> Test262CaseMatrix {
+    let cells = Test262Tier::ALL
+        .into_iter()
+        .map(|tier| {
+            (
+                tier,
+                Test262TierCell {
+                    outcome: Err(message.to_owned()),
+                    expectation_passed: false,
+                },
+            )
+        })
+        .collect();
+    Test262CaseMatrix {
+        test_id,
+        cells,
+        completions_parity: false,
+    }
+}
+
+fn execute_case_matrix(case: &Test262Case, executor: &dyn Test262Executor) -> Test262CaseMatrix {
+    let mut cells = BTreeMap::new();
+    let mut completions = Vec::new();
+    for tier in Test262Tier::ALL {
+        let outcome = executor.execute(tier, case).map_err(|err| err.message);
+        let expectation_passed = outcome
+            .as_ref()
+            .is_ok_and(|completion| completion_satisfies_metadata(&case.metadata, completion));
+        if let Ok(completion) = &outcome {
+            completions.push(completion.clone());
+        }
+        cells.insert(
+            tier,
+            Test262TierCell {
+                outcome,
+                expectation_passed,
+            },
+        );
+    }
+    let parity = completions.len() == Test262Tier::ALL.len()
+        && completions
+            .first()
+            .is_some_and(|first| completions.iter().all(|item| item == first));
+    Test262CaseMatrix {
+        test_id: case.test_id.clone(),
+        cells,
+        completions_parity: parity,
+    }
+}
+
+fn summarize_case_matrix(rows: Vec<Test262CaseMatrix>) -> Test262ParityMatrix {
     let mut summaries = BTreeMap::new();
     let mut divergent = Vec::new();
-
-    for case in cases {
-        let mut cells = BTreeMap::new();
-        let mut completions = Vec::new();
-        for tier in Test262Tier::ALL {
-            let outcome = executor.execute(tier, case).map_err(|err| err.message);
-            let expectation_passed = outcome
-                .as_ref()
-                .is_ok_and(|completion| completion_satisfies_metadata(&case.metadata, completion));
-            if let Ok(completion) = &outcome {
-                completions.push(completion.clone());
-            }
-            let summary = summaries.entry(tier).or_insert(Test262TierSummary {
+    for row in &rows {
+        if !row.completions_parity {
+            divergent.push(row.test_id.clone());
+        }
+        for (tier, cell) in &row.cells {
+            let summary = summaries.entry(*tier).or_insert(Test262TierSummary {
                 passed: 0,
                 total: 0,
                 harness_errors: 0,
             });
             summary.total += 1;
-            if expectation_passed {
+            if cell.expectation_passed {
                 summary.passed += 1;
             }
-            if outcome.is_err() {
+            if cell.outcome.is_err() {
                 summary.harness_errors += 1;
             }
-            cells.insert(
-                tier,
-                Test262TierCell {
-                    outcome,
-                    expectation_passed,
-                },
-            );
         }
-        let parity = completions.len() == Test262Tier::ALL.len()
-            && completions
-                .first()
-                .is_some_and(|first| completions.iter().all(|item| item == first));
-        if !parity {
-            divergent.push(case.test_id.clone());
-        }
-        rows.push(Test262CaseMatrix {
-            test_id: case.test_id.clone(),
-            cells,
-            completions_parity: parity,
-        });
     }
-
     Test262ParityMatrix {
         cases: rows,
         tier_summaries: summaries,
@@ -479,7 +578,65 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
         "case_count".to_owned(),
         json_u64(u64::try_from(matrix.cases.len()).unwrap_or(u64::MAX)),
     );
+    root.insert(
+        "diagnostic_samples".to_owned(),
+        diagnostic_samples_json(matrix, 8),
+    );
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
+}
+
+fn diagnostic_samples_json(matrix: &Test262ParityMatrix, per_tier: usize) -> JsonValue {
+    let mut tiers = BTreeMap::new();
+    for tier in Test262Tier::ALL {
+        let mut samples = Vec::new();
+        for row in &matrix.cases {
+            let Some(cell) = row.cells.get(&tier) else {
+                continue;
+            };
+            if cell.expectation_passed {
+                continue;
+            }
+            let mut sample = BTreeMap::new();
+            sample.insert("test_id".to_owned(), JsonValue::String(row.test_id.clone()));
+            match &cell.outcome {
+                Ok(completion) => {
+                    sample.insert(
+                        "kind".to_owned(),
+                        JsonValue::String("completion".to_owned()),
+                    );
+                    sample.insert(
+                        "completion".to_owned(),
+                        JsonValue::String(format!("{completion:?}")),
+                    );
+                }
+                Err(message) => {
+                    sample.insert(
+                        "kind".to_owned(),
+                        JsonValue::String("harness_error".to_owned()),
+                    );
+                    sample.insert(
+                        "message".to_owned(),
+                        JsonValue::String(truncate_diagnostic(message, 500)),
+                    );
+                }
+            }
+            samples.push(JsonValue::Object(sample));
+            if samples.len() == per_tier {
+                break;
+            }
+        }
+        tiers.insert(tier.report_label().to_owned(), JsonValue::Array(samples));
+    }
+    JsonValue::Object(tiers)
+}
+
+fn truncate_diagnostic(message: &str, max_chars: usize) -> String {
+    if message.chars().count() <= max_chars {
+        return message.to_owned();
+    }
+    let mut truncated = message.chars().take(max_chars).collect::<String>();
+    truncated.push('…');
+    truncated
 }
 
 fn extract_frontmatter(source: &str) -> Result<String, Test262Error> {

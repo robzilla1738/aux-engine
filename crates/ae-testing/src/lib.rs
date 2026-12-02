@@ -9,6 +9,7 @@ pub mod ipc_fuzz;
 pub mod oracle;
 pub mod perf;
 pub mod test262;
+pub mod test262_vm;
 pub mod url_suite;
 pub mod wasm_suite;
 pub mod wpt;

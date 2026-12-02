@@ -2334,4 +2334,15 @@ mod tests {
         assert_eq!(eval(&mut realm, "internalOk")?, "true");
         Ok(())
     }
+
+    #[test]
+    fn object_result_objects_bypass_inherited_data_setters() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var source = { resultKey: 9 }; var setterCalls = 0; function countedSetter() { setterCalls++; } var setterDesc = { set: countedSetter, configurable: true }; Object.defineProperty(Object.prototype, 'value', setterDesc); Object.defineProperty(Object.prototype, 'writable', setterDesc); Object.defineProperty(Object.prototype, 'enumerable', setterDesc); Object.defineProperty(Object.prototype, 'configurable', setterDesc); Object.defineProperty(Object.prototype, 'resultKey', setterDesc); var descriptor = Object.getOwnPropertyDescriptor(source, 'resultKey'); var descriptors = Object.getOwnPropertyDescriptors(source); var entries = Object.entries(source); var values = Object.values(source); var objectResultsOk = setterCalls === 0 && descriptor.value === 9 && descriptors.resultKey.value === 9 && entries[0][0] === 'resultKey' && entries[0][1] === 9 && values[0] === 9;",
+        )?;
+        assert_eq!(eval(&mut realm, "objectResultsOk")?, "true");
+        Ok(())
+    }
 }

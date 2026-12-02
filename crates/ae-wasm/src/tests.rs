@@ -1084,8 +1084,8 @@ fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&const_expr),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
 
@@ -1126,7 +1126,7 @@ fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&missing_end),
         Err(Error::Invalid {
-            detail: "constant expression"
+            detail: "constant expression required"
         })
     ));
 
@@ -1142,8 +1142,8 @@ fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&extended),
-        Err(Error::Unsupported {
-            detail: "extended constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
 
@@ -1711,7 +1711,7 @@ fn element_item_global_get_writes_the_funcref() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mutable),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "constant expression required"
         })
     ));
     let numeric = module_bytes(&[
@@ -1737,7 +1737,7 @@ fn element_item_global_get_writes_the_funcref() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&missing),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "unknown global"
         })
     ));
     let funcref_offset = module_bytes(&[
@@ -1884,7 +1884,7 @@ fn nonnull_element_segment_copies_a_function() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mutable),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "constant expression required"
         })
     ));
     // `(ref extern)` is a real element type. Eq stays unsupported.
@@ -3689,14 +3689,14 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mutable_source),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "constant expression required"
         })
     ));
     let itself = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0B])?]);
     assert!(matches!(
         Module::parse(&itself),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "unknown global"
         })
     ));
     let forward = module_bytes(&[section(
@@ -3708,7 +3708,7 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&forward),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "unknown global"
         })
     ));
     let bare_set = module_bytes(&[
@@ -3821,7 +3821,7 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mutable),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "constant expression required"
         })
     ));
     let into_funcref = module_bytes(&[section(
@@ -3852,7 +3852,7 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&itself),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "unknown global"
         })
     ));
     let forward = module_bytes(&[section(
@@ -3864,7 +3864,7 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&forward),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "unknown global"
         })
     ));
     Ok(())
@@ -3939,7 +3939,7 @@ fn i32_add_initializes_the_global_and_the_offsets() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mutable),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "constant expression required"
         })
     ));
     let forward = module_bytes(&[section(
@@ -3951,7 +3951,7 @@ fn i32_add_initializes_the_global_and_the_offsets() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&forward),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "unknown global"
         })
     ));
     let divided = module_bytes(&[section(
@@ -3961,14 +3961,14 @@ fn i32_add_initializes_the_global_and_the_offsets() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&divided),
         Err(Error::Invalid {
-            detail: "constant expression"
+            detail: "constant expression required"
         })
     ));
     let one = module_bytes(&[section(6, &[1, 0x7f, 0x00, 0x41, 0x01, 0x6A, 0x0b])?]);
     assert!(matches!(
         Module::parse(&one),
         Err(Error::Invalid {
-            detail: "constant expression"
+            detail: "type mismatch"
         })
     ));
     let gc = module_bytes(&[section(6, &[1, 0x7f, 0x00, 0x41, 0x01, 0xFB])?]);
@@ -6836,7 +6836,7 @@ fn exnref_global_keeps_a_caught_exception() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mutable_src),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "constant expression required"
         })
     ));
     let set_func = module_bytes(&[

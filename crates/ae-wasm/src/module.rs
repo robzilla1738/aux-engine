@@ -1807,15 +1807,21 @@ fn read_elem_ref_funcs(
                 let global = module
                     .globals
                     .get(to_index(index)?)
-                    .ok_or(Error::invalid("constant global"))?;
+                    .ok_or(Error::invalid("unknown global"))?;
                 if global.ty.mutable {
-                    return Err(Error::invalid("constant global"));
+                    return Err(Error::invalid("constant expression required"));
                 }
                 let expected = elem_ref_type(heap, !nonnull);
                 if !val_subtype(&module.types, global.ty.ty, expected) {
                     return Err(Error::invalid("type mismatch"));
                 }
                 ElemItem::Global(index)
+            }
+            0x41 | 0x42 | 0x43 | 0x44 | 0xFD => {
+                return Err(Error::invalid("type mismatch"));
+            }
+            opcode if opcode < 0xFC => {
+                return Err(Error::invalid("constant expression required"));
             }
             _ => return Err(Error::unsupported("constant expression")),
         };
@@ -1888,8 +1894,9 @@ fn expect_const_end(reader: &mut Reader<'_>) -> Result<(), Error> {
     match reader.u8()? {
         0x0B => Ok(()),
         0x41 | 0x42 | 0x43 | 0x44 | 0x23 | 0xD0 | 0xD2 | 0xFB => {
-            Err(Error::unsupported("extended constant expression"))
+            Err(Error::invalid("type mismatch"))
         }
+        opcode if opcode < 0xFC => Err(Error::invalid("constant expression required")),
         _ => Err(Error::invalid("constant expression")),
     }
 }
@@ -2106,9 +2113,9 @@ fn parse_global_init(
             let global = module
                 .globals
                 .get(to_index(index)?)
-                .ok_or(Error::invalid("constant global"))?;
+                .ok_or(Error::invalid("unknown global"))?;
             if global.ty.mutable {
-                return Err(Error::invalid("constant global"));
+                return Err(Error::invalid("constant expression required"));
             }
             if !val_subtype(&module.types, global.ty.ty, ty.ty) {
                 return Err(Error::invalid("type mismatch"));
@@ -2121,6 +2128,10 @@ fn parse_global_init(
         (0xFB, _) => {
             return Err(Error::unsupported("constant expression"));
         }
+        _ if opcode == 0x0B => return Err(Error::invalid("type mismatch")),
+        // Opcodes that are valid instructions but not constant instructions fail
+        // validation rather than binary decoding.
+        _ if opcode < 0xFC => return Err(Error::invalid("constant expression required")),
         _ => return Err(Error::malformed(offset, "constant expression")),
     };
     finish_const_expr(reader, module, ty, init)
@@ -2178,9 +2189,9 @@ fn finish_const_expr(
                 let global = module
                     .globals
                     .get(to_index(index)?)
-                    .ok_or(Error::invalid("constant global"))?;
+                    .ok_or(Error::invalid("unknown global"))?;
                 if global.ty.mutable {
-                    return Err(Error::invalid("constant global"));
+                    return Err(Error::invalid("constant expression required"));
                 }
                 let global_ty = global.ty.ty;
                 push_const(&mut ops, ConstOp::GlobalGet(index))?;
@@ -2192,12 +2203,13 @@ fn finish_const_expr(
             0x7C => push_binop(&mut ops, &mut stack, ConstOp::I64Add, ValType::I64)?,
             0x7D => push_binop(&mut ops, &mut stack, ConstOp::I64Sub, ValType::I64)?,
             0x7E => push_binop(&mut ops, &mut stack, ConstOp::I64Mul, ValType::I64)?,
-            _ => return Err(Error::invalid("constant expression")),
+            _ if next < 0xFC => return Err(Error::invalid("constant expression required")),
+            _ => return Err(Error::malformed(0, "constant expression")),
         }
         next = reader.u8()?;
     }
     if stack.len() != 1 || stack[0] != ty.ty {
-        return Err(Error::invalid("constant expression"));
+        return Err(Error::invalid("type mismatch"));
     }
     let index = u32::try_from(module.const_exprs.len()).map_err(|_| Error::resource("globals"))?;
     module
@@ -2239,7 +2251,7 @@ fn push_binop(
     let right = stack.pop();
     let left = stack.pop();
     if right != Some(ty) || left != Some(ty) {
-        return Err(Error::invalid("constant expression"));
+        return Err(Error::invalid("type mismatch"));
     }
     push_const(ops, op)?;
     stack.push(ty);

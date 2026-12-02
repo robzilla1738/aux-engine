@@ -2491,7 +2491,7 @@ fn reflect_own_keys<'gc>(vm: &mut Interp<'gc>, target: Val<'gc>) -> Result<Val<'
     for (index, key) in keys.iter().enumerate() {
         let index = u32::try_from(index).map_err(|_| host("ownKeys length overflow"))?;
         let value = vm.key_value(key)?;
-        vm.set_index(array, index, value)?;
+        vm.create_data_index(array, index, value)?;
     }
     Ok(array)
 }
@@ -2542,14 +2542,14 @@ fn descriptor_object<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let out = vm.new_object()?;
     if desc.accessor {
-        vm.set_str(out, "get", desc.getter.unwrap_or_else(Val::undef), true)?;
-        vm.set_str(out, "set", desc.setter.unwrap_or_else(Val::undef), true)?;
+        vm.create_data_str(out, "get", desc.getter.unwrap_or_else(Val::undef))?;
+        vm.create_data_str(out, "set", desc.setter.unwrap_or_else(Val::undef))?;
     } else {
-        vm.set_str(out, "value", desc.value, true)?;
-        vm.set_str(out, "writable", Val::bool(desc.writable), true)?;
+        vm.create_data_str(out, "value", desc.value)?;
+        vm.create_data_str(out, "writable", Val::bool(desc.writable))?;
     }
-    vm.set_str(out, "enumerable", Val::bool(desc.enumerable), true)?;
-    vm.set_str(out, "configurable", Val::bool(desc.configurable), true)?;
+    vm.create_data_str(out, "enumerable", Val::bool(desc.enumerable))?;
+    vm.create_data_str(out, "configurable", Val::bool(desc.configurable))?;
     Ok(out)
 }
 

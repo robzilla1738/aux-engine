@@ -124,6 +124,7 @@ dependencies = [
  "ae-js-vm",
  "ae-kernel",
  "ae-specgen",
+ "ae-wasm",
 ]
 
 [[package]]
@@ -133,6 +134,13 @@ dependencies = [
  "ae-base",
  "idna",
  "psl",
+]
+
+[[package]]
+name = "ae-wasm"
+version = "0.1.0"
+dependencies = [
+ "ae-gc",
 ]
 
 [[package]]

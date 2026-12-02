@@ -158,7 +158,7 @@ mod validate;
 pub use error::{Error, Trap};
 pub use exec::{ImportValue, Instance, Value};
 pub use gc::{Engine, StructInit, StructRef};
-pub use module::Module;
+pub use module::{Export, ExportKind, Import, ImportKind, Module};
 
 #[cfg(test)]
 mod tests;

@@ -2849,11 +2849,11 @@ fn un_f32(op: FloatUn, bits: u32) -> u32 {
     match op {
         FloatUn::Abs => bits & !F32_SIGN,
         FloatUn::Neg => bits ^ F32_SIGN,
-        FloatUn::Ceil => f32::from_bits(bits).ceil().to_bits(),
-        FloatUn::Floor => f32::from_bits(bits).floor().to_bits(),
-        FloatUn::Trunc => f32::from_bits(bits).trunc().to_bits(),
-        FloatUn::Nearest => f32::from_bits(bits).round_ties_even().to_bits(),
-        FloatUn::Sqrt => f32::from_bits(bits).sqrt().to_bits(),
+        FloatUn::Ceil => unary_float_result32(bits, f32::from_bits(bits).ceil()),
+        FloatUn::Floor => unary_float_result32(bits, f32::from_bits(bits).floor()),
+        FloatUn::Trunc => unary_float_result32(bits, f32::from_bits(bits).trunc()),
+        FloatUn::Nearest => unary_float_result32(bits, f32::from_bits(bits).round_ties_even()),
+        FloatUn::Sqrt => unary_float_result32(bits, f32::from_bits(bits).sqrt()),
     }
 }
 
@@ -2861,22 +2861,21 @@ fn un_f64(op: FloatUn, bits: u64) -> u64 {
     match op {
         FloatUn::Abs => bits & !F64_SIGN,
         FloatUn::Neg => bits ^ F64_SIGN,
-        FloatUn::Ceil => f64::from_bits(bits).ceil().to_bits(),
-        FloatUn::Floor => f64::from_bits(bits).floor().to_bits(),
-        FloatUn::Trunc => f64::from_bits(bits).trunc().to_bits(),
-        FloatUn::Nearest => f64::from_bits(bits).round_ties_even().to_bits(),
-        FloatUn::Sqrt => f64::from_bits(bits).sqrt().to_bits(),
+        FloatUn::Ceil => unary_float_result64(bits, f64::from_bits(bits).ceil()),
+        FloatUn::Floor => unary_float_result64(bits, f64::from_bits(bits).floor()),
+        FloatUn::Trunc => unary_float_result64(bits, f64::from_bits(bits).trunc()),
+        FloatUn::Nearest => unary_float_result64(bits, f64::from_bits(bits).round_ties_even()),
+        FloatUn::Sqrt => unary_float_result64(bits, f64::from_bits(bits).sqrt()),
     }
 }
 
 /// Spec: WebAssembly 3.0 §4.3 (`fadd`, `fsub`, `fmul`, `fdiv`, `fmin`, `fmax`,
 /// `fcopysign`). Division by zero is an IEEE infinity, not a trap. Add, sub,
-/// mul, and div keep whatever NaN payload the Rust operator returns. `min`
-/// returns the other operand's bits when one is NaN, either NaN when both
-/// are NaN, and `-0` when the values compare equal and either is `-0`. `max`
-/// uses that NaN rule and returns `+0` when the values compare equal and
-/// either is `+0`. `copysign` keeps the magnitude bits, including a NaN
-/// payload, and copies only the sign bit.
+/// mul, and div propagate an input NaN payload and use the canonical NaN for
+/// invalid operations. `min` and `max` propagate NaNs as well; otherwise
+/// `min` returns `-0` when the values compare equal and either is `-0`, and
+/// `max` returns `+0` when either is `+0`. `copysign` keeps the magnitude
+/// bits, including a NaN payload, and copies only the sign bit.
 fn float_binary(
     width: FloatWidth,
     op: FloatBin,
@@ -2894,16 +2893,92 @@ fn float_binary(
     }
 }
 
+fn unary_float_result32(input_bits: u32, result: f32) -> u32 {
+    let input = f32::from_bits(input_bits);
+    if input.is_nan() {
+        return quiet_nan32(input_bits);
+    }
+    if result.is_nan() {
+        return 0x7fc0_0000;
+    }
+    result.to_bits()
+}
+
+fn unary_float_result64(input_bits: u64, result: f64) -> u64 {
+    let input = f64::from_bits(input_bits);
+    if input.is_nan() {
+        return quiet_nan64(input_bits);
+    }
+    if result.is_nan() {
+        return 0x7ff8_0000_0000_0000;
+    }
+    result.to_bits()
+}
+
+fn quiet_nan32(bits: u32) -> u32 {
+    bits | 0x0040_0000
+}
+
+fn quiet_nan64(bits: u64) -> u64 {
+    bits | 0x0008_0000_0000_0000
+}
+
+fn propagated_nan32(left: u32, right: u32) -> u32 {
+    let left_nan = f32::from_bits(left).is_nan();
+    let right_nan = f32::from_bits(right).is_nan();
+    if !left_nan && !right_nan {
+        return 0x7fc0_0000;
+    }
+    // Prefer an arithmetic payload when either input carries one. Both signs are permitted by
+    // the spec's NaN nondeterminism; retaining the input sign preserves payload information.
+    if left_nan && (left & 0x003f_ffff) != 0 {
+        return quiet_nan32(left);
+    }
+    if right_nan && (right & 0x003f_ffff) != 0 {
+        return quiet_nan32(right);
+    }
+    if left_nan {
+        quiet_nan32(left)
+    } else {
+        quiet_nan32(right)
+    }
+}
+
+fn propagated_nan64(left: u64, right: u64) -> u64 {
+    let left_nan = f64::from_bits(left).is_nan();
+    let right_nan = f64::from_bits(right).is_nan();
+    if !left_nan && !right_nan {
+        return 0x7ff8_0000_0000_0000;
+    }
+    if left_nan && (left & 0x0007_ffff_ffff_ffff) != 0 {
+        return quiet_nan64(left);
+    }
+    if right_nan && (right & 0x0007_ffff_ffff_ffff) != 0 {
+        return quiet_nan64(right);
+    }
+    if left_nan {
+        quiet_nan64(left)
+    } else {
+        quiet_nan64(right)
+    }
+}
+
 fn bin_f32(op: FloatBin, left: u32, right: u32) -> u32 {
     let lhs = f32::from_bits(left);
     let rhs = f32::from_bits(right);
+    if lhs.is_nan() || rhs.is_nan() {
+        return match op {
+            FloatBin::CopySign => (left & !F32_SIGN) | (right & F32_SIGN),
+            _ => propagated_nan32(left, right),
+        };
+    }
     match op {
-        FloatBin::Add => (lhs + rhs).to_bits(),
-        FloatBin::Sub => (lhs - rhs).to_bits(),
-        FloatBin::Mul => (lhs * rhs).to_bits(),
-        FloatBin::Div => (lhs / rhs).to_bits(),
-        FloatBin::Min => pick_min(lhs.is_nan(), rhs.is_nan(), lhs.total_cmp(&rhs), left, right),
-        FloatBin::Max => pick_max(lhs.is_nan(), rhs.is_nan(), lhs.total_cmp(&rhs), left, right),
+        FloatBin::Add => canonicalize_arithmetic32(lhs + rhs),
+        FloatBin::Sub => canonicalize_arithmetic32(lhs - rhs),
+        FloatBin::Mul => canonicalize_arithmetic32(lhs * rhs),
+        FloatBin::Div => canonicalize_arithmetic32(lhs / rhs),
+        FloatBin::Min => pick_min(lhs.total_cmp(&rhs), left, right),
+        FloatBin::Max => pick_max(lhs.total_cmp(&rhs), left, right),
         FloatBin::CopySign => (left & !F32_SIGN) | (right & F32_SIGN),
     }
 }
@@ -2911,34 +2986,50 @@ fn bin_f32(op: FloatBin, left: u32, right: u32) -> u32 {
 fn bin_f64(op: FloatBin, left: u64, right: u64) -> u64 {
     let lhs = f64::from_bits(left);
     let rhs = f64::from_bits(right);
+    if lhs.is_nan() || rhs.is_nan() {
+        return match op {
+            FloatBin::CopySign => (left & !F64_SIGN) | (right & F64_SIGN),
+            _ => propagated_nan64(left, right),
+        };
+    }
     match op {
-        FloatBin::Add => (lhs + rhs).to_bits(),
-        FloatBin::Sub => (lhs - rhs).to_bits(),
-        FloatBin::Mul => (lhs * rhs).to_bits(),
-        FloatBin::Div => (lhs / rhs).to_bits(),
-        FloatBin::Min => pick_min(lhs.is_nan(), rhs.is_nan(), lhs.total_cmp(&rhs), left, right),
-        FloatBin::Max => pick_max(lhs.is_nan(), rhs.is_nan(), lhs.total_cmp(&rhs), left, right),
+        FloatBin::Add => canonicalize_arithmetic64(lhs + rhs),
+        FloatBin::Sub => canonicalize_arithmetic64(lhs - rhs),
+        FloatBin::Mul => canonicalize_arithmetic64(lhs * rhs),
+        FloatBin::Div => canonicalize_arithmetic64(lhs / rhs),
+        FloatBin::Min => pick_min(lhs.total_cmp(&rhs), left, right),
+        FloatBin::Max => pick_max(lhs.total_cmp(&rhs), left, right),
         FloatBin::CopySign => (left & !F64_SIGN) | (right & F64_SIGN),
     }
 }
 
-/// A NaN loses to the other operand. `-0` sorts before `+0`, so min of those zeros is `-0`.
-fn pick_min<T>(left_nan: bool, right_nan: bool, order: Ordering, left: T, right: T) -> T {
-    if left_nan {
-        return right;
+fn canonicalize_arithmetic32(value: f32) -> u32 {
+    if value.is_nan() {
+        0x7fc0_0000
+    } else {
+        value.to_bits()
     }
-    if right_nan || matches!(order, Ordering::Less | Ordering::Equal) {
+}
+
+fn canonicalize_arithmetic64(value: f64) -> u64 {
+    if value.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        value.to_bits()
+    }
+}
+
+/// `-0` sorts before `+0`, so min of those zeros is `-0`.
+fn pick_min<T>(order: Ordering, left: T, right: T) -> T {
+    if matches!(order, Ordering::Less | Ordering::Equal) {
         return left;
     }
     right
 }
 
-/// A NaN loses to the other operand. `+0` sorts after `-0`, so max of those zeros is `+0`.
-fn pick_max<T>(left_nan: bool, right_nan: bool, order: Ordering, left: T, right: T) -> T {
-    if left_nan {
-        return right;
-    }
-    if right_nan || matches!(order, Ordering::Greater | Ordering::Equal) {
+/// `+0` sorts after `-0`, so max of those zeros is `+0`.
+fn pick_max<T>(order: Ordering, left: T, right: T) -> T {
+    if matches!(order, Ordering::Greater | Ordering::Equal) {
         return left;
     }
     right
@@ -3209,7 +3300,7 @@ const I64_U_MAX: f64 = 18_446_744_073_709_551_616.0;
 /// Saturating trunc must not call this.
 fn finite_trunc_f32(bits: u32) -> Result<f64, Trap> {
     let value = f32::from_bits(bits);
-    if !value.is_finite() {
+    if value.is_nan() {
         return Err(Trap::InvalidConversionToInteger);
     }
     Ok(f64::from(value.trunc()))
@@ -3217,7 +3308,7 @@ fn finite_trunc_f32(bits: u32) -> Result<f64, Trap> {
 
 fn finite_trunc_f64(bits: u64) -> Result<f64, Trap> {
     let value = f64::from_bits(bits);
-    if !value.is_finite() {
+    if value.is_nan() {
         return Err(Trap::InvalidConversionToInteger);
     }
     Ok(value.trunc())
@@ -3226,7 +3317,7 @@ fn finite_trunc_f64(bits: u64) -> Result<f64, Trap> {
 #[allow(clippy::cast_possible_truncation)]
 fn trunc_i32_s(truncated: f64) -> Result<u32, Trap> {
     if !(I32_S_MIN..I32_S_MAX).contains(&truncated) {
-        return Err(Trap::InvalidConversionToInteger);
+        return Err(Trap::IntegerOverflow);
     }
     let signed = truncated as i32;
     Ok(u32::from_ne_bytes(signed.to_ne_bytes()))
@@ -3235,7 +3326,7 @@ fn trunc_i32_s(truncated: f64) -> Result<u32, Trap> {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn trunc_i32_u(truncated: f64) -> Result<u32, Trap> {
     if !(0.0..I32_U_MAX).contains(&truncated) {
-        return Err(Trap::InvalidConversionToInteger);
+        return Err(Trap::IntegerOverflow);
     }
     Ok(truncated as u32)
 }
@@ -3243,7 +3334,7 @@ fn trunc_i32_u(truncated: f64) -> Result<u32, Trap> {
 #[allow(clippy::cast_possible_truncation)]
 fn trunc_i64_s(truncated: f64) -> Result<u64, Trap> {
     if !(I64_S_MIN..I64_S_MAX).contains(&truncated) {
-        return Err(Trap::InvalidConversionToInteger);
+        return Err(Trap::IntegerOverflow);
     }
     let signed = truncated as i64;
     Ok(u64::from_ne_bytes(signed.to_ne_bytes()))
@@ -3252,7 +3343,7 @@ fn trunc_i64_s(truncated: f64) -> Result<u64, Trap> {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn trunc_i64_u(truncated: f64) -> Result<u64, Trap> {
     if !(0.0..I64_U_MAX).contains(&truncated) {
-        return Err(Trap::InvalidConversionToInteger);
+        return Err(Trap::IntegerOverflow);
     }
     Ok(truncated as u64)
 }

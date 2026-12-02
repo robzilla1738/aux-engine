@@ -13,6 +13,7 @@ ae-js-syntax.workspace = true
 ae-js-vm.workspace = true
 ae-kernel.workspace = true
 ae-specgen.workspace = true
+ae-wasm.workspace = true
 
 [lints]
 workspace = true

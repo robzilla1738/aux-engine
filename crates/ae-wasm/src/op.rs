@@ -675,6 +675,36 @@ pub(crate) enum Op {
     ArraySet(u32),
     /// `array.len`: length of any array reference, trapping on null.
     ArrayLen,
+    /// `array.new_data`: pop length then data offset and allocate an array
+    /// whose elements are read little-endian from the data segment.
+    ArrayNewData {
+        type_index: u32,
+        data: u32,
+    },
+    /// `array.new_elem`: pop length then element offset and allocate an
+    /// array of the element segment's reference values.
+    ArrayNewElem {
+        type_index: u32,
+        elem: u32,
+    },
+    /// `array.fill`: pop length, value, start index, and array reference;
+    /// write the value across the range.
+    ArrayFill(u32),
+    /// `array.copy`: copy a possibly overlapping range between arrays.
+    ArrayCopy {
+        dst: u32,
+        src: u32,
+    },
+    /// `array.init_data`: copy segment bytes into an array as elements.
+    ArrayInitData {
+        type_index: u32,
+        data: u32,
+    },
+    /// `array.init_elem`: copy element segment references into an array.
+    ArrayInitElem {
+        type_index: u32,
+        elem: u32,
+    },
     /// `any.convert_extern`: reinterpret a nullable extern reference as a
     /// nullable `any` reference. The value representation is unchanged; the
     /// conversion is purely a type-hierarchy move.

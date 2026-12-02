@@ -1609,6 +1609,73 @@ impl StoreInner {
         }
     }
 
+    /// Read `length` elements of `storage` little-endian from data segment
+    /// `data` at byte `offset`, trapping with memory bounds when the range
+    /// leaves the segment.
+    fn read_data_elements(
+        &self,
+        env: usize,
+        data: u32,
+        offset: u32,
+        length: u32,
+        storage: crate::types::StorageType,
+    ) -> Result<Vec<Value>, Error> {
+        let bytes = &self
+            .env(env)?
+            .module
+            .data
+            .get(to_index(data)?)
+            .ok_or(Error::broken("data"))?
+            .bytes;
+        let width = storage_width(storage);
+        let total = u64::from(length) * u64::try_from(width).map_err(|_| Error::broken("data"))?;
+        let end = u64::from(offset) + total;
+        if end > u64::try_from(bytes.len()).map_err(|_| Error::broken("data"))? {
+            return Err(Trap::OutOfBoundsMemory.into());
+        }
+        let base = usize::try_from(offset).map_err(|_| Error::broken("data"))?;
+        let mut values = Vec::with_capacity(to_index(length)?);
+        for index in 0..to_index(length)? {
+            let at = base + index * width;
+            let slice = bytes.get(at..at + width).ok_or(Error::broken("data"))?;
+            values.push(decode_storage_value(slice, storage)?);
+        }
+        Ok(values)
+    }
+
+    /// Length in items of one element segment.
+    fn elem_segment_len(&self, env: usize, elem: u32) -> Result<usize, Error> {
+        Ok(self
+            .env(env)?
+            .module
+            .elements
+            .get(to_index(elem)?)
+            .ok_or(Error::broken("element"))?
+            .funcs
+            .len())
+    }
+
+    /// Evaluate one item of an element segment to its reference value.
+    fn elem_segment_value(&self, env: usize, elem: u32, item: u32) -> Result<Value, Error> {
+        let env_ref = self.env(env)?;
+        let segment = env_ref
+            .module
+            .elements
+            .get(to_index(elem)?)
+            .ok_or(Error::broken("element"))?;
+        let entry = segment
+            .funcs
+            .get(to_index(item)?)
+            .copied()
+            .ok_or(Error::broken("element"))?;
+        let globals = env_ref
+            .globals
+            .iter()
+            .map(SharedGlobal::get)
+            .collect::<Vec<_>>();
+        elem_item_value(entry, &globals, &env_ref.funcs)
+    }
+
     /// Allocate one array object in the store arena.
     fn alloc_array(&mut self, elements: Vec<Value>) -> Result<u32, Error> {
         let index = u32::try_from(self.arrays.len()).map_err(|_| Error::broken("array arena"))?;
@@ -2146,6 +2213,126 @@ impl StoreInner {
                 };
                 let length = self.array_len(array)?;
                 stack.push(Value::I32(length));
+            }
+            Op::ArrayNewData { type_index, data } => {
+                let storage = self.array_elem_storage(env, type_index)?;
+                let length = pop_i32(stack)?;
+                let offset = pop_i32(stack)?;
+                let values = self.read_data_elements(env, data, offset, length, storage)?;
+                let index = self.alloc_array(values)?;
+                stack.push(Value::ArrayRef(index));
+            }
+            Op::ArrayNewElem { type_index, elem } => {
+                let _ = self.array_elem_storage(env, type_index)?;
+                let length = pop_i32(stack)?;
+                let offset = pop_i32(stack)?;
+                let seg_len = self.elem_segment_len(env, elem)?;
+                let end = u64::from(offset) + u64::from(length);
+                if end > u64::try_from(seg_len).map_err(|_| Error::broken("element"))? {
+                    return Err(Trap::OutOfBoundsTable.into());
+                }
+                let mut values = Vec::with_capacity(to_index(length)?);
+                for item in 0..length {
+                    values.push(self.elem_segment_value(env, elem, offset + item)?);
+                }
+                let index = self.alloc_array(values)?;
+                stack.push(Value::ArrayRef(index));
+            }
+            Op::ArrayFill(type_index) => {
+                let _ = self.array_elem_storage(env, type_index)?;
+                let length = pop_i32(stack)?;
+                let value = pop(stack)?;
+                let start = pop_i32(stack)?;
+                let array = match pop_heap_ref(stack)? {
+                    HeapRef::Array(array) => array,
+                    HeapRef::Null(_) => return Err(Trap::NullArrayReference.into()),
+                    _ => return Err(Error::broken("array operand")),
+                };
+                let len = self.array_len(array)?;
+                let end = u64::from(start) + u64::from(length);
+                if end > u64::from(len) {
+                    return Err(Trap::OutOfBoundsArray.into());
+                }
+                for slot in start..start + length {
+                    self.set_array_elem(array, to_index(slot)?, value)?;
+                }
+            }
+            Op::ArrayCopy { dst, src: _ } => {
+                let _ = self.array_elem_storage(env, dst)?;
+                let length = pop_i32(stack)?;
+                let src_index = pop_i32(stack)?;
+                let src_array = match pop_heap_ref(stack)? {
+                    HeapRef::Array(array) => array,
+                    HeapRef::Null(_) => return Err(Trap::NullArrayReference.into()),
+                    _ => return Err(Error::broken("array operand")),
+                };
+                let dst_index = pop_i32(stack)?;
+                let dst_array = match pop_heap_ref(stack)? {
+                    HeapRef::Array(array) => array,
+                    HeapRef::Null(_) => return Err(Trap::NullArrayReference.into()),
+                    _ => return Err(Error::broken("array operand")),
+                };
+                let src_len = self.array_len(src_array)?;
+                let dst_len = self.array_len(dst_array)?;
+                let src_end = u64::from(src_index) + u64::from(length);
+                let dst_end = u64::from(dst_index) + u64::from(length);
+                if src_end > u64::from(src_len) || dst_end > u64::from(dst_len) {
+                    return Err(Trap::OutOfBoundsArray.into());
+                }
+                // Snapshot the source range first so overlapping copies behave
+                // exactly like upstream's element-wise ordered copy.
+                let mut snapshot = Vec::with_capacity(to_index(length)?);
+                for item in 0..length {
+                    snapshot.push(self.array_elem(src_array, to_index(src_index + item)?)?);
+                }
+                for (offset, value) in snapshot.into_iter().enumerate() {
+                    self.set_array_elem(dst_array, to_index(dst_index)? + offset, value)?;
+                }
+            }
+            Op::ArrayInitData { type_index, data } => {
+                let storage = self.array_elem_storage(env, type_index)?;
+                let length = pop_i32(stack)?;
+                let offset = pop_i32(stack)?;
+                let start = pop_i32(stack)?;
+                let array = match pop_heap_ref(stack)? {
+                    HeapRef::Array(array) => array,
+                    HeapRef::Null(_) => return Err(Trap::NullArrayReference.into()),
+                    _ => return Err(Error::broken("array operand")),
+                };
+                let len = self.array_len(array)?;
+                let end = u64::from(start) + u64::from(length);
+                if end > u64::from(len) {
+                    return Err(Trap::OutOfBoundsArray.into());
+                }
+                let values = self.read_data_elements(env, data, offset, length, storage)?;
+                for (slot, value) in values.into_iter().enumerate() {
+                    self.set_array_elem(array, to_index(start)? + slot, value)?;
+                }
+            }
+            Op::ArrayInitElem { type_index, elem } => {
+                let _ = self.array_elem_storage(env, type_index)?;
+                let length = pop_i32(stack)?;
+                let offset = pop_i32(stack)?;
+                let start = pop_i32(stack)?;
+                let array = match pop_heap_ref(stack)? {
+                    HeapRef::Array(array) => array,
+                    HeapRef::Null(_) => return Err(Trap::NullArrayReference.into()),
+                    _ => return Err(Error::broken("array operand")),
+                };
+                let len = self.array_len(array)?;
+                let end = u64::from(start) + u64::from(length);
+                if end > u64::from(len) {
+                    return Err(Trap::OutOfBoundsArray.into());
+                }
+                let seg_len = self.elem_segment_len(env, elem)?;
+                let seg_end = u64::from(offset) + u64::from(length);
+                if seg_end > u64::try_from(seg_len).map_err(|_| Error::broken("element"))? {
+                    return Err(Trap::OutOfBoundsTable.into());
+                }
+                for item in 0..length {
+                    let value = self.elem_segment_value(env, elem, offset + item)?;
+                    self.set_array_elem(array, to_index(start + item)?, value)?;
+                }
             }
             // Non-null values carry one uniform reference representation across
             // the extern and any hierarchies, but nulls are hierarchy-tagged,
@@ -6060,5 +6247,68 @@ fn null_value(heap: crate::types::HeapType) -> Value {
         HeapType::Abstract(AbstractHeap::Exn) => Value::ExnRef(None),
         HeapType::Abstract(abstract_heap) => Value::NullRef(abstract_heap),
         HeapType::Index(_) => Value::NullRef(AbstractHeap::Any),
+    }
+}
+/// Byte width of one array element storage class.
+fn storage_width(storage: crate::types::StorageType) -> usize {
+    match storage {
+        crate::types::StorageType::I8 => 1,
+        crate::types::StorageType::I16 => 2,
+        crate::types::StorageType::Val(ValType::I32 | ValType::F32) => 4,
+        crate::types::StorageType::Val(ValType::I64 | ValType::F64) => 8,
+        crate::types::StorageType::Val(ValType::V128) => 16,
+        crate::types::StorageType::Val(ValType::Ref(_)) => 0,
+    }
+}
+
+/// Decode one little-endian element of `storage` from data segment bytes.
+fn decode_storage_value(slice: &[u8], storage: crate::types::StorageType) -> Result<Value, Error> {
+    use crate::types::StorageType;
+    match storage {
+        StorageType::I8 => Ok(Value::I32(u32::from(slice[0]))),
+        StorageType::I16 => Ok(Value::I32(u32::from(u16::from_le_bytes([
+            slice[0], slice[1],
+        ])))),
+        StorageType::Val(ValType::I32) => Ok(Value::I32(u32::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3],
+        ]))),
+        StorageType::Val(ValType::F32) => Ok(Value::F32(u32::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3],
+        ]))),
+        StorageType::Val(ValType::I64) => {
+            let mut raw = [0; 8];
+            raw.copy_from_slice(slice);
+            Ok(Value::I64(u64::from_le_bytes(raw)))
+        }
+        StorageType::Val(ValType::F64) => {
+            let mut raw = [0; 8];
+            raw.copy_from_slice(slice);
+            Ok(Value::F64(u64::from_le_bytes(raw)))
+        }
+        StorageType::Val(ValType::V128) => {
+            let mut raw = [0; 16];
+            raw.copy_from_slice(slice);
+            Ok(Value::V128(raw))
+        }
+        StorageType::Val(ValType::Ref(_)) => Err(Error::broken("data element")),
+    }
+}
+
+/// Evaluate one element segment item to its reference value.
+fn elem_item_value(entry: ElemItem, globals: &[Value], funcs: &[u32]) -> Result<Value, Error> {
+    match entry {
+        ElemItem::Func(index) => match index {
+            Some(local) => Ok(Value::FuncRef(Some(
+                *funcs
+                    .get(to_index(local)?)
+                    .ok_or(Error::broken("element item"))?,
+            ))),
+            None => Ok(Value::FuncRef(None)),
+        },
+        ElemItem::ExternNull => Ok(Value::ExternRef(None)),
+        ElemItem::Global(index) => globals
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Error::broken("element")),
     }
 }

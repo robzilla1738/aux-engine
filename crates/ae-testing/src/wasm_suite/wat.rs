@@ -3556,16 +3556,24 @@ impl InstrCompiler<'_, '_> {
                 Ok(())
             }
             name @ ("array.new" | "array.new_default" | "array.new_fixed" | "array.get"
-            | "array.get_s" | "array.get_u" | "array.set" | "array.len") => {
+            | "array.get_s" | "array.get_u" | "array.set" | "array.len" | "array.fill"
+            | "array.copy" | "array.new_data" | "array.new_elem" | "array.init_data"
+            | "array.init_elem") => {
                 let sub = match name {
                     "array.new" => 0x06,
                     "array.new_default" => 0x07,
                     "array.new_fixed" => 0x08,
+                    "array.new_data" => 0x09,
+                    "array.new_elem" => 0x0A,
                     "array.get" => 0x0B,
                     "array.get_s" => 0x0C,
                     "array.get_u" => 0x0D,
                     "array.set" => 0x0E,
-                    _ => 0x0F,
+                    "array.len" => 0x0F,
+                    "array.fill" => 0x10,
+                    "array.copy" => 0x11,
+                    "array.init_data" => 0x12,
+                    _ => 0x13,
                 };
                 self.out.push(0xFB);
                 uleb(self.out, sub);
@@ -3588,8 +3596,32 @@ impl InstrCompiler<'_, '_> {
                     let count = Idx::parse(count_node)?.resolve(&BTreeMap::new(), "count")?;
                     uleb(self.out, count);
                 }
+                if matches!(
+                    name,
+                    "array.copy"
+                        | "array.new_data"
+                        | "array.new_elem"
+                        | "array.init_data"
+                        | "array.init_elem"
+                ) {
+                    let Some(segment_node) = args.get(1) else {
+                        return Err(WatError::malformed(
+                            "array segment instruction expects a second index",
+                        ));
+                    };
+                    let namespace = if name == "array.copy" {
+                        &self.module.type_names
+                    } else if matches!(name, "array.new_data" | "array.init_data") {
+                        &self.module.data_names
+                    } else {
+                        &self.module.elem_names
+                    };
+                    let segment = Idx::parse(segment_node)?.resolve(namespace, "segment")?;
+                    uleb(self.out, segment);
+                }
                 Ok(())
             }
+
             name @ ("struct.new" | "struct.new_default" | "struct.get" | "struct.get_s"
             | "struct.get_u" | "struct.set") => {
                 let sub = match name {
@@ -3643,11 +3675,7 @@ impl InstrCompiler<'_, '_> {
                 uleb(self.out, if name == "i31.get_s" { 0x1D } else { 0x1E });
                 Ok(())
             }
-            _ if name.starts_with("array.copy")
-                || name.starts_with("array.fill")
-                || name.starts_with("array.init")
-                || name.starts_with("array.new_data")
-                || name.starts_with("array.new_elem")
+            _ if name.starts_with("array.")
                 || name.starts_with("ref.cast")
                 || name.starts_with("ref.test")
                 || name.starts_with("br_on_cast") =>

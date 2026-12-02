@@ -2274,10 +2274,10 @@ fn scan_const_expr(reader: &Reader<'_>) -> Result<(), Error> {
                     scan.u32()?;
                     scan.u32()?;
                 }
-                0x06 | 0x07 | 0x0B..=0x0E => {
+                0x06 | 0x07 | 0x0B..=0x0E | 0x10 => {
                     scan.u32()?;
                 }
-                0x08 => {
+                0x08..=0x0A | 0x11..=0x13 => {
                     scan.u32()?;
                     scan.u32()?;
                 }
@@ -2714,6 +2714,14 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
             continue;
         };
         let type_index = func.type_index;
+        let elem_refs = module
+            .elements
+            .iter()
+            .map(|elem| crate::types::RefType {
+                nullable: elem.nullable,
+                heap: elem.heap,
+            })
+            .collect::<Vec<_>>();
         let body = compile(
             &module.types,
             &module.funcs,
@@ -2722,6 +2730,7 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
             &module.globals,
             &module.tags,
             &module.refs,
+            &elem_refs,
             type_index,
             reader,
         )?;

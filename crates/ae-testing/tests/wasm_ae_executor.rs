@@ -521,3 +521,58 @@ fn extern_any_conversions_move_nulls_across_hierarchies() -> Result<(), String> 
     );
     Ok(())
 }
+
+#[test]
+fn bulk_array_forms_copy_segments_and_fill_ranges() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (type $ia (array (mut i32)))
+          (type $ba (array (mut i8)))
+          (type $fa (array (mut funcref)))
+          (memory 1)
+          (data $d "\01\00\00\00\02\00\00\00\ff")
+          (elem $e funcref (ref.func $f0))
+          (func $f0 (result i32) (i32.const 77))
+          (func (export "nd") (result i32 i32)
+            (local (ref null $ia))
+            (local.set 0 (array.new_data $ia $d (i32.const 0) (i32.const 2)))
+            (array.get $ia (local.get 0) (i32.const 0))
+            (array.get $ia (local.get 0) (i32.const 1)))
+          (func (export "fill") (result i32)
+            (local (ref null $ia))
+            (local.set 0 (array.new_default $ia (i32.const 4)))
+            (array.fill $ia (local.get 0) (i32.const 1) (i32.const 9) (i32.const 2))
+            (i32.add (array.get $ia (local.get 0) (i32.const 0)) (array.get $ia (local.get 0) (i32.const 1))))
+          (func (export "copyfwd") (result i32 i32)
+            (local (ref null $ia))
+            (local.set 0 (array.new_fixed $ia 4 (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4)))
+            (array.copy $ia $ia (local.get 0) (i32.const 1) (local.get 0) (i32.const 0) (i32.const 3))
+            (array.get $ia (local.get 0) (i32.const 1))
+            (array.get $ia (local.get 0) (i32.const 3)))
+          (func (export "initd") (result i32)
+            (local (ref null $ia))
+            (local.set 0 (array.new_default $ia (i32.const 3)))
+            (array.init_data $ia $d (local.get 0) (i32.const 1) (i32.const 0) (i32.const 2))
+            (array.get $ia (local.get 0) (i32.const 2)))
+          (func (export "nelem") (result i32)
+            (ref.is_null (array.get $fa (array.new_elem $fa $e (i32.const 0) (i32.const 1)) (i32.const 0))))
+          (func (export "ndoob") (result (ref null $ia))
+            (array.new_data $ia $d (i32.const 4) (i32.const 2)))
+          (func (export "neoob") (result (ref null $fa))
+            (array.new_elem $fa $e (i32.const 1) (i32.const 1)))
+        )
+        (assert_return (invoke "nd") (i32.const 1) (i32.const 2))
+        (assert_return (invoke "fill") (i32.const 9))
+        (assert_return (invoke "copyfwd") (i32.const 1) (i32.const 3))
+        (assert_return (invoke "initd") (i32.const 2))
+        (assert_return (invoke "nelem") (i32.const 0))
+        (assert_trap (invoke "ndoob") "out of bounds memory access")
+        (assert_trap (invoke "neoob") "out of bounds table access")
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

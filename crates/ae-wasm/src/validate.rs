@@ -137,6 +137,9 @@ struct Checker<'a> {
     globals: &'a [Global],
     tags: &'a [u32],
     refs: &'a BTreeSet<u32>,
+    /// Element segment reference types in index order, for `array.new_elem`
+    /// and `array.init_elem` element-type matching.
+    elem_refs: &'a [RefType],
     params: Vec<ValType>,
     groups: Vec<LocalGroup>,
     stack: Vec<Stk>,
@@ -156,6 +159,7 @@ pub(crate) fn compile(
     globals: &[Global],
     tags: &[u32],
     refs: &BTreeSet<u32>,
+    elem_refs: &[RefType],
     type_index: u32,
     reader: &mut Reader<'_>,
 ) -> Result<Body, Error> {
@@ -171,6 +175,7 @@ pub(crate) fn compile(
         globals,
         tags,
         refs,
+        elem_refs,
         params: func.params.clone(),
         groups: Vec::new(),
         stack: Vec::new(),
@@ -224,6 +229,7 @@ pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<()
         for op in &body.ops {
             let data = match op {
                 Op::MemoryInit { data, .. } | Op::DataDrop { data } => data,
+                Op::ArrayNewData { data, .. } | Op::ArrayInitData { data, .. } => data,
                 _ => continue,
             };
             let Ok(index) = usize::try_from(*data) else {
@@ -2405,6 +2411,39 @@ impl Checker<'_> {
         }
     }
 
+    /// Array element type unpacked as a validation type, requiring numeric
+    /// or vector storage for data-segment forms.
+    fn numeric_array_storage(&self, index: u32) -> Result<StorageType, Error> {
+        let storage = self.array_storage(index)?;
+        if matches!(
+            unpacked_storage(storage),
+            ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64 | ValType::V128
+        ) {
+            Ok(storage)
+        } else {
+            Err(Error::invalid("type mismatch"))
+        }
+    }
+
+    /// Element segment type compatibility for `array.new_elem`/`init_elem`:
+    /// the segment reference type must be a subtype of the array element type.
+    fn elem_matches_array(&self, type_index: u32, elem: u32) -> Result<StorageType, Error> {
+        let storage = self.array_storage(type_index)?;
+        let Some(segment) = self.elem_refs.get(to_index(elem)?) else {
+            return Err(Error::invalid("type mismatch"));
+        };
+        let element = unpacked_storage(storage);
+        let ValType::Ref(array_ref) = element else {
+            return Err(Error::invalid("type mismatch"));
+        };
+        let seg_val = ValType::Ref(*segment);
+        if val_subtype(self.types, seg_val, element) || array_ref == *segment {
+            Ok(storage)
+        } else {
+            Err(Error::invalid("type mismatch"))
+        }
+    }
+
     /// GC-prefixed instructions. Struct allocation and field access plus the
     /// core array allocation/element forms are implemented; bulk array and
     /// cast instructions remain unsupported.
@@ -2508,6 +2547,100 @@ impl Checker<'_> {
                     heap: HeapType::Index(type_index),
                 }))?;
                 self.ops.push(Op::ArraySet(type_index));
+            }
+            0x09 => {
+                let type_index = reader.u32()?;
+                let data = reader.u32()?;
+                let _ = self.numeric_array_storage(type_index)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.push_val(ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.ops.push(Op::ArrayNewData { type_index, data });
+            }
+            0x0A => {
+                let type_index = reader.u32()?;
+                let elem = reader.u32()?;
+                let _ = self.elem_matches_array(type_index, elem)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.push_val(ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.ops.push(Op::ArrayNewElem { type_index, elem });
+            }
+            0x10 => {
+                let type_index = reader.u32()?;
+                let (storage, mutable) = self.array_storage_mut(type_index)?;
+                if !mutable {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(unpacked_storage(storage))?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.ops.push(Op::ArrayFill(type_index));
+            }
+            0x11 => {
+                let dst = reader.u32()?;
+                let src = reader.u32()?;
+                let (dst_storage, mutable) = self.array_storage_mut(dst)?;
+                if !mutable {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                let src_storage = self.array_storage(src)?;
+                if unpacked_storage(src_storage) != unpacked_storage(dst_storage) {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(src),
+                }))?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(dst),
+                }))?;
+                self.ops.push(Op::ArrayCopy { dst, src });
+            }
+            sub @ (0x12 | 0x13) => {
+                let type_index = reader.u32()?;
+                let segment = reader.u32()?;
+                let (_storage, mutable) = self.array_storage_mut(type_index)?;
+                if !mutable {
+                    return Err(Error::invalid("type mismatch"));
+                }
+                if sub == 0x12 {
+                    let _ = self.numeric_array_storage(type_index)?;
+                } else {
+                    let _ = self.elem_matches_array(type_index, segment)?;
+                }
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(type_index),
+                }))?;
+                self.ops.push(if sub == 0x12 {
+                    Op::ArrayInitData {
+                        type_index,
+                        data: segment,
+                    }
+                } else {
+                    Op::ArrayInitElem {
+                        type_index,
+                        elem: segment,
+                    }
+                });
             }
             0x0F => {
                 self.pop_expect(ValType::Ref(RefType {

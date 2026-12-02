@@ -58,6 +58,16 @@ pub(crate) const KIND_TYPED_ARRAY: u8 = 19;
 /// `DataView`. `number` is `[[ByteOffset]]`. `length` is `[[ByteLength]]`, or NaN when `auto`.
 /// `target` is the viewed `ArrayBuffer`.
 pub(crate) const KIND_DATA_VIEW: u8 = 20;
+/// Promise exotic object (ECMA-262 §27.2). `primitive_id` is the promise state:
+/// 0 pending, 1 fulfilled, or 2 rejected.
+pub(crate) const KIND_PROMISE: u8 = 21;
+/// Internal PromiseCapability record (ECMA-262 §27.2.1.1). `target` is the promise,
+/// `capability_resolve` and `capability_reject` are the extracted functions, and
+/// `primitive_id` records which executor arguments have been stored.
+pub(crate) const KIND_PROMISE_CAPABILITY: u8 = 22;
+/// Internal shared `[[AlreadyResolved]]` record (ECMA-262 §27.2.1.3). `target` is
+/// the promise and `iter_done` is the boolean flag.
+pub(crate) const KIND_PROMISE_RESOLVING: u8 = 23;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;
@@ -174,6 +184,17 @@ pub(crate) struct MapEntry {
     pub empty: bool,
 }
 
+/// One pending promise reaction (ECMA-262 §27.2.1.2). The reaction type is
+/// implicit in whether the containing promise stores it in its fulfill or reject
+/// reaction list.
+#[derive(Debug)]
+pub(crate) struct PromiseReaction {
+    /// Job callback function, or `undefined` when the spec handler is empty.
+    pub handler: Slot,
+    /// Internal object holding the derived promise and its resolve/reject functions.
+    pub capability: GcField<JsCell>,
+}
+
 /// Environment binding.
 #[derive(Debug)]
 pub(crate) struct Binding {
@@ -254,6 +275,16 @@ pub(crate) struct JsCell {
     pub captured_target: GcField<JsCell>,
     /// `[[MapData]]` in insertion order. Empty on every other kind.
     pub entries: Vec<MapEntry>,
+    /// Promise `[[PromiseResult]]` (ECMA-262 §27.2).
+    pub promise_result: Slot,
+    /// Promise `[[PromiseFulfillReactions]]`, in FIFO order.
+    pub promise_fulfill_reactions: Vec<PromiseReaction>,
+    /// Promise `[[PromiseRejectReactions]]`, in FIFO order.
+    pub promise_reject_reactions: Vec<PromiseReaction>,
+    /// PromiseCapability `[[Resolve]]` storage (ECMA-262 §27.2.1.1).
+    pub capability_resolve: Slot,
+    /// PromiseCapability `[[Reject]]` storage (ECMA-262 §27.2.1.1).
+    pub capability_reject: Slot,
 }
 
 impl JsCell {
@@ -298,6 +329,11 @@ impl JsCell {
             captured_target_imm: value::undef(),
             captured_target: GcField::null(),
             entries: Vec::new(),
+            promise_result: Slot::undef(),
+            promise_fulfill_reactions: Vec::new(),
+            promise_reject_reactions: Vec::new(),
+            capability_resolve: Slot::undef(),
+            capability_reject: Slot::undef(),
         }
     }
 }
@@ -312,8 +348,9 @@ fn update_slot(slot: &mut Slot, updater: &mut PointerUpdater<'_>) {
 
 // SAFETY: every GcField in JsCell is visited here and in update_pointers:
 // proto, each property value/getter/setter, each element slot, env, home, parent,
-// target, captured this, captured new.target, each binding slot, and each map
-// entry key and value.
+// target, captured this, captured new.target, each binding slot, each map entry
+// key and value, the promise result, both promise reaction handler/capability
+// lists, and both promise capability function slots.
 // String, Vec, and BTreeMap payloads own their bytes; they are not compressed pointers.
 #[allow(unsafe_code)]
 unsafe impl Trace for JsCell {
@@ -340,6 +377,17 @@ unsafe impl Trace for JsCell {
             mark_slot(&entry.key, tracer);
             mark_slot(&entry.value, tracer);
         }
+        mark_slot(&self.promise_result, tracer);
+        for reaction in &self.promise_fulfill_reactions {
+            mark_slot(&reaction.handler, tracer);
+            tracer.mark_field(&reaction.capability);
+        }
+        for reaction in &self.promise_reject_reactions {
+            mark_slot(&reaction.handler, tracer);
+            tracer.mark_field(&reaction.capability);
+        }
+        mark_slot(&self.capability_resolve, tracer);
+        mark_slot(&self.capability_reject, tracer);
     }
 
     fn update_pointers(&mut self, updater: &mut PointerUpdater<'_>) {
@@ -365,6 +413,17 @@ unsafe impl Trace for JsCell {
             update_slot(&mut entry.key, updater);
             update_slot(&mut entry.value, updater);
         }
+        update_slot(&mut self.promise_result, updater);
+        for reaction in &mut self.promise_fulfill_reactions {
+            update_slot(&mut reaction.handler, updater);
+            updater.update_field(&mut reaction.capability);
+        }
+        for reaction in &mut self.promise_reject_reactions {
+            update_slot(&mut reaction.handler, updater);
+            updater.update_field(&mut reaction.capability);
+        }
+        update_slot(&mut self.capability_resolve, updater);
+        update_slot(&mut self.capability_reject, updater);
     }
 }
 
@@ -434,6 +493,20 @@ impl SnapshotCodec for JsCell {
             encode_slot(&mut out, &entry.key);
             encode_slot(&mut out, &entry.value);
             out.push(u8::from(entry.empty));
+        }
+        // Promise state is a second tail. Images written before Promise existed end here.
+        encode_slot(&mut out, &self.promise_result);
+        encode_slot(&mut out, &self.capability_resolve);
+        encode_slot(&mut out, &self.capability_reject);
+        push_u32(&mut out, u32_len(self.promise_fulfill_reactions.len())?);
+        for reaction in &self.promise_fulfill_reactions {
+            encode_slot(&mut out, &reaction.handler);
+            push_u32(&mut out, reaction.capability.raw().raw());
+        }
+        push_u32(&mut out, u32_len(self.promise_reject_reactions.len())?);
+        for reaction in &self.promise_reject_reactions {
+            encode_slot(&mut out, &reaction.handler);
+            push_u32(&mut out, reaction.capability.raw().raw());
         }
         Ok(out)
     }
@@ -538,6 +611,26 @@ impl SnapshotCodec for JsCell {
                     key: decode_slot(&mut cur, edges)?,
                     value: decode_slot(&mut cur, edges)?,
                     empty: cur.u8()? == 1,
+                });
+            }
+        }
+        // Promise records are a later tail. A pre-Promise image ends after Map records.
+        if cur.i < cur.bytes.len() {
+            cell.promise_result = decode_slot(&mut cur, edges)?;
+            cell.capability_resolve = decode_slot(&mut cur, edges)?;
+            cell.capability_reject = decode_slot(&mut cur, edges)?;
+            let fulfill_len = cur.u32()?;
+            for _ in 0..fulfill_len {
+                cell.promise_fulfill_reactions.push(PromiseReaction {
+                    handler: decode_slot(&mut cur, edges)?,
+                    capability: edges.field(CompressedPtr::from_raw(cur.u32()?)),
+                });
+            }
+            let reject_len = cur.u32()?;
+            for _ in 0..reject_len {
+                cell.promise_reject_reactions.push(PromiseReaction {
+                    handler: decode_slot(&mut cur, edges)?,
+                    capability: edges.field(CompressedPtr::from_raw(cur.u32()?)),
                 });
             }
         }

@@ -165,7 +165,7 @@ impl<'gc> Interp<'gc> {
         Ok(parse_key(&self.to_property_key(val)?))
     }
 
-    pub(super) fn def_val(
+    pub(crate) fn def_val(
         &mut self,
         obj: Gc<'gc, JsCell>,
         key: &PKey,
@@ -3277,7 +3277,7 @@ impl<'gc> Interp<'gc> {
         Ok(Invoke::Pushed)
     }
 
-    pub(super) fn construct(
+    pub(crate) fn construct(
         &mut self,
         callee: Val<'gc>,
         args: Vec<Val<'gc>>,

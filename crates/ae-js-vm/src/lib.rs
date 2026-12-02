@@ -53,9 +53,15 @@
 //! Values are NaN-boxed. Objects live in the `ae-gc` cage; a slot's compressed
 //! bits are rebuilt from its [`ae_gc::GcField`] after a moving collection.
 //!
-//! Absent from this tier: modules, `async`, generators, `Proxy`,
-//! `Intl`, `Promise`, `Temporal`, `Date`, `SharedArrayBuffer`, `Atomics`,
-//! and `@@species`. Typed-array `map`, `filter`, `slice`, and `subarray` use
+//! Promise objects (ECMA-262 §27.2) are present for the constructor,
+//! `then`/`catch`, `Promise.resolve`, and `Promise.reject`. Reaction and thenable
+//! jobs use the realm's FIFO microtask checkpoint after the outermost script.
+//! Absent from this tier: modules, `async`, generators, `Proxy`, `Intl`,
+//! `Temporal`, `Date`, `SharedArrayBuffer`, `Atomics`, and `@@species`.
+//! Promise combinators (`all`, `race`, `allSettled`, `any`, `try`,
+//! `withResolvers`), `Promise.prototype.finally`, and host rejection tracking are
+//! also absent. Because `@@species` is undefined, promise chaining uses `%Promise%`.
+//! Typed-array `map`, `filter`, `slice`, and `subarray` use
 //! the receiver's constructor because `@@species` is undefined. `from`, `of`,
 //! `reduce`, `reduceRight`, `sort`, `find`, `findIndex`, `some`, `every`,
 //! `keys`, `entries`, `findLast`, `findLastIndex`, `copyWithin`, `lastIndexOf`,
@@ -1284,6 +1290,248 @@ mod tests {
         fresh.collect_major()?;
         assert_eq!(fresh.external_handle_count(), 1);
         assert_eq!(eval(&mut fresh, "keep[0]")?, "7");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_constructor_then_catch_and_fifo_microtasks() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.3.1, §27.2.5.1, §27.2.5.4, and §27.2.2.1.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "typeof Promise === 'function' && typeof Promise.resolve === 'function' && typeof Promise.reject === 'function' && typeof Promise.prototype.then === 'function' && typeof Promise.prototype.catch === 'function' && Promise.length === 1 && Promise.resolve.length === 1 && Promise.prototype.constructor === Promise",
+            )?,
+            "true"
+        );
+        eval(
+            &mut realm,
+            "var before = -1; var out = []; var p = new Promise(function(resolve, reject) { out.push('executor'); resolve(3); out.push('after'); }); var chained = p.then(function(v) { out.push('first:' + v); return v + 1; }); before = out.length;",
+        )?;
+        assert_eq!(eval(&mut realm, "before")?, "2");
+        assert_eq!(eval(&mut realm, "out.join(',')")?, "executor,after,first:3");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "chained instanceof Promise && chained !== p && Object.getPrototypeOf(p) === Promise.prototype"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "class SubPromise extends Promise {} var sub = new SubPromise(function(resolve) { resolve(1); }); sub instanceof SubPromise && sub instanceof Promise",
+            )?,
+            "true"
+        );
+        eval(
+            &mut realm,
+            "var subStatic = SubPromise.resolve(2); var subChain = sub.then(function(v) { return v; });",
+        )?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "subStatic instanceof SubPromise && subChain instanceof Promise && (subChain instanceof SubPromise) === false",
+            )?,
+            "true"
+        );
+
+        eval(
+            &mut realm,
+            "var fifo = []; var base = Promise.resolve(1); base.then(function(v) { fifo.push('a' + v); return v + 1; }).then(function(v) { fifo.push('b' + v); }); base.then(function(v) { fifo.push('c' + v); });",
+        )?;
+        assert_eq!(eval(&mut realm, "fifo.join(',')")?, "a1,c1,b2");
+
+        eval(
+            &mut realm,
+            "var caught = ''; Promise.reject(5).then(function(v) { caught = 'bad'; return v; }).catch(function(reason) { return reason + 1; }).then(function(v) { caught = String(v); });",
+        )?;
+        assert_eq!(eval(&mut realm, "caught")?, "6");
+
+        eval(
+            &mut realm,
+            "var thrown = false; Promise.resolve(1).then(function() { throw new TypeError('callback'); }).catch(function(error) { thrown = error instanceof TypeError && error.message === 'callback'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "thrown")?, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_resolution_rejection_edges_and_thenables() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.1.3, §27.2.1.3.1–2, §27.2.4.6–7, and §27.2.2.2.
+        eval(
+            &mut realm,
+            "var first = 0; new Promise(function(resolve, reject) { resolve(1); reject(2); resolve(3); }).then(function(v) { first = v; });",
+        )?;
+        assert_eq!(eval(&mut realm, "first")?, "1");
+
+        eval(
+            &mut realm,
+            "var executorReject = ''; new Promise(function(resolve, reject) { throw 'boom'; }).catch(function(reason) { executorReject = reason; });",
+        )?;
+        assert_eq!(eval(&mut realm, "executorReject")?, "boom");
+
+        eval(
+            &mut realm,
+            "var resolveSelf; var selfPromise = new Promise(function(resolve) { resolveSelf = resolve; }); resolveSelf(selfPromise); var selfRejected = false; selfPromise.catch(function(error) { selfRejected = error instanceof TypeError; });",
+        )?;
+        assert_eq!(eval(&mut realm, "selfRejected")?, "true");
+
+        eval(
+            &mut realm,
+            "var thenableValue = 0; var thenable = { then: function(resolve, reject) { resolve(7); } }; Promise.resolve(thenable).then(function(v) { thenableValue = v; });",
+        )?;
+        assert_eq!(eval(&mut realm, "thenableValue")?, "7");
+
+        eval(
+            &mut realm,
+            "var nestedValue = 0; var inner = { then: function(resolve) { resolve(8); } }; var outer = { then: function(resolve) { resolve(inner); } }; Promise.resolve(outer).then(function(v) { nestedValue = v; });",
+        )?;
+        assert_eq!(eval(&mut realm, "nestedValue")?, "8");
+
+        eval(
+            &mut realm,
+            "var getterRejected = false; var evil = {}; Object.defineProperty(evil, 'then', { get: function() { throw 'getter'; } }); Promise.resolve(evil).catch(function(reason) { getterRejected = reason === 'getter'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "getterRejected")?, "true");
+
+        eval(
+            &mut realm,
+            "var same = Promise.resolve(11); var sameResult = Promise.resolve(same) === same; var rejectedReason = ''; Promise.reject('why').catch(function(reason) { rejectedReason = reason; });",
+        )?;
+        assert_eq!(
+            eval(&mut realm, "sameResult && rejectedReason === 'why'")?,
+            "true"
+        );
+
+        eval(
+            &mut realm,
+            "var fulfillPass = 0; Promise.resolve(4).then().then(function(v) { fulfillPass = v; });",
+        )?;
+        assert_eq!(eval(&mut realm, "fulfillPass")?, "4");
+
+        eval(
+            &mut realm,
+            "var plain = { then: 1 }; var plainSame = false; Promise.resolve(plain).then(function(v) { plainSame = v === plain; });",
+        )?;
+        assert_eq!(eval(&mut realm, "plainSame")?, "true");
+
+        eval(
+            &mut realm,
+            "var thenThrow = ''; var throwingThenable = { then: function() { throw 'thenfail'; } }; Promise.resolve(throwingThenable).catch(function(reason) { thenThrow = reason; });",
+        )?;
+        assert_eq!(eval(&mut realm, "thenThrow")?, "thenfail");
+
+        eval(
+            &mut realm,
+            "var thenReject = ''; var rejectingThenable = { then: function(resolve, reject) { reject('no'); } }; Promise.resolve(rejectingThenable).catch(function(reason) { thenReject = reason; });",
+        )?;
+        assert_eq!(eval(&mut realm, "thenReject")?, "no");
+
+        eval(
+            &mut realm,
+            "var innerResolve; var innerPending = new Promise(function(resolve) { innerResolve = resolve; }); var adoptedValue = 0; var adopting = new Promise(function(resolve) { resolve(innerPending); }); adopting.then(function(v) { adoptedValue = v; }); innerResolve(12);",
+        )?;
+        assert_eq!(eval(&mut realm, "adoptedValue")?, "12");
+
+        eval(
+            &mut realm,
+            "var pendingOrder = []; var resolveOrdered; var ordered = new Promise(function(resolve) { resolveOrdered = resolve; }); ordered.then(function(v) { pendingOrder.push('first' + v); }); ordered.then(function(v) { pendingOrder.push('second' + v); }); resolveOrdered(1);",
+        )?;
+        assert_eq!(
+            eval(&mut realm, "pendingOrder.join(',')")?,
+            "first1,second1"
+        );
+
+        eval(
+            &mut realm,
+            "var boundOut = 0; var extracted; var boundPromise = new Promise(function(resolve) { extracted = resolve; }); boundPromise.then(function(v) { boundOut = v; }); var boundResolve = extracted.bind(undefined); boundResolve(6);",
+        )?;
+        assert_eq!(eval(&mut realm, "boundOut")?, "6");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_errors_brands_and_checkpoint_after_abrupt_completion() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.3.1, §27.2.5.4, and §27.2.4.6–7.
+        for source in [
+            "Promise(function(resolve) { resolve(1); })",
+            "new Promise(1)",
+            "new Promise()",
+            "Promise.prototype.then.call({}, function() {}, function() {})",
+            "Promise.prototype.then.call(Promise.prototype, function() {}, function() {})",
+            "Promise.resolve.call(1, 1)",
+            "Promise.reject.call(1, 1)",
+        ] {
+            assert_throws(&mut realm, source, "TypeError")?;
+        }
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Object.prototype.toString.call(Promise.resolve(1))"
+            )?,
+            "[object Promise]"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Promise.resolve.call(Promise, 4) instanceof Promise"
+            )?,
+            "true"
+        );
+
+        match realm.eval("var abruptCheckpoint = false; Promise.resolve(1).then(function() { abruptCheckpoint = true; }); throw 'script';") {
+            Err(VmError::Exception { .. }) => {}
+            other => {
+                return Err(VmError::Host(format!(
+                    "expected script exception, got {other:?}"
+                )));
+            }
+        }
+        assert_eq!(eval(&mut realm, "abruptCheckpoint")?, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_reactions_survive_snapshot_and_gc() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.2.1. The queued reaction graph is ordinary GC data:
+        // promise, handler closure environment, capability, and derived promise all
+        // remain strongly connected across snapshot and moving collection.
+        eval(
+            &mut realm,
+            "var resolveLater; var suffix = '!'; var observed = ''; var pending = new Promise(function(resolve) { resolveLater = resolve; }); var derived = pending.then(function(v) { observed = String(v) + suffix; return v + 1; }); var chainedValue = 0; derived.then(function(v) { chainedValue = v; });",
+        )?;
+        let saved = realm.snapshot()?;
+        eval(
+            &mut realm,
+            "for (var i = 0; i < 40; i++) { var garbage = { index: i, values: [i, i + 1] }; } garbage = null;",
+        )?;
+        realm.restore(&saved)?;
+        realm.collect_minor()?;
+        eval(&mut realm, "resolveLater(9);")?;
+        assert_eq!(eval(&mut realm, "observed")?, "9!");
+        assert_eq!(eval(&mut realm, "chainedValue")?, "10");
+        realm.collect_major()?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "pending instanceof Promise && derived instanceof Promise && observed === '9!' && chainedValue === 10"
+            )?,
+            "true"
+        );
+
+        eval(
+            &mut realm,
+            "var keptResolve; var captured = new Promise(function(resolve) { keptResolve = resolve; }); var capturedValue = 0; captured.then(function(v) { capturedValue = v; });",
+        )?;
+        let resolving_snapshot = realm.snapshot()?;
+        realm.restore(&resolving_snapshot)?;
+        realm.collect_minor()?;
+        eval(&mut realm, "keptResolve(42);")?;
+        assert_eq!(eval(&mut realm, "capturedValue")?, "42");
         Ok(())
     }
 }

@@ -305,3 +305,39 @@ fn active_data_accepts_memory_index_before_plain_offset_expression() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn shared_tables_preserve_cross_instance_function_identity() -> Result<(), String> {
+    let report = run(r#"
+        (module $exporter
+          (type (func (result i32)))
+          (table (export "tab") 10 funcref)
+          (elem (i32.const 2) $g $g $g $g)
+          (func $g (result i32) (i32.const 4))
+          (func (export "h") (result i32) (i32.const -4))
+          (func (export "call") (param i32) (result i32)
+            (call_indirect (type 0) (local.get 0)))
+        )
+        (register "exporter" $exporter)
+        (module
+          (type (func (result i32)))
+          (func $h (import "exporter" "h") (result i32))
+          (table (import "exporter" "tab") 5 funcref)
+          (elem (i32.const 1) $i $h)
+          (func $i (result i32) (i32.const 6))
+          (func (export "call") (param i32) (result i32)
+            (call_indirect (type 0) (local.get 0)))
+        )
+        (assert_return (invoke $exporter "call" (i32.const 1)) (i32.const 6))
+        (assert_return (invoke $exporter "call" (i32.const 2)) (i32.const -4))
+        (assert_return (invoke $exporter "call" (i32.const 3)) (i32.const 4))
+        (assert_return (invoke "call" (i32.const 1)) (i32.const 6))
+        (assert_return (invoke "call" (i32.const 2)) (i32.const -4))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

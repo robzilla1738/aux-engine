@@ -6695,7 +6695,7 @@ fn exnref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
             .ok_or(Error::broken("exception"))?,
     )?;
     assert_eq!(mem_i32(&instance.memory("mem")?)?, 9);
-    assert_eq!(instance.exception(kept)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(kept)?, (0, vec![Value::I32(7)]));
     let teed = exn_id(
         instance
             .invoke("tee", &[])?
@@ -6703,8 +6703,8 @@ fn exnref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
             .ok_or(Error::broken("exception"))?,
     )?;
     assert_eq!(mem_i32(&instance.memory("mem")?)?, 4);
-    assert_eq!(instance.exception(teed)?, (0, &[Value::I32(7)][..]));
-    assert_eq!(instance.exception(kept)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(teed)?, (0, vec![Value::I32(7)]));
+    assert_eq!(instance.exception(kept)?, (0, vec![Value::I32(7)]));
 
     let number = single(
         &[1, 0x60, 0, 0],
@@ -6774,13 +6774,13 @@ fn exnref_global_keeps_a_caught_exception() -> Result<(), Error> {
     assert_eq!(instance.global("slot")?, Value::ExnRef(None));
     assert_eq!(only_i32(instance.invoke("store", &[])?)?, 5);
     let first = exn_id(instance.global("slot")?)?;
-    assert_eq!(instance.exception(first)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(first)?, (0, vec![Value::I32(7)]));
     assert_eq!(instance.global("num")?, Value::I32(5));
     assert_eq!(only_i32(instance.invoke("replace", &[])?)?, 5);
     let second = exn_id(instance.global("slot")?)?;
     assert_ne!(first, second);
-    assert_eq!(instance.exception(second)?, (0, &[Value::I32(9)][..]));
-    assert_eq!(instance.exception(first)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(second)?, (0, vec![Value::I32(9)]));
+    assert_eq!(instance.exception(first)?, (0, vec![Value::I32(7)]));
     assert_eq!(instance.global("num")?, Value::I32(5));
     assert_eq!(instance.global("n")?, Value::ExnRef(None));
 
@@ -6952,7 +6952,7 @@ fn exnref_null_tests_follow_the_reference() -> Result<(), Error> {
     assert_eq!(only_i32(instance.invoke("brlive", &[])?)?, 9);
     assert_eq!(only_i32(instance.invoke("brnn", &[])?)?, 4);
     let branched = exn_id(instance.global("slot")?)?;
-    assert_eq!(instance.exception(branched)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(branched)?, (0, vec![Value::I32(7)]));
     assert_eq!(only_i32(instance.invoke("brfall", &[])?)?, 3);
     assert_eq!(exn_id(instance.global("slot")?)?, branched);
 
@@ -7052,7 +7052,7 @@ fn exnref_param_and_result_round_trip() -> Result<(), Error> {
     assert_eq!(only_i32(instance.invoke("nullish", &[])?)?, 5);
     assert_eq!(only_i32(instance.invoke("live", &[])?)?, 5);
     let live = exn_id(instance.global("slot")?)?;
-    assert_eq!(instance.exception(live)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(live)?, (0, vec![Value::I32(7)]));
     assert_eq!(mem_i32(&instance.memory("mem")?)?, 5);
     assert_eq!(only_i32(instance.invoke("byref", &[])?)?, 5);
     assert_eq!(instance.global("slot")?, Value::ExnRef(None));
@@ -7060,7 +7060,7 @@ fn exnref_param_and_result_round_trip() -> Result<(), Error> {
     assert_eq!(only_i32(instance.invoke("tail", &[])?)?, 5);
     assert_eq!(mem_i32(&instance.memory("mem")?)?, 5);
     assert_eq!(instance.global("slot")?, Value::ExnRef(None));
-    assert_eq!(instance.exception(live)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(live)?, (0, vec![Value::I32(7)]));
     assert_eq!(only_i32(instance.invoke("pass", &[])?)?, 0);
     let made = exn_id(
         instance
@@ -7068,14 +7068,14 @@ fn exnref_param_and_result_round_trip() -> Result<(), Error> {
             .pop()
             .ok_or(Error::broken("exception"))?,
     )?;
-    assert_eq!(instance.exception(made)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(made)?, (0, vec![Value::I32(7)]));
     let rounded = exn_id(
         instance
             .invoke("round", &[])?
             .pop()
             .ok_or(Error::broken("exception"))?,
     )?;
-    assert_eq!(instance.exception(rounded)?, (0, &[Value::I32(7)][..]));
+    assert_eq!(instance.exception(rounded)?, (0, vec![Value::I32(7)]));
     assert!(matches!(
         instance.invoke("take", &[Value::ExnRef(None)]),
         Err(Error::Invalid {

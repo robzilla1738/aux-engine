@@ -23,8 +23,8 @@ use super::{
     WasmConst, WasmExecutionError, WasmExecutionErrorKind, WasmExecutor, WasmValue, WastModule,
 };
 use ae_wasm::{
-    AbstractHeap, Error as EngineError, HeapType, ImportValue, Instance, Module, Trap, ValType,
-    Value,
+    AbstractHeap, Error as EngineError, HeapType, ImportValue, Instance, Module, Store, Trap,
+    ValType, Value,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -42,6 +42,7 @@ struct StoredModule {
 
 #[derive(Default)]
 struct ExecutorState {
+    store: Store,
     instances: Vec<Rc<RefCell<InstanceEntry>>>,
     named_instances: BTreeMap<String, usize>,
     module_definitions: BTreeMap<String, StoredModule>,
@@ -107,7 +108,8 @@ impl AeWasmExecutor {
     ) -> Result<Rc<RefCell<InstanceEntry>>, WasmExecutionError> {
         let imports = self.build_imports(&stored.module)?;
         let exports = stored.module.export_entries().to_vec();
-        let instance = Instance::instantiate(&stored.module, imports)
+        let store = self.state.borrow().store.clone();
+        let instance = Instance::instantiate_in_store(&stored.module, imports, &store)
             .map_err(|err| engine_error(err, Phase::Instantiation))?;
         Ok(Rc::new(RefCell::new(InstanceEntry {
             instance,
@@ -604,46 +606,22 @@ fn registered_import(
             Ok(ImportValue::SharedMemory(memory))
         }
         ae_wasm::ImportKind::Table => {
-            let borrowed = entry
+            let table = entry
                 .try_borrow()
-                .map_err(|_| WasmExecutionError::harness("reentrant table import"))?;
-            if let Ok(slots) = borrowed.instance.table(name) {
-                let maximum = borrowed
-                    .module
-                    .exported_table_limits(name)
-                    .and_then(|(_, maximum)| maximum);
-                Ok(ImportValue::Table {
-                    slots: slots.to_vec(),
-                    maximum,
-                })
-            } else if let Ok(slots) = borrowed.instance.extern_table(name) {
-                let maximum = borrowed
-                    .module
-                    .exported_table_limits(name)
-                    .and_then(|(_, maximum)| maximum);
-                Ok(ImportValue::ExternTable {
-                    slots: slots.to_vec(),
-                    maximum,
-                })
-            } else {
-                Err(incompatible())
-            }
+                .map_err(|_| WasmExecutionError::harness("reentrant table import"))?
+                .instance
+                .shared_table(name)
+                .map_err(|err| engine_error(err, Phase::Action))?;
+            Ok(ImportValue::SharedTable(table))
         }
         ae_wasm::ImportKind::Func => {
-            let target = Rc::clone(entry);
-            let export_name = name.to_string();
-            Ok(ImportValue::Func(Box::new(move |args| {
-                let Ok(mut borrowed) = target.try_borrow_mut() else {
-                    return Err(Trap::HostSignature);
-                };
-                borrowed
-                    .instance
-                    .invoke(&export_name, args)
-                    .map_err(|err| match err {
-                        EngineError::Trap(trap) => trap,
-                        _ => Trap::HostSignature,
-                    })
-            })))
+            let func = entry
+                .try_borrow()
+                .map_err(|_| WasmExecutionError::harness("reentrant function import"))?
+                .instance
+                .shared_func(name)
+                .map_err(|err| engine_error(err, Phase::Action))?;
+            Ok(ImportValue::SharedFunc(func))
         }
         ae_wasm::ImportKind::Tag => {
             let identity = entry

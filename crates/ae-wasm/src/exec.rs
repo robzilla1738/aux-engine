@@ -76,7 +76,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 use crate::error::{Error, Trap};
 use crate::module::{
@@ -109,7 +109,7 @@ pub enum Value {
     F64(u64),
     /// v128 bits in little-endian byte order.
     V128([u8; 16]),
-    /// Null is `None`. `Some` is a function index in this module.
+    /// Null is `None`. `Some` is a function instance address in this store.
     FuncRef(Option<u32>),
     /// Null is `None`. `Some` is an index in this instance's exception store.
     ExnRef(Option<u32>),
@@ -169,10 +169,48 @@ impl SharedMemory {
     }
 }
 
+/// Shared storage for one linked table.
+///
+/// Function entries are store-wide function instance addresses, so a table can
+/// be shared by instances defined by different modules without losing the
+/// function instance that each entry denotes.
+#[derive(Clone, Debug)]
+pub struct SharedTable {
+    inner: Rc<RefCell<TableInstance>>,
+    store: u64,
+}
+
+impl SharedTable {
+    fn new(table: TableInstance, store: u64) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(table)),
+            store,
+        }
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, TableInstance> {
+        self.inner.borrow()
+    }
+
+    pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, TableInstance> {
+        self.inner.borrow_mut()
+    }
+
+    pub(crate) fn store_id(&self) -> u64 {
+        self.store
+    }
+}
+
 /// One instantiation import, in module order.
 pub enum ImportValue {
-    /// Host function. It cannot re-enter the instance.
+    /// Host function. It cannot re-enter the store while the store is active.
     Func(HostFunc),
+    /// Function instance exported by another instance in the same store.
+    SharedFunc(u32),
     /// Page-aligned memory image and optional maximum, in pages.
     Memory {
         /// Initial bytes. The length must be a multiple of 64 KiB.
@@ -200,6 +238,8 @@ pub enum ImportValue {
         /// Host maximum. Instantiation keeps this when it is within the declared limit.
         maximum: Option<u32>,
     },
+    /// Shared table exported by another instance in the same store.
+    SharedTable(SharedTable),
     /// Host provides a fresh imported tag. The module declares its type.
     Tag,
     /// Shared tag identity exported by another instance.
@@ -210,6 +250,9 @@ impl fmt::Debug for ImportValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Func(_) => formatter.write_str("Func(..)"),
+            Self::SharedFunc(address) => {
+                formatter.debug_tuple("SharedFunc").field(address).finish()
+            }
             Self::SharedMemory(_) => formatter.write_str("SharedMemory(..)"),
             Self::Memory { bytes, maximum } => formatter
                 .debug_struct("Memory")
@@ -226,6 +269,7 @@ impl fmt::Debug for ImportValue {
                 .field("slots", &slots.len())
                 .field("maximum", maximum)
                 .finish(),
+            Self::SharedTable(_) => formatter.write_str("SharedTable(..)"),
             Self::ExternTable { slots, maximum } => formatter
                 .debug_struct("ExternTable")
                 .field("slots", &slots.len())
@@ -285,9 +329,12 @@ impl TableSlots {
 }
 
 #[derive(Debug)]
-struct TableInstance {
+pub(crate) struct TableInstance {
     slots: TableSlots,
+    /// Static minimum from the table type that created this store object.
+    minimum: u32,
     maximum: Option<u32>,
+    nullable: bool,
 }
 
 impl TableInstance {
@@ -320,6 +367,7 @@ struct Frame {
 const MAX_WASM_ACTIVATIONS: usize = 16384;
 
 struct Activation {
+    env: usize,
     func: usize,
     locals: Vec<Value>,
     stack: Vec<Value>,
@@ -342,232 +390,493 @@ struct Exception {
     payload: Vec<Value>,
 }
 
-/// Instantiated module.
-#[derive(Debug)]
-pub struct Instance {
-    module: Module,
-    memories: Vec<SharedMemory>,
-    globals: Vec<SharedGlobal>,
-    hosts: Vec<Option<HostFn>>,
-    /// Each table owns its slots and effective maximum.
-    tables: Vec<TableInstance>,
-    /// Linked identity of each module-local tag index.
-    tag_identities: Vec<u32>,
-    /// Exceptions allocated by `catch_ref`, in allocation order.
+static NEXT_STORE_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+/// One WebAssembly store shared by linked instances.
+///
+/// Use one store for every instance that may exchange references. Independent
+/// uses may create independent stores through [`Instance::instantiate`].
+#[derive(Clone, Debug)]
+pub struct Store {
+    inner: Rc<RefCell<StoreInner>>,
+    identity: u64,
+}
+
+impl Store {
+    /// Create an empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(StoreInner::default())),
+            identity: NEXT_STORE_IDENTITY.fetch_add(1, AtomicOrdering::Relaxed),
+        }
+    }
+
+    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, StoreInner> {
+        self.inner.borrow()
+    }
+
+    pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, StoreInner> {
+        self.inner.borrow_mut()
+    }
+
+    pub(crate) fn identity(&self) -> u64 {
+        self.identity
+    }
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StoreInner {
+    funcs: Vec<FuncInst>,
+    instances: Vec<InstanceEnv>,
     exceptions: Vec<Exception>,
 }
 
+struct FuncInst {
+    ty: FuncType,
+    kind: FuncInstKind,
+}
+
+impl fmt::Debug for FuncInst {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FuncInst")
+            .field("ty", &self.ty)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+enum FuncInstKind {
+    Host(HostFn),
+    Wasm { env: usize, index: usize },
+}
+
+/// Runtime objects indexed by one module instance.
+#[derive(Debug)]
+pub(crate) struct InstanceEnv {
+    module: Module,
+    memories: Vec<SharedMemory>,
+    globals: Vec<SharedGlobal>,
+    /// Module-local function index to store function instance address.
+    funcs: Vec<u32>,
+    tables: Vec<SharedTable>,
+    /// Linked identity of each module-local tag index.
+    tag_identities: Vec<u32>,
+}
+
+/// Instantiated module in one store.
+#[derive(Clone, Debug)]
+pub struct Instance {
+    store: Store,
+    env: usize,
+}
+
 impl Instance {
-    /// Link `imports` in section order and evaluate global initializers.
+    /// Instantiate in a fresh store.
     ///
-    /// Active elements and active data are applied first. The start function,
-    /// when present, then runs once. Spec: WebAssembly 3.0 §4.7.
+    /// Use [`Self::instantiate_in_store`] when several modules must exchange
+    /// function or table references by identity.
     ///
     /// # Errors
     /// The import vector does not match the module, a memory or table cannot
     /// be reserved, an active element does not fit in the table, an active
     /// data segment does not fit in memory, or the start function traps.
     pub fn instantiate(module: &Module, imports: Vec<ImportValue>) -> Result<Self, Error> {
+        let store = Store::new();
+        Self::instantiate_in_store(module, imports, &store)
+    }
+
+    /// Instantiate in `store`, linking mutable objects and references by identity.
+    ///
+    /// Function instance allocation and writes to shared objects are store
+    /// mutations. As required by instantiation semantics, writes completed
+    /// before a later element, data, or start-function failure remain in the
+    /// store even though no instance is returned.
+    ///
+    /// # Errors
+    /// The import vector does not match the module, an import belongs to a
+    /// different store or has an incompatible shape, allocation fails, an
+    /// active segment is out of range, or the start function traps.
+    pub fn instantiate_in_store(
+        module: &Module,
+        imports: Vec<ImportValue>,
+        store: &Store,
+    ) -> Result<Self, Error> {
         if imports.len() != module.imports.len() {
             return Err(Error::link("import count"));
         }
-        let mut memories = Vec::new();
-        memories
-            .try_reserve(module.memories.len())
-            .map_err(|_| Error::resource("memory"))?;
-        for memory in &module.memories {
-            memories.push(SharedMemory::new(LinearMemory {
-                bytes: Vec::new(),
-                minimum: 0,
-                pages: 0,
-                maximum: None,
-            }));
-            if !memory.imported {
-                let index = memories.len() - 1;
-                memories[index] = SharedMemory::new(allocate_memory(memory.ty)?);
+        let mut import_values = imports.into_iter().map(Some).collect::<Vec<_>>();
+        let env_index = store.borrow().instances.len();
+        let mut funcs_map = vec![u32::MAX; module.funcs.len()];
+
+        {
+            let mut inner = store.borrow_mut();
+
+            // Allocate function imports in function-index order, followed by
+            // defined functions. This preserves the module's function index
+            // space as a view over stable store addresses.
+            let mut func_imports = module
+                .imports
+                .iter()
+                .enumerate()
+                .filter(|(_, import)| import.kind == ImportKind::Func)
+                .collect::<Vec<_>>();
+            func_imports.sort_by_key(|(_, import)| import.index);
+            for (position, import) in func_imports {
+                let local = to_index(import.index)?;
+                let ty = module
+                    .func_type(import.index)
+                    .map_err(|_| Error::link("function import"))?
+                    .clone();
+                let value = import_values
+                    .get_mut(position)
+                    .and_then(Option::take)
+                    .ok_or(Error::link("function import"))?;
+                let address = match value {
+                    ImportValue::Func(func) => allocate_func(
+                        &mut inner,
+                        FuncInst {
+                            ty,
+                            kind: FuncInstKind::Host(HostFn(func)),
+                        },
+                    )?,
+                    ImportValue::SharedFunc(address) => {
+                        let actual = inner
+                            .funcs
+                            .get(to_index(address)?)
+                            .ok_or(Error::link("function import"))?;
+                        if actual.ty != ty {
+                            return Err(Error::link("function import"));
+                        }
+                        address
+                    }
+                    ImportValue::Memory { .. }
+                    | ImportValue::SharedMemory(_)
+                    | ImportValue::Global(_)
+                    | ImportValue::SharedGlobal(_)
+                    | ImportValue::Table { .. }
+                    | ImportValue::ExternTable { .. }
+                    | ImportValue::SharedTable(_)
+                    | ImportValue::Tag
+                    | ImportValue::SharedTag(_) => return Err(Error::link("import kind")),
+                };
+                *funcs_map
+                    .get_mut(local)
+                    .ok_or(Error::link("function import"))? = address;
             }
-        }
-        let mut globals = Vec::new();
-        globals
-            .try_reserve(module.globals.len())
-            .map_err(|_| Error::resource("globals"))?;
-        for global in &module.globals {
-            // A non-null funcref has no default. This null does not fit that
-            // type. The import or initializer overwrites it, and the check
-            // below refuses to publish a value that still does not fit.
-            let value = if global.ty.ty.is_nonnull_funcref() {
-                Value::FuncRef(None)
-            } else if global.ty.ty.is_externref() && !global.ty.ty.is_nullable_externref() {
-                Value::ExternRef(None)
-            } else {
-                zero_of(global.ty.ty)?
-            };
-            globals.push(SharedGlobal::new(value));
-        }
-        let mut tables = Vec::new();
-        tables
-            .try_reserve(module.tables.len())
-            .map_err(|_| Error::resource("tables"))?;
-        for declared in &module.tables {
-            check_table_limits(*declared)?;
-            let len = if declared.imported {
-                0
-            } else {
-                to_index(declared.minimum)?
-            };
-            tables.push(TableInstance {
-                slots: null_slots(declared.kind, len)?,
-                maximum: declared.maximum,
+
+            for (index, func) in module.funcs.iter().enumerate() {
+                if matches!(func.kind, FuncKind::Import) {
+                    continue;
+                }
+                let raw = u32::try_from(index).map_err(|_| Error::resource("functions"))?;
+                let ty = module.func_type(raw)?.clone();
+                let address = allocate_func(
+                    &mut inner,
+                    FuncInst {
+                        ty,
+                        kind: FuncInstKind::Wasm {
+                            env: env_index,
+                            index,
+                        },
+                    },
+                )?;
+                funcs_map[index] = address;
+            }
+
+            let mut memories = Vec::new();
+            memories
+                .try_reserve(module.memories.len())
+                .map_err(|_| Error::resource("memory"))?;
+            for memory in &module.memories {
+                memories.push(SharedMemory::new(LinearMemory {
+                    bytes: Vec::new(),
+                    minimum: 0,
+                    pages: 0,
+                    maximum: None,
+                }));
+                if !memory.imported {
+                    let index = memories.len() - 1;
+                    memories[index] = SharedMemory::new(allocate_memory(memory.ty)?);
+                }
+            }
+
+            let mut globals = Vec::new();
+            globals
+                .try_reserve(module.globals.len())
+                .map_err(|_| Error::resource("globals"))?;
+            for global in &module.globals {
+                let value = if global.ty.ty.is_nonnull_funcref() {
+                    Value::FuncRef(None)
+                } else if global.ty.ty.is_externref() && !global.ty.ty.is_nullable_externref() {
+                    Value::ExternRef(None)
+                } else {
+                    zero_of(global.ty.ty)?
+                };
+                globals.push(SharedGlobal::new(value));
+            }
+
+            let mut tables = Vec::new();
+            tables
+                .try_reserve(module.tables.len())
+                .map_err(|_| Error::resource("tables"))?;
+            for declared in &module.tables {
+                check_table_limits(*declared)?;
+                let len = if declared.imported {
+                    0
+                } else {
+                    to_index(declared.minimum)?
+                };
+                tables.push(SharedTable::new(
+                    TableInstance {
+                        slots: null_slots(declared.kind, len)?,
+                        minimum: declared.minimum,
+                        maximum: declared.maximum,
+                        nullable: declared.nullable,
+                    },
+                    store.identity(),
+                ));
+            }
+
+            let mut tag_identities = module
+                .tags
+                .iter()
+                .map(|_| fresh_tag_identity())
+                .collect::<Vec<_>>();
+
+            for (position, import) in module.imports.iter().enumerate() {
+                if import.kind == ImportKind::Func {
+                    continue;
+                }
+                let value = import_values
+                    .get_mut(position)
+                    .and_then(Option::take)
+                    .ok_or(Error::link("import kind"))?;
+                match (import.kind, value) {
+                    (ImportKind::Memory, ImportValue::Memory { bytes, maximum }) => {
+                        let declared = module
+                            .memories
+                            .get(to_index(import.index)?)
+                            .ok_or(Error::link("memory import"))?
+                            .ty;
+                        let memory = import_memory(declared, bytes, maximum)?;
+                        let slot = memories
+                            .get_mut(to_index(import.index)?)
+                            .ok_or(Error::link("memory import"))?;
+                        *slot = SharedMemory::new(memory);
+                    }
+                    (ImportKind::Memory, ImportValue::SharedMemory(shared)) => {
+                        let declared = module
+                            .memories
+                            .get(to_index(import.index)?)
+                            .ok_or(Error::link("memory import"))?
+                            .ty;
+                        check_shared_memory(declared, &shared)?;
+                        let slot = memories
+                            .get_mut(to_index(import.index)?)
+                            .ok_or(Error::link("memory import"))?;
+                        *slot = shared;
+                    }
+                    (ImportKind::Table, ImportValue::Table { slots, maximum }) => {
+                        link_table(module, import.index, ElemKind::Func, slots.len(), maximum)?;
+                        check_func_slots(module, &slots)?;
+                        reject_null_slots(module, import.index, &slots)?;
+                        let slots = translate_func_slots(module, &funcs_map, &slots)?;
+                        let declared = module
+                            .tables
+                            .get(to_index(import.index)?)
+                            .copied()
+                            .ok_or(Error::link("table import"))?;
+                        let table = tables
+                            .get_mut(to_index(import.index)?)
+                            .ok_or(Error::link("table import"))?;
+                        let minimum =
+                            u32::try_from(slots.len()).map_err(|_| Error::link("table import"))?;
+                        *table = SharedTable::new(
+                            TableInstance {
+                                slots: TableSlots::Func(slots),
+                                minimum,
+                                maximum,
+                                nullable: declared.nullable,
+                            },
+                            store.identity(),
+                        );
+                    }
+                    (ImportKind::Table, ImportValue::ExternTable { slots, maximum }) => {
+                        link_table(module, import.index, ElemKind::Extern, slots.len(), maximum)?;
+                        reject_null_slots(module, import.index, &slots)?;
+                        let declared = module
+                            .tables
+                            .get(to_index(import.index)?)
+                            .copied()
+                            .ok_or(Error::link("table import"))?;
+                        let table = tables
+                            .get_mut(to_index(import.index)?)
+                            .ok_or(Error::link("table import"))?;
+                        let minimum =
+                            u32::try_from(slots.len()).map_err(|_| Error::link("table import"))?;
+                        *table = SharedTable::new(
+                            TableInstance {
+                                slots: TableSlots::Extern(slots),
+                                minimum,
+                                maximum,
+                                nullable: declared.nullable,
+                            },
+                            store.identity(),
+                        );
+                    }
+                    (ImportKind::Table, ImportValue::SharedTable(shared)) => {
+                        check_shared_table(module, import.index, &shared, store.identity())?;
+                        let table = tables
+                            .get_mut(to_index(import.index)?)
+                            .ok_or(Error::link("table import"))?;
+                        *table = shared;
+                    }
+                    (ImportKind::Tag, ImportValue::Tag) => {
+                        if to_index(import.index)? >= module.tags.len() {
+                            return Err(Error::link("tag import"));
+                        }
+                    }
+                    (ImportKind::Tag, ImportValue::SharedTag(identity)) => {
+                        let slot = tag_identities
+                            .get_mut(to_index(import.index)?)
+                            .ok_or(Error::link("tag import"))?;
+                        *slot = identity;
+                    }
+                    (ImportKind::Global, ImportValue::Global(value)) => {
+                        let declared = module
+                            .globals
+                            .get(to_index(import.index)?)
+                            .ok_or(Error::link("global import"))?
+                            .ty;
+                        if !fits(value, declared.ty) {
+                            return Err(Error::link("global import"));
+                        }
+                        let slot = globals
+                            .get_mut(to_index(import.index)?)
+                            .ok_or(Error::link("global import"))?;
+                        *slot = SharedGlobal::new(value);
+                    }
+                    (ImportKind::Global, ImportValue::SharedGlobal(shared)) => {
+                        let declared = module
+                            .globals
+                            .get(to_index(import.index)?)
+                            .ok_or(Error::link("global import"))?
+                            .ty;
+                        if !fits(shared.get(), declared.ty) {
+                            return Err(Error::link("global import"));
+                        }
+                        let slot = globals
+                            .get_mut(to_index(import.index)?)
+                            .ok_or(Error::link("global import"))?;
+                        *slot = shared;
+                    }
+                    (ImportKind::Func, _) => return Err(Error::link("import kind")),
+                    _ => return Err(Error::link("import kind")),
+                }
+            }
+            if import_values.iter().any(Option::is_some) {
+                return Err(Error::link("import kind"));
+            }
+
+            inner.instances.push(InstanceEnv {
+                module: module.clone(),
+                memories,
+                globals,
+                funcs: funcs_map.clone(),
+                tables,
+                tag_identities,
             });
-        }
-        let mut hosts = Vec::new();
-        hosts
-            .try_reserve(module.funcs.len())
-            .map_err(|_| Error::resource("functions"))?;
-        hosts.resize_with(module.funcs.len(), || None);
-        let mut tag_identities = module
-            .tags
-            .iter()
-            .map(|_| fresh_tag_identity())
-            .collect::<Vec<_>>();
 
-        for (import, value) in module.imports.iter().zip(imports) {
-            match (import.kind, value) {
-                (ImportKind::Func, ImportValue::Func(func)) => {
-                    let slot = hosts
-                        .get_mut(to_index(import.index)?)
-                        .ok_or(Error::link("function import"))?;
-                    *slot = Some(HostFn(func));
+            for index in 0..module.globals.len() {
+                if module.globals[index].imported {
+                    continue;
                 }
-                (ImportKind::Memory, ImportValue::Memory { bytes, maximum }) => {
-                    let declared = module
-                        .memories
-                        .get(to_index(import.index)?)
-                        .ok_or(Error::link("memory import"))?
-                        .ty;
-                    let memory = import_memory(declared, bytes, maximum)?;
-                    let slot = memories
-                        .get_mut(to_index(import.index)?)
-                        .ok_or(Error::link("memory import"))?;
-                    *slot = SharedMemory::new(memory);
+                let init = module.globals[index].init;
+                let ty = module.globals[index].ty.ty;
+                let env = inner
+                    .instances
+                    .get(env_index)
+                    .ok_or(Error::broken("instance"))?;
+                let values = env
+                    .globals
+                    .iter()
+                    .map(SharedGlobal::get)
+                    .collect::<Vec<_>>();
+                let value = eval_global_init(&module.const_exprs, init, &values, &funcs_map)?;
+                if !fits(value, ty) {
+                    return Err(Error::broken("global initializer"));
                 }
-                (ImportKind::Memory, ImportValue::SharedMemory(shared)) => {
-                    let declared = module
-                        .memories
-                        .get(to_index(import.index)?)
-                        .ok_or(Error::link("memory import"))?
-                        .ty;
-                    check_shared_memory(declared, &shared)?;
-                    let slot = memories
-                        .get_mut(to_index(import.index)?)
-                        .ok_or(Error::link("memory import"))?;
-                    *slot = shared;
-                }
-                (ImportKind::Table, ImportValue::Table { slots, maximum }) => {
-                    link_table(module, import.index, ElemKind::Func, slots.len(), maximum)?;
-                    check_func_slots(module, &slots)?;
-                    reject_null_slots(module, import.index, &slots)?;
-                    let table = tables
-                        .get_mut(to_index(import.index)?)
-                        .ok_or(Error::link("table import"))?;
-                    *table = TableInstance {
-                        slots: TableSlots::Func(slots),
-                        maximum,
-                    };
-                }
-                (ImportKind::Table, ImportValue::ExternTable { slots, maximum }) => {
-                    link_table(module, import.index, ElemKind::Extern, slots.len(), maximum)?;
-                    reject_null_slots(module, import.index, &slots)?;
-                    let table = tables
-                        .get_mut(to_index(import.index)?)
-                        .ok_or(Error::link("table import"))?;
-                    *table = TableInstance {
-                        slots: TableSlots::Extern(slots),
-                        maximum,
-                    };
-                }
-                (ImportKind::Tag, ImportValue::Tag) => {
-                    if to_index(import.index)? >= module.tags.len() {
-                        return Err(Error::link("tag import"));
+                let slot = env
+                    .globals
+                    .get(index)
+                    .ok_or(Error::broken("global initializer"))?;
+                slot.set(value);
+            }
+            {
+                let env = inner
+                    .instances
+                    .get(env_index)
+                    .ok_or(Error::broken("instance"))?;
+                for (global, value) in module.globals.iter().zip(&env.globals) {
+                    if !fits(value.get(), global.ty.ty) {
+                        return Err(Error::broken("global initializer"));
                     }
                 }
-                (ImportKind::Tag, ImportValue::SharedTag(identity)) => {
-                    let slot = tag_identities
-                        .get_mut(to_index(import.index)?)
-                        .ok_or(Error::link("tag import"))?;
-                    *slot = identity;
-                }
-                (ImportKind::Global, ImportValue::Global(value)) => {
-                    let declared = module
-                        .globals
-                        .get(to_index(import.index)?)
-                        .ok_or(Error::link("global import"))?
-                        .ty;
-                    if !fits(value, declared.ty) {
-                        return Err(Error::link("global import"));
-                    }
-                    let slot = globals
-                        .get_mut(to_index(import.index)?)
-                        .ok_or(Error::link("global import"))?;
-                    *slot = SharedGlobal::new(value);
-                }
-                (ImportKind::Global, ImportValue::SharedGlobal(shared)) => {
-                    let declared = module
-                        .globals
-                        .get(to_index(import.index)?)
-                        .ok_or(Error::link("global import"))?
-                        .ty;
-                    if !fits(shared.get(), declared.ty) {
-                        return Err(Error::link("global import"));
-                    }
-                    let slot = globals
-                        .get_mut(to_index(import.index)?)
-                        .ok_or(Error::link("global import"))?;
-                    *slot = shared;
-                }
-                _ => return Err(Error::link("import kind")),
+            }
+
+            let values = {
+                let env = inner
+                    .instances
+                    .get(env_index)
+                    .ok_or(Error::broken("instance"))?;
+                env.globals
+                    .iter()
+                    .map(SharedGlobal::get)
+                    .collect::<Vec<_>>()
+            };
+            {
+                let env = inner
+                    .instances
+                    .get_mut(env_index)
+                    .ok_or(Error::broken("instance"))?;
+                init_elements(&mut env.module, &values, &mut env.tables, &env.funcs)?;
+                init_data(&mut env.module, &values, &mut env.memories, &env.funcs)?;
             }
         }
 
-        for index in 0..module.globals.len() {
-            if module.globals[index].imported {
-                continue;
-            }
-            let init = module.globals[index].init;
-            let ty = module.globals[index].ty.ty;
-            let values = globals.iter().map(SharedGlobal::get).collect::<Vec<_>>();
-            let value = eval_global_init(&module.const_exprs, init, &values)?;
-            if !fits(value, ty) {
-                return Err(Error::broken("global initializer"));
-            }
-            let slot = globals
-                .get(index)
-                .ok_or(Error::broken("global initializer"))?;
-            slot.set(value);
-        }
-        for (global, value) in module.globals.iter().zip(&globals) {
-            if !fits(value.get(), global.ty.ty) {
-                return Err(Error::broken("global initializer"));
-            }
-        }
-
-        let values = globals.iter().map(SharedGlobal::get).collect::<Vec<_>>();
-        let mut owned = module.clone();
-        init_elements(&mut owned, &values, &mut tables)?;
-        init_data(&mut owned, &values, &mut memories)?;
-        let mut instance = Self {
-            module: owned,
-            memories,
-            globals,
-            hosts,
-            tables,
-            tag_identities,
-            exceptions: Vec::new(),
+        let instance = Self {
+            store: store.clone(),
+            env: env_index,
         };
-        if let Some(index) = instance.module.start {
-            instance.call(index, Vec::new())?;
+        if let Some(index) = module.start {
+            let func = {
+                let inner = store.borrow();
+                let env = inner
+                    .instances
+                    .get(env_index)
+                    .ok_or(Error::broken("instance"))?;
+                *env.funcs
+                    .get(to_index(index)?)
+                    .ok_or(Error::broken("start"))?
+            };
+            store.borrow_mut().call(func, Vec::new())?;
         }
         Ok(instance)
+    }
+
+    /// Store containing this instance.
+    #[must_use]
+    pub fn store(&self) -> Store {
+        self.store.clone()
     }
 
     /// Call an exported function.
@@ -575,8 +884,20 @@ impl Instance {
     /// # Errors
     /// The export is missing, the arguments do not match, or the call traps.
     pub fn invoke(&mut self, name: &str, args: &[Value]) -> Result<Vec<Value>, Error> {
-        let index = self.export_index(name, ExportKind::Func)?;
-        let sig = self.signature(to_index(index)?)?;
+        let mut inner = self.store.borrow_mut();
+        let (func, sig) = {
+            let env = inner
+                .instances
+                .get(self.env)
+                .ok_or(Error::broken("instance"))?;
+            let index = export_index(&env.module, name, ExportKind::Func)?;
+            let sig = env.module.func_type(index)?.clone();
+            let func = *env
+                .funcs
+                .get(to_index(index)?)
+                .ok_or(Error::broken("function"))?;
+            (func, sig)
+        };
         if args.len() != sig.params.len() {
             return Err(Error::invalid("argument count"));
         }
@@ -585,7 +906,7 @@ impl Instance {
                 return Err(Error::invalid("argument type"));
             }
         }
-        self.call(index, args.to_vec())
+        inner.call(func, args.to_vec())
     }
 
     /// Bytes of an exported memory, copied atomically from the shared store.
@@ -596,8 +917,13 @@ impl Instance {
     /// # Errors
     /// No memory is exported under `name`.
     pub fn memory(&self, name: &str) -> Result<Vec<u8>, Error> {
-        let index = self.export_index(name, ExportKind::Memory)?;
-        self.memories
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Memory)?;
+        env.memories
             .get(to_index(index)?)
             .map(|memory| memory.0.borrow().bytes.clone())
             .ok_or(Error::invalid("memory export"))
@@ -608,57 +934,121 @@ impl Instance {
     /// # Errors
     /// No memory is exported under `name`.
     pub fn shared_memory(&self, name: &str) -> Result<SharedMemory, Error> {
-        let index = self.export_index(name, ExportKind::Memory)?;
-        self.memories
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Memory)?;
+        env.memories
             .get(to_index(index)?)
             .cloned()
             .ok_or(Error::invalid("memory export"))
     }
 
-    /// Slots of an exported funcref table. `None` is null. `Some` is a function index.
+    /// Snapshot of an exported funcref table.
+    ///
+    /// `None` is null. `Some` is a store-wide function instance address.
     ///
     /// # Errors
     /// No funcref table is exported under `name`.
-    pub fn table(&self, name: &str) -> Result<&[Option<u32>], Error> {
-        let index = self.export_index(name, ExportKind::Table)?;
-        match &self.table_instance(index)?.slots {
-            TableSlots::Func(slots) => Ok(slots.as_slice()),
+    pub fn table(&self, name: &str) -> Result<Vec<Option<u32>>, Error> {
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Table)?;
+        let table = env
+            .tables
+            .get(to_index(index)?)
+            .ok_or(Error::invalid("table export"))?;
+        match &table.borrow().slots {
+            TableSlots::Func(slots) => Ok(slots.clone()),
             TableSlots::Extern(_) => Err(Error::invalid("table export")),
         }
     }
 
-    /// Slots of an exported externref table. `None` is null. `Some` is a host identity.
+    /// Shared storage of an exported table for linking into another instance.
+    ///
+    /// # Errors
+    /// No table is exported under `name`.
+    pub fn shared_table(&self, name: &str) -> Result<SharedTable, Error> {
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Table)?;
+        env.tables
+            .get(to_index(index)?)
+            .cloned()
+            .ok_or(Error::invalid("table export"))
+    }
+
+    /// Snapshot of an exported externref table. `None` is null. `Some` is a host identity.
     ///
     /// # Errors
     /// No externref table is exported under `name`.
-    pub fn extern_table(&self, name: &str) -> Result<&[Option<u64>], Error> {
-        let index = self.export_index(name, ExportKind::Table)?;
-        match &self.table_instance(index)?.slots {
-            TableSlots::Extern(slots) => Ok(slots.as_slice()),
+    pub fn extern_table(&self, name: &str) -> Result<Vec<Option<u64>>, Error> {
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Table)?;
+        let table = env
+            .tables
+            .get(to_index(index)?)
+            .ok_or(Error::invalid("table export"))?;
+        match &table.borrow().slots {
+            TableSlots::Extern(slots) => Ok(slots.clone()),
             TableSlots::Func(_) => Err(Error::invalid("table export")),
         }
     }
 
-    /// Tag and payload of one `catch_ref` or `catch_all_ref` exception.
+    /// Store function instance address of an exported function.
     ///
-    /// The index is this instance's allocation order. A `catch` or `catch_all`
-    /// does not allocate an exception. `throw_ref` rethrows one and allocates
-    /// nothing.
+    /// # Errors
+    /// No function is exported under `name`.
+    pub fn shared_func(&self, name: &str) -> Result<u32, Error> {
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Func)?;
+        env.funcs
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Error::invalid("function export"))
+    }
+
+    /// Tag and payload of one allocated exception.
+    ///
+    /// The index is the store's allocation order. The returned tag is translated
+    /// to this instance's module-local tag index when that tag is visible here;
+    /// otherwise it is the linked identity.
     ///
     /// # Errors
     /// `index` does not name an allocated exception.
-    pub fn exception(&self, index: u32) -> Result<(u32, &[Value]), Error> {
-        let exception = self
+    pub fn exception(&self, index: u32) -> Result<(u32, Vec<Value>), Error> {
+        let inner = self.store.borrow();
+        let exception = inner
             .exceptions
             .get(to_index(index)?)
             .ok_or(Error::invalid("exception"))?;
-        let tag = self
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let tag = env
             .tag_identities
             .iter()
             .position(|identity| *identity == exception.tag)
             .and_then(|index| u32::try_from(index).ok())
             .unwrap_or(exception.tag);
-        Ok((tag, exception.payload.as_slice()))
+        Ok((tag, exception.payload.clone()))
     }
 
     /// Linked identity of an allocated exception's tag.
@@ -668,7 +1058,9 @@ impl Instance {
     /// # Errors
     /// No exception object exists at `index`.
     pub fn exception_identity(&self, index: u32) -> Result<u32, Error> {
-        self.exceptions
+        let inner = self.store.borrow();
+        inner
+            .exceptions
             .get(to_index(index)?)
             .map(|exception| exception.tag)
             .ok_or(Error::invalid("exception"))
@@ -682,8 +1074,13 @@ impl Instance {
     /// # Errors
     /// No tag is exported under `name`.
     pub fn tag(&self, name: &str) -> Result<u32, Error> {
-        let index = self.export_index(name, ExportKind::Tag)?;
-        if to_index(index)? >= self.module.tags.len() {
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Tag)?;
+        if to_index(index)? >= env.module.tags.len() {
             return Err(Error::broken("tag"));
         }
         Ok(index)
@@ -698,8 +1095,13 @@ impl Instance {
     /// # Errors
     /// No tag is exported under `name`.
     pub fn shared_tag(&self, name: &str) -> Result<u32, Error> {
-        let index = self.export_index(name, ExportKind::Tag)?;
-        self.tag_identities
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Tag)?;
+        env.tag_identities
             .get(to_index(index)?)
             .copied()
             .ok_or(Error::invalid("tag export"))
@@ -710,8 +1112,13 @@ impl Instance {
     /// # Errors
     /// No global is exported under `name`.
     pub fn global(&self, name: &str) -> Result<Value, Error> {
-        let index = self.export_index(name, ExportKind::Global)?;
-        self.globals
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Global)?;
+        env.globals
             .get(to_index(index)?)
             .map(SharedGlobal::get)
             .ok_or(Error::invalid("global export"))
@@ -722,11 +1129,71 @@ impl Instance {
     /// # Errors
     /// No global is exported under `name`.
     pub fn shared_global(&self, name: &str) -> Result<SharedGlobal, Error> {
-        let index = self.export_index(name, ExportKind::Global)?;
-        self.globals
+        let inner = self.store.borrow();
+        let env = inner
+            .instances
+            .get(self.env)
+            .ok_or(Error::broken("instance"))?;
+        let index = export_index(&env.module, name, ExportKind::Global)?;
+        env.globals
             .get(to_index(index)?)
             .cloned()
             .ok_or(Error::invalid("global export"))
+    }
+}
+
+fn export_index(module: &Module, name: &str, kind: ExportKind) -> Result<u32, Error> {
+    module
+        .exports
+        .iter()
+        .find(|export| export.name == name && export.kind == kind)
+        .map(|export| export.index)
+        .ok_or(Error::invalid("export"))
+}
+
+fn allocate_func(inner: &mut StoreInner, func: FuncInst) -> Result<u32, Error> {
+    let address = u32::try_from(inner.funcs.len()).map_err(|_| Error::resource("functions"))?;
+    inner
+        .funcs
+        .try_reserve(1)
+        .map_err(|_| Error::resource("functions"))?;
+    inner.funcs.push(func);
+    Ok(address)
+}
+
+fn translate_func_slots(
+    module: &Module,
+    funcs: &[u32],
+    slots: &[Option<u32>],
+) -> Result<Vec<Option<u32>>, Error> {
+    let mut out = Vec::new();
+    out.try_reserve(slots.len())
+        .map_err(|_| Error::resource("table"))?;
+    for slot in slots {
+        out.push(match slot {
+            Some(local) => {
+                if to_index(*local)? >= module.funcs.len() {
+                    return Err(Error::link("table import"));
+                }
+                Some(
+                    *funcs
+                        .get(to_index(*local)?)
+                        .ok_or(Error::link("table import"))?,
+                )
+            }
+            None => None,
+        });
+    }
+    Ok(out)
+}
+
+impl StoreInner {
+    fn env(&self, env: usize) -> Result<&InstanceEnv, Error> {
+        self.instances.get(env).ok_or(Error::broken("instance"))
+    }
+
+    fn env_mut(&mut self, env: usize) -> Result<&mut InstanceEnv, Error> {
+        self.instances.get_mut(env).ok_or(Error::broken("instance"))
     }
 
     fn store_exception(&mut self, tag: u32, payload: &[Value]) -> Result<u32, Error> {
@@ -742,29 +1209,22 @@ impl Instance {
         Ok(index)
     }
 
-    fn tag_identity(&self, index: u32) -> Result<u32, Error> {
-        self.tag_identities
+    fn tag_identity(&self, env: usize, index: u32) -> Result<u32, Error> {
+        self.env(env)?
+            .tag_identities
             .get(to_index(index)?)
             .copied()
             .ok_or(Error::broken("tag"))
     }
 
-    fn export_index(&self, name: &str, kind: ExportKind) -> Result<u32, Error> {
-        self.module
-            .exports
-            .iter()
-            .find(|export| export.name == name && export.kind == kind)
-            .map(|export| export.index)
-            .ok_or(Error::invalid("export"))
-    }
-
-    fn signature(&self, index: usize) -> Result<FuncType, Error> {
+    fn signature(&self, env: usize, index: usize) -> Result<FuncType, Error> {
         let index = u32::try_from(index).map_err(|_| Error::broken("function"))?;
-        self.module.func_type(index).cloned()
+        self.env(env)?.module.func_type(index).cloned()
     }
 
-    fn func_type_at(&self, index: u32) -> Result<FuncType, Error> {
+    fn func_type_at(&self, env: usize, index: u32) -> Result<FuncType, Error> {
         match self
+            .env(env)?
             .module
             .types
             .get(to_index(index)?)
@@ -775,14 +1235,22 @@ impl Instance {
         }
     }
 
+    fn func_signature(&self, address: u32) -> Result<FuncType, Error> {
+        self.funcs
+            .get(to_index(address)?)
+            .map(|func| func.ty.clone())
+            .ok_or(Error::broken("function"))
+    }
+
     /// Pop the funcref, then its numeric arguments. Does not read the table.
     fn resolve_call_ref(
         &self,
+        env: usize,
         stack: &mut Vec<Value>,
         type_index: u32,
     ) -> Result<(u32, Vec<Value>), Error> {
         let func = pop_funcref(stack)?;
-        let expected = self.func_type_at(type_index)?;
+        let expected = self.func_type_at(env, type_index)?;
         let args = pop_args(stack, expected.params.len())?;
         if args
             .iter()
@@ -794,31 +1262,28 @@ impl Instance {
         let Some(index) = func else {
             return Err(Trap::NullFunctionReference.into());
         };
-        let actual = self.signature(to_index(index)?)?;
+        let actual = self.func_signature(index)?;
         if actual.params != expected.params || actual.results != expected.results {
             return Err(Trap::IndirectCallTypeMismatch.into());
         }
         Ok((index, args))
     }
 
-    fn table_instance(&self, index: u32) -> Result<&TableInstance, Error> {
-        self.tables
+    fn table_instance(&self, env: usize, index: u32) -> Result<SharedTable, Error> {
+        self.env(env)?
+            .tables
             .get(to_index(index)?)
+            .cloned()
             .ok_or(Error::broken("table"))
     }
 
-    fn table_instance_mut(&mut self, index: u32) -> Result<&mut TableInstance, Error> {
-        self.tables
-            .get_mut(to_index(index)?)
-            .ok_or(Error::broken("table"))
-    }
-
-    fn table_func(&self, table: u32, index: u32) -> Result<u32, Error> {
-        let len = self.table_instance(table)?.len();
+    fn table_func(&self, env: usize, table: u32, index: u32) -> Result<u32, Error> {
+        let shared = self.table_instance(env, table)?;
+        let len = shared.borrow().len();
         if to_index(index)? >= len {
             return Err(Trap::UndefinedElement.into());
         }
-        match self.table_get(table, index)? {
+        match self.table_get(env, table, index)? {
             Value::FuncRef(Some(func)) => Ok(func),
             Value::FuncRef(None) => Err(Trap::UninitializedElement.into()),
             Value::ExternRef(_)
@@ -832,9 +1297,10 @@ impl Instance {
     }
 
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.get`).
-    fn table_get(&self, table: u32, index: u32) -> Result<Value, Error> {
+    fn table_get(&self, env: usize, table: u32, index: u32) -> Result<Value, Error> {
         let at = to_index(index)?;
-        match &self.table_instance(table)?.slots {
+        let shared = self.table_instance(env, table)?;
+        match &shared.borrow().slots {
             TableSlots::Func(slots) => slots
                 .get(at)
                 .copied()
@@ -848,8 +1314,16 @@ impl Instance {
         }
     }
 
-    fn write_func(&mut self, table: u32, index: u32, value: Option<u32>) -> Result<(), Error> {
-        let TableSlots::Func(slots) = &mut self.table_instance_mut(table)?.slots else {
+    fn write_func(
+        &mut self,
+        env: usize,
+        table: u32,
+        index: u32,
+        value: Option<u32>,
+    ) -> Result<(), Error> {
+        let shared = self.table_instance(env, table)?;
+        let mut table = shared.borrow_mut();
+        let TableSlots::Func(slots) = &mut table.slots else {
             return Err(Error::broken("table"));
         };
         let slot = slots
@@ -859,8 +1333,16 @@ impl Instance {
         Ok(())
     }
 
-    fn write_extern(&mut self, table: u32, index: u32, value: Option<u64>) -> Result<(), Error> {
-        let TableSlots::Extern(slots) = &mut self.table_instance_mut(table)?.slots else {
+    fn write_extern(
+        &mut self,
+        env: usize,
+        table: u32,
+        index: u32,
+        value: Option<u64>,
+    ) -> Result<(), Error> {
+        let shared = self.table_instance(env, table)?;
+        let mut table = shared.borrow_mut();
+        let TableSlots::Extern(slots) = &mut table.slots else {
             return Err(Error::broken("table"));
         };
         let slot = slots
@@ -880,10 +1362,12 @@ impl Instance {
         loop {
             let flow = {
                 let frame = activations.last_mut().ok_or(Error::broken("call"))?;
+                let env = frame.env;
                 let func = frame.func;
-                let op = self.op_at(func, frame.pc)?;
+                let op = self.op_at(env, func, frame.pc)?;
                 frame.pc += 1;
                 self.step(
+                    env,
                     func,
                     op,
                     &mut frame.pc,
@@ -924,32 +1408,27 @@ impl Instance {
             return Err(Error::resource("call depth"));
         }
         let at = to_index(index)?;
-        let imported = matches!(
-            self.module
-                .funcs
-                .get(at)
-                .ok_or(Error::broken("function"))?
-                .kind,
-            FuncKind::Import
-        );
-        if imported {
-            let results = self.call_host(at, &args)?;
-            match activations.last_mut() {
-                Some(frame) => {
-                    frame.stack.extend(results);
-                    Ok(None)
-                }
-                None => Ok(Some(results)),
+        let wasm = match self.funcs.get(at).ok_or(Error::broken("function"))?.kind {
+            FuncInstKind::Host(_) => None,
+            FuncInstKind::Wasm { env, index } => Some((env, index)),
+        };
+        if let Some((env, wasm_index)) = wasm {
+            activations.push(self.activation(env, wasm_index, args)?);
+            return Ok(None);
+        }
+        let results = self.call_host(at, &args)?;
+        match activations.last_mut() {
+            Some(frame) => {
+                frame.stack.extend(results);
+                Ok(None)
             }
-        } else {
-            activations.push(self.activation(at, args)?);
-            Ok(None)
+            None => Ok(Some(results)),
         }
     }
 
-    fn activation(&self, index: usize, args: Vec<Value>) -> Result<Activation, Error> {
-        let sig = self.signature(index)?;
-        let body = self.body(index)?;
+    fn activation(&self, env: usize, index: usize, args: Vec<Value>) -> Result<Activation, Error> {
+        let sig = self.signature(env, index)?;
+        let body = self.body(env, index)?;
         let locals = materialize(&sig, &body.locals, &args)?;
         let end = body
             .ops
@@ -958,6 +1437,7 @@ impl Instance {
             .ok_or(Error::broken("function"))?;
         let results = u32::try_from(sig.results.len()).map_err(|_| Error::broken("results"))?;
         Ok(Activation {
+            env,
             func: index,
             locals,
             stack: Vec::new(),
@@ -974,12 +1454,16 @@ impl Instance {
     }
 
     fn call_host(&mut self, index: usize, args: &[Value]) -> Result<Vec<Value>, Error> {
-        let sig = self.signature(index)?;
-        let host = self
-            .hosts
-            .get_mut(index)
-            .and_then(Option::as_mut)
-            .ok_or(Error::broken("host"))?;
+        let sig = self
+            .funcs
+            .get(index)
+            .ok_or(Error::broken("host"))?
+            .ty
+            .clone();
+        let host = match &mut self.funcs.get_mut(index).ok_or(Error::broken("host"))?.kind {
+            FuncInstKind::Host(host) => host,
+            FuncInstKind::Wasm { .. } => return Err(Error::broken("host")),
+        };
         let results = (host.0)(args)?;
         if results.len() != sig.results.len()
             || results
@@ -992,8 +1476,9 @@ impl Instance {
         Ok(results)
     }
 
-    fn body(&self, index: usize) -> Result<Body, Error> {
+    fn body(&self, env: usize, index: usize) -> Result<Body, Error> {
         match &self
+            .env(env)?
             .module
             .funcs
             .get(index)
@@ -1005,8 +1490,9 @@ impl Instance {
         }
     }
 
-    fn op_at(&self, index: usize, pc: usize) -> Result<Op, Error> {
+    fn op_at(&self, env: usize, index: usize, pc: usize) -> Result<Op, Error> {
         match &self
+            .env(env)?
             .module
             .funcs
             .get(index)
@@ -1020,6 +1506,7 @@ impl Instance {
 
     fn step(
         &mut self,
+        env: usize,
         func_index: usize,
         op: Op,
         pc: &mut usize,
@@ -1031,13 +1518,14 @@ impl Instance {
             Op::Unreachable => return Err(Trap::Unreachable.into()),
             Op::Throw(index) => {
                 let type_index = self
+                    .env(env)?
                     .module
                     .tags
                     .get(to_index(index)?)
                     .copied()
                     .ok_or(Error::broken("tag"))?;
                 let sig = self
-                    .func_type_at(type_index)
+                    .func_type_at(env, type_index)
                     .map_err(|_| Error::broken("tag"))?;
                 let args = pop_args(stack, sig.params.len())?;
                 if args
@@ -1047,8 +1535,8 @@ impl Instance {
                 {
                     return Err(Error::broken("throw"));
                 }
-                let tag = self.tag_identity(index)?;
-                self.dispatch_exception(func_index, tag, args, None, pc, stack, ctrls)?;
+                let tag = self.tag_identity(env, index)?;
+                self.dispatch_exception(env, func_index, tag, args, None, pc, stack, ctrls)?;
             }
             Op::ThrowRef => {
                 let Some(exn) = pop_exnref(stack)? else {
@@ -1061,7 +1549,7 @@ impl Instance {
                         .ok_or(Error::broken("exception"))?;
                     (exception.tag, exception.payload.clone())
                 };
-                self.dispatch_exception(func_index, tag, args, Some(exn), pc, stack, ctrls)?;
+                self.dispatch_exception(env, func_index, tag, args, Some(exn), pc, stack, ctrls)?;
             }
             Op::Nop | Op::Else => {
                 if matches!(op, Op::Else) {
@@ -1144,7 +1632,7 @@ impl Instance {
                 default,
             } => {
                 let index = pop_i32(stack)?;
-                let label = self.branch_label(func_index, start, len, default, index)?;
+                let label = self.branch_label(env, func_index, start, len, default, index)?;
                 jump(label, stack, ctrls, pc)?;
             }
             Op::Return => {
@@ -1153,7 +1641,7 @@ impl Instance {
                 jump(depth, stack, ctrls, pc)?;
             }
             Op::Call(index) => {
-                let sig = self.signature(to_index(index)?)?;
+                let sig = self.signature(env, to_index(index)?)?;
                 let args = pop_args(stack, sig.params.len())?;
                 if args
                     .iter()
@@ -1162,10 +1650,15 @@ impl Instance {
                 {
                     return Err(Error::broken("call"));
                 }
-                return Ok(Flow::Call(index, args));
+                let func = *self
+                    .env(env)?
+                    .funcs
+                    .get(to_index(index)?)
+                    .ok_or(Error::broken("function"))?;
+                return Ok(Flow::Call(func, args));
             }
             Op::ReturnCall(index) => {
-                let sig = self.signature(to_index(index)?)?;
+                let sig = self.signature(env, to_index(index)?)?;
                 let args = pop_args(stack, sig.params.len())?;
                 if args
                     .iter()
@@ -1174,14 +1667,19 @@ impl Instance {
                 {
                     return Err(Error::broken("call"));
                 }
-                return Ok(Flow::ReturnCall(index, args));
+                let func = *self
+                    .env(env)?
+                    .funcs
+                    .get(to_index(index)?)
+                    .ok_or(Error::broken("function"))?;
+                return Ok(Flow::ReturnCall(func, args));
             }
             Op::CallIndirect {
                 type_index,
                 table_index,
             } => {
                 let index = pop_i32(stack)?;
-                let expected = self.func_type_at(type_index)?;
+                let expected = self.func_type_at(env, type_index)?;
                 let args = pop_args(stack, expected.params.len())?;
                 if args
                     .iter()
@@ -1190,8 +1688,8 @@ impl Instance {
                 {
                     return Err(Error::broken("call"));
                 }
-                let func = self.table_func(table_index, index)?;
-                let actual = self.signature(to_index(func)?)?;
+                let func = self.table_func(env, table_index, index)?;
+                let actual = self.func_signature(func)?;
                 if actual.params != expected.params || actual.results != expected.results {
                     return Err(Trap::IndirectCallTypeMismatch.into());
                 }
@@ -1202,7 +1700,7 @@ impl Instance {
                 table_index,
             } => {
                 let index = pop_i32(stack)?;
-                let expected = self.func_type_at(type_index)?;
+                let expected = self.func_type_at(env, type_index)?;
                 let args = pop_args(stack, expected.params.len())?;
                 if args
                     .iter()
@@ -1211,49 +1709,50 @@ impl Instance {
                 {
                     return Err(Error::broken("call"));
                 }
-                let func = self.table_func(table_index, index)?;
-                let actual = self.signature(to_index(func)?)?;
+                let func = self.table_func(env, table_index, index)?;
+                let actual = self.func_signature(func)?;
                 if actual.params != expected.params || actual.results != expected.results {
                     return Err(Trap::IndirectCallTypeMismatch.into());
                 }
                 return Ok(Flow::ReturnCall(func, args));
             }
             Op::CallRef { type_index } => {
-                let (func, args) = self.resolve_call_ref(stack, type_index)?;
+                let (func, args) = self.resolve_call_ref(env, stack, type_index)?;
                 return Ok(Flow::Call(func, args));
             }
             Op::ReturnCallRef { type_index } => {
-                let (func, args) = self.resolve_call_ref(stack, type_index)?;
+                let (func, args) = self.resolve_call_ref(env, stack, type_index)?;
                 return Ok(Flow::ReturnCall(func, args));
             }
             Op::TableSize(table) => {
-                let len = u32::try_from(self.table_instance(table)?.len())
-                    .map_err(|_| Error::broken("table"))?;
+                let shared = self.table_instance(env, table)?;
+                let len =
+                    u32::try_from(shared.borrow().len()).map_err(|_| Error::broken("table"))?;
                 stack.push(Value::I32(len));
             }
-            Op::TableInit { elem, table } => self.table_init(stack, elem, table)?,
-            Op::TableCopy { dst, src } => self.table_copy(stack, dst, src)?,
-            Op::TableGrow(table) => self.table_grow(stack, table)?,
-            Op::TableFill(table) => self.table_fill(stack, table)?,
+            Op::TableInit { elem, table } => self.table_init(env, stack, elem, table)?,
+            Op::TableCopy { dst, src } => self.table_copy(env, stack, dst, src)?,
+            Op::TableGrow(table) => self.table_grow(env, stack, table)?,
+            Op::TableFill(table) => self.table_fill(env, stack, table)?,
             Op::TableGet(table) => {
                 let index = pop_i32(stack)?;
-                stack.push(self.table_get(table, index)?);
+                stack.push(self.table_get(env, table, index)?);
             }
             Op::TableSet(table) => {
-                let nullable = self.table_nullable(table)?;
-                let kind = self.table_instance(table)?.kind();
+                let nullable = self.table_nullable(env, table)?;
+                let kind = self.table_instance(env, table)?.borrow().kind();
                 match kind {
                     ElemKind::Func => {
                         let value = pop_funcref(stack)?;
                         reject_null_write(nullable, value.is_some())?;
                         let index = pop_i32(stack)?;
-                        self.write_func(table, index, value)?;
+                        self.write_func(env, table, index, value)?;
                     }
                     ElemKind::Extern => {
                         let value = pop_externref(stack)?;
                         reject_null_write(nullable, value.is_some())?;
                         let index = pop_i32(stack)?;
-                        self.write_extern(table, index, value)?;
+                        self.write_extern(env, table, index, value)?;
                     }
                 }
             }
@@ -1274,7 +1773,14 @@ impl Instance {
                 }
                 other => push_heap_ref(stack, other),
             },
-            Op::RefFunc(index) => stack.push(Value::FuncRef(Some(index))),
+            Op::RefFunc(index) => {
+                let func = *self
+                    .env(env)?
+                    .funcs
+                    .get(to_index(index)?)
+                    .ok_or(Error::broken("function"))?;
+                stack.push(Value::FuncRef(Some(func)));
+            }
             Op::Drop => {
                 pop(stack)?;
             }
@@ -1303,7 +1809,8 @@ impl Instance {
             }
             Op::GlobalGet(index) => {
                 stack.push(
-                    self.globals
+                    self.env(env)?
+                        .globals
                         .get(to_index(index)?)
                         .ok_or(Error::broken("global"))?
                         .get(),
@@ -1311,11 +1818,12 @@ impl Instance {
             }
             Op::GlobalSet(index) => {
                 let value = pop(stack)?;
-                self.set_global(index, value)?;
+                self.set_global(env, index, value)?;
             }
-            Op::Mem { op, mem, offset } => self.memory_op(stack, op, mem, offset)?,
+            Op::Mem { op, mem, offset } => self.memory_op(env, stack, op, mem, offset)?,
             Op::MemorySize(index) => {
                 let pages = self
+                    .env(env)?
                     .memories
                     .get(to_index(index)?)
                     .ok_or(Error::broken("memory"))?
@@ -1326,17 +1834,18 @@ impl Instance {
             Op::MemoryGrow(index) => {
                 let delta = pop_i32(stack)?;
                 let memory = self
+                    .env(env)?
                     .memories
                     .get(to_index(index)?)
                     .ok_or(Error::broken("memory"))?;
                 let mut memory = memory.borrow_mut();
                 stack.push(Value::I32(grow(&mut memory, delta)));
             }
-            Op::MemoryFill(index) => self.memory_fill(stack, index)?,
-            Op::MemoryCopy { dst, src } => self.memory_copy(stack, dst, src)?,
-            Op::MemoryInit { data, mem } => self.memory_init(stack, data, mem)?,
-            Op::DataDrop { data } => self.data_drop(data)?,
-            Op::ElemDrop { elem } => self.elem_drop(elem)?,
+            Op::MemoryFill(index) => self.memory_fill(env, stack, index)?,
+            Op::MemoryCopy { dst, src } => self.memory_copy(env, stack, dst, src)?,
+            Op::MemoryInit { data, mem } => self.memory_init(env, stack, data, mem)?,
+            Op::DataDrop { data } => self.data_drop(env, data)?,
+            Op::ElemDrop { elem } => self.elem_drop(env, elem)?,
             Op::I32Const(bits) => stack.push(Value::I32(bits)),
             Op::I64Const(bits) => stack.push(Value::I64(bits)),
             Op::F32Const(bits) => stack.push(Value::F32(bits)),
@@ -1373,7 +1882,7 @@ impl Instance {
                 let value = pop(stack)?;
                 stack.push(convert(op, value)?);
             }
-            Op::Simd(op) => self.simd_op(stack, op)?,
+            Op::Simd(op) => self.simd_op(env, stack, op)?,
         }
         Ok(Flow::Next)
     }
@@ -1386,6 +1895,7 @@ impl Instance {
     /// A `catch` or `catch_all` allocates nothing. No handler traps.
     fn dispatch_exception(
         &mut self,
+        env: usize,
         func_index: usize,
         tag: u32,
         args: Vec<Value>,
@@ -1394,7 +1904,7 @@ impl Instance {
         stack: &mut Vec<Value>,
         ctrls: &mut Vec<Frame>,
     ) -> Result<(), Error> {
-        match self.catch_depth(func_index, tag, ctrls)? {
+        match self.catch_depth(env, func_index, tag, ctrls)? {
             Some(Caught::Tag(depth)) => {
                 stack.extend(args);
                 jump(depth, stack, ctrls, pc)?;
@@ -1429,8 +1939,14 @@ impl Instance {
     /// `catch_ref` passes the parameters and one exnref. A `catch_all_ref`
     /// matches every tag and passes one exnref. The stored label is relative
     /// to that `try_table`.
-    fn catch_depth(&self, func: usize, tag: u32, ctrls: &[Frame]) -> Result<Option<Caught>, Error> {
-        let body = self.body(func)?;
+    fn catch_depth(
+        &self,
+        env: usize,
+        func: usize,
+        tag: u32,
+        ctrls: &[Frame],
+    ) -> Result<Option<Caught>, Error> {
+        let body = self.body(env, func)?;
         for (offset, frame) in ctrls.iter().rev().enumerate() {
             let Some((start, len)) = frame.catches else {
                 continue;
@@ -1441,10 +1957,10 @@ impl Instance {
             let catches = body.catches.get(start..end).ok_or(Error::broken("catch"))?;
             for catch in catches {
                 match *catch {
-                    Catch::Tag { tag: wanted, label } if self.tag_identity(wanted)? == tag => {
+                    Catch::Tag { tag: wanted, label } if self.tag_identity(env, wanted)? == tag => {
                         return Ok(Some(Caught::Tag(handler_depth(offset, label)?)));
                     }
-                    Catch::Ref { tag: wanted, label } if self.tag_identity(wanted)? == tag => {
+                    Catch::Ref { tag: wanted, label } if self.tag_identity(env, wanted)? == tag => {
                         return Ok(Some(Caught::Ref(handler_depth(offset, label)?)));
                     }
                     Catch::All { label } => {
@@ -1462,13 +1978,14 @@ impl Instance {
 
     fn branch_label(
         &self,
+        env: usize,
         func_index: usize,
         start: u32,
         len: u32,
         default: u32,
         index: u32,
     ) -> Result<u32, Error> {
-        let body = self.body(func_index)?;
+        let body = self.body(env, func_index)?;
         let start = to_index(start)?;
         let len = to_index(len)?;
         let end = start.checked_add(len).ok_or(Error::broken("br_table"))?;
@@ -1482,9 +1999,10 @@ impl Instance {
         })
     }
 
-    fn set_global(&mut self, index: u32, value: Value) -> Result<(), Error> {
+    fn set_global(&mut self, env: usize, index: u32, value: Value) -> Result<(), Error> {
         let at = to_index(index)?;
         let ty = self
+            .env(env)?
             .module
             .globals
             .get(at)
@@ -1493,7 +2011,11 @@ impl Instance {
         if !ty.mutable || !fits(value, ty.ty) {
             return Err(Error::broken("global"));
         }
-        let slot = self.globals.get(at).ok_or(Error::broken("global"))?;
+        let slot = self
+            .env(env)?
+            .globals
+            .get(at)
+            .ok_or(Error::broken("global"))?;
         slot.set(value);
         Ok(())
     }
@@ -1504,9 +2026,9 @@ impl Instance {
     /// Numeric Operations). Integer lanes use little-endian byte order and
     /// wrap unless the operation is explicitly saturating. No SIMD arithmetic
     /// instruction traps. Shift counts are reduced modulo the lane width.
-    fn simd_op(&mut self, stack: &mut Vec<Value>, op: SimdOp) -> Result<(), Error> {
+    fn simd_op(&mut self, env: usize, stack: &mut Vec<Value>, op: SimdOp) -> Result<(), Error> {
         match op {
-            SimdOp::Mem { op, mem, offset } => self.simd_memory_op(stack, op, mem, offset),
+            SimdOp::Mem { op, mem, offset } => self.simd_memory_op(env, stack, op, mem, offset),
             SimdOp::Const(bytes) => {
                 stack.push(Value::V128(bytes));
                 Ok(())
@@ -1705,6 +2227,7 @@ impl Instance {
     /// memory instructions, and an out-of-range store writes nothing.
     fn simd_memory_op(
         &mut self,
+        env: usize,
         stack: &mut Vec<Value>,
         op: SimdMemOp,
         mem: u32,
@@ -1715,6 +2238,7 @@ impl Instance {
             let vector = pop_v128(stack)?;
             let addr = pop_i32(stack)?;
             let memory = self
+                .env(env)?
                 .memories
                 .get(to_index(mem)?)
                 .ok_or(Error::broken("memory"))?;
@@ -1746,6 +2270,7 @@ impl Instance {
         };
         let addr = pop_i32(stack)?;
         let memory = self
+            .env(env)?
             .memories
             .get(to_index(mem)?)
             .ok_or(Error::broken("memory"))?;
@@ -1794,6 +2319,7 @@ impl Instance {
 
     fn memory_op(
         &mut self,
+        env: usize,
         stack: &mut Vec<Value>,
         op: MemOp,
         mem: u32,
@@ -1804,6 +2330,7 @@ impl Instance {
             let value = pop(stack)?;
             let addr = pop_i32(stack)?;
             let memory = self
+                .env(env)?
                 .memories
                 .get(to_index(mem)?)
                 .ok_or(Error::broken("memory"))?;
@@ -1821,6 +2348,7 @@ impl Instance {
         }
         let addr = pop_i32(stack)?;
         let memory = self
+            .env(env)?
             .memories
             .get(to_index(mem)?)
             .ok_or(Error::broken("memory"))?;
@@ -1834,11 +2362,12 @@ impl Instance {
         Ok(())
     }
 
-    fn memory_fill(&mut self, stack: &mut Vec<Value>, index: u32) -> Result<(), Error> {
+    fn memory_fill(&mut self, env: usize, stack: &mut Vec<Value>, index: u32) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let value = pop_i32(stack)?;
         let dest = pop_i32(stack)?;
         let memory = self
+            .env(env)?
             .memories
             .get(to_index(index)?)
             .ok_or(Error::broken("memory"))?;
@@ -1861,14 +2390,28 @@ impl Instance {
     /// Spec: WebAssembly 3.0 §4.6.5 (Memory Instructions). Both ranges are
     /// checked before any write. Distinct memories cannot overlap; a copy in
     /// one memory uses the overlapping-copy direction rules.
-    fn memory_copy(&mut self, stack: &mut Vec<Value>, dst: u32, src: u32) -> Result<(), Error> {
+    fn memory_copy(
+        &mut self,
+        env: usize,
+        stack: &mut Vec<Value>,
+        dst: u32,
+        src: u32,
+    ) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let src_addr = pop_i32(stack)?;
         let dest_addr = pop_i32(stack)?;
         let dst_at = to_index(dst)?;
         let src_at = to_index(src)?;
-        let dst_shared = self.memories.get(dst_at).ok_or(Error::broken("memory"))?;
-        let src_shared = self.memories.get(src_at).ok_or(Error::broken("memory"))?;
+        let dst_shared = self
+            .env(env)?
+            .memories
+            .get(dst_at)
+            .ok_or(Error::broken("memory"))?;
+        let src_shared = self
+            .env(env)?
+            .memories
+            .get(src_at)
+            .ok_or(Error::broken("memory"))?;
         if dst_shared.same(src_shared) {
             let mut memory = dst_shared.borrow_mut();
             range_fits(dest_addr, len, memory.bytes.len())?;
@@ -1892,15 +2435,26 @@ impl Instance {
     ///
     /// Both ranges are checked before any write. `n == 0` at either end succeeds.
     /// `n == 0` past either end traps. A dropped segment has length 0.
-    fn memory_init(&mut self, stack: &mut Vec<Value>, data: u32, mem: u32) -> Result<(), Error> {
+    fn memory_init(
+        &mut self,
+        env: usize,
+        stack: &mut Vec<Value>,
+        data: u32,
+        mem: u32,
+    ) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let src = pop_i32(stack)?;
         let dest = pop_i32(stack)?;
         let mem_at = to_index(mem)?;
         let data_at = to_index(data)?;
-        let shared = self.memories.get(mem_at).ok_or(Error::broken("memory"))?;
+        let shared = self
+            .env(env)?
+            .memories
+            .get(mem_at)
+            .ok_or(Error::broken("memory"))?;
         let mem_len = shared.borrow().bytes.len();
         let seg_len = self
+            .env(env)?
             .module
             .data
             .get(data_at)
@@ -1913,6 +2467,7 @@ impl Instance {
         let from = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
         let segment = self
+            .env(env)?
             .module
             .data
             .get(data_at)
@@ -1926,27 +2481,30 @@ impl Instance {
     /// Copy `n` slots from element segment `elem` at `src` into the table at
     /// `dest`. A null item writes a null slot. The segment element type matches
     /// the table.
-    ///
-    /// Both ranges are checked before any write. The trap is `OutOfBoundsTable`.
-    /// `n == 0` at either end succeeds and writes nothing. `n == 0` past either
-    /// end traps. A dropped segment has length 0. `elem.drop` empties one
-    /// segment and does not write the table. The table is not grown.
-    fn table_init(&mut self, stack: &mut Vec<Value>, elem: u32, table: u32) -> Result<(), Error> {
+    fn table_init(
+        &mut self,
+        env: usize,
+        stack: &mut Vec<Value>,
+        elem: u32,
+        table: u32,
+    ) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let src = pop_i32(stack)?;
         let dest = pop_i32(stack)?;
         let elem_at = to_index(elem)?;
-        let table_len = self.table_instance(table)?.len();
-        let segment = self
+        let shared = self.table_instance(env, table)?;
+        let (table_len, table_kind, table_nullable) = {
+            let table = shared.borrow();
+            (table.len(), table.kind(), table.nullable)
+        };
+        let env_ref = self.env(env)?;
+        let segment = env_ref
             .module
             .elements
             .get(elem_at)
             .ok_or(Error::broken("element"))?;
         let seg_len = segment.funcs.len();
-        let seg_kind = segment.kind;
-        let seg_nullable = segment.nullable;
-        let table_nullable = self.table_nullable(table)?;
-        if self.table_instance(table)?.kind() != seg_kind || (!table_nullable && seg_nullable) {
+        if table_kind != segment.kind || (!table_nullable && segment.nullable) {
             return Err(Error::broken("element"));
         }
         table_range_fits(dest, len, table_len)?;
@@ -1954,65 +2512,68 @@ impl Instance {
         let start = usize::try_from(dest).map_err(|_| Error::broken("table"))?;
         let from = usize::try_from(src).map_err(|_| Error::broken("table"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("table"))?;
-        let Instance {
-            module,
-            tables,
-            globals,
-            ..
-        } = self;
-        let funcs = module
-            .elements
-            .get(elem_at)
-            .ok_or(Error::broken("element"))?
-            .funcs
-            .as_slice();
-        let slots = &mut tables
-            .get_mut(to_index(table)?)
-            .ok_or(Error::broken("table"))?
-            .slots;
-        let values = globals.iter().map(SharedGlobal::get).collect::<Vec<_>>();
-        copy_items(slots, funcs, &values, start, from, count)
+        let values = env_ref
+            .globals
+            .iter()
+            .map(SharedGlobal::get)
+            .collect::<Vec<_>>();
+        let mut table = shared.borrow_mut();
+        copy_items(
+            &mut table.slots,
+            segment.funcs.as_slice(),
+            &values,
+            &env_ref.funcs,
+            start,
+            from,
+            count,
+        )
     }
 
     /// Copy `n` slots from `src` to `dest` within or between matching tables.
-    ///
-    /// Spec: WebAssembly 3.0 §4.4.6 (`table.copy`).
-    ///
-    /// The source reference type must match the destination. A non-null source
-    /// may fill a nullable table of the same heap. A nullable source does not
-    /// match a non-null destination. Both ranges are checked with `u64`
-    /// addition before any write. The trap is `OutOfBoundsTable`. `n == 0` at
-    /// either end succeeds and writes nothing. `n == 0` past either end traps
-    /// and writes nothing. An overlapping range copies backward when `dest` is
-    /// above `src`. An empty slot stays empty. The table is not grown.
-    fn table_copy(&mut self, stack: &mut Vec<Value>, dst: u32, src: u32) -> Result<(), Error> {
+    fn table_copy(
+        &mut self,
+        env: usize,
+        stack: &mut Vec<Value>,
+        dst: u32,
+        src: u32,
+    ) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let src_index = pop_i32(stack)?;
         let dest_index = pop_i32(stack)?;
-        table_range_fits(dest_index, len, self.table_instance(dst)?.len())?;
-        table_range_fits(src_index, len, self.table_instance(src)?.len())?;
-        if self.table_instance(dst)?.kind() != self.table_instance(src)?.kind()
-            || (!self.table_nullable(dst)? && self.table_nullable(src)?)
-        {
+        let dst_shared = self.table_instance(env, dst)?;
+        let src_shared = self.table_instance(env, src)?;
+        let (dst_len, dst_kind, dst_nullable) = {
+            let table = dst_shared.borrow();
+            (table.len(), table.kind(), table.nullable)
+        };
+        let (src_len, src_kind) = {
+            let table = src_shared.borrow();
+            (table.len(), table.kind())
+        };
+        table_range_fits(dest_index, len, dst_len)?;
+        table_range_fits(src_index, len, src_len)?;
+        if dst_kind != src_kind || (!dst_nullable && src_shared.borrow().nullable) {
             return Err(Error::broken("table"));
         }
-        if dst == src {
-            let slots = &mut self.table_instance_mut(dst)?.slots;
-            return match slots {
-                TableSlots::Func(slots) => copy_within_slots(slots, dest_index, src_index, len),
-                TableSlots::Extern(slots) => copy_within_slots(slots, dest_index, src_index, len),
+        if dst_shared.same(&src_shared) {
+            let mut table = dst_shared.borrow_mut();
+            return match &mut table.slots {
+                TableSlots::Func(slots) => {
+                    copy_within_slots(slots.as_mut_slice(), dest_index, src_index, len)
+                }
+                TableSlots::Extern(slots) => {
+                    copy_within_slots(slots.as_mut_slice(), dest_index, src_index, len)
+                }
             };
         }
-        let [dest, source] = self
-            .tables
-            .get_disjoint_mut([to_index(dst)?, to_index(src)?])
-            .map_err(|_| Error::broken("table"))?;
         let dest_index = to_index(dest_index)?;
         let src_index = to_index(src_index)?;
         let len = to_index(len)?;
         let dest_end = dest_index.checked_add(len).ok_or(Error::broken("table"))?;
         let src_end = src_index.checked_add(len).ok_or(Error::broken("table"))?;
-        match (&mut dest.slots, &source.slots) {
+        let mut dst_table = dst_shared.borrow_mut();
+        let src_table = src_shared.borrow();
+        match (&mut dst_table.slots, &src_table.slots) {
             (TableSlots::Func(dest), TableSlots::Func(source)) => {
                 let to = dest
                     .get_mut(dest_index..dest_end)
@@ -2046,24 +2607,20 @@ impl Instance {
     }
 
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.grow`).
-    ///
-    /// Pops the `i32` delta, then the element filler, and appends that many
-    /// slots. The old length is pushed. A negative delta, overflow, a new
-    /// length above the selected table maximum, or a failed `try_reserve` pushes
-    /// `u32::MAX` and leaves the table unchanged. Delta 0 pushes the current
-    /// length and writes nothing. A null filler appends `None`.
-    fn table_grow(&mut self, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
+    fn table_grow(&mut self, env: usize, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
         let delta = pop_i32(stack)?;
-        let nullable = self.table_nullable(table)?;
-        let kind = self.table_instance(table)?.kind();
-        let old =
-            u32::try_from(self.table_instance(table)?.len()).map_err(|_| Error::broken("table"))?;
-        let maximum = self.table_instance(table)?.maximum;
+        let shared = self.table_instance(env, table)?;
+        let (nullable, kind, old, maximum) = {
+            let table = shared.borrow();
+            let old = u32::try_from(table.len()).map_err(|_| Error::broken("table"))?;
+            (table.nullable, table.kind(), old, table.maximum)
+        };
         let grown = match kind {
             ElemKind::Func => {
                 let filler = pop_funcref(stack)?;
                 reject_null_write(nullable, filler.is_some())?;
-                let TableSlots::Func(slots) = &mut self.table_instance_mut(table)?.slots else {
+                let mut table = shared.borrow_mut();
+                let TableSlots::Func(slots) = &mut table.slots else {
                     return Err(Error::broken("table"));
                 };
                 grow_into(slots, old, delta, maximum, filler)
@@ -2071,7 +2628,8 @@ impl Instance {
             ElemKind::Extern => {
                 let filler = pop_externref(stack)?;
                 reject_null_write(nullable, filler.is_some())?;
-                let TableSlots::Extern(slots) = &mut self.table_instance_mut(table)?.slots else {
+                let mut table = shared.borrow_mut();
+                let TableSlots::Extern(slots) = &mut table.slots else {
                     return Err(Error::broken("table"));
                 };
                 grow_into(slots, old, delta, maximum, filler)
@@ -2082,22 +2640,20 @@ impl Instance {
     }
 
     /// Spec: WebAssembly 3.0 §4.4.6 (`table.fill`).
-    ///
-    /// Pops the `i32` length, the element filler, then the `i32` destination.
-    /// The end is `u64` addition, checked before any write. `n == 0` at
-    /// `dest == table.len()` writes nothing and succeeds. `n == 0` past the
-    /// end, and any other range outside the table, traps with
-    /// `OutOfBoundsTable` and writes nothing. The table is not grown.
-    fn table_fill(&mut self, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
+    fn table_fill(&mut self, env: usize, stack: &mut Vec<Value>, table: u32) -> Result<(), Error> {
         let len = pop_i32(stack)?;
-        let nullable = self.table_nullable(table)?;
-        let kind = self.table_instance(table)?.kind();
+        let shared = self.table_instance(env, table)?;
+        let (nullable, kind) = {
+            let table = shared.borrow();
+            (table.nullable, table.kind())
+        };
         match kind {
             ElemKind::Func => {
                 let filler = pop_funcref(stack)?;
                 reject_null_write(nullable, filler.is_some())?;
                 let dest = pop_i32(stack)?;
-                let TableSlots::Func(slots) = &mut self.table_instance_mut(table)?.slots else {
+                let mut table = shared.borrow_mut();
+                let TableSlots::Func(slots) = &mut table.slots else {
                     return Err(Error::broken("table"));
                 };
                 fill_range(slots, dest, len, filler)
@@ -2106,7 +2662,8 @@ impl Instance {
                 let filler = pop_externref(stack)?;
                 reject_null_write(nullable, filler.is_some())?;
                 let dest = pop_i32(stack)?;
-                let TableSlots::Extern(slots) = &mut self.table_instance_mut(table)?.slots else {
+                let mut table = shared.borrow_mut();
+                let TableSlots::Extern(slots) = &mut table.slots else {
                     return Err(Error::broken("table"));
                 };
                 fill_range(slots, dest, len, filler)
@@ -2114,17 +2671,14 @@ impl Instance {
         }
     }
 
-    fn table_nullable(&self, index: u32) -> Result<bool, Error> {
-        self.module
-            .tables
-            .get(to_index(index)?)
-            .map(|table| table.nullable)
-            .ok_or(Error::broken("table"))
+    fn table_nullable(&self, env: usize, index: u32) -> Result<bool, Error> {
+        Ok(self.table_instance(env, index)?.borrow().nullable)
     }
 
     /// Empty one data segment. Memory is not written. A second drop succeeds.
-    fn data_drop(&mut self, data: u32) -> Result<(), Error> {
+    fn data_drop(&mut self, env: usize, data: u32) -> Result<(), Error> {
         let segment = self
+            .env_mut(env)?
             .module
             .data
             .get_mut(to_index(data)?)
@@ -2134,8 +2688,9 @@ impl Instance {
     }
 
     /// Empty one element segment. The table is not written. A second drop succeeds.
-    fn elem_drop(&mut self, elem: u32) -> Result<(), Error> {
+    fn elem_drop(&mut self, env: usize, elem: u32) -> Result<(), Error> {
         let segment = self
+            .env_mut(env)?
             .module
             .elements
             .get_mut(to_index(elem)?)
@@ -2963,7 +3518,8 @@ fn zero_of(ty: ValType) -> Result<Value, Error> {
 fn init_elements(
     module: &mut Module,
     globals: &[Value],
-    tables: &mut [TableInstance],
+    tables: &mut [SharedTable],
+    funcs: &[u32],
 ) -> Result<(), Error> {
     for index in 0..module.elements.len() {
         let ElemMode::Active {
@@ -2981,14 +3537,15 @@ fn init_elements(
             .nullable;
         let kind = module.elements[index].kind;
         let segment_nullable = module.elements[index].nullable;
-        let slots = &mut tables
-            .get_mut(table_index)
-            .ok_or(Error::invalid("element table"))?
-            .slots;
+        let shared = tables
+            .get(table_index)
+            .ok_or(Error::invalid("element table"))?;
+        let mut table_instance = shared.borrow_mut();
+        let slots = &mut table_instance.slots;
         if slots.kind() != kind || (!declared_nullable && segment_nullable) {
             return Err(Error::broken("element"));
         }
-        let offset = elem_offset(&module.const_exprs, globals, offset_expr)?;
+        let offset = elem_offset(&module.const_exprs, globals, funcs, offset_expr)?;
         let count = u64::try_from(module.elements[index].funcs.len())
             .map_err(|_| Error::resource("elements"))?;
         let end = u64::from(offset)
@@ -3006,7 +3563,7 @@ fn init_elements(
             let slot = start.checked_add(delta).ok_or(Error::broken("table"))?;
             match slots {
                 TableSlots::Func(table) => {
-                    let func = elem_func(globals, item)?;
+                    let func = elem_func(globals, funcs, item)?;
                     let entry = table.get_mut(slot).ok_or(Error::broken("table"))?;
                     *entry = func;
                 }
@@ -3024,12 +3581,14 @@ fn init_elements(
 
 /// A non-null table has no null default. Any slot in `0..minimum` that is still
 /// empty fails instantiation. Overlapping segments may fill the same index.
-fn ensure_nonnull_slots(module: &Module, tables: &[TableInstance]) -> Result<(), Error> {
+fn ensure_nonnull_slots(module: &Module, tables: &[SharedTable]) -> Result<(), Error> {
     for (index, declared) in module.tables.iter().enumerate() {
         if declared.nullable {
             continue;
         }
-        let slots = &tables.get(index).ok_or(Error::broken("table"))?.slots;
+        let shared = tables.get(index).ok_or(Error::broken("table"))?;
+        let table = shared.borrow();
+        let slots = &table.slots;
         let minimum = to_index(declared.minimum)?;
         let missing = match slots {
             TableSlots::Func(values) => prefix_has_null(values, minimum)?,
@@ -3063,6 +3622,7 @@ fn init_data(
     module: &mut Module,
     globals: &[Value],
     memories: &mut [SharedMemory],
+    funcs: &[u32],
 ) -> Result<(), Error> {
     for index in 0..module.data.len() {
         let DataMode::Active {
@@ -3072,7 +3632,7 @@ fn init_data(
         else {
             continue;
         };
-        let offset = elem_offset(&module.const_exprs, globals, offset_expr)?;
+        let offset = elem_offset(&module.const_exprs, globals, funcs, offset_expr)?;
         let len =
             u32::try_from(module.data[index].bytes.len()).map_err(|_| Error::broken("data"))?;
         let memory = memories
@@ -3111,6 +3671,7 @@ fn eval_global_init(
     exprs: &[Vec<ConstOp>],
     init: GlobalInit,
     globals: &[Value],
+    funcs: &[u32],
 ) -> Result<Value, Error> {
     match init {
         GlobalInit::I32(bits) => Ok(Value::I32(bits)),
@@ -3122,14 +3683,21 @@ fn eval_global_init(
             .get(to_index(src)?)
             .copied()
             .ok_or(Error::broken("global initializer")),
-        GlobalInit::FuncRef(func) => Ok(Value::FuncRef(func)),
+        GlobalInit::FuncRef(func) => Ok(Value::FuncRef(match func {
+            Some(local) => Some(
+                *funcs
+                    .get(to_index(local)?)
+                    .ok_or(Error::broken("function"))?,
+            ),
+            None => None,
+        })),
         GlobalInit::ExnRef => Ok(Value::ExnRef(None)),
         GlobalInit::ExternRef => Ok(Value::ExternRef(None)),
         GlobalInit::Expr(index) => {
             let ops = exprs
                 .get(to_index(index)?)
                 .ok_or(Error::broken("global initializer"))?;
-            eval_const(ops, globals)
+            eval_const(ops, globals, funcs)
         }
         GlobalInit::Import => Err(Error::broken("global initializer")),
     }
@@ -3137,7 +3705,7 @@ fn eval_global_init(
 
 /// Evaluate `i32`/`i64` add, sub, and mul. Operands are wrapping.
 /// A stack underflow is a broken constant expression because parse rejected it.
-fn eval_const(ops: &[ConstOp], globals: &[Value]) -> Result<Value, Error> {
+fn eval_const(ops: &[ConstOp], globals: &[Value], funcs: &[u32]) -> Result<Value, Error> {
     let mut stack = Vec::new();
     for op in ops {
         match *op {
@@ -3149,7 +3717,12 @@ fn eval_const(ops: &[ConstOp], globals: &[Value]) -> Result<Value, Error> {
             ConstOp::RefNull => stack.push(Value::FuncRef(None)),
             ConstOp::RefNullExn => stack.push(Value::ExnRef(None)),
             ConstOp::RefNullExtern => stack.push(Value::ExternRef(None)),
-            ConstOp::RefFunc(index) => stack.push(Value::FuncRef(Some(index))),
+            ConstOp::RefFunc(index) => {
+                let func = *funcs
+                    .get(to_index(index)?)
+                    .ok_or(Error::broken("constant expression"))?;
+                stack.push(Value::FuncRef(Some(func)));
+            }
             ConstOp::GlobalGet(index) => {
                 let value = globals
                     .get(to_index(index)?)
@@ -3196,6 +3769,7 @@ fn push_i64(stack: &mut Vec<Value>, op: fn(u64, u64) -> u64) -> Result<(), Error
 fn elem_offset(
     exprs: &[Vec<ConstOp>],
     globals: &[Value],
+    funcs: &[u32],
     offset: ElemOffset,
 ) -> Result<u32, Error> {
     match offset {
@@ -3217,7 +3791,7 @@ fn elem_offset(
             let ops = exprs
                 .get(to_index(index)?)
                 .ok_or(Error::broken("element offset"))?;
-            match eval_const(ops, globals)? {
+            match eval_const(ops, globals, funcs)? {
                 Value::I32(bits) => Ok(bits),
                 Value::I64(_)
                 | Value::F32(_)
@@ -3251,6 +3825,40 @@ fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
 /// maximum requires a host maximum no larger than that declaration.
 /// `kind` must be the table's element type. A funcref import checks each
 /// `Some` slot in `check_func_slots`.
+fn check_shared_table(
+    module: &Module,
+    index: u32,
+    shared: &SharedTable,
+    store: u64,
+) -> Result<(), Error> {
+    if shared.store_id() != store {
+        return Err(Error::link("table import"));
+    }
+    let declared = module
+        .tables
+        .get(to_index(index)?)
+        .copied()
+        .ok_or(Error::link("table import"))?;
+    if !declared.imported {
+        return Err(Error::link("table import"));
+    }
+    let table = shared.borrow();
+    if table.kind() != declared.kind || (!declared.nullable && table.nullable) {
+        return Err(Error::link("table import"));
+    }
+    if table.minimum < declared.minimum {
+        return Err(Error::link("table import"));
+    }
+    let maximum_fits = match declared.maximum {
+        None => true,
+        Some(max) => matches!(table.maximum, Some(host) if host <= max),
+    };
+    if !maximum_fits {
+        return Err(Error::link("table import"));
+    }
+    Ok(())
+}
+
 fn link_table(
     module: &Module,
     index: u32,
@@ -3655,15 +4263,16 @@ fn table_range_fits(offset: u32, len: u32, slots: usize) -> Result<(), Error> {
 /// and writes nothing.
 fn copy_items(
     slots: &mut TableSlots,
-    funcs: &[ElemItem],
+    items: &[ElemItem],
     globals: &[Value],
+    funcs: &[u32],
     dest: usize,
     src: usize,
     len: usize,
 ) -> Result<(), Error> {
     let dest_end = dest.checked_add(len).ok_or(Error::broken("table"))?;
     let src_end = src.checked_add(len).ok_or(Error::broken("table"))?;
-    let from = funcs.get(src..src_end).ok_or(Error::broken("element"))?;
+    let from = items.get(src..src_end).ok_or(Error::broken("element"))?;
     match slots {
         TableSlots::Func(table) => {
             let to = table
@@ -3673,7 +4282,7 @@ fn copy_items(
                 return Err(Error::broken("table"));
             }
             for (slot, item) in to.iter_mut().zip(from) {
-                *slot = elem_func(globals, *item)?;
+                *slot = elem_func(globals, funcs, *item)?;
             }
         }
         TableSlots::Extern(table) => {
@@ -3692,9 +4301,16 @@ fn copy_items(
 }
 
 /// `Func` is already a funcref. `Global` reads an immutable nullable funcref.
-fn elem_func(globals: &[Value], item: ElemItem) -> Result<Option<u32>, Error> {
+fn elem_func(globals: &[Value], funcs: &[u32], item: ElemItem) -> Result<Option<u32>, Error> {
     match item {
-        ElemItem::Func(func) => Ok(func),
+        ElemItem::Func(func) => match func {
+            Some(local) => Ok(Some(
+                *funcs
+                    .get(to_index(local)?)
+                    .ok_or(Error::broken("element item"))?,
+            )),
+            None => Ok(None),
+        },
         ElemItem::Global(index) => match globals.get(to_index(index)?).copied() {
             Some(Value::FuncRef(func)) => Ok(func),
             _ => Err(Error::broken("element item")),

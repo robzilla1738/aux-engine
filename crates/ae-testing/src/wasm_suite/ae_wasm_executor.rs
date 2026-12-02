@@ -429,7 +429,8 @@ fn invalid_message(detail: &str) -> &str {
 fn link_message(detail: &str) -> &str {
     match detail {
         "import count" | "import kind" | "unknown import" => "unknown import",
-        "global type" | "memory type" | "table type" | "tag type" => "incompatible import type",
+        "global type" | "memory type" | "table type" | "tag type" | "memory import"
+        | "table import" => "incompatible import type",
         other => other,
     }
 }

@@ -1088,7 +1088,10 @@ impl Compiler {
                     datas.push(items.to_vec());
                 }
                 Some("start") => {
-                    if items.len() != 2 || start.is_some() {
+                    if start.is_some() {
+                        return Err(WatError::malformed("multiple start sections"));
+                    }
+                    if items.len() != 2 {
                         return Err(WatError::malformed("unexpected token"));
                     }
                     start = Some(Idx::parse(&items[1])?);
@@ -3736,6 +3739,13 @@ impl InstrCompiler<'_, '_> {
 
     fn resolve_label(&self, node: Option<&Sexp>) -> Result<u32, WatError> {
         let node = node.ok_or_else(|| WatError::malformed("unexpected token"))?;
+        if let Sexp::Atom(text) = node
+            && !text.starts_with('$')
+        {
+            let value = parse_u64_text(text)?;
+            return u32::try_from(value)
+                .map_err(|_| WatError::malformed("i32 constant out of range"));
+        }
         match Idx::parse(node)? {
             Idx::Num(index) => Ok(index),
             Idx::Name(name) => self

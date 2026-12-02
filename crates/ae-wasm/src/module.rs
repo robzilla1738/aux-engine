@@ -546,16 +546,14 @@ fn table_matches(
         nullable: actual.nullable,
         heap: actual.heap,
     });
+    let maximum_fits = match required.maximum {
+        None => true,
+        Some(max) => matches!(actual.maximum, Some(actual_max) if actual_max <= max),
+    };
     required.kind == actual.kind
         && val_invariant_cross(import_module, required_ref, export_module, actual_ref)
-        && MemType {
-            minimum: required.minimum,
-            maximum: required.maximum,
-        }
-        .matches_import(MemType {
-            minimum: actual.minimum,
-            maximum: actual.maximum,
-        })
+        && maximum_fits
+        && actual.maximum.is_none_or(|max| max >= required.minimum)
 }
 
 fn global_matches(
@@ -725,7 +723,19 @@ impl Module {
                 else {
                     return false;
                 };
-                required.ty.matches_import(actual.ty)
+                {
+                    let maximum_fits = match required.ty.maximum {
+                        None => true,
+                        Some(max) => {
+                            matches!(actual.ty.maximum, Some(actual_max) if actual_max <= max)
+                        }
+                    };
+                    maximum_fits
+                        && actual
+                            .ty
+                            .maximum
+                            .is_none_or(|max| max >= required.ty.minimum)
+                }
             }
             ImportKind::Table => {
                 let Some(required) = import_module
@@ -2112,7 +2122,7 @@ fn parse_global_init(
         (0xD2, _) => {
             let index = reader.u32()?;
             let Some(func) = module.funcs.get(to_index(index)?) else {
-                return Err(Error::invalid("function index"));
+                return Err(Error::invalid_indexed("unknown function", index));
             };
             let actual = ValType::Ref(RefType {
                 nullable: false,

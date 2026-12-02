@@ -306,8 +306,6 @@ impl fmt::Debug for HostFn {
 #[derive(Clone, Debug)]
 pub(crate) struct LinearMemory {
     bytes: Vec<u8>,
-    /// Static minimum from the memory type that created this store object.
-    minimum: u32,
     pages: u32,
     maximum: Option<u32>,
 }
@@ -337,8 +335,6 @@ impl TableSlots {
 #[derive(Debug)]
 pub(crate) struct TableInstance {
     slots: TableSlots,
-    /// Static minimum from the table type that created this store object.
-    minimum: u32,
     maximum: Option<u32>,
     nullable: bool,
 }
@@ -437,7 +433,6 @@ impl Store {
         }
         Ok(SharedMemory::new(LinearMemory {
             bytes,
-            minimum: pages,
             pages,
             maximum,
         }))
@@ -455,7 +450,6 @@ impl Store {
         Ok(SharedTable::new(
             TableInstance {
                 slots,
-                minimum: len,
                 maximum,
                 nullable: true,
             },
@@ -650,7 +644,6 @@ impl Instance {
             for memory in &module.memories {
                 memories.push(SharedMemory::new(LinearMemory {
                     bytes: Vec::new(),
-                    minimum: 0,
                     pages: 0,
                     maximum: None,
                 }));
@@ -689,7 +682,6 @@ impl Instance {
                 tables.push(SharedTable::new(
                     TableInstance {
                         slots: null_slots(declared.kind, len)?,
-                        minimum: declared.minimum,
                         maximum: declared.maximum,
                         nullable: declared.nullable,
                     },
@@ -749,12 +741,9 @@ impl Instance {
                         let table = tables
                             .get_mut(to_index(import.index)?)
                             .ok_or(Error::link("table import"))?;
-                        let minimum =
-                            u32::try_from(slots.len()).map_err(|_| Error::link("table import"))?;
                         *table = SharedTable::new(
                             TableInstance {
                                 slots: TableSlots::Func(slots),
-                                minimum,
                                 maximum,
                                 nullable: declared.nullable,
                             },
@@ -772,12 +761,9 @@ impl Instance {
                         let table = tables
                             .get_mut(to_index(import.index)?)
                             .ok_or(Error::link("table import"))?;
-                        let minimum =
-                            u32::try_from(slots.len()).map_err(|_| Error::link("table import"))?;
                         *table = SharedTable::new(
                             TableInstance {
                                 slots: TableSlots::Extern(slots),
-                                minimum,
                                 maximum,
                                 nullable: declared.nullable,
                             },
@@ -3970,7 +3956,6 @@ fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
     storage.resize(bytes, 0);
     Ok(LinearMemory {
         bytes: storage,
-        minimum: ty.minimum,
         pages: ty.minimum,
         maximum: ty.maximum,
     })
@@ -4002,7 +3987,7 @@ fn check_shared_table(
     if table.kind() != declared.kind || (!declared.nullable && table.nullable) {
         return Err(Error::link("table import"));
     }
-    if table.minimum < declared.minimum {
+    if u32::try_from(table.len()).unwrap_or(0) < declared.minimum {
         return Err(Error::link("table import"));
     }
     let maximum_fits = match declared.maximum {
@@ -4106,7 +4091,7 @@ fn null_slots(kind: ElemKind, len: usize) -> Result<TableSlots, Error> {
 fn check_shared_memory(declared: MemType, shared: &SharedMemory) -> Result<(), Error> {
     let memory = shared.borrow();
     let actual = MemType {
-        minimum: memory.minimum,
+        minimum: memory.pages,
         maximum: memory.maximum,
     };
     if !declared.matches_import(actual) {
@@ -4136,7 +4121,6 @@ fn import_memory(
     }
     Ok(LinearMemory {
         bytes,
-        minimum: pages,
         pages,
         maximum,
     })

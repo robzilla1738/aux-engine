@@ -3548,8 +3548,9 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
     let nonnull = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0B])?]);
     assert!(matches!(
         Module::parse(&nonnull),
-        Err(Error::Invalid {
-            detail: "function index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown function",
+            index: 0
         })
     ));
     let wrong_null = module_bytes(&[section(6, &[1, 0x70, 0x00, 0xD0, 0x6f, 0x0B])?]);
@@ -3569,8 +3570,9 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
     let missing = module_bytes(&[section(6, &[1, 0x70, 0x00, 0xD2, 0x00, 0x0B])?]);
     assert!(matches!(
         Module::parse(&missing),
-        Err(Error::Invalid {
-            detail: "function index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown function",
+            index: 0
         })
     ));
     Ok(())

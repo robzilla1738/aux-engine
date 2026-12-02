@@ -2147,6 +2147,20 @@ impl StoreInner {
                 let length = self.array_len(array)?;
                 stack.push(Value::I32(length));
             }
+            // Non-null values carry one uniform reference representation across
+            // the extern and any hierarchies, but nulls are hierarchy-tagged,
+            // so the conversions re-tag only null representations.
+            Op::AnyConvertExtern => {
+                if matches!(stack.last(), Some(Value::ExternRef(None))) {
+                    *stack.last_mut().ok_or(Error::broken("convert"))? =
+                        Value::NullRef(crate::types::AbstractHeap::None);
+                }
+            }
+            Op::ExternConvertAny => {
+                if matches!(stack.last(), Some(Value::NullRef(_))) {
+                    *stack.last_mut().ok_or(Error::broken("convert"))? = Value::ExternRef(None);
+                }
+            }
             Op::RefEq => {
                 let right = pop_heap_ref(stack)?;
                 let left = pop_heap_ref(stack)?;

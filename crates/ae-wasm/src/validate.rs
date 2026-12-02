@@ -1402,6 +1402,27 @@ impl Checker<'_> {
         }
     }
 
+    /// Pop one operand that must be a reference of heap type `heap` and
+    /// report its nullability, preserving validation-time type precision for
+    /// the hierarchy conversions.
+    fn pop_nullable_ref(&mut self, heap: AbstractHeap) -> Result<bool, Error> {
+        let actual = self.pop_stk()?;
+        let expected = stk_of(
+            self.types,
+            ValType::Ref(RefType {
+                nullable: true,
+                heap: HeapType::Abstract(heap),
+            }),
+        )?;
+        if !accepts(self.types, actual, expected) {
+            return Err(Error::invalid("type mismatch"));
+        }
+        Ok(match actual {
+            Stk::Val(ValType::Ref(ty)) => ty.nullable,
+            _ => true,
+        })
+    }
+
     fn pop_stk(&mut self) -> Result<Stk, Error> {
         let (height, unreachable) = {
             let ctrl = self.ctrls.last().ok_or(Error::broken("control"))?;
@@ -2543,6 +2564,26 @@ impl Checker<'_> {
                 self.ops.push(Op::StructSet {
                     type_index,
                     field: field_index,
+                });
+            }
+            sub @ (0x1A | 0x1B) => {
+                // `any.convert_extern` internalizes extern into `any`;
+                // `extern.convert_any` externalizes `any` into extern. The
+                // nullability of the operand is preserved in both directions.
+                let (from, to) = if sub == 0x1A {
+                    (AbstractHeap::Extern, AbstractHeap::Any)
+                } else {
+                    (AbstractHeap::Any, AbstractHeap::Extern)
+                };
+                let nullable = self.pop_nullable_ref(from)?;
+                self.push_val(ValType::Ref(RefType {
+                    nullable,
+                    heap: HeapType::Abstract(to),
+                }))?;
+                self.ops.push(if sub == 0x1A {
+                    Op::AnyConvertExtern
+                } else {
+                    Op::ExternConvertAny
                 });
             }
             0x1C => {

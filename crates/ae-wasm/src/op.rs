@@ -675,6 +675,13 @@ pub(crate) enum Op {
     ArraySet(u32),
     /// `array.len`: length of any array reference, trapping on null.
     ArrayLen,
+    /// `any.convert_extern`: reinterpret a nullable extern reference as a
+    /// nullable `any` reference. The value representation is unchanged; the
+    /// conversion is purely a type-hierarchy move.
+    AnyConvertExtern,
+    /// `extern.convert_any`: reinterpret a nullable `any` reference as a
+    /// nullable extern reference.
+    ExternConvertAny,
     Drop,
     Select,
     LocalGet(u32),

@@ -495,3 +495,29 @@ fn array_values_allocate_access_and_trap() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn extern_any_conversions_move_nulls_across_hierarchies() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (func (export "nulltest") (result externref)
+            (extern.convert_any (ref.null any)))
+          (func (export "roundtrip_null") (result i32)
+            (ref.is_null (extern.convert_any (any.convert_extern (ref.null extern)))))
+          (func (export "ext_null_in") (result i32)
+            (ref.is_null (any.convert_extern (extern.convert_any (ref.null i31)))))
+          (func (export "nonnull_extern") (param externref) (result i32)
+            (ref.is_null (extern.convert_any (any.convert_extern (local.get 0)))))
+        )
+        (assert_return (invoke "nulltest") (ref.null extern))
+        (assert_return (invoke "roundtrip_null") (i32.const 1))
+        (assert_return (invoke "ext_null_in") (i32.const 1))
+        (assert_return (invoke "nonnull_extern" (ref.extern 1)) (i32.const 0))
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

@@ -3626,6 +3626,18 @@ impl InstrCompiler<'_, '_> {
                 }
                 Ok(())
             }
+            "any.convert_extern" | "extern.convert_any" => {
+                self.out.push(0xFB);
+                uleb(
+                    self.out,
+                    if name == "any.convert_extern" {
+                        0x1A
+                    } else {
+                        0x1B
+                    },
+                );
+                Ok(())
+            }
             "i31.get_s" | "i31.get_u" => {
                 self.out.push(0xFB);
                 uleb(self.out, if name == "i31.get_s" { 0x1D } else { 0x1E });

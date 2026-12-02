@@ -5,14 +5,13 @@
 
 use crate::error::Error;
 
+/// Upstream's decoder guards every byte read with one end-of-input diagnostic.
+const END_OF_INPUT: &str = "unexpected end of section or function";
+
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
     base: usize,
-    /// Diagnostic for reads that run out of input. Top-level readers report
-    /// the end of the module; readers bounded by a section size or function
-    /// body size report the end of that section or function.
-    end_detail: &'static str,
 }
 
 impl<'a> Reader<'a> {
@@ -21,7 +20,6 @@ impl<'a> Reader<'a> {
             bytes,
             pos: 0,
             base: 0,
-            end_detail: "unexpected end",
         }
     }
 
@@ -37,16 +35,6 @@ impl<'a> Reader<'a> {
         self.pos >= self.bytes.len()
     }
 
-    pub(crate) fn expect_empty(&self) -> Result<(), Error> {
-        if self.is_empty() {
-            Ok(())
-        } else if self.end_detail == "unexpected end" {
-            Err(Error::malformed(self.abs(), "trailing bytes"))
-        } else {
-            Err(Error::malformed(self.abs(), "section size mismatch"))
-        }
-    }
-
     fn malformed(&self, detail: &'static str) -> Error {
         Error::malformed(self.abs(), detail)
     }
@@ -55,7 +43,7 @@ impl<'a> Reader<'a> {
         self.bytes
             .get(self.pos)
             .copied()
-            .ok_or_else(|| self.malformed(self.end_detail))
+            .ok_or_else(|| self.malformed(END_OF_INPUT))
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8, Error> {
@@ -72,7 +60,7 @@ impl<'a> Reader<'a> {
         let slice = self
             .bytes
             .get(self.pos..end)
-            .ok_or_else(|| self.malformed(self.end_detail))?;
+            .ok_or_else(|| self.malformed(END_OF_INPUT))?;
         self.pos = end;
         Ok(slice)
     }
@@ -91,17 +79,6 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(buf))
     }
 
-    pub(crate) fn split(&mut self, len: usize) -> Result<Reader<'a>, Error> {
-        let start = self.abs();
-        let bytes = self.take(len)?;
-        Ok(Reader {
-            bytes,
-            pos: 0,
-            base: start,
-            end_detail: "unexpected end of section or function",
-        })
-    }
-
     pub(crate) fn name(&mut self) -> Result<String, Error> {
         let start = self.abs();
         let len = self.vec_len()?;
@@ -114,14 +91,14 @@ impl<'a> Reader<'a> {
     /// Vector length. Every element this parser reads is at least one byte,
     /// so a count past the remainder cannot be a valid vector.
     pub(crate) fn vec_len(&mut self) -> Result<usize, Error> {
+        // The reference decoder compares the count against the bytes remaining
+        // *before* the count itself, so the varint's own bytes are included.
         let start = self.abs();
+        let before = self.remaining();
         let n = self.u32()?;
         let n = usize::try_from(n).map_err(|_| Error::malformed(start, "vector length"))?;
-        if n > self.remaining() {
-            if self.end_detail == "unexpected end" {
-                return Err(Error::malformed(start, "vector longer than input"));
-            }
-            return Err(Error::malformed(start, self.end_detail));
+        if n > before {
+            return Err(Error::malformed(start, "length out of bounds"));
         }
         Ok(n)
     }
@@ -131,20 +108,16 @@ impl<'a> Reader<'a> {
         let mut result: u32 = 0;
         let mut shift = 0u32;
         for i in 0..5 {
-            let byte = self.u8().map_err(|_| {
-                if self.end_detail == "unexpected end" {
-                    Error::malformed(start, "truncated leb128")
-                } else {
-                    Error::malformed(start, self.end_detail)
-                }
-            })?;
+            let byte = self
+                .u8()
+                .map_err(|_| Error::malformed(start, END_OF_INPUT))?;
             let piece = u32::from(byte & 0x7F);
             if i == 4 {
-                if byte & 0x80 != 0 {
-                    return Err(Error::malformed(start, "integer representation too long"));
-                }
                 if piece > 0x0F {
                     return Err(Error::malformed(start, "integer too large"));
+                }
+                if byte & 0x80 != 0 {
+                    return Err(Error::malformed(start, "integer representation too long"));
                 }
                 return Ok(result | (piece << 28));
             }
@@ -162,20 +135,16 @@ impl<'a> Reader<'a> {
         let mut result: u64 = 0;
         let mut shift = 0u32;
         for i in 0..10 {
-            let byte = self.u8().map_err(|_| {
-                if self.end_detail == "unexpected end" {
-                    Error::malformed(start, "truncated leb128")
-                } else {
-                    Error::malformed(start, self.end_detail)
-                }
-            })?;
+            let byte = self
+                .u8()
+                .map_err(|_| Error::malformed(start, END_OF_INPUT))?;
             let piece = u64::from(byte & 0x7F);
             if i == 9 {
-                if byte & 0x80 != 0 {
-                    return Err(Error::malformed(start, "integer representation too long"));
-                }
                 if piece > 1 {
                     return Err(Error::malformed(start, "integer too large"));
+                }
+                if byte & 0x80 != 0 {
+                    return Err(Error::malformed(start, "integer representation too long"));
                 }
                 return Ok(result | (piece << 63));
             }
@@ -212,13 +181,9 @@ impl<'a> Reader<'a> {
         let mut result: u64 = 0;
         let mut shift = 0u32;
         for i in 0..max_bytes {
-            let byte = self.u8().map_err(|_| {
-                if self.end_detail == "unexpected end" {
-                    Error::malformed(start, "truncated leb128")
-                } else {
-                    Error::malformed(start, self.end_detail)
-                }
-            })?;
+            let byte = self
+                .u8()
+                .map_err(|_| Error::malformed(start, END_OF_INPUT))?;
             let piece = u64::from(byte & 0x7F);
             let last = i + 1 == max_bytes;
             if last {
@@ -233,11 +198,11 @@ impl<'a> Reader<'a> {
                 } else {
                     unused == unused_mask
                 };
-                if byte & 0x80 != 0 {
-                    return Err(Error::malformed(start, "integer representation too long"));
-                }
                 if !sign_ok {
                     return Err(Error::malformed(start, "integer too large"));
+                }
+                if byte & 0x80 != 0 {
+                    return Err(Error::malformed(start, "integer representation too long"));
                 }
                 result |= (piece & payload_mask) << shift;
                 if sign != 0 && bits < 64 {

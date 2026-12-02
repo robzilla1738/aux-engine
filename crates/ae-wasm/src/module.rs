@@ -828,6 +828,9 @@ pub(crate) fn to_index(index: u32) -> Result<usize, Error> {
 
 const SECTION_ORDER: [u8; 13] = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11];
 
+/// Reference-decoder end-of-input diagnostic; see binary.rs.
+const END_OF_INPUT: &str = "unexpected end of section or function";
+
 fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     let mut reader = Reader::new(bytes);
     if bytes.len() < 4 {
@@ -864,40 +867,55 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     };
     let mut cursor = 0usize;
 
+    // Spec: WebAssembly 3.0 §5.5. Sections are parsed from the whole remaining
+    // stream — the declared size bounds nothing while decoding. Only after the
+    // content is decoded is the cursor compared against the declared end, so a
+    // truncated integer inside an undersized section still overreads into the
+    // bytes that follow it, exactly like the reference decoder.
     while !reader.is_empty() {
         let offset = reader.abs();
         let id = reader.u8()?;
-        let size = reader.u32()?;
-        let size = to_index(size).map_err(|_| Error::malformed(offset, "section size"))?;
-        let mut body = reader.split(size)?;
-        if id == 0 {
-            let _name = body.name()?;
-            continue;
+        let size = reader.vec_len()?;
+        let start = reader.abs();
+        let end = start
+            .checked_add(size)
+            .ok_or(Error::malformed(offset, "section size"))?;
+        if id != 0 {
+            let Some(pos) = SECTION_ORDER.iter().position(|item| *item == id) else {
+                return Err(Error::malformed(offset, "section id"));
+            };
+            if pos < cursor {
+                return Err(Error::malformed(offset, "section order"));
+            }
+            cursor = pos + 1;
         }
-        let Some(pos) = SECTION_ORDER.iter().position(|item| *item == id) else {
-            return Err(Error::malformed(offset, "section id"));
-        };
-        if pos < cursor {
-            return Err(Error::malformed(offset, "section order"));
-        }
-        cursor = pos + 1;
         match id {
-            1 => parse_types(&mut body, &mut module.types)?,
-            2 => parse_imports(&mut body, &mut module)?,
-            3 => parse_functions(&mut body, &mut module)?,
-            4 => parse_tables(&mut body, &mut module)?,
-            5 => parse_memories(&mut body, &mut module)?,
-            13 => parse_tags(&mut body, &mut module)?,
-            6 => parse_globals(&mut body, &mut module)?,
-            7 => parse_exports(&mut body, &mut module)?,
-            8 => parse_start(&mut body, &mut module)?,
-            9 => parse_elements(&mut body, &mut module)?,
-            10 => parse_code(&mut body, &mut module)?,
-            11 => parse_data(&mut body, &mut module)?,
-            12 => parse_data_count(&mut body, &mut module)?,
+            0 => {
+                let _name = reader.name()?;
+                let consumed = reader.abs() - start;
+                if consumed > size {
+                    return Err(Error::malformed(start, END_OF_INPUT));
+                }
+                reader.take(size - consumed)?;
+            }
+            1 => parse_types(&mut reader, &mut module.types)?,
+            2 => parse_imports(&mut reader, &mut module)?,
+            3 => parse_functions(&mut reader, &mut module)?,
+            4 => parse_tables(&mut reader, &mut module)?,
+            5 => parse_memories(&mut reader, &mut module)?,
+            13 => parse_tags(&mut reader, &mut module)?,
+            6 => parse_globals(&mut reader, &mut module)?,
+            7 => parse_exports(&mut reader, &mut module)?,
+            8 => parse_start(&mut reader, &mut module)?,
+            9 => parse_elements(&mut reader, &mut module)?,
+            10 => parse_code(&mut reader, &mut module)?,
+            11 => parse_data(&mut reader, &mut module)?,
+            12 => parse_data_count(&mut reader, &mut module)?,
             _ => return Err(Error::malformed(offset, "section id")),
         }
-        body.expect_empty()?;
+        if reader.abs() != end {
+            return Err(Error::malformed(start, "section size mismatch"));
+        }
     }
 
     if module
@@ -992,6 +1010,19 @@ fn parse_start(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error
     Ok(())
 }
 
+/// Spec: WebAssembly 3.0 §5.3. Type-form tags are signed 7-bit LEB128
+/// integers. Every valid tag is a single byte; a continuation bit means the
+/// encoding needs a second byte and is therefore malformed upstream with
+/// `"integer representation too long"`.
+fn type_tag(reader: &mut Reader<'_>) -> Result<u8, Error> {
+    let offset = reader.abs();
+    let tag = reader.u8()?;
+    if tag & 0x80 != 0 {
+        return Err(Error::malformed(offset, "integer representation too long"));
+    }
+    Ok(tag)
+}
+
 fn parse_types(reader: &mut Reader<'_>, types: &mut Vec<DefType>) -> Result<(), Error> {
     let count = reader.vec_len()?;
     let mut groups = Vec::new();
@@ -1008,7 +1039,7 @@ fn parse_rectype(
     groups: &mut Vec<(u32, u32)>,
 ) -> Result<(), Error> {
     let offset = reader.abs();
-    let tag = reader.u8()?;
+    let tag = type_tag(reader)?;
     let start = u32::try_from(types.len()).map_err(|_| Error::resource("types"))?;
     if tag == 0x4E {
         let count = reader.vec_len()?;
@@ -1016,7 +1047,7 @@ fn parse_rectype(
             return Err(Error::malformed(offset, "empty rec group"));
         }
         for _ in 0..count {
-            let inner = reader.u8()?;
+            let inner = type_tag(reader)?;
             parse_subtype(reader, types, inner)?;
         }
         groups.push((
@@ -1072,7 +1103,7 @@ fn parse_subtype(reader: &mut Reader<'_>, types: &mut Vec<DefType>, tag: u8) -> 
 }
 
 fn parse_composite(reader: &mut Reader<'_>) -> Result<Composite, Error> {
-    let tag = reader.u8()?;
+    let tag = type_tag(reader)?;
     parse_composite_tag(reader, tag)
 }
 
@@ -1144,7 +1175,7 @@ fn parse_result(reader: &mut Reader<'_>) -> Result<Vec<ValType>, Error> {
 
 pub(crate) fn parse_valtype(reader: &mut Reader<'_>) -> Result<ValType, Error> {
     let offset = reader.abs();
-    let tag = reader.u8()?;
+    let tag = type_tag(reader)?;
     parse_valtype_tag(reader, offset, tag)
 }
 
@@ -1179,6 +1210,9 @@ fn parse_heap(reader: &mut Reader<'_>) -> Result<HeapType, Error> {
     if value >= 0 {
         let index = u32::try_from(value).map_err(|_| Error::malformed(offset, "heap type"))?;
         return Ok(HeapType::Index(index));
+    }
+    if reader.abs() - offset > 1 {
+        return Err(Error::malformed(offset, "integer representation too long"));
     }
     let heap = match value {
         -12 => AbstractHeap::NoExn,
@@ -2397,10 +2431,14 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
         return Err(Error::malformed(0, "function body count"));
     }
     for slot in 0..bodies {
-        let offset = reader.abs();
-        let size = reader.u32()?;
-        let size = to_index(size).map_err(|_| Error::malformed(offset, "function body"))?;
-        let mut body_reader = reader.split(size)?;
+        // Each code entry is sized like a section: the declared length is
+        // checked against the remaining stream, decoding runs unbounded, and
+        // the cursor is compared afterwards.
+        let size = reader.vec_len()?;
+        let start = reader.abs();
+        let end = start
+            .checked_add(size)
+            .ok_or(Error::malformed(start, "function body"))?;
         let index = imports + slot;
         let type_index = module
             .funcs
@@ -2416,9 +2454,11 @@ fn parse_code(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error>
             &module.tags,
             &module.refs,
             type_index,
-            &mut body_reader,
+            reader,
         )?;
-        body_reader.expect_empty()?;
+        if reader.abs() != end {
+            return Err(Error::malformed(start, "section size mismatch"));
+        }
         module.funcs[index].kind = FuncKind::Defined(body);
     }
     Ok(())

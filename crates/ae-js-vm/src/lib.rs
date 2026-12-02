@@ -1329,6 +1329,8 @@ mod tests {
             "(1.25).toFixed(1) === '1.3'",
             "(0).toFixed(2) === '0.00'",
             "(1e21).toFixed(2) === '1e+21'",
+            "typeof Symbol.species === 'symbol'",
+            "Object.getOwnPropertyDescriptor(Symbol, 'species').writable === false",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

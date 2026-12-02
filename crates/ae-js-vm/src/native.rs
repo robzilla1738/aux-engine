@@ -247,6 +247,7 @@ pub(crate) const SYM_ITERATOR: u32 = 1;
 pub(crate) const SYM_UNSCOPABLES: u32 = 2;
 pub(crate) const SYM_TO_PRIMITIVE: u32 = 3;
 pub(crate) const SYM_TO_STRING_TAG: u32 = 4;
+pub(crate) const SYM_SPECIES: u32 = 5;
 
 struct Method {
     name: &'static str,
@@ -1022,6 +1023,15 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         symbol_ctor,
         "toStringTag",
         value::symbol_bits(SYM_TO_STRING_TAG),
+        false,
+        false,
+        false,
+    )?;
+    def_num(
+        scope,
+        symbol_ctor,
+        "species",
+        value::symbol_bits(SYM_SPECIES),
         false,
         false,
         false,

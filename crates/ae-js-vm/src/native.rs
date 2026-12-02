@@ -160,6 +160,7 @@ pub(crate) const N_NUM_IS_INTEGER: u32 = 210;
 pub(crate) const N_NUM_IS_SAFE_INTEGER: u32 = 211;
 pub(crate) const N_NUM_PARSE_FLOAT: u32 = 212;
 pub(crate) const N_NUM_PARSE_INT: u32 = 213;
+pub(crate) const N_NUM_TO_FIXED: u32 = 214;
 pub(crate) const N_DATA_VIEW: u32 = 169;
 pub(crate) const N_DV_BUFFER: u32 = 170;
 pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
@@ -764,6 +765,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 name: "valueOf",
                 id: N_NUM_VALUE_OF,
                 length: 0,
+            },
+            Method {
+                name: "toFixed",
+                id: N_NUM_TO_FIXED,
+                length: 1,
             },
         ],
     )?;
@@ -1525,6 +1531,7 @@ pub(crate) fn call<'gc>(
         }
         N_NUM_TO_STRING => number_to_string_impl(vm, this, arg(0), args.is_empty()),
         N_NUM_VALUE_OF => Ok(Val::number(vm.number_of(this)?)),
+        N_NUM_TO_FIXED => number_to_fixed(vm, this, arg(0)),
         N_BOOL_TO_STRING | N_BOOL_VALUE_OF => Ok(Val::bool(vm.bool_of(this)?)),
         N_RE_TEST => regexp_test(vm, this, arg(0)),
         N_RE_EXEC => regexp_exec_builtin(vm, this, arg(0)),
@@ -1903,6 +1910,54 @@ fn object_own_descriptor<'gc>(
     vm.set_str(out, "enumerable", Val::bool(desc.enumerable), true)?;
     vm.set_str(out, "configurable", Val::bool(desc.configurable), true)?;
     Ok(out)
+}
+
+fn number_to_fixed<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    digits_value: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    // Spec: ECMA-262 §21.1.3.3. Rust's decimal formatting is correctly
+    // rounded from the exact binary value; at or above 1e21 the operation
+    // delegates to ordinary radix-10 Number-to-String conversion.
+    let number = vm.number_of(this)?;
+    let digits = vm.to_integer(digits_value)?;
+    if !(0.0..=100.0).contains(&digits) {
+        return Err(vm.range_error("toFixed digits argument must be between 0 and 100"));
+    }
+    let digits = usize::try_from(digits as u64).map_err(|_| host("digit conversion"))?;
+    if number.is_nan() {
+        return vm.new_string("NaN");
+    }
+    let scaled = number * 10_f64.powi(i32::try_from(digits).map_err(|_| host("digit conversion"))?);
+    let text = if number.abs() >= 1e21 {
+        value::display_number(number)
+    } else if scaled.is_finite() && scaled.fract().abs() == 0.5 {
+        // Exact decimal ties choose the larger scaled integer, which is the
+        // greater magnitude after the sign is reapplied.
+        let mut digits_text = (scaled.abs().floor() + 1.0).to_string();
+        if digits_text.ends_with(".0") {
+            digits_text.truncate(digits_text.len() - 2);
+        }
+        while digits_text.len() <= digits {
+            digits_text.insert(0, '0');
+        }
+        let split = digits_text.len().saturating_sub(digits);
+        let mut fixed = if number.is_sign_negative() {
+            "-".to_owned()
+        } else {
+            String::new()
+        };
+        fixed.push_str(&digits_text[..split]);
+        if digits != 0 {
+            fixed.push('.');
+            fixed.push_str(&digits_text[split..]);
+        }
+        fixed
+    } else {
+        format!("{number:.digits$}")
+    };
+    vm.new_string(&text)
 }
 
 fn number_to_string_impl<'gc>(

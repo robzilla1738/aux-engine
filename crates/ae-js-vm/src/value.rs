@@ -275,7 +275,21 @@ pub(crate) fn display_number(value: f64) -> String {
     } else if value == 0.0 {
         "0".to_owned()
     } else {
-        format!("{value}")
+        let magnitude = value.abs();
+        if magnitude >= 1e21 || magnitude < 1e-6 {
+            let mut text = format!("{value:e}");
+            if let Some((mantissa, exponent)) = text.split_once('e') {
+                let exponent = exponent.parse::<i32>().unwrap_or(0);
+                text = if exponent >= 0 {
+                    format!("{mantissa}e+{exponent}")
+                } else {
+                    format!("{mantissa}e{exponent}")
+                };
+            }
+            text
+        } else {
+            format!("{value}")
+        }
     }
 }
 

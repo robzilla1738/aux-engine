@@ -1325,6 +1325,10 @@ mod tests {
             "(0.5).toString(2) === '0.1'",
             "(123).toString() === '123'",
             "NaN.toString(2) === 'NaN'",
+            "(1.005).toFixed(2) === '1.00'",
+            "(1.25).toFixed(1) === '1.3'",
+            "(0).toFixed(2) === '0.00'",
+            "(1e21).toFixed(2) === '1e+21'",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

@@ -61,7 +61,9 @@ These are narrow integrated checkpoints, not final node acceptance:
 - `lane/n16-wast-conformance`: WIP commit improving upstream core WAST conformance from 91.71% to 94.39% with zero timeouts, but 12 `ae-wasm` unit tests regress from a concrete function-type subtype validation bug (`heap_subtype`/`index_subtype`/`ref.func` type-index agreement); do not merge until `cargo xtask verify` passes, and reconcile with the SIMD WAT support already on main.
 - Number conformance note: the Reflect integration worktree measured Number at 252/340 (up from 247/340) but this has not been remeasured on final main; remeasure Number/Object/Promise after the eval merge.
 
-Handoff order of operations: (1) full `cargo xtask verify` on main; (2) merge `lane/n08-eval` semantically; (3) remeasure Test262 Number/Object/Promise; (4) finish async-await lane; (5) fix and integrate WAST conformance lane; (6) update this evidence.
+Upstream conformance corpora are not in the repo or bundle; re-clone and pin them on the new machine: `git clone https://github.com/tc39/test262 /tmp/test262 && git -C /tmp/test262 checkout 380d42b73e4b386bdd4364655ca130b03c3ba735` and `git clone https://github.com/WebAssembly/spec /tmp/aux-wasm-spec-reference && git -C /tmp/aux-wasm-spec-reference checkout bd8d0ce97aec7c9e85cef104c387327a2c4e675b`. Runners take corpus paths as CLI arguments; nothing is hardcoded. After copying the repo, run `git worktree prune` once to drop stale `/tmp` worktree registrations. Obsolete pre-merge scratch diffs are archived under `target/handoff-archive/` for insurance; everything valuable is committed on branches.
+
+Handoff order of operations: (1) full `cargo xtask verify` on main (already passed at `601714f`); (2) merge `lane/n08-eval` semantically; (3) remeasure Test262 Number/Object/Promise; (4) finish async-await lane; (5) fix and integrate WAST conformance lane; (6) update this evidence.
 
 ---
 

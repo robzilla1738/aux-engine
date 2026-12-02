@@ -290,6 +290,288 @@ pub enum ImportKind {
     Tag,
 }
 
+fn export_kind_for_import(kind: ImportKind) -> ExportKind {
+    match kind {
+        ImportKind::Func => ExportKind::Func,
+        ImportKind::Table => ExportKind::Table,
+        ImportKind::Memory => ExportKind::Memory,
+        ImportKind::Global => ExportKind::Global,
+        ImportKind::Tag => ExportKind::Tag,
+    }
+}
+
+fn type_func(types: &[DefType], index: u32) -> Option<&FuncType> {
+    match types
+        .get(usize::try_from(index).ok()?)
+        .map(|ty| &ty.composite)
+    {
+        Some(Composite::Func(func)) => Some(func),
+        _ => None,
+    }
+}
+
+fn val_subtype_cross(
+    sub_types: &[DefType],
+    sub: ValType,
+    sup_types: &[DefType],
+    sup: ValType,
+    depth: usize,
+) -> bool {
+    match (sub, sup) {
+        (ValType::Ref(sub), ValType::Ref(sup)) => {
+            (!sub.nullable || sup.nullable)
+                && heap_subtype_cross(sub_types, sub.heap, sup_types, sup.heap, depth)
+        }
+        (left, right) => left == right,
+    }
+}
+
+fn heap_subtype_cross(
+    sub_types: &[DefType],
+    sub: HeapType,
+    sup_types: &[DefType],
+    sup: HeapType,
+    depth: usize,
+) -> bool {
+    if sub == sup {
+        return true;
+    }
+    match (sub, sup) {
+        (HeapType::Index(sub_index), HeapType::Index(sup_index)) => {
+            composite_subtype_cross(sub_types, sub_index, sup_types, sup_index, depth)
+        }
+        (HeapType::Index(index), HeapType::Abstract(sup)) => {
+            let Some(ty) = sub_types.get(usize::try_from(index).ok().unwrap_or(usize::MAX)) else {
+                return false;
+            };
+            matches!(
+                (&ty.composite, sup),
+                (Composite::Func(_), AbstractHeap::Func)
+                    | (
+                        Composite::Struct(_),
+                        AbstractHeap::Struct | AbstractHeap::Eq | AbstractHeap::Any
+                    )
+                    | (
+                        Composite::Array(_),
+                        AbstractHeap::Array | AbstractHeap::Eq | AbstractHeap::Any
+                    )
+            )
+        }
+        (HeapType::Abstract(sub), HeapType::Abstract(sup)) => abstract_subtype_cross(sub, sup),
+        (HeapType::Abstract(AbstractHeap::NoFunc), HeapType::Index(index)) => sup_types
+            .get(usize::try_from(index).ok().unwrap_or(usize::MAX))
+            .is_some_and(|ty| matches!(ty.composite, Composite::Func(_))),
+        (HeapType::Abstract(_), HeapType::Index(_)) => false,
+    }
+}
+
+fn abstract_subtype_cross(sub: AbstractHeap, sup: AbstractHeap) -> bool {
+    use AbstractHeap::{
+        Any, Array, Eq, Extern, Func, I31, NoExn, NoExtern, NoFunc, None as Bottom, Struct,
+    };
+    sub == sup
+        || matches!(
+            (sub, sup),
+            (Bottom, Any | Eq | I31 | Struct | Array)
+                | (Eq | I31 | Struct | Array, Any)
+                | (I31 | Struct | Array, Eq)
+                | (NoFunc, Func)
+                | (NoExtern, Extern)
+                | (NoExn, AbstractHeap::Exn)
+        )
+}
+
+fn composite_subtype_cross(
+    sub_types: &[DefType],
+    sub_index: u32,
+    sup_types: &[DefType],
+    sup_index: u32,
+    depth: usize,
+) -> bool {
+    if depth > 128 {
+        return false;
+    }
+    let Some(sub) = sub_types
+        .get(usize::try_from(sub_index).ok().unwrap_or(usize::MAX))
+        .map(|ty| &ty.composite)
+    else {
+        return false;
+    };
+    let Some(sup) = sup_types
+        .get(usize::try_from(sup_index).ok().unwrap_or(usize::MAX))
+        .map(|ty| &ty.composite)
+    else {
+        return false;
+    };
+    match (sub, sup) {
+        (Composite::Func(sub), Composite::Func(sup)) => {
+            sub.params.len() == sup.params.len()
+                && sub.results.len() == sup.results.len()
+                && sup
+                    .params
+                    .iter()
+                    .zip(sub.params.iter())
+                    .all(|(sup_param, sub_param)| {
+                        val_subtype_cross(sup_types, *sup_param, sub_types, *sub_param, depth + 1)
+                    })
+                && sub
+                    .results
+                    .iter()
+                    .zip(sup.results.iter())
+                    .all(|(sub_result, sup_result)| {
+                        val_subtype_cross(sub_types, *sub_result, sup_types, *sup_result, depth + 1)
+                    })
+        }
+        // Struct and array values are not in the executable surface yet. For
+        // linking purposes their null-bearing reference types still need a
+        // conservative structural identity check.
+        (Composite::Struct(sub), Composite::Struct(sup)) => {
+            sub.fields.len() == sup.fields.len()
+                && sub.fields.iter().zip(sup.fields.iter()).all(|(sub, sup)| {
+                    sub.mutability == sup.mutability
+                        && storage_equal_cross(
+                            sub_types,
+                            sub.storage,
+                            sup_types,
+                            sup.storage,
+                            depth + 1,
+                        )
+                })
+        }
+        (Composite::Array(sub), Composite::Array(sup)) => {
+            sub.field.mutability == sup.field.mutability
+                && storage_equal_cross(
+                    sub_types,
+                    sub.field.storage,
+                    sup_types,
+                    sup.field.storage,
+                    depth + 1,
+                )
+        }
+        _ => false,
+    }
+}
+
+fn storage_equal_cross(
+    sub_types: &[DefType],
+    sub: StorageType,
+    sup_types: &[DefType],
+    sup: StorageType,
+    depth: usize,
+) -> bool {
+    match (sub, sup) {
+        (StorageType::Val(sub), StorageType::Val(sup)) => {
+            val_subtype_cross(sub_types, sub, sup_types, sup, depth)
+                && val_subtype_cross(sup_types, sup, sub_types, sub, depth)
+        }
+        (StorageType::I8, StorageType::I8) | (StorageType::I16, StorageType::I16) => true,
+        _ => false,
+    }
+}
+
+fn func_type_matches(
+    import_module: &Module,
+    required: &FuncType,
+    export_module: &Module,
+    actual: &FuncType,
+) -> bool {
+    required.params.len() == actual.params.len()
+        && required.results.len() == actual.results.len()
+        && required
+            .params
+            .iter()
+            .zip(actual.params.iter())
+            .all(|(required_param, actual_param)| {
+                val_subtype_cross(
+                    &import_module.types,
+                    *required_param,
+                    &export_module.types,
+                    *actual_param,
+                    0,
+                )
+            })
+        && actual.results.iter().zip(required.results.iter()).all(
+            |(actual_result, required_result)| {
+                val_subtype_cross(
+                    &export_module.types,
+                    *actual_result,
+                    &import_module.types,
+                    *required_result,
+                    0,
+                )
+            },
+        )
+}
+
+fn val_invariant_cross(
+    import_module: &Module,
+    required: ValType,
+    export_module: &Module,
+    actual: ValType,
+) -> bool {
+    val_subtype_cross(
+        &import_module.types,
+        required,
+        &export_module.types,
+        actual,
+        0,
+    ) && val_subtype_cross(
+        &export_module.types,
+        actual,
+        &import_module.types,
+        required,
+        0,
+    )
+}
+
+fn table_matches(
+    import_module: &Module,
+    required: &Table,
+    export_module: &Module,
+    actual: &Table,
+) -> bool {
+    let required_ref = ValType::Ref(RefType {
+        nullable: required.nullable,
+        heap: required.heap,
+    });
+    let actual_ref = ValType::Ref(RefType {
+        nullable: actual.nullable,
+        heap: actual.heap,
+    });
+    required.kind == actual.kind
+        && val_invariant_cross(import_module, required_ref, export_module, actual_ref)
+        && MemType {
+            minimum: required.minimum,
+            maximum: required.maximum,
+        }
+        .matches_import(MemType {
+            minimum: actual.minimum,
+            maximum: actual.maximum,
+        })
+}
+
+fn global_matches(
+    import_module: &Module,
+    required: &Global,
+    export_module: &Module,
+    actual: &Global,
+) -> bool {
+    if required.ty.mutable != actual.ty.mutable {
+        return false;
+    }
+    if required.ty.mutable {
+        val_invariant_cross(import_module, required.ty.ty, export_module, actual.ty.ty)
+    } else {
+        val_subtype_cross(
+            &export_module.types,
+            actual.ty.ty,
+            &import_module.types,
+            required.ty.ty,
+            0,
+        )
+    }
+}
+
 impl Module {
     /// Decode and validate `bytes`.
     ///
@@ -310,6 +592,185 @@ impl Module {
     #[must_use]
     pub fn export_entries(&self) -> &[Export] {
         &self.exports
+    }
+
+    /// Type of an imported function as `(params, results)`.
+    #[must_use]
+    pub fn imported_func_type(&self, import: &Import) -> Option<(Vec<ValType>, Vec<ValType>)> {
+        if import.kind != ImportKind::Func {
+            return None;
+        }
+        let func = self.funcs.get(usize::try_from(import.index).ok()?)?;
+        let ty = type_func(&self.types, func.type_index)?;
+        Some((ty.params.clone(), ty.results.clone()))
+    }
+
+    /// Mutability and value type of an imported global.
+    #[must_use]
+    pub fn imported_global_type(&self, import: &Import) -> Option<GlobalType> {
+        if import.kind != ImportKind::Global {
+            return None;
+        }
+        self.globals
+            .get(usize::try_from(import.index).ok()?)
+            .map(|global| global.ty)
+    }
+
+    /// Declared limits of an imported memory as `(minimum, maximum)` pages.
+    #[must_use]
+    pub fn imported_memory_limits(&self, import: &Import) -> Option<(u32, Option<u32>)> {
+        if import.kind != ImportKind::Memory {
+            return None;
+        }
+        self.memories
+            .get(usize::try_from(import.index).ok()?)
+            .map(|memory| (memory.ty.minimum, memory.ty.maximum))
+    }
+
+    /// Declared limits and element type of an imported table.
+    #[must_use]
+    pub fn imported_table_type(&self, import: &Import) -> Option<(u32, Option<u32>, ValType)> {
+        if import.kind != ImportKind::Table {
+            return None;
+        }
+        self.tables
+            .get(usize::try_from(import.index).ok()?)
+            .map(|table| {
+                (
+                    table.minimum,
+                    table.maximum,
+                    ValType::Ref(RefType {
+                        nullable: table.nullable,
+                        heap: table.heap,
+                    }),
+                )
+            })
+    }
+
+    /// Declared limits of an exported memory as `(minimum, maximum)` pages.
+    #[must_use]
+    pub fn exported_memory_limits(&self, name: &str) -> Option<(u32, Option<u32>)> {
+        let export = self
+            .exports
+            .iter()
+            .find(|export| export.name == name && export.kind == ExportKind::Memory)?;
+        let memory = self.memories.get(usize::try_from(export.index).ok()?)?;
+        Some((memory.ty.minimum, memory.ty.maximum))
+    }
+
+    /// Declared limits of an exported table as `(minimum, maximum)` elements.
+    #[must_use]
+    pub fn exported_table_limits(&self, name: &str) -> Option<(u32, Option<u32>)> {
+        let export = self
+            .exports
+            .iter()
+            .find(|export| export.name == name && export.kind == ExportKind::Table)?;
+        let table = self.tables.get(usize::try_from(export.index).ok()?)?;
+        Some((table.minimum, table.maximum))
+    }
+
+    /// Whether one export from this module satisfies an import declared by
+    /// another module. Indexed type identity across modules is intentionally
+    /// conservative here: indexed heap types must use the same type index.
+    ///
+    /// Spec: WebAssembly 3.0 §3.4.2 (Import matching).
+    #[must_use]
+    pub fn export_satisfies_import(&self, import_module: &Module, import: &Import) -> bool {
+        let Some(export) = self
+            .exports
+            .iter()
+            .find(|export| export.name == import.name)
+        else {
+            return false;
+        };
+        if export.kind != export_kind_for_import(import.kind) {
+            return false;
+        }
+        match import.kind {
+            ImportKind::Func => {
+                let Some(required) = import_module
+                    .funcs
+                    .get(usize::try_from(import.index).ok().unwrap_or(usize::MAX))
+                    .and_then(|func| type_func(&import_module.types, func.type_index))
+                else {
+                    return false;
+                };
+                let Some(actual) = self
+                    .funcs
+                    .get(usize::try_from(export.index).ok().unwrap_or(usize::MAX))
+                    .and_then(|func| type_func(&self.types, func.type_index))
+                else {
+                    return false;
+                };
+                func_type_matches(import_module, required, self, actual)
+            }
+            ImportKind::Memory => {
+                let Some(required) = import_module
+                    .memories
+                    .get(usize::try_from(import.index).ok().unwrap_or(usize::MAX))
+                else {
+                    return false;
+                };
+                let Some(actual) = self
+                    .memories
+                    .get(usize::try_from(export.index).ok().unwrap_or(usize::MAX))
+                else {
+                    return false;
+                };
+                required.ty.matches_import(actual.ty)
+            }
+            ImportKind::Table => {
+                let Some(required) = import_module
+                    .tables
+                    .get(usize::try_from(import.index).ok().unwrap_or(usize::MAX))
+                else {
+                    return false;
+                };
+                let Some(actual) = self
+                    .tables
+                    .get(usize::try_from(export.index).ok().unwrap_or(usize::MAX))
+                else {
+                    return false;
+                };
+                table_matches(import_module, required, self, actual)
+            }
+            ImportKind::Global => {
+                let Some(required) = import_module
+                    .globals
+                    .get(usize::try_from(import.index).ok().unwrap_or(usize::MAX))
+                else {
+                    return false;
+                };
+                let Some(actual) = self
+                    .globals
+                    .get(usize::try_from(export.index).ok().unwrap_or(usize::MAX))
+                else {
+                    return false;
+                };
+                global_matches(import_module, required, self, actual)
+            }
+            ImportKind::Tag => {
+                let Some(required_index) = import_module
+                    .tags
+                    .get(usize::try_from(import.index).ok().unwrap_or(usize::MAX))
+                else {
+                    return false;
+                };
+                let Some(actual_index) = self
+                    .tags
+                    .get(usize::try_from(export.index).ok().unwrap_or(usize::MAX))
+                else {
+                    return false;
+                };
+                let (Some(required), Some(actual)) = (
+                    type_func(&import_module.types, *required_index),
+                    type_func(&self.types, *actual_index),
+                ) else {
+                    return false;
+                };
+                func_type_matches(import_module, required, self, actual)
+            }
+        }
     }
 
     pub(crate) fn func_type(&self, index: u32) -> Result<&FuncType, Error> {

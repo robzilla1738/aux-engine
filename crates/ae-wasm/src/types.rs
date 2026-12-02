@@ -10,7 +10,7 @@ use crate::error::Error;
 pub(crate) const MAX_I32_PAGES: u64 = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AbstractHeap {
+pub enum AbstractHeap {
     Exn,
     Array,
     Struct,
@@ -26,19 +26,19 @@ pub(crate) enum AbstractHeap {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HeapType {
+pub enum HeapType {
     Abstract(AbstractHeap),
     Index(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RefType {
+pub struct RefType {
     pub nullable: bool,
     pub heap: HeapType,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ValType {
+pub enum ValType {
     I32,
     I64,
     F32,
@@ -143,7 +143,7 @@ pub(crate) struct FieldType {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FuncType {
+pub struct FuncType {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
 }
@@ -173,13 +173,13 @@ pub(crate) struct DefType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GlobalType {
+pub struct GlobalType {
     pub mutable: bool,
     pub ty: ValType,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct MemType {
+pub struct MemType {
     pub minimum: u32,
     pub maximum: Option<u32>,
 }

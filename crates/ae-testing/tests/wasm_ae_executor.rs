@@ -189,3 +189,46 @@ fn declarative_legacy_elements_and_tag_sections_compile() -> Result<(), String> 
     assert_eq!(report.matched, 2, "failures: {:?}", report.failures);
     Ok(())
 }
+
+#[test]
+fn import_type_compatibility_is_enforced() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (func (export "func"))
+          (func (export "func-i32") (param i32))
+          (global (export "global-i32") i32 (i32.const 55))
+          (table (export "table-10-20") 10 20 funcref)
+          (memory (export "memory-2-4") 2 4)
+        )
+        (register "test")
+        (module (import "test" "func" (func)))
+        (module (import "test" "func-i32" (func (param i32))))
+        (module (import "test" "global-i32" (global i32)))
+        (module (import "test" "table-10-20" (table 5 25 funcref)))
+        (module (import "test" "memory-2-4" (memory 1 4)))
+        (assert_unlinkable
+          (module (import "test" "func" (func (param i32))))
+          "incompatible import type")
+        (assert_unlinkable
+          (module (import "test" "global-i32" (global (mut i32))))
+          "incompatible import type")
+        (assert_unlinkable
+          (module (import "test" "table-10-20" (table 12 20 funcref)))
+          "incompatible import type")
+        (assert_unlinkable
+          (module (import "test" "memory-2-4" (memory 3 4)))
+          "incompatible import type")
+        (assert_unlinkable
+          (module (import "spectest" "print_i32" (func (param i64))))
+          "incompatible import type")
+        (assert_unlinkable
+          (module (import "spectest" "table" (table 12 funcref)))
+          "incompatible import type")
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

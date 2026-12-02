@@ -22,13 +22,17 @@ use super::wat::{WatErrorKind, compile_wast_module};
 use super::{
     WasmConst, WasmExecutionError, WasmExecutionErrorKind, WasmExecutor, WasmValue, WastModule,
 };
-use ae_wasm::{Error as EngineError, ImportValue, Instance, Module, Trap, Value};
+use ae_wasm::{
+    AbstractHeap, Error as EngineError, HeapType, ImportValue, Instance, Module, Trap, ValType,
+    Value,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 struct InstanceEntry {
     instance: Instance,
+    module: Module,
     exports: Vec<ae_wasm::Export>,
 }
 
@@ -105,7 +109,11 @@ impl AeWasmExecutor {
         let exports = stored.module.export_entries().to_vec();
         let instance = Instance::instantiate(&stored.module, imports)
             .map_err(|err| engine_error(err, Phase::Instantiation))?;
-        Ok(Rc::new(RefCell::new(InstanceEntry { instance, exports })))
+        Ok(Rc::new(RefCell::new(InstanceEntry {
+            instance,
+            module: stored.module.clone(),
+            exports,
+        })))
     }
 
     fn build_imports(&self, module: &Module) -> Result<Vec<ImportValue>, WasmExecutionError> {
@@ -113,10 +121,11 @@ impl AeWasmExecutor {
         let mut imports = Vec::with_capacity(descriptors.len());
         for import in descriptors {
             if import.module == "spectest" {
+                spectest_import_compatible(module, &import)?;
                 imports.push(spectest_import(&import.name, import.kind).ok_or_else(|| {
                     WasmExecutionError {
                         kind: WasmExecutionErrorKind::Unlinkable,
-                        message: "unknown import".to_string(),
+                        message: "incompatible import type".to_string(),
                     }
                 })?);
                 continue;
@@ -140,7 +149,7 @@ impl AeWasmExecutor {
                     "registry instance index missing",
                 ));
             };
-            imports.push(registered_import(&entry, &import.name, import.kind)?);
+            imports.push(registered_import(&entry, module, &import)?);
         }
         Ok(imports)
     }
@@ -420,6 +429,92 @@ fn resource_message(detail: &str) -> &str {
     }
 }
 
+fn spectest_import_compatible(
+    importing_module: &Module,
+    import: &ae_wasm::Import,
+) -> Result<(), WasmExecutionError> {
+    let unknown = || WasmExecutionError {
+        kind: WasmExecutionErrorKind::Unlinkable,
+        message: "unknown import".to_string(),
+    };
+    let incompatible = || WasmExecutionError {
+        kind: WasmExecutionErrorKind::Unlinkable,
+        message: "incompatible import type".to_string(),
+    };
+    let expected_kind = match import.name.as_str() {
+        "print" | "print_i32" | "print_i64" | "print_f32" | "print_f64" | "print_i32_f32"
+        | "print_f64_f64" => ae_wasm::ImportKind::Func,
+        "global_i32" | "global_i64" | "global_f32" | "global_f64" => ae_wasm::ImportKind::Global,
+        "memory" => ae_wasm::ImportKind::Memory,
+        "table" => ae_wasm::ImportKind::Table,
+        _ => return Err(unknown()),
+    };
+    if import.kind != expected_kind {
+        return Err(incompatible());
+    }
+    let matches = match import.kind {
+        ae_wasm::ImportKind::Func => {
+            let Some((params, results)) = importing_module.imported_func_type(import) else {
+                return Err(incompatible());
+            };
+            let expected: (&[ValType], &[ValType]) = match import.name.as_str() {
+                "print" => (&[], &[]),
+                "print_i32" => (&[ValType::I32], &[]),
+                "print_i64" => (&[ValType::I64], &[]),
+                "print_f32" => (&[ValType::F32], &[]),
+                "print_f64" => (&[ValType::F64], &[]),
+                "print_i32_f32" => (&[ValType::I32, ValType::F32], &[]),
+                "print_f64_f64" => (&[ValType::F64, ValType::F64], &[]),
+                _ => return Err(unknown()),
+            };
+            params == expected.0 && results == expected.1
+        }
+        ae_wasm::ImportKind::Global => {
+            let Some(actual) = importing_module.imported_global_type(import) else {
+                return Err(incompatible());
+            };
+            let expected = match import.name.as_str() {
+                "global_i32" => ValType::I32,
+                "global_i64" => ValType::I64,
+                "global_f32" => ValType::F32,
+                "global_f64" => ValType::F64,
+                _ => return Err(unknown()),
+            };
+            !actual.mutable && actual.ty == expected
+        }
+        ae_wasm::ImportKind::Memory => {
+            let Some(required) = importing_module.imported_memory_limits(import) else {
+                return Err(incompatible());
+            };
+            limits_match(required, (1, Some(2)))
+        }
+        ae_wasm::ImportKind::Table => {
+            let Some((minimum, maximum, element)) = importing_module.imported_table_type(import)
+            else {
+                return Err(incompatible());
+            };
+            limits_match((minimum, maximum), (10, Some(20)))
+                && element
+                    == ValType::Ref(ae_wasm::RefType {
+                        nullable: true,
+                        heap: HeapType::Abstract(AbstractHeap::Func),
+                    })
+        }
+        ae_wasm::ImportKind::Tag => false,
+    };
+    if matches { Ok(()) } else { Err(incompatible()) }
+}
+
+fn limits_match(required: (u32, Option<u32>), actual: (u32, Option<u32>)) -> bool {
+    actual.0 >= required.0
+        && match required.1 {
+            None => true,
+            Some(required_max) => {
+                matches!(actual.1, Some(actual_max) if actual_max <= required_max)
+            }
+        }
+}
+
 fn spectest_import(name: &str, kind: ae_wasm::ImportKind) -> Option<ImportValue> {
     match (name, kind) {
         ("print", ae_wasm::ImportKind::Func)
@@ -453,9 +548,11 @@ fn spectest_import(name: &str, kind: ae_wasm::ImportKind) -> Option<ImportValue>
 
 fn registered_import(
     entry: &Rc<RefCell<InstanceEntry>>,
-    name: &str,
-    kind: ae_wasm::ImportKind,
+    importing_module: &Module,
+    import: &ae_wasm::Import,
 ) -> Result<ImportValue, WasmExecutionError> {
+    let name = import.name.as_str();
+    let kind = import.kind;
     let incompatible = || WasmExecutionError {
         kind: WasmExecutionErrorKind::Unlinkable,
         message: "incompatible import type".to_string(),
@@ -479,6 +576,14 @@ fn registered_import(
     if export.kind != export_kind_for_import(kind) {
         return Err(incompatible());
     }
+    let type_matches = entry
+        .try_borrow()
+        .map_err(|_| WasmExecutionError::harness("reentrant module inspection"))?
+        .module
+        .export_satisfies_import(importing_module, import);
+    if !type_matches {
+        return Err(incompatible());
+    }
     match kind {
         ae_wasm::ImportKind::Global => {
             let value = entry
@@ -497,24 +602,38 @@ fn registered_import(
                 .memory(name)
                 .map_err(|err| engine_error(err, Phase::Action))?
                 .to_vec();
-            Ok(ImportValue::Memory {
-                bytes,
-                maximum: None,
-            })
+            let maximum = {
+                let borrowed = entry
+                    .try_borrow()
+                    .map_err(|_| WasmExecutionError::harness("reentrant memory inspection"))?;
+                borrowed
+                    .module
+                    .exported_memory_limits(name)
+                    .and_then(|(_, maximum)| maximum)
+            };
+            Ok(ImportValue::Memory { bytes, maximum })
         }
         ae_wasm::ImportKind::Table => {
             let borrowed = entry
                 .try_borrow()
                 .map_err(|_| WasmExecutionError::harness("reentrant table import"))?;
             if let Ok(slots) = borrowed.instance.table(name) {
+                let maximum = borrowed
+                    .module
+                    .exported_table_limits(name)
+                    .and_then(|(_, maximum)| maximum);
                 Ok(ImportValue::Table {
                     slots: slots.to_vec(),
-                    maximum: None,
+                    maximum,
                 })
             } else if let Ok(slots) = borrowed.instance.extern_table(name) {
+                let maximum = borrowed
+                    .module
+                    .exported_table_limits(name)
+                    .and_then(|(_, maximum)| maximum);
                 Ok(ImportValue::ExternTable {
                     slots: slots.to_vec(),
-                    maximum: None,
+                    maximum,
                 })
             } else {
                 Err(incompatible())

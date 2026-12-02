@@ -1651,6 +1651,31 @@ mod tests {
         assert_eq!(eval(&mut realm, "order.join(',')")?, "before,start1,after,resume2,then3");
         assert_eq!(eval(&mut realm, "seen")?, "3");
         assert_eq!(eval(&mut realm, "fp instanceof Promise")?, "true");
+        eval(
+            &mut realm,
+            "var AF = f.constructor; var AsyncFunctionPrototype = Object.getPrototypeOf(f);",
+        )?;
+        assert_eq!(eval(&mut realm, "typeof AsyncFunctionPrototype")?, "object");
+        assert_eq!(
+            eval(&mut realm, "Object.getPrototypeOf(AF) === Function")?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Object.getPrototypeOf(AF.prototype) === Function.prototype"
+            )?,
+            "true"
+        );
+        assert_eq!(eval(&mut realm, "f instanceof Function")?, "true");
+        assert_eq!(eval(&mut realm, "AF.name")?, "AsyncFunction");
+        assert_eq!(eval(&mut realm, "AF.length")?, "1");
+        assert_eq!(
+            eval(&mut realm, "AsyncFunctionPrototype[Symbol.toStringTag]")?,
+            "AsyncFunction"
+        );
+        assert_eq!(eval(&mut realm, "f.hasOwnProperty('prototype')")?, "false");
+        assert_eq!(eval(&mut realm, "typeof globalThis.AsyncFunction")?, "undefined");
         Ok(())
     }
 

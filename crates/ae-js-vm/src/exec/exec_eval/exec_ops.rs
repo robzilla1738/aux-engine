@@ -1341,7 +1341,11 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn make_closure(&mut self, func: u32) -> Result<Val<'gc>, Fail<'gc>> {
         let meta = self.meta(func)?;
         let env = self.envs.last().copied();
-        let proto = self.function_proto;
+        let proto = if meta.is_async {
+            self.async_function_proto
+        } else {
+            self.function_proto
+        };
         let (this_bits, this_cell, this_uninit, target) = if meta.arrow {
             let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
             if frame.this_uninit {

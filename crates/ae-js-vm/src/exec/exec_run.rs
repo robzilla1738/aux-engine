@@ -205,6 +205,9 @@ impl<'gc> Interp<'gc> {
         let function_proto = scope
             .handle_from_named_root::<JsCell>("function.proto")
             .map_err(host_gc)?;
+        let async_function_proto = scope
+            .handle_from_named_root::<JsCell>("async.function.proto")
+            .map_err(host_gc)?;
         let array_proto = scope
             .handle_from_named_root::<JsCell>("array.proto")
             .map_err(host_gc)?;
@@ -308,6 +311,7 @@ impl<'gc> Interp<'gc> {
             lexical,
             object_proto,
             function_proto,
+            async_function_proto,
             array_proto,
             string_proto,
             number_proto,

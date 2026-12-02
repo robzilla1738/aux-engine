@@ -406,6 +406,15 @@ impl Realm {
             heap.register_named_root("promise.ctor", &ctor)
                 .map_err(host_gc)?;
         }
+        if let Some((proto, ctor)) = heap
+            .mutate(|mut scope| native::restore_async_function_intrinsics(&mut scope))
+            .map_err(host_gc)?
+        {
+            heap.register_named_root("async.function.proto", &proto)
+                .map_err(host_gc)?;
+            heap.register_named_root("async.function.ctor", &ctor)
+                .map_err(host_gc)?;
+        }
         if let Some(proto) = heap
             .mutate(|mut scope| native::restore_aggregate_error_intrinsics(&mut scope))
             .map_err(host_gc)?
@@ -479,6 +488,8 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("lexical", &boot.lexical),
         ("object.proto", &boot.object_proto),
         ("function.proto", &boot.function_proto),
+        ("async.function.proto", &boot.async_function_proto),
+        ("async.function.ctor", &boot.async_function_ctor),
         ("array.proto", &boot.array_proto),
         ("string.proto", &boot.string_proto),
         ("number.proto", &boot.number_proto),
@@ -906,6 +917,7 @@ pub(crate) struct Interp<'gc> {
     lexical: Gc<'gc, JsCell>,
     object_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
+    async_function_proto: Gc<'gc, JsCell>,
     array_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
     number_proto: Gc<'gc, JsCell>,

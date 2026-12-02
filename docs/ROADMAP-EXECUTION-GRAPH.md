@@ -54,7 +54,7 @@ These are narrow integrated checkpoints, not final node acceptance:
 
 ### Cross-Machine Handoff State (2026-12-02)
 
-`main` is at the RegExp-unicodeSets merge with 53/53 `ae-js-vm` tests, 32/32 `ae-regex` tests, and clean clippy on changed crates. A full `cargo xtask verify` has **not** yet run on the Reflect/CreateDataProperty/regex-integrated main and is the first verification task after handoff. All unmerged work is committed on local branches (no git remote exists; use the bundle `../aux-engine-handoff.bundle` or push branches to a remote):
+`main` is at the RegExp-unicodeSets merge with 53/53 `ae-js-vm` tests, 32/32 `ae-regex` tests, and clean clippy on changed crates. Full `cargo xtask verify` **passed all gates** on the Reflect/CreateDataProperty/regex-integrated main at `601714f` (123 test targets green, `target/verify-handoff.log`). All unmerged work is committed on local branches (no git remote exists; use the bundle `../aux-engine-handoff.bundle` or push branches to a remote):
 
 - `lane/n08-eval` (`bfe5ce1`): complete direct/indirect eval, verified in lane; merge requires semantic reconciliation with the Reflect object model in `exec_ops.rs`/`native.rs`, then fix `eval.length` non-configurability, then remove the Test262 eval capability guard.
 - `lane/n08-async-await`: WIP commit of async functions/`await` implementation (823+ insertions across syntax/bytecode/VM); state unknown beyond compiling lane tests earlier; dominant remaining Promise harness-error blocker (`await-dictionary`).

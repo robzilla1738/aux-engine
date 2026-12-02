@@ -290,6 +290,17 @@ impl<'gc> Interp<'gc> {
                 return self.reject_delete(strict);
             }
             self.remove_prop(cell, view.index)?;
+            if kind == KIND_FUNCTION && is_named(&key, "name") {
+                self.scope
+                    .mutate_cell(cell, |object, _| object.fn_name_deleted = true)
+                    .map_err(fail_gc)?;
+            }
+            return Ok(true);
+        }
+        if kind == KIND_FUNCTION && is_named(&key, "name") && !self.fn_name_deleted(cell)? {
+            self.scope
+                .mutate_cell(cell, |object, _| object.fn_name_deleted = true)
+                .map_err(fail_gc)?;
             return Ok(true);
         }
         if let PKey::Index(index) = key {
@@ -370,6 +381,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(Vec::new());
         };
+        let kind = self.kind(cell)?;
         let strings = self.string_keys(cell, false)?;
         let mut indexed = Vec::new();
         let mut named = Vec::new();
@@ -381,6 +393,16 @@ impl<'gc> Interp<'gc> {
             }
         }
         indexed.sort_by_key(|(index, _)| *index);
+        if kind == KIND_FUNCTION
+            && !self.fn_name_deleted(cell)?
+            && !named.iter().any(|text| text == "name")
+        {
+            let at = named
+                .iter()
+                .position(|text| text == "length")
+                .map_or(0, |index| index.saturating_add(1));
+            named.insert(at, "name".to_owned());
+        }
         let mut keys = Vec::new();
         for (index, _) in indexed {
             keys.push(PKey::Index(index));
@@ -535,6 +557,18 @@ impl<'gc> Interp<'gc> {
                 writable: view.writable,
                 enumerable: view.enumerable,
                 configurable: view.configurable,
+                accessor: false,
+            }));
+        }
+        if kind == KIND_FUNCTION && is_named(key, "name") && !self.fn_name_deleted(cell)? {
+            let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+            return Ok(Some(OwnProperty {
+                value: self.new_string(&name)?,
+                getter: None,
+                setter: None,
+                writable: false,
+                enumerable: false,
+                configurable: true,
                 accessor: false,
             }));
         }
@@ -2800,6 +2834,10 @@ impl<'gc> Interp<'gc> {
             })?;
             return Ok(Some(value));
         }
+        if kind == KIND_FUNCTION && is_named(key, "name") && !self.fn_name_deleted(cell)? {
+            let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+            return Ok(Some(self.new_string(&name)?));
+        }
         Ok(None)
     }
 
@@ -2894,6 +2932,10 @@ impl<'gc> Interp<'gc> {
                     return Ok(true);
                 }
             }
+        }
+        if kind == KIND_FUNCTION && is_named(key, "name") && !self.fn_name_deleted(cell)? {
+            self.strict_fail(strict, "Cannot assign to read-only property")?;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -3002,6 +3044,9 @@ impl<'gc> Interp<'gc> {
             }
         }
         if self.prop_at(cell, key)?.is_some() {
+            return Ok(true);
+        }
+        if kind == KIND_FUNCTION && is_named(key, "name") && !self.fn_name_deleted(cell)? {
             return Ok(true);
         }
         if let PKey::Index(index) = key {
@@ -3217,6 +3262,10 @@ impl<'gc> Interp<'gc> {
         }
         let bit = self.get_str(desc, name)?;
         self.to_boolean(bit)
+    }
+
+    fn fn_name_deleted(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.fn_name_deleted)
     }
 
     fn reject_delete(&mut self, strict: bool) -> Result<bool, Fail<'gc>> {

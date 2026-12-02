@@ -80,6 +80,72 @@ mod value;
 
 pub use exec::{EvalOutcome, Realm, RealmSnapshot, VmError};
 
+/// Which storage area family a web-facing `Storage` object uses.
+///
+/// Spec: WHATWG HTML §12.2.1 (`Storage.type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebStorageType {
+    /// Persistent origin storage backing `localStorage`.
+    Local,
+    /// Traversable session storage backing `sessionStorage`.
+    Session,
+}
+
+/// Failure reported by the embedder's Web Storage implementation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebStorageHostError {
+    /// The document is not allowed to access storage.
+    Security(String),
+    /// The write would exceed the storage bottle quota.
+    QuotaExceeded {
+        /// Encoded bytes the write would use.
+        used: u64,
+        /// Bottle quota in encoded bytes.
+        quota: u64,
+    },
+    /// Transactional or corruption failure in the backing storage service.
+    Storage(String),
+}
+
+/// Host backing store for the web-facing `Storage` exotic objects.
+///
+/// Keys and values cross this boundary as exact UTF-16 code units. The VM's
+/// ECMAScript strings currently represent Unicode scalar values, so strings
+/// created by script always round-trip; host tests may additionally use the
+/// runtime API to represent lone surrogates exactly. Implementations must not
+/// normalize, replace, or drop code units.
+pub trait WebStorageHost {
+    /// Marks the storage object as opened by the `Window` getter and validates access.
+    fn open(&mut self, area: WebStorageType) -> Result<(), WebStorageHostError>;
+    /// `Storage.length`.
+    fn length(&mut self, area: WebStorageType) -> Result<usize, WebStorageHostError>;
+    /// The key at `index`, or `None` outside the map.
+    fn key(
+        &mut self,
+        area: WebStorageType,
+        index: usize,
+    ) -> Result<Option<Vec<u16>>, WebStorageHostError>;
+    /// Ordered exact UTF-16 keys.
+    fn keys(&mut self, area: WebStorageType) -> Result<Vec<Vec<u16>>, WebStorageHostError>;
+    /// Exact value for `key`, or `None`.
+    fn get(
+        &mut self,
+        area: WebStorageType,
+        key: &[u16],
+    ) -> Result<Option<Vec<u16>>, WebStorageHostError>;
+    /// Sets `key` to `value` atomically.
+    fn set(
+        &mut self,
+        area: WebStorageType,
+        key: &[u16],
+        value: &[u16],
+    ) -> Result<(), WebStorageHostError>;
+    /// Removes `key`; missing keys are a successful no-op.
+    fn remove(&mut self, area: WebStorageType, key: &[u16]) -> Result<(), WebStorageHostError>;
+    /// Clears the area.
+    fn clear(&mut self, area: WebStorageType) -> Result<(), WebStorageHostError>;
+}
+
 /// Small cage for tests. Nursery is one 32 KiB chunk; the reservation clears the guard page.
 #[cfg(test)]
 fn test_config() -> ae_gc::GcConfig {
@@ -1335,6 +1401,10 @@ mod tests {
             "typeof Symbol.match === 'symbol' && typeof Symbol.replace === 'symbol'",
             "Promise[Symbol.species] === Promise",
             "var ps=Object.getOwnPropertyDescriptor(Promise, Symbol.species); typeof ps.get === 'function' && ps.set === undefined && !ps.enumerable && ps.configurable",
+            "Object.prototype.hasOwnProperty.call(isFinite, 'name') && isFinite.name === 'isFinite'",
+            "var nf=Object.getOwnPropertyDescriptor(isFinite, 'name'); nf.value === 'isFinite' && !nf.writable && !nf.enumerable && nf.configurable",
+            "ps.get.name === 'get [Symbol.species]'",
+            "delete isFinite.name && !Object.prototype.hasOwnProperty.call(isFinite, 'name')",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

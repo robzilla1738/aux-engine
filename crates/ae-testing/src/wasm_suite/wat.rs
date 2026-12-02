@@ -2817,7 +2817,21 @@ impl InstrCompiler<'_, '_> {
                 .copied()
                 .ok_or_else(|| WatError::invalid("unknown local")),
             (Idx::Name(_), None) => Err(WatError::invalid("unknown local")),
-            (Idx::Num(index), _) => Ok(*index),
+            (Idx::Num(index), Some(func)) => {
+                let params = match self.module.composite(func.type_index) {
+                    Some(Composite::Func { params, .. }) => params.len(),
+                    _ => 0,
+                };
+                let locals = func.locals.iter().fold(0usize, |count, (repeat, _)| {
+                    count.saturating_add(usize::try_from(*repeat).unwrap_or(usize::MAX))
+                });
+                if usize::try_from(*index).unwrap_or(usize::MAX) < params.saturating_add(locals) {
+                    Ok(*index)
+                } else {
+                    Err(WatError::invalid(format!("unknown local {index}")))
+                }
+            }
+            (Idx::Num(index), None) => Ok(*index),
         }
     }
 
@@ -2875,6 +2889,15 @@ impl InstrCompiler<'_, '_> {
             _ => {}
         }
 
+        if let Some(subopcode) = fixed_simd_opcode(name) {
+            return self.encode_simd(name, args, subopcode);
+        }
+        if is_relaxed_simd_mnemonic(name) {
+            return Err(WatError::unsupported(
+                "relaxed simd",
+                "relaxed SIMD execution is not implemented by ae-wasm",
+            ));
+        }
         if let Some(opcode) = plain_opcode(name) {
             self.out.push(opcode);
             return Ok(());
@@ -3020,12 +3043,6 @@ impl InstrCompiler<'_, '_> {
                 self.out.push(0x44);
                 self.out.extend(parse_f64_arg(args)?.to_le_bytes());
                 Ok(())
-            }
-            "v128.const" => {
-                return Err(WatError::unsupported(
-                    "simd",
-                    "v128 execution is not implemented by ae-wasm",
-                ));
             }
             "ref.null" => {
                 self.out.push(0xD0);
@@ -3185,22 +3202,6 @@ impl InstrCompiler<'_, '_> {
                 );
                 Ok(())
             }
-            _ if name.starts_with("v128")
-                || name.contains("x4")
-                || name.contains("x2")
-                || name.contains("x16")
-                || name.starts_with("i8x16")
-                || name.starts_with("i16x8")
-                || name.starts_with("i32x4")
-                || name.starts_with("i64x2")
-                || name.starts_with("f32x4")
-                || name.starts_with("f64x2") =>
-            {
-                Err(WatError::unsupported(
-                    "simd",
-                    "SIMD execution is not implemented by ae-wasm",
-                ))
-            }
             _ if name.starts_with("struct.")
                 || name.starts_with("array.")
                 || name.starts_with("ref.cast")
@@ -3215,11 +3216,191 @@ impl InstrCompiler<'_, '_> {
                 ))
             }
             "current_memory" | "grow_memory" | "get_local" | "set_local" | "tee_local"
-            | "get_global" | "set_global" => {
-                Err(WatError::malformed(format!("unknown operator {name}")))
-            }
-            _ => Err(WatError::malformed(format!("unexpected token `{name}`"))),
+            | "get_global" | "set_global" => Err(WatError::malformed("unknown operator")),
+            _ => Err(WatError::malformed("unknown operator")),
         }
+    }
+
+    /// Encode one fixed-width SIMD instruction.
+    ///
+    /// Spec: WebAssembly 3.0 §6.4.6 (Text Vector Instructions) and §5.4.6
+    /// (Binary Vector Instructions).
+    fn encode_simd(&mut self, name: &str, args: &[Sexp], subopcode: u32) -> Result<(), WatError> {
+        self.out.push(0xFD);
+        uleb(self.out, subopcode);
+        if subopcode == 12 {
+            let bytes = parse_v128_const_bytes(args)?;
+            self.out.extend_from_slice(&bytes);
+            return Ok(());
+        }
+        if subopcode == 13 {
+            if args.len() != 16 {
+                return Err(WatError::malformed("wrong number of lane indices"));
+            }
+            for arg in args {
+                let lane = parse_shuffle_lane(arg)?;
+                self.out.push(lane);
+            }
+            return Ok(());
+        }
+        if (21..=34).contains(&subopcode) {
+            let lanes = simd_lane_instruction_count(name)
+                .ok_or_else(|| WatError::malformed("unexpected token"))?;
+            let lane = parse_lane_immediate(args, lanes)?;
+            self.out.push(lane);
+            return Ok(());
+        }
+        if let Some(access_size) = simd_memory_access_size(subopcode) {
+            let lane_width = simd_memory_lane_width(subopcode);
+            self.encode_simd_memory_immediate(args, access_size, lane_width)?;
+            return Ok(());
+        }
+        if !args.is_empty() {
+            return Err(WatError::malformed("unexpected token"));
+        }
+        Ok(())
+    }
+
+    fn encode_simd_memory_immediate(
+        &mut self,
+        args: &[Sexp],
+        access_size: u64,
+        lane_width: Option<u8>,
+    ) -> Result<(), WatError> {
+        let parsed = self.parse_memory_immediate_args(args, access_size)?;
+        let positional_positions = &parsed.positional_positions;
+        let keywords_before = |position: usize| {
+            parsed
+                .keyword_positions
+                .iter()
+                .all(|keyword| *keyword < position)
+        };
+        let positional_before_keywords = |position: usize| {
+            parsed
+                .keyword_positions
+                .iter()
+                .all(|keyword| position < *keyword)
+        };
+        let (memidx, lane_node) = if lane_width.is_some() {
+            let valid_order = match positional_positions.as_slice() {
+                [lane] => keywords_before(*lane),
+                [memidx, lane] => positional_before_keywords(*memidx) && keywords_before(*lane),
+                _ => false,
+            };
+            if !valid_order {
+                return Err(WatError::malformed("unexpected token"));
+            }
+
+            match parsed.positional.len() {
+                1 => (0, Some(&parsed.positional[0])),
+                2 => (
+                    Idx::parse(&parsed.positional[0])?
+                        .resolve(&self.module.memory_names, "memory")?,
+                    Some(&parsed.positional[1]),
+                ),
+                _ => return Err(WatError::malformed("unexpected token")),
+            }
+        } else {
+            let memidx = match parsed.positional.len() {
+                0 => 0,
+                1 if parsed
+                    .keyword_positions
+                    .iter()
+                    .all(|keyword| parsed.positional_positions[0] < *keyword) =>
+                {
+                    Idx::parse(&parsed.positional[0])?
+                        .resolve(&self.module.memory_names, "memory")?
+                }
+                _ => return Err(WatError::malformed("unexpected token")),
+            };
+            (memidx, None)
+        };
+        self.write_memory_immediate(parsed.align, parsed.offset, memidx)?;
+        if let (Some(width), Some(node)) = (lane_width, lane_node) {
+            let lanes = u32::from(16 / width);
+            let lane = parse_lane_immediate(std::slice::from_ref(node), lanes)?;
+            self.out.push(lane);
+        }
+        Ok(())
+    }
+
+    fn parse_memory_immediate_args(
+        &self,
+        args: &[Sexp],
+        natural_size: u64,
+    ) -> Result<ParsedMemoryImmediate, WatError> {
+        let mut align = natural_size;
+        let mut offset = 0u64;
+        let mut positional = Vec::new();
+        let mut keyword_positions = Vec::new();
+        let mut positional_positions = Vec::new();
+        let mut align_position = None;
+        let mut offset_position = None;
+        for (position, arg) in args.iter().enumerate() {
+            match arg {
+                Sexp::Atom(text) if text.starts_with("align=") => {
+                    if align_position.is_some() {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    align_position = Some(position);
+                    keyword_positions.push(position);
+                    let value = text
+                        .strip_prefix("align=")
+                        .ok_or_else(|| WatError::malformed("unexpected token"))?;
+                    align = parse_memarg_natural(value)?;
+                    if align == 0 || !align.is_power_of_two() {
+                        return Err(WatError::malformed("alignment must be a power of two"));
+                    }
+                }
+                Sexp::Atom(text) if text.starts_with("offset=") => {
+                    if offset_position.is_some() {
+                        return Err(WatError::malformed("unexpected token"));
+                    }
+                    offset_position = Some(position);
+                    keyword_positions.push(position);
+                    let value = text
+                        .strip_prefix("offset=")
+                        .ok_or_else(|| WatError::malformed("unexpected token"))?;
+                    offset = parse_memarg_natural(value)?;
+                }
+                Sexp::Atom(_) | Sexp::List(_) | Sexp::String(_) => {
+                    positional.push(arg.clone());
+                    positional_positions.push(position);
+                }
+            }
+        }
+        if let (Some(align), Some(offset)) = (align_position, offset_position) {
+            if align < offset {
+                return Err(WatError::malformed("unexpected token"));
+            }
+        }
+        Ok(ParsedMemoryImmediate {
+            align,
+            offset,
+            positional,
+            keyword_positions,
+            positional_positions,
+        })
+    }
+
+    fn write_memory_immediate(
+        &mut self,
+        align: u64,
+        offset: u64,
+        memidx: u32,
+    ) -> Result<(), WatError> {
+        let align_log2 = u32::try_from(align.trailing_zeros()).map_err(|_| malformed_integer())?;
+        if align_log2 >= 64 {
+            return Err(WatError::malformed("malformed memop flags"));
+        }
+        if memidx == 0 {
+            uleb(self.out, align_log2);
+        } else {
+            uleb(self.out, align_log2 + 0x40);
+            uleb(self.out, memidx);
+        }
+        uleb64(self.out, offset);
+        Ok(())
     }
 
     fn parse_indirect_typeuse(&self, args: &[Sexp]) -> Result<(u32, u32), WatError> {
@@ -3312,48 +3493,613 @@ impl InstrCompiler<'_, '_> {
     }
 
     fn encode_memory_immediate(&mut self, args: &[Sexp], kind: u64) -> Result<(), WatError> {
-        let mut align = natural_align(kind);
-        let mut offset = 0u64;
-        let mut memidx = 0u32;
-        let mut positional = Vec::new();
-        for arg in args {
-            match arg {
-                Sexp::Atom(text) if text.starts_with("align=") => {
-                    align = parse_u64_text(text.trim_start_matches("align="))?;
-                    if align == 0 || !align.is_power_of_two() {
-                        return Err(WatError::malformed("alignment"));
-                    }
-                }
-                Sexp::Atom(text) if text.starts_with("offset=") => {
-                    offset = parse_u64_text(text.trim_start_matches("offset="))?;
-                }
-                Sexp::Atom(_) | Sexp::List(_) | Sexp::String(_) => positional.push(arg.clone()),
+        let parsed = self.parse_memory_immediate_args(args, kind)?;
+        let memidx = match parsed.positional.len() {
+            0 => 0,
+            1 if parsed
+                .keyword_positions
+                .iter()
+                .all(|keyword| parsed.positional_positions[0] < *keyword) =>
+            {
+                Idx::parse(&parsed.positional[0])?.resolve(&self.module.memory_names, "memory")?
             }
-        }
-        if let Some(first) = positional.first() {
-            memidx = Idx::parse(first)?.resolve(&self.module.memory_names, "memory")?;
-        }
-        if memidx != 0 {
-            if offset >= 1 << 32 {
-                return Err(WatError::malformed("malformed memop flags"));
-            }
-            self.out.push(0x40);
-            uleb(self.out, memidx);
-        }
-        let align_log2 = u32::try_from(align.trailing_zeros()).map_err(|_| malformed_integer())?;
-        if offset >= 1 << 32 && memidx == 0 {
-            return Err(WatError::malformed("malformed memop flags"));
-        }
-        uleb(self.out, align_log2);
-        uleb(
-            self.out,
-            u32::try_from(offset).map_err(|_| WatError::malformed("malformed memop flags"))?,
-        );
-        Ok(())
+            _ => return Err(WatError::malformed("unexpected token")),
+        };
+        self.write_memory_immediate(parsed.align, parsed.offset, memidx)
     }
 }
 
+struct ParsedMemoryImmediate {
+    align: u64,
+    offset: u64,
+    positional: Vec<Sexp>,
+    keyword_positions: Vec<usize>,
+    positional_positions: Vec<usize>,
+}
+
+const FIXED_SIMD_OPCODES: &[(u32, &str)] = &[
+    (0, "v128.load"),
+    (1, "v128.load8x8_s"),
+    (2, "v128.load8x8_u"),
+    (3, "v128.load16x4_s"),
+    (4, "v128.load16x4_u"),
+    (5, "v128.load32x2_s"),
+    (6, "v128.load32x2_u"),
+    (7, "v128.load8_splat"),
+    (8, "v128.load16_splat"),
+    (9, "v128.load32_splat"),
+    (10, "v128.load64_splat"),
+    (11, "v128.store"),
+    (12, "v128.const"),
+    (13, "i8x16.shuffle"),
+    (14, "i8x16.swizzle"),
+    (15, "i8x16.splat"),
+    (16, "i16x8.splat"),
+    (17, "i32x4.splat"),
+    (18, "i64x2.splat"),
+    (19, "f32x4.splat"),
+    (20, "f64x2.splat"),
+    (21, "i8x16.extract_lane_s"),
+    (22, "i8x16.extract_lane_u"),
+    (23, "i8x16.replace_lane"),
+    (24, "i16x8.extract_lane_s"),
+    (25, "i16x8.extract_lane_u"),
+    (26, "i16x8.replace_lane"),
+    (27, "i32x4.extract_lane"),
+    (28, "i32x4.replace_lane"),
+    (29, "i64x2.extract_lane"),
+    (30, "i64x2.replace_lane"),
+    (31, "f32x4.extract_lane"),
+    (32, "f32x4.replace_lane"),
+    (33, "f64x2.extract_lane"),
+    (34, "f64x2.replace_lane"),
+    (35, "i8x16.eq"),
+    (36, "i8x16.ne"),
+    (37, "i8x16.lt_s"),
+    (38, "i8x16.lt_u"),
+    (39, "i8x16.gt_s"),
+    (40, "i8x16.gt_u"),
+    (41, "i8x16.le_s"),
+    (42, "i8x16.le_u"),
+    (43, "i8x16.ge_s"),
+    (44, "i8x16.ge_u"),
+    (45, "i16x8.eq"),
+    (46, "i16x8.ne"),
+    (47, "i16x8.lt_s"),
+    (48, "i16x8.lt_u"),
+    (49, "i16x8.gt_s"),
+    (50, "i16x8.gt_u"),
+    (51, "i16x8.le_s"),
+    (52, "i16x8.le_u"),
+    (53, "i16x8.ge_s"),
+    (54, "i16x8.ge_u"),
+    (55, "i32x4.eq"),
+    (56, "i32x4.ne"),
+    (57, "i32x4.lt_s"),
+    (58, "i32x4.lt_u"),
+    (59, "i32x4.gt_s"),
+    (60, "i32x4.gt_u"),
+    (61, "i32x4.le_s"),
+    (62, "i32x4.le_u"),
+    (63, "i32x4.ge_s"),
+    (64, "i32x4.ge_u"),
+    (65, "f32x4.eq"),
+    (66, "f32x4.ne"),
+    (67, "f32x4.lt"),
+    (68, "f32x4.gt"),
+    (69, "f32x4.le"),
+    (70, "f32x4.ge"),
+    (71, "f64x2.eq"),
+    (72, "f64x2.ne"),
+    (73, "f64x2.lt"),
+    (74, "f64x2.gt"),
+    (75, "f64x2.le"),
+    (76, "f64x2.ge"),
+    (77, "v128.not"),
+    (78, "v128.and"),
+    (79, "v128.andnot"),
+    (80, "v128.or"),
+    (81, "v128.xor"),
+    (82, "v128.bitselect"),
+    (83, "v128.any_true"),
+    (84, "v128.load8_lane"),
+    (85, "v128.load16_lane"),
+    (86, "v128.load32_lane"),
+    (87, "v128.load64_lane"),
+    (88, "v128.store8_lane"),
+    (89, "v128.store16_lane"),
+    (90, "v128.store32_lane"),
+    (91, "v128.store64_lane"),
+    (92, "v128.load32_zero"),
+    (93, "v128.load64_zero"),
+    (94, "f32x4.demote_f64x2_zero"),
+    (95, "f64x2.promote_low_f32x4"),
+    (96, "i8x16.abs"),
+    (97, "i8x16.neg"),
+    (98, "i8x16.popcnt"),
+    (99, "i8x16.all_true"),
+    (100, "i8x16.bitmask"),
+    (101, "i8x16.narrow_i16x8_s"),
+    (102, "i8x16.narrow_i16x8_u"),
+    (103, "f32x4.ceil"),
+    (104, "f32x4.floor"),
+    (105, "f32x4.trunc"),
+    (106, "f32x4.nearest"),
+    (107, "i8x16.shl"),
+    (108, "i8x16.shr_s"),
+    (109, "i8x16.shr_u"),
+    (110, "i8x16.add"),
+    (111, "i8x16.add_sat_s"),
+    (112, "i8x16.add_sat_u"),
+    (113, "i8x16.sub"),
+    (114, "i8x16.sub_sat_s"),
+    (115, "i8x16.sub_sat_u"),
+    (116, "f64x2.ceil"),
+    (117, "f64x2.floor"),
+    (118, "i8x16.min_s"),
+    (119, "i8x16.min_u"),
+    (120, "i8x16.max_s"),
+    (121, "i8x16.max_u"),
+    (122, "f64x2.trunc"),
+    (123, "i8x16.avgr_u"),
+    (124, "i16x8.extadd_pairwise_i8x16_s"),
+    (125, "i16x8.extadd_pairwise_i8x16_u"),
+    (126, "i32x4.extadd_pairwise_i16x8_s"),
+    (127, "i32x4.extadd_pairwise_i16x8_u"),
+    (128, "i16x8.abs"),
+    (129, "i16x8.neg"),
+    (130, "i16x8.q15mulr_sat_s"),
+    (131, "i16x8.all_true"),
+    (132, "i16x8.bitmask"),
+    (133, "i16x8.narrow_i32x4_s"),
+    (134, "i16x8.narrow_i32x4_u"),
+    (135, "i16x8.extend_low_i8x16_s"),
+    (136, "i16x8.extend_high_i8x16_s"),
+    (137, "i16x8.extend_low_i8x16_u"),
+    (138, "i16x8.extend_high_i8x16_u"),
+    (139, "i16x8.shl"),
+    (140, "i16x8.shr_s"),
+    (141, "i16x8.shr_u"),
+    (142, "i16x8.add"),
+    (143, "i16x8.add_sat_s"),
+    (144, "i16x8.add_sat_u"),
+    (145, "i16x8.sub"),
+    (146, "i16x8.sub_sat_s"),
+    (147, "i16x8.sub_sat_u"),
+    (148, "f64x2.nearest"),
+    (149, "i16x8.mul"),
+    (150, "i16x8.min_s"),
+    (151, "i16x8.min_u"),
+    (152, "i16x8.max_s"),
+    (153, "i16x8.max_u"),
+    (155, "i16x8.avgr_u"),
+    (156, "i16x8.extmul_low_i8x16_s"),
+    (157, "i16x8.extmul_high_i8x16_s"),
+    (158, "i16x8.extmul_low_i8x16_u"),
+    (159, "i16x8.extmul_high_i8x16_u"),
+    (160, "i32x4.abs"),
+    (161, "i32x4.neg"),
+    (163, "i32x4.all_true"),
+    (164, "i32x4.bitmask"),
+    (167, "i32x4.extend_low_i16x8_s"),
+    (168, "i32x4.extend_high_i16x8_s"),
+    (169, "i32x4.extend_low_i16x8_u"),
+    (170, "i32x4.extend_high_i16x8_u"),
+    (171, "i32x4.shl"),
+    (172, "i32x4.shr_s"),
+    (173, "i32x4.shr_u"),
+    (174, "i32x4.add"),
+    (177, "i32x4.sub"),
+    (181, "i32x4.mul"),
+    (182, "i32x4.min_s"),
+    (183, "i32x4.min_u"),
+    (184, "i32x4.max_s"),
+    (185, "i32x4.max_u"),
+    (186, "i32x4.dot_i16x8_s"),
+    (188, "i32x4.extmul_low_i16x8_s"),
+    (189, "i32x4.extmul_high_i16x8_s"),
+    (190, "i32x4.extmul_low_i16x8_u"),
+    (191, "i32x4.extmul_high_i16x8_u"),
+    (192, "i64x2.abs"),
+    (193, "i64x2.neg"),
+    (195, "i64x2.all_true"),
+    (196, "i64x2.bitmask"),
+    (199, "i64x2.extend_low_i32x4_s"),
+    (200, "i64x2.extend_high_i32x4_s"),
+    (201, "i64x2.extend_low_i32x4_u"),
+    (202, "i64x2.extend_high_i32x4_u"),
+    (203, "i64x2.shl"),
+    (204, "i64x2.shr_s"),
+    (205, "i64x2.shr_u"),
+    (206, "i64x2.add"),
+    (209, "i64x2.sub"),
+    (213, "i64x2.mul"),
+    (214, "i64x2.eq"),
+    (215, "i64x2.ne"),
+    (216, "i64x2.lt_s"),
+    (217, "i64x2.gt_s"),
+    (218, "i64x2.le_s"),
+    (219, "i64x2.ge_s"),
+    (220, "i64x2.extmul_low_i32x4_s"),
+    (221, "i64x2.extmul_high_i32x4_s"),
+    (222, "i64x2.extmul_low_i32x4_u"),
+    (223, "i64x2.extmul_high_i32x4_u"),
+    (224, "f32x4.abs"),
+    (225, "f32x4.neg"),
+    (227, "f32x4.sqrt"),
+    (228, "f32x4.add"),
+    (229, "f32x4.sub"),
+    (230, "f32x4.mul"),
+    (231, "f32x4.div"),
+    (232, "f32x4.min"),
+    (233, "f32x4.max"),
+    (234, "f32x4.pmin"),
+    (235, "f32x4.pmax"),
+    (236, "f64x2.abs"),
+    (237, "f64x2.neg"),
+    (239, "f64x2.sqrt"),
+    (240, "f64x2.add"),
+    (241, "f64x2.sub"),
+    (242, "f64x2.mul"),
+    (243, "f64x2.div"),
+    (244, "f64x2.min"),
+    (245, "f64x2.max"),
+    (246, "f64x2.pmin"),
+    (247, "f64x2.pmax"),
+    (248, "i32x4.trunc_sat_f32x4_s"),
+    (249, "i32x4.trunc_sat_f32x4_u"),
+    (250, "f32x4.convert_i32x4_s"),
+    (251, "f32x4.convert_i32x4_u"),
+    (252, "i32x4.trunc_sat_f64x2_s_zero"),
+    (253, "i32x4.trunc_sat_f64x2_u_zero"),
+    (254, "f64x2.convert_low_i32x4_s"),
+    (255, "f64x2.convert_low_i32x4_u"),
+];
+
+fn fixed_simd_opcode(name: &str) -> Option<u32> {
+    FIXED_SIMD_OPCODES
+        .iter()
+        .find_map(|(subopcode, candidate)| (*candidate == name).then_some(*subopcode))
+}
+
+fn is_relaxed_simd_mnemonic(name: &str) -> bool {
+    matches!(
+        name,
+        "i8x16.relaxed_swizzle"
+            | "i32x4.relaxed_trunc_f32x4_s"
+            | "i32x4.relaxed_trunc_f32x4_u"
+            | "i32x4.relaxed_trunc_f64x2_s_zero"
+            | "i32x4.relaxed_trunc_f64x2_u_zero"
+            | "f32x4.relaxed_madd"
+            | "f32x4.relaxed_nmadd"
+            | "f64x2.relaxed_madd"
+            | "f64x2.relaxed_nmadd"
+            | "i8x16.relaxed_laneselect"
+            | "i16x8.relaxed_laneselect"
+            | "i32x4.relaxed_laneselect"
+            | "i64x2.relaxed_laneselect"
+            | "f32x4.relaxed_min"
+            | "f32x4.relaxed_max"
+            | "f64x2.relaxed_min"
+            | "f64x2.relaxed_max"
+            | "i16x8.relaxed_q15mulr_s"
+            | "i16x8.relaxed_dot_i8x16_i7x16_s"
+            | "i32x4.relaxed_dot_i8x16_i7x16_add_s"
+    )
+}
+
+fn simd_memory_access_size(subopcode: u32) -> Option<u64> {
+    Some(match subopcode {
+        0 | 11 => 16,
+        1..=6 | 10 | 93 => 8,
+        7 => 1,
+        8 => 2,
+        9 | 92 => 4,
+        84 | 88 => 1,
+        85 | 89 => 2,
+        86 | 90 => 4,
+        87 | 91 => 8,
+        _ => return None,
+    })
+}
+
+fn simd_memory_lane_width(subopcode: u32) -> Option<u8> {
+    Some(match subopcode {
+        84 | 88 => 1,
+        85 | 89 => 2,
+        86 | 90 => 4,
+        87 | 91 => 8,
+        _ => return None,
+    })
+}
+
+fn simd_lane_instruction_count(name: &str) -> Option<u32> {
+    if name.starts_with("i8x16.") {
+        Some(16)
+    } else if name.starts_with("i16x8.") {
+        Some(8)
+    } else if name.starts_with("i32x4.") || name.starts_with("f32x4.") {
+        Some(4)
+    } else if name.starts_with("i64x2.") || name.starts_with("f64x2.") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn valid_digits(text: &str, radix: u32) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let mut previous_digit = false;
+    let mut digits = 0usize;
+    for ch in text.chars() {
+        if ch == '_' {
+            if !previous_digit {
+                return false;
+            }
+            previous_digit = false;
+            continue;
+        }
+        if ch.to_digit(radix).is_none() {
+            return false;
+        }
+        previous_digit = true;
+        digits += 1;
+    }
+    previous_digit && digits != 0
+}
+
+fn valid_nat_text(text: &str) -> bool {
+    if let Some(hex) = text.strip_prefix("0x") {
+        valid_digits(hex, 16)
+    } else {
+        valid_digits(text, 10)
+    }
+}
+
+fn parse_natural_u128(text: &str) -> u128 {
+    let (digits, radix) = if let Some(hex) = text.strip_prefix("0x") {
+        (hex, 16)
+    } else {
+        (text, 10)
+    };
+    digits
+        .chars()
+        .filter_map(|ch| ch.to_digit(radix))
+        .fold(0u128, |value, digit| {
+            value
+                .saturating_mul(u128::from(radix))
+                .saturating_add(u128::from(digit))
+        })
+}
+
+fn parse_memarg_natural(text: &str) -> Result<u64, WatError> {
+    if !valid_nat_text(text) {
+        return Err(WatError::malformed("unknown operator"));
+    }
+    let value = parse_natural_u128(text);
+    u64::try_from(value).map_err(|_| WatError::malformed("integer constant out of range"))
+}
+
+fn parse_lane_u8_text(text: &str) -> Result<u8, WatError> {
+    if !valid_nat_text(text) {
+        return Err(WatError::malformed("unexpected token"));
+    }
+    let value = parse_natural_u128(text);
+    u8::try_from(value).map_err(|_| WatError::malformed("i8 constant out of range"))
+}
+
+fn parse_lane_immediate(args: &[Sexp], lanes: u32) -> Result<u8, WatError> {
+    if args.len() != 1 {
+        return Err(WatError::malformed("unexpected token"));
+    }
+    let Some(Sexp::Atom(text)) = args.first() else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    let lane = parse_lane_u8_text(text)?;
+    if u32::from(lane) >= lanes {
+        return Err(WatError::invalid("invalid lane index"));
+    }
+    Ok(lane)
+}
+
+fn parse_shuffle_lane(arg: &Sexp) -> Result<u8, WatError> {
+    let Sexp::Atom(text) = arg else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    let lane = parse_lane_u8_text(text)?;
+    if lane >= 32 {
+        return Err(WatError::invalid("invalid lane index"));
+    }
+    Ok(lane)
+}
+
+fn valid_signed_integer_text(text: &str) -> bool {
+    let magnitude = text.strip_prefix(['+', '-']).unwrap_or(text);
+    !magnitude.is_empty() && valid_nat_text(magnitude)
+}
+
+fn parse_simd_integer_lane(text: &str, bits: u32) -> Result<u64, WatError> {
+    if !valid_signed_integer_text(text) {
+        return Err(WatError::malformed("unknown operator"));
+    }
+    let (negative, magnitude) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, text)
+    };
+    let magnitude = parse_natural_u128(magnitude);
+    let negative_limit = 1u128 << (bits - 1);
+    let positive_limit = if bits == 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << bits) - 1
+    };
+    if (negative && magnitude > negative_limit) || (!negative && magnitude > positive_limit) {
+        return Err(WatError::malformed("constant out of range"));
+    }
+    let bits_value = if negative {
+        let magnitude64 = u64::try_from(magnitude).unwrap_or(u64::MAX);
+        magnitude64.wrapping_neg()
+    } else {
+        u64::try_from(magnitude).unwrap_or(u64::MAX)
+    };
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    Ok(bits_value & mask)
+}
+
+fn valid_decimal_exponent(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    valid_digits(digits, 10)
+}
+
+fn valid_decimal_float_text(text: &str) -> bool {
+    let exponent_split: Vec<&str> = text.split(['e', 'E']).collect();
+    if exponent_split.len() > 2 {
+        return false;
+    }
+    if exponent_split.len() == 2 && !valid_decimal_exponent(exponent_split[1]) {
+        return false;
+    }
+    let mantissa_split: Vec<&str> = exponent_split[0].split('.').collect();
+    if mantissa_split.len() > 2 || !valid_digits(mantissa_split[0], 10) {
+        return false;
+    }
+    mantissa_split.len() == 1 || mantissa_split[1].is_empty() || valid_digits(mantissa_split[1], 10)
+}
+
+fn valid_hex_float_text(text: &str) -> bool {
+    let exponent_split: Vec<&str> = text.split(['p', 'P']).collect();
+    if exponent_split.len() > 2 {
+        return false;
+    }
+    if exponent_split.len() == 2 && !valid_decimal_exponent(exponent_split[1]) {
+        return false;
+    }
+    let mantissa_split: Vec<&str> = exponent_split[0].split('.').collect();
+    if mantissa_split.len() > 2 || !valid_digits(mantissa_split[0], 16) {
+        return false;
+    }
+    mantissa_split.len() == 1 || mantissa_split[1].is_empty() || valid_digits(mantissa_split[1], 16)
+}
+
+fn valid_float_text(text: &str) -> bool {
+    let magnitude = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if magnitude.is_empty()
+        || magnitude != text && text.starts_with(['+', '-']) && magnitude.starts_with(['+', '-'])
+    {
+        return false;
+    }
+    if matches!(magnitude, "inf" | "nan") {
+        return true;
+    }
+    if let Some(payload) = magnitude.strip_prefix("nan:0x") {
+        return valid_digits(payload, 16);
+    }
+    if let Some(hex) = magnitude.strip_prefix("0x") {
+        return valid_hex_float_text(hex);
+    }
+    valid_decimal_float_text(magnitude)
+}
+
+fn parse_simd_float_lane(text: &str, is_f32: bool) -> Result<u64, WatError> {
+    if !valid_float_text(text) {
+        return Err(WatError::malformed("unknown operator"));
+    }
+    parse_float_bits(text, is_f32).map_err(|_| WatError::malformed("constant out of range"))
+}
+
+fn parse_v128_const_bytes(args: &[Sexp]) -> Result<[u8; 16], WatError> {
+    let Some(Sexp::Atom(shape)) = args.first() else {
+        return Err(WatError::malformed("unexpected token"));
+    };
+    let lanes = match shape.as_str() {
+        "i8x16" => 16,
+        "i16x8" => 8,
+        "i32x4" | "f32x4" => 4,
+        "i64x2" | "f64x2" => 2,
+        _ => return Err(WatError::malformed("unexpected token")),
+    };
+    if args.len() != lanes + 1 {
+        return Err(WatError::malformed("wrong number of lane literals"));
+    }
+    let mut out = [0u8; 16];
+    for (index, arg) in args.iter().skip(1).enumerate() {
+        let Some(Sexp::Atom(text)) = Some(arg) else {
+            return Err(WatError::malformed("unexpected token"));
+        };
+        match shape.as_str() {
+            "i8x16" => out[index] = parse_simd_integer_lane(text, 8)?.to_le_bytes()[0],
+            "i16x8" => {
+                let bytes = parse_simd_integer_lane(text, 16)?.to_le_bytes();
+                out[index * 2..index * 2 + 2].copy_from_slice(&bytes[..2]);
+            }
+            "i32x4" => {
+                let bytes = parse_simd_integer_lane(text, 32)?.to_le_bytes();
+                out[index * 4..index * 4 + 4].copy_from_slice(&bytes[..4]);
+            }
+            "i64x2" => {
+                let value = parse_simd_integer_lane(text, 64)?;
+                out[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            "f32x4" => {
+                let value = u32::try_from(parse_simd_float_lane(text, true)?)
+                    .map_err(|_| WatError::malformed("constant out of range"))?;
+                out[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            "f64x2" => {
+                let value = parse_simd_float_lane(text, false)?;
+                out[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            _ => return Err(WatError::malformed("unexpected token")),
+        }
+    }
+    Ok(out)
+}
+
+fn is_numeric_atom(text: &str) -> bool {
+    valid_nat_text(text) || text.starts_with('$')
+}
+
 fn flat_immediate_count(name: &str, seq: &[Sexp], start: usize) -> usize {
+    if name == "v128.const" {
+        let lanes = seq
+            .get(start)
+            .and_then(Sexp::as_atom)
+            .and_then(|shape| match shape {
+                "i8x16" => Some(16),
+                "i16x8" => Some(8),
+                "i32x4" | "f32x4" => Some(4),
+                "i64x2" | "f64x2" => Some(2),
+                _ => None,
+            })
+            .unwrap_or(0);
+        return 1 + lanes;
+    }
+    if name == "i8x16.shuffle" {
+        return 16;
+    }
+    if let Some(subopcode) = fixed_simd_opcode(name) {
+        if (21..=34).contains(&subopcode) {
+            return 1;
+        }
+        if simd_memory_access_size(subopcode).is_some() {
+            let mut count = 0;
+            while matches!(seq.get(start + count), Some(Sexp::Atom(atom)) if atom.starts_with("align=") || atom.starts_with("offset=") || is_numeric_atom(atom))
+            {
+                count += 1;
+            }
+            return count;
+        }
+        return 0;
+    }
     let one = matches!(
         name,
         "i32.const"
@@ -3504,10 +4250,6 @@ fn parse_f64_arg(args: &[Sexp]) -> Result<u64, WatError> {
         return Err(WatError::malformed("unexpected token"));
     }
     parse_float_bits(text, false).map_err(|err| WatError::malformed(err.message))
-}
-
-fn natural_align(width: u64) -> u64 {
-    width
 }
 
 fn memory_opcode(name: &str) -> Option<(u8, u64)> {

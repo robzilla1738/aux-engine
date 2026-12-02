@@ -54,10 +54,77 @@ fn spectest_imports_are_linked() -> Result<(), String> {
 }
 
 #[test]
-fn simd_is_reported_as_unimplemented_not_faked() -> Result<(), String> {
+fn executes_fixed_width_simd_forms() -> Result<(), String> {
     let report = run(r#"
-        (module (func (export "x") (result v128) (v128.const i32x4 0 0 0 0)))
+        (module
+          (memory 1)
+          (func (export "replace") (result i32)
+            (i8x16.extract_lane_s 1
+              (i8x16.replace_lane 1
+                (v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+                (i32.const -2))))
+          (func (export "flat") (result i32)
+            v128.const i32x4 1 2 3 4
+            i32x4.extract_lane 2)
+          (func (export "shuffle") (result i32)
+            (i8x16.extract_lane_u 1
+              (i8x16.shuffle 16 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                (v128.const i8x16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+                (v128.const i8x16 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115))))
+          (func (export "lane-memory") (result i32)
+            (v128.store8_lane offset=0 3
+              (i32.const 8)
+              (v128.const i8x16 0 0 0 77 0 0 0 0 0 0 0 0 0 0 0 0))
+            (i8x16.extract_lane_u 4
+              (v128.load8_lane 4
+                (i32.const 8)
+                (v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))))
+        (assert_return (invoke "replace") (i32.const -2))
+        (assert_return (invoke "flat") (i32.const 3))
+        (assert_return (invoke "shuffle") (i32.const 1))
+        (assert_return (invoke "lane-memory") (i32.const 77))
         "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}
+
+#[test]
+fn simd_text_diagnostics_are_precise() -> Result<(), String> {
+    let report = run(r#"
+        (assert_malformed
+          (module quote "(func (v128.const i32x4 1 2 3) drop)")
+          "wrong number of lane literals")
+        (assert_malformed
+          (module quote "(func (v128.const i8x16 256 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) drop)")
+          "constant out of range")
+        (assert_malformed
+          (module quote "(func (drop (i8x16.extract_lane_s -1 (v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))))")
+          "unexpected token")
+        (assert_invalid
+          (module (func (result i32)
+            (i32x4.extract_lane 4 (v128.const i32x4 0 0 0 0))))
+          "invalid lane index")
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}
+
+#[test]
+fn relaxed_simd_is_reported_as_unimplemented_not_faked() -> Result<(), String> {
+    let report = run(r"
+        (module (func (result v128)
+          (i8x16.relaxed_swizzle
+            (v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+            (v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))))
+        ")?;
     assert_eq!(report.failures.len(), 1);
     assert!(matches!(
         report.failures[0].status,

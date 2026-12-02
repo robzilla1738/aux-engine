@@ -166,6 +166,29 @@ impl<'a> Forest<'a> {
         self.element_ids.get(id).copied()
     }
 
+    pub(crate) fn parent_of(&self, id: u32) -> Option<u32> {
+        self.node(id).and_then(|node| node.parent)
+    }
+
+    /// The control a `<label>` labels, per WHATWG HTML §4.10.4: the `for`
+    /// target when present and labelable, otherwise the first labelable
+    /// descendant in tree order.
+    pub(crate) fn labelled_control(&self, label_id: u32) -> Option<u32> {
+        let label = self.node(label_id)?;
+        if !local_eq(label, "label") {
+            return None;
+        }
+        if let Some(target) = attribute(label, "for") {
+            let target_id = self.element_id(target)?;
+            let target_node = self.node(target_id)?;
+            if is_html_labelable(target_node) {
+                return Some(target_id);
+            }
+            return None;
+        }
+        self.first_labelable(label_id)
+    }
+
     /// `<label for>` matches and ancestor labels whose first labelable
     /// descendant is `id`, in tree order.
     pub(crate) fn labels_for(&self, id: u32) -> Vec<u32> {

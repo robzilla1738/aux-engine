@@ -1,236 +1,421 @@
-//! `AccName` 1.2 §4.3.2 text alternative.
+//! `AccName` 1.2 §4.3 text alternative computation.
 //!
-//! The first non-empty source wins, in spec order:
-//! 1. `aria-labelledby` (step 2B, `LabelledBy`) — one hop; a node reached by
-//!    `aria-labelledby` does not follow its own `aria-labelledby` (example 3).
-//! 2. `aria-label` (step 2D).
-//! 3. Host-language label: HTML `label` contents, or `img` `alt` (step 2E).
-//! 4. Name from contents when the role allows it, the node is a `label`, or
-//!    this walk is already inside contents or a reference (step 2F).
+//! Implements the §4.3.2 computation steps as an explicit heap-frame machine
+//! (a deep acyclic snapshot cannot overflow the native stack):
 //!
-//! The walk is an explicit heap stack. A finite acyclic snapshot always
-//! terminates; parent cycles are rejected when the snapshot is built.
+//! 1. Step 2.1 "Hidden Not Referenced": hidden nodes contribute nothing
+//!    unless they are the direct target of an `aria-labelledby`/
+//!    `aria-describedby` or host-language-label hop, in which case the whole
+//!    subtree is included.
+//! 2. Step 2.2 "LabelledBy": `aria-labelledby` IDREFs are processed in order
+//!    and joined with spaces. The traversal never chains: a node reached
+//!    inside a reference traversal does not follow its own `aria-labelledby`
+//!    (example 3), but a node reached through content recursion or a host
+//!    label still does (WPT `comp_name_from_content` nested-link cases).
+//! 3. Step 2.3 "Embedded Control": a value-bearing control (textbox,
+//!    combobox, listbox, or range) reached by content descent contributes its
+//!    value, not its `aria-label` (step 2.4.1 exception). The control a
+//!    `label` labels never contributes to that label's own traversal, which
+//!    implements the HTML-AAM §4.1.1/§4.1.4 encapsulation exclusions.
+//! 4. Step 2.4 `AriaLabel`.
+//! 5. Step 2.5 "Host Language Label": HTML-AAM §4.1 per-element sources in
+//!    order — associated `label` elements, `fieldset`/`legend`,
+//!    `table`/`caption`, `img`/`alt`, button-input `value`, `title`,
+//!    `placeholder` — then step 2.6/2.8 "Name From Content" and the step 2.9
+//!    tooltip where the host language places it.
+//!
+//! Loop protection: a node entered through a reference or host-element hop is
+//! never re-entered through another hop in the same computation (§4.3.2 step
+//! 2.6 note: "each node in the subtree is consulted only once"). Content
+//! descent alone cannot cycle because the snapshot is a tree.
 
-use crate::role::{Role, mapped_role};
-use crate::snapshot::{Forest, attribute, flat, is_hidden, is_text, local_eq};
+use crate::role::{Role, mapped_role, role_in_context};
+use crate::snapshot::{Forest, SnapshotNode, attribute, flat, is_hidden, is_text, local_eq};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Entry {
-    Node,
-    Referenced,
-    Label,
+    /// The node the computation started from.
+    Root,
+    /// Direct target of an `aria-labelledby`/`aria-describedby` hop.
+    Reference,
+    /// Direct target of a host-language label hop (`label`, `legend`,
+    /// `caption`, `figcaption`).
+    HostElement,
+    /// Reached by content descent.
     Content,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Enter,
-    LabelledBy,
-    HostLabel,
+    References,
+    Hops,
+    Contents,
+}
+
+/// One ordered host-language or content source in a node's pipeline.
+enum Source {
+    /// Traverse these elements as host-label hops, joined with spaces.
+    Hops(Vec<u32>),
+    /// Immediate text; used when the flat result is non-empty.
+    Text { value: String, is_title: bool },
+    /// Immediate text used even when empty (`img` `alt`, HTML-AAM §4.1.10).
+    Terminal { value: String, is_title: bool },
+    /// Content traversal.
     Contents,
 }
 
 struct Walk {
-    stack: Vec<u32>,
-    inside_labelledby: bool,
+    /// Nodes already entered through a reference or host-element hop.
+    hop_visited: Vec<u32>,
+    /// Inside an `aria-labelledby`/`aria-describedby` traversal.
+    reference: bool,
+    /// The directly-referenced node was hidden; include its whole subtree.
     include_hidden: bool,
+    /// The control of the label whose subtree is being traversed.
+    exclusion: Option<u32>,
+    /// The node the computation started from.
+    root: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Saved {
+    reference: bool,
+    include_hidden: bool,
+    exclusion: Option<u32>,
 }
 
 struct Frame {
     id: u32,
     entry: Entry,
     stage: Stage,
-    saved_hidden: bool,
-    saved_labelledby: bool,
-    pushed: bool,
-    index: usize,
+    saved: Saved,
     targets: Vec<u32>,
-    parts: Vec<String>,
-    raw: String,
+    index: usize,
+    join_space: bool,
+    accum: String,
     incoming: Option<String>,
+    sources: Vec<Source>,
+    source_index: usize,
+    title_consumed: bool,
 }
 
-pub(crate) fn accessible_name(forest: &Forest<'_>, id: u32) -> String {
-    let mut walk = Walk {
-        stack: Vec::new(),
-        inside_labelledby: false,
-        include_hidden: false,
+/// Machine output written by the innermost (root) frame.
+struct Out {
+    text: String,
+    title_consumed: bool,
+}
+
+/// The result of a text alternative computation.
+pub(crate) struct Outcome {
+    pub(crate) text: String,
+    /// The winning source was the `title` attribute. Used to keep `title`
+    /// out of the description when it already named the node (`AccName`
+    /// §4.2 rows 3-4).
+    pub(crate) title_consumed: bool,
+}
+
+/// `AccName` §4.1: accessible name of `id`.
+pub(crate) fn accessible_name(forest: &Forest<'_>, id: u32) -> Outcome {
+    run(forest, id, Entry::Root, false)
+}
+
+/// `AccName` §4.2: accessible description of `id`. `title_consumed` is the
+/// flag from the name computation.
+pub(crate) fn accessible_description(forest: &Forest<'_>, id: u32, title_consumed: bool) -> String {
+    let Some(node) = forest.node(id) else {
+        return String::new();
     };
-    let mut frames = vec![Frame::fresh(id, Entry::Node)];
-    let mut root = String::new();
-    while let Some(frame) = frames.pop() {
-        match frame.stage {
-            Stage::Enter => enter(forest, &mut walk, &mut frames, &mut root, frame),
-            Stage::LabelledBy => labelled_by(forest, &mut walk, &mut frames, &mut root, frame),
-            Stage::HostLabel => host_label(forest, &mut walk, &mut frames, &mut root, frame),
-            Stage::Contents => contents(&mut walk, &mut frames, &mut root, frame),
+    if let Some(raw) = attribute(node, "aria-describedby") {
+        let targets = labelled_ids(forest, raw);
+        if !targets.is_empty() {
+            let mut accum = String::new();
+            for target in targets {
+                let outcome = run(forest, target, Entry::Reference, true);
+                if !outcome.text.is_empty() {
+                    if !accum.is_empty() {
+                        accum.push(' ');
+                    }
+                    accum.push_str(&outcome.text);
+                }
+            }
+            // §4.2: the first applicable markup is final even when empty.
+            return flat(&accum);
         }
     }
-    flat(&root)
+    if let Some(raw) = attribute(node, "aria-description") {
+        let text = flat(raw);
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    if !title_consumed && let Some(title) = attribute(node, "title") {
+        return flat(title);
+    }
+    String::new()
+}
+
+fn run(forest: &Forest<'_>, id: u32, entry: Entry, reference: bool) -> Outcome {
+    let mut walk = Walk {
+        hop_visited: Vec::new(),
+        reference,
+        include_hidden: false,
+        exclusion: None,
+        root: id,
+    };
+    let mut frames = vec![Frame::fresh(id, entry)];
+    let mut out = Out {
+        text: String::new(),
+        title_consumed: false,
+    };
+    while let Some(frame) = frames.pop() {
+        match frame.stage {
+            Stage::Enter => enter(forest, &mut walk, &mut frames, &mut out, frame),
+            Stage::References | Stage::Hops | Stage::Contents => {
+                collect(forest, &mut walk, &mut frames, &mut out, frame);
+            }
+        }
+    }
+    Outcome {
+        text: flat(&out.text),
+        title_consumed: out.title_consumed,
+    }
 }
 
 fn enter(
     forest: &Forest<'_>,
     walk: &mut Walk,
     frames: &mut Vec<Frame>,
-    root: &mut String,
+    out: &mut Out,
     mut frame: Frame,
 ) {
-    frame.saved_hidden = walk.include_hidden;
-    frame.saved_labelledby = walk.inside_labelledby;
+    frame.saved = Saved {
+        reference: walk.reference,
+        include_hidden: walk.include_hidden,
+        exclusion: walk.exclusion,
+    };
     let Some(node) = forest.node(frame.id) else {
-        finish(walk, frames, root, &frame, String::new());
+        finish(walk, frames, out, &frame, String::new());
         return;
     };
     let hidden = is_hidden(node);
-    let referenced = matches!(frame.entry, Entry::Referenced);
-    if hidden && !walk.include_hidden && !referenced {
-        finish(walk, frames, root, &frame, String::new());
-        return;
-    }
-    if is_text(node) {
-        finish(walk, frames, root, &frame, node.text.clone());
-        return;
-    }
-    let reentry = walk.stack.contains(&frame.id);
-    if reentry && matches!(frame.entry, Entry::Content | Entry::Label) {
-        let text = raw_text(forest, frame.id, walk.include_hidden);
-        finish(walk, frames, root, &frame, text);
-        return;
-    }
-    if referenced && hidden {
-        walk.include_hidden = true;
-    }
-    if !reentry {
-        walk.stack.push(frame.id);
-        frame.pushed = true;
-    }
-    if !walk.inside_labelledby
-        && let Some(raw) = owned_attr(forest, frame.id, "aria-labelledby")
-    {
-        let targets = labelled_ids(forest, &raw);
-        if !targets.is_empty() {
-            walk.inside_labelledby = true;
-            frame.targets = targets;
-            frame.index = 0;
-            frame.stage = Stage::LabelledBy;
-            resume(frames, frame, Entry::Referenced);
+    let hop = matches!(frame.entry, Entry::Reference | Entry::HostElement);
+    if hidden {
+        if hop {
+            // §4.3.2 step 2.1: include the whole subtree of a hidden node
+            // that is the direct target of the hop.
+            walk.include_hidden = true;
+        } else if !walk.include_hidden {
+            finish(walk, frames, out, &frame, String::new());
             return;
         }
     }
-    after_labelledby(forest, walk, frames, root, frame);
-}
-
-fn labelled_by(
-    forest: &Forest<'_>,
-    walk: &mut Walk,
-    frames: &mut Vec<Frame>,
-    root: &mut String,
-    mut frame: Frame,
-) {
-    if let Some(part) = frame.incoming.take() {
-        if !part.is_empty() {
-            frame.parts.push(part);
+    if is_text(node) {
+        finish(walk, frames, out, &frame, node.text.clone());
+        return;
+    }
+    if hop {
+        if walk.hop_visited.contains(&frame.id) {
+            finish(walk, frames, out, &frame, String::new());
+            return;
         }
-        frame.index += 1;
+        walk.hop_visited.push(frame.id);
     }
-    if frame.index < frame.targets.len() {
-        resume(frames, frame, Entry::Referenced);
+    if matches!(frame.entry, Entry::HostElement) {
+        // HTML-AAM §4.1.1: the text equivalent computation of the label
+        // element's subtree. The control the label labels is excluded.
+        if local_eq(node, "label") {
+            walk.exclusion = forest.labelled_control(frame.id);
+        }
+        begin_contents(forest, walk, frames, out, frame);
         return;
     }
-    walk.inside_labelledby = frame.saved_labelledby;
-    let name = flat(&frame.parts.join(" "));
-    frame.parts.clear();
-    if !name.is_empty() {
-        finish(walk, frames, root, &frame, name);
+    if matches!(frame.entry, Entry::Root) && mapped_role(node).is_some_and(Role::prohibits_naming) {
+        finish(walk, frames, out, &frame, String::new());
         return;
     }
-    after_labelledby(forest, walk, frames, root, frame);
+    if matches!(frame.entry, Entry::Content) {
+        if walk.exclusion == Some(frame.id) {
+            finish(walk, frames, out, &frame, String::new());
+            return;
+        }
+        if frame.id != walk.root
+            && let Some(role) = role_in_context(forest, frame.id)
+            && role.is_embedded_value_control()
+        {
+            // §4.3.2 step 2.3/2.4.1: an embedded control contributes its
+            // value; its aria-label is ignored during content recursion.
+            let value = control_value(forest, frame.id, role);
+            finish(walk, frames, out, &frame, value);
+            return;
+        }
+    }
+    if !walk.reference
+        && let Some(raw) = attribute(node, "aria-labelledby")
+    {
+        let targets = labelled_ids(forest, raw);
+        if !targets.is_empty() {
+            walk.reference = true;
+            frame.targets = targets;
+            frame.index = 0;
+            frame.join_space = true;
+            frame.accum.clear();
+            frame.incoming = None;
+            frame.stage = Stage::References;
+            resume(frames, frame, Entry::Reference);
+            return;
+        }
+    }
+    pipeline(forest, walk, frames, out, frame);
 }
 
-fn after_labelledby(
+/// Continue after the reference stage or directly from `enter`: `aria-label`
+/// (step 2.4), then the ordered host-language pipeline.
+fn pipeline(
     forest: &Forest<'_>,
     walk: &mut Walk,
     frames: &mut Vec<Frame>,
-    root: &mut String,
+    out: &mut Out,
     mut frame: Frame,
 ) {
     if let Some(name) = from_aria_label(forest, frame.id) {
-        finish(walk, frames, root, &frame, name);
+        finish(walk, frames, out, &frame, name);
         return;
     }
-    if let Some(name) = from_img_alt(forest, frame.id) {
-        finish(walk, frames, root, &frame, name);
-        return;
-    }
-    let labels = forest.labels_for(frame.id);
-    if !labels.is_empty() {
-        frame.targets = labels;
-        frame.index = 0;
-        frame.raw.clear();
-        frame.incoming = None;
-        frame.stage = Stage::HostLabel;
-        resume(frames, frame, Entry::Label);
-        return;
-    }
-    begin_contents(forest, walk, frames, root, frame);
+    let sources = host_pipeline(forest, &frame);
+    frame.sources = sources;
+    frame.source_index = 0;
+    advance_sources(forest, walk, frames, out, frame);
 }
 
-fn host_label(
+/// Walk the ordered source list. Immediate text sources resolve in place;
+/// hops and contents suspend the frame behind child frames.
+fn advance_sources(
     forest: &Forest<'_>,
     walk: &mut Walk,
     frames: &mut Vec<Frame>,
-    root: &mut String,
+    out: &mut Out,
+    mut frame: Frame,
+) {
+    while frame.source_index < frame.sources.len() {
+        let index = frame.source_index;
+        match &frame.sources[index] {
+            Source::Text { value, is_title } => {
+                if flat(value).is_empty() {
+                    frame.source_index += 1;
+                    continue;
+                }
+                frame.title_consumed = *is_title;
+                let text = value.clone();
+                finish(walk, frames, out, &frame, text);
+                return;
+            }
+            Source::Terminal { value, is_title } => {
+                frame.title_consumed = *is_title;
+                let text = value.clone();
+                finish(walk, frames, out, &frame, text);
+                return;
+            }
+            Source::Hops(targets) => {
+                frame.targets.clone_from(targets);
+                frame.index = 0;
+                frame.join_space = true;
+                frame.accum.clear();
+                frame.incoming = None;
+                frame.stage = Stage::Hops;
+                resume(frames, frame, Entry::HostElement);
+                return;
+            }
+            Source::Contents => {
+                frame.targets = forest.child_ids(frame.id).to_vec();
+                frame.index = 0;
+                frame.join_space = false;
+                frame.accum.clear();
+                frame.incoming = None;
+                frame.source_index += 1;
+                if frame.targets.is_empty() {
+                    continue;
+                }
+                frame.stage = Stage::Contents;
+                resume(frames, frame, Entry::Content);
+                return;
+            }
+        }
+    }
+    finish(walk, frames, out, &frame, String::new());
+}
+
+/// Shared collection step for reference, hop, and content frames.
+fn collect(
+    forest: &Forest<'_>,
+    walk: &mut Walk,
+    frames: &mut Vec<Frame>,
+    out: &mut Out,
     mut frame: Frame,
 ) {
     if let Some(part) = frame.incoming.take() {
-        if frame.index > 0 {
-            frame.raw.push(' ');
+        frame.accum.push_str(&part);
+        if frame.join_space {
+            frame.accum.push(' ');
         }
-        frame.raw.push_str(&part);
         frame.index += 1;
     }
     if frame.index < frame.targets.len() {
-        resume(frames, frame, Entry::Label);
+        let entry = match frame.stage {
+            Stage::References => Entry::Reference,
+            Stage::Hops => Entry::HostElement,
+            Stage::Contents | Stage::Enter => Entry::Content,
+        };
+        resume(frames, frame, entry);
         return;
     }
-    let name = flat(&frame.raw);
-    if !name.is_empty() {
-        finish(walk, frames, root, &frame, name);
+    // Results accumulate raw; the flat string normalization happens once at
+    // the end of the whole computation (§4.3.1 "flat string"), so boundary
+    // whitespace inside elements stays significant.
+    let text = std::mem::take(&mut frame.accum);
+    if matches!(frame.stage, Stage::References) {
+        // The reference traversal ended; any later host labels and contents
+        // are not part of it.
+        walk.reference = frame.saved.reference;
+        if !flat(&text).is_empty() {
+            finish(walk, frames, out, &frame, text);
+            return;
+        }
+        // §4.3.2 step 2.2: an empty reference result falls through.
+        pipeline(forest, walk, frames, out, frame);
         return;
     }
-    begin_contents(forest, walk, frames, root, frame);
+    if !flat(&text).is_empty() {
+        finish(walk, frames, out, &frame, text);
+        return;
+    }
+    // Hops and contents are pipeline sources; an empty result advances to
+    // the next source (contents already incremented when it started).
+    if matches!(frame.stage, Stage::Hops) {
+        frame.source_index += 1;
+    }
+    frame.stage = Stage::Enter;
+    advance_sources(forest, walk, frames, out, frame);
 }
 
 fn begin_contents(
     forest: &Forest<'_>,
     walk: &mut Walk,
     frames: &mut Vec<Frame>,
-    root: &mut String,
+    out: &mut Out,
     mut frame: Frame,
 ) {
-    if !allows_contents(forest, frame.id, frame.entry) {
-        finish(walk, frames, root, &frame, String::new());
-        return;
-    }
     frame.targets = forest.child_ids(frame.id).to_vec();
     frame.index = 0;
-    frame.raw.clear();
+    frame.join_space = false;
+    frame.accum.clear();
     frame.incoming = None;
-    frame.stage = Stage::Contents;
-    contents(walk, frames, root, frame);
-}
-
-fn contents(walk: &mut Walk, frames: &mut Vec<Frame>, root: &mut String, mut frame: Frame) {
-    if let Some(part) = frame.incoming.take() {
-        frame.raw.push_str(&part);
-        frame.index += 1;
-    }
-    if frame.index < frame.targets.len() {
-        resume(frames, frame, Entry::Content);
+    if frame.targets.is_empty() {
+        finish(walk, frames, out, &frame, String::new());
         return;
     }
-    let name = flat(&frame.raw);
-    finish(walk, frames, root, &frame, name);
+    frame.stage = Stage::Contents;
+    resume(frames, frame, Entry::Content);
 }
 
 fn resume(frames: &mut Vec<Frame>, frame: Frame, entry: Entry) {
@@ -239,16 +424,15 @@ fn resume(frames: &mut Vec<Frame>, frame: Frame, entry: Entry) {
     frames.push(Frame::fresh(child, entry));
 }
 
-fn finish(walk: &mut Walk, frames: &mut [Frame], root: &mut String, frame: &Frame, value: String) {
-    if frame.pushed {
-        walk.stack.pop();
-    }
-    walk.include_hidden = frame.saved_hidden;
-    walk.inside_labelledby = frame.saved_labelledby;
+fn finish(walk: &mut Walk, frames: &mut [Frame], out: &mut Out, frame: &Frame, value: String) {
+    walk.reference = frame.saved.reference;
+    walk.include_hidden = frame.saved.include_hidden;
+    walk.exclusion = frame.saved.exclusion;
     if let Some(parent) = frames.last_mut() {
         parent.incoming = Some(value);
     } else {
-        *root = value;
+        out.text = value;
+        out.title_consumed = frame.title_consumed;
     }
 }
 
@@ -258,49 +442,434 @@ fn labelled_ids(forest: &Forest<'_>, raw: &str) -> Vec<u32> {
         .collect()
 }
 
-fn from_img_alt(forest: &Forest<'_>, id: u32) -> Option<String> {
-    if !forest.node(id).is_some_and(|node| local_eq(node, "img")) {
-        return None;
-    }
-    let alt = owned_attr(forest, id, "alt")?;
-    let name = flat(&alt);
-    if name.is_empty() { None } else { Some(name) }
-}
-
 fn from_aria_label(forest: &Forest<'_>, id: u32) -> Option<String> {
-    let raw = owned_attr(forest, id, "aria-label")?;
-    let name = flat(&raw);
-    if name.is_empty() { None } else { Some(name) }
+    let node = forest.node(id)?;
+    let raw = attribute(node, "aria-label")?;
+    if flat(raw).is_empty() {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
 }
 
-fn allows_contents(forest: &Forest<'_>, id: u32, entry: Entry) -> bool {
-    if matches!(entry, Entry::Referenced | Entry::Label | Entry::Content) {
-        return true;
-    }
-    let Some(node) = forest.node(id) else {
-        return false;
+/// The ordered host-language and content sources for a node, per HTML-AAM
+/// §4.1. Element-specific attribute sources come first in spec order; the
+/// content step is then inserted ahead of any tooltip source (§4.3.2 steps
+/// 2.6 and 2.9 ordering) and `title` closes the pipeline when the host
+/// language has not already placed it.
+fn host_pipeline(forest: &Forest<'_>, frame: &Frame) -> Vec<Source> {
+    let Some(node) = forest.node(frame.id) else {
+        return Vec::new();
     };
-    if local_eq(node, "label") {
-        return true;
+    let mut sources = Vec::new();
+    let labels = forest.labels_for(frame.id);
+    let has_labels = !labels.is_empty();
+    let title = attribute(node, "title").map(str::to_owned);
+
+    let name = node.local_name.to_ascii_lowercase();
+    let input_kind = if name == "input" {
+        attribute(node, "type")
+            .unwrap_or("text")
+            .to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+
+    let mut title_placed = false;
+    let push_title = |sources: &mut Vec<Source>, title: &Option<String>| {
+        if let Some(title) = title {
+            sources.push(Source::Text {
+                value: title.clone(),
+                is_title: true,
+            });
+            return true;
+        }
+        false
+    };
+
+    if name == "input" {
+        input_pipeline(
+            node,
+            &input_kind,
+            &labels,
+            has_labels,
+            title.as_deref(),
+            &mut sources,
+            &mut title_placed,
+        );
+    } else if name == "textarea"
+        || name == "select"
+        || name == "output"
+        || name == "meter"
+        || name == "progress"
+    {
+        // HTML-AAM §4.1.1 (textarea), §4.1.6 (output), §4.1.7 (others).
+        if has_labels {
+            sources.push(Source::Hops(labels.clone()));
+        }
+        title_placed = push_title(&mut sources, &title);
+    } else if name == "button" {
+        // HTML-AAM §4.1.4: label, then the subtree, then title. Contents
+        // are inserted uniformly below.
+        if has_labels {
+            sources.push(Source::Hops(labels.clone()));
+        }
+        title_placed = push_title(&mut sources, &title);
+    } else if name == "fieldset" {
+        // HTML-AAM §4.1.5: first legend child, then title.
+        if let Some(legend) = first_child_element(forest, frame.id, "legend") {
+            sources.push(Source::Hops(vec![legend]));
+        }
+        title_placed = push_title(&mut sources, &title);
+    } else if name == "table" {
+        // HTML-AAM §4.1.11: first caption child, then title.
+        if let Some(caption) = first_child_element(forest, frame.id, "caption") {
+            sources.push(Source::Hops(vec![caption]));
+        }
+        title_placed = push_title(&mut sources, &title);
+    } else if name == "tr" || name == "td" || name == "th" {
+        // HTML-AAM §4.1.12: title only at the root.
+        title_placed = push_title(&mut sources, &title);
+    } else if name == "img" {
+        // HTML-AAM §4.1.10: alt is terminal even when empty; without an alt
+        // attribute, title then the figure/figcaption rule.
+        if let Some(alt) = attribute(node, "alt") {
+            sources.push(Source::Terminal {
+                value: alt.to_owned(),
+                is_title: false,
+            });
+        } else {
+            title_placed = push_title(&mut sources, &title);
+            if let Some(figcaption) = figure_caption(forest, frame.id) {
+                sources.push(Source::Hops(vec![figcaption]));
+            }
+        }
+    } else if name == "area" {
+        // HTML-AAM §4.1.14.
+        if let Some(alt) = attribute(node, "alt") {
+            sources.push(Source::Text {
+                value: alt.to_owned(),
+                is_title: false,
+            });
+        }
+        title_placed = push_title(&mut sources, &title);
     }
-    matches!(
-        mapped_role(node),
-        Some(Role::Button | Role::Link | Role::Heading { .. })
+
+    if contents_allowed(frame, node) {
+        // §4.3.2 step 2.6/2.8, positioned before the step 2.9 tooltip.
+        let position = sources
+            .iter()
+            .position(|source| matches!(source, Source::Text { is_title: true, .. }))
+            .unwrap_or(sources.len());
+        sources.insert(position, Source::Contents);
+    }
+    if !title_placed {
+        push_title(&mut sources, &title);
+    }
+    sources
+}
+
+/// HTML-AAM §4.1.1-§4.1.3 and §4.1.7 pipelines for `input` elements.
+fn input_pipeline(
+    node: &SnapshotNode,
+    input_kind: &str,
+    labels: &[u32],
+    has_labels: bool,
+    title: Option<&str>,
+    sources: &mut Vec<Source>,
+    title_placed: &mut bool,
+) {
+    let push_labels = |sources: &mut Vec<Source>| {
+        if has_labels {
+            sources.push(Source::Hops(labels.to_vec()));
+        }
+    };
+    let mut push_title = |sources: &mut Vec<Source>| {
+        if let Some(title) = title {
+            sources.push(Source::Text {
+                value: title.to_owned(),
+                is_title: true,
+            });
+            *title_placed = true;
+        }
+    };
+    match input_kind {
+        "button" | "submit" | "reset" => {
+            // HTML-AAM §4.1.2. The implementation-defined default string
+            // for valueless submit/reset buttons is not produced because
+            // the snapshot carries no locale.
+            push_labels(sources);
+            if let Some(value) = attribute(node, "value") {
+                sources.push(Source::Text {
+                    value: value.to_owned(),
+                    is_title: false,
+                });
+            }
+            push_title(sources);
+        }
+        "image" => {
+            // HTML-AAM §4.1.3. Non-empty alt only; the localized default
+            // submit string is not produced.
+            push_labels(sources);
+            if let Some(alt) = attribute(node, "alt")
+                && !flat(alt).is_empty()
+            {
+                sources.push(Source::Text {
+                    value: alt.to_owned(),
+                    is_title: false,
+                });
+            }
+            push_title(sources);
+        }
+        kind if is_text_like_input(kind) => {
+            // HTML-AAM §4.1.1: label, then title, then placeholder, then
+            // aria-placeholder.
+            push_labels(sources);
+            push_title(sources);
+            if let Some(placeholder) = attribute(node, "placeholder") {
+                sources.push(Source::Text {
+                    value: placeholder.to_owned(),
+                    is_title: false,
+                });
+            }
+            if let Some(aria_placeholder) = attribute(node, "aria-placeholder") {
+                sources.push(Source::Text {
+                    value: aria_placeholder.to_owned(),
+                    is_title: false,
+                });
+            }
+        }
+        _ => {
+            // HTML-AAM §4.1.7 "other form elements": label, then title.
+            push_labels(sources);
+            push_title(sources);
+        }
+    }
+}
+
+/// Whether an input type value is in the HTML-AAM §4.1.1 family. A missing,
+/// empty, or invalid type is the Text state (WHATWG HTML §4.10.5.1.2), so
+/// every value outside the known non-text states counts.
+fn is_text_like_input(input_kind: &str) -> bool {
+    !matches!(
+        input_kind,
+        "checkbox"
+            | "radio"
+            | "file"
+            | "hidden"
+            | "color"
+            | "date"
+            | "datetime-local"
+            | "month"
+            | "time"
+            | "week"
+            | "range"
+            | "button"
+            | "submit"
+            | "reset"
+            | "image"
     )
 }
 
-/// Concatenate descendant text. Hidden subtrees are skipped unless
-/// `include_hidden` is set. The snapshot has no parent cycles.
-fn raw_text(forest: &Forest<'_>, id: u32, include_hidden: bool) -> String {
+/// Whether the content step runs for this node. Inside a traversal it
+/// always does (§4.3.2 step 2.6 "referenced by" and step 2.8). At the root
+/// it depends on the role (WAI-ARIA 1.2 §5.2.8.5) and host overrides.
+fn contents_allowed(frame: &Frame, node: &SnapshotNode) -> bool {
+    if !matches!(frame.entry, Entry::Root) {
+        return true;
+    }
+    // HTML-AAM §4.1.12: tr/td/th never use their subtree at the root, even
+    // though the ARIA roles support name from content.
+    if local_eq(node, "tr") || local_eq(node, "td") || local_eq(node, "th") {
+        return false;
+    }
+    // Labelable controls never use their subtree at the root: inputs are
+    // void, a textarea's contents are its value, and a select renders its
+    // options rather than naming itself by them (HTML-AAM §4.1.1/§4.1.7).
+    if local_eq(node, "input")
+        || local_eq(node, "textarea")
+        || local_eq(node, "select")
+        || local_eq(node, "output")
+        || local_eq(node, "meter")
+        || local_eq(node, "progress")
+        || local_eq(node, "img")
+        || local_eq(node, "hr")
+    {
+        return false;
+    }
+    if local_eq(node, "label") {
+        return true;
+    }
+    mapped_role(node).is_some_and(Role::allows_name_from_content)
+}
+
+/// `AccName` §4.3.2 step 2.3: the value of an embedded control.
+fn control_value(forest: &Forest<'_>, id: u32, role: Role) -> String {
+    let Some(node) = forest.node(id) else {
+        return String::new();
+    };
+    match role {
+        Role::Textbox | Role::Searchbox => {
+            if local_eq(node, "textarea") {
+                // The textarea initial value is its text content (WHATWG
+                // HTML §4.10.11).
+                return flat(&raw_text(forest, id));
+            }
+            if local_eq(node, "input") {
+                return attribute(node, "value").map_or_else(String::new, flat);
+            }
+            // An ARIA textbox on a contenteditable host: the text is the
+            // value (WPT `comp_embedded_control` span textbox).
+            flat(&raw_text(forest, id))
+        }
+        Role::Slider | Role::SpinButton => {
+            // §4.3.2 step 2.3.3: aria-valuetext, then aria-valuenow, then
+            // the host language value.
+            if let Some(valuetext) = attribute(node, "aria-valuetext")
+                && !flat(valuetext).is_empty()
+            {
+                return flat(valuetext);
+            }
+            if let Some(valuenow) = attribute(node, "aria-valuenow")
+                && !flat(valuenow).is_empty()
+            {
+                return flat(valuenow);
+            }
+            attribute(node, "value").map_or_else(String::new, flat)
+        }
+        Role::Combobox => {
+            if local_eq(node, "input") {
+                return attribute(node, "value").map_or_else(String::new, flat);
+            }
+            if let Some(chosen) = chosen_option_text(forest, id, true) {
+                return chosen;
+            }
+            // An ARIA combobox on a non-input host without options: the
+            // value is its text (WPT `comp_embedded_control` span combobox).
+            flat(&raw_text(forest, id))
+        }
+        Role::Listbox => chosen_option_text(forest, id, false).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Text of the chosen option descendants of a combobox or listbox, joined
+/// with spaces. For single-select controls the first option is the default
+/// when none is selected (WHATWG HTML §4.10.7).
+fn chosen_option_text(forest: &Forest<'_>, id: u32, single: bool) -> Option<String> {
+    let mut options = Vec::new();
+    let mut pending: Vec<u32> = forest.child_ids(id).iter().rev().copied().collect();
+    while let Some(current) = pending.pop() {
+        let Some(node) = forest.node(current) else {
+            continue;
+        };
+        if local_eq(node, "option") || has_role_token(node, "option") {
+            options.push(current);
+            continue;
+        }
+        for child in forest.child_ids(current).iter().rev() {
+            pending.push(*child);
+        }
+    }
+    if options.is_empty() {
+        return None;
+    }
+    let selected: Vec<u32> = options
+        .iter()
+        .copied()
+        .filter(|option| {
+            forest.node(*option).is_some_and(|node| {
+                attribute(node, "selected").is_some()
+                    || attribute(node, "aria-selected")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+            })
+        })
+        .collect();
+    let chosen: Vec<u32> = if selected.is_empty() {
+        if single {
+            options.first().copied().into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    } else if single {
+        selected.first().copied().into_iter().collect()
+    } else {
+        selected
+    };
+    let mut parts = Vec::new();
+    for option in chosen {
+        let text = flat(&raw_text(forest, option));
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn has_role_token(node: &SnapshotNode, token: &str) -> bool {
+    attribute(node, "role").is_some_and(|raw| {
+        raw.split_ascii_whitespace()
+            .any(|part| part.eq_ignore_ascii_case(token))
+    })
+}
+
+/// First direct child element with the given local name.
+fn first_child_element(forest: &Forest<'_>, id: u32, local: &str) -> Option<u32> {
+    for child in forest.child_ids(id) {
+        if let Some(node) = forest.node(*child)
+            && !is_text(node)
+            && local_eq(node, local)
+        {
+            return Some(*child);
+        }
+    }
+    None
+}
+
+/// HTML-AAM §4.1.10: the `figcaption` of a parent `figure` when the figure
+/// has no other non-whitespace content besides the image.
+fn figure_caption(forest: &Forest<'_>, id: u32) -> Option<u32> {
+    let figure = forest.parent_of(id)?;
+    let figure_node = forest.node(figure)?;
+    if !local_eq(figure_node, "figure") {
+        return None;
+    }
+    let mut caption = None;
+    for child in forest.child_ids(figure) {
+        let Some(node) = forest.node(*child) else {
+            continue;
+        };
+        if *child == id {
+            continue;
+        }
+        if is_text(node) {
+            if !node.text.trim().is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if local_eq(node, "figcaption") && caption.is_none() {
+            caption = Some(*child);
+            continue;
+        }
+        return None;
+    }
+    caption
+}
+
+/// Concatenate descendant text for embedded control values. Values are form
+/// data, not rendered content, so hiddenness does not apply.
+fn raw_text(forest: &Forest<'_>, id: u32) -> String {
     let mut raw = String::new();
     let mut pending = vec![id];
     while let Some(current) = pending.pop() {
         let Some(node) = forest.node(current) else {
             continue;
         };
-        if is_hidden(node) && !include_hidden {
-            continue;
-        }
         if is_text(node) {
             raw.push_str(&node.text);
             continue;
@@ -312,27 +881,25 @@ fn raw_text(forest: &Forest<'_>, id: u32, include_hidden: bool) -> String {
     raw
 }
 
-fn owned_attr(forest: &Forest<'_>, id: u32, name: &str) -> Option<String> {
-    forest
-        .node(id)
-        .and_then(|node| attribute(node, name))
-        .map(str::to_owned)
-}
-
 impl Frame {
     fn fresh(id: u32, entry: Entry) -> Self {
         Self {
             id,
             entry,
             stage: Stage::Enter,
-            saved_hidden: false,
-            saved_labelledby: false,
-            pushed: false,
-            index: 0,
+            saved: Saved {
+                reference: false,
+                include_hidden: false,
+                exclusion: None,
+            },
             targets: Vec::new(),
-            parts: Vec::new(),
-            raw: String::new(),
+            index: 0,
+            join_space: false,
+            accum: String::new(),
             incoming: None,
+            sources: Vec::new(),
+            source_index: 0,
+            title_consumed: false,
         }
     }
 }

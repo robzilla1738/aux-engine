@@ -3277,6 +3277,14 @@ impl<'gc> Interp<'gc> {
         Ok(Invoke::Pushed)
     }
 
+    pub(super) fn construct(
+        &mut self,
+        callee: Val<'gc>,
+        args: Vec<Val<'gc>>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.invoke(callee, Val::undef(), args, callee, true)
+    }
+
     fn invoke(
         &mut self,
         callee: Val<'gc>,

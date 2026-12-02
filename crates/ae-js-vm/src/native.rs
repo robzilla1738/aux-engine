@@ -122,6 +122,17 @@ pub(crate) const N_TA_FOR_EACH: u32 = 167;
 pub(crate) const N_TA_VALUES: u32 = 168;
 pub(crate) const N_TA_KEYS: u32 = 175;
 pub(crate) const N_TA_ENTRIES: u32 = 176;
+pub(crate) const N_TA_MAP: u32 = 177;
+pub(crate) const N_TA_FILTER: u32 = 178;
+pub(crate) const N_TA_REDUCE: u32 = 179;
+pub(crate) const N_TA_REDUCE_RIGHT: u32 = 180;
+pub(crate) const N_TA_SORT: u32 = 181;
+pub(crate) const N_TA_FIND: u32 = 182;
+pub(crate) const N_TA_FIND_INDEX: u32 = 183;
+pub(crate) const N_TA_SOME: u32 = 184;
+pub(crate) const N_TA_EVERY: u32 = 185;
+pub(crate) const N_TA_FROM: u32 = 186;
+pub(crate) const N_TA_OF: u32 = 187;
 pub(crate) const N_DATA_VIEW: u32 = 169;
 pub(crate) const N_DV_BUFFER: u32 = 170;
 pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
@@ -130,7 +141,7 @@ pub(crate) const N_DV_GET: u32 = 173;
 pub(crate) const N_DV_SET: u32 = 174;
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
-    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id) || id == N_TA_KEYS || id == N_TA_ENTRIES
+    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id) || (N_TA_KEYS..=N_TA_OF).contains(&id)
 }
 
 /// Hidden array of canonical cells for symbol WeakMap keys.
@@ -3523,8 +3534,10 @@ fn rooted_typed_protos<'gc>(
 }
 
 /// Spec: ECMA-262 §23.2, §25.1, and §25.3.
-/// `map`, `filter`, `reduce`, `sort`, `find`, `from`, and `of` are absent.
-/// `@@species` is absent. `SharedArrayBuffer` and `Atomics` are not installed.
+/// `map`, `filter`, `reduce`, `reduceRight`, `sort`, `find`, `findIndex`,
+/// `some`, `every`, `from`, and `of` are installed. `@@species` is absent, so
+/// `map`, `filter`, `slice`, and `subarray` use the receiver's constructor.
+/// `SharedArrayBuffer` and `Atomics` are not installed.
 fn install_buffers<'gc>(
     scope: &mut GcScope<'gc>,
     object_proto: Gc<'gc, JsCell>,
@@ -3686,6 +3699,51 @@ fn install_buffers<'gc>(
                 id: N_TA_ENTRIES,
                 length: 0,
             },
+            Method {
+                name: "map",
+                id: N_TA_MAP,
+                length: 1,
+            },
+            Method {
+                name: "filter",
+                id: N_TA_FILTER,
+                length: 1,
+            },
+            Method {
+                name: "reduce",
+                id: N_TA_REDUCE,
+                length: 1,
+            },
+            Method {
+                name: "reduceRight",
+                id: N_TA_REDUCE_RIGHT,
+                length: 1,
+            },
+            Method {
+                name: "sort",
+                id: N_TA_SORT,
+                length: 1,
+            },
+            Method {
+                name: "find",
+                id: N_TA_FIND,
+                length: 1,
+            },
+            Method {
+                name: "findIndex",
+                id: N_TA_FIND_INDEX,
+                length: 1,
+            },
+            Method {
+                name: "some",
+                id: N_TA_SOME,
+                length: 1,
+            },
+            Method {
+                name: "every",
+                id: N_TA_EVERY,
+                length: 1,
+            },
         ],
     )?;
     let values = make_fn(scope, "values", 0, N_TA_VALUES, function_proto, false)?;
@@ -3791,6 +3849,10 @@ fn install_typed_kinds<'gc>(
         def_num(scope, ctor, "BYTES_PER_ELEMENT", bits, false, false, false)?;
         def_num(scope, proto, "BYTES_PER_ELEMENT", bits, false, false, false)?;
         def_brand(scope, proto, string_proto, element.name)?;
+        let from = make_fn(scope, "from", 1, N_TA_FROM, function_proto, false)?;
+        let of_fn = make_fn(scope, "of", 0, N_TA_OF, function_proto, false)?;
+        def_gc(scope, ctor, "from", from, true, false, true)?;
+        def_gc(scope, ctor, "of", of_fn, true, false, true)?;
         let index = element.kind as usize;
         let proto_slot = protos.get_mut(index).ok_or(GcError::InvalidConfiguration(
             "typed array element kind is outside 0..11",

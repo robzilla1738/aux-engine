@@ -1489,6 +1489,7 @@ pub(crate) fn call<'gc>(
     args: &[Val<'gc>],
     new_target: Val<'gc>,
     construct: bool,
+    direct_eval_syntax: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
@@ -1590,7 +1591,13 @@ pub(crate) fn call<'gc>(
             let text = vm.to_string(arg(0))?;
             decode(vm, &text, true)
         }
-        N_EVAL => Err(vm.type_error("direct eval is not available")),
+        // Spec: ECMA-262 §19.2.1 and §19.2.1.1. The bytecode marks only the
+        // syntactic `eval` callee form; reaching this native id proves the callee
+        // is this realm's `%eval%` intrinsic because that id is not script-visible.
+        N_EVAL => {
+            let strict_caller = direct_eval_syntax && vm.frame_strict();
+            vm.perform_eval(arg(0), direct_eval_syntax, strict_caller)
+        }
         N_OBJ_KEYS => object_keys(vm, arg(0)),
         N_OBJ_ASSIGN => object_assign(vm, arg(0), &args[1.min(args.len())..]),
         N_OBJ_GET_PROTO => get_proto_builtin(vm, arg(0)),

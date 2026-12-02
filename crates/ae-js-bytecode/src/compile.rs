@@ -14,9 +14,9 @@ use ae_js_syntax::{
 use crate::op::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
-    BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_METHOD,
-    CALL_NEW, Constant, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, Op, Program, UN_BITNOT,
-    UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY,
+    BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_EVAL,
+    CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, Op, Program,
+    UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY,
     WHEN_NOT_NULLISH, WHEN_TRUTHY,
 };
 
@@ -47,7 +47,29 @@ fn err(message: impl Into<String>) -> CompileError {
 /// Returns [`CompileError`] for a statement or expression that cannot be lowered.
 /// The compiler does not skip statements.
 pub fn compile_script(script: &Script) -> Result<Program, CompileError> {
-    let mut compiler = Compiler::default();
+    compile_script_with_super(script, false, false)
+}
+
+/// Compiles eval source with the direct caller's `super` availability.
+///
+/// Spec: ECMA-262 §19.2.1.1 steps 11.5–11.7. `allow_super_property` is true only
+/// when the direct caller's this-environment has a super binding, and
+/// `allow_super_call` is true only in a derived constructor. These permissions
+/// apply to the eval script itself and to arrows inside it; nested ordinary
+/// functions and methods receive their own bindings during compilation.
+///
+/// # Errors
+/// Returns [`CompileError`] for a statement or expression that cannot be lowered.
+pub fn compile_script_with_super(
+    script: &Script,
+    allow_super_property: bool,
+    allow_super_call: bool,
+) -> Result<Program, CompileError> {
+    let mut compiler = Compiler {
+        allows_super: allow_super_property,
+        allows_super_call: allow_super_call,
+        ..Compiler::default()
+    };
     compiler.push_func(FuncMeta {
         name: None,
         length: 0,
@@ -124,6 +146,7 @@ struct Compiler {
     loops: Vec<Loop>,
     completing: bool,
     allows_super: bool,
+    allows_super_call: bool,
     /// Function names already initialized for the active body.
     skip_fn: Vec<String>,
     /// Receiver of the member access that produced the current callee.
@@ -1405,8 +1428,10 @@ impl Compiler {
         self.env_depth = 0;
         self.loops.clear();
         self.completing = false;
-        self.allows_super = matches!(role, Role::Method | Role::Constructor { derived: true })
+        self.allows_super = matches!(role, Role::Method | Role::Constructor { .. })
             || (arrow && saved.allows_super);
+        self.allows_super_call = matches!(role, Role::Constructor { derived: true })
+            || (arrow && saved.allows_super_call);
         self.enter();
         self.bind_params(func)?;
         if !arrow {
@@ -1606,6 +1631,12 @@ impl Compiler {
         if matches!(base, Expr::Super) {
             return self.compile_super(&links);
         }
+        // Spec: ECMA-262 §13.3.6.1 (`FunctionCall` evaluation) and §19.2.1.
+        // A call whose callee reference is the identifier `eval` is the direct-eval
+        // syntactic form. Parentheses preserve the reference; a property access,
+        // sequence expression, or any other callee does not. The opcode records only
+        // directness candidacy: the VM must still prove the callee is `%eval%`.
+        let mut eval_reference = matches!(peel(base), Expr::Ident(name) if name == "eval");
         let mut current = self.compile_expr(base)?;
         let result = self.reg()?;
         self.emit(Op::Move {
@@ -1625,6 +1656,9 @@ impl Compiler {
                     }
                     let (mode, this_reg) = if let Some(receiver) = self.pending_receiver.take() {
                         (CALL_METHOD, receiver)
+                    } else if eval_reference {
+                        eval_reference = false;
+                        (CALL_EVAL, result)
                     } else {
                         (CALL, result)
                     };
@@ -1643,6 +1677,7 @@ impl Compiler {
                     });
                 }
                 Link::Prop { key, optional } => {
+                    eval_reference = false;
                     if optional {
                         let skip = self.jump_if(result, WHEN_NOT_NULLISH);
                         self.emit(Op::LoadUndef { dst: result });
@@ -1676,10 +1711,19 @@ impl Compiler {
     }
 
     fn compile_super(&mut self, links: &[Link<'_>]) -> Result<u32, CompileError> {
-        if !self.allows_super {
-            return Err(err(
-                "'super' is only valid inside a method or derived constructor",
-            ));
+        let super_call = matches!(
+            links,
+            [Link::Call {
+                optional: false,
+                ..
+            },]
+        );
+        if (super_call && !self.allows_super_call) || (!super_call && !self.allows_super) {
+            return Err(err(if super_call {
+                "'super()' is only valid inside a derived constructor"
+            } else {
+                "'super' is only valid inside a method or constructor"
+            }));
         }
         if let [
             Link::Call {
@@ -1866,6 +1910,7 @@ impl Compiler {
             loops: self.loops.clone(),
             completing: self.completing,
             allows_super: self.allows_super,
+            allows_super_call: self.allows_super_call,
             skip_len: self.skip_fn.len(),
             pending_receiver: self.pending_receiver,
         }
@@ -1877,6 +1922,7 @@ impl Compiler {
         self.loops = snap.loops;
         self.completing = snap.completing;
         self.allows_super = snap.allows_super;
+        self.allows_super_call = snap.allows_super_call;
         self.skip_fn.truncate(snap.skip_len);
         self.pending_receiver = snap.pending_receiver;
     }
@@ -2773,6 +2819,7 @@ struct Snap {
     loops: Vec<Loop>,
     completing: bool,
     allows_super: bool,
+    allows_super_call: bool,
     skip_len: usize,
     pending_receiver: Option<u32>,
 }

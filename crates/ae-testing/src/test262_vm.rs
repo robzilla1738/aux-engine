@@ -620,7 +620,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
         "SharedArrayBuffer" => Some("SharedArrayBuffer"),
         "Temporal" => Some("Temporal"),
         "WeakRef" => Some("WeakRef"),
-        "eval" => Some("eval"),
         _ => None,
     }
 }
@@ -1114,10 +1113,6 @@ mod tests {
                 "/*---\ndescription: reflect feature\nfeatures: [Reflect]\n---*/\n1;\n",
                 "feature 'Reflect' is unavailable",
             ),
-            (
-                "/*---\ndescription: eval\n---*/\neval('1');\n",
-                "capability 'eval'",
-            ),
         ] {
             let outcome = execute(&executor, source)?;
             let Err(error) = outcome else {
@@ -1131,6 +1126,22 @@ mod tests {
                 error.message
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn eval_references_execute_in_a_real_tier0_realm() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("eval-capability")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            "/*---
+description: eval executes
+---*/
+assert.sameValue(eval('1 + 2'), 3);
+",
+        )??;
+        assert_eq!(outcome, JsCompletion::Normal);
         Ok(())
     }
 

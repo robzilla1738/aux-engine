@@ -71,8 +71,9 @@
 //! `toReversed`, `toSorted`, and `with` are present. `toReversed`, `toSorted`,
 //! and `with` keep the same element type. `DataView` and the eleven typed-array kinds,
 //! including `BigInt64Array` and `BigUint64Array`, are present.
-//! Direct `eval` into the caller environment, and an x86-64 or executing JIT, are absent.
-//! The arm64 image from `ae-jit-masm` is not mapped or run.
+//! Direct and indirect `eval` are implemented within the Tier 0 environment model
+//! (ECMA-262 §19.2.1–19.2.1.1). An x86-64 or executing JIT is absent. The arm64
+//! image from `ae-jit-masm` is not mapped or run.
 
 mod bigint;
 mod buffer;
@@ -218,6 +219,168 @@ mod tests {
                 "expected {expected} from {source:?}, got {other:?}"
             ))),
         }
+    }
+
+    #[test]
+    fn eval_completion_directness_and_non_string_inputs() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §19.2.1, §19.2.1.1 steps 2 and 30. Non-strings are
+        // returned unchanged and an empty/non-value-producing completion is undefined.
+        assert_eq!(eval(&mut realm, "eval('1;2')")?, "2");
+        assert_eq!(
+            eval(&mut realm, "eval('var completionless = 1')")?,
+            "undefined"
+        );
+        assert_eq!(eval(&mut realm, "eval('')")?, "undefined");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var objectInput = {x: 1}; eval(objectInput) === objectInput"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(&mut realm, "eval(3) === 3 && eval(null) === null")?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var symInput = Symbol('s'); eval(symInput) === symInput"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "try { eval('throw new TypeError(\\'boom\\')') } catch (e) { e.name + ':' + e.message }"
+            )?,
+            "TypeError:boom"
+        );
+        // `(0, eval)` and another reference are indirect; the parenthesized exact
+        // identifier remains a direct-eval syntactic form (ECMA-262 §13.3.6.1).
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function indirectLocal() { var x = 1; (0,eval)('x = 9'); return x } indirectLocal()"
+            )?,
+            "1"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function directLocal() { var x = 1; (eval)('x = 9'); return x } directLocal()"
+            )?,
+            "9"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function shadowed(eval) { return eval('1') } shadowed(function() { return 7 })"
+            )?,
+            "7"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function intrinsicParam(eval) { var x = 1; eval('x = 4'); return x } intrinsicParam(eval)"
+            )?,
+            "4"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn eval_environments_strictness_closures_this_newtarget_and_super() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §19.2.1.1 steps 16–18 and its note. Non-strict direct
+        // eval instantiates vars/functions in the caller VariableEnvironment;
+        // lexical declarations always stay in the fresh eval LexicalEnvironment.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function directVars() { var x = 1; eval('x = 4; var inserted = 5; function hoisted(){ return x + inserted }; let hidden = 6'); return inserted + hoisted() + (typeof hidden === 'undefined' ? 1 : 0) } directVars()"
+            )?,
+            "15"
+        );
+        assert_eq!(eval(&mut realm, "typeof inserted")?, "undefined");
+        assert_eq!(eval(&mut realm, "typeof hoisted")?, "undefined");
+        assert_eq!(eval(&mut realm, "eval('let confined = 8; confined')")?, "8");
+        assert_eq!(eval(&mut realm, "typeof confined")?, "undefined");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var evalClosure; eval('let captured = 8; evalClosure = function(){ return captured }'); evalClosure()"
+            )?,
+            "8"
+        );
+        // Strict eval code (whether inherited or declared) confines vars to eval.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function strictCaller() { 'use strict'; var x = 1; eval('var strictHidden = 2; x = 3'); return x + (typeof strictHidden === 'undefined' ? 1 : 0) } strictCaller()"
+            )?,
+            "4"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function strictSource() { var x = 1; eval('\\'use strict\\'; var strictHidden2 = 2; x = 4'); return x + (typeof strictHidden2 === 'undefined' ? 1 : 0) } strictSource()"
+            )?,
+            "5"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function strictWith() { 'use strict'; try { eval('with ({}) {}'); return 'no error' } catch (e) { return e.name } } strictWith()"
+            )?,
+            "SyntaxError"
+        );
+        // Indirect eval uses the global environment even in a function.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function indirectGlobal() { var x = 1; (0,eval)('x = 9; var indirectInserted = 2'); return x } indirectGlobal()"
+            )?,
+            "1"
+        );
+        assert_eq!(eval(&mut realm, "indirectInserted")?, "2");
+        // `this` and `new.target` follow a direct caller; indirect/top-level eval
+        // rejects `new.target` as required by §19.2.1.1 step 11.5.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "function thisEval() { return eval('this === globalThis') } thisEval()"
+            )?,
+            "true"
+        );
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var targetSeen; function Target() { targetSeen = eval('new.target === Target') } new Target(); targetSeen"
+            )?,
+            "true"
+        );
+        assert_throws(&mut realm, "eval('new.target')", "SyntaxError")?;
+        assert_throws(&mut realm, "(0,eval)('new.target')", "SyntaxError")?;
+        // Super property/call permissions follow the direct caller. The super()
+        // case initializes the caller's derived-constructor this binding.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var superProto = {x: 42}; var superObj = {__proto__: superProto, m() { return eval('super.x') }}; superObj.m()"
+            )?,
+            "42"
+        );
+        assert_throws(&mut realm, "eval('super.x')", "SyntaxError")?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "class EvalBase { constructor() { this.base = 2 } } class EvalDerived extends EvalBase { constructor() { eval('super()'); this.own = this.base + 1 } } new EvalDerived().own"
+            )?,
+            "3"
+        );
+        Ok(())
     }
 
     #[test]

@@ -9,9 +9,9 @@ use ae_gc::{EphemeronMapId, Gc};
 use ae_js_bytecode::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
-    BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, CALL_METHOD, CALL_NEW,
-    DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT,
-    UN_PLUS, UN_TYPEOF, UN_VOID,
+    BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, CALL_EVAL, CALL_METHOD,
+    CALL_NEW, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS,
+    UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, compile_script_with_super,
 };
 use ae_regex::RegExp;
 
@@ -34,8 +34,9 @@ use super::super::exec_run::{
 };
 use super::super::{
     ABSENT, CallMode, Fail, Frame, Hint, Interp, NO_DST, OwnProperty, PKey, Pending, Phase,
-    ReMatch, TryRec, Val, host,
+    ReMatch, TryRec, Val, VariableEnv, host, link,
 };
+use ae_js_syntax::parse_script_with_strict;
 
 /// `ToNumeric` result (ECMA-262 §7.1.3).
 enum Numeric {
@@ -1082,10 +1083,13 @@ impl<'gc> Interp<'gc> {
         };
         let env = self.alloc_env(parent, derived, with_obj, target)?;
         self.envs.push(env);
-        self.frames
-            .last_mut()
-            .ok_or_else(|| host("no frame"))?
-            .first_env_done = true;
+        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        if !frame.first_env_done && !with_obj && !frame.eval_frame {
+            // The first declarative environment of a bytecode function is its
+            // VariableEnvironment (ECMA-262 §9.2.3, FunctionDeclarationInstantiation).
+            frame.var_env = VariableEnv::Declarative(env);
+        }
+        frame.first_env_done = true;
         Ok(())
     }
 
@@ -1129,17 +1133,56 @@ impl<'gc> Interp<'gc> {
             return self.add_binding(env, name, bind_kind, kind != DECL_CONST, false);
         }
         if kind == DECL_VAR || kind == DECL_GLOBAL {
-            if let Some(env) = self.var_env()? {
-                if self.find_binding(env, name)?.is_none() {
-                    self.add_binding(env, name, BIND_VAR, true, true)?;
+            let eval_target = self
+                .frames
+                .last()
+                .filter(|frame| frame.eval_frame)
+                .map(|frame| frame.var_env);
+            let target = if let Some(target) = eval_target {
+                Some(target)
+            } else if kind == DECL_VAR {
+                self.var_env()?.map(VariableEnv::Declarative)
+            } else {
+                None
+            };
+            match target {
+                Some(VariableEnv::Declarative(env)) => {
+                    if let Some(index) = self.find_binding(env, name)? {
+                        let existing_kind = self
+                            .scope
+                            .get(env)
+                            .map_err(fail_gc)?
+                            .bindings
+                            .get(index)
+                            .map(|binding| binding.kind)
+                            .unwrap_or(BIND_VAR);
+                        if existing_kind != BIND_VAR {
+                            return Err(self.syntax_error(&format!(
+                                "Identifier '{name}' has already been declared"
+                            )));
+                        }
+                    } else {
+                        self.add_binding(env, name, BIND_VAR, true, true)?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                Some(VariableEnv::Global) | None => {}
             }
+        }
+        // Script-level `var` and function declarations instantiate on the global
+        // object (ECMA-262 §16.1.7, GlobalDeclarationInstantiation). A root lexical
+        // declaration of the same name is an early instantiation error.
+        if self.find_binding(self.lexical, name)?.is_some() {
+            return Err(
+                self.syntax_error(&format!("Identifier '{name}' has already been declared"))
+            );
         }
         let global = self.global;
         let key = PKey::Str(name.to_owned());
         if self.prop_at(global, &key)?.is_none() {
-            self.def_val(global, &key, Val::undef(), true, true, true)?;
+            // CreateGlobalVarBinding uses a non-configurable property for declared
+            // globals; sloppy undelcared assignments remain configurable through Set.
+            self.def_val(global, &key, Val::undef(), true, true, false)?;
         }
         Ok(())
     }
@@ -1274,9 +1317,18 @@ impl<'gc> Interp<'gc> {
             Val::undef()
         };
         let args = self.take_args()?;
+        let direct_eval = mode == CALL_EVAL;
         let construct = mode == CALL_NEW;
         let new_target = if construct { callee_val } else { Val::undef() };
-        let _invoked = self.launch(callee_val, this, args, new_target, construct, dst)?;
+        let _invoked = self.launch(
+            callee_val,
+            this,
+            args,
+            new_target,
+            construct,
+            dst,
+            direct_eval,
+        )?;
         Ok(())
     }
 
@@ -1292,11 +1344,28 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn super_call(&mut self, dst: u32) -> Result<(), Fail<'gc>> {
         let (callee, new_target, uninit, func, env) = {
-            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            let caller_index = self
+                .frames
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| host("no frame"))?;
+            let owner_index = self
+                .frames
+                .get(caller_index)
+                .and_then(|frame| frame.this_owner)
+                .unwrap_or(caller_index);
+            let frame = self
+                .frames
+                .get(caller_index)
+                .ok_or_else(|| host("no frame"))?;
+            let owner = self
+                .frames
+                .get(owner_index)
+                .ok_or_else(|| host("missing this owner frame"))?;
             (
                 frame.callee,
-                frame.new_target,
-                frame.this_uninit,
+                owner.new_target,
+                owner.this_uninit,
                 frame.func,
                 frame.captured_env,
             )
@@ -1343,7 +1412,20 @@ impl<'gc> Interp<'gc> {
         let env = self.envs.last().copied();
         let proto = self.function_proto;
         let (this_bits, this_cell, this_uninit, target) = if meta.arrow {
-            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            let caller_index = self
+                .frames
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| host("no frame"))?;
+            let owner_index = self
+                .frames
+                .get(caller_index)
+                .and_then(|frame| frame.this_owner)
+                .unwrap_or(caller_index);
+            let frame = self
+                .frames
+                .get(owner_index)
+                .ok_or_else(|| host("missing this owner frame"))?;
             if frame.this_uninit {
                 (value::uninit(), None, true, frame.new_target)
             } else {
@@ -3498,6 +3580,161 @@ impl<'gc> Interp<'gc> {
         Ok(ids)
     }
 
+    /// `PerformEval` (ECMA-262 §19.2.1.1).
+    ///
+    /// Implemented semantics: non-string input is returned unchanged; indirect eval
+    /// runs in this realm's global environment; direct eval uses a fresh declarative
+    /// environment whose outer environment is the caller's lexical environment;
+    /// non-strict direct eval instantiates `var`/function bindings in the caller's
+    /// variable environment; strict eval confines those bindings to the eval
+    /// environment; and the script completion value (or abrupt completion) is the
+    /// result. `%eval%` identity and syntactic directness are established by the
+    /// caller before `direct` is set here.
+    pub(crate) fn perform_eval(
+        &mut self,
+        input: Val<'gc>,
+        direct: bool,
+        strict_caller: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: ECMA-262 §19.2.1.1 step 2. Objects, including String wrapper
+        // objects, are not source text and are returned unchanged.
+        let Some(source) = self.primitive_string(input)? else {
+            return Ok(input);
+        };
+        let caller_index = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| host("eval without a calling frame"))?;
+        let (
+            caller_var_env,
+            caller_this_owner,
+            caller_in_function,
+            caller_super_property,
+            caller_super_call,
+        ) = {
+            let frame = self
+                .frames
+                .get(caller_index)
+                .ok_or_else(|| host("eval without a calling frame"))?;
+            (
+                frame.var_env,
+                frame.this_owner.unwrap_or(caller_index),
+                frame.in_function,
+                frame.super_property,
+                frame.super_call,
+            )
+        };
+        let inherited_strict = direct && strict_caller;
+        let script = parse_script_with_strict(&source, inherited_strict)
+            .map_err(|err| self.syntax_error(&err.to_string()))?;
+        let strict_eval = script.strict;
+        let in_function = direct && caller_in_function;
+        // Spec: ECMA-262 §19.2.1.1 step 11.5. `new.target` is valid in eval
+        // code only when the direct caller is inside a function. The scan does
+        // not enter ordinary nested functions, which have their own binding.
+        if !in_function && ast_contains_new_target(&script.body) {
+            return Err(self.syntax_error("new.target is not valid in this eval code"));
+        }
+        let allow_super_property = direct && caller_super_property;
+        let allow_super_call = direct && caller_super_call;
+        let compiled = compile_script_with_super(&script, allow_super_property, allow_super_call)
+            .map_err(|err| self.syntax_error(&err.to_string()))?;
+        let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
+
+        // Spec: ECMA-262 §19.2.1.1 steps 16–18. Both direct and indirect eval
+        // receive a fresh lexical environment. Only non-strict direct eval uses
+        // the caller's VariableEnvironment for `var` bindings; strict eval uses
+        // the fresh lexical environment as its VariableEnvironment.
+        let parent = if direct {
+            self.envs.last().copied().or(Some(self.lexical))
+        } else {
+            Some(self.lexical)
+        };
+        let lex_env = self.alloc_env(parent, false, false, None)?;
+        let mut var_env = if direct {
+            caller_var_env
+        } else {
+            VariableEnv::Global
+        };
+        if strict_eval {
+            var_env = VariableEnv::Declarative(lex_env);
+        }
+
+        let (
+            this,
+            this_uninit,
+            new_target,
+            callee,
+            captured_env,
+            this_owner,
+            super_property,
+            super_call,
+        ) = if direct {
+            let owner = self
+                .frames
+                .get(caller_this_owner)
+                .ok_or_else(|| host("missing eval this owner"))?;
+            let caller = self
+                .frames
+                .get(caller_index)
+                .ok_or_else(|| host("eval without a calling frame"))?;
+            (
+                Val {
+                    bits: owner.this_bits,
+                    cell: owner.this_cell,
+                },
+                owner.this_uninit,
+                owner.new_target,
+                caller.callee,
+                caller.captured_env,
+                Some(caller_this_owner),
+                caller_super_property,
+                caller_super_call,
+            )
+        } else {
+            (
+                self.global_val(),
+                false,
+                Val::undef(),
+                Val::undef(),
+                None,
+                None,
+                false,
+                false,
+            )
+        };
+        let depth = self.frames.len();
+        self.push_frame(
+            main,
+            this,
+            this_uninit,
+            new_target,
+            Vec::new(),
+            captured_env,
+            false,
+            NO_DST,
+            callee,
+        )?;
+        self.envs.push(lex_env);
+        {
+            let frame = self
+                .frames
+                .last_mut()
+                .ok_or_else(|| host("no eval frame"))?;
+            frame.first_env_done = true;
+            frame.var_env = var_env;
+            frame.eval_frame = true;
+            frame.this_owner = this_owner;
+            frame.in_function = in_function;
+            frame.super_property = super_property;
+            frame.super_call = super_call;
+            frame.strict = strict_eval;
+        }
+        self.run_until(depth)?;
+        Ok(self.returned.take().unwrap_or_else(Val::undef))
+    }
+
     fn alloc_env(
         &mut self,
         parent: Option<Gc<'gc, JsCell>>,
@@ -3701,6 +3938,7 @@ impl<'gc> Interp<'gc> {
         new_target: Val<'gc>,
         construct: bool,
         dst: u32,
+        direct_eval: bool,
     ) -> Result<Invoke<'gc>, Fail<'gc>> {
         if !self.is_callable(callee)? {
             return Err(self.type_error("Value is not a function"));
@@ -3713,8 +3951,16 @@ impl<'gc> Interp<'gc> {
                 self.coerce_this(this, true)?
             };
             let nt = if construct { new_target } else { Val::undef() };
-            let result =
-                native::call(self, snap.native_id, callee, receiver, &args, nt, construct)?;
+            let result = native::call(
+                self,
+                snap.native_id,
+                callee,
+                receiver,
+                &args,
+                nt,
+                construct,
+                direct_eval,
+            )?;
             self.store_result(dst, result)?;
             return Ok(Invoke::Done(result));
         }
@@ -3804,7 +4050,7 @@ impl<'gc> Interp<'gc> {
         construct: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let depth = self.frames.len();
-        match self.launch(callee, this, args, new_target, construct, NO_DST)? {
+        match self.launch(callee, this, args, new_target, construct, NO_DST, false)? {
             Invoke::Done(value) => Ok(value),
             Invoke::Pushed => {
                 self.run_until(depth)?;
@@ -3871,6 +4117,17 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         let meta = self.meta(func)?;
         let env_base = self.envs.len();
+        let super_property = callee
+            .cell
+            .map(|cell| {
+                self.scope
+                    .read_field(cell, |object| &object.home)
+                    .map(|home| home.is_some())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        let super_call = meta.derived;
+        let in_function = !meta.script;
         self.frames.push(Frame {
             func,
             pc: 0,
@@ -3892,6 +4149,12 @@ impl<'gc> Interp<'gc> {
             derived: meta.derived,
             constructing,
             args,
+            var_env: VariableEnv::Global,
+            eval_frame: false,
+            this_owner: None,
+            in_function,
+            super_property,
+            super_call,
         });
         Ok(())
     }
@@ -3954,7 +4217,20 @@ impl<'gc> Interp<'gc> {
     }
 
     fn set_frame_this(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        let caller_index = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| host("no frame"))?;
+        let owner_index = self
+            .frames
+            .get(caller_index)
+            .and_then(|frame| frame.this_owner)
+            .unwrap_or(caller_index);
+        let frame = self
+            .frames
+            .get_mut(owner_index)
+            .ok_or_else(|| host("missing this owner frame"))?;
         frame.this_bits = value.bits;
         frame.this_cell = value.cell;
         frame.this_uninit = false;
@@ -4526,4 +4802,205 @@ fn join_json(
     out.push_str(&end);
     out.push(close);
     out
+}
+
+// Static `new.target` scan for ECMA-262 §19.2.1.1 step 11.5. Ordinary
+// functions are a boundary because they receive their own `new.target`;
+// arrows are transparent because they inherit it.
+fn ast_contains_new_target(stmts: &[ae_js_syntax::Stmt]) -> bool {
+    stmts.iter().any(ast_new_target_stmt)
+}
+
+fn ast_new_target_stmts(stmts: &[ae_js_syntax::Stmt]) -> bool {
+    stmts.iter().any(ast_new_target_stmt)
+}
+
+fn ast_new_target_stmt(stmt: &ae_js_syntax::Stmt) -> bool {
+    use ae_js_syntax::{ForInit, ForLeft, Stmt};
+    match stmt {
+        Stmt::Empty
+        | Stmt::Debugger
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Function { .. } => false,
+        Stmt::Block(body) => ast_new_target_stmts(body),
+        Stmt::Expr(expr) | Stmt::Throw(expr) | Stmt::Return(Some(expr)) => {
+            ast_new_target_expr(expr)
+        }
+        Stmt::Return(None) => false,
+        Stmt::Var { decls, .. } => decls.iter().any(|decl| {
+            decl.init
+                .as_ref()
+                .is_some_and(|init| ast_new_target_expr(init))
+                || ast_new_target_binding(&decl.binding)
+        }),
+        Stmt::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            ast_new_target_expr(test)
+                || ast_new_target_stmt(consequent)
+                || alternate.as_deref().is_some_and(ast_new_target_stmt)
+        }
+        Stmt::While { test, body } | Stmt::Do { body, test } => {
+            ast_new_target_expr(test) || ast_new_target_stmt(body)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_ref().is_some_and(|init| match init {
+                ForInit::Expr(expr) => ast_new_target_expr(expr),
+                ForInit::Decl { decls, .. } => decls.iter().any(|decl| {
+                    decl.init
+                        .as_ref()
+                        .is_some_and(|init| ast_new_target_expr(init))
+                        || ast_new_target_binding(&decl.binding)
+                }),
+            }) || test.as_ref().is_some_and(|expr| ast_new_target_expr(expr))
+                || update
+                    .as_ref()
+                    .is_some_and(|expr| ast_new_target_expr(expr))
+                || ast_new_target_stmt(body)
+        }
+        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+            (match left {
+                ForLeft::Expr(expr) => ast_new_target_expr(expr),
+                ForLeft::Decl { binding, .. } => ast_new_target_binding(binding),
+            }) || ast_new_target_expr(right)
+                || ast_new_target_stmt(body)
+        }
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            ast_new_target_stmts(block)
+                || handler.as_ref().is_some_and(|catch| {
+                    catch.param.as_ref().is_some_and(ast_new_target_binding)
+                        || ast_new_target_stmts(&catch.body)
+                })
+                || finalizer.as_deref().is_some_and(ast_new_target_stmts)
+        }
+        Stmt::Class(class) => ast_new_target_class(class),
+        Stmt::Switch {
+            discriminant,
+            cases,
+        } => {
+            ast_new_target_expr(discriminant)
+                || cases.iter().any(|case| {
+                    case.test
+                        .as_ref()
+                        .is_some_and(|test| ast_new_target_expr(test))
+                        || ast_new_target_stmts(&case.body)
+                })
+        }
+        Stmt::Label { body, .. } => ast_new_target_stmt(body),
+        Stmt::With { object, body } => ast_new_target_expr(object) || ast_new_target_stmt(body),
+    }
+}
+
+fn ast_new_target_binding(binding: &ae_js_syntax::Binding) -> bool {
+    use ae_js_syntax::Binding;
+    match binding {
+        Binding::Ident(_) => false,
+        Binding::Array { elements, rest } => {
+            elements.iter().flatten().any(|element| {
+                element.default.as_ref().is_some_and(|expr| ast_new_target_expr(expr))
+                    || ast_new_target_binding(&element.binding)
+            }) || rest.as_deref().is_some_and(ast_new_target_binding)
+        }
+        Binding::Object { props, rest } => {
+            props.iter().any(|prop| {
+                prop.default.as_ref().is_some_and(|expr| ast_new_target_expr(expr))
+                    || ast_new_target_binding(&prop.binding)
+                    || matches!(&prop.key, ae_js_syntax::PropKey::Computed(expr) if ast_new_target_expr(expr))
+            }) || rest.as_deref().is_some_and(ast_new_target_binding)
+        }
+    }
+}
+
+fn ast_new_target_class(class: &ae_js_syntax::Class) -> bool {
+    class
+        .super_class
+        .as_deref()
+        .is_some_and(ast_new_target_expr)
+        || class.elements.iter().any(|element| match element {
+            ae_js_syntax::ClassElement::Method { key, .. } => {
+                matches!(key, ae_js_syntax::PropKey::Computed(expr) if ast_new_target_expr(expr))
+            }
+            ae_js_syntax::ClassElement::Field { key, init, .. } => {
+                matches!(key, ae_js_syntax::PropKey::Computed(expr) if ast_new_target_expr(expr))
+                    || init.as_ref().is_some_and(|expr| ast_new_target_expr(expr))
+            }
+        })
+}
+
+fn ast_new_target_expr(expr: &ae_js_syntax::Expr) -> bool {
+    use ae_js_syntax::{Arg, Expr, ObjProp, PropKey, TemplatePart};
+    match expr {
+        Expr::NewTarget => true,
+        Expr::Ident(_)
+        | Expr::This
+        | Expr::Super
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::BigInt(_)
+        | Expr::String { .. }
+        | Expr::Regex { .. }
+        | Expr::Function(_) => false,
+        Expr::Array(items) => items.iter().flatten().any(ast_new_target_expr),
+        Expr::Object(props) => props.iter().any(|prop| match prop {
+            ObjProp::Value { key, value, .. } => {
+                matches!(key, PropKey::Computed(expr) if ast_new_target_expr(expr))
+                    || ast_new_target_expr(value)
+            }
+            ObjProp::Method { key, .. } => {
+                matches!(key, PropKey::Computed(expr) if ast_new_target_expr(expr))
+            }
+            ObjProp::Spread(expr) => ast_new_target_expr(expr),
+        }),
+        Expr::Paren(inner) | Expr::Spread(inner) => ast_new_target_expr(inner),
+        Expr::Arrow(func) => {
+            ast_new_target_stmts(&func.body)
+                || func.expression.as_deref().is_some_and(ast_new_target_expr)
+        }
+        Expr::Class(class) => ast_new_target_class(class),
+        Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
+            ast_new_target_expr(argument)
+        }
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            ast_new_target_expr(left) || ast_new_target_expr(right)
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            ast_new_target_expr(test)
+                || ast_new_target_expr(consequent)
+                || ast_new_target_expr(alternate)
+        }
+        Expr::Call {
+            callee, arguments, ..
+        }
+        | Expr::New { callee, arguments } => {
+            ast_new_target_expr(callee)
+                || arguments.iter().any(|arg| match arg {
+                    Arg::Expr(expr) | Arg::Spread(expr) => ast_new_target_expr(expr),
+                })
+        }
+        Expr::Member {
+            object, property, ..
+        } => ast_new_target_expr(object) || ast_new_target_expr(property),
+        Expr::Sequence(items) => items.iter().any(ast_new_target_expr),
+        Expr::Template(parts) => parts.iter().any(|part| match part {
+            TemplatePart::Text(_) => false,
+            TemplatePart::Expr(expr) => ast_new_target_expr(expr),
+        }),
+    }
 }

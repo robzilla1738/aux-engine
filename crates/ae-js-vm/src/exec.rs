@@ -221,8 +221,17 @@ impl Realm {
             };
             vm.web_storage_host = web_storage_host.take();
             let result = vm.run(main);
+            let program = std::mem::replace(
+                &mut vm.program,
+                Program {
+                    constants: Vec::new(),
+                    functions: Vec::new(),
+                    main: 0,
+                },
+            );
             Ok((
                 result,
+                program,
                 vm.symbols,
                 vm.symbol_registry,
                 vm.bigints,
@@ -232,7 +241,17 @@ impl Realm {
             ))
         });
         match packed {
-            Ok((result, symbols, symbol_registry, bigints, regexp_statics, prng, host)) => {
+            Ok((
+                result,
+                program,
+                symbols,
+                symbol_registry,
+                bigints,
+                regexp_statics,
+                prng,
+                host,
+            )) => {
+                self.program = program;
                 self.symbols = symbols;
                 self.symbol_registry = symbol_registry;
                 self.bigints = bigints;
@@ -590,7 +609,7 @@ fn rehydrate_buffers(
     })
 }
 
-fn link(into: &mut Program, extra: Program) -> Result<u32, VmError> {
+pub(crate) fn link(into: &mut Program, extra: Program) -> Result<u32, VmError> {
     let const_base = u32_len(into.constants.len())?;
     let func_base = u32_len(into.functions.len())?;
     into.constants.extend(extra.constants);
@@ -837,6 +856,14 @@ struct TryView {
     phase: Phase,
 }
 
+#[derive(Clone, Copy)]
+enum VariableEnv<'gc> {
+    /// The global environment's object record plus the root declarative record.
+    Global,
+    /// A declarative/function environment that owns `var` bindings for this frame.
+    Declarative(Gc<'gc, JsCell>),
+}
+
 struct Frame<'gc> {
     func: u32,
     pc: usize,
@@ -858,6 +885,22 @@ struct Frame<'gc> {
     derived: bool,
     constructing: bool,
     args: Vec<Val<'gc>>,
+    /// Variable environment used by direct/indirect eval declaration instantiation
+    /// (ECMA-262 §19.2.1.1). Ordinary functions update this when their first
+    /// function environment is entered.
+    var_env: VariableEnv<'gc>,
+    /// True only for an eval script execution frame.
+    eval_frame: bool,
+    /// Frame that owns the function `this` binding for direct eval. Eval has no
+    /// function environment of its own; `this` and derived-constructor initialization
+    /// delegate to the calling frame (ECMA-262 §9.1.1.3, §19.2.1.1).
+    this_owner: Option<usize>,
+    /// Whether the current source is inside a function for `new.target` eval rules.
+    in_function: bool,
+    /// Whether the current function environment has a super-property binding.
+    super_property: bool,
+    /// Whether the current function environment is a derived constructor.
+    super_call: bool,
 }
 
 struct Meta {
@@ -868,6 +911,7 @@ struct Meta {
     arrow: bool,
     derived: bool,
     construct: bool,
+    script: bool,
     field_inits: Vec<u32>,
 }
 

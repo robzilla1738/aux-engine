@@ -520,15 +520,9 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         | "String.prototype.trimStart" => {
             Some("the requested String capability is absent from ae-js-vm")
         }
-        "Symbol.asyncIterator"
-        | "Symbol.hasInstance"
-        | "Symbol.isConcatSpreadable"
-        | "Symbol.match"
-        | "Symbol.matchAll"
-        | "Symbol.prototype.description"
-        | "Symbol.replace"
-        | "Symbol.search"
-        | "Symbol.split" => Some("the requested well-known Symbol is absent from ae-js-vm"),
+        "Symbol.prototype.description" => {
+            Some("the requested well-known Symbol capability is absent from ae-js-vm")
+        }
         "Temporal" | "canonical-tz" => Some("Temporal/time-zone support is absent from ae-js-vm"),
         "uint8array-base64" => Some("Uint8Array base64/hex methods are absent from ae-js-vm"),
         _ => None,

@@ -58,9 +58,14 @@
 //! jobs use the realm's FIFO microtask checkpoint after the outermost script.
 //! Absent from this tier: modules, `async`, generators, `Proxy`, `Intl`,
 //! `Temporal`, `Date`, `SharedArrayBuffer`, `Atomics`, and `@@species`.
-//! Promise combinators (`all`, `race`, `allSettled`, `any`, `try`,
-//! `withResolvers`), `Promise.prototype.finally`, and host rejection tracking are
-//! also absent. Because `@@species` is undefined, promise chaining uses `%Promise%`.
+//! Host rejection tracking is also absent. The full promise combinator surface
+//! (`Promise.all`, `allSettled`, `any`, `race`, `try`, `withResolvers`,
+//! `Promise.prototype.finally`, and `AggregateError`) is installed following
+//! ECMA-262 §27.2.4–5 and §20.5.7. Because no `%Symbol.species%` key exists in
+//! this tier, the `SpeciesConstructor` species read always yields `undefined` and
+//! every derived promise uses the intrinsic `%Promise%` constructor, exactly as
+//! the spec computes for an undefined species value; the `"constructor"` lookup,
+//! undefined fallback, and non-object `TypeError` of ECMA-262 §7.3.22 still run.
 //! Typed-array `map`, `filter`, `slice`, and `subarray` use
 //! the receiver's constructor because `@@species` is undefined. `from`, `of`,
 //! `reduce`, `reduceRight`, `sort`, `find`, `findIndex`, `some`, `every`,
@@ -1582,6 +1587,388 @@ mod tests {
         realm.collect_minor()?;
         eval(&mut realm, "keptResolve(42);")?;
         assert_eq!(eval(&mut realm, "capturedValue")?, "42");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_all_statics_and_receiver() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.4.1, §27.2.4.2, §27.2.4.3, §27.2.4.5, §27.2.4.8, §27.2.4.9.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "typeof Promise.all === 'function' && typeof Promise.allSettled === 'function' && typeof Promise.any === 'function' && typeof Promise.race === 'function' && typeof Promise.try === 'function' && typeof Promise.withResolvers === 'function' && typeof Promise.prototype.finally === 'function' && Promise.all.length === 1 && Promise.withResolvers.length === 0 && Promise.prototype.finally.length === 1",
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn promise_all_fulfillment_rejection_and_iteration() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.4.1 and §27.2.4.1.2.
+        eval(
+            &mut realm,
+            "var allOut = ''; Promise.all([Promise.resolve(1), 2, Promise.resolve(3)]).then(function(values) { allOut = values.join(',') + '|' + values.length; });",
+        )?;
+        assert_eq!(eval(&mut realm, "allOut")?, "1,2,3|3");
+
+        eval(
+            &mut realm,
+            "var emptyAll = ''; Promise.all([]).then(function(values) { emptyAll = Array.isArray(values) && values.length === 0 ? 'empty' : 'bad'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "emptyAll")?, "empty");
+
+        eval(
+            &mut realm,
+            "var allReject = ''; Promise.all([Promise.resolve(1), Promise.reject('boom'), Promise.reject('late')]).then(function() { allReject = 'fulfilled'; }, function(reason) { allReject = 'rejected:' + reason; });",
+        )?;
+        assert_eq!(eval(&mut realm, "allReject")?, "rejected:boom");
+
+        // Index order is preserved even when a later element settles first.
+        eval(
+            &mut realm,
+            "var resolvers = []; var orderOut = ''; var pending = [new Promise(function(res) { resolvers.push(res); }), new Promise(function(res) { resolvers.push(res); })]; Promise.all(pending).then(function(values) { orderOut = values.join(','); }); resolvers[1]('second'); resolvers[0]('first');",
+        )?;
+        assert_eq!(eval(&mut realm, "orderOut")?, "first,second");
+
+        // Sparse input arrays still contribute holes as undefined elements.
+        eval(
+            &mut realm,
+            "var sparseOut = ''; Promise.all([, 7]).then(function(values) { sparseOut = String(values.length) + ':' + String(values[0] === undefined) + ':' + String(values[1]); });",
+        )?;
+        assert_eq!(eval(&mut realm, "sparseOut")?, "2:true:7");
+
+        // Custom iterables are consumed through their own iterator protocol.
+        eval(
+            &mut realm,
+            "var custom = { }; custom[Symbol.iterator] = function() { var index = 0; return { next: function() { index += 1; return index <= 2 ? { value: index * 10, done: false } : { value: undefined, done: true }; } }; }; var customOut = ''; Promise.all(custom).then(function(values) { customOut = values.join(','); });",
+        )?;
+        assert_eq!(eval(&mut realm, "customOut")?, "10,20");
+
+        // A non-iterable argument rejects the result promise instead of throwing.
+        eval(
+            &mut realm,
+            "var nonIter = ''; var captured = Promise.all(5); captured.then(function() { nonIter = 'fulfilled'; }, function(error) { nonIter = error instanceof TypeError ? 'typeerror' : 'other'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "nonIter")?, "typeerror");
+        assert_eq!(eval(&mut realm, "captured instanceof Promise")?, "true");
+
+        // Iterator closing: a next() method throwing mid-iteration rejects with the
+        // original error and still calls return (ECMA-262 §7.4.11).
+        eval(
+            &mut realm,
+            "var closed = 'no'; var evilIter = { }; evilIter[Symbol.iterator] = function() { var index = 0; return { next: function() { index += 1; if (index === 1) { return { value: 1, done: false }; } throw new TypeError('nextfail'); }, 'return': function() { closed = 'yes'; return {}; } }; }; var evilOut = ''; Promise.all(evilIter).then(function() { evilOut = 'fulfilled'; }, function(error) { evilOut = error instanceof TypeError && error.message === 'nextfail' ? 'typeerror' : 'other'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "evilOut")?, "typeerror");
+        assert_eq!(eval(&mut realm, "closed")?, "yes");
+
+        // A thenable whose then property is not callable is a plain value.
+        eval(
+            &mut realm,
+            "var plainThenable = ''; Promise.all([{ then: 5 }]).then(function(values) { plainThenable = typeof values[0] === 'object' && values[0].then === 5 ? 'plain' : 'bad'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "plainThenable")?, "plain");
+
+        // A throwing done getter sets [[Done]], so the iterator is NOT closed.
+        eval(
+            &mut realm,
+            "var closedTwo = 'no'; var doneIter = { }; doneIter[Symbol.iterator] = function() { return { next: function() { return { get done() { throw new TypeError('done'); }, value: 1 }; }, 'return': function() { closedTwo = 'yes'; return {}; } }; }; var doneOut = ''; Promise.all(doneIter).then(function() { doneOut = 'fulfilled'; }, function(error) { doneOut = error.message; });",
+        )?;
+        assert_eq!(eval(&mut realm, "doneOut")?, "done");
+        assert_eq!(eval(&mut realm, "closedTwo")?, "no");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_all_settled_shape_and_never_rejects() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.4.2 and §27.2.4.2.1.
+        eval(
+            &mut realm,
+            "var settledOut = ''; Promise.allSettled([Promise.resolve(1), Promise.reject('no'), 3]).then(function(values) { settledOut = values.map(function(entry) { var extra = entry.status === 'fulfilled' ? entry.value : entry.reason; return entry.status + ':' + extra; }).join('|'); });",
+        )?;
+        assert_eq!(
+            eval(&mut realm, "settledOut")?,
+            "fulfilled:1|rejected:no|fulfilled:3"
+        );
+        eval(
+            &mut realm,
+            "var settledEmpty = ''; Promise.allSettled([]).then(function(values) { settledEmpty = values.length === 0 ? 'empty' : 'bad'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "settledEmpty")?, "empty");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_any_aggregate_error_and_first_fulfillment() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.4.3, §27.2.4.3.1, and §20.5.7.
+        eval(
+            &mut realm,
+            "var anyOut = ''; Promise.any([Promise.reject('x'), Promise.resolve('win'), Promise.resolve('late')]).then(function(value) { anyOut = 'ok:' + value; }, function() { anyOut = 'rejected'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "anyOut")?, "ok:win");
+
+        eval(
+            &mut realm,
+            "var anyErr = ''; Promise.any([Promise.reject('a'), Promise.reject('b')]).then(function() { anyErr = 'fulfilled'; }, function(error) { anyErr = (error instanceof AggregateError) + '|' + error.name + '|' + error.errors.join(',') + '|' + error.message; });",
+        )?;
+        assert_eq!(eval(&mut realm, "anyErr")?, "true|AggregateError|a,b|");
+
+        eval(
+            &mut realm,
+            "var anyEmpty = ''; Promise.any([]).then(function() { anyEmpty = 'fulfilled'; }, function(error) { anyEmpty = (error instanceof AggregateError) && error.errors.length === 0 ? 'empty' : 'bad'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "anyEmpty")?, "empty");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_race_first_settlement_and_pending() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.4.5 and §27.2.4.5.1.
+        eval(
+            &mut realm,
+            "var raceOut = ''; Promise.race([Promise.resolve('fast'), new Promise(function() {})]).then(function(value) { raceOut = 'ok:' + value; });",
+        )?;
+        assert_eq!(eval(&mut realm, "raceOut")?, "ok:fast");
+
+        eval(
+            &mut realm,
+            "var raceReject = ''; Promise.race([new Promise(function() {}), Promise.reject('first')]).then(function() { raceReject = 'fulfilled'; }, function(reason) { raceReject = 'no:' + reason; });",
+        )?;
+        assert_eq!(eval(&mut realm, "raceReject")?, "no:first");
+
+        eval(
+            &mut realm,
+            "var racePend = 'pending'; Promise.race([]).then(function() { racePend = 'fulfilled'; }, function() { racePend = 'rejected'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "racePend")?, "pending");
+
+        // Values pass through promiseResolve: non-promise values participate.
+        eval(
+            &mut realm,
+            "var racePlain = ''; Promise.race([9]).then(function(value) { racePlain = String(value); });",
+        )?;
+        assert_eq!(eval(&mut realm, "racePlain")?, "9");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_try_with_resolvers_surface() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.4.8. A throwing callback rejects; arguments pass through.
+        eval(
+            &mut realm,
+            "var tryOut = ''; Promise.try(function(a, b) { return a + b; }, 2, 3).then(function(value) { tryOut = String(value); });",
+        )?;
+        assert_eq!(eval(&mut realm, "tryOut")?, "5");
+
+        eval(
+            &mut realm,
+            "var tryThrow = ''; Promise.try(function() { throw 'sync'; }).then(function() { tryThrow = 'fulfilled'; }, function(reason) { tryThrow = 'caught:' + reason; });",
+        )?;
+        assert_eq!(eval(&mut realm, "tryThrow")?, "caught:sync");
+
+        // A non-callable callback is a rejection, not a synchronous throw.
+        eval(
+            &mut realm,
+            "var tryNonCallable = ''; var tryResult = Promise.try(5); tryResult.then(function() { tryNonCallable = 'fulfilled'; }, function(error) { tryNonCallable = error instanceof TypeError ? 'typeerror' : 'other'; });",
+        )?;
+        assert_eq!(eval(&mut realm, "tryNonCallable")?, "typeerror");
+
+        // Returned thenables are adopted through PromiseResolve.
+        eval(
+            &mut realm,
+            "var tryThenable = ''; Promise.try(function() { return Promise.resolve('deep'); }).then(function(value) { tryThenable = value; });",
+        )?;
+        assert_eq!(eval(&mut realm, "tryThenable")?, "deep");
+
+        // Spec: ECMA-262 §27.2.4.9.
+        eval(
+            &mut realm,
+            "var wr = Promise.withResolvers(); var wrOut = ''; wr.promise.then(function(value) { wrOut = 'res:' + value; }); wr.resolve('go');",
+        )?;
+        assert_eq!(eval(&mut realm, "wrOut")?, "res:go");
+        assert_eq!(
+            eval(
+                &mut realm,
+                "wr.promise instanceof Promise && typeof wr.resolve === 'function' && typeof wr.reject === 'function'",
+            )?,
+            "true"
+        );
+        eval(
+            &mut realm,
+            "var wr2 = Promise.withResolvers(); var wrReject = ''; wr2.promise.then(function() { wrReject = 'fulfilled'; }, function(reason) { wrReject = 'rej:' + reason; }); wr2.reject('stop');",
+        )?;
+        assert_eq!(eval(&mut realm, "wrReject")?, "rej:stop");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_finally_passthrough_and_override() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §27.2.5.3.
+        eval(
+            &mut realm,
+            "var finOut = []; Promise.resolve(7).finally(function() { finOut.push('cleanup'); }).then(function(value) { finOut.push('value:' + value); });",
+        )?;
+        assert_eq!(eval(&mut realm, "finOut.join(',')")?, "cleanup,value:7");
+
+        eval(
+            &mut realm,
+            "var finRej = ''; Promise.reject('bad').finally(function() {}).then(function() { finRej = 'fulfilled'; }, function(reason) { finRej = 'rejected:' + reason; });",
+        )?;
+        assert_eq!(eval(&mut realm, "finRej")?, "rejected:bad");
+
+        // A throwing onFinally overrides the original settlement.
+        eval(
+            &mut realm,
+            "var finThrow = ''; Promise.resolve(1).finally(function() { throw 'override'; }).then(function() { finThrow = 'fulfilled'; }, function(reason) { finThrow = 'rej:' + reason; });",
+        )?;
+        assert_eq!(eval(&mut realm, "finThrow")?, "rej:override");
+
+        // A promise returned from onFinally is awaited before passthrough.
+        eval(
+            &mut realm,
+            "var finWait = 'early'; Promise.resolve('v').finally(function() { return Promise.resolve('ignored'); }).then(function(value) { finWait = 'value:' + value; });",
+        )?;
+        assert_eq!(eval(&mut realm, "finWait")?, "value:v");
+
+        // A rejected promise returned from onFinally overrides fulfillment.
+        eval(
+            &mut realm,
+            "var finChainRej = ''; Promise.resolve(1).finally(function() { return Promise.reject('chain'); }).then(function() { finChainRej = 'fulfilled'; }, function(reason) { finChainRej = 'rej:' + reason; });",
+        )?;
+        assert_eq!(eval(&mut realm, "finChainRej")?, "rej:chain");
+
+        // Non-callable onFinally is passed through directly.
+        eval(
+            &mut realm,
+            "var finNonCallable = ''; Promise.resolve(4).finally(undefined).then(function(value) { finNonCallable = String(value); });",
+        )?;
+        assert_eq!(eval(&mut realm, "finNonCallable")?, "4");
+
+        // The receiver check is IsObject: primitives are rejected synchronously.
+        assert!(
+            eval(
+                &mut realm,
+                "Promise.prototype.finally.call(5, function() {})"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_error_constructor_shape_and_iterable() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §20.5.7.1.1 and §20.5.7.3–4.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "typeof AggregateError === 'function' && AggregateError.length === 2 && Object.getPrototypeOf(AggregateError.prototype) === Error.prototype",
+            )?,
+            "true"
+        );
+        eval(
+            &mut realm,
+            "var agg = new AggregateError([1, 2], 'msg'); var aggOut = (agg instanceof AggregateError) + '|' + (agg instanceof Error) + '|' + agg.name + '|' + agg.message + '|' + agg.errors.join(',') + '|' + Object.keys(agg).join(',');",
+        )?;
+        assert_eq!(
+            eval(&mut realm, "aggOut")?,
+            "true|true|AggregateError|msg|1,2|"
+        );
+
+        // errors is non-enumerable but writable and configurable.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var aggAttrs = ''; agg.errors = [9]; var rewrote = agg.errors[0] === 9; delete agg.errors; var deleted = agg.errors === undefined; aggAttrs = rewrote && deleted && Object.keys(agg).indexOf('errors') === -1 ? 'ok' : 'bad'; aggAttrs",
+            )?,
+            "ok"
+        );
+
+        // message omitted: no own message property; inherited "" surfaces.
+        eval(
+            &mut realm,
+            "var aggNoMsg = new AggregateError([]); var aggNoMsgOut = Object.prototype.hasOwnProperty.call(aggNoMsg, 'message') === false && aggNoMsg.message === '' ? 'ok' : 'bad';",
+        )?;
+        assert_eq!(eval(&mut realm, "aggNoMsgOut")?, "ok");
+
+        // cause is installed from options.
+        eval(
+            &mut realm,
+            "var aggCause = new AggregateError([], 'm', { cause: 'why' }); var aggCauseOut = aggCause.cause;",
+        )?;
+        assert_eq!(eval(&mut realm, "aggCauseOut")?, "why");
+
+        // Called as a plain function the constructor still constructs.
+        eval(
+            &mut realm,
+            "var aggCall = AggregateError([3]); var aggCallOut = aggCall instanceof AggregateError && aggCall.errors[0] === 3 ? 'ok' : 'bad';",
+        )?;
+        assert_eq!(eval(&mut realm, "aggCallOut")?, "ok");
+
+        // Non-iterable errors argument throws a TypeError synchronously.
+        assert!(eval(&mut realm, "new AggregateError(5)").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn promise_species_constructor_lookup_and_fallback() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §7.3.22. The constructor property is read; undefined falls
+        // back to the intrinsic; a non-object constructor throws a TypeError.
+        // Constructor undefined falls back to %Promise% without throwing.
+        eval(
+            &mut realm,
+            "var speciesFallback = ''; var noCtor = Promise.resolve(9); Object.defineProperty(noCtor, 'constructor', { value: undefined, writable: true, configurable: true }); noCtor.then(function(value) { speciesFallback = 'ran:' + value; });",
+        )?;
+        assert_eq!(eval(&mut realm, "speciesFallback")?, "ran:9");
+        eval(
+            &mut realm,
+            "var speciesError = 'notyet'; var badCtor = Promise.resolve(1); Object.defineProperty(badCtor, 'constructor', { value: 5, writable: true, configurable: true }); try { badCtor.then(function() {}); } catch (error) { speciesError = error instanceof TypeError ? 'typeerror' : 'other'; }",
+        )?;
+        assert_eq!(eval(&mut realm, "speciesError")?, "typeerror");
+
+        // then chains derived from subclasses still use %Promise%.
+        eval(
+            &mut realm,
+            "class SubC extends Promise {} var subDerived = new SubC(function(res) { res(1); }).then(function(v) { return v; }); var subDerivedOut = (subDerived instanceof Promise) && !(subDerived instanceof SubC) ? 'ok' : 'bad';",
+        )?;
+        assert_eq!(eval(&mut realm, "subDerivedOut")?, "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn promise_combinators_survive_snapshot_and_gc() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Combinator state cells and element closures must survive checkpoints.
+        eval(
+            &mut realm,
+            "var comboResolvers = []; var comboOut = ''; var comboPending = [new Promise(function(res) { comboResolvers.push(res); }), new Promise(function(res) { comboResolvers.push(res); })]; Promise.all(comboPending).then(function(values) { comboOut = values.join('+'); });",
+        )?;
+        let saved = realm.snapshot()?;
+        realm.restore(&saved)?;
+        eval(&mut realm, "comboResolvers[0]('alpha')")?;
+        realm.collect_minor()?;
+        eval(&mut realm, "comboResolvers[1]('beta')")?;
+        assert_eq!(eval(&mut realm, "comboOut")?, "alpha+beta");
+
+        // finally chains survive too.
+        eval(
+            &mut realm,
+            "var finRes; var finSnap = ''; new Promise(function(res) { finRes = res; }).finally(function() {}).then(function(value) { finSnap = 'done:' + value; });",
+        )?;
+        let saved_two = realm.snapshot()?;
+        realm.restore(&saved_two)?;
+        eval(&mut realm, "finRes('through')")?;
+        assert_eq!(eval(&mut realm, "finSnap")?, "done:through");
+        realm.collect_major()?;
+        assert_eq!(eval(&mut realm, "finSnap")?, "done:through");
         Ok(())
     }
 }

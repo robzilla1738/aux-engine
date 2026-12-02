@@ -58,7 +58,8 @@ impl ValType {
             self,
             Self::Ref(RefType {
                 nullable: true,
-                heap: HeapType::Abstract(AbstractHeap::Func),
+                heap: HeapType::Abstract(AbstractHeap::Func | AbstractHeap::NoFunc)
+                    | HeapType::Index(_),
             })
         )
     }
@@ -69,7 +70,8 @@ impl ValType {
             self,
             Self::Ref(RefType {
                 nullable: false,
-                heap: HeapType::Abstract(AbstractHeap::Func),
+                heap: HeapType::Abstract(AbstractHeap::Func | AbstractHeap::NoFunc)
+                    | HeapType::Index(_),
             })
         )
     }
@@ -85,7 +87,7 @@ impl ValType {
             self,
             Self::Ref(RefType {
                 nullable: true,
-                heap: HeapType::Abstract(AbstractHeap::Exn),
+                heap: HeapType::Abstract(AbstractHeap::Exn | AbstractHeap::NoExn),
             })
         )
     }
@@ -96,7 +98,7 @@ impl ValType {
             self,
             Self::Ref(RefType {
                 nullable: false,
-                heap: HeapType::Abstract(AbstractHeap::Exn),
+                heap: HeapType::Abstract(AbstractHeap::Exn | AbstractHeap::NoExn),
             })
         )
     }
@@ -110,7 +112,7 @@ impl ValType {
         matches!(
             self,
             Self::Ref(RefType {
-                heap: HeapType::Abstract(AbstractHeap::Extern),
+                heap: HeapType::Abstract(AbstractHeap::Extern | AbstractHeap::NoExtern),
                 ..
             })
         )
@@ -118,26 +120,6 @@ impl ValType {
 
     pub(crate) const fn is_nullable_externref(self) -> bool {
         matches!(self, Self::Ref(RefType { nullable: true, .. })) && self.is_externref()
-    }
-
-    /// `(ref extern)`. Null does not satisfy it.
-    pub(crate) const fn is_nonnull_externref(self) -> bool {
-        matches!(
-            self,
-            Self::Ref(RefType {
-                nullable: false,
-                ..
-            })
-        ) && self.is_externref()
-    }
-
-    /// A number, vector, or reference in an executable heap.
-    pub(crate) const fn is_executable(self) -> bool {
-        self.is_num()
-            || matches!(self, Self::V128)
-            || self.is_funcref()
-            || self.is_exnref()
-            || self.is_externref()
     }
 }
 
@@ -344,7 +326,7 @@ fn storage_subtype(types: &[DefType], sub: StorageType, sup: StorageType) -> boo
     }
 }
 
-fn val_subtype(types: &[DefType], sub: ValType, sup: ValType) -> bool {
+pub(crate) fn val_subtype(types: &[DefType], sub: ValType, sup: ValType) -> bool {
     match (sub, sup) {
         (ValType::Ref(sub), ValType::Ref(sup)) => ref_subtype(types, sub, sup),
         (left, right) => left == right,
@@ -370,6 +352,9 @@ fn heap_subtype(types: &[DefType], sub: HeapType, sup: HeapType) -> bool {
             abstract_accepts_index(types, sup, sub_idx)
         }
         (HeapType::Abstract(sub), HeapType::Abstract(sup)) => abstract_subtype(sub, sup),
+        (HeapType::Abstract(AbstractHeap::NoFunc), HeapType::Index(index)) => {
+            type_at(types, index).is_some_and(|ty| matches!(ty.composite, Composite::Func(_)))
+        }
         (HeapType::Abstract(_), HeapType::Index(_)) => false,
     }
 }
@@ -401,13 +386,15 @@ fn abstract_accepts_index(types: &[DefType], sup: AbstractHeap, index: u32) -> b
     };
     matches!(
         (&ty.composite, sup),
-        (
-            Composite::Struct(_),
-            AbstractHeap::Struct | AbstractHeap::Eq | AbstractHeap::Any
-        ) | (
-            Composite::Array(_),
-            AbstractHeap::Array | AbstractHeap::Eq | AbstractHeap::Any
-        ) | (Composite::Func(_), AbstractHeap::Func)
+        (Composite::Func(_), AbstractHeap::Func)
+            | (
+                Composite::Struct(_),
+                AbstractHeap::Struct | AbstractHeap::Eq | AbstractHeap::Any
+            )
+            | (
+                Composite::Array(_),
+                AbstractHeap::Array | AbstractHeap::Eq | AbstractHeap::Any
+            )
     )
 }
 
@@ -424,6 +411,39 @@ fn abstract_subtype(sub: AbstractHeap, sup: AbstractHeap) -> bool {
             | (NoExtern, Extern)
             | (NoExn, AbstractHeap::Exn)
     )
+}
+
+/// Whether `heap` belongs to the function-reference hierarchy in this module.
+pub(crate) fn func_heap(types: &[DefType], heap: HeapType) -> bool {
+    match heap {
+        HeapType::Abstract(AbstractHeap::Func | AbstractHeap::NoFunc) => true,
+        HeapType::Index(index) => {
+            type_at(types, index).is_some_and(|ty| matches!(ty.composite, Composite::Func(_)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a reference type is inside ae-wasm's executable external value surface.
+pub(crate) fn executable_ref(types: &[DefType], ty: ValType) -> bool {
+    let ValType::Ref(ref_ty) = ty else {
+        return false;
+    };
+    func_heap(types, ref_ty.heap)
+        || matches!(
+            ref_ty.heap,
+            HeapType::Abstract(
+                AbstractHeap::Exn
+                    | AbstractHeap::NoExn
+                    | AbstractHeap::Extern
+                    | AbstractHeap::NoExtern
+            )
+        )
+}
+
+/// Whether a value type can be executed by ae-wasm in this module.
+pub(crate) fn executable_type(types: &[DefType], ty: ValType) -> bool {
+    ty.is_num() || matches!(ty, ValType::V128) || executable_ref(types, ty)
 }
 
 /// A defined struct or array type is a subtype of `expected`.

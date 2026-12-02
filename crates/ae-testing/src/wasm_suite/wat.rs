@@ -271,11 +271,11 @@ fn abstract_heap_type(name: &str) -> Option<i32> {
         "i31" => Some(-0x14),
         "struct" => Some(-0x15),
         "array" => Some(-0x16),
-        "none" => Some(-0x17),
-        "noextern" => Some(-0x18),
-        "nofunc" => Some(-0x19),
-        "exn" => Some(-0x1A),
-        "noexn" => Some(-0x1B),
+        "none" => Some(-0x0F),
+        "noextern" => Some(-0x0E),
+        "nofunc" => Some(-0x0D),
+        "exn" => Some(-0x17),
+        "noexn" => Some(-0x0C),
         _ => None,
     }
 }
@@ -324,7 +324,7 @@ fn parse_valtype_node(node: &Sexp, types: &BTreeMap<String, u32>) -> Result<Vt, 
             }),
             "exnref" => Ok(Vt::Ref {
                 nullable: true,
-                ht: Ht::Abs(-0x1A),
+                ht: Ht::Abs(-0x17),
             }),
             "anyref" => Ok(Vt::Ref {
                 nullable: true,
@@ -346,17 +346,21 @@ fn parse_valtype_node(node: &Sexp, types: &BTreeMap<String, u32>) -> Result<Vt, 
                 nullable: true,
                 ht: Ht::Abs(-0x16),
             }),
+            "nullref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x0F),
+            }),
             "nullfuncref" => Ok(Vt::Ref {
                 nullable: true,
-                ht: Ht::Abs(-0x19),
+                ht: Ht::Abs(-0x0D),
             }),
             "nullexternref" => Ok(Vt::Ref {
                 nullable: true,
-                ht: Ht::Abs(-0x18),
+                ht: Ht::Abs(-0x0E),
             }),
             "nullexnref" => Ok(Vt::Ref {
                 nullable: true,
-                ht: Ht::Abs(-0x1B),
+                ht: Ht::Abs(-0x0C),
             }),
             _ => Err(WatError::malformed("unexpected token")),
         },
@@ -793,7 +797,9 @@ struct GlobalDecl {
 }
 
 #[derive(Debug, Clone)]
-struct TagDecl {}
+struct TagDecl {
+    type_index: u32,
+}
 
 struct Compiler {
     type_entries: Vec<TypeEntry>,
@@ -1200,6 +1206,12 @@ impl Compiler {
                 at += 1;
             }
         }
+        let type_param_count = type_use
+            .and_then(|index| self.explicit_composite(index))
+            .and_then(|composite| match composite {
+                Composite::Func { params, .. } => Some(params.len()),
+                _ => None,
+            });
         let mut params = Vec::new();
         let mut results = Vec::new();
         let mut locals = Vec::new();
@@ -1222,15 +1234,19 @@ impl Compiler {
                     phase = 2;
                     let mut local_at = 1;
                     let name = read_id(part, &mut local_at)?;
-                    let start = params.len()
+                    let start = type_param_count.unwrap_or(params.len())
                         + locals
                             .iter()
                             .map(|(count, _)| usize::try_from(*count).unwrap_or(usize::MAX))
                             .sum::<usize>();
                     let mut count = 0u32;
-                    let mut first_vt = Vt::I32;
                     while local_at < part.len() {
-                        first_vt = parse_valtype_list(part, &mut local_at, &self.type_names)?;
+                        let vt = parse_valtype_list(part, &mut local_at, &self.type_names)?;
+                        // A binary local entry is one count paired with exactly
+                        // one type. Text such as `(local i32 f64)` therefore
+                        // becomes two entries; using only the first or last type
+                        // would silently mistype every other local.
+                        locals.push((1, vt));
                         count = count
                             .checked_add(1)
                             .ok_or_else(|| WatError::invalid("too many locals"))?;
@@ -1244,9 +1260,6 @@ impl Compiler {
                             u32::try_from(start)
                                 .map_err(|_| WatError::invalid("too many locals"))?,
                         );
-                    }
-                    if count != 0 {
-                        locals.push((count, first_vt));
                     }
                     at += 1;
                 }
@@ -1546,7 +1559,7 @@ impl Compiler {
         let type_index = self.func_type_index(type_use, &params, &results)?;
         let index = usize::try_from(seed.index).map_err(|_| WatError::invalid("too many tags"))?;
         if let Some(slot) = self.tags.get_mut(index) {
-            *slot = Some(TagDecl {});
+            *slot = Some(TagDecl { type_index });
         }
         if seed.imported {
             self.imports.push(ImportEntry {
@@ -1713,6 +1726,7 @@ impl Compiler {
         self.encode_funcs(&mut out)?;
         self.encode_tables(&mut out)?;
         self.encode_memories(&mut out)?;
+        self.encode_tags(&mut out)?;
         self.encode_globals(&mut out)?;
         self.encode_exports(&mut out)?;
         self.encode_start(&mut out)?;
@@ -1879,6 +1893,29 @@ impl Compiler {
             encode_memory_type(&mut payload, memory);
         }
         section(out, 5, &payload);
+        Ok(())
+    }
+
+    fn encode_tags(&self, out: &mut Vec<u8>) -> Result<(), WatError> {
+        let defined: Vec<&TagDecl> = self
+            .tags
+            .iter()
+            .zip(&self.tag_imports)
+            .filter_map(|(tag, imported)| if *imported { None } else { tag.as_ref() })
+            .collect();
+        if defined.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        uleb(
+            &mut payload,
+            u32::try_from(defined.len()).map_err(|_| WatError::invalid("too many tags"))?,
+        );
+        for tag in defined {
+            payload.push(0);
+            uleb(&mut payload, tag.type_index);
+        }
+        section(out, 13, &payload);
         Ok(())
     }
 
@@ -2070,8 +2107,10 @@ impl Compiler {
                 if let Some(Sexp::List(expr)) = items.get(at) {
                     if head(expr) == Some("offset") {
                         offset = Some(expr[1..].to_vec());
-                        at += 1;
+                    } else {
+                        offset = Some(vec![Sexp::List(expr.clone())]);
                     }
+                    at += 1;
                 }
                 mode = 2;
             } else if head(off) == Some("offset") {
@@ -2086,8 +2125,10 @@ impl Compiler {
             if let Some(Sexp::List(expr)) = items.get(at) {
                 if head(expr) == Some("offset") {
                     offset = Some(expr[1..].to_vec());
-                    at += 1;
+                } else {
+                    offset = Some(vec![Sexp::List(expr.clone())]);
                 }
+                at += 1;
             }
             mode = 2;
         }
@@ -2157,7 +2198,10 @@ impl Compiler {
                             .ok_or_else(|| WatError::malformed("unexpected token"))?,
                     )?;
                 }
-                1 => out.push(1),
+                1 => {
+                    out.push(1);
+                    out.push(0);
+                }
                 2 => {
                     out.push(2);
                     uleb(
@@ -2174,7 +2218,14 @@ impl Compiler {
                     )?;
                     out.push(0);
                 }
-                7 => out.push(7),
+                7 => {
+                    if func_indices.is_empty() {
+                        out.push(7);
+                    } else {
+                        out.push(3);
+                        out.push(0);
+                    }
+                }
                 _ => {
                     return Err(WatError::unsupported(
                         "element segment form",

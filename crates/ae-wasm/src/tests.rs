@@ -120,6 +120,17 @@ fn push_memory_init(body: &mut Vec<u8>, memory: u32, data: u32, dest: i32, sourc
     body.extend(leb(memory));
 }
 
+fn declare_funcs(indices: &[u32]) -> Result<Vec<u8>, Error> {
+    let mut payload = vec![1, 0x03, 0x00];
+    payload.extend(leb(
+        u32::try_from(indices.len()).map_err(|_| Error::resource("elements"))?
+    ));
+    for index in indices {
+        payload.extend(leb(*index));
+    }
+    section(9, &payload)
+}
+
 fn section(id: u8, payload: &[u8]) -> Result<Vec<u8>, Error> {
     let len = u32::try_from(payload.len()).map_err(|_| Error::resource("section"))?;
     let mut out = vec![id];
@@ -1199,8 +1210,8 @@ fn passive_element_prefix_05_copies_ref_func() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&externref),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
 
@@ -1318,8 +1329,8 @@ fn active_element_prefix_06_copies_ref_func() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&externref),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
 
@@ -1548,8 +1559,8 @@ fn element_item_ref_null_writes_a_null_slot() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&offset_04),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let offset_00 = module_bytes(&[
@@ -1558,8 +1569,8 @@ fn element_item_ref_null_writes_a_null_slot() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&offset_00),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let offset_06 = module_bytes(&[
@@ -1568,8 +1579,8 @@ fn element_item_ref_null_writes_a_null_slot() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&offset_06),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let wrong_heap = module_bytes(&[
@@ -1578,8 +1589,8 @@ fn element_item_ref_null_writes_a_null_slot() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&wrong_heap),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     Ok(())
@@ -1740,21 +1751,18 @@ fn element_item_global_get_writes_the_funcref() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&numeric),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "type mismatch"
         })
     ));
     let nonnull = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0])?,
+        section(4, &[1, 0x70, 0x00, 1])?,
         section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0B])?,
         section(9, &[1, 0x04, 0x41, 0x00, 0x0b, 1, 0x23, 0x00, 0x0b])?,
+        code(&[&[0x00, 0x0b]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&nonnull),
-        Err(Error::Invalid {
-            detail: "constant global"
-        })
-    ));
+    assert!(Module::parse(&nonnull).is_ok());
     let missing = module_bytes(&[section(9, &[1, 0x05, 0x70, 1, 0x23, 0x00, 0x0b])?]);
     assert!(matches!(
         Module::parse(&missing),
@@ -1772,7 +1780,7 @@ fn element_item_global_get_writes_the_funcref() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&funcref_offset),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "type mismatch"
         })
     ));
 
@@ -1880,8 +1888,8 @@ fn nonnull_element_segment_copies_a_function() -> Result<(), Error> {
     let null_item = module_bytes(&[section(9, &[1, 0x05, 0x64, 0x70, 1, 0xD0, 0x70, 0x0b])?]);
     assert!(matches!(
         Module::parse(&null_item),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let from_nullable = module_bytes(&[
@@ -1891,7 +1899,7 @@ fn nonnull_element_segment_copies_a_function() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&from_nullable),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "type mismatch"
         })
     ));
     let into_nullable = module_bytes(&[
@@ -1899,13 +1907,9 @@ fn nonnull_element_segment_copies_a_function() -> Result<(), Error> {
         func_section(&[0])?,
         section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0b])?,
         section(9, &[1, 0x05, 0x70, 1, 0x23, 0x00, 0x0b])?,
+        code(&[&[0x00, 0x0b]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&into_nullable),
-        Err(Error::Invalid {
-            detail: "constant global"
-        })
-    ));
+    assert!(Module::parse(&into_nullable).is_ok());
     let mutable = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0])?,
@@ -2273,6 +2277,7 @@ fn table_get_and_set_move_funcrefs() -> Result<(), Error> {
             ("setoob", 0, 6),
             ("getneg", 0, 7),
         ])?,
+        declare_funcs(&[0, 1, 2, 3, 4, 5, 6, 7])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0x41, 0x00, 0x25, 0x00, 0xD1, 0x0b],
@@ -2360,6 +2365,7 @@ fn table_grow_and_fill_the_funcref_table() -> Result<(), Error> {
             ("call0", 0, 3),
             ("call1", 0, 4),
         ])?,
+        declare_funcs(&[0, 1, 2, 3, 4])?,
         code(&[
             &[0x00, 0xFC, 0x10, 0x00, 0x0b],
             &[0x00, 0xD0, 0x70, 0x41, 0x01, 0xFC, 0x0F, 0x00, 0x0b],
@@ -2384,6 +2390,7 @@ fn table_grow_and_fill_the_funcref_table() -> Result<(), Error> {
         func_section(&[0, 0, 0, 0])?,
         section(4, &[1, 0x70, 0x01, 1, 2])?,
         exports(&[("grow", 0, 1), ("size", 0, 2), ("call", 0, 3)])?,
+        declare_funcs(&[0, 1, 2, 3])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0xD2, 0x00, 0x41, 0x01, 0xFC, 0x0F, 0x00, 0x0b],
@@ -2408,6 +2415,7 @@ fn table_grow_and_fill_the_funcref_table() -> Result<(), Error> {
             ("filloob", 0, 5),
             ("zerofill", 0, 6),
         ])?,
+        declare_funcs(&[0, 1, 2, 3, 4, 5, 6])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
@@ -2497,6 +2505,7 @@ fn imported_funcref_table_keeps_host_slots() -> Result<(), Error> {
             ("grow2", 0, 4),
             ("size", 0, 5),
         ])?,
+        declare_funcs(&[0, 1, 2, 3, 4, 5])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b],
@@ -2962,29 +2971,38 @@ fn return_call_replaces_the_frame() -> Result<(), Error> {
 fn call_ref_invokes_the_funcref() -> Result<(), Error> {
     let bytes = module_bytes(&[
         section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
-        func_section(&[0, 0, 0, 0, 0])?,
-        exports(&[
-            ("call", 0, 1),
-            ("null", 0, 2),
-            ("mismatch", 0, 3),
-            ("tail", 0, 4),
-        ])?,
+        func_section(&[0, 0, 0, 0])?,
+        exports(&[("call", 0, 1), ("null", 0, 2), ("tail", 0, 3)])?,
+        declare_funcs(&[0, 1, 2, 3])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0xD2, 0x00, 0x14, 0x00, 0x0b],
-            &[0x00, 0xD0, 0x70, 0x14, 0x00, 0x0b],
-            &[0x00, 0xD2, 0x00, 0x14, 0x01, 0x41, 0x01, 0x0b],
+            &[0x00, 0xD0, 0x00, 0x14, 0x00, 0x0b],
             &[0x00, 0xD2, 0x00, 0x15, 0x00, 0x41, 0x01, 0x0b],
         ])?,
     ]);
     let mut instance = instantiate(&bytes)?;
     assert_eq!(only_i32(instance.invoke("call", &[])?)?, 7);
-    expect_trap(instance.invoke("null", &[]), Trap::UninitializedElement)?;
-    expect_trap(
-        instance.invoke("mismatch", &[]),
-        Trap::IndirectCallTypeMismatch,
-    )?;
+    expect_trap(instance.invoke("null", &[]), Trap::NullFunctionReference)?;
     assert_eq!(only_i32(instance.invoke("tail", &[])?)?, 7);
+
+    // With typed function references, a wrong signature is rejected during
+    // validation rather than becoming a run-time indirect-call mismatch.
+    let mismatch = module_bytes(&[
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
+        func_section(&[0, 0])?,
+        declare_funcs(&[0, 1])?,
+        code(&[
+            &[0x00, 0x41, 0x07, 0x0b],
+            &[0x00, 0xD2, 0x00, 0x14, 0x01, 0x41, 0x01, 0x0b],
+        ])?,
+    ]);
+    assert!(matches!(
+        Module::parse(&mismatch),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
 
     let missing = single(&[1, 0x60, 0, 1, 0x7f], "run", &[0x00, 0x14, 0x01, 0x0b])?;
     assert!(matches!(
@@ -3013,6 +3031,7 @@ fn ref_as_non_null_traps_on_null() -> Result<(), Error> {
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
         func_section(&[0, 0, 0, 0])?,
         exports(&[("isnull", 0, 1), ("call", 0, 2), ("null", 0, 3)])?,
+        declare_funcs(&[0, 1, 2, 3])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0xD2, 0x00, 0xD4, 0xD1, 0x0b],
@@ -3058,6 +3077,7 @@ fn br_on_null_branches_only_when_null() -> Result<(), Error> {
             ("func", 0, 4),
             ("restart", 0, 5),
         ])?,
+        declare_funcs(&[0, 1, 2, 3, 4, 5])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[
@@ -3141,8 +3161,8 @@ fn br_on_non_null_passes_the_funcref_to_the_label() -> Result<(), Error> {
         section(
             1,
             &[
-                4, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x64, 0x70, 0x60, 0, 2, 0x7f, 0x64, 0x70, 0x60, 1,
-                0x64, 0x70, 1, 0x7f,
+                4, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x64, 0x00, 0x60, 0, 2, 0x7f, 0x64, 0x00, 0x60, 1,
+                0x64, 0x00, 1, 0x7f,
             ],
         )?,
         func_section(&[0, 0, 0, 0, 0, 0])?,
@@ -3153,20 +3173,21 @@ fn br_on_non_null_passes_the_funcref_to_the_label() -> Result<(), Error> {
             ("kept", 0, 4),
             ("restart", 0, 5),
         ])?,
+        declare_funcs(&[0, 1, 2, 3, 4, 5])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[
                 0x00, 0x02, 0x01, 0xD2, 0x00, 0xD6, 0x00, 0x41, 0x03, 0x0f, 0x0b, 0x14, 0x00, 0x0b,
             ],
             &[
-                0x00, 0x02, 0x01, 0xD0, 0x70, 0xD6, 0x00, 0x41, 0x03, 0x0f, 0x0b, 0x14, 0x00, 0x0b,
+                0x00, 0x02, 0x01, 0xD0, 0x00, 0xD6, 0x00, 0x41, 0x03, 0x0f, 0x0b, 0x14, 0x00, 0x0b,
             ],
             &[
                 0x00, 0x02, 0x02, 0x41, 0x04, 0xD2, 0x00, 0xD6, 0x00, 0x1A, 0x41, 0x01, 0xD2, 0x00,
                 0xD4, 0x0b, 0x14, 0x00, 0x6A, 0x0b,
             ],
             &[
-                0x00, 0x02, 0x02, 0x41, 0x04, 0xD0, 0x70, 0xD6, 0x00, 0x1A, 0x41, 0x02, 0x0f, 0x0b,
+                0x00, 0x02, 0x02, 0x41, 0x04, 0xD0, 0x00, 0xD6, 0x00, 0x1A, 0x41, 0x02, 0x0f, 0x0b,
                 0x14, 0x00, 0x6A, 0x0b,
             ],
             &[
@@ -3206,16 +3227,13 @@ fn br_on_non_null_passes_the_funcref_to_the_label() -> Result<(), Error> {
         })
     ));
     let nullable = single(
-        &[2, 0x60, 0, 0, 0x60, 0, 1, 0x70],
+        &[2, 0x60, 0, 0, 0x60, 0, 1, 0x64, 0x70],
         "run",
-        &[0x00, 0x02, 0x01, 0xD0, 0x70, 0xD6, 0x00],
+        &[
+            0x00, 0x02, 0x01, 0xD0, 0x70, 0xD6, 0x00, 0x00, 0x0b, 0x1A, 0x0b,
+        ],
     )?;
-    assert!(matches!(
-        Module::parse(&nullable),
-        Err(Error::Invalid {
-            detail: "type mismatch"
-        })
-    ));
+    assert!(Module::parse(&nullable).is_ok());
     let unknown = single(
         &[2, 0x60, 0, 0, 0x60, 0, 1, 0x64, 0x70],
         "run",
@@ -3260,24 +3278,25 @@ fn typed_select_chooses_a_funcref() -> Result<(), Error> {
             ("num", 0, 4),
             ("wide", 0, 5),
         ])?,
+        declare_funcs(&[0, 1, 2, 3, 4, 5])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[
-                0x00, 0xD2, 0x00, 0xD0, 0x70, 0x41, 0x01, 0x1C, 0x01, 0x70, 0x14, 0x00, 0x0b,
+                0x00, 0xD2, 0x00, 0xD0, 0x00, 0x41, 0x01, 0x1C, 0x01, 0x63, 0x00, 0x14, 0x00, 0x0b,
             ],
             &[
-                0x00, 0xD2, 0x00, 0xD0, 0x70, 0x41, 0x00, 0x1C, 0x01, 0x70, 0xD1, 0x0b,
+                0x00, 0xD2, 0x00, 0xD0, 0x00, 0x41, 0x00, 0x1C, 0x01, 0x63, 0x00, 0xD1, 0x0b,
             ],
             &[
-                0x00, 0xD2, 0x00, 0xD4, 0xD2, 0x00, 0xD4, 0x41, 0x00, 0x1C, 0x01, 0x64, 0x70, 0x14,
+                0x00, 0xD2, 0x00, 0xD4, 0xD2, 0x00, 0xD4, 0x41, 0x00, 0x1C, 0x01, 0x64, 0x00, 0x14,
                 0x00, 0x0b,
             ],
             &[
                 0x00, 0x41, 0x03, 0x41, 0x04, 0x41, 0x01, 0x1C, 0x01, 0x7f, 0x0b,
             ],
             &[
-                0x00, 0xD2, 0x00, 0xD4, 0xD2, 0x00, 0xD4, 0x41, 0x01, 0x1C, 0x01, 0x70, 0x14, 0x00,
-                0x0b,
+                0x00, 0xD2, 0x00, 0xD4, 0xD2, 0x00, 0xD4, 0x41, 0x01, 0x1C, 0x01, 0x63, 0x00, 0x14,
+                0x00, 0x0b,
             ],
         ])?,
     ]);
@@ -3292,15 +3311,10 @@ fn typed_select_chooses_a_funcref() -> Result<(), Error> {
         &[1, 0x60, 0, 0],
         "run",
         &[
-            0x00, 0xD2, 0x00, 0xD4, 0xD2, 0x00, 0x41, 0x01, 0x1C, 0x01, 0x64, 0x70,
+            0x00, 0xD2, 0x00, 0xD4, 0xD2, 0x00, 0x41, 0x01, 0x1C, 0x01, 0x64, 0x00, 0x1A, 0x0b,
         ],
     )?;
-    assert!(matches!(
-        Module::parse(&loose),
-        Err(Error::Invalid {
-            detail: "type mismatch"
-        })
-    ));
+    assert!(Module::parse(&loose).is_ok());
     let anyref = single(&[1, 0x60, 0, 0], "run", &[0x00, 0x1C, 0x01, 0x6E])?;
     assert!(matches!(
         Module::parse(&anyref),
@@ -3435,15 +3449,16 @@ fn funcref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
         func_section(&[0, 0, 0, 0])?,
         exports(&[("fresh", 0, 1), ("keep", 0, 2), ("tee", 0, 3)])?,
+        declare_funcs(&[0, 1, 2, 3])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
-            &[0x01, 0x01, 0x70, 0x20, 0x00, 0xD1, 0x0b],
+            &[0x01, 0x01, 0x63, 0x00, 0x20, 0x00, 0xD1, 0x0b],
             &[
-                0x02, 0x01, 0x7f, 0x01, 0x70, 0x41, 0x05, 0x21, 0x00, 0xD2, 0x00, 0x21, 0x01, 0x20,
-                0x01, 0x14, 0x00, 0x20, 0x00, 0x6A, 0x0b,
+                0x02, 0x01, 0x7f, 0x01, 0x63, 0x00, 0x41, 0x05, 0x21, 0x00, 0xD2, 0x00, 0x21, 0x01,
+                0x20, 0x01, 0x14, 0x00, 0x20, 0x00, 0x6A, 0x0b,
             ],
             &[
-                0x01, 0x01, 0x70, 0xD2, 0x00, 0xD4, 0x22, 0x00, 0x14, 0x00, 0x0b,
+                0x01, 0x01, 0x63, 0x00, 0xD2, 0x00, 0xD4, 0x22, 0x00, 0x14, 0x00, 0x0b,
             ],
         ])?,
     ]);
@@ -3455,7 +3470,7 @@ fn funcref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
     let number = single(
         &[1, 0x60, 0, 0],
         "run",
-        &[0x01, 0x01, 0x70, 0x41, 0x00, 0x21, 0x00],
+        &[0x01, 0x01, 0x63, 0x00, 0x41, 0x00, 0x21, 0x00],
     )?;
     assert!(matches!(
         Module::parse(&number),
@@ -3481,8 +3496,8 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
         section(
             6,
             &[
-                4, 0x70, 0x00, 0xD0, 0x70, 0x0B, 0x70, 0x00, 0xD2, 0x00, 0x0B, 0x7f, 0x01, 0x41,
-                0x05, 0x0B, 0x70, 0x01, 0xD0, 0x70, 0x0B,
+                4, 0x63, 0x00, 0x00, 0xD0, 0x00, 0x0B, 0x63, 0x00, 0x00, 0xD2, 0x00, 0x0B, 0x7f,
+                0x01, 0x41, 0x05, 0x0B, 0x63, 0x00, 0x01, 0xD0, 0x00, 0x0B,
             ],
         )?,
         exports(&[
@@ -3516,9 +3531,9 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
 
     let imported = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
-        section(2, &[0x01, 0x01, b'e', 0x01, b'g', 0x03, 0x70, 0x00])?,
+        section(2, &[0x01, 0x01, b'e', 0x01, b'g', 0x03, 0x63, 0x00, 0x00])?,
         func_section(&[0, 0, 0])?,
-        section(6, &[1, 0x70, 0x00, 0x23, 0x00, 0x0B])?,
+        section(6, &[1, 0x63, 0x00, 0x00, 0x23, 0x00, 0x0B])?,
         exports(&[("call", 0, 1), ("isnull", 0, 2), ("copy", 3, 1)])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
@@ -3578,15 +3593,15 @@ fn funcref_global_is_null_or_a_function() -> Result<(), Error> {
     let wrong_null = module_bytes(&[section(6, &[1, 0x70, 0x00, 0xD0, 0x6f, 0x0B])?]);
     assert!(matches!(
         Module::parse(&wrong_null),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let numeric_init = module_bytes(&[section(6, &[1, 0x70, 0x00, 0x41, 0x00, 0x0B])?]);
     assert!(matches!(
         Module::parse(&numeric_init),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let missing = module_bytes(&[section(6, &[1, 0x70, 0x00, 0xD2, 0x00, 0x0B])?]);
@@ -3608,15 +3623,15 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
     let call_slot: &[u8] = &[0x00, 0x23, 0x02, 0x14, 0x00, 0x0b];
     let set_nn: &[u8] = &[0x00, 0xD2, 0x01, 0xD4, 0x24, 0x02, 0x23, 0x03, 0x0b];
     let set_back: &[u8] = &[0x00, 0x23, 0x00, 0x24, 0x02, 0x23, 0x03, 0x0b];
-    let trap_set: &[u8] = &[0x00, 0xD0, 0x70, 0xD4, 0x24, 0x02, 0x0b];
+    let trap_set: &[u8] = &[0x00, 0xD0, 0x00, 0xD4, 0x24, 0x02, 0x0b];
     let bytes = module_bytes(&[
         section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 0, 0])?,
         func_section(&[0, 0, 0, 0, 0, 0, 0, 1])?,
         section(
             6,
             &[
-                4, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0b, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0b, 0x64,
-                0x70, 0x01, 0xD2, 0x00, 0x0b, 0x7f, 0x00, 0x41, 0x05, 0x0b,
+                4, 0x64, 0x00, 0x00, 0xD2, 0x00, 0x0b, 0x64, 0x00, 0x00, 0x23, 0x00, 0x0b, 0x64,
+                0x00, 0x01, 0xD2, 0x00, 0x0b, 0x7f, 0x00, 0x41, 0x05, 0x0b,
             ],
         )?,
         exports(&[
@@ -3631,6 +3646,7 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
             ("back", 0, 6),
             ("trap", 0, 7),
         ])?,
+        declare_funcs(&[0, 1, 2, 3, 4, 5, 6, 7])?,
         code(&[
             seven, nine, call_g, call_copy, call_slot, set_nn, set_back, trap_set,
         ])?,
@@ -3660,15 +3676,15 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
     let null_init = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0xD0, 0x70, 0x0B])?]);
     assert!(matches!(
         Module::parse(&null_init),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let numeric_init = module_bytes(&[section(6, &[1, 0x64, 0x70, 0x00, 0x41, 0x00, 0x0B])?]);
     assert!(matches!(
         Module::parse(&numeric_init),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let from_null = module_bytes(&[section(
@@ -3680,7 +3696,7 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&from_null),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "type mismatch"
         })
     ));
     let into_null = module_bytes(&[
@@ -3692,13 +3708,9 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
                 2, 0x64, 0x70, 0x00, 0xD2, 0x00, 0x0B, 0x70, 0x00, 0x23, 0x00, 0x0B,
             ],
         )?,
+        code(&[&[0x00, 0x0b]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&into_null),
-        Err(Error::Invalid {
-            detail: "constant global"
-        })
-    ));
+    assert!(Module::parse(&into_null).is_ok());
     let mutable_source = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0])?,
@@ -3740,12 +3752,7 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
         section(6, &[1, 0x64, 0x70, 0x01, 0xD2, 0x00, 0x0B])?,
         code(&[&[0x00, 0xD2, 0x00, 0x24, 0x00, 0x0b]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&bare_set),
-        Err(Error::Invalid {
-            detail: "type mismatch"
-        })
-    ));
+    assert!(Module::parse(&bare_set).is_ok());
     let number_set = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0])?,
@@ -3768,9 +3775,9 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
 
     let imported = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
-        section(2, &[0x01, 0x01, b'e', 0x01, b'g', 0x03, 0x64, 0x70, 0x00])?,
+        section(2, &[0x01, 0x01, b'e', 0x01, b'g', 0x03, 0x64, 0x00, 0x00])?,
         func_section(&[0, 0])?,
-        section(6, &[1, 0x64, 0x70, 0x00, 0x23, 0x00, 0x0B])?,
+        section(6, &[1, 0x64, 0x00, 0x00, 0x23, 0x00, 0x0B])?,
         exports(&[("call", 0, 1), ("copy", 3, 1)])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
@@ -3812,8 +3819,8 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
         section(
             6,
             &[
-                5, 0x7f, 0x00, 0x41, 0x01, 0x0b, 0x7f, 0x00, 0x23, 0x00, 0x0b, 0x70, 0x00, 0xD2,
-                0x00, 0x0b, 0x70, 0x00, 0x23, 0x02, 0x0b, 0x7f, 0x01, 0x41, 0x09, 0x0b,
+                5, 0x7f, 0x00, 0x41, 0x01, 0x0b, 0x7f, 0x00, 0x23, 0x00, 0x0b, 0x63, 0x00, 0x00,
+                0xD2, 0x00, 0x0b, 0x63, 0x00, 0x00, 0x23, 0x02, 0x0b, 0x7f, 0x01, 0x41, 0x09, 0x0b,
             ],
         )?,
         exports(&[
@@ -3861,7 +3868,7 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&into_funcref),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "type mismatch"
         })
     ));
     let into_i32 = module_bytes(&[section(
@@ -3873,7 +3880,7 @@ fn defined_global_initializes_the_next_global() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&into_i32),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "type mismatch"
         })
     ));
     let itself = module_bytes(&[section(6, &[1, 0x7f, 0x00, 0x23, 0x00, 0x0b])?]);
@@ -4095,7 +4102,7 @@ fn nonnull_funcref_param_rejects_null() -> Result<(), Error> {
         section(
             1,
             &[
-                3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x64, 0x70, 1, 0x7f, 0x60, 0, 1, 0x64, 0x70,
+                3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x64, 0x00, 1, 0x7f, 0x60, 0, 1, 0x64, 0x00,
             ],
         )?,
         func_section(&[0, 1, 2, 0, 0, 0])?,
@@ -4107,7 +4114,7 @@ fn nonnull_funcref_param_rejects_null() -> Result<(), Error> {
             ("round", 0, 4),
             ("indirect", 0, 5),
         ])?,
-        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 1, 1])?,
+        section(9, &[2, 0x00, 0x41, 0x00, 0x0b, 1, 1, 0x03, 0x00, 1, 0])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0x20, 0x00, 0x14, 0x00, 0x0b],
@@ -4134,12 +4141,12 @@ fn nonnull_funcref_param_rejects_null() -> Result<(), Error> {
     ));
 
     let nullable = module_bytes(&[
-        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x64, 0x70, 1, 0x7f])?,
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x64, 0x00, 1, 0x7f])?,
         func_section(&[0, 1, 0])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0x20, 0x00, 0x14, 0x00, 0x0b],
-            &[0x00, 0xD2, 0x00, 0x10, 0x01, 0x0b],
+            &[0x00, 0xD0, 0x00, 0x10, 0x01, 0x0b],
         ])?,
     ]);
     assert!(matches!(
@@ -4149,9 +4156,9 @@ fn nonnull_funcref_param_rejects_null() -> Result<(), Error> {
         })
     ));
     let bare = module_bytes(&[
-        section(1, &[1, 0x60, 0, 1, 0x64, 0x70])?,
+        section(1, &[1, 0x60, 0, 1, 0x64, 0x00])?,
         func_section(&[0])?,
-        code(&[&[0x00, 0xD2, 0x00, 0x0b]])?,
+        code(&[&[0x00, 0xD0, 0x00, 0x0b]])?,
     ]);
     assert!(matches!(
         Module::parse(&bare),
@@ -4160,13 +4167,13 @@ fn nonnull_funcref_param_rejects_null() -> Result<(), Error> {
         })
     ));
     let trap = module_bytes(&[
-        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x64, 0x70, 1, 0x7f])?,
+        section(1, &[2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x64, 0x00, 1, 0x7f])?,
         func_section(&[0, 1, 0])?,
         exports(&[("run", 0, 2)])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0x20, 0x00, 0x14, 0x00, 0x0b],
-            &[0x00, 0xD0, 0x70, 0xD4, 0x10, 0x01, 0x0b],
+            &[0x00, 0xD0, 0x00, 0xD4, 0x10, 0x01, 0x0b],
         ])?,
     ]);
     expect_trap(invoke(&trap, "run", &[]), Trap::NullReference)?;
@@ -4553,15 +4560,15 @@ fn active_data_segment_initializes_memory() -> Result<(), Error> {
     let f32_offset = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x00, 0x43])?]);
     assert!(matches!(
         Module::parse(&f32_offset),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let f64_offset = module_bytes(&[section(5, &[1, 0x00, 1])?, section(11, &[1, 0x00, 0x44])?]);
     assert!(matches!(
         Module::parse(&f64_offset),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     assert!(matches!(
@@ -5705,6 +5712,7 @@ fn exported_funcref_table_returns_its_slots() -> Result<(), Error> {
         func_section(&[0, 0, 0])?,
         section(4, &[1, 0x70, 0x00, 2])?,
         exports(&[("set", 0, 1), ("call", 0, 2), ("t", 1, 0)])?,
+        declare_funcs(&[0, 1, 2])?,
         code(&[
             &[0x00, 0x41, 0x07, 0x0b],
             &[0x00, 0x41, 0x00, 0xD2, 0x00, 0x26, 0x00, 0x41, 0x00, 0x0b],
@@ -6800,8 +6808,8 @@ fn exnref_global_keeps_a_caught_exception() -> Result<(), Error> {
     let nonnull = module_bytes(&[section(6, &[1, 0x64, 0x69, 0x00, 0xD0, 0x69, 0x0B])?]);
     assert!(matches!(
         Module::parse(&nonnull),
-        Err(Error::Unsupported {
-            detail: "non-integer global"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let immutable = module_bytes(&[
@@ -6820,15 +6828,15 @@ fn exnref_global_keeps_a_caught_exception() -> Result<(), Error> {
     let numeric = module_bytes(&[section(6, &[1, 0x69, 0x00, 0x41, 0x00, 0x0B])?]);
     assert!(matches!(
         Module::parse(&numeric),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let funcref = module_bytes(&[section(6, &[1, 0x69, 0x00, 0xD0, 0x70, 0x0B])?]);
     assert!(matches!(
         Module::parse(&funcref),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let from_func = module_bytes(&[
@@ -6838,8 +6846,8 @@ fn exnref_global_keeps_a_caught_exception() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&from_func),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let from_funcref = module_bytes(&[section(
@@ -6851,7 +6859,7 @@ fn exnref_global_keeps_a_caught_exception() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&from_funcref),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "type mismatch"
         })
     ));
     let mutable_src = module_bytes(&[section(
@@ -7162,7 +7170,7 @@ fn multiple_tables_keep_slots_and_limits_separate() -> Result<(), Error> {
             &[0, 0x20, 0, 0x11, 0, 1, 0x0b],
             &[0, 0x20, 0, 0x13, 0, 1, 0x00, 0x0b],
             &[0, 0x41, 1, 0xD2, 0, 0x26, 1, 0x0b],
-            &[0, 0x41, 1, 0x25, 1, 0x14, 0, 0x0b],
+            &[0, 0x41, 1, 0x25, 1, 0x1A, 0x41, 1, 0x11, 0, 1, 0x0b],
             &[0, 0xD0, 0x70, 0x41, 1, 0xFC, 0x0F, 1, 0x0b],
             &[0, 0xFC, 0x10, 0, 0x0b],
             &[0, 0xFC, 0x10, 1, 0x0b],
@@ -7454,6 +7462,7 @@ fn funcref_and_externref_tables_keep_separate_slots() -> Result<(), Error> {
             ("set_func", 0, 1),
             ("set_host", 0, 2),
         ])?,
+        declare_funcs(&[0, 1, 2])?,
         code(&[
             &[0x00, 0x0b],
             &[0x00, 0x41, 0x00, 0xD2, 0x00, 0x26, 0x00, 0x0b],
@@ -7796,8 +7805,8 @@ fn active_externref_element_writes_null_and_rejects_ref_func() -> Result<(), Err
     ]);
     assert!(matches!(
         Module::parse(&ref_func),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
 
@@ -8203,8 +8212,8 @@ fn nonnull_externref_table_reads_an_immutable_global() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&null_item),
-        Err(Error::Unsupported {
-            detail: "constant expression"
+        Err(Error::Invalid {
+            detail: "type mismatch"
         })
     ));
     let from_nullable = module_bytes(&[
@@ -8214,7 +8223,7 @@ fn nonnull_externref_table_reads_an_immutable_global() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&from_nullable),
         Err(Error::Invalid {
-            detail: "constant global"
+            detail: "type mismatch"
         })
     ));
     let declarative_func = module_bytes(&[section(9, &[1, 0x07, 0x64, 0x6F, 0])?]);
@@ -8699,7 +8708,7 @@ fn malformed_and_invalid_memargs_are_distinguished() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&module_with_memories(&flags_128)?),
         Err(Error::Malformed {
-            detail: "memory immediate",
+            detail: "malformed memop flags",
             ..
         })
     ));
@@ -8745,7 +8754,7 @@ fn malformed_and_invalid_memargs_are_distinguished() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&module_with_memories(&wide_offset)?),
         Err(Error::Invalid {
-            detail: "memory offset"
+            detail: "offset out of range"
         })
     ));
 

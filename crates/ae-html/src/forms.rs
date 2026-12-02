@@ -377,7 +377,7 @@ pub fn is_valid_email_address(value: &str) -> bool {
         return false;
     }
     let mut labels = domain.split('.');
-    if !labels.all(|label| {
+    labels.all(|label| {
         let bytes = label.as_bytes();
         !bytes.is_empty()
             && bytes.len() <= 63
@@ -386,10 +386,7 @@ pub fn is_valid_email_address(value: &str) -> bool {
             && bytes
                 .iter()
                 .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-    }) {
-        return false;
-    }
-    true
+    })
 }
 
 fn is_email_atext_or_dot(byte: u8) -> bool {

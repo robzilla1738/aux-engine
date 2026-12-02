@@ -647,8 +647,7 @@ impl<'a> SpirvBuilder<'a> {
         let field_tys: Vec<Type> = self
             .struct_defs
             .get(sname)
-            .map(|sdef| sdef.fields.iter().map(|f| f.ty.clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|sdef| sdef.fields.iter().map(|f| f.ty.clone()).collect());
         let mut offset = 0u32;
         for (idx, field_ty) in field_tys.iter().enumerate() {
             let align = std430_align(field_ty, &self.struct_defs);
@@ -2261,8 +2260,7 @@ impl<'a> SpirvBuilder<'a> {
                 let field_tys: Vec<Type> = self
                     .struct_defs
                     .get(name.as_str())
-                    .map(|s| s.fields.iter().map(|f| f.ty.clone()).collect())
-                    .unwrap_or_default();
+                    .map_or_default(|s| s.fields.iter().map(|f| f.ty.clone()).collect());
                 let mut member_ids = Vec::with_capacity(field_tys.len() + 1);
                 let mut resolved = Vec::with_capacity(field_tys.len());
                 for ft in &field_tys {

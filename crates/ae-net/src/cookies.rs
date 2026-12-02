@@ -501,15 +501,12 @@ impl CookieStore {
                         return false;
                     }
                 }
-                if !samesite_allows(
+                samesite_allows(
                     c,
                     same_site_for_cookies,
                     is_top_level_navigation,
                     safe_method,
-                ) {
-                    return false;
-                }
-                true
+                )
             })
             .collect();
         matched.sort_by(|a, b| {

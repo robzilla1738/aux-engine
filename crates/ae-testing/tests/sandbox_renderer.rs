@@ -7,21 +7,16 @@ use ae_kernel::RendererPool;
 
 fn locate_renderer_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let current_exe = std::env::current_exe()?;
-    let deps_dir = current_exe
-        .parent()
-        .ok_or("test binary has no parent directory")?;
-    let target_dir = deps_dir
-        .parent()
-        .ok_or("deps directory has no parent target profile directory")?;
-    let binary = target_dir.join("ae-renderer");
-    if !binary.is_file() {
-        return Err(format!(
-            "ae-renderer binary not found at {}; run `cargo build --workspace` first",
-            binary.display()
-        )
-        .into());
+    for dir in current_exe.ancestors().skip(1) {
+        let binary = dir.join("ae-renderer");
+        if binary.is_file() {
+            return Ok(binary);
+        }
     }
-    Ok(binary)
+    Err(
+        "ae-renderer binary not found above the test binary; run `cargo build --workspace` first"
+            .into(),
+    )
 }
 
 #[test]

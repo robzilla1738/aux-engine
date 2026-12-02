@@ -1107,8 +1107,7 @@ fn compute_transitive_globals(module: &ShaderModule) -> HashMap<&str, Vec<&str>>
             let fname = func.name.as_str();
             let callees: Vec<&str> = direct_calls
                 .get(fname)
-                .map(|s| s.iter().copied().collect())
-                .unwrap_or_default();
+                .map_or_default(|s| s.iter().copied().collect());
             let mut to_add = Vec::new();
             for callee in callees {
                 if let Some(cg) = direct_globals.get(callee) {

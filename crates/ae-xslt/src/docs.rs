@@ -101,8 +101,7 @@ impl<'a> DocSet<'a> {
             .borrow()
             .iter()
             .find(|item| item.id == doc_id)
-            .map(|item| item.href.clone())
-            .unwrap_or_default()
+            .map_or_default(|item| item.href.clone())
     }
 
     /// Href of the stylesheet module that contains `tree_index`. The main sheet is `""`.

@@ -176,14 +176,12 @@ fn eval_ok(expression: &[u8], capacity: usize) -> Result<String, String> {
 
 fn cdylib_path() -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|error| error.to_string())?;
-    let deps = exe
-        .parent()
-        .ok_or_else(|| format!("no parent for {}", exe.display()))?;
-    let profile = deps
-        .parent()
-        .ok_or_else(|| format!("no profile directory for {}", deps.display()))?;
     let name = cdylib_file_name();
-    let candidates = [profile.join(name), deps.join(name)];
+    // Cargo places test binaries either in `<target>/<profile>/deps` or, for
+    // cdylib crates, under `<target>/<profile>/build/<pkg>/<hash>/out`. The
+    // cdylib itself always lands in `<target>/<profile>`, so walk up the
+    // executable's ancestors and probe each directory directly.
+    let candidates: Vec<PathBuf> = exe.ancestors().skip(1).map(|dir| dir.join(name)).collect();
     for candidate in &candidates {
         if candidate.is_file() {
             return Ok(candidate.clone());

@@ -219,8 +219,7 @@ impl Document {
             .controls
             .entries
             .get(&control)
-            .map(|entry| entry.custom_validity.clone())
-            .unwrap_or_default();
+            .map_or_default(|entry| entry.custom_validity.clone());
         if !custom.is_empty() {
             return Ok(custom);
         }

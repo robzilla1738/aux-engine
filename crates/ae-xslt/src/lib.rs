@@ -1210,8 +1210,7 @@ impl XsltStylesheet {
                 "decimal-format" => {
                     let attributes = doc
                         .element(n)
-                        .map(|element| element.attributes.clone())
-                        .unwrap_or_default();
+                        .map_or_default(|element| element.attributes.clone());
                     let mut format = number::DecimalFormat::default();
                     let mut name_key = String::new();
                     for attribute in &attributes {

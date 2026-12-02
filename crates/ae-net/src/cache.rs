@@ -401,8 +401,7 @@ impl HttpCache {
             header_combined(&entry.headers, "cache-control").map(|s| s.to_ascii_lowercase());
         let response_directives: Vec<&str> = response_cc
             .as_deref()
-            .map(|cc| cc.split(',').map(str::trim).collect())
-            .unwrap_or_default();
+            .map_or_default(|cc| cc.split(',').map(str::trim).collect());
         if response_directives
             .iter()
             .any(|d| *d == "no-cache" || d.starts_with("no-cache="))
@@ -438,8 +437,7 @@ impl HttpCache {
         }
         let directives: Vec<&str> = request_cc
             .as_deref()
-            .map(|cc| cc.split(',').map(str::trim).collect())
-            .unwrap_or_default();
+            .map_or_default(|cc| cc.split(',').map(str::trim).collect());
         if directives.contains(&"no-cache") {
             return (CacheDecision::Revalidate, Some(entry));
         }

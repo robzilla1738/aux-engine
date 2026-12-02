@@ -252,6 +252,7 @@ impl Document {
         let target = adjusted_target(call.path, call.index).ok_or(DomError::InvalidNode)?;
         let current_index = self.must(current)?;
         let snapshot = self.listeners[current_index].len();
+        #[allow(clippy::needless_range_loop)]
         for listener_index in 0..snapshot {
             let listener = &self.listeners[current_index][listener_index];
             if listener.flags & REMOVED != 0 || listener.type_name != call.type_name {

@@ -3856,10 +3856,7 @@ impl<'gc> Interp<'gc> {
                 return Ok(true);
             }
         }
-        if kind == KIND_WEB_STORAGE && self.storage_named_visible(cell, key)? {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(kind == KIND_WEB_STORAGE && self.storage_named_visible(cell, key)?)
     }
 
     pub(in crate::exec) fn prop_at(

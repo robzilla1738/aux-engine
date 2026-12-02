@@ -4,21 +4,21 @@ use std::process::{Command, Output};
 
 fn binary() -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|error| error.to_string())?;
-    let deps = exe
-        .parent()
-        .ok_or_else(|| format!("no parent for {}", exe.display()))?;
-    let profile = deps
-        .parent()
-        .ok_or_else(|| format!("no profile directory for {}", deps.display()))?;
-    let path = profile.join("ae-shell-headless");
-    if path.is_file() {
-        Ok(path)
-    } else {
-        Err(format!(
-            "ae-shell-headless binary not found at {}",
-            path.display()
-        ))
+    let name = "ae-shell-headless";
+    let candidates: Vec<PathBuf> = exe.ancestors().skip(1).map(|dir| dir.join(name)).collect();
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return Ok(candidate.clone());
+        }
     }
+    Err(format!(
+        "ae-shell-headless binary not found under {}",
+        candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 fn run(args: &[&str]) -> Result<Output, String> {

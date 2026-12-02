@@ -120,6 +120,19 @@ impl Columns {
         self.ce_definition.extend(std::iter::repeat_n(None, extra));
         Ok(())
     }
+
+    pub(crate) fn must(&self, slot: NodeSlot) -> Result<usize, DomError> {
+        let index = slot.index();
+        let generation = self
+            .generation
+            .get(index)
+            .copied()
+            .ok_or(DomError::InvalidNode)?;
+        if generation != slot.generation() || self.kind.get(index) == Some(&NodeKind::Vacant) {
+            return Err(DomError::InvalidNode);
+        }
+        Ok(index)
+    }
 }
 
 /// One HTML document.
@@ -128,7 +141,7 @@ impl Columns {
 /// the document's lifetime, so a get clones that root instead of allocating another cell.
 ///
 /// Popover, dialog, slot distribution, and declarative shadow adoption are absent.
-/// Form control state and the static selection live beside the tree.
+/// Form control state, live ranges, and the document selection live beside the tree.
 #[derive(Debug)]
 pub struct Document {
     slots: Arc<Mutex<SlotAllocator>>,
@@ -144,6 +157,7 @@ pub struct Document {
     pub(crate) observer_queues: Vec<std::collections::VecDeque<crate::types::MutationRecord>>,
     pub(crate) controls: crate::forms::Controls,
     pub(crate) selection: crate::editing::Selection,
+    pub(crate) live_ranges: crate::editing::LiveRangeRegistry,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
 }
@@ -194,6 +208,7 @@ impl Document {
             observer_queues: Vec::new(),
             controls: crate::forms::Controls::default(),
             selection: crate::editing::Selection::default(),
+            live_ranges: crate::editing::LiveRangeRegistry::default(),
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
         };
@@ -552,19 +567,7 @@ impl Document {
     }
 
     pub(crate) fn must(&self, slot: NodeSlot) -> Result<usize, DomError> {
-        let index = slot.index();
-        let generation = self
-            .columns
-            .generation
-            .get(index)
-            .copied()
-            .ok_or(DomError::InvalidNode)?;
-        if generation != slot.generation()
-            || self.columns.kind.get(index) == Some(&NodeKind::Vacant)
-        {
-            return Err(DomError::InvalidNode);
-        }
-        Ok(index)
+        self.columns.must(slot)
     }
 
     pub(crate) fn children(&self, parent: NodeSlot) -> Vec<NodeSlot> {
@@ -811,7 +814,7 @@ impl Document {
         })
     }
 
-    /// Spec: WHATWG DOM §4.2.3, insert. Doctypes, live ranges, and slot assignment are absent.
+    /// Spec: WHATWG DOM §4.2.3, insert. Doctypes and slot assignment are absent.
     fn insert_node(
         &mut self,
         node: NodeSlot,
@@ -839,6 +842,7 @@ impl Document {
             }
             self.queue_child_list(node, &[], &nodes, None, None);
         }
+        self.live_range_pre_insert(parent, child, nodes.len())?;
         let previous = if let Some(reference) = child {
             let index = self.must(reference)?;
             self.columns.previous[index]
@@ -867,6 +871,7 @@ impl Document {
         let previous = self.columns.previous[index];
         let next = self.columns.next[index];
         let parent_connected = self.is_connected(parent)?;
+        self.live_range_pre_remove(node)?;
         self.unlink(node)?;
         self.on_removed(node, parent_connected)?;
         if !suppress {

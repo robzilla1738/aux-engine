@@ -101,8 +101,19 @@ impl<'gc> Interp<'gc> {
                 self.ta_reduce(this, arg(0), arg(1), args.len() >= 2, true)
             }
             native::N_TA_SORT => self.ta_sort(this, arg(0), !args.is_empty()),
-            native::N_TA_FIND => self.ta_find(this, arg(0), arg(1), false),
-            native::N_TA_FIND_INDEX => self.ta_find(this, arg(0), arg(1), true),
+            native::N_TA_FIND => self.ta_find(this, arg(0), arg(1), false, false),
+            native::N_TA_FIND_INDEX => self.ta_find(this, arg(0), arg(1), true, false),
+            native::N_TA_FIND_LAST => self.ta_find(this, arg(0), arg(1), false, true),
+            native::N_TA_FIND_LAST_INDEX => self.ta_find(this, arg(0), arg(1), true, true),
+            native::N_TA_LAST_INDEX_OF => {
+                self.ta_last_index_of(this, arg(0), arg(1), args.len() >= 2)
+            }
+            native::N_TA_COPY_WITHIN => {
+                self.ta_copy_within(this, arg(0), arg(1), arg(2), args.len() >= 3)
+            }
+            native::N_TA_TO_REVERSED => self.ta_to_reversed(this),
+            native::N_TA_TO_SORTED => self.ta_to_sorted(this, arg(0), !args.is_empty()),
+            native::N_TA_WITH => self.ta_with(this, arg(0), arg(1)),
             native::N_TA_SOME => self.ta_predicate(this, arg(0), arg(1), false),
             native::N_TA_EVERY => self.ta_predicate(this, arg(0), arg(1), true),
             native::N_TA_FROM => self.ta_from(this, arg(0), arg(1), arg(2), args.len() >= 2),
@@ -1153,47 +1164,190 @@ impl<'gc> Interp<'gc> {
         comparefn: Val<'gc>,
         has_compare: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let compare = if !has_compare || self.is_undefined(comparefn) {
-            None
-        } else {
-            self.require_callback(comparefn, "TypedArray sort compare")?;
-            Some(comparefn)
-        };
+        let compare = self.sort_compare(comparefn, has_compare)?;
         let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
-        let mut items = Vec::new();
-        for index in 0..len {
-            items.push(self.typed_array_get(cell, index as f64)?);
-        }
-        if let Some(comparefn) = compare {
-            sort_values(&mut items, &mut |left, right| {
-                self.order_by_compare(left, right, comparefn)
-            })?;
-        } else {
-            let bigint = element_is_bigint(self.cell_u32(cell)?);
-            sort_values(&mut items, &mut |left, right| {
-                Ok(self.order_default(left, right, bigint))
-            })?;
-        }
+        let items = self.sorted_copy(cell, compare)?;
         self.element_count(cell)?;
-        for (index, value) in items.into_iter().enumerate() {
-            self.typed_array_set(cell, index as f64, value)?;
-        }
+        self.write_indexed(cell, &items)?;
         Ok(this)
     }
 
-    /// Spec: ECMA-262 §23.2.3.11 and §23.2.3.12.
+    /// Spec: ECMA-262 §23.2.3.33. The result has the same element type.
+    fn ta_to_sorted(
+        &mut self,
+        this: Val<'gc>,
+        comparefn: Val<'gc>,
+        has_compare: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let compare = self.sort_compare(comparefn, has_compare)?;
+        let cell = self.typed_cell(this)?;
+        let kind = self.cell_u32(cell)?;
+        let items = self.sorted_copy(cell, compare)?;
+        let created = self.same_type_create(kind, items.len() as u64)?;
+        let Some(dest) = created.cell else {
+            return Ok(created);
+        };
+        self.write_indexed(dest, &items)?;
+        Ok(created)
+    }
+
+    /// Spec: ECMA-262 §23.2.3.32. The result has the same element type.
+    fn ta_to_reversed(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        let kind = self.cell_u32(cell)?;
+        let mut items = Vec::new();
+        let mut index = len;
+        while index > 0 {
+            index -= 1;
+            items.push(self.typed_array_get(cell, index as f64)?);
+        }
+        let created = self.same_type_create(kind, len)?;
+        let Some(dest) = created.cell else {
+            return Ok(created);
+        };
+        self.write_indexed(dest, &items)?;
+        Ok(created)
+    }
+
+    /// Spec: ECMA-262 §23.2.3.36. The result has the same element type.
+    fn ta_with(
+        &mut self,
+        this: Val<'gc>,
+        index: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        let kind = self.cell_u32(cell)?;
+        let integer = self.to_integer(index)?;
+        let numeric = if element_is_bigint(kind) {
+            let bigint = self.to_bigint(value)?;
+            self.new_bigint(bigint)
+        } else {
+            Val::number(self.to_number(value)?)
+        };
+        let Some(actual) = absolute_index(integer, len) else {
+            return Err(self.range_error("Invalid typed array index"));
+        };
+        let mut items = Vec::new();
+        for slot in 0..len {
+            if slot == actual {
+                items.push(numeric);
+            } else {
+                items.push(self.typed_array_get(cell, slot as f64)?);
+            }
+        }
+        let created = self.same_type_create(kind, len)?;
+        let Some(dest) = created.cell else {
+            return Ok(created);
+        };
+        self.write_indexed(dest, &items)?;
+        Ok(created)
+    }
+
+    /// Spec: ECMA-262 §23.2.3.6. Overlapping copies keep the original bytes.
+    fn ta_copy_within(
+        &mut self,
+        this: Val<'gc>,
+        target: Val<'gc>,
+        start: Val<'gc>,
+        end: Val<'gc>,
+        has_end: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        let target_index = clamp_byte(len, self.to_integer(target)?);
+        let start_index = clamp_byte(len, self.to_integer(start)?);
+        let end_index = if has_end {
+            clamp_byte(len, self.to_integer(end)?)
+        } else {
+            len
+        };
+        let count = end_index
+            .saturating_sub(start_index)
+            .min(len.saturating_sub(target_index));
+        if count == 0 {
+            return Ok(this);
+        }
+        let len_now = self.element_count(cell)?;
+        let count = count
+            .min(len_now.saturating_sub(start_index))
+            .min(len_now.saturating_sub(target_index));
+        if count == 0 {
+            return Ok(this);
+        }
+        let view = self.typed_view(cell)?;
+        let shifted = View {
+            buffer: view.buffer,
+            kind: view.kind,
+            offset: view.offset + start_index * element_size(view.kind) as u64,
+            stored: view.stored,
+        };
+        self.copy_bytes_at(&shifted, &view, count, target_index)?;
+        Ok(this)
+    }
+
+    /// Spec: ECMA-262 §23.2.3.20. `NaN` is not found, and `-0` matches `+0`.
+    fn ta_last_index_of(
+        &mut self,
+        this: Val<'gc>,
+        search: Val<'gc>,
+        from: Val<'gc>,
+        has_from: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        if len == 0 {
+            return Ok(Val::number(-1.0));
+        }
+        let n = if has_from {
+            self.to_integer(from)?
+        } else {
+            (len - 1) as f64
+        };
+        if n == f64::NEG_INFINITY {
+            return Ok(Val::number(-1.0));
+        }
+        let mut index = if n >= 0.0 {
+            if n >= len as f64 { len - 1 } else { n as u64 }
+        } else {
+            let placed = len as f64 + n;
+            if placed < 0.0 {
+                return Ok(Val::number(-1.0));
+            }
+            placed as u64
+        };
+        loop {
+            let value = self.typed_array_get(cell, index as f64)?;
+            if self.strict_eq(value, search)? {
+                return Ok(Val::number(index as f64));
+            }
+            if index == 0 {
+                break;
+            }
+            index -= 1;
+        }
+        Ok(Val::number(-1.0))
+    }
+
+    /// Spec: ECMA-262 §23.2.3.11 through §23.2.3.14.
     fn ta_find(
         &mut self,
         this: Val<'gc>,
         callback: Val<'gc>,
         this_arg: Val<'gc>,
         index_mode: bool,
+        from_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
         let len = self.element_count(cell)?;
         self.require_callback(callback, "TypedArray find callback")?;
-        for index in 0..len {
+        let mut index = if from_end { len } else { 0 };
+        while if from_end { index > 0 } else { index < len } {
+            if from_end {
+                index -= 1;
+            }
             let value = self.typed_array_get(cell, index as f64)?;
             let selected = self.call_value(
                 callback,
@@ -1207,6 +1361,9 @@ impl<'gc> Interp<'gc> {
                 } else {
                     value
                 });
+            }
+            if !from_end {
+                index += 1;
             }
         }
         Ok(if index_mode {
@@ -1730,6 +1887,53 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    fn sort_compare(
+        &mut self,
+        comparefn: Val<'gc>,
+        has_compare: bool,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        if !has_compare || self.is_undefined(comparefn) {
+            Ok(None)
+        } else {
+            self.require_callback(comparefn, "TypedArray sort compare")?;
+            Ok(Some(comparefn))
+        }
+    }
+
+    fn sorted_copy(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        compare: Option<Val<'gc>>,
+    ) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+        let len = self.element_count(cell)?;
+        let mut items = Vec::new();
+        for index in 0..len {
+            items.push(self.typed_array_get(cell, index as f64)?);
+        }
+        if let Some(comparefn) = compare {
+            sort_values(&mut items, &mut |left, right| {
+                self.order_by_compare(left, right, comparefn)
+            })?;
+        } else {
+            let bigint = element_is_bigint(self.cell_u32(cell)?);
+            sort_values(&mut items, &mut |left, right| {
+                Ok(self.order_default(left, right, bigint))
+            })?;
+        }
+        Ok(items)
+    }
+
+    fn write_indexed(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        items: &[Val<'gc>],
+    ) -> Result<(), Fail<'gc>> {
+        for (index, value) in items.iter().copied().enumerate() {
+            self.typed_array_set(cell, index as f64, value)?;
+        }
+        Ok(())
+    }
+
     /// Spec: ECMA-262 §23.2.4.3. `@@species` is absent, so the receiver's constructor is used.
     fn species_create(
         &mut self,
@@ -1744,6 +1948,13 @@ impl<'gc> Interp<'gc> {
             found
         };
         self.typed_array_create(ctor, args, Some(kind))
+    }
+
+    /// Spec: ECMA-262 §23.2.4.2. The built-in constructor for `kind` is used.
+    fn same_type_create(&mut self, kind: u32, len: u64) -> Result<Val<'gc>, Fail<'gc>> {
+        let ctor = self.intrinsic_ctor(kind)?;
+        let len_value = self.exact_len(len)?;
+        self.typed_array_create(ctor, vec![Val::number(len_value)], Some(kind))
     }
 
     /// Spec: ECMA-262 §23.2.4.1.
@@ -1965,6 +2176,23 @@ fn finite_index(value: f64) -> Option<u64> {
         return None;
     }
     Some(value as u64)
+}
+
+fn absolute_index(integer: f64, len: u64) -> Option<u64> {
+    if !integer.is_finite() {
+        return None;
+    }
+    let len_f = len as f64;
+    let value = if integer < 0.0 {
+        len_f + integer
+    } else {
+        integer
+    };
+    if value < 0.0 || value >= len_f || value.fract() != 0.0 {
+        None
+    } else {
+        Some(value as u64)
+    }
 }
 
 fn clamp_byte(len: u64, value: f64) -> u64 {

@@ -133,6 +133,13 @@ pub(crate) const N_TA_SOME: u32 = 184;
 pub(crate) const N_TA_EVERY: u32 = 185;
 pub(crate) const N_TA_FROM: u32 = 186;
 pub(crate) const N_TA_OF: u32 = 187;
+pub(crate) const N_TA_COPY_WITHIN: u32 = 188;
+pub(crate) const N_TA_FIND_LAST: u32 = 189;
+pub(crate) const N_TA_FIND_LAST_INDEX: u32 = 190;
+pub(crate) const N_TA_LAST_INDEX_OF: u32 = 191;
+pub(crate) const N_TA_TO_REVERSED: u32 = 192;
+pub(crate) const N_TA_TO_SORTED: u32 = 193;
+pub(crate) const N_TA_WITH: u32 = 194;
 pub(crate) const N_DATA_VIEW: u32 = 169;
 pub(crate) const N_DV_BUFFER: u32 = 170;
 pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
@@ -141,7 +148,7 @@ pub(crate) const N_DV_GET: u32 = 173;
 pub(crate) const N_DV_SET: u32 = 174;
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
-    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id) || (N_TA_KEYS..=N_TA_OF).contains(&id)
+    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id) || (N_TA_KEYS..=N_TA_WITH).contains(&id)
 }
 
 /// Hidden array of canonical cells for symbol WeakMap keys.
@@ -3535,9 +3542,11 @@ fn rooted_typed_protos<'gc>(
 
 /// Spec: ECMA-262 §23.2, §25.1, and §25.3.
 /// `map`, `filter`, `reduce`, `reduceRight`, `sort`, `find`, `findIndex`,
-/// `some`, `every`, `from`, and `of` are installed. `@@species` is absent, so
-/// `map`, `filter`, `slice`, and `subarray` use the receiver's constructor.
-/// `SharedArrayBuffer` and `Atomics` are not installed.
+/// `findLast`, `findLastIndex`, `some`, `every`, `from`, `of`, `copyWithin`,
+/// `lastIndexOf`, `toReversed`, `toSorted`, and `with` are installed.
+/// `@@species` is absent, so `map`, `filter`, `slice`, and `subarray` use the
+/// receiver's constructor. `toReversed`, `toSorted`, and `with` use the same
+/// element type. `SharedArrayBuffer` and `Atomics` are not installed.
 fn install_buffers<'gc>(
     scope: &mut GcScope<'gc>,
     object_proto: Gc<'gc, JsCell>,
@@ -3743,6 +3752,41 @@ fn install_buffers<'gc>(
                 name: "every",
                 id: N_TA_EVERY,
                 length: 1,
+            },
+            Method {
+                name: "copyWithin",
+                id: N_TA_COPY_WITHIN,
+                length: 2,
+            },
+            Method {
+                name: "findLast",
+                id: N_TA_FIND_LAST,
+                length: 1,
+            },
+            Method {
+                name: "findLastIndex",
+                id: N_TA_FIND_LAST_INDEX,
+                length: 1,
+            },
+            Method {
+                name: "lastIndexOf",
+                id: N_TA_LAST_INDEX_OF,
+                length: 1,
+            },
+            Method {
+                name: "toReversed",
+                id: N_TA_TO_REVERSED,
+                length: 0,
+            },
+            Method {
+                name: "toSorted",
+                id: N_TA_TO_SORTED,
+                length: 1,
+            },
+            Method {
+                name: "with",
+                id: N_TA_WITH,
+                length: 2,
             },
         ],
     )?;

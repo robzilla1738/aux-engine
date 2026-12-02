@@ -193,6 +193,8 @@ pub(crate) const N_STORAGE_SET: u32 = 247;
 pub(crate) const N_STORAGE_REMOVE: u32 = 248;
 pub(crate) const N_STORAGE_CLEAR: u32 = 249;
 pub(crate) const N_WINDOW_STORAGE: u32 = 250;
+pub(crate) const N_ASYNC_RESUME_FULFILL: u32 = 251;
+pub(crate) const N_ASYNC_RESUME_REJECT: u32 = 252;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -1765,6 +1767,8 @@ pub(crate) fn call<'gc>(
         N_PROMISE_FINALLY_CATCH => vm.promise_finally_closure(callee, arg(0), false, construct),
         N_PROMISE_VALUE_THUNK => vm.promise_value_thunk(callee, construct),
         N_PROMISE_REASON_THROWER => vm.promise_reason_thrower(callee, construct),
+        N_ASYNC_RESUME_FULFILL => vm.async_resume(callee, arg(0), false, construct),
+        N_ASYNC_RESUME_REJECT => vm.async_resume(callee, arg(0), true, construct),
         N_STORAGE => vm.storage_constructor(),
         N_STORAGE_LENGTH => vm.storage_length_method(this),
         N_STORAGE_KEY => vm.storage_key_method(this, arg(0)),

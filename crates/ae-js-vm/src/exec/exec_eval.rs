@@ -1008,6 +1008,7 @@ impl<'gc> Interp<'gc> {
             arrow: func.arrow,
             derived: func.derived,
             construct: func.construct,
+            is_async: func.is_async,
             field_inits: func.field_inits.clone(),
         })
     }

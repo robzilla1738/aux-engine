@@ -399,6 +399,10 @@ impl<'gc> Interp<'gc> {
             derived: false,
             constructing: false,
             args: Vec::new(),
+            async_promise: None,
+            async_suspended: false,
+            arg_base: 0,
+            mark_base: 0,
         });
         self.returned = None;
         self.throw_floor = 0;
@@ -433,7 +437,7 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn raise(&mut self) -> Result<(), Fail<'gc>> {
+    pub(crate) fn raise(&mut self) -> Result<(), Fail<'gc>> {
         let value = self
             .exception
             .ok_or_else(|| host("raise without an exception"))?;
@@ -444,11 +448,31 @@ impl<'gc> Interp<'gc> {
             if self.arm_throw(value)? {
                 return Ok(());
             }
-            let entry = self
+            let (entry, dst, async_promise, async_suspended) = self
                 .frames
                 .last()
-                .map(|frame| frame.entry_envs)
-                .unwrap_or(0);
+                .map(|frame| {
+                    (
+                        frame.entry_envs,
+                        frame.return_dst,
+                        frame.async_promise,
+                        frame.async_suspended,
+                    )
+                })
+                .unwrap_or((0, NO_DST, None, false));
+            if let Some(promise) = async_promise {
+                // An exception crossing an async activation boundary rejects
+                // its result promise instead of throwing synchronously into
+                // the caller (ECMA-262 §27.7.5.2).
+                self.async_reject_result(promise, value)?;
+                self.envs.truncate(entry);
+                self.frames.pop();
+                self.exception = None;
+                if !async_suspended {
+                    self.store_result(dst, Val::from_cell(promise))?;
+                }
+                return Ok(());
+            }
             self.envs.truncate(entry);
             self.frames.pop();
         }
@@ -767,6 +791,7 @@ impl<'gc> Interp<'gc> {
                 self.debugger_hits = self.debugger_hits.saturating_add(1);
                 Ok(())
             }
+            Op::Await { dst, src } => self.op_await(dst, src),
         }
     }
 }

@@ -53,6 +53,7 @@ pub fn compile_script(script: &Script) -> Result<Program, CompileError> {
         length: 0,
         strict: script.strict,
         arrow: false,
+        is_async: false,
         derived: false,
         construct: false,
         script: true,
@@ -110,6 +111,7 @@ struct FuncMeta {
     length: u32,
     strict: bool,
     arrow: bool,
+    is_async: bool,
     derived: bool,
     construct: bool,
     script: bool,
@@ -139,6 +141,7 @@ impl Compiler {
             registers: 0,
             strict: meta.strict,
             arrow: meta.arrow,
+            is_async: meta.is_async,
             derived: meta.derived,
             construct: meta.construct,
             script: meta.script,
@@ -1305,6 +1308,7 @@ impl Compiler {
             length: 0,
             strict: true,
             arrow: false,
+            is_async: false,
             derived: false,
             construct: false,
             script: false,
@@ -1344,6 +1348,7 @@ impl Compiler {
             length: 0,
             strict: true,
             arrow: false,
+            is_async: false,
             derived,
             construct: true,
             script: false,
@@ -1396,8 +1401,9 @@ impl Compiler {
             length,
             strict: func.strict || matches!(role, Role::Method | Role::Constructor { .. }),
             arrow,
+            is_async: func.is_async,
             derived,
-            construct,
+            construct: construct && !func.is_async,
             script: false,
         });
         let saved = self.snapshot();
@@ -1476,6 +1482,15 @@ impl Compiler {
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<u32, CompileError> {
         match expr {
+            Expr::Await(inner) => {
+                if !self.functions[self.current].is_async {
+                    return Err(err("'await' is only valid inside an async function"));
+                }
+                let src = self.compile_expr(inner)?;
+                let dst = self.reg()?;
+                self.emit(Op::Await { dst, src });
+                Ok(dst)
+            }
             Expr::Paren(inner) => self.compile_expr(inner),
             Expr::Ident(name) => {
                 let dst = self.reg()?;

@@ -858,6 +858,10 @@ struct Frame<'gc> {
     derived: bool,
     constructing: bool,
     args: Vec<Val<'gc>>,
+    async_promise: Option<Gc<'gc, JsCell>>,
+    async_suspended: bool,
+    arg_base: usize,
+    mark_base: usize,
 }
 
 struct Meta {
@@ -868,6 +872,7 @@ struct Meta {
     arrow: bool,
     derived: bool,
     construct: bool,
+    is_async: bool,
     field_inits: Vec<u32>,
 }
 

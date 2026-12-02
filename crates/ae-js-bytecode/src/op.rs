@@ -33,6 +33,8 @@ pub struct ByteFunc {
     pub strict: bool,
     /// Arrow function. Captures `this` and `new.target`; not constructable.
     pub arrow: bool,
+    /// Async function, method, or arrow (ECMA-262 §25.7).
+    pub is_async: bool,
     /// Derived class constructor (`extends`).
     pub derived: bool,
     /// `[[Construct]]` is present.
@@ -560,6 +562,14 @@ pub enum Op {
     },
     /// `debugger`. The host records it and continues.
     Debugger,
+    /// `await`: capture the current async frame as a promise reaction continuation.
+    /// Execution resumes at the next instruction with `dst` holding the settlement value.
+    Await {
+        /// Destination register.
+        dst: u32,
+        /// Awaited value register.
+        src: u32,
+    },
 }
 
 impl Program {
@@ -593,6 +603,7 @@ impl Program {
             write_u32(&mut out, func.registers);
             out.push(u8::from(func.strict));
             out.push(u8::from(func.arrow));
+            out.push(u8::from(func.is_async));
             out.push(u8::from(func.derived));
             out.push(u8::from(func.construct));
             out.push(u8::from(func.script));
@@ -647,6 +658,7 @@ impl Program {
             let registers = read_u32(bytes, &mut i)?;
             let strict = read_u8(bytes, &mut i)? == 1;
             let arrow = read_u8(bytes, &mut i)? == 1;
+            let is_async = read_u8(bytes, &mut i)? == 1;
             let derived = read_u8(bytes, &mut i)? == 1;
             let construct = read_u8(bytes, &mut i)? == 1;
             let script = read_u8(bytes, &mut i)? == 1;
@@ -667,6 +679,7 @@ impl Program {
                 registers,
                 strict,
                 arrow,
+                is_async,
                 derived,
                 construct,
                 script,
@@ -911,6 +924,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         } => words.extend([58, dst, pattern, flags]),
         Op::RestObj { dst, src, names } => words.extend([59, dst, src, names]),
         Op::Debugger => words.push(60),
+        Op::Await { dst, src } => push3(words, 61, dst, src),
     }
 }
 
@@ -1174,6 +1188,10 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             names: take(words, i)?,
         },
         60 => Op::Debugger,
+        61 => Op::Await {
+            dst: take(words, i)?,
+            src: take(words, i)?,
+        },
         _ => {
             return Err(DecodeError {
                 message: "unknown opcode".to_owned(),

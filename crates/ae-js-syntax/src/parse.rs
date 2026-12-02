@@ -83,13 +83,18 @@ struct Mark {
 struct Parser<'a> {
     lex: Lexer<'a>,
     cur: Token,
+    in_async: bool,
 }
 
 impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Result<Self, SyntaxError> {
         let mut lex = Lexer::new(source);
         let cur = lex.read(true)?;
-        Ok(Self { lex, cur })
+        Ok(Self {
+            lex,
+            cur,
+            in_async: false,
+        })
     }
 
     fn err(&self, message: impl Into<String>) -> SyntaxError {
@@ -213,7 +218,7 @@ impl<'a> Parser<'a> {
                 if self.cur.kind == Tok::Star {
                     return Err(self.err("generators are not implemented"));
                 }
-                let func = self.parse_function(depth + 1, false, false, false)?;
+                let func = self.parse_function(depth + 1, false, false, false, false)?;
                 Ok(Stmt::Function {
                     func,
                     annex_b: annex_ok,
@@ -246,8 +251,16 @@ impl<'a> Parser<'a> {
                 if self.cur_is("async") {
                     let mark = self.mark();
                     self.advance()?;
-                    if self.at_kw(Kw::Function) {
-                        return Err(self.err("async functions are not implemented"));
+                    if self.at_kw(Kw::Function) && !self.cur.newline_before {
+                        self.advance()?;
+                        if self.cur.kind == Tok::Star {
+                            return Err(self.err("async generators are not implemented"));
+                        }
+                        let func = self.parse_function(depth + 1, false, false, false, true)?;
+                        return Ok(Stmt::Function {
+                            func,
+                            annex_b: annex_ok,
+                        });
                     }
                     self.rewind(mark);
                 }
@@ -837,6 +850,11 @@ impl<'a> Parser<'a> {
                 argument: Box::new(argument),
             });
         }
+        if self.cur_is("await") && self.in_async {
+            self.advance()?;
+            let argument = self.parse_unary(depth + 1)?;
+            return Ok(Expr::Await(Box::new(argument)));
+        }
         if self.at_kw(Kw::New) {
             return self.parse_new(depth + 1);
         }
@@ -1013,11 +1031,40 @@ impl<'a> Parser<'a> {
                 if name == "async" {
                     let mark = self.mark();
                     self.advance()?;
-                    if self.ident_text().is_some() && self.lookahead_is_arrow()? {
-                        return Err(self.err("async arrows are not implemented"));
+                    if self.at_kw(Kw::Function) && !self.cur.newline_before {
+                        self.advance()?;
+                        if self.cur.kind == Tok::Star {
+                            return Err(self.err("async generators are not implemented"));
+                        }
+                        return Ok(Expr::Function(self.parse_function(
+                            depth + 1,
+                            true,
+                            false,
+                            false,
+                            true,
+                        )?));
                     }
-                    if self.at_kw(Kw::Function) {
-                        return Err(self.err("async functions are not implemented"));
+                    if !self.cur.newline_before {
+                        if let Some(param) = self.ident_text() {
+                            let arrow_mark = self.mark();
+                            self.advance()?;
+                            if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+                                self.advance()?;
+                                return self.parse_arrow(
+                                    depth + 1,
+                                    vec![BindingElement {
+                                        binding: Binding::Ident(param),
+                                        default: None,
+                                    }],
+                                    None,
+                                    true,
+                                );
+                            }
+                            self.rewind(arrow_mark);
+                        }
+                        if self.cur.kind == Tok::LParen && self.async_paren_is_arrow()? {
+                            return self.parse_paren(depth + 1, true);
+                        }
                     }
                     self.rewind(mark);
                 }
@@ -1035,6 +1082,7 @@ impl<'a> Parser<'a> {
                             default: None,
                         }],
                         None,
+                        false,
                     );
                 }
                 Ok(Expr::Ident(owned))
@@ -1069,6 +1117,7 @@ impl<'a> Parser<'a> {
                     true,
                     false,
                     false,
+                    false,
                 )?))
             }
             Tok::Kw(Kw::Class) => {
@@ -1098,7 +1147,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Regex { pattern, flags })
             }
             Tok::Template { cooked, tail } => self.parse_template(depth + 1, cooked, tail),
-            Tok::LParen => self.parse_paren(depth + 1),
+            Tok::LParen => self.parse_paren(depth + 1, false),
             Tok::LBrack => self.parse_array(depth + 1),
             Tok::LBrace => self.parse_object(depth + 1),
             Tok::Kw(kw) if sloppy_keyword_name(kw).is_some() => {
@@ -1121,12 +1170,41 @@ impl<'a> Parser<'a> {
         Ok(yes)
     }
 
-    fn parse_paren(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
+    /// Scans a parenthesized `async` arrow head without committing to it. The
+    /// delimiter scan is deliberately lexical: malformed input rewinds and is
+    /// then reported by the ordinary expression parser.
+    fn async_paren_is_arrow(&mut self) -> Result<bool, SyntaxError> {
+        let mark = self.mark();
+        let mut depth = 0_u32;
+        let mut yes = false;
+        loop {
+            match self.cur.kind {
+                Tok::LParen | Tok::LBrace | Tok::LBrack => {
+                    depth = depth.saturating_add(1);
+                }
+                Tok::RParen | Tok::RBrace | Tok::RBrack => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        self.advance()?;
+                        yes = self.cur.kind == Tok::Arrow && !self.cur.newline_before;
+                        break;
+                    }
+                }
+                Tok::Eof => break,
+                _ => {}
+            }
+            self.advance()?;
+        }
+        self.rewind(mark);
+        Ok(yes)
+    }
+
+    fn parse_paren(&mut self, depth: u32, is_async: bool) -> Result<Expr, SyntaxError> {
         self.expect(Tok::LParen, "'('")?;
         if self.bump_if(Tok::RParen)? {
             if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
                 self.advance()?;
-                return self.parse_arrow(depth + 1, Vec::new(), None);
+                return self.parse_arrow(depth + 1, Vec::new(), None, is_async);
             }
             return Err(self.err("empty parentheses are not an expression"));
         }
@@ -1158,7 +1236,7 @@ impl<'a> Parser<'a> {
             for item in items {
                 params.push(self.cover_element(item)?);
             }
-            return self.parse_arrow(depth + 1, params, rest);
+            return self.parse_arrow(depth + 1, params, rest, is_async);
         }
         if rest.is_some() {
             return Err(self.err("spread is not valid in a parenthesized expression"));
@@ -1179,17 +1257,24 @@ impl<'a> Parser<'a> {
         depth: u32,
         params: Vec<BindingElement>,
         rest: Option<Box<Binding>>,
+        is_async: bool,
     ) -> Result<Expr, SyntaxError> {
-        let (body, expression, strict) = if self.cur.kind == Tok::LBrace {
-            self.advance()?;
-            let stmts = self.parse_stmt_list(depth + 1, false)?;
-            self.expect(Tok::RBrace, "'}'")?;
-            let strict = has_use_strict(&stmts);
-            (stmts, None, strict)
-        } else {
-            let expr = self.parse_assign(depth + 1, true)?;
-            (Vec::new(), Some(Box::new(expr)), false)
-        };
+        let outer_async = self.in_async;
+        self.in_async = is_async;
+        let parsed = (|| {
+            if self.cur.kind == Tok::LBrace {
+                self.advance()?;
+                let stmts = self.parse_stmt_list(depth + 1, false)?;
+                self.expect(Tok::RBrace, "'}'")?;
+                let strict = has_use_strict(&stmts);
+                Ok((stmts, None, strict))
+            } else {
+                let expr = self.parse_assign(depth + 1, true)?;
+                Ok((Vec::new(), Some(Box::new(expr)), false))
+            }
+        })();
+        self.in_async = outer_async;
+        let (body, expression, strict) = parsed?;
         Ok(Expr::Arrow(Func {
             name: None,
             params,
@@ -1197,6 +1282,7 @@ impl<'a> Parser<'a> {
             body,
             expression,
             arrow: true,
+            is_async,
             strict,
         }))
     }
@@ -1255,9 +1341,30 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_obj_prop(&mut self, depth: u32) -> Result<ObjProp, SyntaxError> {
+        if self.cur_is("async") {
+            let mark = self.mark();
+            self.advance()?;
+            if !self.cur.newline_before
+                && !matches!(
+                    self.cur.kind,
+                    Tok::Colon | Tok::Comma | Tok::RBrace | Tok::LParen | Tok::Eq
+                )
+            {
+                let (async_key, async_name) = self.parse_prop_key(depth)?;
+                if self.cur.kind == Tok::LParen {
+                    let func = self.parse_method_body(depth + 1, async_name, true)?;
+                    return Ok(ObjProp::Method {
+                        key: async_key,
+                        func,
+                        kind: MethodKind::Method,
+                    });
+                }
+            }
+            self.rewind(mark);
+        }
         let (key, method_name) = self.parse_prop_key(depth)?;
         if self.cur.kind == Tok::LParen {
-            let func = self.parse_method_body(depth + 1, method_name)?;
+            let func = self.parse_method_body(depth + 1, method_name, false)?;
             return Ok(ObjProp::Method {
                 key,
                 func,
@@ -1276,7 +1383,7 @@ impl<'a> Parser<'a> {
                     MethodKind::Setter
                 };
                 let (real_key, method_name) = self.parse_prop_key(depth)?;
-                let func = self.parse_method_body(depth + 1, method_name)?;
+                let func = self.parse_method_body(depth + 1, method_name, false)?;
                 return Ok(ObjProp::Method {
                     key: real_key,
                     func,
@@ -1372,6 +1479,7 @@ impl<'a> Parser<'a> {
         expression: bool,
         strict_inherit: bool,
         method: bool,
+        is_async: bool,
     ) -> Result<Func, SyntaxError> {
         let name = if method {
             None
@@ -1385,10 +1493,17 @@ impl<'a> Parser<'a> {
             Some(self.take_name(strict_inherit, false)?)
         };
         self.expect(Tok::LParen, "'('")?;
-        let (params, rest) = self.parse_params(depth + 1)?;
+        let outer_async = self.in_async;
+        self.in_async = false;
+        let params_result = self.parse_params(depth + 1);
+        self.in_async = outer_async;
+        let (params, rest) = params_result?;
         self.expect(Tok::RParen, "')'")?;
         self.expect(Tok::LBrace, "'{'")?;
-        let body = self.parse_stmt_list(depth + 1, false)?;
+        self.in_async = is_async;
+        let body_result = self.parse_stmt_list(depth + 1, false);
+        self.in_async = outer_async;
+        let body = body_result?;
         self.expect(Tok::RBrace, "'}'")?;
         let directive = has_use_strict(&body);
         if directive && params_are_non_simple(&params, rest.as_deref()) {
@@ -1409,12 +1524,18 @@ impl<'a> Parser<'a> {
             body,
             expression: None,
             arrow: false,
+            is_async,
             strict,
         })
     }
 
-    fn parse_method_body(&mut self, depth: u32, name: Option<String>) -> Result<Func, SyntaxError> {
-        let mut func = self.parse_function(depth, true, true, true)?;
+    fn parse_method_body(
+        &mut self,
+        depth: u32,
+        name: Option<String>,
+        is_async: bool,
+    ) -> Result<Func, SyntaxError> {
+        let mut func = self.parse_function(depth, true, true, true, is_async)?;
         func.name = name;
         // ECMA-262 §15.7.1 / §14.3: every method definition is strict mode code.
         func.strict = true;
@@ -1662,7 +1783,7 @@ impl<'a> Parser<'a> {
             if self.cur.kind == Tok::Star {
                 return Err(self.err("generators are not implemented"));
             }
-            let (key, name_hint, kind) = self.parse_class_key(depth)?;
+            let (key, name_hint, kind, method_async) = self.parse_class_key(depth)?;
             if self.cur.kind == Tok::Eq
                 || self.cur.kind == Tok::Semi
                 || self.cur.kind == Tok::RBrace
@@ -1678,7 +1799,7 @@ impl<'a> Parser<'a> {
                     is_static,
                 });
             } else {
-                let func = self.parse_method_body(depth + 1, name_hint)?;
+                let func = self.parse_method_body(depth + 1, name_hint, method_async)?;
                 elements.push(ClassElement::Method {
                     key,
                     func,
@@ -1698,7 +1819,26 @@ impl<'a> Parser<'a> {
     fn parse_class_key(
         &mut self,
         depth: u32,
-    ) -> Result<(PropKey, Option<String>, MethodKind), SyntaxError> {
+    ) -> Result<(PropKey, Option<String>, MethodKind, bool), SyntaxError> {
+        if self.cur_is("async") {
+            let mark = self.mark();
+            self.advance()?;
+            if !self.cur.newline_before
+                && !matches!(
+                    self.cur.kind,
+                    Tok::LParen | Tok::Eq | Tok::Semi | Tok::RBrace | Tok::Comma
+                )
+            {
+                let (key, name) = self.parse_prop_key(depth)?;
+                if self.cur.kind == Tok::LParen {
+                    if matches!(&key, PropKey::Ident(text) | PropKey::String(text) if text == "constructor") {
+                        return Err(self.err("an async constructor is not allowed"));
+                    }
+                    return Ok((key, name, MethodKind::Method, true));
+                }
+            }
+            self.rewind(mark);
+        }
         if self.cur_is("get") || self.cur_is("set") {
             let mark = self.mark();
             let which = if self.cur_is("get") {
@@ -1714,11 +1854,11 @@ impl<'a> Parser<'a> {
                 self.rewind(mark);
             } else {
                 let (key, name) = self.parse_prop_key(depth)?;
-                return Ok((key, name, which));
+                return Ok((key, name, which, false));
             }
         }
         let (key, name) = self.parse_prop_key(depth)?;
-        Ok((key, name, MethodKind::Method))
+        Ok((key, name, MethodKind::Method, false))
     }
 
     fn parse_lhs(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
@@ -1971,7 +2111,8 @@ fn propagate_strict_expr(expr: &mut Expr) {
                 }
             }
         }
-        Expr::Paren(inner)
+        Expr::Await(inner)
+        | Expr::Paren(inner)
         | Expr::Spread(inner)
         | Expr::Unary {
             argument: inner, ..
@@ -2299,7 +2440,9 @@ fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
             }
             Ok(())
         }
-        Expr::Paren(inner) | Expr::Spread(inner) => enforce_strict_expr(inner),
+        Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => {
+            enforce_strict_expr(inner)
+        }
         Expr::Function(func) | Expr::Arrow(func) => enforce_func(func),
         Expr::Class(class) => enforce_class(class),
         Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {

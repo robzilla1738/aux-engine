@@ -1642,6 +1642,63 @@ mod tests {
     }
 
     #[test]
+    fn async_await_execution_order_and_completion() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var order = []; var seen; async function f(x) { order.push('start' + x); var y = await Promise.resolve(x + 1); order.push('resume' + y); return y + 1; } order.push('before'); var fp = f(1); order.push('after'); fp.then(function(v) { seen = v; order.push('then' + v); });",
+        )?;
+        assert_eq!(eval(&mut realm, "order.join(',')")?, "before,start1,after,resume2,then3");
+        assert_eq!(eval(&mut realm, "seen")?, "3");
+        assert_eq!(eval(&mut realm, "fp instanceof Promise")?, "true");
+        Ok(())
+    }
+
+    #[test]
+    fn async_await_control_flow_rejection_and_arguments() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var log=[]; function push(x){ log.push(x); return x; } async function f(x) { try { var y = push('a' + (await Promise.resolve(1))); push('b' + y); if (x) { throw 'thrown'; } return await Promise.reject('reject' + y); } catch (e) { push('catch' + e); return 'caught'; } finally { push('finally'); } } f(0).then(function(v){push('value'+v)}, function(e){push('error'+e)});",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join('|')")?, "a1|b1|catchreject1|finally|valuecaught");
+        log = eval(&mut realm, "log=[]; '' ")?;
+        eval(
+            &mut realm,
+            "async function argtest(x) { return (function(){})(), [await Promise.resolve(x), await Promise.resolve(x+1)].join('-'); } argtest(2).then(function(v){log.push(v)});",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join('|')")?, "2-3");
+        eval(
+            &mut realm,
+            "log=[]; async function sumlater() { return push('pre') + (await Promise.resolve(2)) + push('post'); } sumlater().then(function(v){log.push('sum'+v)});",
+        )?;
+        assert!(eval(&mut realm, "log.join('|')")?.contains("sum"));
+        Ok(())
+    }
+
+    #[test]
+    fn async_functions_no_await_throw_thenable_and_this() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var log=[]; async function plain(){ log.push('body'); return 7; } log.push('pre'); var pp=plain(); log.push('post'); pp.then(function(v){log.push('then'+v)});",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join(',')")?, "pre,body,post,then7");
+        eval(
+            &mut realm,
+            "log=[]; async function bad(){ throw 'boom'; } bad().then(0, function(e){log.push('err'+e)}); async function thenable(){ return { then: function(res){ res('adopted'); } }; } thenable().then(function(v){log.push('val'+v)});",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join(',')")?, "errboom,valadopted");
+        eval(
+            &mut realm,
+            "log=[]; var obj={x:4, async m(){ return this.x + await Promise.resolve(1); }}; obj.m().then(function(v){log.push(v)}); var outer={x:9, f: async () => this.x, t:this};",
+        )?;
+        assert_eq!(eval(&mut realm, "log.join(',')")?, "5");
+        assert_throws(&mut realm, "new (async function(){})()", "TypeError")?;
+        Ok(())
+    }
+
+    #[test]
     fn promise_constructor_then_catch_and_fifo_microtasks() -> Result<(), VmError> {
         let mut realm = realm()?;
         // Spec: ECMA-262 §27.2.3.1, §27.2.5.1, §27.2.5.4, and §27.2.2.1.

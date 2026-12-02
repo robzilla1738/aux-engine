@@ -3871,6 +3871,13 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(), Fail<'gc>> {
         let meta = self.meta(func)?;
         let env_base = self.envs.len();
+        let arg_base = self.arg_stack.len();
+        let mark_base = self.marks.len();
+        let async_promise = if meta.is_async {
+            Some(self.new_async_promise()?)
+        } else {
+            None
+        };
         self.frames.push(Frame {
             func,
             pc: 0,
@@ -3892,6 +3899,10 @@ impl<'gc> Interp<'gc> {
             derived: meta.derived,
             constructing,
             args,
+            async_promise,
+            async_suspended: false,
+            arg_base,
+            mark_base,
         });
         Ok(())
     }
@@ -3961,7 +3972,7 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    fn store_result(&mut self, dst: u32, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+    pub(crate) fn store_result(&mut self, dst: u32, value: Val<'gc>) -> Result<(), Fail<'gc>> {
         if dst == NO_DST || self.frames.is_empty() {
             self.returned = Some(value);
             return Ok(());
@@ -3970,7 +3981,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn finish_return(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let (constructing, derived, this_uninit, this, entry, dst) = {
+        let (constructing, derived, this_uninit, this, entry, dst, async_promise, async_suspended) = {
             let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
             (
                 frame.constructing,
@@ -3982,6 +3993,8 @@ impl<'gc> Interp<'gc> {
                 },
                 frame.entry_envs,
                 frame.return_dst,
+                frame.async_promise,
+                frame.async_suspended,
             )
         };
         let result = if constructing {
@@ -3997,6 +4010,18 @@ impl<'gc> Interp<'gc> {
         } else {
             value
         };
+        if let Some(promise) = async_promise {
+            // `AsyncFunctionComplete` resolves the already-returned result
+            // promise; resolution assimilates thenables through the ordinary
+            // promise resolving procedure (ECMA-262 §27.7.5.2).
+            self.async_resolve_result(promise, result)?;
+            self.envs.truncate(entry);
+            self.frames.pop();
+            if !async_suspended {
+                self.store_result(dst, Val::from_cell(promise))?;
+            }
+            return Ok(());
+        }
         self.envs.truncate(entry);
         self.frames.pop();
         self.store_result(dst, result)

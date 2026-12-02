@@ -354,23 +354,117 @@ impl<'gc> Interp<'gc> {
         self.set(obj, PKey::Index(index), value, obj, true)
     }
 
-    /// Writes one array index as `CreateDataProperty` does when building a
-    /// specification-internal array from a list (ECMA-262 §7.3.17). Unlike an
-    /// ordinary `[[Set]]`, this never invokes inherited accessor setters.
+    /// `CreateDataPropertyOrThrow` (ECMA-262 §7.3.5–7.3.6). Unlike ordinary
+    /// `[[Set]]`, this operation defines or redefines an own data property and
+    /// never invokes an inherited accessor setter.
+    pub(crate) fn create_data_property_or_throw(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        if !self.create_data_property(obj, key, value)? {
+            return Err(self.type_error("Cannot create data property"));
+        }
+        Ok(())
+    }
+
+    /// Array-index convenience form of `CreateDataPropertyOrThrow`, used when
+    /// building arrays required by ECMA-262 §7.3.17 (`CreateArrayFromList`).
     pub(crate) fn create_data_index(
         &mut self,
-        array: Val<'gc>,
+        obj: Val<'gc>,
         index: u32,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        let Some(cell) = array.cell else {
-            return Err(host("CreateArrayFromList target without a cell"));
+        self.create_data_property_or_throw(obj, &PKey::Index(index), value)
+    }
+
+    /// String-keyed convenience form of `CreateDataPropertyOrThrow` for the
+    /// fresh result objects created by built-in algorithms.
+    pub(crate) fn create_data_str(
+        &mut self,
+        obj: Val<'gc>,
+        name: &str,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.create_data_property_or_throw(obj, &parse_key(name), value)
+    }
+
+    fn create_data_property(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+        value: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(false);
         };
-        if self.kind(cell)? != KIND_ARRAY {
-            return Err(host("CreateArrayFromList target is not an array"));
+        let kind = self.kind(cell)?;
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+            && let PKey::Index(index) = key
+        {
+            let current = self.own_property(obj, key)?;
+            if current
+                .as_ref()
+                .is_some_and(|descriptor| !descriptor.configurable)
+            {
+                return Ok(false);
+            }
+            if current.is_none() && !self.flags(cell)?.1 {
+                return Ok(false);
+            }
+            // Canonicalize array-index data in the element table. Removing a
+            // configurable shadowing prop first prevents a later delete from
+            // incorrectly revealing a stale duplicate element entry.
+            if let Some(view) = self.prop_at(cell, key)? {
+                self.remove_prop(cell, view.index)?;
+            }
+            self.write_element(cell, *index, value)?;
+            self.set_array_length_min(cell, index.saturating_add(1))?;
+            return Ok(true);
         }
-        self.write_element(cell, index, value)?;
-        self.set_array_length_min(cell, index.saturating_add(1))
+
+        let current = self.own_property(obj, key)?;
+        if current
+            .as_ref()
+            .is_some_and(|descriptor| !descriptor.configurable)
+        {
+            return Ok(false);
+        }
+        if let Some(view) = self.prop_at(cell, key)? {
+            self.scope
+                .mutate_cell(cell, |object, token| {
+                    let Some(prop) = object.props.get_mut(view.index) else {
+                        return;
+                    };
+                    prop.accessor = false;
+                    prop.writable = true;
+                    prop.enumerable = true;
+                    prop.configurable = true;
+                    prop.getter = token.field_option(None);
+                    prop.setter = token.field_option(None);
+                    write_slot(token, &mut prop.value, value);
+                })
+                .map_err(fail_gc)?;
+            return Ok(true);
+        }
+        if current.is_none() && !self.flags(cell)?.1 {
+            return Ok(false);
+        }
+        if current.is_some() {
+            // Most configurable virtual own descriptors are shadowed correctly
+            // by a real prop because `prop_at` is consulted before them. The
+            // legacy arguments-length descriptor is the exception in this
+            // object model; arguments exotic objects are not yet materialized,
+            // so treat that unsupported representation as an engine invariant
+            // failure instead of silently inventing a second length property.
+            if kind == KIND_ARGUMENTS && is_length(key) {
+                return Err(host("CreateDataProperty on arguments length"));
+            }
+        }
+        self.push_data(cell, key, value, true, true, true)?;
+        Ok(true)
     }
 
     pub(crate) fn has_index(&mut self, obj: Val<'gc>, index: u32) -> Result<bool, Fail<'gc>> {
@@ -451,48 +545,17 @@ impl<'gc> Interp<'gc> {
         desc: &OwnProperty<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let out = self.new_object()?;
-        let Some(cell) = out.cell else {
-            return Err(host("descriptor object without a cell"));
-        };
         if desc.accessor {
             let getter = desc.getter.unwrap_or_else(Val::undef);
             let setter = desc.setter.unwrap_or_else(Val::undef);
-            self.def_val(cell, &PKey::Str("get".to_owned()), getter, true, true, true)?;
-            self.def_val(cell, &PKey::Str("set".to_owned()), setter, true, true, true)?;
+            self.create_data_str(out, "get", getter)?;
+            self.create_data_str(out, "set", setter)?;
         } else {
-            self.def_val(
-                cell,
-                &PKey::Str("value".to_owned()),
-                desc.value,
-                true,
-                true,
-                true,
-            )?;
-            self.def_val(
-                cell,
-                &PKey::Str("writable".to_owned()),
-                Val::bool(desc.writable),
-                true,
-                true,
-                true,
-            )?;
+            self.create_data_str(out, "value", desc.value)?;
+            self.create_data_str(out, "writable", Val::bool(desc.writable))?;
         }
-        self.def_val(
-            cell,
-            &PKey::Str("enumerable".to_owned()),
-            Val::bool(desc.enumerable),
-            true,
-            true,
-            true,
-        )?;
-        self.def_val(
-            cell,
-            &PKey::Str("configurable".to_owned()),
-            Val::bool(desc.configurable),
-            true,
-            true,
-            true,
-        )?;
+        self.create_data_str(out, "enumerable", Val::bool(desc.enumerable))?;
+        self.create_data_str(out, "configurable", Val::bool(desc.configurable))?;
         Ok(out)
     }
 
@@ -504,19 +567,12 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let source = self.to_object(source)?;
         let out = self.new_object()?;
-        let Some(out_cell) = out.cell else {
-            return Err(host("descriptor result object without a cell"));
-        };
         for key in self.own_property_keys(source)? {
             let Some(desc) = self.own_property(source, &key)? else {
                 continue;
             };
             let desc_obj = self.property_descriptor_object(&desc)?;
-            let key = match key {
-                PKey::Index(index) => PKey::Str(index.to_string()),
-                other => other,
-            };
-            self.def_val(out_cell, &key, desc_obj, true, true, true)?;
+            self.create_data_property_or_throw(out, &key, desc_obj)?;
         }
         Ok(out)
     }
@@ -1152,7 +1208,11 @@ impl<'gc> Interp<'gc> {
         .to_owned())
     }
 
-    pub(crate) fn array_push_value(
+    /// Appends to a fresh specification-internal array. This models appending
+    /// to a spec List followed by `CreateArrayFromList` (ECMA-262 §7.3.17), not
+    /// the user-visible `Array.prototype.push` algorithm, so inherited setters
+    /// must not run.
+    pub(crate) fn create_data_push(
         &mut self,
         arr: Val<'gc>,
         value: Val<'gc>,
@@ -1181,7 +1241,7 @@ impl<'gc> Interp<'gc> {
                 return Ok(());
             }
             let value = self.get_str(result, "value")?;
-            self.array_push_value(arr, value)?;
+            self.create_data_push(arr, value)?;
         }
     }
 
@@ -1861,8 +1921,8 @@ impl<'gc> Interp<'gc> {
         } else {
             let value = self.get_index(target_val, index)?;
             let pair = self.new_array()?;
-            self.set_index(pair, 0, key)?;
-            self.set_index(pair, 1, value)?;
+            self.create_data_index(pair, 0, key)?;
+            self.create_data_index(pair, 1, value)?;
             pair
         };
         self.bump_iter(iter)?;
@@ -2118,16 +2178,16 @@ impl<'gc> Interp<'gc> {
                 key
             } else if mode == ITER_SET_ENTRY {
                 let pair = self.new_array()?;
-                self.set_index(pair, 0, key)?;
-                self.set_index(pair, 1, key)?;
+                self.create_data_index(pair, 0, key)?;
+                self.create_data_index(pair, 1, key)?;
                 pair
             } else if mode == ITER_MAP_VALUE {
                 self.map_slot(target, pos, false)?
             } else {
                 let value = self.map_slot(target, pos, false)?;
                 let pair = self.new_array()?;
-                self.set_index(pair, 0, key)?;
-                self.set_index(pair, 1, value)?;
+                self.create_data_index(pair, 0, key)?;
+                self.create_data_index(pair, 1, value)?;
                 pair
             };
             return self.iter_result(yielded, false);
@@ -2340,7 +2400,7 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         }
         let created = self.alloc_with(|_token| JsCell::blank(KIND_ORDINARY))?;
-        self.set_index(table, id, Val::from_cell(created))?;
+        self.create_data_index(table, id, Val::from_cell(created))?;
         Ok(Some(created))
     }
 
@@ -2692,19 +2752,19 @@ impl<'gc> Interp<'gc> {
         let array = self.new_array()?;
         let full = slice_units(&units, found.start, found.end);
         let full = self.new_string(&full)?;
-        self.set_index(array, 0, full)?;
+        self.create_data_index(array, 0, full)?;
         for (offset, group) in found.groups.iter().enumerate() {
             let value = match group {
                 Some(text) => self.new_string(text)?,
                 None => Val::undef(),
             };
             let index = u32::try_from(offset.saturating_add(1)).unwrap_or(u32::MAX);
-            self.set_index(array, index, value)?;
+            self.create_data_index(array, index, value)?;
         }
         let start = u32::try_from(found.start).unwrap_or(u32::MAX);
-        self.set_str(array, "index", Val::number(f64::from(start)), true)?;
+        self.create_data_str(array, "index", Val::number(f64::from(start)))?;
         let input = self.new_string(text)?;
-        self.set_str(array, "input", input, true)?;
+        self.create_data_str(array, "input", input)?;
         Ok(array)
     }
 
@@ -3625,13 +3685,13 @@ impl<'gc> Interp<'gc> {
                 continue;
             }
             let value = self.get_str(src, &key)?;
-            self.set_str(dst, &key, value, true)?;
+            self.create_data_str(dst, &key, value)?;
         }
         if let Some(cell) = src.cell {
             let symbols = self.own_symbols(cell)?;
             for id in symbols {
                 let value = self.get(src, PKey::Sym(id), src)?;
-                self.set(dst, PKey::Sym(id), value, dst, true)?;
+                self.create_data_property_or_throw(dst, &PKey::Sym(id), value)?;
             }
         }
         Ok(())
@@ -4254,8 +4314,8 @@ impl<'gc> Interp<'gc> {
 
     fn iter_result(&mut self, value: Val<'gc>, done: bool) -> Result<Val<'gc>, Fail<'gc>> {
         let obj = self.new_object()?;
-        self.set_str(obj, "value", value, true)?;
-        self.set_str(obj, "done", Val::bool(done), true)?;
+        self.create_data_str(obj, "value", value)?;
+        self.create_data_str(obj, "done", Val::bool(done))?;
         Ok(obj)
     }
 

@@ -762,9 +762,9 @@ impl<'gc> Interp<'gc> {
         let capability = self.new_promise_capability(constructor)?;
         let (promise, resolve, reject) = self.capability_parts(capability)?;
         let obj = self.new_object()?;
-        self.set_str(obj, "promise", promise, true)?;
-        self.set_str(obj, "resolve", resolve, true)?;
-        self.set_str(obj, "reject", reject, true)?;
+        self.create_data_str(obj, "promise", promise)?;
+        self.create_data_str(obj, "resolve", resolve)?;
+        self.create_data_str(obj, "reject", reject)?;
         Ok(obj)
     }
 
@@ -1004,7 +1004,7 @@ impl<'gc> Interp<'gc> {
             if index >= 4_294_967_295.0 {
                 return Err(self.range_error("Promise combinator index exceeds array range"));
             }
-            self.create_data_index(values, index as u32, Val::undef())?;
+            self.create_data_push(values, Val::undef())?;
             let next_promise =
                 self.call_value(promise_resolve, constructor, &[next], CallMode::Call)?;
             let on_fulfilled = self.make_element_function(state, index, N_PROMISE_ALL_ELEMENT)?;
@@ -1037,7 +1037,7 @@ impl<'gc> Interp<'gc> {
             if index >= 4_294_967_295.0 {
                 return Err(self.range_error("Promise combinator index exceeds array range"));
             }
-            self.create_data_index(values, index as u32, Val::undef())?;
+            self.create_data_push(values, Val::undef())?;
             let next_promise =
                 self.call_value(promise_resolve, constructor, &[next], CallMode::Call)?;
             let on_fulfilled =
@@ -1074,7 +1074,7 @@ impl<'gc> Interp<'gc> {
             if index >= 4_294_967_295.0 {
                 return Err(self.range_error("Promise combinator index exceeds array range"));
             }
-            self.create_data_index(errors, index as u32, Val::undef())?;
+            self.create_data_push(errors, Val::undef())?;
             let next_promise =
                 self.call_value(promise_resolve, constructor, &[next], CallMode::Call)?;
             let on_rejected = self.make_element_function(state, index, N_PROMISE_ANY_ELEMENT)?;
@@ -1144,9 +1144,9 @@ impl<'gc> Interp<'gc> {
         let obj = self.new_object()?;
         let status = if fulfill { "fulfilled" } else { "rejected" };
         let status_val = self.new_string(status)?;
-        self.set_str(obj, "status", status_val, true)?;
+        self.create_data_str(obj, "status", status_val)?;
         let key = if fulfill { "value" } else { "reason" };
-        self.set_str(obj, key, argument, true)?;
+        self.create_data_str(obj, key, argument)?;
         let values = self.combinator_values(state)?;
         self.create_data_index(values, index, obj)?;
         self.count_down_and_maybe_resolve(state)?;
@@ -1534,7 +1534,7 @@ impl<'gc> Interp<'gc> {
         let mut record = self.get_iterator_record(iterable)?;
         let array = self.new_array()?;
         while let Some(value) = self.iterator_step_value(&mut record)? {
-            self.array_push_value(array, value)?;
+            self.create_data_push(array, value)?;
         }
         Ok(array)
     }

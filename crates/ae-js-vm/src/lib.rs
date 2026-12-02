@@ -1661,8 +1661,8 @@ mod tests {
             &mut realm,
             "var log=[]; function push(x){ log.push(x); return x; } async function f(x) { try { var y = push('a' + (await Promise.resolve(1))); push('b' + y); if (x) { throw 'thrown'; } return await Promise.reject('reject' + y); } catch (e) { push('catch' + e); return 'caught'; } finally { push('finally'); } } f(0).then(function(v){push('value'+v)}, function(e){push('error'+e)});",
         )?;
-        assert_eq!(eval(&mut realm, "log.join('|')")?, "a1|b1|catchreject1|finally|valuecaught");
-        log = eval(&mut realm, "log=[]; '' ")?;
+        assert_eq!(eval(&mut realm, "log.join('|')")?, "a1|ba1|catchrejecta1|finally|valuecaught");
+        eval(&mut realm, "log=[]; 0")?;
         eval(
             &mut realm,
             "async function argtest(x) { return (function(){})(), [await Promise.resolve(x), await Promise.resolve(x+1)].join('-'); } argtest(2).then(function(v){log.push(v)});",
@@ -1695,6 +1695,43 @@ mod tests {
         )?;
         assert_eq!(eval(&mut realm, "log.join(',')")?, "5");
         assert_throws(&mut realm, "new (async function(){})()", "TypeError")?;
+        Ok(())
+    }
+
+    #[test]
+    fn async_await_suspend_inside_calls_loops_and_finally() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var out=[]; function join3(a,b,c){ return a + ',' + b + ',' + c; } async function f(){ var r = join3('pre', await Promise.resolve('mid'), 'post'); out.push(r); for (var i = 0; i < 2; i++) { var x = await Promise.resolve(i); out.push('loop' + x + ':' + i); } try { return await Promise.resolve('body'); } finally { out.push('finally'); } } f().then(function(v){out.push('ret'+v)});",
+        )?;
+        assert_eq!(eval(&mut realm, "out.join('|')")?, "pre,mid,post|loop0:0|loop1:1|finally|retbody");
+        eval(
+            &mut realm,
+            "out=[]; async function g(){ try { await Promise.reject('no'); return 'unreached'; } finally { out.push('gfinally'); } } g().then(0, function(e){out.push('gerr'+e)});",
+        )?;
+        assert_eq!(eval(&mut realm, "out.join('|')")?, "gfinally|gerrno");
+        Ok(())
+    }
+
+    #[test]
+    fn async_continuation_survives_snapshot_and_gc_across_evals() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var resolveLater; var log=[]; async function f(){ var prefix='kept'; var x = await new Promise(function(resolve){ resolveLater = resolve; }); log.push(prefix + x); return x + 1; } var result = f(); result.then(function(v){ log.push('then' + v); });",
+        )?;
+        let saved = realm.snapshot()?;
+        eval(
+            &mut realm,
+            "for (var i = 0; i < 40; i++) { var garbage = { index: i, values: [i, i + 1] }; } garbage = null;",
+        )?;
+        realm.restore(&saved)?;
+        realm.collect_minor()?;
+        eval(&mut realm, "resolveLater(8);")?;
+        assert_eq!(eval(&mut realm, "log.join(',')")?, "kept8,then9");
+        realm.collect_major()?;
+        assert_eq!(eval(&mut realm, "result instanceof Promise && log.join(',') === 'kept8,then9'")?, "true");
         Ok(())
     }
 

@@ -180,6 +180,9 @@ impl<'a> Parser<'a> {
         if lexical && name == "let" {
             return Err(self.err("'let' is not a valid lexical binding name"));
         }
+        if self.in_async && name == "await" {
+            return Err(self.err("'await' is not a valid binding name in an async function"));
+        }
         if strict && (name == "eval" || name == "arguments") {
             return Err(self.err("cannot bind 'eval' or 'arguments' in strict mode"));
         }
@@ -1259,6 +1262,9 @@ impl<'a> Parser<'a> {
         rest: Option<Box<Binding>>,
         is_async: bool,
     ) -> Result<Expr, SyntaxError> {
+        if is_async && async_params_are_invalid(&params, rest.as_deref()) {
+            return Err(self.err("'await' is not valid in async arrow parameters"));
+        }
         let outer_async = self.in_async;
         self.in_async = is_async;
         let parsed = (|| {
@@ -1481,6 +1487,8 @@ impl<'a> Parser<'a> {
         method: bool,
         is_async: bool,
     ) -> Result<Func, SyntaxError> {
+        let outer_async = self.in_async;
+        self.in_async = false;
         let name = if method {
             None
         } else if expression {
@@ -1492,12 +1500,16 @@ impl<'a> Parser<'a> {
         } else {
             Some(self.take_name(strict_inherit, false)?)
         };
+        if is_async && name.as_deref() == Some("await") {
+            return Err(self.err("'await' is not a valid async function name"));
+        }
         self.expect(Tok::LParen, "'('")?;
-        let outer_async = self.in_async;
-        self.in_async = false;
         let params_result = self.parse_params(depth + 1);
-        self.in_async = outer_async;
         let (params, rest) = params_result?;
+        if is_async && async_params_are_invalid(&params, rest.as_deref()) {
+            self.in_async = outer_async;
+            return Err(self.err("'await' is not valid in async function parameters"));
+        }
         self.expect(Tok::RParen, "')'")?;
         self.expect(Tok::LBrace, "'{'")?;
         self.in_async = is_async;
@@ -1909,6 +1921,98 @@ fn bare_logical(expr: &Expr) -> Option<BinOp> {
         Expr::Paren(_) => None,
         Expr::Binary { op, .. } => Some(*op),
         _ => None,
+    }
+}
+
+fn async_params_are_invalid(params: &[BindingElement], rest: Option<&Binding>) -> bool {
+    params.iter().any(|param| {
+        binding_has_await(&param.binding)
+            || param
+                .default
+                .as_ref()
+                .is_some_and(expr_has_await_syntax)
+    }) || rest.is_some_and(binding_has_await)
+}
+
+fn binding_has_await(binding: &Binding) -> bool {
+    match binding {
+        Binding::Ident(name) => name == "await",
+        Binding::Array { elements, rest } => {
+            elements.iter().flatten().any(|element| {
+                binding_has_await(&element.binding)
+                    || element
+                        .default
+                        .as_ref()
+                        .is_some_and(expr_has_await_syntax)
+            }) || rest.as_deref().is_some_and(binding_has_await)
+        }
+        Binding::Object { props, rest } => {
+            props.iter().any(|prop| {
+                binding_has_await(&prop.binding)
+                    || prop
+                        .default
+                        .as_ref()
+                        .is_some_and(expr_has_await_syntax)
+            }) || rest.as_deref().is_some_and(binding_has_await)
+        }
+    }
+}
+
+/// Finds `await` used as either an operator or an identifier in a parameter
+/// initializer. Nested functions are a new `await` boundary and are therefore
+/// not part of the outer parameter grammar.
+fn expr_has_await_syntax(expr: &Expr) -> bool {
+    match expr {
+        Expr::Await(_) => true,
+        Expr::Ident(name) => name == "await",
+        Expr::Function(_) | Expr::Arrow(_) | Expr::Class(_) => false,
+        Expr::Array(items) => items.iter().flatten().any(expr_has_await_syntax),
+        Expr::Object(props) => props.iter().any(|prop| match prop {
+            ObjProp::Value { value, .. } | ObjProp::Spread(value) => expr_has_await_syntax(value),
+            ObjProp::Method { .. } => false,
+        }),
+        Expr::Paren(inner) | Expr::Spread(inner) => expr_has_await_syntax(inner),
+        Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
+            expr_has_await_syntax(argument)
+        }
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            expr_has_await_syntax(left) || expr_has_await_syntax(right)
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_has_await_syntax(test)
+                || expr_has_await_syntax(consequent)
+                || expr_has_await_syntax(alternate)
+        }
+        Expr::Call {
+            callee, arguments, ..
+        }
+        | Expr::New { callee, arguments } => {
+            expr_has_await_syntax(callee)
+                || arguments.iter().any(|arg| match arg {
+                    Arg::Expr(expr) | Arg::Spread(expr) => expr_has_await_syntax(expr),
+                })
+        }
+        Expr::Member {
+            object, property, ..
+        } => expr_has_await_syntax(object) || expr_has_await_syntax(property),
+        Expr::Sequence(items) => items.iter().any(expr_has_await_syntax),
+        Expr::Template(parts) => parts.iter().any(|part| match part {
+            TemplatePart::Expr(expr) => expr_has_await_syntax(expr),
+            TemplatePart::Text(_) => false,
+        }),
+        Expr::This
+        | Expr::Super
+        | Expr::NewTarget
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::BigInt(_)
+        | Expr::String { .. }
+        | Expr::Regex { .. } => false,
     }
 }
 

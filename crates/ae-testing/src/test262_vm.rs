@@ -521,11 +521,11 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
 
 fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
     match feature {
-        "Array.fromAsync" => Some("Array.fromAsync requires absent Promise support"),
+        "Array.fromAsync" => Some("Array.fromAsync is absent from ae-js-vm"),
         "array-find-from-last" => Some("Array.prototype.findLast/findLastIndex are absent"),
         "array-grouping" => Some("Object.groupBy and Map.groupBy are absent from ae-js-vm"),
-        "async-functions" | "async-iteration" | "top-level-await" | "await-dictionary" => {
-            Some("async functions, async iteration, and jobs are absent from ae-js-vm")
+        "async-iteration" | "top-level-await" | "await-dictionary" => {
+            Some("async iteration, top-level await, and keyed await combinators are absent from ae-js-vm")
         }
         "class-fields-private"
         | "class-fields-private-in"
@@ -839,7 +839,9 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
         | Expr::Regex { .. } => None,
         Expr::Array(items) => items.iter().flatten().find_map(unsupported_in_expr),
         Expr::Object(props) => props.iter().find_map(unsupported_in_obj_prop),
-        Expr::Paren(inner) | Expr::Spread(inner) => unsupported_in_expr(inner),
+        Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => {
+            unsupported_in_expr(inner)
+        }
         Expr::Function(func) | Expr::Arrow(func) => unsupported_in_func(func),
         Expr::Class(class) => unsupported_in_class(class),
         Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {

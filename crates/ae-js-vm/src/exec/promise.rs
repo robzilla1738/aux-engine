@@ -2078,9 +2078,11 @@ impl<'gc> Interp<'gc> {
             arg_base,
             mark_base,
         });
-        if exception_present {
-            self.exception = Some(exception);
-        }
+        self.exception = if exception_present {
+            Some(exception)
+        } else {
+            None
+        };
         Ok((depth, resume_dst))
     }
 

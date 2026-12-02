@@ -55,9 +55,12 @@
 //!
 //! Absent from this tier: modules, `async`, generators, `Proxy`,
 //! `Intl`, `Promise`, `Temporal`, `Date`, `SharedArrayBuffer`, `Atomics`,
-//! `@@species`, and `TypedArray` `from`, `of`, `map`, `filter`, `reduce`,
-//! `sort`, and `find`. `keys` and `entries` are present. `DataView` and the eleven typed-array
-//! kinds, including `BigInt64Array` and `BigUint64Array`, are present.
+//! and `@@species`. Typed-array `map`, `filter`, `slice`, and `subarray` use
+//! the receiver's constructor because `@@species` is undefined. `from`, `of`,
+//! `reduce`, `reduceRight`, `sort`, `find`, `findIndex`, `some`, `every`,
+//! `keys`, and `entries` are present. `findLast`, `toReversed`, `toSorted`,
+//! and `with` are absent. `DataView` and the eleven typed-array kinds,
+//! including `BigInt64Array` and `BigUint64Array`, are present.
 //! Direct `eval` into the caller environment, and an x86-64 or executing JIT, are absent.
 //! The arm64 image from `ae-jit-masm` is not mapped or run.
 
@@ -999,7 +1002,7 @@ mod tests {
         for source in [
             "typeof Uint8Array === 'function' && Uint8Array.BYTES_PER_ELEMENT === 1 && BigInt64Array.BYTES_PER_ELEMENT === 8",
             "Uint8Array.prototype.BYTES_PER_ELEMENT === 1 && Object.getPrototypeOf(Uint8Array.prototype) !== Object.prototype",
-            "Uint8Array.prototype.map === undefined && Uint8Array.prototype.filter === undefined && Uint8Array.prototype.reduce === undefined && Uint8Array.prototype.sort === undefined && Uint8Array.prototype.find === undefined && Uint8Array.from === undefined && Uint8Array.of === undefined",
+            "typeof Uint8Array.prototype.map === 'function' && typeof Uint8Array.prototype.filter === 'function' && typeof Uint8Array.prototype.reduce === 'function' && typeof Uint8Array.prototype.reduceRight === 'function' && typeof Uint8Array.prototype.sort === 'function' && typeof Uint8Array.prototype.find === 'function' && typeof Uint8Array.prototype.findIndex === 'function' && typeof Uint8Array.prototype.some === 'function' && typeof Uint8Array.prototype.every === 'function' && typeof Uint8Array.from === 'function' && typeof Uint8Array.of === 'function' && Uint8Array.prototype.map.length === 1 && Uint8Array.from.length === 1 && Uint8Array.of.length === 0",
             "var keyed = new Uint8Array([10, 20, 30]); var ks = []; for (const k of keyed.keys()) ks.push(k); var es = []; for (const e of keyed.entries()) es.push(e[0] + ':' + e[1]); ks.join(',') === '0,1,2' && es.join(',') === '0:10,1:20,2:30'",
             "var detached = new Uint8Array([1, 2]); var cursor = detached.keys(); var first = cursor.next().value; detached.buffer.transfer(); var threw = false; try { cursor.next(); } catch (e) { threw = e instanceof TypeError; } var created = false; try { detached.entries(); } catch (e) { created = e instanceof TypeError; } first === 0 && threw && created",
             "typeof SharedArrayBuffer === 'undefined' && typeof Atomics === 'undefined'",
@@ -1078,6 +1081,72 @@ mod tests {
         ] {
             assert_throws(&mut realm, source, "RangeError")?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn typed_array_map_filter_reduce_sort_find_from_of() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §23.2.2.1, §23.2.2.2, §23.2.3.8, §23.2.3.10–§23.2.3.12,
+        // §23.2.3.22–§23.2.3.24, §23.2.3.27–§23.2.3.30, and §23.2.4.8.
+        for source in [
+            "var src = new Uint8Array([1, 2, 3]); var out = src.map(function(v) { return v * 2; }); out.join(',') === '2,4,6' && src.join(',') === '1,2,3' && out !== src",
+            "var seen = ''; new Uint8Array([7]).map(function(v, i, a) { seen = v + ',' + i + ',' + a.length; return v; }); seen === '7,0,1'",
+            "new Uint8Array([1, 2, 3, 4]).filter(function(v) { return v % 2 === 0; }).join(',') === '2,4'",
+            "new Uint8Array([1, 2, 3]).reduce(function(a, b) { return a + b; }) === 6",
+            "new Uint8Array([1, 2]).reduce(function(a, b) { return a + b; }, 10) === 13",
+            "new Uint8Array().reduce(function(a, b) { return a + b; }, undefined) === undefined",
+            "var order = []; new Uint8Array([1, 2, 3]).reduceRight(function(acc, v) { order.push(v); return acc; }, 0); order.join(',') === '3,2,1'",
+            "new Uint8Array([3, 1, 2]).sort().join(',') === '1,2,3'",
+            "new Uint8Array([1, 3, 2]).sort(function(a, b) { return b - a; }).join(',') === '3,2,1'",
+            "new Float64Array([NaN, 2, NaN, 1]).sort().join(',') === '1,2,NaN,NaN'",
+            "var zeros = new Float64Array([0, -0]); zeros.sort(); 1 / zeros[0] === -Infinity && 1 / zeros[1] === Infinity",
+            "var flipped = new Float64Array([-0, 0]); flipped.sort(); 1 / flipped[0] === -Infinity && 1 / flipped[1] === Infinity",
+            "new BigInt64Array([10n, -2n, 3n]).sort().join(',') === '-2,3,10'",
+            "var stable = new Uint8Array([3, 1, 2]); var calls = 0; var threw = false; try { stable.sort(function() { calls++; throw new TypeError('stop'); }); } catch (e) { threw = e instanceof TypeError; } threw && calls === 1 && stable.join(',') === '3,1,2'",
+            "new Uint8Array([1, 2, 3]).find(function(v) { return v > 1; }) === 2",
+            "new Uint8Array([1, 2, 3]).find(function(v) { return v > 9; }) === undefined",
+            "new Uint8Array([1, 2, 3]).find(function(v) { return v > this.limit; }, { limit: 2 }) === 3",
+            "new Uint8Array([1, 2, 3]).findIndex(function(v) { return v > 1; }) === 1",
+            "new Uint8Array([1, 2, 3]).findIndex(function(v) { return v > 9; }) === -1",
+            "new Uint8Array([1, 2, 3]).some(function(v) { return v > 2; }) === true && new Uint8Array([1, 2, 3]).every(function(v) { return v > 0; }) === true && new Uint8Array([1, 2, 3]).every(function(v) { return v > 1; }) === false",
+            "new Uint8Array().some(function() { return true; }) === false && new Uint8Array().every(function() { return false; }) === true",
+            "Uint8Array.from([1, 2, 3])[2] === 3",
+            "Uint8Array.from([1, 2, 3], function(v) { return v * 2; }).join(',') === '2,4,6'",
+            "var args = 0; Uint8Array.from([7], function() { args = arguments.length; return 7; }); args === 2",
+            "Uint8Array.from([1], function() { return this.n; }, { n: 9 })[0] === 9",
+            "Uint8Array.from({ 0: 4, 1: 5, length: 2 }).join(',') === '4,5'",
+            "Uint8Array.of(1, 2, 3).join(',') === '1,2,3' && Uint8Array.of().length === 0",
+            "BigUint64Array.of(1n)[0] === 1n",
+            "new BigInt64Array([1n, 2n]).map(function(v) { return v * 3n; })[1] === 6n",
+            "class U extends Uint8Array {} var mapped = new U([1, 2]).map(function(v) { return v + 1; }); mapped instanceof U && mapped[0] === 2 && mapped.length === 2",
+            "U.from([4, 5]) instanceof U && U.from([4, 5])[1] === 5 && U.of(7)[0] === 7",
+            "var base = new U([1, 2, 3, 4]); base.slice(1, 3) instanceof U && base.subarray(1, 2) instanceof U && base.slice(1, 3).constructor === U && base.slice().buffer !== base.buffer && base.subarray(1, 3).buffer === base.buffer",
+            "var reads = 0; var bag = [1]; bag[Symbol.iterator] = function() { reads++; return { next: function() { return { done: true }; } }; }; var blocked = false; try { Uint8Array.from.call({}, bag); } catch (e) { blocked = e instanceof TypeError; } blocked && reads === 0",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        for source in [
+            "new Uint8Array().reduce(function(a, b) { return a + b; })",
+            "new Uint8Array([1]).map(1)",
+            "var untouched = new Uint8Array([3, 1]); untouched.sort(1)",
+            "new Uint8Array([1, 2]).map(function() { return 1n; })",
+            "BigInt64Array.from([1])",
+            "Uint8Array.from(new BigInt64Array([1n]))",
+            "var detached = new Uint8Array([1]); detached.buffer.transfer(); detached.map(function(v) { return v; })",
+            "var grow = new ArrayBuffer(4, { maxByteLength: 16 }); var oob = new Uint8Array(grow, 0, 8); oob.map(function(v) { return v; })",
+            "class Short extends Uint8Array { constructor() { super(0); } } var sample = new Uint8Array([1, 2]); sample.constructor = Short; sample.map(function(v) { return v; })",
+            "Uint8Array.from.call(1, [1])",
+        ] {
+            assert_throws(&mut realm, source, "TypeError")?;
+        }
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var kept = new Uint8Array([3, 1, 2]); var failed = false; try { kept.sort(1); } catch (e) { failed = e instanceof TypeError; } failed && kept.join(',')",
+            )?,
+            "3,1,2"
+        );
         Ok(())
     }
 

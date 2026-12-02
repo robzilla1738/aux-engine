@@ -2,8 +2,11 @@
 //!
 //! Spec: ECMA-262 §6.2.9 (Data Blocks), §7.1.23 (`CanonicalNumericIndexString`),
 //! §23.2 (typed arrays), §25.1 (`ArrayBuffer`), and §25.3 (`DataView`).
-//! `@@species` is not consulted: `slice` and `subarray` use the intrinsic
-//! constructor of the same element type. `SharedArrayBuffer` and `Atomics` are absent.
+//! `@@species` is absent. `map`, `filter`, `slice`, and `subarray` use the
+//! receiver's constructor, which is what `SpeciesConstructor` returns when
+//! `@@species` is undefined. `SharedArrayBuffer` and `Atomics` are absent.
+
+use std::cmp::Ordering;
 
 use ae_gc::{ExternalHandle, ExternalTypeTag, Gc};
 
@@ -12,8 +15,8 @@ use crate::buffer::{
     self, EL_BIGINT64, element_is_bigint, element_name, element_size, is_auto_length,
 };
 use crate::cell::{
-    ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ITER,
-    KIND_TYPED_ARRAY,
+    ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_FUNCTION,
+    KIND_ITER, KIND_TYPED_ARRAY,
 };
 use crate::native::{self, SYM_ITERATOR};
 
@@ -91,6 +94,19 @@ impl<'gc> Interp<'gc> {
             native::N_TA_VALUES => self.ta_values(this),
             native::N_TA_KEYS => self.typed_iterator(this, ITER_TA_KEY),
             native::N_TA_ENTRIES => self.typed_iterator(this, ITER_TA_ENTRY),
+            native::N_TA_MAP => self.ta_map(this, arg(0), arg(1)),
+            native::N_TA_FILTER => self.ta_filter(this, arg(0), arg(1)),
+            native::N_TA_REDUCE => self.ta_reduce(this, arg(0), arg(1), args.len() >= 2, false),
+            native::N_TA_REDUCE_RIGHT => {
+                self.ta_reduce(this, arg(0), arg(1), args.len() >= 2, true)
+            }
+            native::N_TA_SORT => self.ta_sort(this, arg(0), !args.is_empty()),
+            native::N_TA_FIND => self.ta_find(this, arg(0), arg(1), false),
+            native::N_TA_FIND_INDEX => self.ta_find(this, arg(0), arg(1), true),
+            native::N_TA_SOME => self.ta_predicate(this, arg(0), arg(1), false),
+            native::N_TA_EVERY => self.ta_predicate(this, arg(0), arg(1), true),
+            native::N_TA_FROM => self.ta_from(this, arg(0), arg(1), arg(2), args.len() >= 2),
+            native::N_TA_OF => self.ta_of(this, args),
             native::N_DATA_VIEW => {
                 self.data_view_ctor(arg(0), arg(1), arg(2), args.len(), new_target, construct)
             }
@@ -477,6 +493,10 @@ impl<'gc> Interp<'gc> {
 
     fn collect_iter(&mut self, source: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
         let iter = self.get_iterator(source)?;
+        self.drain_iterator(iter)
+    }
+
+    fn drain_iterator(&mut self, iter: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
         let mut values = Vec::new();
         loop {
             let next = match self.get_str(iter, "next") {
@@ -832,6 +852,7 @@ impl<'gc> Interp<'gc> {
         Ok(Val::undef())
     }
 
+    /// Spec: ECMA-262 §23.2.3.30. The view uses the receiver's constructor.
     fn ta_subarray(
         &mut self,
         this: Val<'gc>,
@@ -840,16 +861,21 @@ impl<'gc> Interp<'gc> {
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
         let view = self.typed_view(cell)?;
-        self.require_attached(view.buffer)?;
-        let len = self.exposed_count(&view)?;
         let (from, to) = self.element_range(len, start, end, has_end)?;
         let size = element_size(view.kind) as u64;
-        let offset = view.offset + from * size;
-        let stored = self.exact_len(to - from)?;
-        self.make_typed(view.kind, view.buffer, offset, stored, Val::undef())
+        let offset = self.exact_len(view.offset + from * size)?;
+        let count = self.exact_len(to.saturating_sub(from))?;
+        let buffer = Val::from_cell(view.buffer);
+        self.species_create(
+            this,
+            view.kind,
+            vec![buffer, Val::number(offset), Val::number(count)],
+        )
     }
 
+    /// Spec: ECMA-262 §23.2.3.27. The result uses the receiver's constructor.
     fn ta_slice(
         &mut self,
         this: Val<'gc>,
@@ -858,21 +884,42 @@ impl<'gc> Interp<'gc> {
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
-        let view = self.typed_view(cell)?;
-        self.require_attached(view.buffer)?;
-        let len = self.exposed_count(&view)?;
+        let len = self.element_count(cell)?;
+        let kind = self.cell_u32(cell)?;
         let (from, to) = self.element_range(len, start, end, has_end)?;
-        let count = to - from;
-        let dest = self.alloc_typed_len(view.kind, count, Val::undef())?;
+        let count = to.saturating_sub(from);
+        let count_value = self.exact_len(count)?;
+        let dest = self.species_create(this, kind, vec![Val::number(count_value)])?;
+        if count == 0 {
+            return Ok(dest);
+        }
+        let len_now = self.element_count(cell)?;
+        let from = from.min(len_now);
+        let to = to.min(len_now);
+        let count = to.saturating_sub(from);
+        if count == 0 {
+            return Ok(dest);
+        }
         let Some(dest_cell) = dest.cell else {
             return Ok(dest);
         };
+        let src = self.typed_view(cell)?;
         let dest_view = self.typed_view(dest_cell)?;
-        let shifted = View {
-            offset: view.offset + from * element_size(view.kind) as u64,
-            ..view
-        };
-        self.copy_bytes(&shifted, &dest_view, count)?;
+        if dest_view.kind == src.kind {
+            let shifted = View {
+                offset: src.offset + from * element_size(src.kind) as u64,
+                ..src
+            };
+            self.copy_bytes(&shifted, &dest_view, count)?;
+        } else {
+            let mut values = Vec::new();
+            for index in from..to {
+                values.push(self.load_value(&src, index)?);
+            }
+            for (index, value) in values.into_iter().enumerate() {
+                self.typed_array_set(dest_cell, index as f64, value)?;
+            }
+        }
         Ok(dest)
     }
 
@@ -978,6 +1025,249 @@ impl<'gc> Interp<'gc> {
         } else {
             Val::number(-1.0)
         })
+    }
+
+    /// Spec: ECMA-262 §23.2.3.22. The new array uses the receiver's constructor.
+    fn ta_map(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        this_arg: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        self.require_callback(callback, "TypedArray map callback")?;
+        let kind = self.cell_u32(cell)?;
+        let len_value = self.exact_len(len)?;
+        let created = self.species_create(this, kind, vec![Val::number(len_value)])?;
+        let Some(dest) = created.cell else {
+            return Ok(created);
+        };
+        for index in 0..len {
+            let value = self.typed_array_get(cell, index as f64)?;
+            let mapped = self.call_value(
+                callback,
+                this_arg,
+                &[value, Val::number(index as f64), this],
+                CallMode::Call,
+            )?;
+            self.typed_array_set(dest, index as f64, mapped)?;
+        }
+        Ok(created)
+    }
+
+    /// Spec: ECMA-262 §23.2.3.10. Kept values are collected before the result is allocated.
+    fn ta_filter(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        this_arg: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        self.require_callback(callback, "TypedArray filter callback")?;
+        let mut kept = Vec::new();
+        for index in 0..len {
+            let value = self.typed_array_get(cell, index as f64)?;
+            let selected = self.call_value(
+                callback,
+                this_arg,
+                &[value, Val::number(index as f64), this],
+                CallMode::Call,
+            )?;
+            if self.to_boolean(selected)? {
+                kept.push(value);
+            }
+        }
+        let kind = self.cell_u32(cell)?;
+        let Ok(kept_len) = u64::try_from(kept.len()) else {
+            return Err(self.range_error("Invalid typed array length"));
+        };
+        let kept_value = self.exact_len(kept_len)?;
+        let created = self.species_create(this, kind, vec![Val::number(kept_value)])?;
+        let Some(dest) = created.cell else {
+            return Ok(created);
+        };
+        for (index, value) in kept.into_iter().enumerate() {
+            self.typed_array_set(dest, index as f64, value)?;
+        }
+        Ok(created)
+    }
+
+    /// Spec: ECMA-262 §23.2.3.23 and §23.2.3.24.
+    fn ta_reduce(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        initial: Val<'gc>,
+        has_initial: bool,
+        from_end: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        self.require_callback(callback, "TypedArray reduce callback")?;
+        if len == 0 && !has_initial {
+            return Err(self.type_error("Reduce of empty array with no initial value"));
+        }
+        let mut index = if from_end { len } else { 0 };
+        let mut accumulator = if has_initial {
+            initial
+        } else if from_end {
+            index -= 1;
+            self.typed_array_get(cell, index as f64)?
+        } else {
+            let value = self.typed_array_get(cell, 0.0)?;
+            index = 1;
+            value
+        };
+        if from_end {
+            while index > 0 {
+                index -= 1;
+                let value = self.typed_array_get(cell, index as f64)?;
+                accumulator = self.call_value(
+                    callback,
+                    Val::undef(),
+                    &[accumulator, value, Val::number(index as f64), this],
+                    CallMode::Call,
+                )?;
+            }
+        } else {
+            while index < len {
+                let value = self.typed_array_get(cell, index as f64)?;
+                accumulator = self.call_value(
+                    callback,
+                    Val::undef(),
+                    &[accumulator, value, Val::number(index as f64), this],
+                    CallMode::Call,
+                )?;
+                index += 1;
+            }
+        }
+        Ok(accumulator)
+    }
+
+    /// Spec: ECMA-262 §23.2.3.29. A throwing comparator leaves the array unchanged.
+    fn ta_sort(
+        &mut self,
+        this: Val<'gc>,
+        comparefn: Val<'gc>,
+        has_compare: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let compare = if !has_compare || self.is_undefined(comparefn) {
+            None
+        } else {
+            self.require_callback(comparefn, "TypedArray sort compare")?;
+            Some(comparefn)
+        };
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        let mut items = Vec::new();
+        for index in 0..len {
+            items.push(self.typed_array_get(cell, index as f64)?);
+        }
+        if let Some(comparefn) = compare {
+            sort_values(&mut items, &mut |left, right| {
+                self.order_by_compare(left, right, comparefn)
+            })?;
+        } else {
+            let bigint = element_is_bigint(self.cell_u32(cell)?);
+            sort_values(&mut items, &mut |left, right| {
+                Ok(self.order_default(left, right, bigint))
+            })?;
+        }
+        self.element_count(cell)?;
+        for (index, value) in items.into_iter().enumerate() {
+            self.typed_array_set(cell, index as f64, value)?;
+        }
+        Ok(this)
+    }
+
+    /// Spec: ECMA-262 §23.2.3.11 and §23.2.3.12.
+    fn ta_find(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        this_arg: Val<'gc>,
+        index_mode: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        self.require_callback(callback, "TypedArray find callback")?;
+        for index in 0..len {
+            let value = self.typed_array_get(cell, index as f64)?;
+            let selected = self.call_value(
+                callback,
+                this_arg,
+                &[value, Val::number(index as f64), this],
+                CallMode::Call,
+            )?;
+            if self.to_boolean(selected)? {
+                return Ok(if index_mode {
+                    Val::number(index as f64)
+                } else {
+                    value
+                });
+            }
+        }
+        Ok(if index_mode {
+            Val::number(-1.0)
+        } else {
+            Val::undef()
+        })
+    }
+
+    /// Spec: ECMA-262 §23.2.3.28 and §23.2.3.8.
+    fn ta_predicate(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        this_arg: Val<'gc>,
+        every: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.typed_cell(this)?;
+        let len = self.element_count(cell)?;
+        self.require_callback(callback, "TypedArray predicate")?;
+        for index in 0..len {
+            let value = self.typed_array_get(cell, index as f64)?;
+            let called = self.call_value(
+                callback,
+                this_arg,
+                &[value, Val::number(index as f64), this],
+                CallMode::Call,
+            )?;
+            let selected = self.to_boolean(called)?;
+            if selected != every {
+                return Ok(Val::bool(!every));
+            }
+        }
+        Ok(Val::bool(every))
+    }
+
+    /// Spec: ECMA-262 §23.2.2.1. `this` is the constructor.
+    fn ta_from(
+        &mut self,
+        ctor: Val<'gc>,
+        source: Val<'gc>,
+        mapfn: Val<'gc>,
+        this_arg: Val<'gc>,
+        has_map: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_constructor(ctor)? {
+            return Err(self.type_error("TypedArray constructor is not a constructor"));
+        }
+        let mapper = if !has_map || self.is_undefined(mapfn) {
+            None
+        } else {
+            self.require_callback(mapfn, "TypedArray from mapper")?;
+            Some(mapfn)
+        };
+        let values = self.list_from_source(source)?;
+        self.write_created(ctor, &values, mapper, this_arg)
+    }
+
+    /// Spec: ECMA-262 §23.2.2.2.
+    fn ta_of(&mut self, ctor: Val<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        self.write_created(ctor, args, None, Val::undef())
     }
 
     fn ta_for_each(
@@ -1404,6 +1694,182 @@ impl<'gc> Interp<'gc> {
         Ok(Some(cell))
     }
 
+    fn element_count(&mut self, cell: Gc<'gc, JsCell>) -> Result<u64, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        if self.view_oob(&view)? {
+            return Err(self.type_error("TypedArray is out of bounds"));
+        }
+        self.exposed_count(&view)
+    }
+
+    fn require_callback(&mut self, callback: Val<'gc>, what: &str) -> Result<(), Fail<'gc>> {
+        if self.is_callable(callback)? {
+            Ok(())
+        } else {
+            Err(self.type_error(&format!("{what} is not a function")))
+        }
+    }
+
+    fn is_constructor(&self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = value.cell else {
+            return Ok(false);
+        };
+        if self.kind(cell)? != KIND_FUNCTION {
+            return Ok(false);
+        }
+        Ok(self.scope.get(cell).map_err(fail_gc)?.constructable)
+    }
+
+    fn intrinsic_ctor(&mut self, kind: u32) -> Result<Val<'gc>, Fail<'gc>> {
+        let ctor = self.get_str(Val::from_cell(self.global), element_name(kind))?;
+        if self.is_constructor(ctor)? {
+            Ok(ctor)
+        } else {
+            Err(self.type_error("TypedArray constructor is not a constructor"))
+        }
+    }
+
+    /// Spec: ECMA-262 §23.2.4.3. `@@species` is absent, so the receiver's constructor is used.
+    fn species_create(
+        &mut self,
+        exemplar: Val<'gc>,
+        kind: u32,
+        args: Vec<Val<'gc>>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let found = self.get_str(exemplar, "constructor")?;
+        let ctor = if self.is_undefined(found) {
+            self.intrinsic_ctor(kind)?
+        } else {
+            found
+        };
+        self.typed_array_create(ctor, args, Some(kind))
+    }
+
+    /// Spec: ECMA-262 §23.2.4.1.
+    fn typed_array_create(
+        &mut self,
+        ctor: Val<'gc>,
+        args: Vec<Val<'gc>>,
+        exemplar_kind: Option<u32>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_constructor(ctor)? {
+            return Err(self.type_error("TypedArray constructor is not a constructor"));
+        }
+        let requested = if args.len() == 1 {
+            self.as_number(args[0])
+        } else {
+            None
+        };
+        let created = self.construct(ctor, args)?;
+        let Some(cell) = self.kind_cell(created, KIND_TYPED_ARRAY)? else {
+            return Err(self.type_error("TypedArray constructor returned a non-typed array"));
+        };
+        let len = self.element_count(cell)?;
+        if let Some(requested) = requested {
+            let need = finite_index(requested).unwrap_or(u64::MAX);
+            if len < need {
+                return Err(self.type_error("TypedArray length is shorter than requested"));
+            }
+        }
+        if let Some(kind) = exemplar_kind
+            && element_is_bigint(self.cell_u32(cell)?) != element_is_bigint(kind)
+        {
+            return Err(self.type_error("TypedArray content type does not match"));
+        }
+        Ok(created)
+    }
+
+    fn list_from_source(&mut self, source: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+        let method = self.get(source, PKey::Sym(SYM_ITERATOR), source)?;
+        if self.is_nullish(method) {
+            let object = self.to_object(source)?;
+            return self.array_like_values(object);
+        }
+        if !self.is_callable(method)? {
+            return Err(self.type_error("Value is not iterable"));
+        }
+        let iter = self.call_value(method, source, &[], CallMode::Call)?;
+        if !self.is_object(iter)? {
+            return Err(self.type_error("Iterator is not an object"));
+        }
+        self.drain_iterator(iter)
+    }
+
+    fn array_like_values(&mut self, source: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+        let length = self.get_str(source, "length")?;
+        let length = self.to_integer(length)?;
+        let len = self.list_len(length)?;
+        let mut values = Vec::new();
+        for index in 0..len {
+            values.push(self.value_at(source, index)?);
+        }
+        Ok(values)
+    }
+
+    fn write_created(
+        &mut self,
+        ctor: Val<'gc>,
+        values: &[Val<'gc>],
+        mapper: Option<Val<'gc>>,
+        this_arg: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Ok(len) = u64::try_from(values.len()) else {
+            return Err(self.range_error("Invalid typed array length"));
+        };
+        let len_value = self.exact_len(len)?;
+        let created = self.typed_array_create(ctor, vec![Val::number(len_value)], None)?;
+        let Some(dest) = created.cell else {
+            return Ok(created);
+        };
+        for (index, value) in values.iter().copied().enumerate() {
+            let mapped = if let Some(mapper) = mapper {
+                self.call_value(
+                    mapper,
+                    this_arg,
+                    &[value, Val::number(index as f64)],
+                    CallMode::Call,
+                )?
+            } else {
+                value
+            };
+            self.typed_array_set(dest, index as f64, mapped)?;
+        }
+        Ok(created)
+    }
+
+    /// Spec: ECMA-262 §23.2.4.8. `NaN` from the comparator is `+0`.
+    fn order_by_compare(
+        &mut self,
+        left: Val<'gc>,
+        right: Val<'gc>,
+        comparefn: Val<'gc>,
+    ) -> Result<Ordering, Fail<'gc>> {
+        let value = self.call_value(comparefn, Val::undef(), &[left, right], CallMode::Call)?;
+        let number = self.to_number(value)?;
+        if number.is_nan() {
+            return Ok(Ordering::Equal);
+        }
+        Ok(match number.partial_cmp(&0.0) {
+            Some(order) => order,
+            None => Ordering::Equal,
+        })
+    }
+
+    /// Spec: ECMA-262 §23.2.4.8. `-0` is less than `+0`, and `NaN` sorts last.
+    fn order_default(&self, left: Val<'gc>, right: Val<'gc>, bigint: bool) -> Ordering {
+        if bigint {
+            return match (self.as_bigint(left), self.as_bigint(right)) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                _ => Ordering::Equal,
+            };
+        }
+        order_number(
+            self.as_number(left).unwrap_or(f64::NAN),
+            self.as_number(right).unwrap_or(f64::NAN),
+        )
+    }
+
     fn exact_len(&mut self, len: u64) -> Result<f64, Fail<'gc>> {
         let value = len as f64;
         if value > MAX_INDEX || value as u64 != len {
@@ -1432,6 +1898,62 @@ impl<'gc> Interp<'gc> {
 impl Buf<'_> {
     fn limit(&self) -> u64 {
         if self.resizable { self.max } else { self.len }
+    }
+}
+
+/// Spec: ECMA-262 §23.1.3.30.1. The first abrupt comparison stops the sort.
+fn sort_values<'gc>(
+    items: &mut [Val<'gc>],
+    compare: &mut dyn FnMut(Val<'gc>, Val<'gc>) -> Result<Ordering, Fail<'gc>>,
+) -> Result<(), Fail<'gc>> {
+    if items.len() < 2 {
+        return Ok(());
+    }
+    let mid = items.len() / 2;
+    sort_values(&mut items[..mid], compare)?;
+    sort_values(&mut items[mid..], compare)?;
+    let left = items[..mid].to_vec();
+    let right = items[mid..].to_vec();
+    let mut merged = Vec::new();
+    let mut left_at = 0;
+    let mut right_at = 0;
+    while left_at < left.len() && right_at < right.len() {
+        if compare(left[left_at], right[right_at])? == Ordering::Greater {
+            merged.push(right[right_at]);
+            right_at += 1;
+        } else {
+            merged.push(left[left_at]);
+            left_at += 1;
+        }
+    }
+    merged.extend_from_slice(&left[left_at..]);
+    merged.extend_from_slice(&right[right_at..]);
+    items.copy_from_slice(&merged);
+    Ok(())
+}
+
+/// Spec: ECMA-262 §23.2.4.8.
+fn order_number(left: f64, right: f64) -> Ordering {
+    if left.is_nan() {
+        return if right.is_nan() {
+            Ordering::Equal
+        } else {
+            Ordering::Greater
+        };
+    }
+    if right.is_nan() {
+        return Ordering::Less;
+    }
+    if left == 0.0 && right == 0.0 {
+        return match (left.is_sign_negative(), right.is_sign_negative()) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => Ordering::Equal,
+        };
+    }
+    match left.partial_cmp(&right) {
+        Some(order) => order,
+        None => Ordering::Equal,
     }
 }
 

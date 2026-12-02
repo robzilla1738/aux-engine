@@ -801,6 +801,42 @@ struct TagDecl {
     type_index: u32,
 }
 
+fn valtype_node(vt: Vt) -> Sexp {
+    match vt {
+        Vt::I32 => Sexp::Atom("i32".to_string()),
+        Vt::I64 => Sexp::Atom("i64".to_string()),
+        Vt::F32 => Sexp::Atom("f32".to_string()),
+        Vt::F64 => Sexp::Atom("f64".to_string()),
+        Vt::V128 => Sexp::Atom("v128".to_string()),
+        Vt::Ref { nullable, ht } => {
+            let heap = match ht {
+                Ht::Type(index) => index.to_string(),
+                Ht::Abs(code) => match code {
+                    -0x10 => "func".to_string(),
+                    -0x11 => "extern".to_string(),
+                    -0x12 => "any".to_string(),
+                    -0x13 => "eq".to_string(),
+                    -0x14 => "i31".to_string(),
+                    -0x15 => "struct".to_string(),
+                    -0x16 => "array".to_string(),
+                    -0x0F => "none".to_string(),
+                    -0x0E => "noextern".to_string(),
+                    -0x0D => "nofunc".to_string(),
+                    -0x17 => "exn".to_string(),
+                    -0x0C => "noexn".to_string(),
+                    _ => unreachable!("validated abstract heap type"),
+                },
+            };
+            let mut node = vec![Sexp::Atom("ref".to_string())];
+            if nullable {
+                node.push(Sexp::Atom("null".to_string()));
+            }
+            node.push(Sexp::Atom(heap));
+            Sexp::List(node)
+        }
+    }
+}
+
 struct Compiler {
     type_entries: Vec<TypeEntry>,
     explicit_type_count: u32,
@@ -1534,6 +1570,17 @@ impl Compiler {
             min = count;
             max = Some(count);
         }
+        if addr == AddrType::I32 {
+            let limit = u64::from(u32::MAX);
+            if min > limit || max.is_some_and(|max| max > limit) {
+                return Err(WatError::invalid("table size"));
+            }
+            if max.is_some_and(|max| min > max) {
+                return Err(WatError::invalid(
+                    "size minimum must not be greater than maximum",
+                ));
+            }
+        }
         let index32 = seed.index;
         let index = usize::try_from(index32).map_err(|_| WatError::invalid("too many tables"))?;
         if let Some(part) = &inline_elem {
@@ -1551,6 +1598,16 @@ impl Compiler {
                     ]),
                 ]),
             ];
+            let legacy_nullable = matches!(
+                elem,
+                Vt::Ref {
+                    nullable: true,
+                    ht: Ht::Abs(-0x10 | -0x11),
+                }
+            );
+            if !legacy_nullable {
+                synthetic.push(valtype_node(elem));
+            }
             synthetic.extend(part.iter().skip(1).cloned());
             self.inline_elems.push((index32, synthetic));
         }

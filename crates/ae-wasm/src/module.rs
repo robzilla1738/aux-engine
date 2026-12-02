@@ -167,6 +167,8 @@ pub(crate) enum ElemItem {
 pub(crate) struct ElemSegment {
     pub mode: ElemMode,
     pub kind: ElemKind,
+    /// Element heap type. Legacy function-index segments use abstract `func`.
+    pub heap: HeapType,
     /// False for `(ref ht)`. A nullable segment may store null.
     pub nullable: bool,
     pub funcs: Vec<ElemItem>,
@@ -890,7 +892,12 @@ fn parse_module(bytes: &[u8]) -> Result<Module, Error> {
     // Code precedes the data section, so `memory.init` indices are checked here.
     // `table.init` element indices are checked after the element section is decoded.
     check_data_indices(&module.funcs, module.data.len())?;
-    check_elem_indices(&module.funcs, &module.elements, &module.tables)?;
+    check_elem_indices(
+        &module.types,
+        &module.funcs,
+        &module.elements,
+        &module.tables,
+    )?;
     check_nonnull_tables(&module)?;
     Ok(module)
 }
@@ -1445,6 +1452,7 @@ fn require_table_elem(
     module: &Module,
     index: u32,
     kind: ElemKind,
+    heap: HeapType,
     nullable: bool,
     missing: &'static str,
 ) -> Result<(), Error> {
@@ -1452,86 +1460,27 @@ fn require_table_elem(
         .tables
         .get(to_index(index)?)
         .ok_or(Error::invalid(missing))?;
-    if table.kind != kind || (!table.nullable && nullable) {
+    let segment_ty = ValType::Ref(RefType { nullable, heap });
+    let table_ty = ValType::Ref(RefType {
+        nullable: table.nullable,
+        heap: table.heap,
+    });
+    if table.kind != kind || !val_subtype(&module.types, segment_ty, table_ty) {
         return Err(Error::invalid("type mismatch"));
     }
     Ok(())
 }
 
-/// A defined non-null table must be covered by active elements when every
-/// offset is a constant `i32`. A non-constant offset is checked at instantiation.
+/// A defined non-null table has no default value and therefore must carry an
+/// explicit initializer. Imported tables are already initialized by their
+/// defining instance or host.
 fn check_nonnull_tables(module: &Module) -> Result<(), Error> {
-    for (index, table) in module.tables.iter().enumerate() {
-        if table.nullable
-            || table.imported
-            || table.init.is_some()
-            || table_init_deferred(module, index)?
-        {
-            continue;
-        }
-        let mut ranges = Vec::new();
-        for segment in &module.elements {
-            let ElemMode::Active {
-                table: target,
-                offset,
-            } = segment.mode
-            else {
-                continue;
-            };
-            if to_index(target)? != index {
-                continue;
-            }
-            let ElemOffset::I32(start) = offset else {
-                return Err(Error::broken("element offset"));
-            };
-            let start = u64::from(start);
-            let len =
-                u64::try_from(segment.funcs.len()).map_err(|_| Error::resource("elements"))?;
-            let Some(end) = start.checked_add(len) else {
-                return Err(Error::invalid("uninitialized table"));
-            };
-            ranges
-                .try_reserve(1)
-                .map_err(|_| Error::resource("elements"))?;
-            ranges.push((start, end));
-        }
-        if !ranges_cover(u64::from(table.minimum), &mut ranges) {
-            return Err(Error::invalid("uninitialized table"));
+    for table in &module.tables {
+        if !table.nullable && !table.imported && table.init.is_none() {
+            return Err(Error::invalid("type mismatch"));
         }
     }
     Ok(())
-}
-
-fn table_init_deferred(module: &Module, index: usize) -> Result<bool, Error> {
-    for segment in &module.elements {
-        let ElemMode::Active { table, offset } = segment.mode else {
-            continue;
-        };
-        if to_index(table)? == index && !matches!(offset, ElemOffset::I32(_)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn ranges_cover(minimum: u64, ranges: &mut [(u64, u64)]) -> bool {
-    if minimum == 0 {
-        return true;
-    }
-    ranges.sort_by_key(|range| range.0);
-    let mut cursor = 0u64;
-    for &(start, end) in ranges.iter() {
-        if start > cursor {
-            return false;
-        }
-        if end > cursor {
-            cursor = end;
-        }
-        if cursor >= minimum {
-            return true;
-        }
-    }
-    false
 }
 
 /// Prefix `0x00` is active on table 0. Prefix `0x01` is passive funcref and
@@ -1586,11 +1535,19 @@ fn parse_elements(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Er
 fn parse_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let offset = parse_elem_offset(reader, module)?;
     let funcs = read_elem_funcs(reader, module)?;
-    require_table_elem(module, 0, ElemKind::Func, true, "element table")?;
+    require_table_elem(
+        module,
+        0,
+        ElemKind::Func,
+        HeapType::Abstract(AbstractHeap::Func),
+        false,
+        "unknown table",
+    )?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active { table: 0, offset },
         kind: ElemKind::Func,
-        nullable: true,
+        heap: HeapType::Abstract(AbstractHeap::Func),
+        nullable: false,
         funcs,
     });
     Ok(())
@@ -1605,7 +1562,8 @@ fn parse_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<()
     module.elements.push(ElemSegment {
         mode: ElemMode::Passive,
         kind: ElemKind::Func,
-        nullable: true,
+        heap: HeapType::Abstract(AbstractHeap::Func),
+        nullable: false,
         funcs,
     });
     Ok(())
@@ -1625,7 +1583,8 @@ fn parse_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resul
     module.elements.push(ElemSegment {
         mode: ElemMode::Declarative,
         kind: ElemKind::Func,
-        nullable: true,
+        heap: HeapType::Abstract(AbstractHeap::Func),
+        nullable: false,
         funcs,
     });
     Ok(())
@@ -1644,14 +1603,22 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
         return Err(Error::malformed(kind_at, "element kind"));
     }
     let funcs = read_elem_funcs(reader, module)?;
-    require_table_elem(module, index, ElemKind::Func, true, "table index")?;
+    require_table_elem(
+        module,
+        index,
+        ElemKind::Func,
+        HeapType::Abstract(AbstractHeap::Func),
+        false,
+        "table index",
+    )?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active {
             table: index,
             offset,
         },
         kind: ElemKind::Func,
-        nullable: true,
+        heap: HeapType::Abstract(AbstractHeap::Func),
+        nullable: false,
         funcs,
     });
     Ok(())
@@ -1669,11 +1636,25 @@ fn parse_indexed_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Re
 /// The segment requires a table. An element offset `ref.null` is not an item.
 fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
     let offset = parse_elem_offset(reader, module)?;
-    let funcs = read_elem_ref_funcs(reader, module, ElemKind::Func, false)?;
-    require_table_elem(module, 0, ElemKind::Func, true, "element table")?;
+    let funcs = read_elem_ref_funcs(
+        reader,
+        module,
+        ElemKind::Func,
+        HeapType::Abstract(AbstractHeap::Func),
+        false,
+    )?;
+    require_table_elem(
+        module,
+        0,
+        ElemKind::Func,
+        HeapType::Abstract(AbstractHeap::Func),
+        true,
+        "unknown table",
+    )?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active { table: 0, offset },
         kind: ElemKind::Func,
+        heap: HeapType::Abstract(AbstractHeap::Func),
         nullable: true,
         funcs,
     });
@@ -1691,11 +1672,12 @@ fn parse_expr_active_elem(reader: &mut Reader<'_>, module: &mut Module) -> Resul
 /// is `"element type"`. The segment does not require a table. `table.init`
 /// checks `kind` against the table.
 fn parse_expr_passive_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
-    let (kind, nonnull) = parse_elem_reftype(reader)?;
-    let funcs = read_elem_ref_funcs(reader, module, kind, nonnull)?;
+    let (kind, nonnull, heap) = parse_elem_reftype(reader, &module.types)?;
+    let funcs = read_elem_ref_funcs(reader, module, kind, heap, nonnull)?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Passive,
         kind,
+        heap,
         nullable: !nonnull,
         funcs,
     });
@@ -1720,15 +1702,16 @@ fn parse_expr_indexed_active_elem(
 ) -> Result<(), Error> {
     let index = reader.u32()?;
     let offset = parse_elem_offset(reader, module)?;
-    let (kind, nonnull) = parse_elem_reftype(reader)?;
-    let funcs = read_elem_ref_funcs(reader, module, kind, nonnull)?;
-    require_table_elem(module, index, kind, !nonnull, "table index")?;
+    let (kind, nonnull, heap) = parse_elem_reftype(reader, &module.types)?;
+    let funcs = read_elem_ref_funcs(reader, module, kind, heap, nonnull)?;
+    require_table_elem(module, index, kind, heap, !nonnull, "table index")?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Active {
             table: index,
             offset,
         },
         kind,
+        heap,
         nullable: !nonnull,
         funcs,
     });
@@ -1745,11 +1728,12 @@ fn parse_expr_indexed_active_elem(
 /// `0x64 0x6F`. `ref.null` does not initialize a non-null type. Any other heap
 /// is `"element type"`. The segment does not require a table.
 fn parse_expr_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> Result<(), Error> {
-    let (kind, nonnull) = parse_elem_reftype(reader)?;
-    let funcs = read_elem_ref_funcs(reader, module, kind, nonnull)?;
+    let (kind, nonnull, heap) = parse_elem_reftype(reader, &module.types)?;
+    let funcs = read_elem_ref_funcs(reader, module, kind, heap, nonnull)?;
     module.elements.push(ElemSegment {
         mode: ElemMode::Declarative,
         kind,
+        heap,
         nullable: !nonnull,
         funcs,
     });
@@ -1770,11 +1754,7 @@ fn parse_expr_declarative_elem(reader: &mut Reader<'_>, module: &mut Module) -> 
 /// `"constant expression"`. Prefix `0x04` is always nullable funcref. An
 /// element offset still uses `parse_elem_offset`, so `ref.null` there stays
 /// `"constant expression"`.
-fn elem_ref_type(kind: ElemKind, nullable: bool) -> ValType {
-    let heap = match kind {
-        ElemKind::Func => HeapType::Abstract(AbstractHeap::Func),
-        ElemKind::Extern => HeapType::Abstract(AbstractHeap::Extern),
-    };
+fn elem_ref_type(heap: HeapType, nullable: bool) -> ValType {
     ValType::Ref(RefType { nullable, heap })
 }
 
@@ -1782,6 +1762,7 @@ fn read_elem_ref_funcs(
     reader: &mut Reader<'_>,
     module: &Module,
     kind: ElemKind,
+    heap: HeapType,
     nonnull: bool,
 ) -> Result<Vec<ElemItem>, Error> {
     let count = reader.vec_len()?;
@@ -1800,19 +1781,19 @@ fn read_elem_ref_funcs(
                     nullable: false,
                     heap: HeapType::Index(func.type_index),
                 });
-                let expected = elem_ref_type(kind, !nonnull);
+                let expected = elem_ref_type(heap, !nonnull);
                 if !val_subtype(&module.types, actual, expected) {
                     return Err(Error::invalid("type mismatch"));
                 }
                 ElemItem::Func(Some(index))
             }
             0xD0 => {
-                let heap = const_heap_type(reader.s33()?)?;
+                let item_heap = const_heap_type(reader.s33()?)?;
                 let actual = ValType::Ref(RefType {
                     nullable: true,
-                    heap,
+                    heap: item_heap,
                 });
-                let expected = elem_ref_type(kind, !nonnull);
+                let expected = elem_ref_type(heap, !nonnull);
                 if !val_subtype(&module.types, actual, expected) {
                     return Err(Error::invalid("type mismatch"));
                 }
@@ -1830,7 +1811,7 @@ fn read_elem_ref_funcs(
                 if global.ty.mutable {
                     return Err(Error::invalid("constant global"));
                 }
-                let expected = elem_ref_type(kind, !nonnull);
+                let expected = elem_ref_type(heap, !nonnull);
                 if !val_subtype(&module.types, global.ty.ty, expected) {
                     return Err(Error::invalid("type mismatch"));
                 }
@@ -1851,22 +1832,56 @@ fn read_elem_ref_funcs(
 /// Non-null `(ref func)` `0x64 0x70` is `(Func, true)`. Nullable externref `0x6F`
 /// and `(ref null extern)` `0x63 0x6F` are `(Extern, false)`. Non-null
 /// `(ref extern)` `0x64 0x6F` is `(Extern, true)`. Any other heap is `"element type"`.
-fn parse_elem_reftype(reader: &mut Reader<'_>) -> Result<(ElemKind, bool), Error> {
+fn parse_elem_reftype(
+    reader: &mut Reader<'_>,
+    types: &[DefType],
+) -> Result<(ElemKind, bool, HeapType), Error> {
     match reader.u8()? {
-        0x70 => Ok((ElemKind::Func, false)),
-        0x6F => Ok((ElemKind::Extern, false)),
-        0x63 => parse_elem_heap(reader, false),
-        0x64 => parse_elem_heap(reader, true),
+        0x70 => Ok((
+            ElemKind::Func,
+            false,
+            HeapType::Abstract(AbstractHeap::Func),
+        )),
+        0x6F => Ok((
+            ElemKind::Extern,
+            false,
+            HeapType::Abstract(AbstractHeap::Extern),
+        )),
+        0x63 => parse_elem_heap(reader, false, types),
+        0x64 => parse_elem_heap(reader, true, types),
         _ => Err(Error::unsupported("element type")),
     }
 }
 
-fn parse_elem_heap(reader: &mut Reader<'_>, nonnull: bool) -> Result<(ElemKind, bool), Error> {
-    match reader.s33()? {
-        -16 => Ok((ElemKind::Func, nonnull)),
-        -17 => Ok((ElemKind::Extern, nonnull)),
-        _ => Err(Error::unsupported("element type")),
+fn parse_elem_heap(
+    reader: &mut Reader<'_>,
+    nonnull: bool,
+    types: &[DefType],
+) -> Result<(ElemKind, bool, HeapType), Error> {
+    let value = reader.s33()?;
+    let heap = if value >= 0 {
+        let index = u32::try_from(value).map_err(|_| Error::unsupported("element type"))?;
+        HeapType::Index(index)
+    } else {
+        match value {
+            -16 => HeapType::Abstract(AbstractHeap::Func),
+            -17 => HeapType::Abstract(AbstractHeap::Extern),
+            _ => return Err(Error::unsupported("element type")),
+        }
+    };
+    let ty = ValType::Ref(RefType {
+        nullable: !nonnull,
+        heap,
+    });
+    if !executable_type(types, ty) {
+        return Err(Error::unsupported("element type"));
     }
+    let kind = if matches!(heap, HeapType::Abstract(AbstractHeap::Extern)) {
+        ElemKind::Extern
+    } else {
+        ElemKind::Func
+    };
+    Ok((kind, nonnull, heap))
 }
 
 fn expect_const_end(reader: &mut Reader<'_>) -> Result<(), Error> {

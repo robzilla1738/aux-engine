@@ -372,7 +372,7 @@ fn table_initializer_expressions_fill_tables_before_elements() -> Result<(), Str
           (type $f (func (result i32)))
           (func $f (type $f) (i32.const 7))
           (table $t 4 (ref null $f) (ref.func $f))
-          (elem (table $t) (i32.const 1) func $f)
+          (elem (table $t) (i32.const 1) (ref $f) (ref.func $f))
           (func (export "call") (param i32) (result i32)
             (call_indirect $t (type $f) (local.get 0)))
         )

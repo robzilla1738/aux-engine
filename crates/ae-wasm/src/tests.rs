@@ -1122,7 +1122,7 @@ fn active_element_prefix_04_copies_ref_func() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&no_table),
         Err(Error::Invalid {
-            detail: "element table"
+            detail: "unknown table"
         })
     ));
 
@@ -2823,7 +2823,7 @@ fn direct_call_still_runs_and_other_table_ops_stay_unsupported() -> Result<(), E
     assert!(matches!(
         Module::parse(&bare_elem),
         Err(Error::Invalid {
-            detail: "element table"
+            detail: "unknown table"
         })
     ));
     Ok(())
@@ -7902,7 +7902,10 @@ fn nonnull_funcref_table_returns_funcs_and_calls_indirect() -> Result<(), Error>
             &[3, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x64, 0x70, 0x60, 0, 0],
         )?,
         func_section(&[0, 0, 1, 1, 0, 0, 2, 0, 2])?,
-        section(4, &[1, 0x64, 0x70, 0x01, 2, 3])?,
+        section(
+            4,
+            &[1, 0x40, 0x00, 0x64, 0x70, 0x01, 2, 3, 0xD2, 0x00, 0x0b],
+        )?,
         exports(&[
             ("t", 1, 0),
             ("get0", 0, 2),
@@ -7954,7 +7957,7 @@ fn nonnull_funcref_table_returns_funcs_and_calls_indirect() -> Result<(), Error>
     let from_global = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0, 0])?,
-        section(4, &[1, 0x64, 0x70, 0x00, 2])?,
+        section(4, &[1, 0x40, 0x00, 0x64, 0x70, 0x00, 2, 0xD2, 0x01, 0x0b])?,
         section(6, &[1, 0x64, 0x70, 0x00, 0xD2, 0x01, 0x0b])?,
         exports(&[("t", 1, 0)])?,
         section(
@@ -7971,96 +7974,29 @@ fn nonnull_funcref_table_returns_funcs_and_calls_indirect() -> Result<(), Error>
 }
 
 #[test]
-fn nonnull_funcref_table_rejects_a_partial_initializer() -> Result<(), Error> {
-    let hole = module_bytes(&[
-        section(1, &[1, 0x60, 0, 0])?,
-        func_section(&[0, 0])?,
-        section(4, &[1, 0x64, 0x70, 0x00, 2])?,
-        section(
-            9,
-            &[
-                1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x64, 0x70, 1, 0xD2, 0x00, 0x0b,
-            ],
-        )?,
-        code(&[&[0x00, 0x0b], &[0x00, 0x0b]])?,
-    ]);
-    assert!(matches!(
-        Module::parse(&hole),
-        Err(Error::Invalid {
-            detail: "uninitialized table"
-        })
-    ));
-    assert!(matches!(
-        instantiate(&hole),
-        Err(Error::Invalid {
-            detail: "uninitialized table"
-        })
-    ));
-
-    let legacy = module_bytes(&[
-        section(1, &[1, 0x60, 0, 0])?,
-        func_section(&[0, 0])?,
-        section(4, &[1, 0x64, 0x70, 0x00, 2])?,
-        section(9, &[1, 0x00, 0x41, 0x00, 0x0b, 2, 0, 1])?,
-        code(&[&[0x00, 0x0b], &[0x00, 0x0b]])?,
-    ]);
-    assert!(matches!(
-        Module::parse(&legacy),
-        Err(Error::Invalid {
-            detail: "type mismatch"
-        })
-    ));
-
-    let shifted = module_bytes(&[
-        section(1, &[1, 0x60, 0, 0])?,
-        func_section(&[0])?,
-        section(4, &[1, 0x64, 0x70, 0x00, 2])?,
-        section(6, &[1, 0x7f, 0x00, 0x41, 0x01, 0x0b])?,
-        section(
-            9,
-            &[
-                1, 0x06, 0x00, 0x23, 0x00, 0x0b, 0x64, 0x70, 1, 0xD2, 0x00, 0x0b,
-            ],
-        )?,
-        code(&[&[0x00, 0x0b]])?,
-    ]);
-    let shifted = Module::parse(&shifted)?;
-    assert!(matches!(
-        Instance::instantiate(&shifted, Vec::new()),
-        Err(Error::Trap(Trap::UninitializedElement))
-    ));
-
-    let covered = module_bytes(&[
-        section(1, &[1, 0x60, 0, 0])?,
-        func_section(&[0, 0])?,
-        section(4, &[1, 0x64, 0x70, 0x00, 2])?,
-        section(6, &[1, 0x7f, 0x00, 0x41, 0x00, 0x0b])?,
-        exports(&[("t", 1, 0)])?,
-        section(
-            9,
-            &[
-                1, 0x06, 0x00, 0x23, 0x00, 0x0b, 0x64, 0x70, 2, 0xD2, 0x00, 0x0b, 0xD2, 0x01, 0x0b,
-            ],
-        )?,
-        code(&[&[0x00, 0x0b], &[0x00, 0x0b]])?,
-    ]);
-    assert_eq!(instantiate(&covered)?.table("t")?, &[Some(0), Some(1)]);
-
-    let overlap = module_bytes(&[
-        section(1, &[1, 0x60, 0, 0])?,
-        func_section(&[0, 0])?,
-        section(4, &[1, 0x64, 0x70, 0x00, 2])?,
-        exports(&[("t", 1, 0)])?,
-        section(
-            9,
-            &[
-                2, 0x06, 0x00, 0x41, 0x01, 0x0b, 0x64, 0x70, 1, 0xD2, 0x01, 0x0b, 0x06, 0x00, 0x41,
-                0x00, 0x0b, 0x64, 0x70, 1, 0xD2, 0x00, 0x0b,
-            ],
-        )?,
-        code(&[&[0x00, 0x0b], &[0x00, 0x0b]])?,
-    ]);
-    assert_eq!(instantiate(&overlap)?.table("t")?, &[Some(0), Some(1)]);
+fn nonnull_funcref_table_requires_an_initializer() -> Result<(), Error> {
+    // Active elements cannot make a non-null table type valid: without an
+    // explicit table initializer there is no default value for the table.
+    for payload in [
+        vec![
+            1, 0x06, 0x00, 0x41, 0x00, 0x0b, 0x64, 0x70, 1, 0xD2, 0x00, 0x0b,
+        ],
+        vec![1, 0x00, 0x41, 0x00, 0x0b, 2, 0, 1],
+    ] {
+        let bytes = module_bytes(&[
+            section(1, &[1, 0x60, 0, 0])?,
+            func_section(&[0, 0])?,
+            section(4, &[1, 0x64, 0x70, 0x00, 2])?,
+            section(9, &payload)?,
+            code(&[&[0x00, 0x0b], &[0x00, 0x0b]])?,
+        ]);
+        assert!(matches!(
+            Module::parse(&bytes),
+            Err(Error::Invalid {
+                detail: "type mismatch"
+            })
+        ));
+    }
     Ok(())
 }
 
@@ -8185,7 +8121,7 @@ fn nonnull_externref_table_reads_an_immutable_global() -> Result<(), Error> {
         section(1, &[1, 0x60, 0, 1, 0x64, 0x6F])?,
         section(2, &[1, 1, b'e', 1, b'g', 0x03, 0x64, 0x6F, 0x00])?,
         func_section(&[0])?,
-        section(4, &[1, 0x64, 0x6F, 0x00, 1])?,
+        section(4, &[1, 0x40, 0x00, 0x64, 0x6F, 0x00, 1, 0x23, 0x00, 0x0b])?,
         exports(&[("t", 1, 0), ("get", 0, 0)])?,
         section(
             9,
@@ -8324,7 +8260,12 @@ fn nonnull_table_copy_fills_a_nullable_table() -> Result<(), Error> {
     let bytes = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0, 0])?,
-        section(4, &[2, 0x70, 0x00, 1, 0x64, 0x70, 0x00, 1])?,
+        section(
+            4,
+            &[
+                2, 0x70, 0x00, 1, 0x40, 0x00, 0x64, 0x70, 0x00, 1, 0xD2, 0x00, 0x0b,
+            ],
+        )?,
         exports(&[("dst", 1, 0), ("src", 1, 1), ("copy", 0, 1)])?,
         section(
             9,
@@ -8349,7 +8290,12 @@ fn nonnull_table_copy_fills_a_nullable_table() -> Result<(), Error> {
     let backward = module_bytes(&[
         section(1, &[1, 0x60, 0, 0])?,
         func_section(&[0, 0])?,
-        section(4, &[2, 0x70, 0x00, 1, 0x64, 0x70, 0x00, 1])?,
+        section(
+            4,
+            &[
+                2, 0x70, 0x00, 1, 0x40, 0x00, 0x64, 0x70, 0x00, 1, 0xD2, 0x00, 0x0b,
+            ],
+        )?,
         section(
             9,
             &[

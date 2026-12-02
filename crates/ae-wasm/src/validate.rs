@@ -219,6 +219,7 @@ pub(crate) fn check_data_indices(funcs: &[Func], data_count: usize) -> Result<()
 /// does not write the table. `table.init` also requires the segment's element
 /// type to match the table. A mismatch is `"type mismatch"` and writes nothing.
 pub(crate) fn check_elem_indices(
+    types: &[DefType],
     funcs: &[Func],
     elements: &[ElemSegment],
     tables: &[Table],
@@ -249,7 +250,15 @@ pub(crate) fn check_elem_indices(
             let table_ty = tables
                 .get(to_index(table)?)
                 .ok_or(Error::invalid("table index"))?;
-            if table_ty.kind != segment.kind || (!table_ty.nullable && segment.nullable) {
+            let segment_ty = ValType::Ref(RefType {
+                nullable: segment.nullable,
+                heap: segment.heap,
+            });
+            let table_ref_ty = ValType::Ref(RefType {
+                nullable: table_ty.nullable,
+                heap: table_ty.heap,
+            });
+            if table_ty.kind != segment.kind || !val_subtype(types, segment_ty, table_ref_ty) {
                 return Err(Error::invalid("type mismatch"));
             }
         }
@@ -2256,7 +2265,15 @@ impl Checker<'_> {
             .tables
             .get(to_index(src)?)
             .ok_or(Error::invalid("table index"))?;
-        if dst_table.kind != src_table.kind || (!dst_table.nullable && src_table.nullable) {
+        let src_ty = ValType::Ref(RefType {
+            nullable: src_table.nullable,
+            heap: src_table.heap,
+        });
+        let dst_ty = ValType::Ref(RefType {
+            nullable: dst_table.nullable,
+            heap: dst_table.heap,
+        });
+        if dst_table.kind != src_table.kind || !val_subtype(self.types, src_ty, dst_ty) {
             return Err(Error::invalid("type mismatch"));
         }
         self.pop_expect(ValType::I32)?;

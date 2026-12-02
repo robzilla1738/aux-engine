@@ -1,7 +1,7 @@
 //! Explicit-stack backtracker for patterns with backreferences, and for
 //! quantifiers the linear automaton declines to unroll.
 //!
-//! Spec: ECMA-262 §22.2.2.10 (backreferences) and §22.2.2 (leftmost-first
+//! Spec: ECMA-262 §22.2.2.7.2 (`BackreferenceMatcher`) and §22.2.2 (leftmost-first
 //! alternatives, greedy quantifiers tried before shorter ones). An unmatched
 //! backreference matches the empty string. Empty quantifier bodies do not
 //! spin: a repetition that makes no progress satisfies the rest of a nullable
@@ -391,10 +391,10 @@ fn eat_char(input: &[u16], ip: usize, cp: u32, flags: Flags, backward: bool) -> 
     let unicode = flags.unicode || cp > 0xFFFF;
     if backward {
         let (got, n) = prev_atom(input, ip, unicode)?;
-        text::fold_eq(got, cp, flags.ignore_case).then_some(ip.checked_sub(n)?)
+        text::fold_eq(got, cp, flags).then_some(ip.checked_sub(n)?)
     } else {
         let (got, n) = read_atom(input, ip, unicode)?;
-        text::fold_eq(got, cp, flags.ignore_case).then_some(ip.checked_add(n)?)
+        text::fold_eq(got, cp, flags).then_some(ip.checked_add(n)?)
     }
 }
 
@@ -443,6 +443,9 @@ fn eat_backref(
     if start > end || end > input.len() {
         return Some(ip);
     }
+    if flags.unicode {
+        return eat_backref_unicode(input, ip, start, end, flags, backward);
+    }
     let cap = input.get(start..end)?;
     if backward {
         if ip < cap.len() {
@@ -450,7 +453,7 @@ fn eat_backref(
         }
         for (offset, unit) in cap.iter().rev().enumerate() {
             let got = u32::from(*input.get(ip - 1 - offset)?);
-            if !text::fold_eq(got, u32::from(*unit), flags.ignore_case) {
+            if !text::fold_eq(got, u32::from(*unit), flags) {
                 return None;
             }
         }
@@ -458,7 +461,7 @@ fn eat_backref(
     } else {
         for (offset, unit) in cap.iter().enumerate() {
             let got = u32::from(*input.get(ip + offset)?);
-            if !text::fold_eq(got, u32::from(*unit), flags.ignore_case) {
+            if !text::fold_eq(got, u32::from(*unit), flags) {
                 return None;
             }
         }
@@ -466,24 +469,79 @@ fn eat_backref(
     }
 }
 
+/// Compares a Unicode-mode backreference as encoded code points rather than as
+/// isolated UTF-16 units. This matters for astral case pairs such as Deseret:
+/// Canonicalize operates on the code point, not independently on its surrogates
+/// (ECMA-262 §22.2.2.7.2-§22.2.2.7.3).
+fn eat_backref_unicode(
+    input: &[u16],
+    ip: usize,
+    start: usize,
+    end: usize,
+    flags: Flags,
+    backward: bool,
+) -> Option<usize> {
+    if backward {
+        let mut capture_at = end;
+        let mut target_at = ip;
+        while capture_at > start {
+            let (capture_cp, capture_units) = prev_atom(input, capture_at, true)?;
+            if capture_at.checked_sub(capture_units)? < start {
+                return None;
+            }
+            let (target_cp, target_units) = prev_atom(input, target_at, true)?;
+            if !text::fold_eq(target_cp, capture_cp, flags) {
+                return None;
+            }
+            capture_at = capture_at.checked_sub(capture_units)?;
+            target_at = target_at.checked_sub(target_units)?;
+        }
+        Some(target_at)
+    } else {
+        let mut capture_at = start;
+        let mut target_at = ip;
+        while capture_at < end {
+            let (capture_cp, capture_units) = read_atom(input, capture_at, true)?;
+            if capture_at.checked_add(capture_units)? > end {
+                return None;
+            }
+            let (target_cp, target_units) = read_atom(input, target_at, true)?;
+            if !text::fold_eq(target_cp, capture_cp, flags) {
+                return None;
+            }
+            capture_at = capture_at.checked_add(capture_units)?;
+            target_at = target_at.checked_add(target_units)?;
+        }
+        Some(target_at)
+    }
+}
+
 fn saves_to_match(input: &[u16], saves: &[Option<usize>], at: usize) -> Match {
     let start = saves.first().copied().flatten().unwrap_or(at);
     let end = saves.get(1).copied().flatten().unwrap_or(start);
     let mut groups = Vec::new();
+    let mut group_spans = Vec::new();
     let mut index = 0;
     while index + 1 < saves.len() {
         let left = saves.get(index).copied().flatten();
         let right = saves.get(index + 1).copied().flatten();
-        let text = match (left, right) {
+        let span = match (left, right) {
             (Some(left), Some(right)) if left <= right && right <= input.len() => {
-                input.get(left..right).map(<[u16]>::to_vec)
+                Some((left, right))
             }
             _ => None,
         };
+        let text = span.and_then(|(left, right)| input.get(left..right).map(<[u16]>::to_vec));
         groups.push(text);
+        group_spans.push(span);
         index += 2;
     }
-    Match { start, end, groups }
+    Match {
+        start,
+        end,
+        groups,
+        group_spans,
+    }
 }
 
 fn step_limit(code: usize, input_len: usize) -> u64 {
@@ -555,7 +613,7 @@ impl Compiler {
                 Ok(())
             }
             Kind::Alt(parts) => self.alt(parts),
-            Kind::Capture { index, body } => {
+            Kind::Capture { index, body, .. } => {
                 let start = index.saturating_mul(2);
                 let end = start.saturating_add(1);
                 let (open, close) = if self.swap_caps {
@@ -751,8 +809,9 @@ fn reverse_node(node: &Node) -> Node {
             lazy: *lazy,
             min_saturates: *min_saturates,
         },
-        Kind::Capture { index, body } => Kind::Capture {
+        Kind::Capture { index, name, body } => Kind::Capture {
             index: *index,
+            name: name.clone(),
             body: Box::new(reverse_node(body)),
         },
         Kind::Look {

@@ -43,6 +43,9 @@ pub enum Kind {
     Capture {
         /// 1-based group index.
         index: u16,
+        /// ECMA-262 §22.2.1 `GroupName`, decoded to its canonical string.
+        /// `None` is an unnamed capture.
+        name: Option<String>,
         /// Group body.
         body: Box<Node>,
     },
@@ -101,10 +104,24 @@ pub enum Anchor {
     NonWordBoundary,
 }
 
+/// Metadata for one named capturing group.
+///
+/// Spec: ECMA-262 §22.2.1 (`GroupSpecifier` / `GroupName`) and §22.2.1.10
+/// (`CapturingGroupName`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedCapture {
+    /// 1-based capture index used by numeric backreferences and result arrays.
+    pub index: u16,
+    /// Canonical decoded group name. Unicode escape sequences in the pattern are
+    /// decoded before comparison, as specified by `CapturingGroupName`.
+    pub name: String,
+}
+
 /// A parsed pattern plus the facts the engine selector needs.
 #[derive(Debug, Clone)]
 pub(crate) struct Parsed {
     pub(crate) node: Node,
     pub(crate) groups: u16,
     pub(crate) has_backref: bool,
+    pub(crate) named_groups: Vec<NamedCapture>,
 }

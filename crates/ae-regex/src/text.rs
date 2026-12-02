@@ -1,33 +1,73 @@
 //! UTF-16 predicates shared by the NFA and the backtracker.
 //!
-//! Spec: ECMA-262 §22.2.2.4 (line terminators), §22.2.2.6 (character classes),
-//! §22.2.2.8 (word characters). With the `u` flag, `.` and a literal astral
+//! Spec: ECMA-262 §22.2.2.4 (assertions), §22.2.2.7.1 (`CharacterSetMatcher`),
+//! and §22.2.2.9.3 (`WordCharacters`). With the `u` flag, `.` and a literal astral
 //! character consume a Unicode code point; otherwise they consume one code unit.
-//! `\w` / `\W` with `u` use XID_Continue (a practical Unicode identifier
-//! continuation set) rather than the full `UnicodeID_Continue` plus extra
-//! connector punctuation beyond `_`.
+//! `\w` / `\W` are the ECMA-262 ASCII word set; with both `u` and `i`
+//! they also include non-ASCII characters whose canonical form is in that set.
+
+use icu_casemap::CaseMapperBorrowed;
+use icu_locale_core::LanguageIdentifier;
+
+use std::sync::OnceLock;
 
 use crate::Flags;
 
-pub(crate) fn fold_cp(cp: u32) -> u32 {
+/// Canonical comparison character for ECMA-262 case-insensitive matching.
+///
+/// Spec: ECMA-262 §22.2.2.7.3 (`Canonicalize`). Unicode patterns use the
+/// Unicode simple case-folding mapping from ICU4X. BMP patterns use the root
+/// Unicode Default Case Conversion to uppercase, keep the original character
+/// when that mapping is not exactly one UTF-16 code unit, and never map a
+/// non-ASCII character into ASCII.
+pub(crate) fn canonicalize(cp: u32, flags: Flags) -> u32 {
+    if !flags.ignore_case {
+        return cp;
+    }
+    if flags.unicode {
+        return char::from_u32(cp).map_or(cp, |ch| {
+            u32::from(CaseMapperBorrowed::new().simple_fold(ch))
+        });
+    }
+    if cp > 0xFFFF {
+        return cp;
+    }
+    if cp < 128 {
+        return char::from_u32(cp).map_or(cp, |ch| u32::from(ch.to_ascii_uppercase()));
+    }
+    let index = usize::try_from(cp).unwrap_or(0);
+    let table =
+        BMP_CANONICAL.get_or_init(|| (0..=0xFFFFu32).map(canonicalize_bmp_uncached).collect());
+    table.get(index).copied().unwrap_or(cp)
+}
+
+static BMP_CANONICAL: OnceLock<Vec<u32>> = OnceLock::new();
+
+fn canonicalize_bmp_uncached(cp: u32) -> u32 {
     let Some(ch) = char::from_u32(cp) else {
         return cp;
     };
-    let mut lower = ch.to_lowercase();
-    let Some(first) = lower.next() else {
-        return cp;
-    };
-    if lower.next().is_some() {
+    let mut utf8 = [0; 4];
+    let mapped = CaseMapperBorrowed::new()
+        .uppercase_to_string(ch.encode_utf8(&mut utf8), &LanguageIdentifier::UNKNOWN);
+    if mapped.encode_utf16().count() != 1 {
         return cp;
     }
-    u32::from(first)
+    let Some(mapped_ch) = mapped.chars().next() else {
+        return cp;
+    };
+    let mapped_cp = u32::from(mapped_ch);
+    if cp >= 128 && mapped_cp < 128 {
+        return cp;
+    }
+    mapped_cp
 }
 
-pub(crate) fn fold_eq(left: u32, right: u32, ignore_case: bool) -> bool {
+pub(crate) fn fold_eq(left: u32, right: u32, flags: Flags) -> bool {
     if left == right {
         return true;
     }
-    ignore_case && fold_cp(left) == fold_cp(right)
+    canonicalize(left, flags) == canonicalize(right, flags)
 }
 
 pub(crate) fn is_line_terminator(cp: u32) -> bool {
@@ -57,13 +97,19 @@ pub(crate) fn is_space(cp: u32) -> bool {
     ) || (0x2000..=0x200A).contains(&cp)
 }
 
-pub(crate) fn is_word(cp: u32, unicode: bool) -> bool {
-    if !unicode {
-        return matches!(cp, 0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A | 0x5F);
+pub(crate) fn is_ascii_word(cp: u32) -> bool {
+    matches!(cp, 0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A | 0x5F)
+}
+
+/// Membership in `WordCharacters` for one input character.
+///
+/// Spec: ECMA-262 §22.2.2.9.3. The extra Unicode characters exist only when
+/// both Unicode-mode matching and `i` are active.
+pub(crate) fn is_word_char(cp: u32, flags: Flags) -> bool {
+    if is_ascii_word(cp) {
+        return true;
     }
-    cp == u32::from('_')
-        || char::from_u32(cp).is_some_and(unicode_ident::is_xid_continue)
-        || is_digit(cp)
+    flags.unicode && flags.ignore_case && is_ascii_word(canonicalize(cp, flags))
 }
 
 pub(crate) fn read_unit(input: &[u16], ip: usize) -> Option<u32> {
@@ -115,24 +161,30 @@ pub(crate) fn prev_atom(input: &[u16], ip: usize, unicode: bool) -> Option<(u32,
     Some((u32::from(*input.get(ip - 1)?), 1))
 }
 
+/// Tests a class against one input character.
+///
+/// Spec: ECMA-262 §22.2.2.7.1 (`CharacterSetMatcher`) canonicalizes the input
+/// character before comparing it with the class. The parser stores finite
+/// ranges as their canonical image when `i` is active, so range membership can
+/// compare that canonical character directly.
 pub(crate) fn class_matches(class: &crate::ast::Class, cp: u32, flags: Flags) -> bool {
+    let canonical = canonicalize(cp, flags);
     let mut hit = false;
-    if class.digits && is_digit(cp) {
+    if class.digits && is_digit(canonical) {
         hit = true;
     }
-    if class.word && is_word(cp, flags.unicode) {
+    if class.word && is_ascii_word(canonical) {
         hit = true;
     }
-    if class.space && is_space(cp) {
+    if class.space && is_space(canonical) {
         hit = true;
     }
-    let folded = if flags.ignore_case { fold_cp(cp) } else { cp };
     for &(start, end) in &class.ranges {
         if start == CLASS_MARKER {
             let yes = match end {
-                1 => !is_digit(cp),
-                2 => !is_word(cp, flags.unicode),
-                3 => !is_space(cp),
+                1 => !is_digit(canonical),
+                2 => !is_ascii_word(canonical),
+                3 => !is_space(canonical),
                 _ => false,
             };
             if yes {
@@ -140,7 +192,7 @@ pub(crate) fn class_matches(class: &crate::ast::Class, cp: u32, flags: Flags) ->
             }
             continue;
         }
-        if (start..=end).contains(&cp) || (flags.ignore_case && (start..=end).contains(&folded)) {
+        if (start..=end).contains(&canonical) {
             hit = true;
         }
     }
@@ -186,10 +238,8 @@ pub(crate) fn anchor_matches(
 }
 
 fn word_boundary(input: &[u16], ip: usize, flags: Flags) -> bool {
-    let left =
-        prev_atom(input, ip, flags.unicode).is_some_and(|(cp, _)| is_word(cp, flags.unicode));
-    let right =
-        read_atom(input, ip, flags.unicode).is_some_and(|(cp, _)| is_word(cp, flags.unicode));
+    let left = prev_atom(input, ip, flags.unicode).is_some_and(|(cp, _)| is_word_char(cp, flags));
+    let right = read_atom(input, ip, flags.unicode).is_some_and(|(cp, _)| is_word_char(cp, flags));
     left != right
 }
 

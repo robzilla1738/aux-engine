@@ -43,8 +43,8 @@
 
 //! ECMA-262 regular expressions.
 //!
-//! Spec: ECMA-262 (16th edition, 2025) §22.2 (`RegExp`), §22.2.2 (pattern grammar),
-//! and Annex B.1.4 (legacy octal escapes in non-unicode patterns).
+//! Spec: ECMA-262 (16th edition, 2025) §22.2 (`RegExp`), §22.2.1 (pattern grammar),
+//! §22.2.2 (pattern semantics), and Annex B.1.4 (legacy octal escapes in non-unicode patterns).
 //!
 //! Patterns without backreferences run on a prioritized NFA whose failure states are
 //! memoized by `(state, input index)`, so nested quantifiers such as `(?:a+)+` are
@@ -59,7 +59,7 @@ mod text;
 
 use std::fmt;
 
-pub use ast::Node;
+pub use ast::{NamedCapture, Node};
 use backtrack::BacktrackProgram;
 use nfa::Nfa;
 
@@ -81,6 +81,7 @@ pub struct RegExp {
     flags: Flags,
     engine: Engine,
     groups: u16,
+    named_groups: Vec<NamedCapture>,
 }
 
 #[derive(Debug, Clone)]
@@ -174,20 +175,30 @@ impl Flags {
 
 /// One successful match. Indices are UTF-16 code units into the searched text.
 /// Group 0 is the full match. Missing optional groups are `None`.
+///
+/// `group_spans` preserves the CaptureRange start and end positions described
+/// by ECMA-262 §22.2.2.1. It is parallel to `groups`: both include group 0,
+/// have the same length, and use `None` for a capture that did not participate.
+/// Keeping the spans alongside the historical capture text is what allows an
+/// embedder to implement the `/d` (`hasIndices`) result shape without
+/// re-scanning capture text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
     /// Start code unit of the full match.
     pub start: usize,
     /// End code unit (exclusive) of the full match.
     pub end: usize,
-    /// Capture slots, including group 0.
+    /// Capture text slots, including group 0.
     pub groups: Vec<Option<Vec<u16>>>,
+    /// Capture start/end code-unit spans, including group 0. Each tuple is
+    /// `(start, end)`, with `end` exclusive.
+    pub group_spans: Vec<Option<(usize, usize)>>,
 }
 
 impl RegExp {
     /// Compiles `pattern` with `flags`.
     ///
-    /// Spec: ECMA-262 §22.2.3.2 `RegExpCreate` / §22.2.2 pattern grammar.
+    /// Spec: ECMA-262 §22.2.3.2 `RegExpCreate` / §22.2.1 pattern grammar.
     ///
     /// # Errors
     /// Returns [`RegexError`] for a syntax error. Does not panic.
@@ -207,7 +218,23 @@ impl RegExp {
             flags,
             engine,
             groups,
+            named_groups: parsed.named_groups,
         })
+    }
+
+    /// Validates a pattern and flags without compiling either matcher.
+    ///
+    /// This is the parser-time entry point for JavaScript regular-expression
+    /// literals: it performs the same flag and ECMA-262 §22.2.1 pattern syntax
+    /// checks as [`RegExp::compile`], including capture-name early errors, but
+    /// does not allocate automaton or backtracking bytecode.
+    ///
+    /// # Errors
+    /// Returns the same syntax [`RegexError`] that compilation would return.
+    pub fn validate(pattern: &str, flags: &str) -> Result<(), RegexError> {
+        let flags = Flags::parse(flags)?;
+        parse::parse(pattern, flags)?;
+        Ok(())
     }
 
     /// Pattern source, without flags.
@@ -235,6 +262,25 @@ impl RegExp {
     #[must_use]
     pub fn group_count(&self) -> u16 {
         self.groups
+    }
+
+    /// Named captures in capture-opening order.
+    ///
+    /// Names are canonical Unicode strings: escape sequences used inside the
+    /// pattern's `GroupName` have been decoded as required by ECMA-262
+    /// §22.2.1.10 (`CapturingGroupName`).
+    #[must_use]
+    pub fn named_groups(&self) -> &[NamedCapture] {
+        &self.named_groups
+    }
+
+    /// Looks up a canonical capture name and returns its 1-based group index.
+    #[must_use]
+    pub fn group_index(&self, name: &str) -> Option<u16> {
+        self.named_groups
+            .iter()
+            .find(|capture| capture.name == name)
+            .map(|capture| capture.index)
     }
 
     /// Searches `text` under ECMA-262 §22.2.7.2 (`RegExpBuiltinExec`) starting rules.
@@ -301,6 +347,32 @@ mod tests {
         Ok(full)
     }
 
+    fn require_exec(re: &RegExp, text: &str) -> Result<super::Match, RegexError> {
+        re.exec(text, 0)?.ok_or_else(|| RegexError {
+            message: format!("expected '{}' to match '{text}'", re.source()),
+            offset: None,
+        })
+    }
+
+    fn group_text(found: &super::Match, index: usize) -> Option<String> {
+        found
+            .groups
+            .get(index)
+            .and_then(|group| group.as_ref())
+            .map(|units| String::from_utf16_lossy(units))
+    }
+
+    fn error_from<T>(result: Result<T, RegexError>, what: &str) -> Result<RegexError, RegexError> {
+        result.err().ok_or_else(|| RegexError {
+            message: format!("{what} unexpectedly succeeded"),
+            offset: None,
+        })
+    }
+
+    fn matches(pattern: &str, flags: &str, text: &str) -> Result<bool, RegexError> {
+        RegExp::compile(pattern, flags)?.test(text)
+    }
+
     #[test]
     fn basic_literals_and_classes() -> Result<(), RegexError> {
         assert_eq!(matched("a+", "", "xxaaay")?.as_deref(), Some("aaa"));
@@ -350,6 +422,207 @@ mod tests {
         assert_eq!(matched("(a+)\\1", "", "aaaa")?.as_deref(), Some("aaaa"));
         assert_eq!(matched("(a+)\\1", "", "aaa")?.as_deref(), Some("aa"));
         assert_eq!(matched("(a+)\\1", "", "a")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn capture_spans_in_both_engines() -> Result<(), RegexError> {
+        let linear = RegExp::compile("(a+)(b+)", "")?;
+        assert_eq!(linear.engine_kind(), EngineKind::Linear);
+        let found = require_exec(&linear, "xaaabbc")?;
+        assert_eq!(
+            found.group_spans,
+            vec![Some((1, 6)), Some((1, 4)), Some((4, 6))]
+        );
+        assert_eq!(group_text(&found, 0).as_deref(), Some("aaabb"));
+        assert_eq!(group_text(&found, 1).as_deref(), Some("aaa"));
+        assert_eq!(group_text(&found, 2).as_deref(), Some("bb"));
+        assert_eq!(found.groups.len(), found.group_spans.len());
+
+        let backtrack = RegExp::compile("(a+)\\1", "")?;
+        assert_eq!(backtrack.engine_kind(), EngineKind::Backtrack);
+        let found = require_exec(&backtrack, "aaaa")?;
+        assert_eq!(found.group_spans, vec![Some((0, 4)), Some((0, 2))]);
+        assert_eq!(group_text(&found, 1).as_deref(), Some("aa"));
+
+        let unicode = RegExp::compile("(.)(😀)", "u")?;
+        let found = require_exec(&unicode, "x😀")?;
+        assert_eq!(
+            found.group_spans,
+            vec![Some((0, 3)), Some((0, 1)), Some((1, 3))]
+        );
+        assert_eq!(
+            found.groups.first().and_then(|g| g.as_ref()).map(Vec::len),
+            Some(3)
+        );
+
+        let indices = RegExp::compile("(a)", "d")?;
+        let found = require_exec(&indices, "xa")?;
+        assert_eq!(found.group_spans, vec![Some((1, 2)), Some((1, 2))]);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_optional_and_lookaround_capture_spans() -> Result<(), RegexError> {
+        let nested = RegExp::compile("(a(b)?c)", "")?;
+        let found = require_exec(&nested, "ac")?;
+        assert_eq!(found.group_spans, vec![Some((0, 2)), Some((0, 2)), None]);
+        assert_eq!(group_text(&found, 1).as_deref(), Some("ac"));
+        assert_eq!(group_text(&found, 2), None);
+
+        let optional = RegExp::compile("(a)?b", "")?;
+        let found = require_exec(&optional, "b")?;
+        assert_eq!(found.group_spans, vec![Some((0, 1)), None]);
+        assert_eq!(group_text(&found, 1), None);
+
+        let lookahead = RegExp::compile("(?=(a+))a", "")?;
+        let found = require_exec(&lookahead, "aa")?;
+        assert_eq!(found.group_spans, vec![Some((0, 1)), Some((0, 2))]);
+        assert_eq!(group_text(&found, 1).as_deref(), Some("aa"));
+
+        let lookbehind = RegExp::compile("(?<=(a))b", "")?;
+        let found = require_exec(&lookbehind, "ab")?;
+        assert_eq!(found.group_spans, vec![Some((1, 2)), Some((0, 1))]);
+        assert_eq!(group_text(&found, 1).as_deref(), Some("a"));
+
+        let negative = RegExp::compile("(?!(a))b", "")?;
+        let found = require_exec(&negative, "b")?;
+        assert_eq!(found.group_spans, vec![Some((0, 1)), None]);
+        Ok(())
+    }
+
+    #[test]
+    fn named_captures_metadata_and_backreferences() -> Result<(), RegexError> {
+        let re = RegExp::compile(r"(?<year>\d{4})-(?<month>\d{2})", "")?;
+        assert_eq!(re.group_count(), 2);
+        assert_eq!(re.group_index("year"), Some(1));
+        assert_eq!(re.group_index("month"), Some(2));
+        assert_eq!(re.group_index("missing"), None);
+        assert_eq!(re.named_groups().len(), 2);
+        assert_eq!(re.named_groups()[0].name, "year");
+        assert_eq!(re.named_groups()[1].name, "month");
+        let found = require_exec(&re, "in 2025-12 or later")?;
+        assert_eq!(
+            found.group_spans,
+            vec![Some((3, 10)), Some((3, 7)), Some((8, 10))]
+        );
+
+        let back = RegExp::compile(r"(?<word>a+)\k<word>", "")?;
+        assert_eq!(back.engine_kind(), EngineKind::Backtrack);
+        assert_eq!(
+            matched(r"(?<word>a+)\k<word>", "", "aaaa")?.as_deref(),
+            Some("aaaa")
+        );
+        assert_eq!(
+            matched(r"(?<word>a+)\k<word>", "", "aaab")?.as_deref(),
+            Some("aa")
+        );
+        assert_eq!(matched(r"(?<word>a+)\k<word>", "", "ab")?, None);
+
+        let forward = RegExp::compile(r"\k<later>(?<later>a)", "")?;
+        assert_eq!(forward.engine_kind(), EngineKind::Backtrack);
+        let found = require_exec(&forward, "a")?;
+        assert_eq!(found.group_spans, vec![Some((0, 1)), Some((0, 1))]);
+
+        let numbered = RegExp::compile(r"(x)(?<why>y)\2", "")?;
+        assert_eq!(numbered.group_index("why"), Some(2));
+        assert_eq!(
+            matched(r"(x)(?<why>y)\2", "", "xyy")?.as_deref(),
+            Some("xyy")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_and_escaped_capture_names() -> Result<(), RegexError> {
+        let direct = RegExp::compile("(?<π>x)", "")?;
+        assert_eq!(direct.group_index("π"), Some(1));
+        let astral = RegExp::compile("(?<𝐴>x)", "")?;
+        assert_eq!(astral.group_index("𝐴"), Some(1));
+
+        let braced = RegExp::compile(r"(?<\u{1D434}>x)", "")?;
+        assert_eq!(braced.group_index("𝐴"), Some(1));
+        let surrogate_pair = RegExp::compile(r"(?<\uD835\uDC34>x)", "")?;
+        assert_eq!(surrogate_pair.group_index("𝐴"), Some(1));
+
+        let escaped = RegExp::compile(r"(?<\u0061>x)\k<\u0061>", "")?;
+        assert_eq!(escaped.group_index("a"), Some(1));
+        assert_eq!(
+            matched(r"(?<\u0061>x)\k<\u0061>", "", "xx")?.as_deref(),
+            Some("xx")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_unknown_and_duplicate_names_are_syntax_errors() -> Result<(), RegexError> {
+        for pattern in [
+            r"(?<>a)",
+            r"(?<1a>a)",
+            r"(?<a*a>)",
+            r"(?<a)",
+            r"(?<\u0061",
+            r"(?<\u{110000}>a)",
+            r"(?<\uD800>a)",
+            r"\k<a>",
+            r"(?<a>x)\k<b>",
+            r"(?<a>x)(?<a>y)",
+            r"(?<\u0061>x)(?<a>y)",
+            r"(?<a>x)|(?<a>y)",
+        ] {
+            assert!(
+                RegExp::compile(pattern, "").is_err(),
+                "pattern unexpectedly compiled: {pattern}"
+            );
+        }
+        let duplicate = error_from(RegExp::compile(r"(?<a>x)(?<a>y)", ""), "compile")?;
+        assert!(duplicate.message.contains("duplicate capture group name"));
+        let unknown = error_from(RegExp::compile(r"\k<a>", ""), "compile")?;
+        assert!(unknown.message.contains("unknown capture group name"));
+        Ok(())
+    }
+
+    #[test]
+    fn validation_entry_point_matches_compile_syntax() -> Result<(), RegexError> {
+        RegExp::validate(r"(?<ok>a+)\k<ok>", "")?;
+        let compile_error = error_from(RegExp::compile(r"(?<bad", ""), "compile")?;
+        let validate_error = error_from(RegExp::validate(r"(?<bad", ""), "validate")?;
+        assert_eq!(compile_error, validate_error);
+        assert!(RegExp::validate("a", "ii").is_err());
+        assert!(RegExp::validate("a", "v").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ecma262_canonicalization_cases() -> Result<(), RegexError> {
+        assert!(!matches("k", "i", "\u{212A}")?);
+        assert!(matches("k", "iu", "\u{212A}")?);
+        assert!(matches("s", "iu", "ſ")?);
+        assert!(matches("ω", "i", "Ω")?);
+        assert!(!matches("ω", "i", "\u{2126}")?);
+        assert!(matches("ω", "iu", "\u{2126}")?);
+        assert!(!matches("ß", "i", "ẞ")?);
+        assert!(matches("ß", "iu", "ẞ")?);
+
+        assert!(!matches(r"[a-z]", "i", "\u{212A}")?);
+        assert!(!matches(r"[a-z]", "i", "ſ")?);
+        assert!(matches(r"[a-z]", "iu", "\u{212A}")?);
+        assert!(matches(r"[a-z]", "iu", "ſ")?);
+        for text in ["E", "F", "e", "f"] {
+            assert!(matches(r"[E-F]", "i", text)?, "[E-F]/i should match {text}");
+        }
+        assert!(!matches(r"[E-F]", "i", "g")?);
+        for text in ["[", "\\", "]", "^", "_", "`"] {
+            assert!(matches(r"[E-f]", "i", text)?, "[E-f]/i should match {text}");
+        }
+
+        assert!(!matches(r"\w", "u", "é")?);
+        assert!(matches(r"\w", "iu", "ſ")?);
+        assert!(matches(r"\w", "iu", "\u{212A}")?);
+
+        let astral_backref = matched("(𐐀)\\1", "iu", "𐐀𐐨")?;
+        assert_eq!(astral_backref.as_deref(), Some("𐐀𐐨"));
+        assert!(!matches(r"\w", "i", "ſ")?);
         Ok(())
     }
 

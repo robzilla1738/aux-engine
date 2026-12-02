@@ -6,8 +6,8 @@ use ae_gc::{Gc, GcBarrierToken, GcError, GcScope};
 use ae_js_bytecode::{Constant, Op, Program};
 
 use super::{
-    ABSENT, EvalOutcome, Fail, Frame, Interp, NO_DST, PKey, Pending, Phase, Val, VmError, host,
-    host_gc,
+    ABSENT, EvalOutcome, Fail, Frame, Interp, NO_DST, PKey, Pending, Phase, Val, VariableEnv,
+    VmError, host, host_gc,
 };
 
 pub(crate) fn fail_gc<'gc>(err: GcError) -> Fail<'gc> {
@@ -387,6 +387,12 @@ impl<'gc> Interp<'gc> {
             derived: false,
             constructing: false,
             args: Vec::new(),
+            var_env: VariableEnv::Global,
+            eval_frame: false,
+            this_owner: None,
+            in_function: false,
+            super_property: false,
+            super_call: false,
         });
         self.returned = None;
         self.throw_floor = 0;

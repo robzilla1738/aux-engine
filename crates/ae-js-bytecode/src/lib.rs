@@ -52,14 +52,14 @@
 mod compile;
 mod op;
 
-pub use compile::{CompileError, compile_script};
+pub use compile::{CompileError, compile_script, compile_script_with_super};
 pub use op::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
-    BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_METHOD,
-    CALL_NEW, Constant, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, DecodeError, Op, Program,
-    UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY,
-    WHEN_NOT_NULLISH, WHEN_NULLISH, WHEN_TRUTHY, WHEN_UNDEF, rebase,
+    BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_EVAL,
+    CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, DecodeError, Op,
+    Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF,
+    WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_NULLISH, WHEN_TRUTHY, WHEN_UNDEF, rebase,
 };
 
 #[cfg(test)]
@@ -85,6 +85,32 @@ mod tests {
     fn uninitialized_let_compiles_to_undefined_initialization() -> Result<(), String> {
         let script = parse_script("let value; value;").map_err(|err| err.to_string())?;
         compile_script(&script).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_eval_call_mode_distinguishes_exact_identifier_reference() -> Result<(), String> {
+        use super::{CALL_EVAL, Op};
+        let direct = parse_script("eval('1')").map_err(|err| err.to_string())?;
+        let direct = compile_script(&direct).map_err(|err| err.to_string())?;
+        if !direct.functions[0]
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Call { mode, .. } if *mode == CALL_EVAL))
+        {
+            return Err("exact eval identifier call did not use CALL_EVAL".to_owned());
+        }
+        for source in ["(0, eval)('1')", "var e = eval; e('1')", "eval.x('1')"] {
+            let indirect = parse_script(source).map_err(|err| err.to_string())?;
+            let indirect = compile_script(&indirect).map_err(|err| err.to_string())?;
+            if indirect.functions[0]
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Call { mode, .. } if *mode == CALL_EVAL))
+            {
+                return Err(format!("indirect eval form used CALL_EVAL: {source}"));
+            }
+        }
         Ok(())
     }
 

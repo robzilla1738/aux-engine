@@ -616,7 +616,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
         "SharedArrayBuffer" => Some("SharedArrayBuffer"),
         "Temporal" => Some("Temporal"),
         "WeakRef" => Some("WeakRef"),
-        "eval" => Some("eval"),
         _ => None,
     }
 }
@@ -1101,16 +1100,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new("capabilities")?;
         let executor = fixture.executor()?;
-        for (source, expected) in [
-            (
+        {
+            let (source, expected) = (
                 "/*---\ndescription: module\nflags: [module]\n---*/\n1;\n",
                 "module execution is unavailable",
-            ),
-            (
-                "/*---\ndescription: eval\n---*/\neval('1');\n",
-                "capability 'eval'",
-            ),
-        ] {
+            );
             let outcome = execute(&executor, source)?;
             let Err(error) = outcome else {
                 return Err(
@@ -1138,6 +1132,22 @@ mod tests {
             let outcome = execute(&executor, &source)??;
             assert_eq!(outcome, JsCompletion::Normal, "{feature}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn eval_references_execute_in_a_real_tier0_realm() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("eval-capability")?;
+        let executor = fixture.executor()?;
+        let outcome = execute(
+            &executor,
+            "/*---
+description: eval executes
+---*/
+assert.sameValue(eval('1 + 2'), 3);
+",
+        )??;
+        assert_eq!(outcome, JsCompletion::Normal);
         Ok(())
     }
 

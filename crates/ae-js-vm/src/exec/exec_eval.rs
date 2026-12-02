@@ -1027,6 +1027,7 @@ impl<'gc> Interp<'gc> {
             arrow: func.arrow,
             derived: func.derived,
             construct: func.construct,
+            script: func.script,
             field_inits: func.field_inits.clone(),
         })
     }
@@ -1079,7 +1080,20 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn current_this(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
-        let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+        let caller_index = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| host("no frame"))?;
+        let owner_index = self
+            .frames
+            .get(caller_index)
+            .and_then(|frame| frame.this_owner)
+            .unwrap_or(caller_index);
+        let frame = self
+            .frames
+            .get(owner_index)
+            .ok_or_else(|| host("missing this owner frame"))?;
         if frame.this_uninit {
             return Err(self.reference_error("Must call super constructor before accessing 'this'"));
         }

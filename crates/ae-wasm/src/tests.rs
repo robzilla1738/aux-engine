@@ -426,8 +426,8 @@ fn call_indirect_runs_defined_functions() -> Result<(), Error> {
     let mut instance = instantiate(&bytes)?;
     assert_eq!(only_i32(instance.invoke("run", &[i32(0)])?)?, 7);
     assert_eq!(only_i32(instance.invoke("run", &[i32(1)])?)?, 9);
-    expect_trap(instance.invoke("run", &[i32(2)]), Trap::OutOfBoundsTable)?;
-    expect_trap(instance.invoke("run", &[i32(-1)]), Trap::OutOfBoundsTable)?;
+    expect_trap(instance.invoke("run", &[i32(2)]), Trap::UndefinedElement)?;
+    expect_trap(instance.invoke("run", &[i32(-1)]), Trap::UndefinedElement)?;
     Ok(())
 }
 
@@ -599,7 +599,7 @@ fn table_of_100_000_funcrefs_instantiates() -> Result<(), Error> {
     )?;
     expect_trap(
         instance.invoke("run", &[Value::I32(100_000)]),
-        Trap::OutOfBoundsTable,
+        Trap::UndefinedElement,
     )?;
     Ok(())
 }
@@ -7197,7 +7197,7 @@ fn multiple_tables_keep_slots_and_limits_separate() -> Result<(), Error> {
     )?;
     expect_trap(
         instance.invoke("call_b", &[i32(-1)]),
-        Trap::OutOfBoundsTable,
+        Trap::UndefinedElement,
     )?;
     instance.invoke("set_b", &[])?;
     assert_eq!(only_i32(instance.invoke("get_b", &[])?)?, 7);

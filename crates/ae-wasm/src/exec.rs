@@ -816,7 +816,7 @@ impl Instance {
     fn table_func(&self, table: u32, index: u32) -> Result<u32, Error> {
         let len = self.table_instance(table)?.len();
         if to_index(index)? >= len {
-            return Err(Trap::OutOfBoundsTable.into());
+            return Err(Trap::UndefinedElement.into());
         }
         match self.table_get(table, index)? {
             Value::FuncRef(Some(func)) => Ok(func),

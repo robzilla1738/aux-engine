@@ -712,6 +712,17 @@ pub(crate) enum Op {
     /// `extern.convert_any`: reinterpret a nullable `any` reference as a
     /// nullable extern reference.
     ExternConvertAny,
+    /// `ref.test`: test whether a reference matches the target heap type.
+    RefTest {
+        nullable: bool,
+        heap: crate::types::HeapType,
+    },
+    /// `ref.cast`: narrow a reference to the target heap type, trapping
+    /// with a cast failure when the runtime type does not match.
+    RefCast {
+        nullable: bool,
+        heap: crate::types::HeapType,
+    },
     Drop,
     Select,
     LocalGet(u32),

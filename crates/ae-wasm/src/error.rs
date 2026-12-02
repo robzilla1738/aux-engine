@@ -90,6 +90,8 @@ pub enum Trap {
     NullArrayReference,
     /// `array.get`/`array.set` indexed outside the array length.
     OutOfBoundsArray,
+    /// `ref.cast` found a runtime type outside the target type.
+    CastFailure,
     /// `throw` left the function with no catching handler.
     UncaughtException,
 }
@@ -178,6 +180,7 @@ impl fmt::Display for Trap {
             Self::NullStructReference => "null structure reference",
             Self::NullArrayReference => "null array reference",
             Self::OutOfBoundsArray => "out of bounds array access",
+            Self::CastFailure => "cast failure",
             Self::UncaughtException => "uncaught exception",
         })
     }

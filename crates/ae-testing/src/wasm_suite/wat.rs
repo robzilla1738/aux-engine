@@ -2702,6 +2702,15 @@ fn section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
+/// Binary heap types are signed LEB `s33` values: indexed types positive,
+/// abstract types negative.
+fn sleb_heap(out: &mut Vec<u8>, ht: Ht) {
+    match ht {
+        Ht::Type(index) => sleb(out, i64::from(index)),
+        Ht::Abs(code) => sleb(out, i64::from(code)),
+    }
+}
+
 fn uleb(out: &mut Vec<u8>, mut value: u32) {
     loop {
         let mut byte = (value & 0x7F) as u8;
@@ -3027,7 +3036,9 @@ impl InstrCompiler<'_, '_> {
                                     head(part),
                                     Some("type") | Some("param") | Some("result")
                                 ))
-                                || (name == "select" && head(part) == Some("result")) =>
+                                || (name == "select" && head(part) == Some("result"))
+                                || (matches!(name, "ref.test" | "ref.cast")
+                                    && head(part) == Some("ref")) =>
                         {
                             immediates.push(node.clone());
                         }
@@ -3550,6 +3561,30 @@ impl InstrCompiler<'_, '_> {
                 );
                 Ok(())
             }
+            "ref.test" | "ref.cast" => {
+                let Some(node) = args.first() else {
+                    return Err(WatError::malformed("type test expects a reference type"));
+                };
+                let Some(items) = node.as_list() else {
+                    return Err(WatError::malformed("type test expects a reference type"));
+                };
+                if head(items) != Some("ref") {
+                    return Err(WatError::malformed("type test expects a reference type"));
+                }
+                let mut at = 1;
+                let nullable = if atom(items, at) == Some("null") {
+                    at += 1;
+                    true
+                } else {
+                    false
+                };
+                let ht = parse_heap_type(items, &mut at, &self.module.type_names)?;
+                let base = if name == "ref.test" { 0x14 } else { 0x16 };
+                self.out.push(0xFB);
+                uleb(self.out, if nullable { base + 1 } else { base });
+                sleb_heap(self.out, ht);
+                Ok(())
+            }
             "ref.i31" => {
                 self.out.push(0xFB);
                 uleb(self.out, 0x1C);
@@ -3675,11 +3710,7 @@ impl InstrCompiler<'_, '_> {
                 uleb(self.out, if name == "i31.get_s" { 0x1D } else { 0x1E });
                 Ok(())
             }
-            _ if name.starts_with("array.")
-                || name.starts_with("ref.cast")
-                || name.starts_with("ref.test")
-                || name.starts_with("br_on_cast") =>
-            {
+            _ if name.starts_with("array.") || name.starts_with("br_on_cast") => {
                 Err(WatError::unsupported(
                     "gc",
                     "GC struct/array reference-value execution is not implemented by ae-wasm",

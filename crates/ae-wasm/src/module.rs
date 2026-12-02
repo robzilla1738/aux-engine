@@ -1226,7 +1226,7 @@ fn parse_valtype_tag(reader: &mut Reader<'_>, offset: usize, tag: u8) -> Result<
     }
 }
 
-fn parse_heap(reader: &mut Reader<'_>) -> Result<HeapType, Error> {
+pub(crate) fn parse_heap(reader: &mut Reader<'_>) -> Result<HeapType, Error> {
     let offset = reader.abs();
     let value = reader.s33()?;
     if value >= 0 {
@@ -2282,6 +2282,9 @@ fn scan_const_expr(reader: &Reader<'_>) -> Result<(), Error> {
                     scan.u32()?;
                 }
                 0x0F => {}
+                0x14..=0x17 => {
+                    scan.s33()?;
+                }
                 0x1A..=0x1E => {}
                 _ => return Err(Error::unsupported("instruction")),
             },

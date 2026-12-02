@@ -38,7 +38,8 @@
 use crate::binary::Reader;
 use crate::error::Error;
 use crate::module::{
-    ElemKind, ElemMode, ElemSegment, Func, FuncKind, Global, Table, parse_valtype, to_index,
+    ElemKind, ElemMode, ElemSegment, Func, FuncKind, Global, Table, parse_heap, parse_valtype,
+    to_index,
 };
 use std::collections::BTreeSet;
 
@@ -57,6 +58,18 @@ fn unpacked_storage(storage: StorageType) -> ValType {
     match storage {
         StorageType::Val(ty) => ty,
         StorageType::I8 | StorageType::I16 => ValType::I32,
+    }
+}
+
+/// Top abstract heap of one heap type's hierarchy: the operand of a type
+/// test or cast is the nullable top of the target's hierarchy.
+fn top_of_heap(heap: HeapType) -> AbstractHeap {
+    match heap {
+        HeapType::Abstract(AbstractHeap::Func | AbstractHeap::NoFunc) => AbstractHeap::Func,
+        HeapType::Abstract(AbstractHeap::Extern | AbstractHeap::NoExtern) => AbstractHeap::Extern,
+        HeapType::Abstract(AbstractHeap::Exn | AbstractHeap::NoExn) => AbstractHeap::Exn,
+        HeapType::Abstract(_) => AbstractHeap::Any,
+        HeapType::Index(_) => AbstractHeap::Any,
     }
 }
 
@@ -2698,6 +2711,27 @@ impl Checker<'_> {
                     type_index,
                     field: field_index,
                 });
+            }
+            sub @ (0x14..=0x17) => {
+                let heap = parse_heap(reader)?;
+                if let HeapType::Index(index) = heap {
+                    if to_index(index)? >= self.types.len() {
+                        return Err(Error::invalid("type mismatch"));
+                    }
+                }
+                let nullable = matches!(sub, 0x15 | 0x17);
+                let top = top_of_heap(heap);
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Abstract(top),
+                }))?;
+                if sub <= 0x15 {
+                    self.push_val(ValType::I32)?;
+                    self.ops.push(Op::RefTest { nullable, heap });
+                } else {
+                    self.push_val(ValType::Ref(RefType { nullable, heap }))?;
+                    self.ops.push(Op::RefCast { nullable, heap });
+                }
             }
             sub @ (0x1A | 0x1B) => {
                 // `any.convert_extern` internalizes extern into `any`;

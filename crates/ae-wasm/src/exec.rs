@@ -74,6 +74,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
@@ -494,12 +495,18 @@ pub(crate) struct StoreInner {
     structs: Vec<StructObj>,
     /// Garbage-collected array objects, indexed by `Value::ArrayRef`.
     arrays: Vec<ArrayObj>,
+    /// Transitive supertype closure for canonical type keys: each key maps
+    /// to the keys of every type it is a declared subtype of, including
+    /// itself. Entries are structural and therefore valid across modules.
+    type_ancestors: BTreeMap<Box<str>, BTreeSet<Box<str>>>,
 }
 
 /// Allocated array object. Packed `i8`/`i16` elements hold their low bits
 /// in `I32` values, mirroring struct field storage.
 #[derive(Debug)]
 struct ArrayObj {
+    /// Canonical structural key of the object's array type.
+    type_key: Box<str>,
     elements: Vec<Value>,
 }
 
@@ -507,6 +514,9 @@ struct ArrayObj {
 /// `i8`/`i16` fields hold their low bits in an `I32` value.
 #[derive(Debug)]
 struct StructObj {
+    /// Canonical structural key of the object's type. Keys are global across
+    /// the store, so cross-module type tests compare them directly.
+    type_key: Box<str>,
     fields: Vec<Value>,
 }
 
@@ -596,6 +606,30 @@ impl Instance {
 
         {
             let mut inner = store.borrow_mut();
+
+            // Register the transitive supertype closure of every module type
+            // so runtime type tests resolve canonical keys across modules.
+            for (index, ty) in module.types.iter().enumerate() {
+                let mut ancestors = BTreeSet::new();
+                ancestors.insert(ty.canon_key.clone());
+                let mut pending = ty.supers.clone();
+                let mut seen = vec![u32::try_from(index).unwrap_or(u32::MAX)];
+                while let Some(sup) = pending.pop() {
+                    if seen.contains(&sup) {
+                        continue;
+                    }
+                    seen.push(sup);
+                    if let Some(super_ty) = module.types.get(to_index(sup).unwrap_or(usize::MAX)) {
+                        ancestors.insert(super_ty.canon_key.clone());
+                        pending.extend(super_ty.supers.iter().copied());
+                    }
+                }
+                inner
+                    .type_ancestors
+                    .entry(ty.canon_key.clone())
+                    .or_default()
+                    .extend(ancestors);
+            }
 
             // Allocate function imports in function-index order, followed by
             // defined functions. This preserves the module's function index
@@ -1573,6 +1607,18 @@ impl StoreInner {
         Ok(results)
     }
 
+    /// Canonical structural key of one type index in the executing module.
+    fn type_key(&self, env: usize, type_index: u32) -> Result<Box<str>, Error> {
+        Ok(self
+            .env(env)?
+            .module
+            .types
+            .get(to_index(type_index)?)
+            .ok_or(Error::broken("type"))?
+            .canon_key
+            .clone())
+    }
+
     /// Validated field layout of one struct type in the executing module.
     fn struct_field_types(
         &self,
@@ -1588,6 +1634,58 @@ impl StoreInner {
         match &ty.composite {
             crate::types::Composite::Struct(strukt) => Ok(strukt.fields.clone()),
             _ => Err(Error::broken("struct type")),
+        }
+    }
+
+    /// Runtime type test: whether `value`'s type is a subtype of `heap`.
+    /// Indexed targets compare canonical type keys through the store-wide
+    /// transitive supertype closure.
+    fn ref_type_matches(
+        &self,
+        env: usize,
+        value: &Value,
+        heap: crate::types::HeapType,
+    ) -> Result<bool, Error> {
+        use crate::types::HeapType;
+        let object_key = match value {
+            Value::StructRef(index) => Some(
+                self.structs
+                    .get(to_index(*index)?)
+                    .ok_or(Error::broken("struct object"))?
+                    .type_key
+                    .clone(),
+            ),
+            Value::ArrayRef(index) => Some(
+                self.arrays
+                    .get(to_index(*index)?)
+                    .ok_or(Error::broken("array object"))?
+                    .type_key
+                    .clone(),
+            ),
+            Value::FuncRef(Some(index)) => Some(
+                self.funcs
+                    .get(to_index(*index)?)
+                    .ok_or(Error::broken("function"))?
+                    .canon_key
+                    .clone(),
+            ),
+            _ => None,
+        };
+        match heap {
+            HeapType::Abstract(abstract_heap) => Ok(abstract_hierarchy(value, abstract_heap)),
+            HeapType::Index(type_index) => {
+                let Some(key) = object_key else {
+                    return Ok(false);
+                };
+                let target = self.type_key(env, type_index)?;
+                if key == target {
+                    return Ok(true);
+                }
+                Ok(self
+                    .type_ancestors
+                    .get(&key)
+                    .is_some_and(|ancestors| ancestors.contains(&target)))
+            }
         }
     }
 
@@ -1677,9 +1775,9 @@ impl StoreInner {
     }
 
     /// Allocate one array object in the store arena.
-    fn alloc_array(&mut self, elements: Vec<Value>) -> Result<u32, Error> {
+    fn alloc_array(&mut self, type_key: Box<str>, elements: Vec<Value>) -> Result<u32, Error> {
         let index = u32::try_from(self.arrays.len()).map_err(|_| Error::broken("array arena"))?;
-        self.arrays.push(ArrayObj { elements });
+        self.arrays.push(ArrayObj { type_key, elements });
         Ok(index)
     }
 
@@ -1717,9 +1815,9 @@ impl StoreInner {
     }
 
     /// Allocate one struct object in the store arena.
-    fn alloc_struct(&mut self, fields: Vec<Value>) -> Result<u32, Error> {
+    fn alloc_struct(&mut self, type_key: Box<str>, fields: Vec<Value>) -> Result<u32, Error> {
         let index = u32::try_from(self.structs.len()).map_err(|_| Error::broken("struct arena"))?;
-        self.structs.push(StructObj { fields });
+        self.structs.push(StructObj { type_key, fields });
         Ok(index)
     }
 
@@ -2079,7 +2177,8 @@ impl StoreInner {
                     values.push(pop(stack)?);
                 }
                 values.reverse();
-                let index = self.alloc_struct(values)?;
+                let key = self.type_key(env, type_index)?;
+                let index = self.alloc_struct(key, values)?;
                 stack.push(Value::StructRef(index));
             }
             Op::StructNewDefault(type_index) => {
@@ -2088,7 +2187,8 @@ impl StoreInner {
                     .iter()
                     .map(|field| default_storage_value(field.storage))
                     .collect();
-                let index = self.alloc_struct(values)?;
+                let key = self.type_key(env, type_index)?;
+                let index = self.alloc_struct(key, values)?;
                 stack.push(Value::StructRef(index));
             }
             Op::StructGet {
@@ -2142,14 +2242,16 @@ impl StoreInner {
                 let length = pop_i32(stack)?;
                 let init = pop(stack)?;
                 let elements = vec![init; to_index(length)?];
-                let index = self.alloc_array(elements)?;
+                let key = self.type_key(env, type_index)?;
+                let index = self.alloc_array(key, elements)?;
                 stack.push(Value::ArrayRef(index));
             }
             Op::ArrayNewDefault(type_index) => {
                 let storage = self.array_elem_storage(env, type_index)?;
                 let length = pop_i32(stack)?;
                 let elements = vec![default_storage_value(storage); to_index(length)?];
-                let index = self.alloc_array(elements)?;
+                let key = self.type_key(env, type_index)?;
+                let index = self.alloc_array(key, elements)?;
                 stack.push(Value::ArrayRef(index));
             }
             Op::ArrayNewFixed { type_index, count } => {
@@ -2159,7 +2261,8 @@ impl StoreInner {
                     elements.push(pop(stack)?);
                 }
                 elements.reverse();
-                let index = self.alloc_array(elements)?;
+                let key = self.type_key(env, type_index)?;
+                let index = self.alloc_array(key, elements)?;
                 stack.push(Value::ArrayRef(index));
             }
             Op::ArrayGet { type_index, sign } => {
@@ -2219,7 +2322,8 @@ impl StoreInner {
                 let length = pop_i32(stack)?;
                 let offset = pop_i32(stack)?;
                 let values = self.read_data_elements(env, data, offset, length, storage)?;
-                let index = self.alloc_array(values)?;
+                let key = self.type_key(env, type_index)?;
+                let index = self.alloc_array(key, values)?;
                 stack.push(Value::ArrayRef(index));
             }
             Op::ArrayNewElem { type_index, elem } => {
@@ -2235,7 +2339,8 @@ impl StoreInner {
                 for item in 0..length {
                     values.push(self.elem_segment_value(env, elem, offset + item)?);
                 }
-                let index = self.alloc_array(values)?;
+                let key = self.type_key(env, type_index)?;
+                let index = self.alloc_array(key, values)?;
                 stack.push(Value::ArrayRef(index));
             }
             Op::ArrayFill(type_index) => {
@@ -2346,6 +2451,34 @@ impl StoreInner {
             Op::ExternConvertAny => {
                 if matches!(stack.last(), Some(Value::NullRef(_))) {
                     *stack.last_mut().ok_or(Error::broken("convert"))? = Value::ExternRef(None);
+                }
+            }
+            Op::RefTest { nullable, heap } => {
+                let value = pop(stack)?;
+                let is_null = matches!(
+                    value,
+                    Value::NullRef(_)
+                        | Value::ExternRef(None)
+                        | Value::FuncRef(None)
+                        | Value::ExnRef(None)
+                );
+                let result = self.ref_type_matches(env, &value, heap)? || (nullable && is_null);
+                stack.push(Value::I32(u32::from(result)));
+            }
+            Op::RefCast { nullable, heap } => {
+                let value = pop(stack)?;
+                let is_null = matches!(
+                    value,
+                    Value::NullRef(_)
+                        | Value::ExternRef(None)
+                        | Value::FuncRef(None)
+                        | Value::ExnRef(None)
+                );
+                let result = self.ref_type_matches(env, &value, heap)? || (nullable && is_null);
+                if result {
+                    stack.push(value);
+                } else {
+                    return Err(Trap::CastFailure.into());
                 }
             }
             Op::RefEq => {
@@ -6249,6 +6382,26 @@ fn null_value(heap: crate::types::HeapType) -> Value {
         HeapType::Index(_) => Value::NullRef(AbstractHeap::Any),
     }
 }
+/// Hierarchy membership for abstract heap-type test targets. Indexed types
+/// are handled by the canonical-key ancestor lookup instead.
+fn abstract_hierarchy(value: &Value, heap: crate::types::AbstractHeap) -> bool {
+    use crate::types::AbstractHeap as Ah;
+    let any_side = matches!(
+        value,
+        Value::I31Ref(_) | Value::StructRef(_) | Value::ArrayRef(_)
+    );
+    match heap {
+        Ah::Any | Ah::Eq => any_side,
+        Ah::I31 => matches!(value, Value::I31Ref(_)),
+        Ah::Struct => matches!(value, Value::StructRef(_)),
+        Ah::Array => matches!(value, Value::ArrayRef(_)),
+        Ah::Func => matches!(value, Value::FuncRef(_)),
+        Ah::Extern => matches!(value, Value::ExternRef(_)),
+        Ah::Exn => matches!(value, Value::ExnRef(_)),
+        Ah::None | Ah::NoFunc | Ah::NoExtern | Ah::NoExn => false,
+    }
+}
+
 /// Byte width of one array element storage class.
 fn storage_width(storage: crate::types::StorageType) -> usize {
     match storage {

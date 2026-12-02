@@ -576,3 +576,48 @@ fn bulk_array_forms_copy_segments_and_fill_ranges() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn ref_test_and_ref_cast_match_runtime_types() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (type $point (struct (field $x (mut i32))))
+          (type $ia (array (mut i32)))
+          (func (export "test_struct") (result i32)
+            (ref.test (ref $point) (struct.new $point (i32.const 1))))
+          (func (export "test_struct_null") (result i32)
+            (ref.test (ref $point) (ref.null $point)))
+          (func (export "test_struct_nullable") (result i32)
+            (ref.test (ref null $point) (ref.null $point)))
+          (func (export "test_struct_array") (result i32)
+            (ref.test (ref array) (struct.new $point (i32.const 1))))
+          (func (export "test_wrong_type") (result i32)
+            (ref.test (ref $ia) (struct.new $point (i32.const 1))))
+          (func (export "test_i31_eq") (result i32)
+            (ref.test (ref eq) (ref.i31 (i32.const 5))))
+          (func (export "cast_ok") (result i32)
+            (struct.get $point 0
+              (ref.cast (ref $point) (struct.new $point (i32.const 42)))))
+          (func (export "cast_fail") (result i32)
+            (struct.get $point 0
+              (ref.cast (ref $point) (array.new $ia (i32.const 0) (i32.const 1)))))
+          (func (export "cast_null_fail") (result i32)
+            (ref.is_null (ref.cast (ref $point) (ref.null $point))))
+        )
+        (assert_return (invoke "test_struct") (i32.const 1))
+        (assert_return (invoke "test_struct_null") (i32.const 0))
+        (assert_return (invoke "test_struct_nullable") (i32.const 1))
+        (assert_return (invoke "test_struct_array") (i32.const 0))
+        (assert_return (invoke "test_wrong_type") (i32.const 0))
+        (assert_return (invoke "test_i31_eq") (i32.const 1))
+        (assert_return (invoke "cast_ok") (i32.const 42))
+        (assert_trap (invoke "cast_fail") "cast failure")
+        (assert_trap (invoke "cast_null_fail") "cast failure")
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

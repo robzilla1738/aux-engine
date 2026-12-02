@@ -392,10 +392,25 @@ impl<'gc> Interp<'gc> {
         obj: Val<'gc>,
         enumerable_only: bool,
     ) -> Result<Vec<String>, Fail<'gc>> {
-        let Some(cell) = obj.cell else {
-            return Ok(Vec::new());
-        };
-        self.string_keys(cell, enumerable_only)
+        let mut keys = Vec::new();
+        for key in self.own_property_keys(obj)? {
+            let text = match key {
+                PKey::Index(index) => index.to_string(),
+                PKey::Str(text) => text,
+                PKey::Sym(_) => continue,
+            };
+            if enumerable_only {
+                let key = parse_key(&text);
+                if !self
+                    .own_property(obj, &key)?
+                    .is_some_and(|desc| desc.enumerable)
+                {
+                    continue;
+                }
+            }
+            keys.push(text);
+        }
+        Ok(keys)
     }
 
     /// Own property keys in the order required by ECMA-262 §10.1.11.1:

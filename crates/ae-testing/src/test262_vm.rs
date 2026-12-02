@@ -528,7 +528,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         | "Symbol.prototype.description"
         | "Symbol.replace"
         | "Symbol.search"
-        | "Symbol.species"
         | "Symbol.split" => Some("the requested well-known Symbol is absent from ae-js-vm"),
         "Temporal" | "canonical-tz" => Some("Temporal/time-zone support is absent from ae-js-vm"),
         "uint8array-base64" => Some("Uint8Array base64/hex methods are absent from ae-js-vm"),

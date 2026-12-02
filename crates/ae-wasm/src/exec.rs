@@ -76,6 +76,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use crate::error::{Error, Trap};
 use crate::module::{
@@ -199,8 +200,10 @@ pub enum ImportValue {
         /// Host maximum. Instantiation keeps this when it is within the declared limit.
         maximum: Option<u32>,
     },
-    /// Host provides the imported tag. The module declares its type.
+    /// Host provides a fresh imported tag. The module declares its type.
     Tag,
+    /// Shared tag identity exported by another instance.
+    SharedTag(u32),
 }
 
 impl fmt::Debug for ImportValue {
@@ -229,8 +232,17 @@ impl fmt::Debug for ImportValue {
                 .field("maximum", maximum)
                 .finish(),
             Self::Tag => formatter.write_str("Tag"),
+            Self::SharedTag(identity) => {
+                formatter.debug_tuple("SharedTag").field(identity).finish()
+            }
         }
     }
+}
+
+static NEXT_TAG_IDENTITY: AtomicU32 = AtomicU32::new(0);
+
+fn fresh_tag_identity() -> u32 {
+    NEXT_TAG_IDENTITY.fetch_add(1, AtomicOrdering::Relaxed)
 }
 
 struct HostFn(HostFunc);
@@ -339,6 +351,8 @@ pub struct Instance {
     hosts: Vec<Option<HostFn>>,
     /// Each table owns its slots and effective maximum.
     tables: Vec<TableInstance>,
+    /// Linked identity of each module-local tag index.
+    tag_identities: Vec<u32>,
     /// Exceptions allocated by `catch_ref`, in allocation order.
     exceptions: Vec<Exception>,
 }
@@ -411,6 +425,11 @@ impl Instance {
             .try_reserve(module.funcs.len())
             .map_err(|_| Error::resource("functions"))?;
         hosts.resize_with(module.funcs.len(), || None);
+        let mut tag_identities = module
+            .tags
+            .iter()
+            .map(|_| fresh_tag_identity())
+            .collect::<Vec<_>>();
 
         for (import, value) in module.imports.iter().zip(imports) {
             match (import.kind, value) {
@@ -471,6 +490,12 @@ impl Instance {
                     if to_index(import.index)? >= module.tags.len() {
                         return Err(Error::link("tag import"));
                     }
+                }
+                (ImportKind::Tag, ImportValue::SharedTag(identity)) => {
+                    let slot = tag_identities
+                        .get_mut(to_index(import.index)?)
+                        .ok_or(Error::link("tag import"))?;
+                    *slot = identity;
                 }
                 (ImportKind::Global, ImportValue::Global(value)) => {
                     let declared = module
@@ -536,6 +561,7 @@ impl Instance {
             globals,
             hosts,
             tables,
+            tag_identities,
             exceptions: Vec::new(),
         };
         if let Some(index) = instance.module.start {
@@ -626,7 +652,26 @@ impl Instance {
             .exceptions
             .get(to_index(index)?)
             .ok_or(Error::invalid("exception"))?;
-        Ok((exception.tag, exception.payload.as_slice()))
+        let tag = self
+            .tag_identities
+            .iter()
+            .position(|identity| *identity == exception.tag)
+            .and_then(|index| u32::try_from(index).ok())
+            .unwrap_or(exception.tag);
+        Ok((tag, exception.payload.as_slice()))
+    }
+
+    /// Linked identity of an allocated exception's tag.
+    ///
+    /// This identity is stable when the exception crosses module boundaries.
+    ///
+    /// # Errors
+    /// No exception object exists at `index`.
+    pub fn exception_identity(&self, index: u32) -> Result<u32, Error> {
+        self.exceptions
+            .get(to_index(index)?)
+            .map(|exception| exception.tag)
+            .ok_or(Error::invalid("exception"))
     }
 
     /// Index of an exported tag.
@@ -642,6 +687,22 @@ impl Instance {
             return Err(Error::broken("tag"));
         }
         Ok(index)
+    }
+
+    /// Linked identity of an exported tag for linking into another instance.
+    ///
+    /// Unlike [`Self::tag`], which exposes the module-local index for
+    /// diagnostics, this identity is shared across instances and is the value
+    /// compared when exceptions cross module boundaries.
+    ///
+    /// # Errors
+    /// No tag is exported under `name`.
+    pub fn shared_tag(&self, name: &str) -> Result<u32, Error> {
+        let index = self.export_index(name, ExportKind::Tag)?;
+        self.tag_identities
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Error::invalid("tag export"))
     }
 
     /// Current value of an exported global.
@@ -679,6 +740,13 @@ impl Instance {
             payload: payload.to_vec(),
         });
         Ok(index)
+    }
+
+    fn tag_identity(&self, index: u32) -> Result<u32, Error> {
+        self.tag_identities
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Error::broken("tag"))
     }
 
     fn export_index(&self, name: &str, kind: ExportKind) -> Result<u32, Error> {
@@ -979,7 +1047,8 @@ impl Instance {
                 {
                     return Err(Error::broken("throw"));
                 }
-                self.dispatch_exception(func_index, index, args, None, pc, stack, ctrls)?;
+                let tag = self.tag_identity(index)?;
+                self.dispatch_exception(func_index, tag, args, None, pc, stack, ctrls)?;
             }
             Op::ThrowRef => {
                 let Some(exn) = pop_exnref(stack)? else {
@@ -1372,10 +1441,10 @@ impl Instance {
             let catches = body.catches.get(start..end).ok_or(Error::broken("catch"))?;
             for catch in catches {
                 match *catch {
-                    Catch::Tag { tag: wanted, label } if wanted == tag => {
+                    Catch::Tag { tag: wanted, label } if self.tag_identity(wanted)? == tag => {
                         return Ok(Some(Caught::Tag(handler_depth(offset, label)?)));
                     }
-                    Catch::Ref { tag: wanted, label } if wanted == tag => {
+                    Catch::Ref { tag: wanted, label } if self.tag_identity(wanted)? == tag => {
                         return Ok(Some(Caught::Ref(handler_depth(offset, label)?)));
                     }
                     Catch::All { label } => {

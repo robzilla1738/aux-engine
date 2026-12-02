@@ -645,11 +645,15 @@ fn registered_import(
                     })
             })))
         }
-        ae_wasm::ImportKind::Tag => Err(WasmExecutionError {
-            kind: WasmExecutionErrorKind::Unsupported,
-            message: "unimplemented WebAssembly capability cross-module exception identity"
-                .to_string(),
-        }),
+        ae_wasm::ImportKind::Tag => {
+            let identity = entry
+                .try_borrow()
+                .map_err(|_| WasmExecutionError::harness("reentrant tag import"))?
+                .instance
+                .shared_tag(name)
+                .map_err(|err| engine_error(err, Phase::Action))?;
+            Ok(ImportValue::SharedTag(identity))
+        }
     }
 }
 

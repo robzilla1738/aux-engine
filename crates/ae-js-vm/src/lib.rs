@@ -1315,6 +1315,11 @@ mod tests {
             "new Object(1).constructor === Number",
             "new Object(true).constructor === Boolean",
             "Object(null).constructor === Object",
+            "Number.isFinite(1) && !Number.isFinite('1') && !Number.isFinite(NaN)",
+            "Number.isNaN(NaN) && !Number.isNaN('NaN')",
+            "Number.isInteger(1) && !Number.isInteger(1.5) && !Number.isInteger('1')",
+            "Number.isSafeInteger(9007199254740991) && !Number.isSafeInteger(9007199254740992)",
+            "Number.parseInt('42px') === 42 && Number.parseFloat('1.5x') === 1.5",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

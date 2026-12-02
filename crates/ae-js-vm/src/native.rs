@@ -153,6 +153,12 @@ pub(crate) const N_OBJ_PROP_IS_ENUM: u32 = 204;
 pub(crate) const N_OBJ_TO_LOCALE_STRING: u32 = 205;
 pub(crate) const N_OBJ_GET_OWN_NAMES: u32 = 206;
 pub(crate) const N_OBJ_GET_OWN_DESC: u32 = 207;
+pub(crate) const N_NUM_IS_FINITE: u32 = 208;
+pub(crate) const N_NUM_IS_NAN: u32 = 209;
+pub(crate) const N_NUM_IS_INTEGER: u32 = 210;
+pub(crate) const N_NUM_IS_SAFE_INTEGER: u32 = 211;
+pub(crate) const N_NUM_PARSE_FLOAT: u32 = 212;
+pub(crate) const N_NUM_PARSE_INT: u32 = 213;
 pub(crate) const N_DATA_VIEW: u32 = 169;
 pub(crate) const N_DV_BUFFER: u32 = 170;
 pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
@@ -357,6 +363,45 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             false,
         )?;
     }
+    install(
+        scope,
+        number_ctor,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "isFinite",
+                id: N_NUM_IS_FINITE,
+                length: 1,
+            },
+            Method {
+                name: "isNaN",
+                id: N_NUM_IS_NAN,
+                length: 1,
+            },
+            Method {
+                name: "isInteger",
+                id: N_NUM_IS_INTEGER,
+                length: 1,
+            },
+            Method {
+                name: "isSafeInteger",
+                id: N_NUM_IS_SAFE_INTEGER,
+                length: 1,
+            },
+            Method {
+                name: "parseFloat",
+                id: N_NUM_PARSE_FLOAT,
+                length: 1,
+            },
+            Method {
+                name: "parseInt",
+                id: N_NUM_PARSE_INT,
+                length: 2,
+            },
+        ],
+    )?;
     let boolean_ctor = ctor(
         scope,
         "Boolean",
@@ -1309,9 +1354,30 @@ pub(crate) fn call<'gc>(
         N_SET_ENTRIES => vm.make_map_iterator(this, ITER_SET_ENTRY),
         N_SET_SIZE => vm.set_size_value(this),
         N_ITER_SELF => Ok(this),
-        N_PARSE_INT => Ok(Val::number(parse_int(&vm.to_string(arg(0))?, arg(1), vm)?)),
-        N_PARSE_FLOAT => Ok(Val::number(parse_float_js(&vm.to_string(arg(0))?))),
+        N_PARSE_INT | N_NUM_PARSE_INT => {
+            Ok(Val::number(parse_int(&vm.to_string(arg(0))?, arg(1), vm)?))
+        }
+        N_PARSE_FLOAT | N_NUM_PARSE_FLOAT => {
+            Ok(Val::number(parse_float_js(&vm.to_string(arg(0))?)))
+        }
         N_IS_NAN => Ok(Val::bool(vm.to_number(arg(0))?.is_nan())),
+        N_NUM_IS_FINITE => Ok(Val::bool(
+            vm.as_number(arg(0))
+                .is_some_and(|number| number.is_finite()),
+        )),
+        N_NUM_IS_NAN => Ok(Val::bool(
+            vm.as_number(arg(0)).is_some_and(|number| number.is_nan()),
+        )),
+        N_NUM_IS_INTEGER => {
+            Ok(Val::bool(vm.as_number(arg(0)).is_some_and(|number| {
+                number.is_finite() && number.trunc() == number
+            })))
+        }
+        N_NUM_IS_SAFE_INTEGER => Ok(Val::bool(vm.as_number(arg(0)).is_some_and(|number| {
+            number.is_finite()
+                && number.trunc() == number
+                && number.abs() <= 9_007_199_254_740_991.0
+        }))),
         N_IS_FINITE => {
             let n = vm.to_number(arg(0))?;
             Ok(Val::bool(n.is_finite()))

@@ -5853,8 +5853,9 @@ fn uncaught_throw_traps() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&missing),
-        Err(Error::Invalid {
-            detail: "tag index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown tag",
+            index: 0,
         })
     ));
 
@@ -6024,7 +6025,7 @@ fn try_table_catch_returns_the_thrown_i32() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mismatch),
         Err(Error::Invalid {
-            detail: "catch type"
+            detail: "type mismatch"
         })
     ));
 
@@ -6039,8 +6040,9 @@ fn try_table_catch_returns_the_thrown_i32() -> Result<(), Error> {
     ]);
     assert!(matches!(
         Module::parse(&missing),
-        Err(Error::Invalid {
-            detail: "tag index"
+        Err(Error::InvalidIndexed {
+            detail: "unknown tag",
+            index: 0,
         })
     ));
 
@@ -6142,7 +6144,7 @@ fn try_table_catch_all_discards_the_payload() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mismatch),
         Err(Error::Invalid {
-            detail: "catch type"
+            detail: "type mismatch"
         })
     ));
     let missing = module_bytes(&[
@@ -6392,7 +6394,7 @@ fn try_table_catch_ref_returns_the_exception() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mismatch),
         Err(Error::Invalid {
-            detail: "catch type"
+            detail: "type mismatch"
         })
     ));
     let null_local = single(
@@ -6511,7 +6513,7 @@ fn try_table_catch_all_ref_returns_the_exception() -> Result<(), Error> {
     assert!(matches!(
         Module::parse(&mismatch),
         Err(Error::Invalid {
-            detail: "catch type"
+            detail: "type mismatch"
         })
     ));
     Ok(())

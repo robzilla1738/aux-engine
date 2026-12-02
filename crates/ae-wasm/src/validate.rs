@@ -988,7 +988,7 @@ impl Checker<'_> {
             .tags
             .get(to_index(index)?)
             .copied()
-            .ok_or(Error::invalid("tag index"))?;
+            .ok_or(Error::invalid_indexed("unknown tag", index))?;
         let params = func_type(self.types, type_index)?.params.clone();
         for ty in &params {
             require_executable(self.types, *ty)?;
@@ -1034,7 +1034,7 @@ impl Checker<'_> {
                     let params = self.tag_params(tag)?;
                     let want = self.catch_label_types(label)?;
                     if !self.catch_types_match(&params, &want) {
-                        return Err(Error::invalid("catch type"));
+                        return Err(Error::invalid("type mismatch"));
                     }
                     self.catches.push(Catch::Tag { tag, label });
                 }
@@ -1045,14 +1045,14 @@ impl Checker<'_> {
                     expected.push(nonnull_exnref());
                     let want = self.catch_label_types(label)?;
                     if !self.catch_types_match(&expected, &want) {
-                        return Err(Error::invalid("catch type"));
+                        return Err(Error::invalid("type mismatch"));
                     }
                     self.catches.push(Catch::Ref { tag, label });
                 }
                 0x02 => {
                     let label = reader.u32()?;
                     if !self.catch_label_types(label)?.is_empty() {
-                        return Err(Error::invalid("catch type"));
+                        return Err(Error::invalid("type mismatch"));
                     }
                     self.catches.push(Catch::All { label });
                 }
@@ -1060,7 +1060,7 @@ impl Checker<'_> {
                     let label = reader.u32()?;
                     let want = self.catch_label_types(label)?;
                     if !self.catch_types_match(&[nonnull_exnref()], &want) {
-                        return Err(Error::invalid("catch type"));
+                        return Err(Error::invalid("type mismatch"));
                     }
                     self.catches.push(Catch::AllRef { label });
                 }
@@ -1104,7 +1104,7 @@ impl Checker<'_> {
             .tags
             .get(to_index(index)?)
             .copied()
-            .ok_or(Error::invalid("tag index"))?;
+            .ok_or(Error::invalid_indexed("unknown tag", index))?;
         Ok(func_type(self.types, type_index)?.params.clone())
     }
 

@@ -716,3 +716,46 @@ fn type_identity_is_structural_across_modules() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn type_tests_honor_width_subtyping_and_function_hierarchy() -> Result<(), String> {
+    let report = run(r#"
+        (module
+          (type $small (sub (struct (field i32))))
+          (type $big (sub $small (struct (field i32) (field i32))))
+          (type $ft (func))
+          (func $f (type $ft))
+          (func (export "width") (result i32)
+            (ref.test (ref $small) (struct.new $big (i32.const 1) (i32.const 2))))
+          (func (export "width_fail") (result i32)
+            (ref.test (ref $big) (struct.new $small (i32.const 1))))
+          (func (export "functype_test") (result i32)
+            (ref.test (ref func) (ref.func $f)))
+          (func (export "functype_indexed") (result i32)
+            (ref.test (ref $ft) (ref.func $f)))
+          (func (export "functype_wrongtype") (result i32)
+            (ref.test (ref $ft) (ref.func 1)))
+          (elem declare func $f)
+          (elem declare func 1)
+        )
+        (assert_return (invoke "width") (i32.const 1))
+        (assert_return (invoke "width_fail") (i32.const 0))
+        (assert_return (invoke "functype_test") (i32.const 1))
+        (assert_return (invoke "functype_indexed") (i32.const 1))
+        (assert_return (invoke "functype_wrongtype") (i32.const 0))
+        (assert_invalid
+          (module
+            (type $st (struct (field i32)))
+            (type $ft2 (func))
+            (func $g (type $ft2))
+            (func (ref.test (ref $st) (ref.func $g)) drop)
+            (elem declare func $g))
+          "type mismatch")
+        "#)?;
+    assert_eq!(
+        report.matched, report.total,
+        "failures: {:?}",
+        report.failures
+    );
+    Ok(())
+}

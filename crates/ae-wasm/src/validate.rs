@@ -63,13 +63,21 @@ fn unpacked_storage(storage: StorageType) -> ValType {
 
 /// Top abstract heap of one heap type's hierarchy: the operand of a type
 /// test or cast is the nullable top of the target's hierarchy.
-fn top_of_heap(heap: HeapType) -> AbstractHeap {
+fn top_of_heap(types: &[crate::types::DefType], heap: HeapType) -> AbstractHeap {
     match heap {
         HeapType::Abstract(AbstractHeap::Func | AbstractHeap::NoFunc) => AbstractHeap::Func,
         HeapType::Abstract(AbstractHeap::Extern | AbstractHeap::NoExtern) => AbstractHeap::Extern,
         HeapType::Abstract(AbstractHeap::Exn | AbstractHeap::NoExn) => AbstractHeap::Exn,
         HeapType::Abstract(_) => AbstractHeap::Any,
-        HeapType::Index(_) => AbstractHeap::Any,
+        // Indexed types belong to the hierarchy of their composite kind:
+        // function types to func, struct and array types to any.
+        HeapType::Index(index) => match types
+            .get(to_index(index).unwrap_or(usize::MAX))
+            .map(|def| &def.composite)
+        {
+            Some(crate::types::Composite::Func(_)) => AbstractHeap::Func,
+            _ => AbstractHeap::Any,
+        },
     }
 }
 
@@ -2778,7 +2786,7 @@ impl Checker<'_> {
                     }
                 }
                 let nullable = matches!(sub, 0x15 | 0x17);
-                let top = top_of_heap(heap);
+                let top = top_of_heap(self.types, heap);
                 self.pop_expect(ValType::Ref(RefType {
                     nullable: true,
                     heap: HeapType::Abstract(top),

@@ -1344,6 +1344,37 @@ mod tests {
     }
 
     #[test]
+    fn object_prototype_introspection_methods() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §20.1.3.3–5. Transferred and receiver-uncurried
+        // methods must use the supplied receiver, as Test262 propertyHelper does.
+        for source in [
+            "Function.prototype.isPrototypeOf(Number)",
+            "Object.prototype.isPrototypeOf({})",
+            "Object.prototype.isPrototypeOf.call(Number, Function.prototype) === false",
+            "Object.prototype.propertyIsEnumerable.call({x:1}, 'x')",
+            "Object.prototype.propertyIsEnumerable.call(Object, 'prototype') === false",
+            "Object.prototype.propertyIsEnumerable.call('ab', '0')",
+            "Object.prototype.propertyIsEnumerable.call({}, 'missing') === false",
+            "var o={x:1}; Object.defineProperty(o,'hidden',{value:2,enumerable:false}); Object.prototype.propertyIsEnumerable.call(o,'hidden') === false",
+            "({}).toLocaleString() === Object.prototype.toString.call({})",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        assert_throws(
+            &mut realm,
+            "Object.prototype.propertyIsEnumerable.call(undefined, 'x')",
+            "TypeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "Object.prototype.isPrototypeOf.call(undefined, {})",
+            "TypeError",
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn promise_constructor_then_catch_and_fifo_microtasks() -> Result<(), VmError> {
         let mut realm = realm()?;
         // Spec: ECMA-262 §27.2.3.1, §27.2.5.1, §27.2.5.4, and §27.2.2.1.

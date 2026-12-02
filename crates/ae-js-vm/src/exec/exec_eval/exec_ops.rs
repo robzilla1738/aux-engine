@@ -47,6 +47,7 @@ struct PropView {
     index: usize,
     accessor: bool,
     writable: bool,
+    enumerable: bool,
     configurable: bool,
     imm: u64,
     edge: u32,
@@ -517,6 +518,51 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn has_own_key(&mut self, obj: Val<'gc>, key: &str) -> Result<bool, Fail<'gc>> {
         self.own_has(obj, &parse_key(key))
+    }
+
+    /// Enumerable attribute of an own property, or `None` when absent.
+    ///
+    /// Spec: ECMA-262 §20.1.3.5 and the exotic own-property definitions for
+    /// typed arrays, strings, arrays, and RegExp instances.
+    pub(crate) fn own_property_is_enumerable(
+        &mut self,
+        obj: Val<'gc>,
+        key: &str,
+    ) -> Result<Option<bool>, Fail<'gc>> {
+        let key = parse_key(key);
+        let Some(cell) = obj.cell else {
+            return Ok(None);
+        };
+        let kind = self.kind(cell)?;
+        if kind == KIND_TYPED_ARRAY
+            && let Some(index) = self.typed_numeric_index(&key)
+        {
+            return Ok(self.typed_array_has_index(cell, index)?.then_some(true));
+        }
+        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(&key) {
+            return Ok(Some(false));
+        }
+        if kind == KIND_REGEXP
+            && (is_named(&key, "lastIndex") || is_named(&key, "source") || is_named(&key, "flags"))
+        {
+            return Ok(Some(false));
+        }
+        if kind == KIND_STRING {
+            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if index_char(&text, &key).is_some() {
+                return Ok(Some(true));
+            }
+        }
+        if let Some(prop) = self.prop_at(cell, &key)? {
+            return Ok(Some(prop.enumerable));
+        }
+        if let PKey::Index(index) = key
+            && (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+            && self.element_at(cell, index)?.is_some()
+        {
+            return Ok(Some(true));
+        }
+        Ok(None)
     }
 
     pub(crate) fn brand(&mut self, obj: Val<'gc>) -> Result<String, Fail<'gc>> {
@@ -2727,6 +2773,7 @@ impl<'gc> Interp<'gc> {
             index,
             accessor: prop.accessor,
             writable: prop.writable,
+            enumerable: prop.enumerable,
             configurable: prop.configurable,
             imm: prop.value.imm,
             edge: prop.value.edge.raw().raw(),

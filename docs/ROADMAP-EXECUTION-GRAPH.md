@@ -38,6 +38,18 @@ Deliver **Aux Engine** (`ae-*`), a standalone, clean-room Rust web engine meetin
 | M0 Workspace Scaffold | **Verified (`N00`)** | Full `cargo xtask verify` passed (`fmt`, `build`, `clippy -D warnings`, 11/11 tests including live macOS Seatbelt-sandboxed `ae-renderer` child via `ae-kernel` spare pool, `cargo-deny`, `unsafe-ledger` 0 violations, `oxlint@1.95.0` + `anti-slop` 0 warnings/errors, `wpt-exclusions` validated) |
 | Engine feature crates (M1–M13) | **Planned** | Zero stub crates created; every crate enters `Cargo.toml` only when its owning outcome node begins real implementation |
 
+### Integrated Implementation Evidence (2026-12-02)
+
+These are narrow integrated checkpoints, not final node acceptance:
+
+- **N01 Test262 runner**: merged at `f5e9ecb`. The runner loads upstream Test262 harness files into fresh `ae-js-vm` realms, honors strict/raw/include metadata, executes cases deterministically in parallel, and reports unavailable tiers/capabilities as harness errors. Measured upstream Tier 0 baselines: `test/built-ins/Number` **138/340 passed (40.6%)**, 63 harness errors; `test/built-ins/Promise` **59/732 passed (8.1%)**, 590 harness errors dominated by explicitly absent feature families. Tiers 1–3 are correctly reported unavailable for every case; no Tier 0 substitution is used.
+- **N08 JavaScript core**: merged at `7277476`. Promise construction, chaining, fulfillment/rejection, thenable assimilation, self-resolution rejection, FIFO microtask draining, snapshots, and GC preservation are implemented. Promise combinators, `finally`, async functions, generators, modules, direct eval, `Proxy`, `Date`, `Intl`, and `Temporal` remain absent.
+- **N09 live DOM ranges**: merged at `0da2790` (`4c39730`). Documents own live range registries; insertion/removal maintain boundary points and document selection. Focused `ae-dom` result: 26/26 tests passed. Range mutation methods, character-data hooks, `StaticRange`, shadow-DOM selection, and WebIDL range objects remain open.
+- **N11 flex/grid auto margins**: merged at `1b0381b` (`a13a06e`). Auto margins retain identity through sizing, consume positive free space before content distribution/alignment, suppress stretch, and handle cross-axis overflow in both flex and grid. Focused geometry result: 107/107 tests passed. Broader flex/grid feature matrices remain incomplete.
+- **N14 Web Storage primitive**: merged at `a47f26b` (`c308499`). Transactional local/session areas store exact UTF-16 code units, preserve deterministic ordering, enforce quota atomically, and copy session areas. Focused `ae-storage` result: 13/13 tests passed. DOM `localStorage`/`sessionStorage` exposure, browsing-context ownership, and storage events remain open.
+- **N16 multi-memory Wasm**: merged at `f0b8132` (`ab7dc44`). Indexed linear memories, validated memarg memory indices, per-memory bulk operations, active data initialization, imported memories, cross-memory copies, and non-wrapping 33-bit effective addresses are implemented. Focused `ae-wasm` result: 102/102 tests passed; lane `cargo xtask verify` passed. Memory64, threads, SIMD, and a real upstream WAST executor remain open.
+- Full `cargo xtask verify` passed on integrated main at `f5e9ecb` after the Promise and Test262-runner merges. A post-layout/post-range integrated verification run is required before treating the later merges as workspace-verified.
+
 ---
 
 ## 2. Executable Dependency Graph

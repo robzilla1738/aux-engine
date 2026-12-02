@@ -148,6 +148,9 @@ pub(crate) const N_PROMISE_CATCH: u32 = 199;
 pub(crate) const N_PROMISE_RESOLVE_FUNCTION: u32 = 200;
 pub(crate) const N_PROMISE_REJECT_FUNCTION: u32 = 201;
 pub(crate) const N_PROMISE_CAPABILITY_EXECUTOR: u32 = 202;
+pub(crate) const N_OBJ_IS_PROTO_OF: u32 = 203;
+pub(crate) const N_OBJ_PROP_IS_ENUM: u32 = 204;
+pub(crate) const N_OBJ_TO_LOCALE_STRING: u32 = 205;
 pub(crate) const N_DATA_VIEW: u32 = 169;
 pub(crate) const N_DV_BUFFER: u32 = 170;
 pub(crate) const N_DV_BYTE_LENGTH: u32 = 171;
@@ -470,6 +473,21 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 name: "hasOwnProperty",
                 id: N_HAS_OWN_PROP,
                 length: 1,
+            },
+            Method {
+                name: "isPrototypeOf",
+                id: N_OBJ_IS_PROTO_OF,
+                length: 1,
+            },
+            Method {
+                name: "propertyIsEnumerable",
+                id: N_OBJ_PROP_IS_ENUM,
+                length: 1,
+            },
+            Method {
+                name: "toLocaleString",
+                id: N_OBJ_TO_LOCALE_STRING,
+                length: 0,
             },
         ],
     )?;
@@ -1331,6 +1349,13 @@ pub(crate) fn call<'gc>(
             vm.new_string(&text)
         }
         N_OBJ_VALUE_OF => vm.to_object(this),
+        N_OBJ_IS_PROTO_OF => object_is_prototype_of(vm, this, arg(0)),
+        N_OBJ_PROP_IS_ENUM => object_property_is_enumerable(vm, this, arg(0)),
+        N_OBJ_TO_LOCALE_STRING => {
+            let obj = vm.to_object(this)?;
+            let method = vm.get_str(obj, "toString")?;
+            vm.call_value(method, obj, &[], CallMode::Call)
+        }
         N_FN_CALL => fn_call(vm, this, args),
         N_FN_APPLY => fn_apply(vm, this, arg(0), arg(1)),
         N_FN_BIND => fn_bind(vm, this, arg(0), &args[1.min(args.len())..]),
@@ -1863,6 +1888,42 @@ fn has_own<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>, key: Val<'gc>) -> Result<Va
     let obj = vm.to_object(obj)?;
     let key = vm.to_property_key(key)?;
     Ok(Val::bool(vm.has_own_key(obj, &key)?))
+}
+
+fn object_is_prototype_of<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    value: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    // Spec: ECMA-262 §20.1.3.4 (Object.prototype.isPrototypeOf).
+    if !vm.is_object(value)? {
+        return Ok(Val::bool(false));
+    }
+    let object = vm.to_object(this)?;
+    let mut current = value;
+    loop {
+        current = vm.get_prototype(current)?;
+        if vm.is_null(current) {
+            return Ok(Val::bool(false));
+        }
+        if current.same_object(object) {
+            return Ok(Val::bool(true));
+        }
+    }
+}
+
+fn object_property_is_enumerable<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    // Spec: ECMA-262 §20.1.3.5 (Object.prototype.propertyIsEnumerable).
+    let key = vm.to_property_key(key)?;
+    let object = vm.to_object(this)?;
+    Ok(Val::bool(
+        vm.own_property_is_enumerable(object, &key)?
+            .unwrap_or(false),
+    ))
 }
 
 fn object_tag<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<String, Fail<'gc>> {

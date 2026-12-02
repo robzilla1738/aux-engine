@@ -33,14 +33,17 @@
 //! replaces the current frame the same way, and instructions after it do not
 //! run. `table.get` and `table.set` move that table's reference.
 //! `ref.null` pushes null. `ref.func` pushes a function index. `ref.is_null`
-//! returns 1 for null. Vectors stay unsupported.
+//! returns 1 for null. Fixed-width SIMD vectors are validated here.
 
 use crate::binary::Reader;
 use crate::error::Error;
 use crate::module::{
     ElemKind, ElemMode, ElemSegment, Func, FuncKind, Global, Table, parse_valtype, to_index,
 };
-use crate::op::{Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, Un, Width};
+use crate::op::{
+    Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, SimdBinary, SimdCmp,
+    SimdConvert, SimdMemOp, SimdOp, SimdShape, SimdShift, SimdUnary, Un, Width,
+};
 use crate::types::{AbstractHeap, Composite, DefType, FuncType, HeapType, RefType, ValType};
 
 #[derive(Clone, Debug)]
@@ -77,6 +80,7 @@ enum Stk {
     I64,
     F32,
     F64,
+    V128,
     /// Nullable funcref.
     FuncRef,
     /// Non-null funcref. This is a subtype of [`Stk::FuncRef`].
@@ -324,6 +328,7 @@ fn stk_of(ty: ValType) -> Result<Stk, Error> {
         ValType::I64 => Ok(Stk::I64),
         ValType::F32 => Ok(Stk::F32),
         ValType::F64 => Ok(Stk::F64),
+        ValType::V128 => Ok(Stk::V128),
         ValType::Ref(_) if ty == nullable_funcref() => Ok(Stk::FuncRef),
         ValType::Ref(_) if ty == nonnull_funcref() => Ok(Stk::NonNullFuncRef),
         ValType::Ref(_) if ty == nullable_exnref() => Ok(Stk::ExnRef),
@@ -340,6 +345,7 @@ fn ty_of(stk: Stk) -> Option<ValType> {
         Stk::I64 => Some(ValType::I64),
         Stk::F32 => Some(ValType::F32),
         Stk::F64 => Some(ValType::F64),
+        Stk::V128 => Some(ValType::V128),
         Stk::FuncRef => Some(nullable_funcref()),
         Stk::NonNullFuncRef => Some(nonnull_funcref()),
         Stk::ExnRef => Some(nullable_exnref()),
@@ -369,7 +375,11 @@ impl Checker<'_> {
         for _ in 0..count {
             let group = reader.u32()?;
             let ty = parse_valtype(reader)?;
-            if ty != nullable_funcref() && ty != nullable_exnref() && !ty.is_nullable_externref() {
+            if ty != ValType::V128
+                && ty != nullable_funcref()
+                && ty != nullable_exnref()
+                && !ty.is_nullable_externref()
+            {
                 require_num(ty)?;
             }
             total = total
@@ -706,6 +716,7 @@ impl Checker<'_> {
             0xD5 => self.br_on_null(reader),
             0xD6 => self.br_on_non_null(reader),
             0xFC => self.trunc_sat(reader),
+            0xFD => self.simd(reader, offset),
             byte if unsupported_opcode(byte) => Err(Error::unsupported("instruction")),
             _ => Err(Error::malformed(offset, "opcode")),
         }
@@ -1468,6 +1479,722 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    /// Decode and validate one fixed-width SIMD instruction.
+    ///
+    /// Spec: WebAssembly 3.0 §3.4.6 (Vector Instructions) and §5.4.6 (Binary
+    /// Vector Instructions). Every opcode is a `0xFD` prefix followed by an
+    /// unsigned LEB128 opcode. Lane immediates are single bytes and their
+    /// bounds are validation constraints. Relaxed-SIMD opcodes are recognized
+    /// as a separate proposal and are unsupported rather than malformed.
+    fn simd(&mut self, reader: &mut Reader<'_>, offset: usize) -> Result<bool, Error> {
+        let sub = reader.u32()?;
+        if (256..=275).contains(&sub) {
+            return Err(Error::unsupported("relaxed simd"));
+        }
+        if let Some(memop) = simd_mem_op(sub) {
+            let (mem, memory_offset) = self.memarg(reader, memop.access_size())?;
+            let op = match memop {
+                SimdMemOp::LoadLane { width, .. } | SimdMemOp::StoreLane { width, .. } => {
+                    let lane = reader.u8()?;
+                    let lanes = u8::try_from(16 / u32::from(width))
+                        .map_err(|_| Error::broken("simd lane"))?;
+                    if lane >= lanes {
+                        return Err(Error::invalid("lane index"));
+                    }
+                    match memop {
+                        SimdMemOp::LoadLane { width, .. } => SimdMemOp::LoadLane { width, lane },
+                        SimdMemOp::StoreLane { width, .. } => SimdMemOp::StoreLane { width, lane },
+                        _ => return Err(Error::broken("simd lane")),
+                    }
+                }
+                _ => memop,
+            };
+            let op = SimdOp::Mem {
+                op,
+                mem,
+                offset: memory_offset,
+            };
+            self.validate_simd_type(op)?;
+            self.ops.push(Op::Simd(op));
+            return Ok(false);
+        }
+        let op = match sub {
+            12 => {
+                let bytes = <[u8; 16]>::try_from(reader.take(16)?)
+                    .map_err(|_| Error::broken("v128 const"))?;
+                SimdOp::Const(bytes)
+            }
+            13 => {
+                let lanes =
+                    <[u8; 16]>::try_from(reader.take(16)?).map_err(|_| Error::broken("shuffle"))?;
+                if lanes.iter().any(|lane| *lane >= 32) {
+                    return Err(Error::invalid("lane index"));
+                }
+                SimdOp::Shuffle(lanes)
+            }
+            14 => SimdOp::Swizzle,
+            15 => SimdOp::Splat(SimdShape::I8x16),
+            16 => SimdOp::Splat(SimdShape::I16x8),
+            17 => SimdOp::Splat(SimdShape::I32x4),
+            18 => SimdOp::Splat(SimdShape::I64x2),
+            19 => SimdOp::Splat(SimdShape::F32x4),
+            20 => SimdOp::Splat(SimdShape::F64x2),
+            21..=34 => {
+                let (shape, signed, replace) = match sub {
+                    21 => (SimdShape::I8x16, true, false),
+                    22 => (SimdShape::I8x16, false, false),
+                    23 => (SimdShape::I8x16, false, true),
+                    24 => (SimdShape::I16x8, true, false),
+                    25 => (SimdShape::I16x8, false, false),
+                    26 => (SimdShape::I16x8, false, true),
+                    27 => (SimdShape::I32x4, false, false),
+                    28 => (SimdShape::I32x4, false, true),
+                    29 => (SimdShape::I64x2, false, false),
+                    30 => (SimdShape::I64x2, false, true),
+                    31 => (SimdShape::F32x4, false, false),
+                    32 => (SimdShape::F32x4, false, true),
+                    33 => (SimdShape::F64x2, false, false),
+                    _ => (SimdShape::F64x2, false, true),
+                };
+                let lane = reader.u8()?;
+                if u32::from(lane) >= shape.lanes() {
+                    return Err(Error::invalid("lane index"));
+                }
+                if replace {
+                    SimdOp::ReplaceLane { shape, lane }
+                } else {
+                    SimdOp::ExtractLane {
+                        shape,
+                        lane,
+                        signed,
+                    }
+                }
+            }
+            0x23..=0x2c => simd_int_cmp(SimdShape::I8x16, sub - 0x23),
+            0x2d..=0x36 => simd_int_cmp(SimdShape::I16x8, sub - 0x2d),
+            0x37..=0x40 => simd_int_cmp(SimdShape::I32x4, sub - 0x37),
+            0x41..=0x46 => simd_float_cmp(SimdShape::F32x4, sub - 0x41),
+            0x47..=0x4c => simd_float_cmp(SimdShape::F64x2, sub - 0x47),
+            0x4d => SimdOp::Not,
+            0x4e => SimdOp::And,
+            0x4f => SimdOp::AndNot,
+            0x50 => SimdOp::Or,
+            0x51 => SimdOp::Xor,
+            0x52 => SimdOp::Bitselect,
+            0x53 => SimdOp::AnyTrue,
+            0x5e => SimdOp::Convert(SimdConvert::DemoteF64x2Zero),
+            0x5f => SimdOp::Convert(SimdConvert::PromoteLowF32x4),
+            0x60 => SimdOp::Unary {
+                shape: SimdShape::I8x16,
+                op: SimdUnary::Abs,
+            },
+            0x61 => SimdOp::Unary {
+                shape: SimdShape::I8x16,
+                op: SimdUnary::Neg,
+            },
+            0x62 => SimdOp::Unary {
+                shape: SimdShape::I8x16,
+                op: SimdUnary::Popcnt,
+            },
+            0x63 => SimdOp::AllTrue(SimdShape::I8x16),
+            0x64 => SimdOp::Bitmask(SimdShape::I8x16),
+            0x65 => SimdOp::Narrow {
+                from_bits: 16,
+                signed: true,
+            },
+            0x66 => SimdOp::Narrow {
+                from_bits: 16,
+                signed: false,
+            },
+            0x67 => SimdOp::Unary {
+                shape: SimdShape::F32x4,
+                op: SimdUnary::Ceil,
+            },
+            0x68 => SimdOp::Unary {
+                shape: SimdShape::F32x4,
+                op: SimdUnary::Floor,
+            },
+            0x69 => SimdOp::Unary {
+                shape: SimdShape::F32x4,
+                op: SimdUnary::Trunc,
+            },
+            0x6a => SimdOp::Unary {
+                shape: SimdShape::F32x4,
+                op: SimdUnary::Nearest,
+            },
+            0x6b => SimdOp::Shift {
+                shape: SimdShape::I8x16,
+                op: SimdShift::Shl,
+            },
+            0x6c => SimdOp::Shift {
+                shape: SimdShape::I8x16,
+                op: SimdShift::ShrS,
+            },
+            0x6d => SimdOp::Shift {
+                shape: SimdShape::I8x16,
+                op: SimdShift::ShrU,
+            },
+            0x6e => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::Add,
+            },
+            0x6f => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::AddSatS,
+            },
+            0x70 => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::AddSatU,
+            },
+            0x71 => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::Sub,
+            },
+            0x72 => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::SubSatS,
+            },
+            0x73 => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::SubSatU,
+            },
+            0x74 => SimdOp::Unary {
+                shape: SimdShape::F64x2,
+                op: SimdUnary::Ceil,
+            },
+            0x75 => SimdOp::Unary {
+                shape: SimdShape::F64x2,
+                op: SimdUnary::Floor,
+            },
+            0x76 => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::MinS,
+            },
+            0x77 => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::MinU,
+            },
+            0x78 => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::MaxS,
+            },
+            0x79 => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::MaxU,
+            },
+            0x7a => SimdOp::Unary {
+                shape: SimdShape::F64x2,
+                op: SimdUnary::Trunc,
+            },
+            0x7b => SimdOp::Binary {
+                shape: SimdShape::I8x16,
+                op: SimdBinary::AvgrU,
+            },
+            0x7c => SimdOp::ExtAddPairwise {
+                from_bits: 8,
+                signed: true,
+            },
+            0x7d => SimdOp::ExtAddPairwise {
+                from_bits: 8,
+                signed: false,
+            },
+            0x7e => SimdOp::ExtAddPairwise {
+                from_bits: 16,
+                signed: true,
+            },
+            0x7f => SimdOp::ExtAddPairwise {
+                from_bits: 16,
+                signed: false,
+            },
+            0x80 => SimdOp::Unary {
+                shape: SimdShape::I16x8,
+                op: SimdUnary::Abs,
+            },
+            0x81 => SimdOp::Unary {
+                shape: SimdShape::I16x8,
+                op: SimdUnary::Neg,
+            },
+            0x82 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::Q15MulrSatS,
+            },
+            0x83 => SimdOp::AllTrue(SimdShape::I16x8),
+            0x84 => SimdOp::Bitmask(SimdShape::I16x8),
+            0x85 => SimdOp::Narrow {
+                from_bits: 32,
+                signed: true,
+            },
+            0x86 => SimdOp::Narrow {
+                from_bits: 32,
+                signed: false,
+            },
+            0x87 => SimdOp::Extend {
+                from_bits: 8,
+                high: false,
+                signed: true,
+            },
+            0x88 => SimdOp::Extend {
+                from_bits: 8,
+                high: true,
+                signed: true,
+            },
+            0x89 => SimdOp::Extend {
+                from_bits: 8,
+                high: false,
+                signed: false,
+            },
+            0x8a => SimdOp::Extend {
+                from_bits: 8,
+                high: true,
+                signed: false,
+            },
+            0x8b => SimdOp::Shift {
+                shape: SimdShape::I16x8,
+                op: SimdShift::Shl,
+            },
+            0x8c => SimdOp::Shift {
+                shape: SimdShape::I16x8,
+                op: SimdShift::ShrS,
+            },
+            0x8d => SimdOp::Shift {
+                shape: SimdShape::I16x8,
+                op: SimdShift::ShrU,
+            },
+            0x8e => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::Add,
+            },
+            0x8f => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::AddSatS,
+            },
+            0x90 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::AddSatU,
+            },
+            0x91 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::Sub,
+            },
+            0x92 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::SubSatS,
+            },
+            0x93 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::SubSatU,
+            },
+            0x94 => SimdOp::Unary {
+                shape: SimdShape::F64x2,
+                op: SimdUnary::Nearest,
+            },
+            0x95 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::Mul,
+            },
+            0x96 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::MinS,
+            },
+            0x97 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::MinU,
+            },
+            0x98 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::MaxS,
+            },
+            0x99 => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::MaxU,
+            },
+            0x9b => SimdOp::Binary {
+                shape: SimdShape::I16x8,
+                op: SimdBinary::AvgrU,
+            },
+            0x9c => SimdOp::ExtMul {
+                from_bits: 8,
+                high: false,
+                signed: true,
+            },
+            0x9d => SimdOp::ExtMul {
+                from_bits: 8,
+                high: true,
+                signed: true,
+            },
+            0x9e => SimdOp::ExtMul {
+                from_bits: 8,
+                high: false,
+                signed: false,
+            },
+            0x9f => SimdOp::ExtMul {
+                from_bits: 8,
+                high: true,
+                signed: false,
+            },
+            0xa0 => SimdOp::Unary {
+                shape: SimdShape::I32x4,
+                op: SimdUnary::Abs,
+            },
+            0xa1 => SimdOp::Unary {
+                shape: SimdShape::I32x4,
+                op: SimdUnary::Neg,
+            },
+            0xa3 => SimdOp::AllTrue(SimdShape::I32x4),
+            0xa4 => SimdOp::Bitmask(SimdShape::I32x4),
+            0xa7 => SimdOp::Extend {
+                from_bits: 16,
+                high: false,
+                signed: true,
+            },
+            0xa8 => SimdOp::Extend {
+                from_bits: 16,
+                high: true,
+                signed: true,
+            },
+            0xa9 => SimdOp::Extend {
+                from_bits: 16,
+                high: false,
+                signed: false,
+            },
+            0xaa => SimdOp::Extend {
+                from_bits: 16,
+                high: true,
+                signed: false,
+            },
+            0xab => SimdOp::Shift {
+                shape: SimdShape::I32x4,
+                op: SimdShift::Shl,
+            },
+            0xac => SimdOp::Shift {
+                shape: SimdShape::I32x4,
+                op: SimdShift::ShrS,
+            },
+            0xad => SimdOp::Shift {
+                shape: SimdShape::I32x4,
+                op: SimdShift::ShrU,
+            },
+            0xae => SimdOp::Binary {
+                shape: SimdShape::I32x4,
+                op: SimdBinary::Add,
+            },
+            0xb1 => SimdOp::Binary {
+                shape: SimdShape::I32x4,
+                op: SimdBinary::Sub,
+            },
+            0xb5 => SimdOp::Binary {
+                shape: SimdShape::I32x4,
+                op: SimdBinary::Mul,
+            },
+            0xb6 => SimdOp::Binary {
+                shape: SimdShape::I32x4,
+                op: SimdBinary::MinS,
+            },
+            0xb7 => SimdOp::Binary {
+                shape: SimdShape::I32x4,
+                op: SimdBinary::MinU,
+            },
+            0xb8 => SimdOp::Binary {
+                shape: SimdShape::I32x4,
+                op: SimdBinary::MaxS,
+            },
+            0xb9 => SimdOp::Binary {
+                shape: SimdShape::I32x4,
+                op: SimdBinary::MaxU,
+            },
+            0xba => SimdOp::DotI16x8S,
+            0xbc => SimdOp::ExtMul {
+                from_bits: 16,
+                high: false,
+                signed: true,
+            },
+            0xbd => SimdOp::ExtMul {
+                from_bits: 16,
+                high: true,
+                signed: true,
+            },
+            0xbe => SimdOp::ExtMul {
+                from_bits: 16,
+                high: false,
+                signed: false,
+            },
+            0xbf => SimdOp::ExtMul {
+                from_bits: 16,
+                high: true,
+                signed: false,
+            },
+            0xc0 => SimdOp::Unary {
+                shape: SimdShape::I64x2,
+                op: SimdUnary::Abs,
+            },
+            0xc1 => SimdOp::Unary {
+                shape: SimdShape::I64x2,
+                op: SimdUnary::Neg,
+            },
+            0xc3 => SimdOp::AllTrue(SimdShape::I64x2),
+            0xc4 => SimdOp::Bitmask(SimdShape::I64x2),
+            0xc7 => SimdOp::Extend {
+                from_bits: 32,
+                high: false,
+                signed: true,
+            },
+            0xc8 => SimdOp::Extend {
+                from_bits: 32,
+                high: true,
+                signed: true,
+            },
+            0xc9 => SimdOp::Extend {
+                from_bits: 32,
+                high: false,
+                signed: false,
+            },
+            0xca => SimdOp::Extend {
+                from_bits: 32,
+                high: true,
+                signed: false,
+            },
+            0xcb => SimdOp::Shift {
+                shape: SimdShape::I64x2,
+                op: SimdShift::Shl,
+            },
+            0xcc => SimdOp::Shift {
+                shape: SimdShape::I64x2,
+                op: SimdShift::ShrS,
+            },
+            0xcd => SimdOp::Shift {
+                shape: SimdShape::I64x2,
+                op: SimdShift::ShrU,
+            },
+            0xce => SimdOp::Binary {
+                shape: SimdShape::I64x2,
+                op: SimdBinary::Add,
+            },
+            0xd1 => SimdOp::Binary {
+                shape: SimdShape::I64x2,
+                op: SimdBinary::Sub,
+            },
+            0xd5 => SimdOp::Binary {
+                shape: SimdShape::I64x2,
+                op: SimdBinary::Mul,
+            },
+            0xd6 => SimdOp::Compare {
+                shape: SimdShape::I64x2,
+                op: SimdCmp::Eq,
+            },
+            0xd7 => SimdOp::Compare {
+                shape: SimdShape::I64x2,
+                op: SimdCmp::Ne,
+            },
+            0xd8 => SimdOp::Compare {
+                shape: SimdShape::I64x2,
+                op: SimdCmp::LtS,
+            },
+            0xd9 => SimdOp::Compare {
+                shape: SimdShape::I64x2,
+                op: SimdCmp::GtS,
+            },
+            0xda => SimdOp::Compare {
+                shape: SimdShape::I64x2,
+                op: SimdCmp::LeS,
+            },
+            0xdb => SimdOp::Compare {
+                shape: SimdShape::I64x2,
+                op: SimdCmp::GeS,
+            },
+            0xdc => SimdOp::ExtMul {
+                from_bits: 32,
+                high: false,
+                signed: true,
+            },
+            0xdd => SimdOp::ExtMul {
+                from_bits: 32,
+                high: true,
+                signed: true,
+            },
+            0xde => SimdOp::ExtMul {
+                from_bits: 32,
+                high: false,
+                signed: false,
+            },
+            0xdf => SimdOp::ExtMul {
+                from_bits: 32,
+                high: true,
+                signed: false,
+            },
+            0xe0 => SimdOp::Unary {
+                shape: SimdShape::F32x4,
+                op: SimdUnary::Abs,
+            },
+            0xe1 => SimdOp::Unary {
+                shape: SimdShape::F32x4,
+                op: SimdUnary::Neg,
+            },
+            0xe3 => SimdOp::Unary {
+                shape: SimdShape::F32x4,
+                op: SimdUnary::Sqrt,
+            },
+            0xe4 => SimdOp::Binary {
+                shape: SimdShape::F32x4,
+                op: SimdBinary::Add,
+            },
+            0xe5 => SimdOp::Binary {
+                shape: SimdShape::F32x4,
+                op: SimdBinary::Sub,
+            },
+            0xe6 => SimdOp::Binary {
+                shape: SimdShape::F32x4,
+                op: SimdBinary::Mul,
+            },
+            0xe7 => SimdOp::Binary {
+                shape: SimdShape::F32x4,
+                op: SimdBinary::Div,
+            },
+            0xe8 => SimdOp::Binary {
+                shape: SimdShape::F32x4,
+                op: SimdBinary::Min,
+            },
+            0xe9 => SimdOp::Binary {
+                shape: SimdShape::F32x4,
+                op: SimdBinary::Max,
+            },
+            0xea => SimdOp::Binary {
+                shape: SimdShape::F32x4,
+                op: SimdBinary::PMin,
+            },
+            0xeb => SimdOp::Binary {
+                shape: SimdShape::F32x4,
+                op: SimdBinary::PMax,
+            },
+            0xec => SimdOp::Unary {
+                shape: SimdShape::F64x2,
+                op: SimdUnary::Abs,
+            },
+            0xed => SimdOp::Unary {
+                shape: SimdShape::F64x2,
+                op: SimdUnary::Neg,
+            },
+            0xef => SimdOp::Unary {
+                shape: SimdShape::F64x2,
+                op: SimdUnary::Sqrt,
+            },
+            0xf0 => SimdOp::Binary {
+                shape: SimdShape::F64x2,
+                op: SimdBinary::Add,
+            },
+            0xf1 => SimdOp::Binary {
+                shape: SimdShape::F64x2,
+                op: SimdBinary::Sub,
+            },
+            0xf2 => SimdOp::Binary {
+                shape: SimdShape::F64x2,
+                op: SimdBinary::Mul,
+            },
+            0xf3 => SimdOp::Binary {
+                shape: SimdShape::F64x2,
+                op: SimdBinary::Div,
+            },
+            0xf4 => SimdOp::Binary {
+                shape: SimdShape::F64x2,
+                op: SimdBinary::Min,
+            },
+            0xf5 => SimdOp::Binary {
+                shape: SimdShape::F64x2,
+                op: SimdBinary::Max,
+            },
+            0xf6 => SimdOp::Binary {
+                shape: SimdShape::F64x2,
+                op: SimdBinary::PMin,
+            },
+            0xf7 => SimdOp::Binary {
+                shape: SimdShape::F64x2,
+                op: SimdBinary::PMax,
+            },
+            0xf8 => SimdOp::Convert(SimdConvert::TruncSatF32x4S),
+            0xf9 => SimdOp::Convert(SimdConvert::TruncSatF32x4U),
+            0xfa => SimdOp::Convert(SimdConvert::ConvertI32x4S),
+            0xfb => SimdOp::Convert(SimdConvert::ConvertI32x4U),
+            0xfc => SimdOp::Convert(SimdConvert::TruncSatF64x2SZero),
+            0xfd => SimdOp::Convert(SimdConvert::TruncSatF64x2UZero),
+            0xfe => SimdOp::Convert(SimdConvert::ConvertLowI32x4S),
+            0xff => SimdOp::Convert(SimdConvert::ConvertLowI32x4U),
+            _ => return Err(Error::malformed(offset, "simd opcode")),
+        };
+        self.validate_simd_type(op)?;
+        self.ops.push(Op::Simd(op));
+        Ok(false)
+    }
+
+    /// Apply the validation type of one decoded SIMD instruction.
+    fn validate_simd_type(&mut self, op: SimdOp) -> Result<(), Error> {
+        match op {
+            SimdOp::Mem { op, .. } => {
+                if op.is_store() || op.is_lane() {
+                    self.pop_expect(ValType::V128)?;
+                }
+                self.pop_expect(ValType::I32)?;
+                if !op.is_store() {
+                    self.push_val(ValType::V128)?;
+                }
+            }
+            SimdOp::Const(_) => self.push_val(ValType::V128)?,
+            SimdOp::Shuffle(_) | SimdOp::Swizzle => {
+                self.pop_expect(ValType::V128)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128)?;
+            }
+            SimdOp::Splat(shape) => {
+                self.pop_expect(simd_scalar(shape))?;
+                self.push_val(ValType::V128)?;
+            }
+            SimdOp::ExtractLane { shape, .. } => {
+                self.pop_expect(ValType::V128)?;
+                self.push_val(simd_scalar(shape))?;
+            }
+            SimdOp::ReplaceLane { shape, .. } => {
+                self.pop_expect(simd_scalar(shape))?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128)?;
+            }
+            SimdOp::Compare { .. }
+            | SimdOp::And
+            | SimdOp::AndNot
+            | SimdOp::Or
+            | SimdOp::Xor
+            | SimdOp::Binary { .. }
+            | SimdOp::Narrow { .. }
+            | SimdOp::ExtMul { .. }
+            | SimdOp::DotI16x8S => {
+                self.pop_expect(ValType::V128)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128)?;
+            }
+            SimdOp::Bitselect => {
+                self.pop_expect(ValType::V128)?;
+                self.pop_expect(ValType::V128)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128)?;
+            }
+            SimdOp::Not
+            | SimdOp::Unary { .. }
+            | SimdOp::Extend { .. }
+            | SimdOp::ExtAddPairwise { .. }
+            | SimdOp::Convert(_) => {
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128)?;
+            }
+            SimdOp::Shift { .. } => {
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128)?;
+            }
+            SimdOp::AnyTrue | SimdOp::AllTrue(_) | SimdOp::Bitmask(_) => {
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::I32)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Spec: WebAssembly 3.0 `trunc_sat_s` and `trunc_sat_u` (`0xFC` `0x00`–`0x07`),
     /// `memory.init` (`0x08`), `data.drop` (`0x09`), `memory.copy` (`0x0A`),
     /// `memory.fill` (`0x0B`), `table.init` (`0x0C`), `elem.drop` (`0x0D`),
@@ -1938,6 +2665,71 @@ fn mem_op(opcode: u8) -> Option<MemOp> {
     })
 }
 
+fn simd_mem_op(sub: u32) -> Option<SimdMemOp> {
+    Some(match sub {
+        0 => SimdMemOp::Load,
+        1 => SimdMemOp::Load8x8S,
+        2 => SimdMemOp::Load8x8U,
+        3 => SimdMemOp::Load16x4S,
+        4 => SimdMemOp::Load16x4U,
+        5 => SimdMemOp::Load32x2S,
+        6 => SimdMemOp::Load32x2U,
+        7 => SimdMemOp::Load8Splat,
+        8 => SimdMemOp::Load16Splat,
+        9 => SimdMemOp::Load32Splat,
+        10 => SimdMemOp::Load64Splat,
+        11 => SimdMemOp::Store,
+        84 => SimdMemOp::LoadLane { width: 1, lane: 0 },
+        85 => SimdMemOp::LoadLane { width: 2, lane: 0 },
+        86 => SimdMemOp::LoadLane { width: 4, lane: 0 },
+        87 => SimdMemOp::LoadLane { width: 8, lane: 0 },
+        88 => SimdMemOp::StoreLane { width: 1, lane: 0 },
+        89 => SimdMemOp::StoreLane { width: 2, lane: 0 },
+        90 => SimdMemOp::StoreLane { width: 4, lane: 0 },
+        91 => SimdMemOp::StoreLane { width: 8, lane: 0 },
+        92 => SimdMemOp::Load32Zero,
+        93 => SimdMemOp::Load64Zero,
+        _ => return None,
+    })
+}
+
+fn simd_int_cmp(shape: SimdShape, index: u32) -> SimdOp {
+    let op = match index {
+        0 => SimdCmp::Eq,
+        1 => SimdCmp::Ne,
+        2 => SimdCmp::LtS,
+        3 => SimdCmp::LtU,
+        4 => SimdCmp::GtS,
+        5 => SimdCmp::GtU,
+        6 => SimdCmp::LeS,
+        7 => SimdCmp::LeU,
+        8 => SimdCmp::GeS,
+        _ => SimdCmp::GeU,
+    };
+    SimdOp::Compare { shape, op }
+}
+
+fn simd_float_cmp(shape: SimdShape, index: u32) -> SimdOp {
+    let op = match index {
+        0 => SimdCmp::Eq,
+        1 => SimdCmp::Ne,
+        2 => SimdCmp::Lt,
+        3 => SimdCmp::Gt,
+        4 => SimdCmp::Le,
+        _ => SimdCmp::Ge,
+    };
+    SimdOp::Compare { shape, op }
+}
+
+fn simd_scalar(shape: SimdShape) -> ValType {
+    match shape {
+        SimdShape::I8x16 | SimdShape::I16x8 | SimdShape::I32x4 => ValType::I32,
+        SimdShape::I64x2 => ValType::I64,
+        SimdShape::F32x4 => ValType::F32,
+        SimdShape::F64x2 => ValType::F64,
+    }
+}
+
 fn unsupported_opcode(opcode: u8) -> bool {
-    matches!(opcode, 0xD3 | 0xFB | 0xFD)
+    matches!(opcode, 0xD3 | 0xFB)
 }

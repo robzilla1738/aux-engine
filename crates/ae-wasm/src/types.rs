@@ -131,9 +131,13 @@ impl ValType {
         ) && self.is_externref()
     }
 
-    /// A number or a reference in an executable heap.
+    /// A number, vector, or reference in an executable heap.
     pub(crate) const fn is_executable(self) -> bool {
-        self.is_num() || self.is_funcref() || self.is_exnref() || self.is_externref()
+        self.is_num()
+            || matches!(self, Self::V128)
+            || self.is_funcref()
+            || self.is_exnref()
+            || self.is_externref()
     }
 }
 

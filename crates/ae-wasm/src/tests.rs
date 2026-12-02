@@ -6618,6 +6618,7 @@ fn exn_id(value: Value) -> Result<u32, Error> {
         | Value::I64(_)
         | Value::F32(_)
         | Value::F64(_)
+        | Value::V128(_)
         | Value::ExternRef(_)
         | Value::FuncRef(_) => Err(Error::broken("exception")),
     }
@@ -8855,6 +8856,1173 @@ fn active_data_uses_the_selected_memory_bounds() -> Result<(), Error> {
     assert!(matches!(
         instantiate(&too_small),
         Err(Error::Trap(Trap::OutOfBoundsMemory))
+    ));
+    Ok(())
+}
+
+fn simd(body: &mut Vec<u8>, sub: u32) {
+    body.push(0xFD);
+    body.extend(leb(sub));
+}
+
+fn push_v128_const(body: &mut Vec<u8>, bytes: [u8; 16]) {
+    simd(body, 12);
+    body.extend(bytes);
+}
+
+fn only_v128(values: Vec<Value>) -> Result<[u8; 16], Error> {
+    match values.as_slice() {
+        [Value::V128(bytes)] => Ok(*bytes),
+        _ => Err(Error::invalid("result")),
+    }
+}
+
+fn run_v128_body(body: &[u8]) -> Result<[u8; 16], Error> {
+    let module = single(&[1, 0x60, 0, 1, 0x7B], "run", body)?;
+    only_v128(invoke(&module, "run", &[])?)
+}
+
+fn run_simd_nullary(sub: u32, inputs: &[[u8; 16]]) -> Result<[u8; 16], Error> {
+    let mut body = vec![0x00];
+    for input in inputs {
+        push_v128_const(&mut body, *input);
+    }
+    simd(&mut body, sub);
+    body.push(0x0B);
+    run_v128_body(&body)
+}
+
+fn lanes16(values: [u16; 8]) -> [u8; 16] {
+    let mut out = [0; 16];
+    for (at, value) in values.into_iter().enumerate() {
+        out[at * 2..at * 2 + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+fn lanes32(values: [u32; 4]) -> [u8; 16] {
+    let mut out = [0; 16];
+    for (at, value) in values.into_iter().enumerate() {
+        out[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+fn lanes64(values: [u64; 2]) -> [u8; 16] {
+    let mut out = [0; 16];
+    for (at, value) in values.into_iter().enumerate() {
+        out[at * 8..at * 8 + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn simd_const_splat_extract_and_replace_lane() -> Result<(), Error> {
+    let bytes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut body = vec![0x00];
+    push_v128_const(&mut body, bytes);
+    body.push(0x0B);
+    assert_eq!(run_v128_body(&body)?, bytes);
+
+    let mut body = vec![0x00];
+    push_i32_const(&mut body, -1);
+    simd(&mut body, 15);
+    simd(&mut body, 21);
+    body.push(0);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 1, 0x7F], "run", &body)?;
+    assert_eq!(invoke(&module, "run", &[])?, vec![i32(-1)]);
+
+    let mut body = vec![0x00];
+    push_v128_const(&mut body, [0; 16]);
+    push_i32_const(&mut body, 0x1234);
+    simd(&mut body, 23);
+    body.push(1);
+    simd(&mut body, 22);
+    body.push(1);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 1, 0x7F], "run", &body)?;
+    assert_eq!(invoke(&module, "run", &[])?, vec![i32(0x34)]);
+    Ok(())
+}
+
+#[test]
+fn simd_shuffle_swizzle_and_bitwise() -> Result<(), Error> {
+    let left = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let right = [
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    ];
+    let mut body = vec![0x00];
+    push_v128_const(&mut body, left);
+    push_v128_const(&mut body, right);
+    simd(&mut body, 13);
+    body.extend([31, 0, 30, 1, 29, 2, 28, 3, 27, 4, 26, 5, 24, 6, 23, 7]);
+    body.push(0x0B);
+    assert_eq!(
+        run_v128_body(&body)?,
+        [31, 0, 30, 1, 29, 2, 28, 3, 27, 4, 26, 5, 24, 6, 23, 7]
+    );
+
+    let indices = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 255];
+    assert_eq!(
+        run_simd_nullary(14, &[left, indices])?,
+        [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    );
+
+    let a = [0xF0; 16];
+    let b = [0xCC; 16];
+    assert_eq!(run_simd_nullary(0x4E, &[a, b])?, [0xC0; 16]);
+    assert_eq!(run_simd_nullary(0x4F, &[a, b])?, [0x30; 16]);
+    assert_eq!(run_simd_nullary(0x50, &[a, b])?, [0xFC; 16]);
+    assert_eq!(run_simd_nullary(0x51, &[a, b])?, [0x3C; 16]);
+
+    let mask = [
+        0xFF, 0, 0xFF, 0, 0, 0xFF, 0, 0xFF, 0xFF, 0, 0xFF, 0, 0, 0xFF, 0, 0xFF,
+    ];
+    assert_eq!(
+        run_simd_nullary(0x52, &[a, b, mask])?,
+        [
+            0xF0, 0xCC, 0xF0, 0xCC, 0xCC, 0xF0, 0xCC, 0xF0, 0xF0, 0xCC, 0xF0, 0xCC, 0xCC, 0xF0,
+            0xCC, 0xF0
+        ]
+    );
+    Ok(())
+}
+
+fn run_simd_i32_nullary(sub: u32, inputs: &[[u8; 16]]) -> Result<u32, Error> {
+    let mut body = vec![0x00];
+    for input in inputs {
+        push_v128_const(&mut body, *input);
+    }
+    simd(&mut body, sub);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 1, 0x7F], "run", &body)?;
+    match invoke(&module, "run", &[])?.as_slice() {
+        [Value::I32(bits)] => Ok(*bits),
+        _ => Err(Error::invalid("result")),
+    }
+}
+
+fn run_simd_shift(sub: u32, input: [u8; 16], count: i32) -> Result<[u8; 16], Error> {
+    let mut body = vec![0x00];
+    push_v128_const(&mut body, input);
+    push_i32_const(&mut body, count);
+    simd(&mut body, sub);
+    body.push(0x0B);
+    run_v128_body(&body)
+}
+
+#[test]
+fn simd_integer_arithmetic_and_reductions() -> Result<(), Error> {
+    let a8 = [
+        127, 200, 250, 1, 0, 128, 255, 7, 16, 32, 64, 100, 120, 130, 240, 255,
+    ];
+    let b8 = [
+        1, 100, 10, 255, 0, 1, 1, 9, 240, 224, 192, 100, 120, 130, 240, 255,
+    ];
+    assert_eq!(
+        run_simd_nullary(0x6e, &[a8, b8])?,
+        [128, 44, 4, 0, 0, 129, 0, 16, 0, 0, 0, 200, 240, 4, 224, 254]
+    );
+    assert_eq!(
+        run_simd_nullary(0x6f, &[a8, b8])?,
+        [
+            127, 44, 4, 0, 0, 129, 0, 16, 0, 0, 0, 127, 127, 128, 224, 254
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x70, &[a8, b8])?,
+        [
+            128, 255, 255, 255, 0, 129, 255, 16, 255, 255, 255, 200, 240, 255, 255, 255
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x72, &[a8, b8])?,
+        [
+            126, 128, 240, 2, 0, 128, 254, 254, 32, 64, 127, 0, 0, 0, 0, 0
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x73, &[a8, b8])?,
+        [126, 100, 240, 0, 0, 127, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        run_simd_nullary(0x76, &[a8, b8])?,
+        [
+            1, 200, 250, 255, 0, 128, 255, 7, 240, 224, 192, 100, 120, 130, 240, 255
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x77, &[a8, b8])?,
+        [
+            1, 100, 10, 1, 0, 1, 1, 7, 16, 32, 64, 100, 120, 130, 240, 255
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x78, &[a8, b8])?,
+        [
+            127, 100, 10, 1, 0, 1, 1, 9, 16, 32, 64, 100, 120, 130, 240, 255
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x79, &[a8, b8])?,
+        [
+            127, 200, 250, 255, 0, 128, 255, 9, 240, 224, 192, 100, 120, 130, 240, 255
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x7b, &[a8, b8])?,
+        [
+            64, 150, 130, 128, 0, 65, 128, 8, 128, 128, 128, 100, 120, 130, 240, 255
+        ]
+    );
+
+    let neg_src = [
+        0, 1, 127, 128, 200, 255, 3, 250, 10, 20, 30, 40, 50, 60, 70, 80,
+    ];
+    assert_eq!(
+        run_simd_nullary(0x60, &[neg_src])?,
+        [0, 1, 127, 128, 56, 1, 3, 6, 10, 20, 30, 40, 50, 60, 70, 80]
+    );
+    assert_eq!(
+        run_simd_nullary(0x61, &[neg_src])?,
+        [
+            0, 255, 129, 128, 56, 1, 253, 6, 246, 236, 226, 216, 206, 196, 186, 176
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x62, &[neg_src])?,
+        [0, 1, 7, 1, 3, 8, 2, 6, 2, 2, 4, 2, 3, 4, 3, 2]
+    );
+
+    let x16 = lanes16([0x7fff, 0x8000, 2, 3, 0xffff, 100, 200, 300]);
+    let y16 = lanes16([1, 0x8000, 3, 4, 2, 100, 200, 300]);
+    assert_eq!(
+        run_simd_nullary(0x8e, &[x16, y16])?,
+        lanes16([0x8000, 0, 5, 7, 1, 200, 400, 600])
+    );
+    assert_eq!(
+        run_simd_nullary(0x95, &[x16, y16])?,
+        lanes16([0x7fff, 0, 6, 12, 0xfffe, 10000, 40000, 24464])
+    );
+    assert_eq!(
+        run_simd_nullary(
+            0x82,
+            &[
+                lanes16([0x4000, 0x2000, 0x7fff, 0x8000, 0, 1, 2, 3]),
+                lanes16([0x4000, 0x2000, 0x7fff, 0x8000, 0, 1, 2, 3])
+            ]
+        )?,
+        lanes16([0x2000, 0x0800, 0x7ffe, 0x7fff, 0, 0, 0, 0])
+    );
+    Ok(())
+}
+
+#[test]
+fn simd_integer_comparisons_bitmask_and_shifts() -> Result<(), Error> {
+    let a8 = [
+        0, 1, 255, 128, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+    ];
+    let b8 = [
+        0, 2, 1, 127, 20, 10, 30, 41, 50, 61, 69, 80, 91, 99, 110, 121,
+    ];
+    assert_eq!(
+        run_simd_nullary(0x23, &[a8, b8])?,
+        [255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 255, 0]
+    );
+    assert_eq!(
+        run_simd_nullary(0x25, &[a8, b8])?,
+        [
+            0, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 255
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x26, &[a8, b8])?,
+        [0, 255, 0, 0, 255, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 255]
+    );
+
+    let bits32 = lanes32([0x8000_0000, 0, 0x8000_0001, 1]);
+    assert_eq!(run_simd_i32_nullary(0xa4, &[bits32])?, 0b0101);
+    assert_eq!(run_simd_i32_nullary(0xa3, &[bits32])?, 0);
+    assert_eq!(run_simd_i32_nullary(0x53, &[bits32])?, 1);
+    assert_eq!(run_simd_i32_nullary(0x53, &[[0; 16]])?, 0);
+
+    let shl8 = [0x81, 0x7f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    assert_eq!(
+        run_simd_shift(0x6b, shl8, 9)?,
+        [2, 254, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28]
+    );
+    assert_eq!(
+        run_simd_shift(0x6c, shl8, 1)?,
+        [0xc0, 0x3f, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7]
+    );
+    assert_eq!(
+        run_simd_shift(0x6d, shl8, 1)?,
+        [0x40, 0x3f, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7]
+    );
+
+    let lanes = lanes64([0x8000_0000_0000_0000, 4]);
+    assert_eq!(run_simd_shift(0xcb, lanes, 65)?, lanes64([0, 8]));
+    assert_eq!(
+        run_simd_shift(0xcc, lanes, 63)?,
+        lanes64([0xffff_ffff_ffff_ffff, 0])
+    );
+    assert_eq!(run_simd_shift(0xcd, lanes, 63)?, lanes64([1, 0]));
+    Ok(())
+}
+
+#[test]
+fn simd_narrow_extend_pairwise_and_extended_multiply() -> Result<(), Error> {
+    let a16 = lanes16([
+        0x007f, 0x0080, 0xff80, 0xff7f, 0x00ff, 0x0100, 0xffff, 0x0000,
+    ]);
+    let b16 = lanes16([
+        0x0001, 0x00fe, 0xff01, 0x7fff, 0x8000, 0xffff, 0x0000, 0x0001,
+    ]);
+    assert_eq!(
+        run_simd_nullary(0x65, &[a16, b16])?,
+        [
+            0x7f, 0x7f, 0x80, 0x80, 0x7f, 0x7f, 0xff, 0x00, 0x01, 0x7f, 0x80, 0x7f, 0x80, 0xff,
+            0x00, 0x01
+        ]
+    );
+    assert_eq!(
+        run_simd_nullary(0x66, &[a16, b16])?,
+        [
+            0x7f, 0x80, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x01, 0xfe, 0x00, 0xff, 0x00, 0x00,
+            0x00, 0x01
+        ]
+    );
+
+    let bytes = [
+        0x80, 0x7f, 0xff, 0x01, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+    ];
+    assert_eq!(
+        run_simd_nullary(0x87, &[bytes])?,
+        lanes16([0xff80, 0x007f, 0xffff, 0x0001, 2, 3, 4, 5])
+    );
+    assert_eq!(
+        run_simd_nullary(0x88, &[bytes])?,
+        lanes16([6, 7, 8, 9, 10, 11, 12, 13])
+    );
+    assert_eq!(
+        run_simd_nullary(0x89, &[bytes])?,
+        lanes16([0x0080, 0x007f, 0x00ff, 0x0001, 2, 3, 4, 5])
+    );
+    assert_eq!(
+        run_simd_nullary(0x7c, &[bytes])?,
+        lanes16([0xffff, 0x0000, 5, 9, 13, 17, 21, 25])
+    );
+    assert_eq!(
+        run_simd_nullary(0x7d, &[bytes])?,
+        lanes16([255, 256, 5, 9, 13, 17, 21, 25])
+    );
+
+    let x8 = [0xfe, 2, 3, 4, 5, 6, 7, 8, 0x80, 0x7f, 2, 3, 4, 5, 6, 7];
+    let y8 = [3, 4, 5, 6, 7, 8, 9, 10, 0x7f, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(
+        run_simd_nullary(0x9c, &[x8, y8])?,
+        lanes16([0xfffa, 8, 15, 24, 35, 48, 63, 80])
+    );
+    assert_eq!(
+        run_simd_nullary(0x9d, &[x8, y8])?,
+        lanes16([0xc080, 254, 6, 12, 20, 30, 42, 56])
+    );
+    assert_eq!(
+        run_simd_nullary(0x9e, &[x8, y8])?,
+        lanes16([762, 8, 15, 24, 35, 48, 63, 80])
+    );
+
+    let d16 = lanes16([1, 2, 3, 4, 0xffff, 0xffff, 0x8000, 0x8000]);
+    let e16 = lanes16([5, 6, 7, 8, 2, 3, 0x8000, 0x8000]);
+    assert_eq!(
+        run_simd_nullary(0xba, &[d16, e16])?,
+        lanes32([17, 53, 0xffff_fffb, 0x8000_0000])
+    );
+    Ok(())
+}
+
+#[test]
+fn simd_float_arithmetic_min_max_and_unary() -> Result<(), Error> {
+    let f32x4 = |values: [f32; 4]| lanes32(values.map(f32::to_bits));
+    let a = f32x4([1.5, -2.0, 0.0, -0.0]);
+    let b = f32x4([2.25, 4.0, -0.0, 0.0]);
+    assert_eq!(
+        run_simd_nullary(0xe4, &[a, b])?,
+        f32x4([3.75, 2.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        run_simd_nullary(0xe5, &[a, b])?,
+        f32x4([-0.75, -6.0, 0.0, -0.0])
+    );
+    assert_eq!(
+        run_simd_nullary(0xe6, &[a, b])?,
+        f32x4([3.375, -8.0, -0.0, -0.0])
+    );
+    assert_eq!(
+        run_simd_nullary(0xe8, &[a, b])?,
+        f32x4([1.5, -2.0, -0.0, -0.0])
+    );
+    assert_eq!(
+        run_simd_nullary(0xe9, &[a, b])?,
+        f32x4([2.25, 4.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        run_simd_nullary(0xea, &[a, b])?,
+        f32x4([1.5, -2.0, 0.0, -0.0])
+    );
+    assert_eq!(
+        run_simd_nullary(0xeb, &[a, b])?,
+        f32x4([2.25, 4.0, 0.0, -0.0])
+    );
+
+    let nan = lanes32([0x7fc0_0000, 1.0f32.to_bits(), 0xffc0_0000, 2.0f32.to_bits()]);
+    let nums = f32x4([0.0, 2.0, 3.0, 4.0]);
+    assert_eq!(
+        run_simd_nullary(0xe8, &[nan, nums])?,
+        lanes32([0x7fc0_0000, 1.0f32.to_bits(), 0xffc0_0000, 2.0f32.to_bits()])
+    );
+    assert_eq!(run_simd_nullary(0xea, &[nan, nums])?, nan);
+    assert_eq!(
+        run_simd_nullary(0xeb, &[nan, nums])?,
+        lanes32([0x7fc0_0000, 2.0f32.to_bits(), 0xffc0_0000, 4.0f32.to_bits()])
+    );
+
+    let c = f32x4([-1.5, 4.0, -0.0, 2.5]);
+    assert_eq!(run_simd_nullary(0xe0, &[c])?, f32x4([1.5, 4.0, 0.0, 2.5]));
+    assert_eq!(run_simd_nullary(0xe1, &[c])?, f32x4([1.5, -4.0, 0.0, -2.5]));
+    assert_eq!(
+        run_simd_nullary(0xe3, &[f32x4([4.0, 9.0, 16.0, 25.0])])?,
+        f32x4([2.0, 3.0, 4.0, 5.0])
+    );
+    assert_eq!(run_simd_nullary(0x67, &[c])?, f32x4([-1.0, 4.0, -0.0, 3.0]));
+    assert_eq!(run_simd_nullary(0x68, &[c])?, f32x4([-2.0, 4.0, -0.0, 2.0]));
+    assert_eq!(run_simd_nullary(0x69, &[c])?, f32x4([-1.0, 4.0, -0.0, 2.0]));
+    assert_eq!(
+        run_simd_nullary(0x6a, &[f32x4([-1.5, 2.5, 3.5, -2.5])])?,
+        f32x4([-2.0, 2.0, 4.0, -2.0])
+    );
+
+    let cmp = run_simd_nullary(0x41, &[a, b])?;
+    assert_eq!(cmp, lanes32([0, 0, 0xffff_ffff, 0xffff_ffff]));
+    Ok(())
+}
+
+#[test]
+fn simd_float_and_integer_conversions() -> Result<(), Error> {
+    let floats = lanes32([
+        1.9f32.to_bits(),
+        (-1.9f32).to_bits(),
+        f32::NAN.to_bits(),
+        3.0e9f32.to_bits(),
+    ]);
+    assert_eq!(
+        run_simd_nullary(0xf8, &[floats])?,
+        lanes32([1, 0xffff_ffff, 0, 0x7fff_ffff])
+    );
+    assert_eq!(
+        run_simd_nullary(0xf9, &[floats])?,
+        lanes32([1, 0, 0, 3000000000])
+    );
+    assert_eq!(
+        run_simd_nullary(0xfa, &[lanes32([0, 1, 0xffff_ffff, 0x8000_0000])])?,
+        lanes32([
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            (-1.0f32).to_bits(),
+            (-2147483648.0f32).to_bits()
+        ])
+    );
+    assert_eq!(
+        run_simd_nullary(0xfb, &[lanes32([0, 1, 0xffff_ffff, 0x8000_0000])])?,
+        lanes32([
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            4294967295.0f32.to_bits(),
+            2147483648.0f32.to_bits()
+        ])
+    );
+
+    let doubles = lanes64([1.9f64.to_bits(), (-3.1f64).to_bits()]);
+    assert_eq!(
+        run_simd_nullary(0xfc, &[doubles])?,
+        lanes32([1, 0xffff_fffd, 0, 0])
+    );
+    assert_eq!(run_simd_nullary(0xfd, &[doubles])?, lanes32([1, 0, 0, 0]));
+    assert_eq!(
+        run_simd_nullary(0xfe, &[lanes32([1, 0xffff_ffff, 3, 4])])?,
+        lanes64([1.0f64.to_bits(), (-1.0f64).to_bits()])
+    );
+    assert_eq!(
+        run_simd_nullary(0xff, &[lanes32([1, 0xffff_ffff, 3, 4])])?,
+        lanes64([1.0f64.to_bits(), 4294967295.0f64.to_bits()])
+    );
+    assert_eq!(
+        run_simd_nullary(0x5e, &[doubles])?,
+        lanes32([0x3ff3_3333, 0xc046_6666, 0, 0])
+    );
+    let promoted = run_simd_nullary(
+        0x5f,
+        &[lanes32([1.5f32.to_bits(), (-2.5f32).to_bits(), 0, 0])],
+    )?;
+    assert_eq!(promoted, lanes64([1.5f64.to_bits(), (-2.5f64).to_bits()]));
+    Ok(())
+}
+
+fn simd_memory_module(body: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut memory_payload = vec![1, 0, 1];
+    let memory = section(5, &memory_payload)?;
+    memory_payload.clear();
+    let mut data_payload = vec![1, 0, 0x41, 0, 0x0B];
+    data_payload.extend(leb(
+        u32::try_from(data.len()).map_err(|_| Error::resource("data"))?
+    ));
+    data_payload.extend(data);
+    Ok(module_bytes(&[
+        section(1, &[1, 0x60, 0, 1, 0x7B])?,
+        func_section(&[0])?,
+        memory,
+        exports(&[("run", 0, 0), ("mem", 2, 0)])?,
+        code(&[body])?,
+        section(11, &data_payload)?,
+    ]))
+}
+
+fn simd_load_from_data(sub: u32, align: u32) -> Result<[u8; 16], Error> {
+    let mut body = vec![0x00];
+    push_i32_const(&mut body, 0);
+    simd(&mut body, sub);
+    push_memarg(&mut body, None, align, 0);
+    body.push(0x0B);
+    let data = [
+        0, 1, 2, 3, 4, 5, 6, 7, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    ];
+    let module = simd_memory_module(&body, &data)?;
+    only_v128(invoke(&module, "run", &[])?)
+}
+
+fn push_simd_memop(body: &mut Vec<u8>, sub: u32, align: u32, lane: Option<u8>) {
+    simd(body, sub);
+    push_memarg(body, None, align, 0);
+    if let Some(lane) = lane {
+        body.push(lane);
+    }
+}
+
+#[test]
+fn simd_memory_load_forms() -> Result<(), Error> {
+    assert_eq!(
+        simd_load_from_data(0, 4)?,
+        [
+            0, 1, 2, 3, 4, 5, 6, 7, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87
+        ]
+    );
+    assert_eq!(
+        simd_load_from_data(1, 3)?,
+        lanes16([0, 1, 2, 3, 4, 5, 6, 7])
+    );
+    assert_eq!(
+        simd_load_from_data(2, 3)?,
+        lanes16([0, 1, 2, 3, 4, 5, 6, 7])
+    );
+    assert_eq!(
+        simd_load_from_data(3, 3)?,
+        lanes32([0x0000_0100, 0x0000_0302, 0x0000_0504, 0x0000_0706])
+    );
+    assert_eq!(
+        simd_load_from_data(4, 3)?,
+        lanes32([0x0000_0100, 0x0000_0302, 0x0000_0504, 0x0000_0706])
+    );
+    assert_eq!(
+        simd_load_from_data(5, 3)?,
+        lanes64([0x0000_0000_0302_0100, 0x0000_0000_0706_0504])
+    );
+    assert_eq!(simd_load_from_data(7, 0)?, [0; 16]);
+    assert_eq!(simd_load_from_data(8, 1)?, lanes16([0x0100; 8]));
+    assert_eq!(simd_load_from_data(9, 2)?, lanes32([0x0302_0100; 4]));
+    assert_eq!(
+        simd_load_from_data(10, 3)?,
+        lanes64([0x0706_0504_0302_0100; 2])
+    );
+    assert_eq!(simd_load_from_data(92, 2)?, lanes32([0x0302_0100, 0, 0, 0]));
+    assert_eq!(
+        simd_load_from_data(93, 3)?,
+        lanes64([0x0706_0504_0302_0100, 0])
+    );
+    Ok(())
+}
+
+#[test]
+fn simd_memory_store_and_lane_forms() -> Result<(), Error> {
+    let input = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut body = vec![0x00];
+    push_i32_const(&mut body, 0);
+    push_v128_const(&mut body, input);
+    push_simd_memop(&mut body, 11, 4, None);
+    push_i32_const(&mut body, 0);
+    push_simd_memop(&mut body, 0, 4, None);
+    body.push(0x0B);
+    let module = simd_memory_module(&body, &[0; 32])?;
+    let mut instance = instantiate(&module)?;
+    assert_eq!(instance.invoke("run", &[])?, vec![Value::V128(input)]);
+    assert_eq!(&instance.memory("mem")?[..16], &input);
+
+    let mut body = vec![0x00];
+    push_i32_const(&mut body, 0);
+    push_v128_const(&mut body, input);
+    push_simd_memop(&mut body, 88, 0, Some(3));
+    push_i32_const(&mut body, 1);
+    push_v128_const(&mut body, input);
+    push_simd_memop(&mut body, 89, 1, Some(3));
+    push_i32_const(&mut body, 3);
+    push_v128_const(&mut body, input);
+    push_simd_memop(&mut body, 90, 2, Some(2));
+    push_i32_const(&mut body, 7);
+    push_v128_const(&mut body, input);
+    push_simd_memop(&mut body, 91, 3, Some(1));
+    push_i32_const(&mut body, 16);
+    push_v128_const(&mut body, [0xaa; 16]);
+    push_simd_memop(&mut body, 84, 0, Some(2));
+    body.push(0x0B);
+    let module = simd_memory_module(&body, &[0x55; 32])?;
+    let mut instance = instantiate(&module)?;
+    let result = only_v128(instance.invoke("run", &[])?)?;
+    assert_eq!(
+        &instance.memory("mem")?[..15],
+        &[3, 6, 7, 8, 9, 10, 11, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
+    assert_eq!(result[2], 0x55);
+    assert_eq!(result[0], 0xaa);
+    assert_eq!(result[1], 0xaa);
+    assert_eq!(result[3], 0xaa);
+    Ok(())
+}
+
+#[test]
+fn simd_memory_out_of_bounds_traps_before_writing() -> Result<(), Error> {
+    let mut body = vec![0x00];
+    push_i32_const(&mut body, 65_535);
+    push_v128_const(&mut body, [0xff; 16]);
+    push_simd_memop(&mut body, 11, 4, None);
+    push_v128_const(&mut body, [0; 16]);
+    body.push(0x0B);
+    let module = simd_memory_module(&body, &[0; 4])?;
+    let mut instance = instantiate(&module)?;
+    expect_trap(instance.invoke("run", &[]), Trap::OutOfBoundsMemory)?;
+    assert!(
+        instance.memory("mem")?[65_535..]
+            .iter()
+            .all(|byte| *byte == 0)
+    );
+    Ok(())
+}
+
+const FIXED_SIMD_OPS: &[(u32, &str)] = &[
+    (0, "v128.load"),
+    (1, "v128.load8x8_s"),
+    (2, "v128.load8x8_u"),
+    (3, "v128.load16x4_s"),
+    (4, "v128.load16x4_u"),
+    (5, "v128.load32x2_s"),
+    (6, "v128.load32x2_u"),
+    (7, "v128.load8_splat"),
+    (8, "v128.load16_splat"),
+    (9, "v128.load32_splat"),
+    (10, "v128.load64_splat"),
+    (11, "v128.store"),
+    (12, "v128.const"),
+    (13, "i8x16.shuffle"),
+    (14, "i8x16.swizzle"),
+    (15, "i8x16.splat"),
+    (16, "i16x8.splat"),
+    (17, "i32x4.splat"),
+    (18, "i64x2.splat"),
+    (19, "f32x4.splat"),
+    (20, "f64x2.splat"),
+    (21, "i8x16.extract_lane_s"),
+    (22, "i8x16.extract_lane_u"),
+    (23, "i8x16.replace_lane"),
+    (24, "i16x8.extract_lane_s"),
+    (25, "i16x8.extract_lane_u"),
+    (26, "i16x8.replace_lane"),
+    (27, "i32x4.extract_lane"),
+    (28, "i32x4.replace_lane"),
+    (29, "i64x2.extract_lane"),
+    (30, "i64x2.replace_lane"),
+    (31, "f32x4.extract_lane"),
+    (32, "f32x4.replace_lane"),
+    (33, "f64x2.extract_lane"),
+    (34, "f64x2.replace_lane"),
+    (35, "i8x16.eq"),
+    (36, "i8x16.ne"),
+    (37, "i8x16.lt_s"),
+    (38, "i8x16.lt_u"),
+    (39, "i8x16.gt_s"),
+    (40, "i8x16.gt_u"),
+    (41, "i8x16.le_s"),
+    (42, "i8x16.le_u"),
+    (43, "i8x16.ge_s"),
+    (44, "i8x16.ge_u"),
+    (45, "i16x8.eq"),
+    (46, "i16x8.ne"),
+    (47, "i16x8.lt_s"),
+    (48, "i16x8.lt_u"),
+    (49, "i16x8.gt_s"),
+    (50, "i16x8.gt_u"),
+    (51, "i16x8.le_s"),
+    (52, "i16x8.le_u"),
+    (53, "i16x8.ge_s"),
+    (54, "i16x8.ge_u"),
+    (55, "i32x4.eq"),
+    (56, "i32x4.ne"),
+    (57, "i32x4.lt_s"),
+    (58, "i32x4.lt_u"),
+    (59, "i32x4.gt_s"),
+    (60, "i32x4.gt_u"),
+    (61, "i32x4.le_s"),
+    (62, "i32x4.le_u"),
+    (63, "i32x4.ge_s"),
+    (64, "i32x4.ge_u"),
+    (65, "f32x4.eq"),
+    (66, "f32x4.ne"),
+    (67, "f32x4.lt"),
+    (68, "f32x4.gt"),
+    (69, "f32x4.le"),
+    (70, "f32x4.ge"),
+    (71, "f64x2.eq"),
+    (72, "f64x2.ne"),
+    (73, "f64x2.lt"),
+    (74, "f64x2.gt"),
+    (75, "f64x2.le"),
+    (76, "f64x2.ge"),
+    (77, "v128.not"),
+    (78, "v128.and"),
+    (79, "v128.andnot"),
+    (80, "v128.or"),
+    (81, "v128.xor"),
+    (82, "v128.bitselect"),
+    (83, "v128.any_true"),
+    (84, "v128.load8_lane"),
+    (85, "v128.load16_lane"),
+    (86, "v128.load32_lane"),
+    (87, "v128.load64_lane"),
+    (88, "v128.store8_lane"),
+    (89, "v128.store16_lane"),
+    (90, "v128.store32_lane"),
+    (91, "v128.store64_lane"),
+    (92, "v128.load32_zero"),
+    (93, "v128.load64_zero"),
+    (94, "f32x4.demote_f64x2_zero"),
+    (95, "f64x2.promote_low_f32x4"),
+    (96, "i8x16.abs"),
+    (97, "i8x16.neg"),
+    (98, "i8x16.popcnt"),
+    (99, "i8x16.all_true"),
+    (100, "i8x16.bitmask"),
+    (101, "i8x16.narrow_i16x8_s"),
+    (102, "i8x16.narrow_i16x8_u"),
+    (103, "f32x4.ceil"),
+    (104, "f32x4.floor"),
+    (105, "f32x4.trunc"),
+    (106, "f32x4.nearest"),
+    (107, "i8x16.shl"),
+    (108, "i8x16.shr_s"),
+    (109, "i8x16.shr_u"),
+    (110, "i8x16.add"),
+    (111, "i8x16.add_sat_s"),
+    (112, "i8x16.add_sat_u"),
+    (113, "i8x16.sub"),
+    (114, "i8x16.sub_sat_s"),
+    (115, "i8x16.sub_sat_u"),
+    (116, "f64x2.ceil"),
+    (117, "f64x2.floor"),
+    (118, "i8x16.min_s"),
+    (119, "i8x16.min_u"),
+    (120, "i8x16.max_s"),
+    (121, "i8x16.max_u"),
+    (122, "f64x2.trunc"),
+    (123, "i8x16.avgr_u"),
+    (124, "i16x8.extadd_pairwise_i8x16_s"),
+    (125, "i16x8.extadd_pairwise_i8x16_u"),
+    (126, "i32x4.extadd_pairwise_i16x8_s"),
+    (127, "i32x4.extadd_pairwise_i16x8_u"),
+    (128, "i16x8.abs"),
+    (129, "i16x8.neg"),
+    (130, "i16x8.q15mulr_sat_s"),
+    (131, "i16x8.all_true"),
+    (132, "i16x8.bitmask"),
+    (133, "i16x8.narrow_i32x4_s"),
+    (134, "i16x8.narrow_i32x4_u"),
+    (135, "i16x8.extend_low_i8x16_s"),
+    (136, "i16x8.extend_high_i8x16_s"),
+    (137, "i16x8.extend_low_i8x16_u"),
+    (138, "i16x8.extend_high_i8x16_u"),
+    (139, "i16x8.shl"),
+    (140, "i16x8.shr_s"),
+    (141, "i16x8.shr_u"),
+    (142, "i16x8.add"),
+    (143, "i16x8.add_sat_s"),
+    (144, "i16x8.add_sat_u"),
+    (145, "i16x8.sub"),
+    (146, "i16x8.sub_sat_s"),
+    (147, "i16x8.sub_sat_u"),
+    (148, "f64x2.nearest"),
+    (149, "i16x8.mul"),
+    (150, "i16x8.min_s"),
+    (151, "i16x8.min_u"),
+    (152, "i16x8.max_s"),
+    (153, "i16x8.max_u"),
+    (155, "i16x8.avgr_u"),
+    (156, "i16x8.extmul_low_i8x16_s"),
+    (157, "i16x8.extmul_high_i8x16_s"),
+    (158, "i16x8.extmul_low_i8x16_u"),
+    (159, "i16x8.extmul_high_i8x16_u"),
+    (160, "i32x4.abs"),
+    (161, "i32x4.neg"),
+    (163, "i32x4.all_true"),
+    (164, "i32x4.bitmask"),
+    (167, "i32x4.extend_low_i16x8_s"),
+    (168, "i32x4.extend_high_i16x8_s"),
+    (169, "i32x4.extend_low_i16x8_u"),
+    (170, "i32x4.extend_high_i16x8_u"),
+    (171, "i32x4.shl"),
+    (172, "i32x4.shr_s"),
+    (173, "i32x4.shr_u"),
+    (174, "i32x4.add"),
+    (177, "i32x4.sub"),
+    (181, "i32x4.mul"),
+    (182, "i32x4.min_s"),
+    (183, "i32x4.min_u"),
+    (184, "i32x4.max_s"),
+    (185, "i32x4.max_u"),
+    (186, "i32x4.dot_i16x8_s"),
+    (188, "i32x4.extmul_low_i16x8_s"),
+    (189, "i32x4.extmul_high_i16x8_s"),
+    (190, "i32x4.extmul_low_i16x8_u"),
+    (191, "i32x4.extmul_high_i16x8_u"),
+    (192, "i64x2.abs"),
+    (193, "i64x2.neg"),
+    (195, "i64x2.all_true"),
+    (196, "i64x2.bitmask"),
+    (199, "i64x2.extend_low_i32x4_s"),
+    (200, "i64x2.extend_high_i32x4_s"),
+    (201, "i64x2.extend_low_i32x4_u"),
+    (202, "i64x2.extend_high_i32x4_u"),
+    (203, "i64x2.shl"),
+    (204, "i64x2.shr_s"),
+    (205, "i64x2.shr_u"),
+    (206, "i64x2.add"),
+    (209, "i64x2.sub"),
+    (213, "i64x2.mul"),
+    (214, "i64x2.eq"),
+    (215, "i64x2.ne"),
+    (216, "i64x2.lt_s"),
+    (217, "i64x2.gt_s"),
+    (218, "i64x2.le_s"),
+    (219, "i64x2.ge_s"),
+    (220, "i64x2.extmul_low_i32x4_s"),
+    (221, "i64x2.extmul_high_i32x4_s"),
+    (222, "i64x2.extmul_low_i32x4_u"),
+    (223, "i64x2.extmul_high_i32x4_u"),
+    (224, "f32x4.abs"),
+    (225, "f32x4.neg"),
+    (227, "f32x4.sqrt"),
+    (228, "f32x4.add"),
+    (229, "f32x4.sub"),
+    (230, "f32x4.mul"),
+    (231, "f32x4.div"),
+    (232, "f32x4.min"),
+    (233, "f32x4.max"),
+    (234, "f32x4.pmin"),
+    (235, "f32x4.pmax"),
+    (236, "f64x2.abs"),
+    (237, "f64x2.neg"),
+    (239, "f64x2.sqrt"),
+    (240, "f64x2.add"),
+    (241, "f64x2.sub"),
+    (242, "f64x2.mul"),
+    (243, "f64x2.div"),
+    (244, "f64x2.min"),
+    (245, "f64x2.max"),
+    (246, "f64x2.pmin"),
+    (247, "f64x2.pmax"),
+    (248, "i32x4.trunc_sat_f32x4_s"),
+    (249, "i32x4.trunc_sat_f32x4_u"),
+    (250, "f32x4.convert_i32x4_s"),
+    (251, "f32x4.convert_i32x4_u"),
+    (252, "i32x4.trunc_sat_f64x2_s_zero"),
+    (253, "i32x4.trunc_sat_f64x2_u_zero"),
+    (254, "f64x2.convert_low_i32x4_s"),
+    (255, "f64x2.convert_low_i32x4_u"),
+];
+
+fn simd_void_memory_module(body: &[u8]) -> Result<Vec<u8>, Error> {
+    Ok(module_bytes(&[
+        section(1, &[1, 0x60, 0, 0])?,
+        func_section(&[0])?,
+        section(5, &[1, 0, 1])?,
+        exports(&[("run", 0, 0), ("mem", 2, 0)])?,
+        code(&[body])?,
+    ]))
+}
+
+fn push_i64_const_small(body: &mut Vec<u8>, value: i32) {
+    body.push(0x42);
+    body.extend(sleb32(value));
+}
+
+fn push_simd_scalar(body: &mut Vec<u8>, name: &str) {
+    if name.starts_with("i64x2") {
+        push_i64_const_small(body, 1);
+    } else if name.starts_with("f32x4") {
+        push_f32(body, 1.0);
+    } else if name.starts_with("f64x2") {
+        push_f64(body, 1.0);
+    } else {
+        push_i32_const(body, 1);
+    }
+}
+
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn simd_name_is_unary(name: &str) -> bool {
+    name.ends_with(".abs")
+        || name.ends_with(".neg")
+        || name.ends_with(".popcnt")
+        || name.ends_with(".all_true")
+        || name.ends_with(".bitmask")
+        || name.contains(".extend_")
+        || name.contains(".extadd_pairwise_")
+        || name.ends_with(".sqrt")
+        || name.ends_with(".ceil")
+        || name.ends_with(".floor")
+        || name.ends_with(".trunc")
+        || name.ends_with(".nearest")
+        || name.contains(".convert")
+        || name.contains(".trunc_sat")
+        || name.contains(".demote")
+        || name.contains(".promote")
+        || name == "v128.not"
+        || name == "v128.any_true"
+}
+
+#[test]
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn every_fixed_width_simd_opcode_decodes_validates_and_executes() -> Result<(), Error> {
+    assert_eq!(FIXED_SIMD_OPS.len(), 236);
+    let mut body = vec![0x00];
+    for (sub, name) in FIXED_SIMD_OPS {
+        let memory_load_lane = matches!(*sub, 84..=87);
+        let memory_store = *sub == 11 || matches!(*sub, 88..=91);
+        if *sub == 12 {
+            simd(&mut body, *sub);
+            body.extend([0; 16]);
+        } else if *sub == 13 {
+            push_v128_const(&mut body, [0; 16]);
+            push_v128_const(&mut body, [0; 16]);
+            simd(&mut body, *sub);
+            body.extend([0; 16]);
+        } else if name.starts_with("v128.load") || name.starts_with("v128.store") {
+            push_i32_const(&mut body, 0);
+            if memory_store || memory_load_lane {
+                push_v128_const(&mut body, [0; 16]);
+            }
+            simd(&mut body, *sub);
+            push_memarg(&mut body, None, 0, 0);
+            if matches!(*sub, 84..=91) {
+                body.push(0);
+            }
+        } else if name.ends_with(".splat") {
+            push_simd_scalar(&mut body, name);
+            simd(&mut body, *sub);
+        } else if name.contains(".extract_lane") {
+            push_v128_const(&mut body, [0; 16]);
+            simd(&mut body, *sub);
+            body.push(0);
+        } else if name.contains(".replace_lane") {
+            push_v128_const(&mut body, [0; 16]);
+            push_simd_scalar(&mut body, name);
+            simd(&mut body, *sub);
+            body.push(0);
+        } else if name.ends_with(".shl") || name.ends_with(".shr_s") || name.ends_with(".shr_u") {
+            push_v128_const(&mut body, [0; 16]);
+            push_i32_const(&mut body, 0);
+            simd(&mut body, *sub);
+        } else if *name == "v128.bitselect" {
+            push_v128_const(&mut body, [0; 16]);
+            push_v128_const(&mut body, [0; 16]);
+            push_v128_const(&mut body, [0; 16]);
+            simd(&mut body, *sub);
+        } else if simd_name_is_unary(name) {
+            push_v128_const(&mut body, [0; 16]);
+            simd(&mut body, *sub);
+        } else {
+            push_v128_const(&mut body, [0; 16]);
+            push_v128_const(&mut body, [0; 16]);
+            simd(&mut body, *sub);
+        }
+        if !memory_store {
+            body.push(0x1A);
+        }
+    }
+    body.push(0x0B);
+    let module = simd_void_memory_module(&body)?;
+    instantiate(&module)?.invoke("run", &[])?;
+    Ok(())
+}
+
+#[test]
+fn simd_validation_rejects_bad_lane_type_alignment_and_opcode() -> Result<(), Error> {
+    let mut body = vec![0x00];
+    push_v128_const(&mut body, [0; 16]);
+    simd(&mut body, 21);
+    body.push(16);
+    body.push(0x1A);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 0], "run", &body)?;
+    assert!(matches!(
+        Module::parse(&module),
+        Err(Error::Invalid {
+            detail: "lane index"
+        })
+    ));
+
+    let mut body = vec![0x00];
+    push_v128_const(&mut body, [0; 16]);
+    push_v128_const(&mut body, [0; 16]);
+    simd(&mut body, 13);
+    body.extend([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 32]);
+    body.push(0x1A);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 0], "run", &body)?;
+    assert!(matches!(
+        Module::parse(&module),
+        Err(Error::Invalid {
+            detail: "lane index"
+        })
+    ));
+
+    let mut body = vec![0x00];
+    push_i32_const(&mut body, 0);
+    push_simd_memop(&mut body, 0, 5, None);
+    body.push(0x0B);
+    let module = simd_memory_module(&body, &[0; 16])?;
+    assert!(matches!(
+        Module::parse(&module),
+        Err(Error::Invalid {
+            detail: "alignment"
+        })
+    ));
+
+    let mut body = vec![0x00];
+    push_i32_const(&mut body, 0);
+    push_simd_memop(&mut body, 86, 0, Some(4));
+    body.push(0x0B);
+    let module = simd_memory_module(&body, &[0; 16])?;
+    assert!(matches!(
+        Module::parse(&module),
+        Err(Error::Invalid {
+            detail: "lane index"
+        })
+    ));
+
+    let mut body = vec![0x00];
+    push_i32_const(&mut body, 1);
+    simd(&mut body, 19);
+    body.push(0x1A);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 0], "run", &body)?;
+    assert!(matches!(
+        Module::parse(&module),
+        Err(Error::Invalid {
+            detail: "type mismatch"
+        })
+    ));
+
+    let mut body = vec![0x00];
+    push_v128_const(&mut body, [0; 16]);
+    simd(&mut body, 256);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 0], "run", &body)?;
+    assert!(matches!(
+        Module::parse(&module),
+        Err(Error::Unsupported {
+            detail: "relaxed simd"
+        })
+    ));
+
+    let mut body = vec![0x00];
+    push_v128_const(&mut body, [0; 16]);
+    push_v128_const(&mut body, [0; 16]);
+    simd(&mut body, 0x9a);
+    body.push(0x1A);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 0], "run", &body)?;
+    assert!(matches!(
+        Module::parse(&module),
+        Err(Error::Malformed {
+            detail: "simd opcode",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn simd_values_work_in_params_locals_select_and_globals() -> Result<(), Error> {
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let body = [0x00, 0x20, 0, 0x0B];
+    let module = single(&[1, 0x60, 1, 0x7B, 1, 0x7B], "run", &body)?;
+    assert_eq!(
+        invoke(&module, "run", &[Value::V128(bytes)])?,
+        vec![Value::V128(bytes)]
+    );
+
+    let body = [0x01, 0x01, 0x7B, 0x20, 0, 0x0B];
+    let module = single(&[1, 0x60, 0, 1, 0x7B], "run", &body)?;
+    assert_eq!(invoke(&module, "run", &[])?, vec![Value::V128([0; 16])]);
+
+    let mut body = vec![0x00];
+    push_v128_const(&mut body, bytes);
+    push_v128_const(&mut body, [0xff; 16]);
+    push_i32_const(&mut body, 1);
+    body.push(0x1B);
+    body.push(0x0B);
+    assert_eq!(run_v128_body(&body)?, bytes);
+
+    let mut init = Vec::new();
+    simd(&mut init, 12);
+    init.extend(bytes);
+    init.push(0x0B);
+    let mut payload = vec![1, 0x7B, 0];
+    payload.extend(init);
+    let module = module_bytes(&[section(6, &payload)?, exports(&[("vector", 3, 0)])?]);
+    assert_eq!(instantiate(&module)?.global("vector")?, Value::V128(bytes));
+    Ok(())
+}
+
+#[test]
+fn simd_malformed_truncated_const_and_missing_memory() -> Result<(), Error> {
+    let mut body = vec![0x00];
+    body.push(0xFD);
+    body.extend(leb(12));
+    body.extend([0; 15]);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 1, 0x7B], "run", &body)?;
+    assert!(matches!(
+        Module::parse(&module),
+        Err(Error::Malformed { .. })
+    ));
+
+    let mut body = vec![0x00];
+    push_i32_const(&mut body, 0);
+    push_simd_memop(&mut body, 0, 0, None);
+    body.push(0x0B);
+    let module = single(&[1, 0x60, 0, 1, 0x7B], "run", &body)?;
+    assert!(matches!(
+        Module::parse(&module),
+        Err(Error::Invalid {
+            detail: "memory index"
+        })
     ));
     Ok(())
 }

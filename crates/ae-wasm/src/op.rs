@@ -1,8 +1,8 @@
 //! Numeric opcodes this interpreter executes.
 //!
 //! Spec: WebAssembly 3.0 §5.4 (Binary Format — Instructions), limited to i32
-//! and i64 numeric instructions and f32/f64 constants, arithmetic, comparisons,
-//! unary operators, min, max, copysign, non-trapping conversions, reinterpret,
+//! and i64 numeric instructions, f32/f64 constants, arithmetic, comparisons,
+//! unary operators, min, max, copysign, fixed-width SIMD operations, non-trapping conversions, reinterpret,
 //! non-saturating truncating float-to-int conversions, and saturating
 //! truncations, plus structured control, calls, and `return_call`.
 //! `return_call` replaces the current frame. `call_indirect` and
@@ -224,6 +224,240 @@ impl MemOp {
     }
 }
 
+/// SIMD lane interpretation.
+///
+/// Spec: WebAssembly 3.0 §2.3.1 (Number Types and Vector Types). Integer
+/// shapes do not carry signedness; individual operations interpret lanes as
+/// signed or unsigned. Float shapes use IEEE-754 binary32/binary64 lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdShape {
+    I8x16,
+    I16x8,
+    I32x4,
+    I64x2,
+    F32x4,
+    F64x2,
+}
+
+impl SimdShape {
+    pub(crate) const fn lane_bits(self) -> u32 {
+        match self {
+            Self::I8x16 => 8,
+            Self::I16x8 => 16,
+            Self::I32x4 | Self::F32x4 => 32,
+            Self::I64x2 | Self::F64x2 => 64,
+        }
+    }
+
+    pub(crate) const fn lanes(self) -> u32 {
+        128 / self.lane_bits()
+    }
+
+    pub(crate) const fn is_float(self) -> bool {
+        matches!(self, Self::F32x4 | Self::F64x2)
+    }
+}
+
+/// Fixed-width SIMD memory operation. Lane widths are bytes.
+///
+/// The extend loads read eight bytes and widen each element to a lane twice
+/// as wide. Their natural alignment is therefore eight bytes. Lane loads and
+/// stores use the accessed element's width as natural alignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdMemOp {
+    Load,
+    Load8x8S,
+    Load8x8U,
+    Load16x4S,
+    Load16x4U,
+    Load32x2S,
+    Load32x2U,
+    Load8Splat,
+    Load16Splat,
+    Load32Splat,
+    Load64Splat,
+    Store,
+    Load32Zero,
+    Load64Zero,
+    LoadLane { width: u8, lane: u8 },
+    StoreLane { width: u8, lane: u8 },
+}
+
+impl SimdMemOp {
+    pub(crate) const fn access_size(self) -> u32 {
+        match self {
+            Self::Load | Self::Store => 16,
+            Self::Load8x8S
+            | Self::Load8x8U
+            | Self::Load16x4S
+            | Self::Load16x4U
+            | Self::Load32x2S
+            | Self::Load32x2U
+            | Self::Load64Splat
+            | Self::Load64Zero => 8,
+            Self::Load32Splat | Self::Load32Zero => 4,
+            Self::Load16Splat => 2,
+            Self::Load8Splat => 1,
+            Self::LoadLane { width, .. } | Self::StoreLane { width, .. } => width as u32,
+        }
+    }
+
+    pub(crate) const fn is_store(self) -> bool {
+        matches!(self, Self::Store | Self::StoreLane { .. })
+    }
+
+    pub(crate) const fn is_lane(self) -> bool {
+        matches!(self, Self::LoadLane { .. } | Self::StoreLane { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdCmp {
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdUnary {
+    Abs,
+    Neg,
+    Popcnt,
+    Ceil,
+    Floor,
+    Trunc,
+    Nearest,
+    Sqrt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdBinary {
+    Add,
+    AddSatS,
+    AddSatU,
+    Sub,
+    SubSatS,
+    SubSatU,
+    Mul,
+    MinS,
+    MinU,
+    MaxS,
+    MaxU,
+    AvgrU,
+    Q15MulrSatS,
+    Div,
+    Min,
+    Max,
+    PMin,
+    PMax,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdShift {
+    Shl,
+    ShrS,
+    ShrU,
+}
+
+/// Float-to-int and float/integer shape conversion. Lane-wise saturating
+/// truncations map NaN to zero and clamp out-of-range values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdConvert {
+    TruncSatF32x4S,
+    TruncSatF32x4U,
+    ConvertI32x4S,
+    ConvertI32x4U,
+    TruncSatF64x2SZero,
+    TruncSatF64x2UZero,
+    ConvertLowI32x4S,
+    ConvertLowI32x4U,
+    DemoteF64x2Zero,
+    PromoteLowF32x4,
+}
+
+/// One fixed-width SIMD instruction.
+///
+/// Lane bytes are little-endian. `Narrow` and `Extend` widths are the source
+/// integer lane width in bits. `ExtAddPairwise` and `ExtMul` likewise use the
+/// source width in bits; their result lanes are twice as wide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdOp {
+    Mem {
+        op: SimdMemOp,
+        mem: u32,
+        offset: u32,
+    },
+    Const([u8; 16]),
+    Shuffle([u8; 16]),
+    Swizzle,
+    Splat(SimdShape),
+    ExtractLane {
+        shape: SimdShape,
+        lane: u8,
+        signed: bool,
+    },
+    ReplaceLane {
+        shape: SimdShape,
+        lane: u8,
+    },
+    Compare {
+        shape: SimdShape,
+        op: SimdCmp,
+    },
+    Not,
+    And,
+    AndNot,
+    Or,
+    Xor,
+    Bitselect,
+    AnyTrue,
+    AllTrue(SimdShape),
+    Bitmask(SimdShape),
+    Unary {
+        shape: SimdShape,
+        op: SimdUnary,
+    },
+    Binary {
+        shape: SimdShape,
+        op: SimdBinary,
+    },
+    Shift {
+        shape: SimdShape,
+        op: SimdShift,
+    },
+    Narrow {
+        from_bits: u8,
+        signed: bool,
+    },
+    Extend {
+        from_bits: u8,
+        high: bool,
+        signed: bool,
+    },
+    ExtAddPairwise {
+        from_bits: u8,
+        signed: bool,
+    },
+    ExtMul {
+        from_bits: u8,
+        high: bool,
+        signed: bool,
+    },
+    DotI16x8S,
+    Convert(SimdConvert),
+}
+
 /// A validated instruction. Branch targets are instruction indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -420,4 +654,5 @@ pub(crate) enum Op {
     FloatBinary(FloatWidth, FloatBin),
     FloatCompare(FloatWidth, FloatCmp),
     Convert(Cvt),
+    Simd(SimdOp),
 }

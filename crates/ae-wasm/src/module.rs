@@ -214,6 +214,8 @@ pub(crate) enum GlobalInit {
     I64(u64),
     F32(u32),
     F64(u64),
+    /// v128 bit pattern in little-endian byte order.
+    V128([u8; 16]),
     /// Earlier immutable global of the same type, copied at instantiation.
     GlobalGet(u32),
     /// `None` is `ref.null`. `Some` is an in-range `ref.func`.
@@ -236,6 +238,7 @@ pub(crate) enum ConstOp {
     I64(u64),
     F32(u32),
     F64(u64),
+    V128([u8; 16]),
     RefNull,
     /// `ref.null exn` when a constant expression continues.
     RefNullExn,
@@ -453,7 +456,7 @@ fn define_tag(module: &mut Module, type_index: u32) -> Result<(), Error> {
     if func
         .params
         .iter()
-        .any(|ty| !(ty.is_num() || ty.is_funcref()))
+        .any(|ty| !(ty.is_num() || *ty == ValType::V128 || ty.is_funcref()))
     {
         return Err(Error::unsupported("non-integer function"));
     }
@@ -709,7 +712,12 @@ fn parse_globaltype(reader: &mut Reader<'_>) -> Result<GlobalType, Error> {
         Mutability::Const => false,
     };
     // Non-null exnref globals are outside the supported initializer subset.
-    if !ty.is_num() && !ty.is_funcref() && !ty.is_nullable_exnref() && !ty.is_externref() {
+    if !ty.is_num()
+        && ty != ValType::V128
+        && !ty.is_funcref()
+        && !ty.is_nullable_exnref()
+        && !ty.is_externref()
+    {
         return Err(Error::unsupported("non-integer global"));
     }
     Ok(GlobalType { mutable, ty })
@@ -1421,6 +1429,14 @@ fn parse_global_init(
         }
         (0x43, ValType::F32) => GlobalInit::F32(reader.f32_bits()?),
         (0x44, ValType::F64) => GlobalInit::F64(reader.f64_bits()?),
+        (0xFD, ValType::V128) => {
+            if reader.u32()? != 12 {
+                return Err(Error::unsupported("constant expression"));
+            }
+            let bytes =
+                <[u8; 16]>::try_from(reader.take(16)?).map_err(|_| Error::broken("v128 const"))?;
+            GlobalInit::V128(bytes)
+        }
         (0xD0, ty) if ty.is_nullable_funcref() => {
             let heap = reader.s33()?;
             if heap != -16 {
@@ -1459,7 +1475,7 @@ fn parse_global_init(
             }
             GlobalInit::GlobalGet(index)
         }
-        (0x41 | 0x42 | 0x43 | 0x44 | 0xD0 | 0xD2 | 0xFB, _) => {
+        (0x41 | 0x42 | 0x43 | 0x44 | 0xD0 | 0xD2 | 0xFB | 0xFD, _) => {
             return Err(Error::unsupported("constant expression"));
         }
         _ => return Err(Error::malformed(offset, "constant expression")),
@@ -1505,6 +1521,15 @@ fn finish_const_expr(
                 )?;
                 stack.push(ValType::I64);
             }
+            0xFD => {
+                if reader.u32()? != 12 {
+                    return Err(Error::unsupported("extended constant expression"));
+                }
+                let bytes = <[u8; 16]>::try_from(reader.take(16)?)
+                    .map_err(|_| Error::broken("v128 const"))?;
+                push_const(&mut ops, ConstOp::V128(bytes))?;
+                stack.push(ValType::V128);
+            }
             0x23 => {
                 let index = reader.u32()?;
                 let global = module
@@ -1546,6 +1571,7 @@ fn const_op(init: GlobalInit) -> Result<ConstOp, Error> {
         GlobalInit::I64(bits) => Ok(ConstOp::I64(bits)),
         GlobalInit::F32(bits) => Ok(ConstOp::F32(bits)),
         GlobalInit::F64(bits) => Ok(ConstOp::F64(bits)),
+        GlobalInit::V128(bits) => Ok(ConstOp::V128(bits)),
         GlobalInit::GlobalGet(index) => Ok(ConstOp::GlobalGet(index)),
         GlobalInit::FuncRef(None) => Ok(ConstOp::RefNull),
         GlobalInit::FuncRef(Some(index)) => Ok(ConstOp::RefFunc(index)),
@@ -1593,6 +1619,7 @@ fn parse_elem_offset(reader: &mut Reader<'_>, module: &mut Module) -> Result<Ele
         | GlobalInit::I64(_)
         | GlobalInit::F32(_)
         | GlobalInit::F64(_)
+        | GlobalInit::V128(_)
         | GlobalInit::FuncRef(_)
         | GlobalInit::ExnRef
         | GlobalInit::ExternRef => Err(Error::broken("element offset")),

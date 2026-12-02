@@ -46,7 +46,8 @@
 //! (execution) for types, imports, functions, memories, globals, exports,
 //! integer code, and f32/f64 constants, arithmetic, comparisons, unary
 //! operators, min, max, copysign, little-endian f32/f64 loads and stores,
-//! non-trapping conversions, reinterpret, non-saturating truncating
+//! fixed-width SIMD vectors and their lane-wise integer, floating-point,
+//! comparison, conversion, shuffle, and memory operations, non-trapping conversions, reinterpret, non-saturating truncating
 //! float-to-int conversions, saturating truncations, `memory.fill`,
 //! `memory.copy`, and `memory.init` on every linear memory in the module's
 //! memory index space. `data.drop` empties one segment and does not write

@@ -1286,4 +1286,54 @@ mod tests {
         assert_eq!(eval(&mut fresh, "keep[0]")?, "7");
         Ok(())
     }
+    #[test]
+    fn number_constants_and_negative_bigint_bitwise() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §21.1.2 (Number constructor constants).
+        for source in [
+            "Number.MAX_VALUE === 1.7976931348623157e308",
+            "Number.MIN_VALUE === 5e-324",
+            "Number.EPSILON === Math.pow(2, -52)",
+            "Number.MAX_SAFE_INTEGER === 9007199254740991",
+            "Number.MIN_SAFE_INTEGER === -9007199254740991",
+            "Number.POSITIVE_INFINITY === Infinity",
+            "Number.NEGATIVE_INFINITY === -Infinity",
+            "Number.NaN !== Number.NaN",
+            "Number.MAX_VALUE = 1; Number.MAX_VALUE === 1.7976931348623157e308",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        // Spec: ECMA-262 §6.1.6.2.22–24 (infinite two's-complement bitwise ops).
+        assert_eq!(eval(&mut realm, "-1n & -2n")?, "-2");
+        assert_eq!(eval(&mut realm, "0n | -1n")?, "-1");
+        assert_eq!(eval(&mut realm, "0n ^ -1n")?, "-1");
+        assert_eq!(eval(&mut realm, "-3n & 5n")?, "5");
+        assert_eq!(eval(&mut realm, "-3n | 5n")?, "-3");
+        assert_eq!(eval(&mut realm, "-3n ^ 5n")?, "-8");
+        Ok(())
+    }
+    #[test]
+    fn switch_break_and_nested_loop_control_flow() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §14.11.2 (switch evaluation) and §14.8.2
+        // (breakable-statement targets). A switch is breakable but is skipped
+        // when resolving an unlabeled continue.
+        for (source, expected) in [
+            ("switch(2){case 1:1;case 2:2;break;default:3}", "2"),
+            ("var x=0;switch(1){case 1:x=1;break;case 2:x=2}x", "1"),
+            ("var x=0;switch(2){case 1:x=1;case 2:x=2;case 3:x=3}x", "3"),
+            (
+                "var n=0;for(var i=0;i<3;i++){switch(i){case 1:continue;}n++}n",
+                "2",
+            ),
+            (
+                "var n=0;outer:switch(1){case 1:n=1;break outer;case 2:n=2}n",
+                "1",
+            ),
+            ("switch(1){case 1:{let z=2;break;}}", "undefined"),
+        ] {
+            assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+        }
+        Ok(())
+    }
 }

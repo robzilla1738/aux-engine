@@ -1,17 +1,18 @@
 //! Numeric interpreter.
 //!
-//! Spec: WebAssembly 3.0 §4.4 (Execution) and §4.4.7 (Memory instructions).
+//! Spec: WebAssembly 3.0 §4 (Execution) and §4.6.5 (Memory Instructions).
 //! Operand and control stacks are per call. `memory.grow` failure pushes -1.
 //! Signed integer division of `MIN` by -1 traps; the corresponding remainder
 //! is 0. Floating-point division by zero yields an IEEE infinity and does not
 //! trap. `sqrt` of a negative number is a NaN and does not trap. Load and
-//! store addresses wrap modulo 2^32 and then the access must fall inside the
-//! memory. `memory.fill`, `memory.copy`, and `memory.init` do not wrap: the
-//! unsigned address and length are added in `u64`, and an out-of-range access
-//! traps before a write. An overlapping copy moves bytes inside that one
-//! memory. `memory.init` copies from a data segment into that memory and does
-//! not allocate another buffer. Active data segments use that same `u64`
-//! bound, copy into the existing memory, and do not grow it. After that copy,
+//! store addresses are added to their static offsets without wrapping, and
+//! every byte of the access must fall inside the selected memory. `memory.fill`,
+//! `memory.copy`, and `memory.init` use the same non-wrapping unsigned range
+//! arithmetic, and an out-of-range access traps before a write. A copy within
+//! one memory uses the overlapping-copy direction rules; a copy between distinct
+//! memories cannot overlap. `memory.init` copies from a data segment into the
+//! selected memory and does not allocate another buffer. Active data segments
+//! use that same `u64` bound, copy into the existing memory, and do not grow it. After that copy,
 //! the active segment is dropped. Passive segments are not copied at
 //! instantiation. A segment that does not fit traps before it writes.
 //! `data.drop` empties one segment and does not write memory. Dropping a
@@ -1347,20 +1348,36 @@ impl Instance {
         Ok(())
     }
 
+    /// Copy bytes from memory `src` into memory `dst`.
+    ///
+    /// Spec: WebAssembly 3.0 §4.6.5 (Memory Instructions). Both ranges are
+    /// checked before any write. Distinct memories cannot overlap; a copy in
+    /// one memory uses the overlapping-copy direction rules.
     fn memory_copy(&mut self, stack: &mut Vec<Value>, dst: u32, src: u32) -> Result<(), Error> {
         let len = pop_i32(stack)?;
         let src_addr = pop_i32(stack)?;
         let dest_addr = pop_i32(stack)?;
-        if dst != src {
-            return Err(Error::broken("memory"));
+        let dst_at = to_index(dst)?;
+        let src_at = to_index(src)?;
+        if dst_at == src_at {
+            let memory = self
+                .memories
+                .get_mut(dst_at)
+                .ok_or(Error::broken("memory"))?;
+            range_fits(dest_addr, len, memory.bytes.len())?;
+            range_fits(src_addr, len, memory.bytes.len())?;
+            return copy_within_memory(&mut memory.bytes, dest_addr, src_addr, len);
         }
-        let memory = self
-            .memories
-            .get_mut(to_index(dst)?)
-            .ok_or(Error::broken("memory"))?;
-        range_fits(dest_addr, len, memory.bytes.len())?;
-        range_fits(src_addr, len, memory.bytes.len())?;
-        copy_within_memory(&mut memory.bytes, dest_addr, src_addr, len)
+        let (dst_memory, src_memory) = two_memories_mut(&mut self.memories, dst_at, src_at)?;
+        range_fits(dest_addr, len, dst_memory.bytes.len())?;
+        range_fits(src_addr, len, src_memory.bytes.len())?;
+        copy_between_memories(
+            &mut dst_memory.bytes,
+            &src_memory.bytes,
+            dest_addr,
+            src_addr,
+            len,
+        )
     }
 
     /// Copy `n` bytes from data segment `data` at `src` into memory `mem` at `dest`.
@@ -1761,28 +1778,35 @@ fn prefix_has_null<T>(values: &[Option<T>], minimum: usize) -> Result<bool, Erro
     Ok(prefix.iter().any(Option::is_none))
 }
 
-/// Copy active data into memory 0 after globals have been evaluated.
+/// Copy active data into each segment's selected memory after globals have
+/// been evaluated.
 ///
-/// Spec: WebAssembly 3.0 §5.5.14. Passive segments are skipped. The end
-/// offset is `u64` addition, not wrapping `u32` addition and not the
-/// load/store address helper. The check runs before the write. `len == 0`
-/// at `offset == memory.len()` writes nothing and succeeds. `len == 0` past
-/// the end traps. The memory is not grown. After a successful copy, that
-/// segment's bytes are dropped so later `memory.init` sees length 0. Bytes
-/// already written stay in memory.
+/// Spec: WebAssembly 3.0 §4.7.2 (Instantiation) and §2.5.8 (Data Segments).
+/// Passive segments are skipped. The end offset is `u64` addition, not
+/// wrapping `u32` addition and not the load/store address helper. The check
+/// runs before the write. `len == 0` at `offset == memory.len()` writes
+/// nothing and succeeds. `len == 0` past the end traps. The memory is not
+/// grown. After a successful copy, that segment's bytes are dropped so later
+/// `memory.init` sees length 0. Bytes already written stay in memory.
 fn init_data(
     module: &mut Module,
     globals: &[Value],
     memories: &mut [LinearMemory],
 ) -> Result<(), Error> {
     for index in 0..module.data.len() {
-        let DataMode::Active(offset_expr) = module.data[index].mode else {
+        let DataMode::Active {
+            memory: memory_index,
+            offset: offset_expr,
+        } = module.data[index].mode
+        else {
             continue;
         };
         let offset = elem_offset(&module.const_exprs, globals, offset_expr)?;
         let len =
             u32::try_from(module.data[index].bytes.len()).map_err(|_| Error::broken("data"))?;
-        let memory = memories.first_mut().ok_or(Error::invalid("data memory"))?;
+        let memory = memories
+            .get_mut(to_index(memory_index)?)
+            .ok_or(Error::invalid("data memory"))?;
         range_fits(offset, len, memory.bytes.len())?;
         let start = usize::try_from(offset).map_err(|_| Error::broken("memory"))?;
         let end = start
@@ -2285,13 +2309,20 @@ fn pop_args(stack: &mut Vec<Value>, count: usize) -> Result<Vec<Value>, Error> {
     Ok(stack.split_off(stack.len() - count))
 }
 
+/// Compute a 33-bit effective address for an i32 memory.
+///
+/// Spec: WebAssembly 3.0 §2.4.5 (Memory Instructions) and §4.6.5. The dynamic
+/// address and static offset are added without wrapping; any byte outside the
+/// current memory traps.
 fn address(addr: u32, offset: u32, size: usize, len: usize) -> Result<usize, Trap> {
-    let start = usize::try_from(addr.wrapping_add(offset)).map_err(|_| Trap::OutOfBoundsMemory)?;
+    let start = u64::from(addr) + u64::from(offset);
+    let size = u64::try_from(size).map_err(|_| Trap::OutOfBoundsMemory)?;
     let end = start.checked_add(size).ok_or(Trap::OutOfBoundsMemory)?;
+    let len = u64::try_from(len).map_err(|_| Trap::OutOfBoundsMemory)?;
     if end > len {
         Err(Trap::OutOfBoundsMemory)
     } else {
-        Ok(start)
+        usize::try_from(start).map_err(|_| Trap::OutOfBoundsMemory)
     }
 }
 
@@ -2437,6 +2468,43 @@ fn fill_range<T: Copy>(slots: &mut [T], dest: u32, len: u32, filler: T) -> Resul
     let region = slots.get_mut(start..end).ok_or(Error::broken("table"))?;
     region.fill(filler);
     Ok(())
+}
+
+/// Borrow two distinct memories at once. Validation has already bounded both
+/// indices; a missing or equal index is an interpreter invariant failure.
+fn two_memories_mut(
+    memories: &mut [LinearMemory],
+    dst: usize,
+    src: usize,
+) -> Result<(&mut LinearMemory, &mut LinearMemory), Error> {
+    if dst == src || dst >= memories.len() || src >= memories.len() {
+        return Err(Error::broken("memory"));
+    }
+    if dst < src {
+        let (left, right) = memories.split_at_mut(src);
+        let dst_memory = left.get_mut(dst).ok_or(Error::broken("memory"))?;
+        let src_memory = right.first_mut().ok_or(Error::broken("memory"))?;
+        Ok((dst_memory, src_memory))
+    } else {
+        let (left, right) = memories.split_at_mut(dst);
+        let src_memory = left.get_mut(src).ok_or(Error::broken("memory"))?;
+        let dst_memory = right.first_mut().ok_or(Error::broken("memory"))?;
+        Ok((dst_memory, src_memory))
+    }
+}
+
+/// Copy `len` bytes between two distinct memories. The buffers cannot alias.
+fn copy_between_memories(
+    dst_memory: &mut [u8],
+    src_memory: &[u8],
+    dest: u32,
+    src: u32,
+    len: u32,
+) -> Result<(), Error> {
+    let dest = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
+    let src = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
+    let len = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
+    copy_from_segment(dst_memory, src_memory, dest, src, len)
 }
 
 /// Copy `len` bytes from `segment` into `memory`. The buffers do not alias.

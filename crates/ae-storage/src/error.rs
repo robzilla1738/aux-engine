@@ -12,6 +12,8 @@ pub enum StorageError {
     ReadOnly,
     /// The name was empty or contained a NUL.
     InvalidName,
+    /// A Web Storage area identifier was empty.
+    InvalidStorageArea,
     /// The path was empty, absolute in a non-canonical way, or contained `.` or `..`.
     InvalidPath,
     /// A directory operation targeted a file, or a file operation targeted a directory.
@@ -59,6 +61,7 @@ impl fmt::Display for StorageError {
         match self {
             Self::ReadOnly => formatter.write_str("storage transaction is read-only"),
             Self::InvalidName => formatter.write_str("storage name is empty or contains NUL"),
+            Self::InvalidStorageArea => formatter.write_str("web storage area identifier is empty"),
             Self::InvalidPath => formatter.write_str("storage path is not canonical"),
             Self::NotAFile => formatter.write_str("storage path is not a file"),
             Self::NotFound => formatter.write_str("storage entry was not found"),

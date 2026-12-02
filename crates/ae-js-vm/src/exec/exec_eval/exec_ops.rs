@@ -105,6 +105,9 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Cannot read properties of null or undefined"));
         }
         if let Some(text) = self.primitive_string(obj)? {
+            if is_length(&key) {
+                return Ok(Val::number(string_length(&text)));
+            }
             if let Some(ch) = index_char(&text, &key) {
                 return self.new_string(&ch);
             }
@@ -262,6 +265,12 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(obj) {
             return Err(self.type_error("Cannot delete properties of null or undefined"));
         }
+        if let Some(text) = self.primitive_string(obj)? {
+            if is_length(&key) || index_char(&text, &key).is_some() {
+                return self.reject_delete(strict);
+            }
+            return Ok(true);
+        }
         if !self.is_object(obj)? {
             return Ok(true);
         }
@@ -284,6 +293,12 @@ impl<'gc> Interp<'gc> {
             && (is_named(&key, "source") || is_named(&key, "flags") || is_named(&key, "lastIndex"))
         {
             return self.reject_delete(strict);
+        }
+        if kind == KIND_STRING {
+            let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if is_length(&key) || index_char(&text, &key).is_some() {
+                return self.reject_delete(strict);
+            }
         }
         if let Some(view) = self.prop_at(cell, &key)? {
             if !view.configurable {
@@ -431,8 +446,8 @@ impl<'gc> Interp<'gc> {
     ///
     /// Spec: ECMA-262 §10.1.5.1, §10.4.2, §10.4.3.1, and §10.4.5.1.
     /// Typed-array integer indices are enumerable, writable, and
-    /// non-configurable; String indices are enumerable, non-writable, and
-    /// non-configurable.
+    /// non-configurable. String indices are enumerable while `length` is not;
+    /// both are non-writable and non-configurable.
     pub(crate) fn own_property(
         &mut self,
         obj: Val<'gc>,
@@ -501,6 +516,17 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_STRING {
             let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if is_length(key) {
+                return Ok(Some(OwnProperty {
+                    value: Val::number(string_length(&text)),
+                    getter: None,
+                    setter: None,
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                    accessor: false,
+                }));
+            }
             if let Some(ch) = index_char(&text, key) {
                 return Ok(Some(OwnProperty {
                     value: self.new_string(&ch)?,
@@ -2840,6 +2866,9 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_STRING {
             let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+            if is_length(key) {
+                return Ok(Some(Val::number(string_length(&text))));
+            }
             if let Some(ch) = index_char(&text, key) {
                 return Ok(Some(self.new_string(&ch)?));
             }
@@ -2963,7 +2992,7 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_STRING {
             let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            if index_char(&text, key).is_some() {
+            if is_length(key) || index_char(&text, key).is_some() {
                 self.strict_fail(strict, "Cannot assign to read-only property")?;
                 return Ok(true);
             }
@@ -3043,7 +3072,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Cannot convert undefined or null to object"));
         }
         if let Some(text) = self.primitive_string(obj)? {
-            if index_char(&text, key).is_some() {
+            if is_length(key) || index_char(&text, key).is_some() {
                 return Ok(true);
             }
             return self.walk_has(Some(self.string_proto), key);
@@ -3109,7 +3138,7 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_STRING {
             let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-            if index_char(&text, key).is_some() {
+            if is_length(key) || index_char(&text, key).is_some() {
                 return Ok(true);
             }
         }
@@ -3292,6 +3321,9 @@ impl<'gc> Interp<'gc> {
                 };
                 keys.push(index.to_string());
             }
+            if !enumerable_only {
+                keys.push("length".to_owned());
+            }
         }
         if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
             let indexes: Vec<u32> = self
@@ -3307,6 +3339,9 @@ impl<'gc> Interp<'gc> {
                 if !keys.iter().any(|key| key == &text) {
                     keys.push(text);
                 }
+            }
+            if !enumerable_only {
+                keys.push("length".to_owned());
             }
         }
         if kind == KIND_WEB_STORAGE {
@@ -4357,6 +4392,10 @@ impl<'gc> Interp<'gc> {
         }
         Ok(false)
     }
+}
+
+fn string_length(text: &str) -> f64 {
+    utf16_units(text).len() as f64
 }
 
 fn index_char(text: &str, key: &PKey) -> Option<String> {

@@ -2404,10 +2404,10 @@ fn simd_fmin32(left: u32, right: u32) -> u32 {
     let a = f32::from_bits(left);
     let b = f32::from_bits(right);
     if a.is_nan() {
-        return left;
+        return left | 0x0040_0000;
     }
     if b.is_nan() {
-        return right;
+        return right | 0x0040_0000;
     }
     if a == b && a == 0.0 {
         return (left | right) & F32_SIGN;
@@ -2420,10 +2420,10 @@ fn simd_fmax32(left: u32, right: u32) -> u32 {
     let a = f32::from_bits(left);
     let b = f32::from_bits(right);
     if a.is_nan() {
-        return left;
+        return left | 0x0040_0000;
     }
     if b.is_nan() {
-        return right;
+        return right | 0x0040_0000;
     }
     if a == b && a == 0.0 {
         return (left & right) & F32_SIGN;
@@ -2436,10 +2436,10 @@ fn simd_fmin64(left: u64, right: u64) -> u64 {
     let a = f64::from_bits(left);
     let b = f64::from_bits(right);
     if a.is_nan() {
-        return left;
+        return left | 0x0008_0000_0000_0000;
     }
     if b.is_nan() {
-        return right;
+        return right | 0x0008_0000_0000_0000;
     }
     if a == b && a == 0.0 {
         return (left | right) & F64_SIGN;
@@ -2452,10 +2452,10 @@ fn simd_fmax64(left: u64, right: u64) -> u64 {
     let a = f64::from_bits(left);
     let b = f64::from_bits(right);
     if a.is_nan() {
-        return left;
+        return left | 0x0008_0000_0000_0000;
     }
     if b.is_nan() {
-        return right;
+        return right | 0x0008_0000_0000_0000;
     }
     if a == b && a == 0.0 {
         return (left & right) & F64_SIGN;

@@ -786,6 +786,66 @@ pub(crate) struct OwnProperty<'gc> {
     pub(crate) accessor: bool,
 }
 
+/// Sparse property descriptor used by `ToPropertyDescriptor` and
+/// `[[DefineOwnProperty]]`. `None` means the field is absent, not `undefined`.
+///
+/// Spec: ECMA-262 §6.2.6.
+#[derive(Clone, Copy)]
+pub(crate) struct PropertyDesc<'gc> {
+    /// Optional `[[Value]]`.
+    pub(crate) value: Option<Val<'gc>>,
+    /// Optional `[[Writable]]`.
+    pub(crate) writable: Option<bool>,
+    /// Optional `[[Getter]]`.
+    pub(crate) getter: Option<Val<'gc>>,
+    /// Optional `[[Setter]]`.
+    pub(crate) setter: Option<Val<'gc>>,
+    /// Optional `[[Enumerable]]`.
+    pub(crate) enumerable: Option<bool>,
+    /// Optional `[[Configurable]]`.
+    pub(crate) configurable: Option<bool>,
+}
+
+impl<'gc> PropertyDesc<'gc> {
+    pub(crate) fn empty() -> Self {
+        Self {
+            value: None,
+            writable: None,
+            getter: None,
+            setter: None,
+            enumerable: None,
+            configurable: None,
+        }
+    }
+
+    pub(crate) fn data_value(value: Val<'gc>) -> Self {
+        let mut desc = Self::empty();
+        desc.value = Some(value);
+        desc
+    }
+
+    pub(crate) fn has_any(self) -> bool {
+        self.value.is_some()
+            || self.writable.is_some()
+            || self.getter.is_some()
+            || self.setter.is_some()
+            || self.enumerable.is_some()
+            || self.configurable.is_some()
+    }
+
+    pub(crate) fn is_accessor(self) -> bool {
+        self.getter.is_some() || self.setter.is_some()
+    }
+
+    pub(crate) fn is_data(self) -> bool {
+        self.value.is_some() || self.writable.is_some()
+    }
+
+    pub(crate) fn is_generic(self) -> bool {
+        !self.is_accessor() && !self.is_data()
+    }
+}
+
 /// One regexp match. `groups` are captures after the full match.
 pub(crate) struct ReMatch {
     pub start: usize,

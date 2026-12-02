@@ -288,6 +288,21 @@ pub(crate) const N_SYM_VALUE_OF: u32 = 223;
 pub(crate) const N_SYM_DESCRIPTION: u32 = 224;
 pub(crate) const N_SYM_TO_PRIMITIVE: u32 = 225;
 pub(crate) const N_PROMISE_SPECIES: u32 = 226;
+// Reflect ids start after the stable storage ids (243-250) and the exact
+// Object constructor operation ids (251-255) already installed on main.
+pub(crate) const N_REFLECT_APPLY: u32 = 256;
+pub(crate) const N_REFLECT_CONSTRUCT: u32 = 257;
+pub(crate) const N_REFLECT_DEFINE_PROPERTY: u32 = 258;
+pub(crate) const N_REFLECT_DELETE_PROPERTY: u32 = 259;
+pub(crate) const N_REFLECT_GET: u32 = 260;
+pub(crate) const N_REFLECT_GET_OWN_DESC: u32 = 261;
+pub(crate) const N_REFLECT_GET_PROTO: u32 = 262;
+pub(crate) const N_REFLECT_HAS: u32 = 263;
+pub(crate) const N_REFLECT_IS_EXTENSIBLE: u32 = 264;
+pub(crate) const N_REFLECT_OWN_KEYS: u32 = 265;
+pub(crate) const N_REFLECT_PREVENT_EXTENSIONS: u32 = 266;
+pub(crate) const N_REFLECT_SET: u32 = 267;
+pub(crate) const N_REFLECT_SET_PROTO: u32 = 268;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -1303,6 +1318,99 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         false,
     )?;
+    let reflect = ordinary(scope)?;
+    set_proto(scope, reflect, object_proto)?;
+    install(
+        scope,
+        reflect,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "apply",
+                id: N_REFLECT_APPLY,
+                length: 3,
+            },
+            Method {
+                name: "construct",
+                id: N_REFLECT_CONSTRUCT,
+                length: 2,
+            },
+            Method {
+                name: "defineProperty",
+                id: N_REFLECT_DEFINE_PROPERTY,
+                length: 3,
+            },
+            Method {
+                name: "deleteProperty",
+                id: N_REFLECT_DELETE_PROPERTY,
+                length: 2,
+            },
+            Method {
+                name: "get",
+                id: N_REFLECT_GET,
+                length: 2,
+            },
+            Method {
+                name: "getOwnPropertyDescriptor",
+                id: N_REFLECT_GET_OWN_DESC,
+                length: 2,
+            },
+            Method {
+                name: "getPrototypeOf",
+                id: N_REFLECT_GET_PROTO,
+                length: 1,
+            },
+            Method {
+                name: "has",
+                id: N_REFLECT_HAS,
+                length: 2,
+            },
+            Method {
+                name: "isExtensible",
+                id: N_REFLECT_IS_EXTENSIBLE,
+                length: 1,
+            },
+            Method {
+                name: "ownKeys",
+                id: N_REFLECT_OWN_KEYS,
+                length: 1,
+            },
+            Method {
+                name: "preventExtensions",
+                id: N_REFLECT_PREVENT_EXTENSIONS,
+                length: 1,
+            },
+            Method {
+                name: "set",
+                id: N_REFLECT_SET,
+                length: 3,
+            },
+            Method {
+                name: "setPrototypeOf",
+                id: N_REFLECT_SET_PROTO,
+                length: 2,
+            },
+        ],
+    )?;
+    let reflect_tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "Reflect".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        reflect,
+        Key::Sym(SYM_TO_STRING_TAG),
+        reflect_tag,
+        false,
+        false,
+        true,
+    )?;
+
     let json = ordinary(scope)?;
     set_proto(scope, json, object_proto)?;
     install(
@@ -1371,6 +1479,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Promise", promise_ctor),
         ("Math", math),
         ("JSON", json),
+        ("Reflect", reflect),
     ];
     for (name, cell) in globals {
         def_gc(scope, global, name, *cell, true, false, true)?;
@@ -1621,6 +1730,19 @@ pub(crate) fn call<'gc>(
             decode(vm, &text, true)
         }
         N_EVAL => Err(vm.type_error("direct eval is not available")),
+        N_REFLECT_APPLY => reflect_apply(vm, arg(0), arg(1), arg(2)),
+        N_REFLECT_CONSTRUCT => reflect_construct(vm, arg(0), arg(1), arg(2), args.len() >= 3),
+        N_REFLECT_DEFINE_PROPERTY => reflect_define_property(vm, arg(0), arg(1), arg(2)),
+        N_REFLECT_DELETE_PROPERTY => reflect_delete_property(vm, arg(0), arg(1)),
+        N_REFLECT_GET => reflect_get(vm, arg(0), arg(1), arg(2), args.len() >= 3),
+        N_REFLECT_GET_OWN_DESC => reflect_get_own_descriptor(vm, arg(0), arg(1)),
+        N_REFLECT_GET_PROTO => reflect_get_prototype(vm, arg(0)),
+        N_REFLECT_HAS => reflect_has(vm, arg(0), arg(1)),
+        N_REFLECT_IS_EXTENSIBLE => reflect_is_extensible(vm, arg(0)),
+        N_REFLECT_OWN_KEYS => reflect_own_keys(vm, arg(0)),
+        N_REFLECT_PREVENT_EXTENSIONS => reflect_prevent_extensions(vm, arg(0)),
+        N_REFLECT_SET => reflect_set(vm, arg(0), arg(1), arg(2), arg(3), args.len() >= 4),
+        N_REFLECT_SET_PROTO => reflect_set_prototype(vm, arg(0), arg(1)),
         N_OBJ_KEYS => object_keys(vm, arg(0)),
         N_OBJ_ASSIGN => object_assign(vm, arg(0), &args[1.min(args.len())..]),
         N_OBJ_GET_PROTO => get_proto_builtin(vm, arg(0)),
@@ -2237,6 +2359,200 @@ fn number_to_string_impl<'gc>(
     vm.new_string(&out)
 }
 
+fn reflect_target<'gc>(vm: &mut Interp<'gc>, target: Val<'gc>) -> Result<(), Fail<'gc>> {
+    if vm.is_object(target)? {
+        Ok(())
+    } else {
+        Err(vm.type_error("Reflect target must be an object"))
+    }
+}
+
+/// `CreateListFromArrayLike` for the Reflect argument-list object.
+fn reflect_list<'gc>(vm: &mut Interp<'gc>, args: Val<'gc>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
+    if !vm.is_object(args)? {
+        return Err(vm.type_error("CreateListFromArrayLike called on non-object"));
+    }
+    let length = vm.length_of(args)?.clamp(0.0, 4_294_967_295.0) as u32;
+    let mut list = Vec::new();
+    for index in 0..length {
+        list.push(vm.get_index(args, index)?);
+    }
+    Ok(list)
+}
+
+fn reflect_apply<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    this_arg: Val<'gc>,
+    args: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !vm.is_callable(target)? {
+        return Err(vm.type_error("Reflect.apply target must be callable"));
+    }
+    let list = reflect_list(vm, args)?;
+    vm.call_value(target, this_arg, &list, CallMode::Call)
+}
+
+fn reflect_construct<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    args: Val<'gc>,
+    new_target: Val<'gc>,
+    has_new_target: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !vm.is_constructor(target)? {
+        return Err(vm.type_error("Reflect.construct target must be a constructor"));
+    }
+    let new_target = if has_new_target { new_target } else { target };
+    if !vm.is_constructor(new_target)? {
+        return Err(vm.type_error("Reflect.construct newTarget must be a constructor"));
+    }
+    let list = reflect_list(vm, args)?;
+    vm.construct_with_new_target(target, list, new_target)
+}
+
+fn reflect_define_property<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    key: Val<'gc>,
+    attrs: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    let key = vm.val_key(key)?;
+    let desc = vm.property_descriptor(attrs)?;
+    Ok(Val::bool(vm.define_own_property(target, &key, desc)?))
+}
+
+fn reflect_delete_property<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    let key = vm.val_key(key)?;
+    vm.delete(target, key, false).map(Val::bool)
+}
+
+fn reflect_get<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    key: Val<'gc>,
+    receiver: Val<'gc>,
+    has_receiver: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    let key = vm.val_key(key)?;
+    vm.get(target, key, if has_receiver { receiver } else { target })
+}
+
+fn reflect_get_own_descriptor<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    let key = vm.val_key(key)?;
+    let Some(desc) = vm.own_property(target, &key)? else {
+        return Ok(Val::undef());
+    };
+    descriptor_object(vm, desc)
+}
+
+fn reflect_get_prototype<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    vm.get_prototype(target)
+}
+
+fn reflect_has<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    key: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    let key = vm.val_key(key)?;
+    vm.has(target, &key).map(Val::bool)
+}
+
+fn reflect_is_extensible<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    vm.extensible(target).map(Val::bool)
+}
+
+fn reflect_own_keys<'gc>(vm: &mut Interp<'gc>, target: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    let keys = vm.own_property_keys(target)?;
+    let array = vm.new_array()?;
+    for (index, key) in keys.iter().enumerate() {
+        let index = u32::try_from(index).map_err(|_| host("ownKeys length overflow"))?;
+        let value = vm.key_value(key)?;
+        vm.set_index(array, index, value)?;
+    }
+    Ok(array)
+}
+
+fn reflect_prevent_extensions<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    vm.prevent_extensions(target).map(Val::bool)
+}
+
+fn reflect_set<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    key: Val<'gc>,
+    value: Val<'gc>,
+    receiver: Val<'gc>,
+    has_receiver: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    let key = vm.val_key(key)?;
+    vm.set_property_status(
+        target,
+        key,
+        value,
+        if has_receiver { receiver } else { target },
+    )
+    .map(Val::bool)
+}
+
+fn reflect_set_prototype<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    proto: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    reflect_target(vm, target)?;
+    if !vm.is_null(proto) && !vm.is_object(proto)? {
+        return Err(vm.type_error("Object prototype may only be an Object or null"));
+    }
+    vm.set_prototype_status(target, proto).map(Val::bool)
+}
+
+/// `FromPropertyDescriptor` (ECMA-262 §6.2.6.4).
+fn descriptor_object<'gc>(
+    vm: &mut Interp<'gc>,
+    desc: crate::exec::OwnProperty<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let out = vm.new_object()?;
+    if desc.accessor {
+        vm.set_str(out, "get", desc.getter.unwrap_or_else(Val::undef), true)?;
+        vm.set_str(out, "set", desc.setter.unwrap_or_else(Val::undef), true)?;
+    } else {
+        vm.set_str(out, "value", desc.value, true)?;
+        vm.set_str(out, "writable", Val::bool(desc.writable), true)?;
+    }
+    vm.set_str(out, "enumerable", Val::bool(desc.enumerable), true)?;
+    vm.set_str(out, "configurable", Val::bool(desc.configurable), true)?;
+    Ok(out)
+}
+
 fn object_keys<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let obj = vm.to_object(obj)?;
     let keys = vm.own_keys(obj, true)?;
@@ -2263,10 +2579,15 @@ fn object_assign<'gc>(
             continue;
         }
         let source = vm.to_object(*source)?;
-        let keys = vm.own_keys(source, true)?;
-        for key in keys {
-            let value = vm.get_str(source, &key)?;
-            vm.set_str(target, &key, value, true)?;
+        for key in vm.own_property_keys(source)? {
+            if !vm
+                .own_property(source, &key)?
+                .is_some_and(|desc| desc.enumerable)
+            {
+                continue;
+            }
+            let value = vm.get(source, key.clone(), source)?;
+            vm.set(target, key, value, target, true)?;
         }
     }
     Ok(target)

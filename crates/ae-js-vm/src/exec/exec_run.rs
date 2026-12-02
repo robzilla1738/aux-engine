@@ -62,18 +62,6 @@ pub(crate) fn stored_key(key: &PKey) -> Key {
     }
 }
 
-pub(crate) fn array_length(number: f64) -> Option<u32> {
-    if !number.is_finite() || number < 0.0 {
-        return None;
-    }
-    let len = value::to_uint32(number);
-    if f64::from(len) == number {
-        Some(len)
-    } else {
-        None
-    }
-}
-
 pub(crate) fn utf16_units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }

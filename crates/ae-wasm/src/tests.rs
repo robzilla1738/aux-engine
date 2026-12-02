@@ -9298,6 +9298,11 @@ fn simd_float_arithmetic_min_max_and_unary() -> Result<(), Error> {
         lanes32([0x7fc0_0000, 2.0f32.to_bits(), 0xffc0_0000, 4.0f32.to_bits()])
     );
 
+    let signaling = lanes32([0x7fa0_0000, 0xffa0_0000, 0x7fa0_0000, 0xffa0_0000]);
+    let quieted = lanes32([0x7fe0_0000, 0xffe0_0000, 0x7fe0_0000, 0xffe0_0000]);
+    assert_eq!(run_simd_nullary(0xe8, &[signaling, nums])?, quieted);
+    assert_eq!(run_simd_nullary(0xe9, &[signaling, nums])?, quieted);
+
     let c = f32x4([-1.5, 4.0, -0.0, 2.5]);
     assert_eq!(run_simd_nullary(0xe0, &[c])?, f32x4([1.5, 4.0, 0.0, 2.5]));
     assert_eq!(run_simd_nullary(0xe1, &[c])?, f32x4([1.5, -4.0, 0.0, -2.5]));

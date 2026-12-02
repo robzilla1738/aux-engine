@@ -1642,6 +1642,72 @@ mod tests {
     }
 
     #[test]
+    fn reflect_namespace_and_object_operations() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Spec: ECMA-262 §28.1 and §28.1.1–14.
+        for source in [
+            "typeof Reflect === 'object' && Object.getPrototypeOf(Reflect) === Object.prototype",
+            "Reflect[Symbol.toStringTag] === 'Reflect'",
+            "Reflect.apply.length === 3 && Reflect.construct.length === 2 && Reflect.defineProperty.length === 3",
+            "Reflect.deleteProperty.length === 2 && Reflect.get.length === 2 && Reflect.getOwnPropertyDescriptor.length === 2",
+            "Reflect.getPrototypeOf.length === 1 && Reflect.has.length === 2 && Reflect.isExtensible.length === 1",
+            "Reflect.ownKeys.length === 1 && Reflect.preventExtensions.length === 1 && Reflect.set.length === 3 && Reflect.setPrototypeOf.length === 2",
+            "Reflect.apply(function(a,b,c){return [this.x,a,b,c].join('|')},{x:'t'},[1,,3]) === 't|1||3'",
+            "function C(a){this.a=a}; var ci=Reflect.construct(C,[7]); ci instanceof C && ci.a === 7",
+            "function C2(){}; function D(){}; D.prototype={mark:1}; var di=Reflect.construct(C2,[],D); Object.getPrototypeOf(di) === D.prototype",
+            "var target={x:1}; Reflect.has(target,'x') && !Reflect.has(target,'missing')",
+            "var protoObj={inherited:2}; var child=Object.create(protoObj); Reflect.getPrototypeOf(child) === protoObj && Reflect.has(child,'inherited')",
+            "var pe={}; Reflect.isExtensible(pe) && Reflect.preventExtensions(pe) === true && !Reflect.isExtensible(pe)",
+            "var del={x:1}; Reflect.deleteProperty(del,'x') === true && !('x' in del) && Reflect.deleteProperty(del,'missing') === true",
+            "var po={}; Reflect.setPrototypeOf(po,Array.prototype) === true && Object.getPrototypeOf(po) === Array.prototype",
+            "var cyclic={}; Reflect.setPrototypeOf(cyclic,cyclic) === false",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        for source in [
+            "Reflect.get(1,'x')",
+            "Reflect.set(1,'x',2)",
+            "Reflect.ownKeys(null)",
+            "Reflect.defineProperty({}, 'x', 1)",
+            "Reflect.apply({}, null, [])",
+        ] {
+            assert_throws(&mut realm, source, "TypeError")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reflect_receiver_and_property_invariants() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        for source in [
+            "var receiver={name:'r'}; var holder={}; Object.defineProperty(holder,'x',{get:function(){return this.name}}); Reflect.get(holder,'x',receiver) === 'r'",
+            "var sink={}; var sourceObj={}; Object.defineProperty(sourceObj,'x',{set:function(v){this.y=v},configurable:true}); var rx={}; Reflect.set(sourceObj,'x',4,rx) === true && rx.y === 4 && !('y' in sourceObj)",
+            "var createdTarget={}; var createdReceiver={}; Object.setPrototypeOf(createdTarget,{}); Reflect.set(createdTarget,'fresh',9,createdReceiver) === true && createdReceiver.fresh === 9 && !('fresh' in createdTarget)",
+            "var frozen={}; Object.defineProperty(frozen,'x',{value:1,writable:false,configurable:false}); Reflect.defineProperty(frozen,'x',{value:1}) === true",
+            "var frozen2={}; Object.defineProperty(frozen2,'x',{value:1,writable:false,configurable:false}); Reflect.defineProperty(frozen2,'x',{value:2}) === false",
+            "var nonext={}; Reflect.preventExtensions(nonext); Reflect.defineProperty(nonext,'x',{value:1}) === false",
+            "var acc={}; Object.defineProperty(acc,'x',{get:function(){return 1},configurable:true}); Reflect.defineProperty(acc,'x',{value:2}) === true && acc.x === 2",
+            "var arr=[1,2,3]; Reflect.defineProperty(arr,'length',{value:2}) === true && arr.length === 2 && arr[2] === undefined",
+            "var desc=Reflect.getOwnPropertyDescriptor([], 'length'); desc.writable === true && desc.enumerable === false && desc.configurable === false",
+            "var taInvalid=new Uint8Array(2); var converted=false; Reflect.set(taInvalid,'8',{valueOf:function(){converted=true; return 7}}) === false && converted && taInvalid[8] === undefined",
+        ] {
+            assert_eq!(eval(&mut realm, source)?, "true", "{source}");
+        }
+        eval(
+            &mut realm,
+            "var sym=Symbol('s'); var ordered={}; ordered.b=1; ordered[2]=2; ordered[1]=1; ordered[sym]=3; ordered.a=4;",
+        )?;
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var keys=Reflect.ownKeys(ordered); keys[0] === '1' && keys[1] === '2' && keys[2] === 'b' && keys[3] === 'a' && typeof keys[4] === 'symbol'"
+            )?,
+            "true"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn promise_constructor_then_catch_and_fifo_microtasks() -> Result<(), VmError> {
         let mut realm = realm()?;
         // Spec: ECMA-262 §27.2.3.1, §27.2.5.1, §27.2.5.4, and §27.2.2.1.
@@ -2340,7 +2406,7 @@ mod tests {
         let mut realm = realm()?;
         eval(
             &mut realm,
-            "var source = { resultKey: 9 }; var setterCalls = 0; function countedSetter() { setterCalls++; } var setterDesc = { set: countedSetter, configurable: true }; Object.defineProperty(Object.prototype, 'value', setterDesc); Object.defineProperty(Object.prototype, 'writable', setterDesc); Object.defineProperty(Object.prototype, 'enumerable', setterDesc); Object.defineProperty(Object.prototype, 'configurable', setterDesc); Object.defineProperty(Object.prototype, 'resultKey', setterDesc); var descriptor = Object.getOwnPropertyDescriptor(source, 'resultKey'); var descriptors = Object.getOwnPropertyDescriptors(source); var entries = Object.entries(source); var values = Object.values(source); var objectResultsOk = setterCalls === 0 && descriptor.value === 9 && descriptors.resultKey.value === 9 && entries[0][0] === 'resultKey' && entries[0][1] === 9 && values[0] === 9;",
+            "var source = { resultKey: 9 }; var setterCalls = 0; function countedSetter() { setterCalls++; } var setterDesc = Object.create(null); setterDesc.set = countedSetter; setterDesc.configurable = true; Object.defineProperty(Object.prototype, 'resultKey', setterDesc); Object.defineProperty(Array.prototype, '0', setterDesc); Object.defineProperty(Object.prototype, 'value', setterDesc); var descriptor = Object.getOwnPropertyDescriptor(source, 'resultKey'); var descriptors = Object.getOwnPropertyDescriptors(source); var entries = Object.entries(source); var values = Object.values(source); var objectResultsOk = setterCalls === 0 && descriptor.value === 9 && descriptors.resultKey.value === 9 && entries[0][0] === 'resultKey' && entries[0][1] === 9 && values[0] === 9;",
         )?;
         assert_eq!(eval(&mut realm, "objectResultsOk")?, "true");
         Ok(())

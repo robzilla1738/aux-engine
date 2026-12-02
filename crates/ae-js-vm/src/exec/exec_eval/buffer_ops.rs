@@ -15,8 +15,8 @@ use crate::buffer::{
     self, EL_BIGINT64, element_is_bigint, element_name, element_size, is_auto_length,
 };
 use crate::cell::{
-    ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_FUNCTION,
-    KIND_ITER, KIND_TYPED_ARRAY,
+    ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ITER,
+    KIND_TYPED_ARRAY,
 };
 use crate::native::{self, SYM_ITERATOR};
 
@@ -162,9 +162,14 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
         let kind = self.cell_u32(cell)?;
+        // Conversion happens before index validation (ECMA-262
+        // `IntegerIndexedElementSet`); detached, non-finite, and out-of-bounds
+        // writes then become unsuccessful no-ops rather than host errors.
         let raw = self.convert_raw(kind, value)?;
         let view = self.typed_view(cell)?;
-        self.require_attached(view.buffer)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(());
+        }
         let exposed = self.exposed_count(&view)?;
         let Some(index) = finite_index(index) else {
             return Ok(());
@@ -209,31 +214,27 @@ impl<'gc> Interp<'gc> {
         self.exposed_count(&view)
     }
 
+    /// `IntegerIndexedDefineOwnProperty` (ECMA-262 §10.4.5.4).
     pub(crate) fn define_typed_index(
         &mut self,
         cell: Gc<'gc, JsCell>,
         index: f64,
-        desc: Val<'gc>,
-    ) -> Result<(), Fail<'gc>> {
-        if self.desc_flag(desc, "configurable")? == Some(false)
-            || self.desc_flag(desc, "enumerable")? == Some(false)
-            || self.desc_flag(desc, "writable")? == Some(false)
+        desc: crate::exec::PropertyDesc<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        if desc.configurable == Some(false)
+            || desc.enumerable == Some(false)
+            || desc.is_accessor()
+            || desc.writable == Some(false)
         {
-            return Err(self.type_error("Cannot redefine typed array index"));
-        }
-        let accessor = self.own_has(desc, &PKey::Str("get".to_owned()))?
-            || self.own_has(desc, &PKey::Str("set".to_owned()))?;
-        if accessor {
-            return Err(self.type_error("Cannot redefine typed array index"));
+            return Ok(false);
         }
         if !self.typed_array_has_index(cell, index)? {
-            return Err(self.type_error("Cannot define an invalid typed array index"));
+            return Ok(false);
         }
-        if self.own_has(desc, &PKey::Str("value".to_owned()))? {
-            let value = self.get_str(desc, "value")?;
+        if let Some(value) = desc.value {
             self.typed_array_set(cell, index, value)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn array_buffer_ctor(
@@ -1812,14 +1813,6 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn desc_flag(&mut self, desc: Val<'gc>, name: &str) -> Result<Option<bool>, Fail<'gc>> {
-        if !self.own_has(desc, &PKey::Str(name.to_owned()))? {
-            return Ok(None);
-        }
-        let bit = self.get_str(desc, name)?;
-        Ok(Some(self.to_boolean(bit)?))
-    }
-
     fn callee_kind(&mut self, callee: Val<'gc>) -> Result<u32, Fail<'gc>> {
         let Some(cell) = callee.cell else {
             return Err(self.type_error("bad typed array constructor"));
@@ -1866,16 +1859,6 @@ impl<'gc> Interp<'gc> {
         } else {
             Err(self.type_error(&format!("{what} is not a function")))
         }
-    }
-
-    fn is_constructor(&self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
-        let Some(cell) = value.cell else {
-            return Ok(false);
-        };
-        if self.kind(cell)? != KIND_FUNCTION {
-            return Ok(false);
-        }
-        Ok(self.scope.get(cell).map_err(fail_gc)?.constructable)
     }
 
     fn intrinsic_ctor(&mut self, kind: u32) -> Result<Val<'gc>, Fail<'gc>> {

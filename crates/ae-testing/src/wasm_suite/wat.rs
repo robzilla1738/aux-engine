@@ -4388,6 +4388,12 @@ enum BlockType {
 }
 
 fn integer_literal_bits(text: &str, bits: u32) -> Result<u64, WatError> {
+    if text.contains("nan:canonical") || text.contains("nan:arithmetic") {
+        return Err(WatError::malformed("unexpected token"));
+    }
+    if !valid_signed_integer_text(text) {
+        return Err(WatError::malformed("unknown operator"));
+    }
     let (negative, magnitude) = if let Some(rest) = text.strip_prefix('-') {
         (true, rest)
     } else if let Some(rest) = text.strip_prefix('+') {
@@ -4395,26 +4401,25 @@ fn integer_literal_bits(text: &str, bits: u32) -> Result<u64, WatError> {
     } else {
         (false, text)
     };
-    if magnitude.is_empty() {
-        return Err(malformed_integer());
-    }
-    let magnitude = parse_u64_text(magnitude)?;
+    let magnitude = parse_natural_u128(magnitude);
     let value_bits = if negative {
         let limit = 1u128 << (bits - 1);
-        if u128::from(magnitude) > limit {
-            return Err(malformed_integer());
+        if magnitude > limit {
+            return Err(WatError::malformed("constant out of range"));
         }
-        magnitude.wrapping_neg()
+        u64::try_from(magnitude)
+            .map_err(|_| WatError::malformed("constant out of range"))?
+            .wrapping_neg()
     } else {
         let limit = if bits == 64 {
             u128::from(u64::MAX)
         } else {
             (1u128 << bits) - 1
         };
-        if u128::from(magnitude) > limit {
-            return Err(malformed_integer());
+        if magnitude > limit {
+            return Err(WatError::malformed("constant out of range"));
         }
-        magnitude
+        u64::try_from(magnitude).map_err(|_| WatError::malformed("constant out of range"))?
     };
     let mask = if bits == 64 {
         u64::MAX
@@ -4450,9 +4455,12 @@ fn parse_f32_arg(args: &[Sexp]) -> Result<u32, WatError> {
     if text.contains("nan:canonical") || text.contains("nan:arithmetic") {
         return Err(WatError::malformed("unexpected token"));
     }
+    if !valid_float_text(text) {
+        return Err(WatError::malformed("unknown operator"));
+    }
     parse_float_bits(text, true)
         .map(|bits| u32::try_from(bits).unwrap_or(u32::MAX))
-        .map_err(|err| WatError::malformed(err.message))
+        .map_err(|_| WatError::malformed("constant out of range"))
 }
 
 fn parse_f64_arg(args: &[Sexp]) -> Result<u64, WatError> {
@@ -4462,7 +4470,10 @@ fn parse_f64_arg(args: &[Sexp]) -> Result<u64, WatError> {
     if text.contains("nan:canonical") || text.contains("nan:arithmetic") {
         return Err(WatError::malformed("unexpected token"));
     }
-    parse_float_bits(text, false).map_err(|err| WatError::malformed(err.message))
+    if !valid_float_text(text) {
+        return Err(WatError::malformed("unknown operator"));
+    }
+    parse_float_bits(text, false).map_err(|_| WatError::malformed("constant out of range"))
 }
 
 fn memory_opcode(name: &str) -> Option<(u8, u64)> {

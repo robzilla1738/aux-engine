@@ -87,7 +87,10 @@ use crate::op::{
     Bin, Cmp, Cvt, FloatBin, FloatCmp, FloatUn, FloatWidth, MemOp, Op, SimdBinary, SimdCmp,
     SimdConvert, SimdMemOp, SimdOp, SimdShape, SimdShift, SimdUnary, Un, Width,
 };
-use crate::types::{AbstractHeap, Composite, FuncType, HeapType, MAX_I32_PAGES, MemType, ValType};
+use crate::types::{
+    AbstractHeap, Composite, DefType, FuncType, HeapType, MAX_I32_PAGES, MemType, ValType,
+    null_heap_class,
+};
 use crate::validate::{Body, Catch, LocalGroup};
 
 const PAGE: u64 = 65_536;
@@ -1479,7 +1482,7 @@ impl StoreInner {
     fn activation(&self, env: usize, index: usize, args: Vec<Value>) -> Result<Activation, Error> {
         let sig = self.signature(env, index)?;
         let body = self.body(env, index)?;
-        let locals = materialize(&sig, &body.locals, &args)?;
+        let locals = materialize(&self.env(env)?.module.types, &sig, &body.locals, &args)?;
         let end = body
             .ops
             .len()
@@ -4166,7 +4169,34 @@ fn grow(memory: &mut LinearMemory, delta: u32) -> u32 {
     old
 }
 
-fn materialize(sig: &FuncType, groups: &[LocalGroup], args: &[Value]) -> Result<Vec<Value>, Error> {
+/// Default local value, or the unreachable null placeholder for a non-null
+/// reference local. Validation guarantees that the placeholder is never read:
+/// it exists only so initialized slots have a representation before their
+/// first validating `local.set` or `local.tee`.
+fn local_zero_of(types: &[DefType], ty: ValType) -> Result<Value, Error> {
+    if let Ok(value) = zero_of(ty) {
+        return Ok(value);
+    }
+    let ValType::Ref(reference) = ty else {
+        return Err(Error::broken("value type"));
+    };
+    if reference.nullable {
+        return Err(Error::broken("value type"));
+    }
+    match null_heap_class(types, reference.heap) {
+        AbstractHeap::Func | AbstractHeap::NoFunc => Ok(Value::FuncRef(None)),
+        AbstractHeap::Exn | AbstractHeap::NoExn => Ok(Value::ExnRef(None)),
+        AbstractHeap::Extern | AbstractHeap::NoExtern => Ok(Value::ExternRef(None)),
+        heap => Ok(Value::NullRef(heap)),
+    }
+}
+
+fn materialize(
+    types: &[DefType],
+    sig: &FuncType,
+    groups: &[LocalGroup],
+    args: &[Value],
+) -> Result<Vec<Value>, Error> {
     if args.len() != sig.params.len() {
         return Err(Error::broken("arguments"));
     }
@@ -4182,7 +4212,7 @@ fn materialize(sig: &FuncType, groups: &[LocalGroup], args: &[Value]) -> Result<
         .map_err(|_| Error::resource("locals"))?;
     locals.extend_from_slice(args);
     for group in groups {
-        let zero = zero_of(group.ty)?;
+        let zero = local_zero_of(types, group.ty)?;
         for _ in 0..group.count {
             locals.push(zero);
         }

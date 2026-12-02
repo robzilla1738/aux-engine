@@ -100,6 +100,7 @@ struct Ctrl {
     params: Vec<ValType>,
     results: Vec<ValType>,
     height: usize,
+    init_height: usize,
     unreachable: bool,
     op_at: usize,
     else_at: Option<u32>,
@@ -117,6 +118,8 @@ struct Checker<'a> {
     groups: Vec<LocalGroup>,
     stack: Vec<Stk>,
     ctrls: Vec<Ctrl>,
+    initialized_locals: BTreeSet<u32>,
+    init_stack: Vec<u32>,
     ops: Vec<Op>,
     br_table: Vec<u32>,
     catches: Vec<Catch>,
@@ -149,6 +152,8 @@ pub(crate) fn compile(
         groups: Vec::new(),
         stack: Vec::new(),
         ctrls: Vec::new(),
+        initialized_locals: BTreeSet::new(),
+        init_stack: Vec::new(),
         ops: Vec::new(),
         br_table: Vec::new(),
         catches: Vec::new(),
@@ -158,6 +163,7 @@ pub(crate) fn compile(
         params: Vec::new(),
         results: func.results.clone(),
         height: 0,
+        init_height: 0,
         unreachable: false,
         op_at: 0,
         else_at: None,
@@ -344,9 +350,8 @@ impl Checker<'_> {
             // function-reference type; non-null references are not defaultable.
             // Whether an indexed heap type belongs to the executable function
             // hierarchy is necessarily module-type-aware here.
-            let defaultable_ref = matches!(ty, ValType::Ref(RefType { nullable: true, .. }))
-                && executable_type(self.types, ty);
-            if ty != ValType::V128 && !defaultable_ref {
+            let reference = matches!(ty, ValType::Ref(_)) && executable_type(self.types, ty);
+            if ty != ValType::V128 && !reference {
                 require_num(ty)?;
             }
             total = total
@@ -465,6 +470,7 @@ impl Checker<'_> {
             0x20 => {
                 let index = reader.u32()?;
                 let ty = self.local_ty(index)?;
+                self.require_local_init(index, ty)?;
                 self.push_val(ty)?;
                 self.ops.push(Op::LocalGet(index));
                 Ok(false)
@@ -473,6 +479,7 @@ impl Checker<'_> {
                 let index = reader.u32()?;
                 let ty = self.local_ty(index)?;
                 self.pop_expect(ty)?;
+                self.set_local_init(index);
                 self.ops.push(Op::LocalSet(index));
                 Ok(false)
             }
@@ -480,6 +487,7 @@ impl Checker<'_> {
                 let index = reader.u32()?;
                 let ty = self.local_ty(index)?;
                 self.pop_expect(ty)?;
+                self.set_local_init(index);
                 self.push_val(ty)?;
                 self.ops.push(Op::LocalTee(index));
                 Ok(false)
@@ -723,6 +731,7 @@ impl Checker<'_> {
     ) -> Result<(), Error> {
         self.pop_types(&params)?;
         let height = self.stack.len();
+        let init_height = self.init_stack.len();
         let op_at = self.ops.len();
         let param_count = count_u32(params.len())?;
         let result_count = count_u32(results.len())?;
@@ -759,6 +768,7 @@ impl Checker<'_> {
             params: params.clone(),
             results,
             height,
+            init_height,
             unreachable: false,
             op_at,
             else_at: None,
@@ -795,6 +805,12 @@ impl Checker<'_> {
             }
             _ => return Err(Error::broken("if")),
         }
+        let init_height = self
+            .ctrls
+            .last()
+            .ok_or(Error::broken("control"))?
+            .init_height;
+        self.reset_locals(init_height);
         let ctrl = self.ctrls.last_mut().ok_or(Error::broken("control"))?;
         ctrl.else_at = Some(else_at);
         ctrl.unreachable = false;
@@ -812,12 +828,14 @@ impl Checker<'_> {
         }
         let results = ctrl.results.clone();
         let height = ctrl.height;
+        let init_height = ctrl.init_height;
         let kind = ctrl.kind;
         let op_at = ctrl.op_at;
         self.pop_types(&results)?;
         if self.stack.len() != height {
             return Err(Error::invalid("type mismatch"));
         }
+        self.reset_locals(init_height);
         self.ctrls.pop();
         let end = count_u32(self.ops.len())?;
         self.ops.push(Op::End);
@@ -1254,6 +1272,37 @@ impl Checker<'_> {
             Ok(())
         } else {
             Err(Error::invalid("memory index"))
+        }
+    }
+
+    fn require_local_init(&self, index: u32, ty: ValType) -> Result<(), Error> {
+        let nondefaultable = matches!(
+            ty,
+            ValType::Ref(RefType {
+                nullable: false,
+                ..
+            })
+        );
+        let param = usize::try_from(index)
+            .ok()
+            .is_some_and(|index| index < self.params.len());
+        if nondefaultable && !param && !self.initialized_locals.contains(&index) {
+            return Err(Error::invalid("uninitialized local"));
+        }
+        Ok(())
+    }
+
+    fn set_local_init(&mut self, index: u32) {
+        if self.initialized_locals.insert(index) {
+            self.init_stack.push(index);
+        }
+    }
+
+    fn reset_locals(&mut self, height: usize) {
+        while self.init_stack.len() > height {
+            if let Some(index) = self.init_stack.pop() {
+                self.initialized_locals.remove(&index);
+            }
         }
     }
 

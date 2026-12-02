@@ -3445,12 +3445,8 @@ fn funcref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
         })
     ));
     let nonnull = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x64, 0x70, 0x0b])?;
-    assert!(matches!(
-        Module::parse(&nonnull),
-        Err(Error::Unsupported {
-            detail: "non-integer value"
-        })
-    ));
+    assert!(Module::parse(&nonnull).is_ok());
+    assert_eq!(invoke(&nonnull, "run", &[])?, Vec::<Value>::new());
     Ok(())
 }
 
@@ -3734,12 +3730,8 @@ fn nonnull_funcref_global_keeps_a_function() -> Result<(), Error> {
         })
     ));
     let local = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x64, 0x70, 0x0b])?;
-    assert!(matches!(
-        Module::parse(&local),
-        Err(Error::Unsupported {
-            detail: "non-integer value"
-        })
-    ));
+    assert!(Module::parse(&local).is_ok());
+    assert_eq!(invoke(&local, "run", &[])?, Vec::<Value>::new());
 
     let imported = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
@@ -6374,12 +6366,8 @@ fn try_table_catch_ref_returns_the_exception() -> Result<(), Error> {
         })
     ));
     let nonnull = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x64, 0x69, 0x0b])?;
-    assert!(matches!(
-        Module::parse(&nonnull),
-        Err(Error::Unsupported {
-            detail: "non-integer value"
-        })
-    ));
+    assert!(Module::parse(&nonnull).is_ok());
+    assert_eq!(invoke(&nonnull, "run", &[])?, Vec::<Value>::new());
     Ok(())
 }
 
@@ -6687,12 +6675,8 @@ fn exnref_local_starts_null_and_keeps_an_i32() -> Result<(), Error> {
         })
     ));
     let nonnull = single(&[1, 0x60, 0, 0], "run", &[0x01, 0x01, 0x64, 0x69, 0x0b])?;
-    assert!(matches!(
-        Module::parse(&nonnull),
-        Err(Error::Unsupported {
-            detail: "non-integer value"
-        })
-    ));
+    assert!(Module::parse(&nonnull).is_ok());
+    assert_eq!(invoke(&nonnull, "run", &[])?, Vec::<Value>::new());
     Ok(())
 }
 

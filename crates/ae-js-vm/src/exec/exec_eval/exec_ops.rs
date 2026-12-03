@@ -2345,9 +2345,15 @@ impl<'gc> Interp<'gc> {
                     )));
                 }
                 if !view.mutable {
-                    return Err(
-                        self.type_error(&format!("Assignment to constant variable '{name}'"))
-                    );
+                    // Immutable bindings reject the write in strict mode and
+                    // silently ignore it in sloppy mode (ECMA-262 §9.1.1.1.5
+                    // SetMutableBinding + §6.2.5.5 PutValue).
+                    if self.frame_strict() {
+                        return Err(
+                            self.type_error(&format!("Assignment to constant variable '{name}'"))
+                        );
+                    }
+                    return Ok(());
                 }
                 self.write_binding(env, index, value, true)
             }

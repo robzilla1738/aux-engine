@@ -344,8 +344,9 @@ impl Compiler {
         for stmt in stmts {
             lexical_names(stmt, strict, &mut names);
         }
-        for name in &names {
-            self.declare(name, DECL_LET)?;
+        for (name, immutable) in &names {
+            let kind = if *immutable { DECL_CONST } else { DECL_LET };
+            self.declare(name, kind)?;
         }
         // BlockDeclarationInstantiation initializes block-level functions when
         // the block is entered (ECMA-262 §14.2.3): every function in strict
@@ -2751,19 +2752,25 @@ fn reject_bare_lexical(stmt: &Stmt) -> Result<(), CompileError> {
     }
 }
 
-fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<String>) {
+fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<(String, bool)>) {
     match stmt {
         Stmt::Var {
-            kind: VarKind::Let | VarKind::Const,
+            kind: kind @ (VarKind::Let | VarKind::Const),
             decls,
         } => {
+            // `const` bindings are immutable for the binding's whole lifetime,
+            // including the dead zone — hoisting must preserve the kind or the
+            // immutability is lost (ECMA-262 §14.3.1, §9.1.1.1).
+            let immutable = matches!(kind, VarKind::Const);
             for decl in decls {
-                bound_names(&decl.binding, out);
+                let mut names = Vec::new();
+                bound_names(&decl.binding, &mut names);
+                out.extend(names.into_iter().map(|name| (name, immutable)));
             }
         }
         Stmt::Class(class) => {
             if let Some(name) = &class.name {
-                out.push(name.clone());
+                out.push((name.clone(), false));
             }
         }
         Stmt::Function {
@@ -2771,7 +2778,7 @@ fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<String>) {
             annex_b: true,
         } if strict || func.is_generator || func.is_async => {
             if let Some(name) = &func.name {
-                out.push(name.clone());
+                out.push((name.clone(), false));
             }
         }
         _ => {}
@@ -2883,22 +2890,23 @@ fn collect_vars_stmt(stmt: &Stmt, out: &mut Vec<String>, strict: bool, in_statem
 }
 
 fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), CompileError> {
-    let mut lexicals = extra.to_vec();
+    let mut lexicals: Vec<(String, bool)> =
+        extra.iter().map(|name| (name.clone(), false)).collect();
     for stmt in stmts {
         lexical_names(stmt, strict, &mut lexicals);
     }
-    let mut dup = Vec::new();
-    for name in &lexicals {
-        if dup.iter().any(|found| found == name) {
+    let mut dup: Vec<&str> = Vec::new();
+    for (name, _) in &lexicals {
+        if dup.iter().any(|found| *found == name) {
             return Err(err(format!(
                 "identifier '{name}' has already been declared"
             )));
         }
-        dup.push(name.clone());
+        dup.push(name.as_str());
     }
     let mut vars = Vec::new();
     collect_vars(stmts, &mut vars, strict);
-    for name in &lexicals {
+    for (name, _) in &lexicals {
         if vars.iter().any(|found| found == name) {
             return Err(err(format!(
                 "identifier '{name}' has already been declared"

@@ -265,6 +265,9 @@ impl<'gc> Interp<'gc> {
         let promise_ctor = scope
             .handle_from_named_root::<JsCell>("promise.ctor")
             .map_err(host_gc)?;
+        let date_proto = scope
+            .handle_from_named_root::<JsCell>("date.proto")
+            .map_err(host_gc)?;
         let aggregate_error_proto = scope
             .handle_from_named_root::<JsCell>("aggregate.error.proto")
             .map_err(host_gc)?;
@@ -323,6 +326,7 @@ impl<'gc> Interp<'gc> {
             data_view_proto,
             promise_proto,
             promise_ctor,
+            date_proto,
             aggregate_error_proto,
             typed_protos,
             buffer_registry,

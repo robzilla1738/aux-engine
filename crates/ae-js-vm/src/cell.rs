@@ -91,6 +91,9 @@ pub(crate) const KIND_WEB_STORAGE: u8 = 27;
 /// flattened frame is stored in indexed slots so every register, environment,
 /// pending completion, and result promise remains an ordinary traced edge.
 pub(crate) const KIND_ASYNC_CONTINUATION: u8 = 28;
+/// `Date` instance (ECMA-262 §21.4). `number` is the clipped time value in
+/// epoch milliseconds, or NaN for an invalid date.
+pub(crate) const KIND_DATE: u8 = 29;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

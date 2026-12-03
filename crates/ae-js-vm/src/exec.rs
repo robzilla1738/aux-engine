@@ -543,6 +543,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("data.view.proto", &boot.data_view_proto),
         ("promise.proto", &boot.promise_proto),
         ("promise.ctor", &boot.promise_ctor),
+        ("date.proto", &boot.date_proto),
         ("aggregate.error.proto", &boot.aggregate_error_proto),
         ("typed.array.proto", &boot.typed_array_proto),
         (native::WEAK_SYMBOL_KEYS, &boot.symbol_keys),
@@ -894,7 +895,7 @@ pub(crate) struct ReMatch {
     pub groups: Vec<Option<String>>,
 }
 
-enum Hint {
+pub(crate) enum Hint {
     Default,
     Number,
     String,
@@ -1047,6 +1048,7 @@ pub(crate) struct Interp<'gc> {
     data_view_proto: Gc<'gc, JsCell>,
     promise_proto: Gc<'gc, JsCell>,
     promise_ctor: Gc<'gc, JsCell>,
+    pub(crate) date_proto: Gc<'gc, JsCell>,
     aggregate_error_proto: Gc<'gc, JsCell>,
     typed_protos: [Gc<'gc, JsCell>; 11],
     buffer_registry: ae_gc::FinalizationRegistryId,

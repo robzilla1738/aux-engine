@@ -612,6 +612,36 @@ impl<'gc> Interp<'gc> {
         Ok(Some(next))
     }
 
+    /// Whether the value is an object of the given cell kind.
+    pub(crate) fn cell_kind_is(&mut self, val: Val<'gc>, kind: u8) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(false);
+        };
+        Ok(self.kind(cell)? == kind)
+    }
+
+    /// The `number` slot of an object cell — used by primitive-wrapper
+    /// exotic objects (Date, Number, Boolean) for their internal values.
+    pub(crate) fn cell_number(&mut self, val: Val<'gc>) -> Result<f64, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Err(self.type_error("not an object"));
+        };
+        Ok(self.scope.get(cell).map_err(fail_gc)?.number)
+    }
+
+    /// Write the `number` slot of an object cell.
+    pub(crate) fn set_cell_number(&mut self, val: Val<'gc>, n: f64) -> Result<(), Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Err(self.type_error("not an object"));
+        };
+        self.scope
+            .mutate_cell(cell, |c, _| {
+                c.number = n;
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
     pub(crate) fn has_index(&mut self, obj: Val<'gc>, index: u32) -> Result<bool, Fail<'gc>> {
         self.has(obj, &PKey::Index(index))
     }
@@ -1717,6 +1747,7 @@ impl<'gc> Interp<'gc> {
             KIND_ARRAY_BUFFER => "ArrayBuffer",
             KIND_DATA_VIEW => "DataView",
             KIND_WEB_STORAGE => "Storage",
+            crate::cell::KIND_DATE => "Date",
             _ => "Object",
         }
         .to_owned())

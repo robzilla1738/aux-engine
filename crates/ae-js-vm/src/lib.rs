@@ -78,6 +78,7 @@
 mod bigint;
 mod buffer;
 mod cell;
+mod date;
 mod exec;
 mod native;
 mod value;

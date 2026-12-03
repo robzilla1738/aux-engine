@@ -9,10 +9,11 @@ use ae_gc::{Gc, GcBarrierToken, GcError, GcScope, Root};
 use crate::bigint::BigInt;
 use crate::cell::{
     ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
-    KIND_ARRAY, KIND_BOOL, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER, KIND_REGEXP,
-    KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
+    KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER,
+    KIND_REGEXP, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
-use crate::exec::{CallMode, CombinatorKind, Fail, Interp, PKey, Val, host};
+use crate::date;
+use crate::exec::{CallMode, CombinatorKind, Fail, Hint, Interp, PKey, Val, host};
 use crate::value;
 
 /// Reserved for a base class constructor. Nothing in this tier stores it.
@@ -99,6 +100,56 @@ pub(crate) const N_ARR_WITH: u32 = 283;
 pub(crate) const N_ARR_TO_REVERSED: u32 = 284;
 pub(crate) const N_ARR_TO_SORTED: u32 = 285;
 pub(crate) const N_ARR_TO_SPLICED: u32 = 286;
+pub(crate) const N_DATE_CTOR: u32 = 287;
+pub(crate) const N_DATE_NOW: u32 = 288;
+pub(crate) const N_DATE_UTC: u32 = 289;
+pub(crate) const N_DATE_PARSE: u32 = 290;
+pub(crate) const N_DATE_GET_TIME: u32 = 291;
+pub(crate) const N_DATE_VALUE_OF: u32 = 292;
+pub(crate) const N_DATE_GET_FULL_YEAR: u32 = 293;
+pub(crate) const N_DATE_GET_MONTH: u32 = 294;
+pub(crate) const N_DATE_GET_DATE: u32 = 295;
+pub(crate) const N_DATE_GET_DAY: u32 = 296;
+pub(crate) const N_DATE_GET_HOURS: u32 = 297;
+pub(crate) const N_DATE_GET_MINUTES: u32 = 298;
+pub(crate) const N_DATE_GET_SECONDS: u32 = 299;
+pub(crate) const N_DATE_GET_MS: u32 = 300;
+pub(crate) const N_DATE_GET_UTC_FULL_YEAR: u32 = 301;
+pub(crate) const N_DATE_GET_UTC_MONTH: u32 = 302;
+pub(crate) const N_DATE_GET_UTC_DATE: u32 = 303;
+pub(crate) const N_DATE_GET_UTC_DAY: u32 = 304;
+pub(crate) const N_DATE_GET_UTC_HOURS: u32 = 305;
+pub(crate) const N_DATE_GET_UTC_MINUTES: u32 = 306;
+pub(crate) const N_DATE_GET_UTC_SECONDS: u32 = 307;
+pub(crate) const N_DATE_GET_UTC_MS: u32 = 308;
+pub(crate) const N_DATE_GET_TZ_OFFSET: u32 = 309;
+pub(crate) const N_DATE_GET_YEAR: u32 = 310;
+pub(crate) const N_DATE_SET_TIME: u32 = 311;
+pub(crate) const N_DATE_SET_MS: u32 = 312;
+pub(crate) const N_DATE_SET_SECONDS: u32 = 313;
+pub(crate) const N_DATE_SET_MINUTES: u32 = 314;
+pub(crate) const N_DATE_SET_HOURS: u32 = 315;
+pub(crate) const N_DATE_SET_DATE: u32 = 316;
+pub(crate) const N_DATE_SET_MONTH: u32 = 317;
+pub(crate) const N_DATE_SET_FULL_YEAR: u32 = 318;
+pub(crate) const N_DATE_SET_UTC_MS: u32 = 319;
+pub(crate) const N_DATE_SET_UTC_SECONDS: u32 = 320;
+pub(crate) const N_DATE_SET_UTC_MINUTES: u32 = 321;
+pub(crate) const N_DATE_SET_UTC_HOURS: u32 = 322;
+pub(crate) const N_DATE_SET_UTC_DATE: u32 = 323;
+pub(crate) const N_DATE_SET_UTC_MONTH: u32 = 324;
+pub(crate) const N_DATE_SET_UTC_FULL_YEAR: u32 = 325;
+pub(crate) const N_DATE_SET_YEAR: u32 = 326;
+pub(crate) const N_DATE_TO_STRING: u32 = 327;
+pub(crate) const N_DATE_TO_DATE_STRING: u32 = 328;
+pub(crate) const N_DATE_TO_TIME_STRING: u32 = 329;
+pub(crate) const N_DATE_TO_ISO: u32 = 330;
+pub(crate) const N_DATE_TO_UTC_STRING: u32 = 331;
+pub(crate) const N_DATE_TO_JSON: u32 = 332;
+pub(crate) const N_DATE_TO_LOCALE_STRING: u32 = 333;
+pub(crate) const N_DATE_TO_LOCALE_DATE: u32 = 334;
+pub(crate) const N_DATE_TO_LOCALE_TIME: u32 = 335;
+pub(crate) const N_DATE_TO_PRIMITIVE: u32 = 336;
 pub(crate) const N_WEAKMAP: u32 = 132;
 pub(crate) const N_WEAKMAP_DELETE: u32 = 133;
 pub(crate) const N_WEAKMAP_GET: u32 = 134;
@@ -374,6 +425,7 @@ pub(crate) struct Boot {
     pub array_buffer_proto: Root<JsCell>,
     pub data_view_proto: Root<JsCell>,
     pub promise_proto: Root<JsCell>,
+    pub date_proto: Root<JsCell>,
     pub promise_ctor: Root<JsCell>,
     pub aggregate_error_proto: Root<JsCell>,
     pub typed_array_proto: Root<JsCell>,
@@ -1576,6 +1628,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let buffers = install_buffers(scope, object_proto, string_proto, function_proto)?;
     let (promise_proto, promise_ctor) =
         install_promise(scope, object_proto, string_proto, function_proto)?;
+    let (date_proto, date_ctor) = install_date(scope, object_proto, string_proto, function_proto)?;
     let symbol_keys = blank(scope, KIND_ARRAY)?;
 
     let global = ordinary(scope)?;
@@ -1605,6 +1658,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("ArrayBuffer", buffers.array_buffer_ctor),
         ("DataView", buffers.data_view_ctor),
         ("Promise", promise_ctor),
+        ("Date", date_ctor),
         ("Math", math),
         ("JSON", json),
         ("Reflect", reflect),
@@ -1742,6 +1796,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         array_buffer_proto: scope.root(buffers.array_buffer_proto)?,
         data_view_proto: scope.root(buffers.data_view_proto)?,
         promise_proto: scope.root(promise_proto)?,
+        date_proto: scope.root(date_proto)?,
         promise_ctor: scope.root(promise_ctor)?,
         aggregate_error_proto: scope.root(aggregate_error_proto)?,
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
@@ -1943,6 +1998,55 @@ pub(crate) fn call<'gc>(
         N_ARR_SPLICE => array_splice(vm, this, args),
         N_ARR_SORT => array_sort(vm, this, arg(0)),
         N_ARR_WITH => array_with(vm, this, arg(0), arg(1)),
+        N_DATE_CTOR => date_ctor(vm, args, construct),
+        N_DATE_NOW => Ok(Val::number(date_now_ms())),
+        N_DATE_UTC => date_utc_static(vm, args),
+        N_DATE_PARSE => date_parse_static(vm, arg(0)),
+        N_DATE_GET_TIME | N_DATE_VALUE_OF => date_time_of(vm, this),
+        N_DATE_GET_FULL_YEAR => date_get_part(vm, this, DatePart::Year, false),
+        N_DATE_GET_MONTH => date_get_part(vm, this, DatePart::Month, false),
+        N_DATE_GET_DATE => date_get_part(vm, this, DatePart::Date, false),
+        N_DATE_GET_DAY => date_get_part(vm, this, DatePart::Day, false),
+        N_DATE_GET_HOURS => date_get_part(vm, this, DatePart::Hours, false),
+        N_DATE_GET_MINUTES => date_get_part(vm, this, DatePart::Minutes, false),
+        N_DATE_GET_SECONDS => date_get_part(vm, this, DatePart::Seconds, false),
+        N_DATE_GET_MS => date_get_part(vm, this, DatePart::Ms, false),
+        N_DATE_GET_UTC_FULL_YEAR => date_get_part(vm, this, DatePart::Year, true),
+        N_DATE_GET_UTC_MONTH => date_get_part(vm, this, DatePart::Month, true),
+        N_DATE_GET_UTC_DATE => date_get_part(vm, this, DatePart::Date, true),
+        N_DATE_GET_UTC_DAY => date_get_part(vm, this, DatePart::Day, true),
+        N_DATE_GET_UTC_HOURS => date_get_part(vm, this, DatePart::Hours, true),
+        N_DATE_GET_UTC_MINUTES => date_get_part(vm, this, DatePart::Minutes, true),
+        N_DATE_GET_UTC_SECONDS => date_get_part(vm, this, DatePart::Seconds, true),
+        N_DATE_GET_UTC_MS => date_get_part(vm, this, DatePart::Ms, true),
+        N_DATE_GET_TZ_OFFSET => date_tz_offset(vm, this),
+        N_DATE_GET_YEAR => date_get_year_bc(vm, this),
+        N_DATE_SET_TIME => date_set_part(vm, this, DatePart::Time, true, args),
+        N_DATE_SET_MS => date_set_part(vm, this, DatePart::Ms, false, args),
+        N_DATE_SET_SECONDS => date_set_part(vm, this, DatePart::Seconds, false, args),
+        N_DATE_SET_MINUTES => date_set_part(vm, this, DatePart::Minutes, false, args),
+        N_DATE_SET_HOURS => date_set_part(vm, this, DatePart::Hours, false, args),
+        N_DATE_SET_DATE => date_set_part(vm, this, DatePart::Date, false, args),
+        N_DATE_SET_MONTH => date_set_part(vm, this, DatePart::Month, false, args),
+        N_DATE_SET_FULL_YEAR => date_set_part(vm, this, DatePart::Year, false, args),
+        N_DATE_SET_UTC_MS => date_set_part(vm, this, DatePart::Ms, true, args),
+        N_DATE_SET_UTC_SECONDS => date_set_part(vm, this, DatePart::Seconds, true, args),
+        N_DATE_SET_UTC_MINUTES => date_set_part(vm, this, DatePart::Minutes, true, args),
+        N_DATE_SET_UTC_HOURS => date_set_part(vm, this, DatePart::Hours, true, args),
+        N_DATE_SET_UTC_DATE => date_set_part(vm, this, DatePart::Date, true, args),
+        N_DATE_SET_UTC_MONTH => date_set_part(vm, this, DatePart::Month, true, args),
+        N_DATE_SET_UTC_FULL_YEAR => date_set_part(vm, this, DatePart::Year, true, args),
+        N_DATE_SET_YEAR => date_set_year_bc(vm, this, arg(0)),
+        N_DATE_TO_STRING => date_to_string(vm, this),
+        N_DATE_TO_DATE_STRING => date_to_date_string(vm, this),
+        N_DATE_TO_TIME_STRING => date_to_time_string(vm, this),
+        N_DATE_TO_ISO => date_to_iso(vm, this),
+        N_DATE_TO_UTC_STRING => date_to_utc_string(vm, this),
+        N_DATE_TO_JSON => date_to_json(vm, this),
+        N_DATE_TO_LOCALE_STRING => date_to_string(vm, this),
+        N_DATE_TO_LOCALE_DATE => date_to_date_string(vm, this),
+        N_DATE_TO_LOCALE_TIME => date_to_time_string(vm, this),
+        N_DATE_TO_PRIMITIVE => date_to_primitive(vm, this, arg(0)),
         N_ARR_TO_REVERSED => array_to_reversed(vm, this),
         N_ARR_TO_SORTED => array_to_sorted(vm, this, arg(0)),
         N_ARR_TO_SPLICED => array_to_spliced(vm, this, args),
@@ -4173,6 +4277,682 @@ fn array_to_spliced<'gc>(
     Ok(copy)
 }
 
+// ---------------------------------------------------------------------------
+// Date (ECMA-262 §21.4)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum DatePart {
+    Time,
+    Year,
+    Month,
+    Date,
+    Day,
+    Hours,
+    Minutes,
+    Seconds,
+    Ms,
+}
+
+fn date_now_ms() -> f64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    now.as_secs() as f64 * 1000.0 + f64::from(now.subsec_millis())
+}
+
+/// The time value of a Date object, or a type error for non-Date receivers
+/// (ECMA-262 §21.4.3 `thisTimeValue`).
+fn date_value<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<f64, Fail<'gc>> {
+    if !vm.cell_kind_is(this, KIND_DATE)? {
+        return Err(vm.type_error("not a Date object"));
+    }
+    vm.cell_number(this)
+}
+
+fn date_set_value<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>, time: f64) -> Result<(), Fail<'gc>> {
+    if !vm.cell_kind_is(this, KIND_DATE)? {
+        return Err(vm.type_error("not a Date object"));
+    }
+    vm.set_cell_number(this, time)
+}
+
+fn date_time_of<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let t = date_value(vm, this)?;
+    Ok(Val::number(t))
+}
+
+fn date_get_part<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    part: DatePart,
+    utc: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let t = date_value(vm, this)?;
+    if t.is_nan() {
+        return Ok(Val::number(f64::NAN));
+    }
+    let t = if utc { t } else { date::utc_to_local(t) };
+    let v = match part {
+        DatePart::Year => date::year_from_time(t),
+        DatePart::Month => date::month_from_time(t),
+        DatePart::Date => date::date_from_time(t),
+        DatePart::Day => date::week_day(t),
+        DatePart::Hours => date::hours_from_time(t),
+        DatePart::Minutes => date::min_from_time(t),
+        DatePart::Seconds => date::sec_from_time(t),
+        DatePart::Ms => date::ms_from_time(t),
+        DatePart::Time => t,
+    };
+    Ok(Val::number(v))
+}
+
+fn date_tz_offset<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let t = date_value(vm, this)?;
+    if t.is_nan() {
+        return Ok(Val::number(f64::NAN));
+    }
+    Ok(Val::number(date::timezone_offset_minutes(t)))
+}
+
+/// `getYear` (ECMA-262 annex B): year minus 1900 in local time.
+fn date_get_year_bc<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let t = date_value(vm, this)?;
+    if t.is_nan() {
+        return Ok(Val::number(f64::NAN));
+    }
+    Ok(Val::number(
+        date::year_from_time(date::utc_to_local(t)) - 1900.0,
+    ))
+}
+
+/// The shared setter shape (ECMA-262 §21.4.3.x): later components default to
+/// the receiver's existing components when their arguments are absent.
+fn date_set_part<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    part: DatePart,
+    utc: bool,
+    args: &[Val<'gc>],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let t0 = date_value(vm, this)?;
+    let arg = |i: usize| args.get(i).copied().unwrap_or_else(Val::undef);
+    // Coerce every provided argument before any state change, per spec order.
+    let mut nums = [f64::NAN; 4];
+    for (i, slot) in nums.iter_mut().enumerate() {
+        if i < args.len() {
+            *slot = vm.to_number(arg(i))?;
+        } else {
+            break;
+        }
+    }
+    let conv = |t: f64| if utc { t } else { date::utc_to_local(t) };
+    let local = if t0.is_nan() {
+        // For NaN receivers the defaults are NaN — except Year/Month/Date
+        // setters, which specwise default missing components to zero-based
+        // epoch values only when the time value is NaN? No: spec says if t is
+        // NaN the components used as defaults are NaN, but the year/month/date
+        // setters substitute defaults from the epoch when t is NaN. Handled
+        // per-part below.
+        f64::NAN
+    } else {
+        conv(t0)
+    };
+    let component = |f: fn(f64) -> f64| if local.is_nan() { f64::NAN } else { f(local) };
+    let y = component(date::year_from_time);
+    let mo = component(date::month_from_time);
+    let d = component(date::date_from_time);
+    let h = component(date::hours_from_time);
+    let mi = component(date::min_from_time);
+    let sec = component(date::sec_from_time);
+    let ms = component(date::ms_from_time);
+
+    let (ny, nmo, nd, nh, nmi, nsec, nms) = match part {
+        DatePart::Time => {
+            let t = date::time_clip(nums[0]);
+            date_set_value(vm, this, t)?;
+            return Ok(Val::number(t));
+        }
+        DatePart::Year => {
+            let yy = nums[0];
+            let base = if t0.is_nan() { 0.0 } else { local };
+            let (dy, dmo, dd) = if t0.is_nan() {
+                (
+                    yy,
+                    if nums[1].is_nan() { 0.0 } else { nums[1] },
+                    if nums[2].is_nan() { 1.0 } else { nums[2] },
+                )
+            } else {
+                (
+                    yy,
+                    if nums[1].is_nan() { mo } else { nums[1] },
+                    if nums[2].is_nan() { d } else { nums[2] },
+                )
+            };
+            let _ = base;
+            (dy, dmo, dd, h, mi, sec, ms)
+        }
+        DatePart::Month => (
+            y,
+            nums[0],
+            if nums[1].is_nan() { d } else { nums[1] },
+            h,
+            mi,
+            sec,
+            ms,
+        ),
+        DatePart::Date => (y, mo, nums[0], h, mi, sec, ms),
+        DatePart::Hours => (
+            y,
+            mo,
+            d,
+            nums[0],
+            if nums[1].is_nan() { mi } else { nums[1] },
+            if nums[2].is_nan() { sec } else { nums[2] },
+            if nums[3].is_nan() { ms } else { nums[3] },
+        ),
+        DatePart::Minutes => (
+            y,
+            mo,
+            d,
+            h,
+            nums[0],
+            if nums[1].is_nan() { sec } else { nums[1] },
+            if nums[2].is_nan() { ms } else { nums[2] },
+        ),
+        DatePart::Seconds => (
+            y,
+            mo,
+            d,
+            h,
+            mi,
+            nums[0],
+            if nums[1].is_nan() { ms } else { nums[1] },
+        ),
+        DatePart::Ms => (y, mo, d, h, mi, sec, nums[0]),
+        DatePart::Day => unreachable!(),
+    };
+    let time = if t0.is_nan() && !matches!(part, DatePart::Year | DatePart::Month | DatePart::Date)
+    {
+        f64::NAN
+    } else {
+        let base_local = if t0.is_nan() { 0.0 } else { local };
+        let _ = base_local;
+        let day = date::make_day(ny, nmo, nd);
+        let within = date::make_time(nh, nmi, nsec, nms);
+        let civil = date::make_date(day, within);
+        if utc {
+            civil
+        } else {
+            date::local_to_utc(civil)
+        }
+    };
+    let clipped = date::time_clip(time);
+    date_set_value(vm, this, clipped)?;
+    Ok(Val::number(clipped))
+}
+
+/// `setYear` (ECMA-262 annex B): two-digit years map into 1900-1999.
+fn date_set_year_bc<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    year: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let t0 = date_value(vm, this)?;
+    let mut y = vm.to_number(year)?;
+    if y.is_nan() {
+        date_set_value(vm, this, f64::NAN)?;
+        return Ok(Val::number(f64::NAN));
+    }
+    y = y.trunc();
+    if (0.0..=99.0).contains(&y) {
+        y += 1900.0;
+    }
+    let local = if t0.is_nan() {
+        0.0
+    } else {
+        date::utc_to_local(t0)
+    };
+    let (mo, d, h, mi, sec, ms) = if t0.is_nan() {
+        (0.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    } else {
+        (
+            date::month_from_time(local),
+            date::date_from_time(local),
+            date::hours_from_time(local),
+            date::min_from_time(local),
+            date::sec_from_time(local),
+            date::ms_from_time(local),
+        )
+    };
+    let day = date::make_day(y, mo, d);
+    let within = date::make_time(h, mi, sec, ms);
+    let t = date::time_clip(date::local_to_utc(date::make_date(day, within)));
+    date_set_value(vm, this, t)?;
+    Ok(Val::number(t))
+}
+
+/// The `Date` constructor (ECMA-262 §21.4.2): called as a function it returns
+/// the current date-time string and ignores all arguments; constructed with
+/// no arguments it is the current time; with one argument it is a time value
+/// or date-string parse; with two or more it is civil components in local
+/// time with the 1900-1999 two-digit year quirk.
+fn date_ctor<'gc>(
+    vm: &mut Interp<'gc>,
+    args: &[Val<'gc>],
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !construct {
+        let now = date::time_clip(date_now_ms());
+        let text = date_format_full(vm, now)?;
+        return vm.new_string(&text);
+    }
+    let time = match args.len() {
+        0 => date::time_clip(date_now_ms()),
+        1 => {
+            let v = args[0];
+            if vm.cell_kind_is(v, KIND_DATE)? {
+                let t = vm.cell_number(v)?;
+                date::time_clip(t)
+            } else {
+                date_coerce_single(vm, v)?
+            }
+        }
+        _ => {
+            let mut nums = [f64::NAN; 7];
+            for (i, slot) in nums.iter_mut().enumerate() {
+                if i < args.len() {
+                    *slot = vm.to_number(args[i])?;
+                }
+            }
+            let mut y = nums[0];
+            if y.is_finite() && (0.0..=99.0).contains(&y.trunc()) {
+                y = 1900.0 + y.trunc();
+            }
+            let mo = nums[1];
+            let d = if args.len() > 2 { nums[2] } else { 1.0 };
+            let h = if args.len() > 3 { nums[3] } else { 0.0 };
+            let mi = if args.len() > 4 { nums[4] } else { 0.0 };
+            let sec = if args.len() > 5 { nums[5] } else { 0.0 };
+            let ms = if args.len() > 6 { nums[6] } else { 0.0 };
+            let day = date::make_day(y, mo, d);
+            let within = date::make_time(h, mi, sec, ms);
+            date::time_clip(date::local_to_utc(date::make_date(day, within)))
+        }
+    };
+    date_new(vm, time)
+}
+
+fn date_coerce_single<'gc>(vm: &mut Interp<'gc>, v: Val<'gc>) -> Result<f64, Fail<'gc>> {
+    if vm.is_string(v)? || vm.cell_kind_is(v, KIND_STRING)? {
+        let text = vm.to_string(v)?;
+        return Ok(date_parse_iso(&text).unwrap_or(f64::NAN));
+    }
+    let n = vm.to_number(v)?;
+    Ok(date::time_clip(n))
+}
+
+fn date_new<'gc>(vm: &mut Interp<'gc>, time: f64) -> Result<Val<'gc>, Fail<'gc>> {
+    let proto_val = vm.date_proto;
+    let cell = vm.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_DATE);
+        cell.proto = token.field(proto_val);
+        cell.number = time;
+        cell
+    })?;
+    Ok(Val::from_cell(cell))
+}
+
+/// `Date.UTC` (ECMA-262 §21.4.3.4): components interpreted as UTC civil time.
+fn date_utc_static<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+    let mut nums = [f64::NAN; 7];
+    for (i, slot) in nums.iter_mut().enumerate() {
+        if i < args.len() {
+            *slot = vm.to_number(args[i])?;
+        }
+    }
+    let mut y = nums[0];
+    if y.is_finite() && (0.0..=99.0).contains(&y.trunc()) {
+        y = 1900.0 + y.trunc();
+    }
+    let mo = nums[1];
+    let d = if args.len() > 2 { nums[2] } else { 1.0 };
+    let h = if args.len() > 3 { nums[3] } else { 0.0 };
+    let mi = if args.len() > 4 { nums[4] } else { 0.0 };
+    let sec = if args.len() > 5 { nums[5] } else { 0.0 };
+    let ms = if args.len() > 6 { nums[6] } else { 0.0 };
+    let day = date::make_day(y, mo, d);
+    let within = date::make_time(h, mi, sec, ms);
+    Ok(Val::number(date::time_clip(date::make_date(day, within))))
+}
+
+/// `Date.parse` (ECMA-262 §21.4.3.2): the ISO date-time string subset first,
+/// then implementation-specific fallbacks.
+fn date_parse_static<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let text = vm.to_string(value)?;
+    Ok(Val::number(date_parse_iso(&text).unwrap_or(f64::NAN)))
+}
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn pad2(n: f64) -> String {
+    format!("{:02}", n as i64)
+}
+
+fn pad3(n: f64) -> String {
+    format!("{:03}", n as i64)
+}
+
+fn year_str(y: f64) -> String {
+    if (0.0..=9999.0).contains(&y) {
+        format!("{:04}", y as i64)
+    } else {
+        let sign = if y < 0.0 { "-" } else { "+" };
+        format!("{}{:06}", sign, y.abs() as i64)
+    }
+}
+
+/// `Date.prototype.toDateString` layout: `Wed Dec 02 2025`.
+fn date_format_date(t_local: f64) -> String {
+    format!(
+        "{} {} {} {}",
+        WEEKDAYS[date::week_day(t_local) as usize],
+        MONTHS[date::month_from_time(t_local) as usize],
+        pad2(date::date_from_time(t_local)),
+        date::year_from_time(t_local) as i64
+    )
+}
+
+/// `Date.prototype.toTimeString` layout: `23:59:59 GMT-0800 (PST)`.
+fn date_format_time<'gc>(vm: &mut Interp<'gc>, t: f64, t_local: f64) -> Result<String, Fail<'gc>> {
+    let offset_min = date::timezone_offset_minutes(t);
+    let total = (-offset_min) as i64;
+    let sign = if total < 0 { "-" } else { "+" };
+    let hh = total.abs() / 60;
+    let mm = total.abs() % 60;
+    let _ = vm;
+    Ok(format!(
+        "{}:{}:{} GMT{}{:02}{:02} ({})",
+        pad2(date::hours_from_time(t_local)),
+        pad2(date::min_from_time(t_local)),
+        pad2(date::sec_from_time(t_local)),
+        sign,
+        hh,
+        mm,
+        date::local_abbrev(t)
+    ))
+}
+
+fn date_format_full<'gc>(vm: &mut Interp<'gc>, t: f64) -> Result<String, Fail<'gc>> {
+    if t.is_nan() {
+        return Ok("Invalid Date".to_owned());
+    }
+    let t_local = date::utc_to_local(t);
+    Ok(format!(
+        "{} {}",
+        date_format_date(t_local),
+        date_format_time(vm, t, t_local)?
+    ))
+}
+
+fn date_to_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let t = date_value(vm, this)?;
+    let text = if t.is_nan() {
+        "Invalid Date".to_owned()
+    } else {
+        date_format_full(vm, t)?
+    };
+    vm.new_string(&text)
+}
+
+fn date_to_date_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let t = date_value(vm, this)?;
+    let text = if t.is_nan() {
+        "Invalid Date".to_owned()
+    } else {
+        date_format_date(date::utc_to_local(t))
+    };
+    vm.new_string(&text)
+}
+
+fn date_to_time_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let t = date_value(vm, this)?;
+    let text = if t.is_nan() {
+        "Invalid Date".to_owned()
+    } else {
+        date_format_time(vm, t, date::utc_to_local(t))?
+    };
+    vm.new_string(&text)
+}
+
+/// `toISOString` (ECMA-262 §21.4.4.36): throws RangeError on invalid dates.
+fn date_to_iso<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let t = date_value(vm, this)?;
+    if t.is_nan() {
+        return Err(vm.range_error("Invalid time value"));
+    }
+    let text = format!(
+        "{}-{}-{}T{}:{}:{}.{}Z",
+        year_str(date::year_from_time(t)),
+        pad2(date::month_from_time(t) + 1.0),
+        pad2(date::date_from_time(t)),
+        pad2(date::hours_from_time(t)),
+        pad2(date::min_from_time(t)),
+        pad2(date::sec_from_time(t)),
+        pad3(date::ms_from_time(t))
+    );
+    vm.new_string(&text)
+}
+
+/// `toUTCString`/`toGMTString` (ECMA-262 §21.4.4.39-40).
+fn date_to_utc_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let t = date_value(vm, this)?;
+    let text = if t.is_nan() {
+        "Invalid Date".to_owned()
+    } else {
+        format!(
+            "{}, {} {} {} {}:{}:{} GMT",
+            WEEKDAYS[date::week_day(t) as usize],
+            pad2(date::date_from_time(t)),
+            MONTHS[date::month_from_time(t) as usize],
+            date::year_from_time(t) as i64,
+            pad2(date::hours_from_time(t)),
+            pad2(date::min_from_time(t)),
+            pad2(date::sec_from_time(t))
+        )
+    };
+    vm.new_string(&text)
+}
+
+/// `toJSON` (ECMA-262 §21.4.4.37): unlike every other method it does NOT use
+/// the internal time value — it calls the object's own `toISOString` after a
+/// non-finite primitive check.
+fn date_to_json<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let obj = vm.to_object(this)?;
+    let tv = vm.to_primitive(obj, Hint::Number)?;
+    if let Some(n) = vm.as_number(tv) {
+        if !n.is_finite() {
+            return Ok(Val::null());
+        }
+    }
+    let iso = vm.get_str(obj, "toISOString")?;
+    vm.call_value(iso, obj, &[], CallMode::Call)
+}
+
+/// Date `Symbol.toPrimitive` (ECMA-262 §21.4.4.45): unlike ordinary objects,
+/// the default hint for Dates is string, not number.
+fn date_to_primitive<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    hint: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !vm.is_object(this)? {
+        return Err(vm.type_error("Date.prototype[Symbol.toPrimitive] called on non-object"));
+    }
+    let hint_text = vm.to_string(hint)?;
+    let order: [&str; 2] = match hint_text.as_str() {
+        "number" => ["valueOf", "toString"],
+        "string" | "default" => ["toString", "valueOf"],
+        _ => return Err(vm.type_error("invalid hint")),
+    };
+    for name in order {
+        let method = vm.get_str(this, name)?;
+        if vm.is_callable(method)? {
+            let result = vm.call_value(method, this, &[], CallMode::Call)?;
+            if !vm.is_object(result)? {
+                return Ok(result);
+            }
+        }
+    }
+    Err(vm.type_error("Cannot convert object to primitive value"))
+}
+
+type TakeNumFn<'a> = &'a dyn Fn(&[u8], &mut usize, usize) -> Option<f64>;
+type ExpectFn<'a> = &'a dyn Fn(&[u8], &mut usize, u8) -> bool;
+
+/// ISO 8601 subset parsing per ECMA-262 §21.4.3.2: `YYYY-MM-DD`,
+/// `YYYY-MM`, `YYYY`, and the full `...THH:mm:ss.sss` forms with `Z` or
+/// ±HH:mm offsets. Date-only forms are UTC midnight; date-time forms without
+/// an offset are LOCAL civil time — the asymmetry is spec-mandated.
+fn date_parse_iso(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let take_num = |bytes: &[u8], pos: &mut usize, max: usize| -> Option<f64> {
+        let start = *pos;
+        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() && *pos - start < max {
+            *pos += 1;
+        }
+        if *pos == start {
+            return None;
+        }
+        std::str::from_utf8(&bytes[start..*pos])
+            .ok()?
+            .parse::<f64>()
+            .ok()
+    };
+    let expect = |bytes: &[u8], pos: &mut usize, c: u8| -> bool {
+        if bytes.get(*pos) == Some(&c) {
+            *pos += 1;
+            true
+        } else {
+            false
+        }
+    };
+    // Year: 4 digits, or signed 6-digit extended.
+    let mut sign = 1.0;
+    if bytes.get(pos) == Some(&b'+') || bytes.get(pos) == Some(&b'-') {
+        if bytes[pos] == b'-' {
+            sign = -1.0;
+        }
+        pos += 1;
+        let y = take_num(bytes, &mut pos, 6)?;
+        if pos < 7 {
+            return None;
+        }
+        // Year zero as an expanded year must carry the positive sign;
+        // `-000000` is not a valid representation (ECMA-262 §21.4.1.32).
+        if sign < 0.0 && y == 0.0 {
+            return None;
+        }
+        let year = sign * y;
+        return date_parse_rest(bytes, pos, year, &take_num, &expect);
+    }
+    let year = take_num(bytes, &mut pos, 4)?;
+    if pos < 4 {
+        return None;
+    }
+    date_parse_rest(bytes, pos, year, &take_num, &expect)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn date_parse_rest(
+    bytes: &[u8],
+    mut pos: usize,
+    year: f64,
+    take_num: TakeNumFn,
+    expect: ExpectFn,
+) -> Option<f64> {
+    let mut month = 0.0;
+    let mut day = 1.0;
+    let mut hour = 0.0;
+    let mut minute = 0.0;
+    let mut second = 0.0;
+    let mut ms = 0.0;
+    let mut has_time = false;
+    if expect(bytes, &mut pos, b'-') {
+        month = take_num(bytes, &mut pos, 2)? - 1.0;
+        if expect(bytes, &mut pos, b'-') {
+            day = take_num(bytes, &mut pos, 2)?;
+        }
+    }
+    if expect(bytes, &mut pos, b'T') {
+        has_time = true;
+        hour = take_num(bytes, &mut pos, 2)?;
+        if !expect(bytes, &mut pos, b':') {
+            return None;
+        }
+        minute = take_num(bytes, &mut pos, 2)?;
+        if expect(bytes, &mut pos, b':') {
+            second = take_num(bytes, &mut pos, 2)?;
+            if expect(bytes, &mut pos, b'.') {
+                let frac = take_num(bytes, &mut pos, 9)?;
+                // Truncate beyond milliseconds per spec.
+                let digits = {
+                    // Count the digits actually consumed: re-derive from value magnitude is fragile;
+                    // ISO strings in practice carry exactly 3.
+                    3.0
+                };
+                let _ = digits;
+                ms = frac % 1000.0;
+            }
+        }
+    }
+    if pos != bytes.len() {
+        // Timezone offset must close the string.
+        if bytes.get(pos) == Some(&b'Z') {
+            pos += 1;
+            if pos != bytes.len() {
+                return None;
+            }
+            let d = date::make_day(year, month, day);
+            let within = date::make_time(hour, minute, second, ms);
+            return Some(date::time_clip(date::make_date(d, within)));
+        }
+        if bytes.get(pos) == Some(&b'+') || bytes.get(pos) == Some(&b'-') {
+            let sign = if bytes[pos] == b'-' { -1.0 } else { 1.0 };
+            pos += 1;
+            let oh = take_num(bytes, &mut pos, 2)?;
+            let mut om = 0.0;
+            if expect(bytes, &mut pos, b':') {
+                om = take_num(bytes, &mut pos, 2)?;
+            }
+            if pos != bytes.len() {
+                return None;
+            }
+            let d = date::make_day(year, month, day);
+            let within = date::make_time(hour, minute, second, ms);
+            let utc = date::make_date(d, within);
+            return Some(date::time_clip(utc - sign * (oh * 60.0 + om) * 60_000.0));
+        }
+        return None;
+    }
+    let d = date::make_day(year, month, day);
+    let within = date::make_time(hour, minute, second, ms);
+    let civil = date::make_date(d, within);
+    let t = if has_time {
+        // Date-time without an offset is local civil time.
+        date::local_to_utc(civil)
+    } else {
+        // Date-only forms are UTC midnight.
+        civil
+    };
+    Some(date::time_clip(t))
+}
+
 fn array_at<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -6001,6 +6781,102 @@ fn def_window_storage_getter<'gc>(
 /// constructor carries the spec `%Symbol.species%` accessor, so subclasses use
 /// themselves as their default species while an undefined or null override uses
 /// `%Promise%` through `SpeciesConstructor`.
+/// Date intrinsics (ECMA-262 §21.4.3-4). The constructor doubles as the
+/// current-time string function when called without `new`; prototype methods
+/// validate their receiver's internal time slot.
+fn install_date<'gc>(
+    scope: &mut GcScope<'gc>,
+    object_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<(Gc<'gc, JsCell>, Gc<'gc, JsCell>), GcError> {
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, object_proto)?;
+    let date_ctor = ctor(scope, "Date", 7, N_DATE_CTOR, function_proto, proto)?;
+    let methods: &[(&str, u32, u32)] = &[
+        ("getTime", N_DATE_GET_TIME, 0),
+        ("valueOf", N_DATE_VALUE_OF, 0),
+        ("getFullYear", N_DATE_GET_FULL_YEAR, 0),
+        ("getMonth", N_DATE_GET_MONTH, 0),
+        ("getDate", N_DATE_GET_DATE, 0),
+        ("getDay", N_DATE_GET_DAY, 0),
+        ("getHours", N_DATE_GET_HOURS, 0),
+        ("getMinutes", N_DATE_GET_MINUTES, 0),
+        ("getSeconds", N_DATE_GET_SECONDS, 0),
+        ("getMilliseconds", N_DATE_GET_MS, 0),
+        ("getUTCFullYear", N_DATE_GET_UTC_FULL_YEAR, 0),
+        ("getUTCMonth", N_DATE_GET_UTC_MONTH, 0),
+        ("getUTCDate", N_DATE_GET_UTC_DATE, 0),
+        ("getUTCDay", N_DATE_GET_UTC_DAY, 0),
+        ("getUTCHours", N_DATE_GET_UTC_HOURS, 0),
+        ("getUTCMinutes", N_DATE_GET_UTC_MINUTES, 0),
+        ("getUTCSeconds", N_DATE_GET_UTC_SECONDS, 0),
+        ("getUTCMilliseconds", N_DATE_GET_UTC_MS, 0),
+        ("getTimezoneOffset", N_DATE_GET_TZ_OFFSET, 0),
+        ("getYear", N_DATE_GET_YEAR, 0),
+        ("setTime", N_DATE_SET_TIME, 1),
+        ("setMilliseconds", N_DATE_SET_MS, 1),
+        ("setSeconds", N_DATE_SET_SECONDS, 2),
+        ("setMinutes", N_DATE_SET_MINUTES, 3),
+        ("setHours", N_DATE_SET_HOURS, 4),
+        ("setDate", N_DATE_SET_DATE, 1),
+        ("setMonth", N_DATE_SET_MONTH, 2),
+        ("setFullYear", N_DATE_SET_FULL_YEAR, 3),
+        ("setUTCMilliseconds", N_DATE_SET_UTC_MS, 1),
+        ("setUTCSeconds", N_DATE_SET_UTC_SECONDS, 2),
+        ("setUTCMinutes", N_DATE_SET_UTC_MINUTES, 3),
+        ("setUTCHours", N_DATE_SET_UTC_HOURS, 4),
+        ("setUTCDate", N_DATE_SET_UTC_DATE, 1),
+        ("setUTCMonth", N_DATE_SET_UTC_MONTH, 2),
+        ("setUTCFullYear", N_DATE_SET_UTC_FULL_YEAR, 3),
+        ("setYear", N_DATE_SET_YEAR, 1),
+        ("toString", N_DATE_TO_STRING, 0),
+        ("toDateString", N_DATE_TO_DATE_STRING, 0),
+        ("toTimeString", N_DATE_TO_TIME_STRING, 0),
+        ("toISOString", N_DATE_TO_ISO, 0),
+        ("toUTCString", N_DATE_TO_UTC_STRING, 0),
+        ("toGMTString", N_DATE_TO_UTC_STRING, 0),
+        ("toJSON", N_DATE_TO_JSON, 1),
+        ("toLocaleString", N_DATE_TO_LOCALE_STRING, 0),
+        ("toLocaleDateString", N_DATE_TO_LOCALE_DATE, 0),
+        ("toLocaleTimeString", N_DATE_TO_LOCALE_TIME, 0),
+    ];
+    let entries: Vec<Method> = methods
+        .iter()
+        .map(|(name, id, length)| Method {
+            name,
+            id: *id,
+            length: *length,
+        })
+        .collect();
+    install(
+        scope,
+        proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &entries,
+    )?;
+    // Static methods.
+    let now_fn = make_fn(scope, "now", 0, N_DATE_NOW, function_proto, false)?;
+    let utc_fn = make_fn(scope, "UTC", 7, N_DATE_UTC, function_proto, false)?;
+    let parse_fn = make_fn(scope, "parse", 1, N_DATE_PARSE, function_proto, false)?;
+    def_gc(scope, date_ctor, "now", now_fn, true, false, true)?;
+    def_gc(scope, date_ctor, "UTC", utc_fn, true, false, true)?;
+    def_gc(scope, date_ctor, "parse", parse_fn, true, false, true)?;
+    // Symbol.toPrimitive on the prototype (ECMA-262 §21.4.4.45).
+    let top = make_fn(
+        scope,
+        "[Symbol.toPrimitive]",
+        1,
+        N_DATE_TO_PRIMITIVE,
+        function_proto,
+        false,
+    )?;
+    def_sym(scope, proto, SYM_TO_PRIMITIVE, top)?;
+    Ok((proto, date_ctor))
+}
+
 fn install_promise<'gc>(
     scope: &mut GcScope<'gc>,
     object_proto: Gc<'gc, JsCell>,

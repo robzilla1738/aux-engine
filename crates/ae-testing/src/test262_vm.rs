@@ -525,7 +525,6 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
 fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
     match feature {
         "Array.fromAsync" => Some("Array.fromAsync is absent from ae-js-vm"),
-        "array-find-from-last" => Some("Array.prototype.findLast/findLastIndex are absent"),
         "array-grouping" => Some("Object.groupBy and Map.groupBy are absent from ae-js-vm"),
         "async-iteration" | "top-level-await" | "await-dictionary" => Some(
             "async iteration, top-level await, and keyed await combinators are absent from ae-js-vm",
@@ -540,9 +539,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         }
         "class-static-block" => Some("class static blocks are not implemented by ae-js-syntax"),
         "caller" => Some("legacy Function caller/arguments properties are absent from ae-js-vm"),
-        "change-array-by-copy" => {
-            Some("Array.prototype.toReversed/toSorted/toSpliced/with are absent")
-        }
         "cross-realm" | "ShadowRealm" => {
             Some("the Test262 createRealm host capability and ShadowRealm are unavailable")
         }
@@ -613,7 +609,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
     match name {
         "$262" => Some("$262"),
         "Atomics" => Some("Atomics"),
-        "Date" => Some("Date"),
         "FinalizationRegistry" => Some("FinalizationRegistry"),
         "Intl" => Some("Intl"),
         "Iterator" => Some("Iterator"),

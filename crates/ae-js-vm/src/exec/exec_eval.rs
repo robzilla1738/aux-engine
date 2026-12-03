@@ -647,7 +647,11 @@ impl<'gc> Interp<'gc> {
     }
 
     #[allow(clippy::wrong_self_convention)]
-    fn to_primitive(&mut self, val: Val<'gc>, hint: Hint) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn to_primitive(
+        &mut self,
+        val: Val<'gc>,
+        hint: Hint,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         if !self.is_object(val)? {
             return Ok(val);
         }
@@ -972,7 +976,7 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
-    fn alloc_with(
+    pub(crate) fn alloc_with(
         &mut self,
         construct: impl FnOnce(&ae_gc::GcBarrierToken<'gc>) -> JsCell,
     ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {

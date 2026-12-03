@@ -121,6 +121,11 @@ pub(crate) const N_SET_IS_SUPERSET: u32 = 347;
 pub(crate) const N_SET_IS_DISJOINT: u32 = 348;
 pub(crate) const N_MAP_GET_OR_INSERT: u32 = 349;
 pub(crate) const N_MAP_GET_OR_INSERT_COMPUTED: u32 = 350;
+pub(crate) const N_STR_AT: u32 = 351;
+pub(crate) const N_STR_TRIM_START: u32 = 352;
+pub(crate) const N_STR_TRIM_END: u32 = 353;
+pub(crate) const N_STR_FROM_CODE_POINT: u32 = 354;
+pub(crate) const N_STR_FROM_CHAR_CODE: u32 = 355;
 pub(crate) const N_DATE_CTOR: u32 = 287;
 pub(crate) const N_DATE_NOW: u32 = 288;
 pub(crate) const N_DATE_UTC: u32 = 289;
@@ -1057,6 +1062,21 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 0,
             },
             Method {
+                name: "trimStart",
+                id: N_STR_TRIM_START,
+                length: 0,
+            },
+            Method {
+                name: "trimEnd",
+                id: N_STR_TRIM_END,
+                length: 0,
+            },
+            Method {
+                name: "at",
+                id: N_STR_AT,
+                length: 1,
+            },
+            Method {
                 name: "replace",
                 id: N_STR_REPLACE,
                 length: 2,
@@ -1400,6 +1420,40 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let is_array = make_fn(scope, "isArray", 1, N_ARR_IS_ARRAY, function_proto, false)?;
     def_gc(scope, array_ctor, "isArray", is_array, true, false, true)?;
+    let from_code_point = make_fn(
+        scope,
+        "fromCodePoint",
+        1,
+        N_STR_FROM_CODE_POINT,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        string_ctor,
+        "fromCodePoint",
+        from_code_point,
+        true,
+        false,
+        true,
+    )?;
+    let from_char_code = make_fn(
+        scope,
+        "fromCharCode",
+        1,
+        N_STR_FROM_CHAR_CODE,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        string_ctor,
+        "fromCharCode",
+        from_char_code,
+        true,
+        false,
+        true,
+    )?;
     let sym_for = make_fn(scope, "for", 1, N_SYM_FOR, function_proto, false)?;
     let sym_key = make_fn(scope, "keyFor", 1, N_SYM_KEY_FOR, function_proto, false)?;
     def_gc(scope, symbol_ctor, "for", sym_for, true, false, true)?;
@@ -2170,6 +2224,31 @@ pub(crate) fn call<'gc>(
             let text = vm.string_of(this)?;
             vm.new_string(trim_es(&text))
         }
+        N_STR_TRIM_START => {
+            let text = vm.string_of(this)?;
+            vm.new_string(text.trim_start_matches(is_es_space))
+        }
+        N_STR_TRIM_END => {
+            let text = vm.string_of(this)?;
+            vm.new_string(text.trim_end_matches(is_es_space))
+        }
+        N_STR_AT => {
+            // Spec: ECMA-262 §22.1.3.1. Negative indices count back from the
+            // UTF-16 length; out-of-range positions yield undefined.
+            let units = utf16(&vm.string_of(this)?);
+            let n = vm.to_integer(arg(0))?;
+            let len = units.len() as f64;
+            let pos = if n < 0.0 { n + len } else { n };
+            if pos < 0.0 || pos >= len {
+                return Ok(Val::undef());
+            }
+            let Some(unit) = units.get(pos as usize).copied() else {
+                return Ok(Val::undef());
+            };
+            vm.new_string(&String::from_utf16_lossy(&[unit]))
+        }
+        N_STR_FROM_CODE_POINT => str_from_code_point(vm, args),
+        N_STR_FROM_CHAR_CODE => str_from_char_code(vm, args),
         N_STR_REPLACE => str_replace(vm, this, arg(0), arg(1)),
         N_STR_STARTS => str_edge(vm, this, arg(0), arg(1), true),
         N_STR_ENDS => str_edge(vm, this, arg(0), arg(1), false),
@@ -5807,6 +5886,43 @@ fn clamp_index(len: u32, n: f64) -> u32 {
 
 fn utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
+}
+
+/// `String.fromCodePoint` (ECMA-262 §22.1.2.2). Each argument coerces with
+/// `ToNumber` and must be an integer in the Unicode scalar range `0..=0x10FFFF`;
+/// astral code points encode as surrogate pairs. Out-of-range values are a
+/// `RangeError`.
+fn str_from_code_point<'gc>(
+    vm: &mut Interp<'gc>,
+    args: &[Val<'gc>],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let mut units = Vec::new();
+    for arg in args {
+        let n = vm.to_number(*arg)?;
+        if n.fract() != 0.0 || !(0.0..=1_114_111.0).contains(&n) {
+            return Err(vm.range_error("code point out of range"));
+        }
+        let cp = n as u32;
+        if cp < 0x10000 {
+            units.push(cp as u16);
+        } else {
+            let rest = cp - 0x10000;
+            units.push(0xD800 | ((rest >> 10) as u16));
+            units.push(0xDC00 | ((rest & 0x3FF) as u16));
+        }
+    }
+    vm.new_string(&String::from_utf16_lossy(&units))
+}
+
+/// `String.fromCharCode` (ECMA-262 §22.1.2.1). Each argument truncates to a
+/// 16-bit code unit — no range validation, values wrap modulo 2^16.
+fn str_from_char_code<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+    let mut units = Vec::new();
+    for arg in args {
+        let n = vm.to_number(*arg)?;
+        units.push(value::to_uint32(n) as u16);
+    }
+    vm.new_string(&String::from_utf16_lossy(&units))
 }
 
 fn slice_units(units: &[u16], from: u32, to: u32) -> String {

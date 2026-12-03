@@ -579,14 +579,10 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
             Some("the requested RegExp syntax is not implemented by ae-regex")
         }
         "SharedArrayBuffer" => Some("SharedArrayBuffer is absent from ae-js-vm"),
-        "String.fromCodePoint"
-        | "String.prototype.at"
-        | "String.prototype.isWellFormed"
+        "String.prototype.isWellFormed"
         | "String.prototype.matchAll"
         | "String.prototype.replaceAll"
-        | "String.prototype.toWellFormed"
-        | "String.prototype.trimEnd"
-        | "String.prototype.trimStart" => {
+        | "String.prototype.toWellFormed" => {
             Some("the requested String capability is absent from ae-js-vm")
         }
         "Symbol.prototype.description" => {

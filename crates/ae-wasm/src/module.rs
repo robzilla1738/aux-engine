@@ -64,7 +64,7 @@ use crate::op::Op;
 use crate::types::{
     AbstractHeap, ArrayType, Composite, DefType, FieldType, FuncType, GlobalType, HeapType,
     MemType, Mutability, RefType, StorageType, StructType, ValType, canonicalize,
-    check_memory_limits, check_valtype_heap, executable_type, func_heap, null_heap_class,
+    check_memory_limits_pagesize, check_valtype_heap, executable_type, func_heap, null_heap_class,
     val_subtype, validate_types,
 };
 use crate::validate::{Body, check_data_indices, check_elem_indices, compile};
@@ -1325,7 +1325,7 @@ fn abstract_heap(tag: u8) -> Option<AbstractHeap> {
 fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
     let offset = reader.abs();
     let flags = reader.u8()?;
-    if flags > 0x07 {
+    if flags > 0x0F {
         return Err(Error::malformed(offset, "malformed limits flags"));
     }
     let memory64 = flags & 0x04 != 0;
@@ -1336,7 +1336,20 @@ fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
     if shared && max.is_none() {
         return Err(Error::invalid("shared memory must have maximum"));
     }
-    check_memory_limits(min, max, memory64).map(|ty| MemType { shared, ..ty })
+    // Custom-page-sizes proposal: bit 3 encodes a page-size exponent as a
+    // u32 LEB; the page size is two to that power.
+    let pagesize = if flags & 0x08 != 0 {
+        let exponent = reader.u32()?;
+        // The grammar bounds the exponent below 64; the `u32` page-size
+        // field additionally cannot represent exponents 32 and above.
+        let Some(size) = 1u32.checked_shl(exponent) else {
+            return Err(Error::malformed(offset, "invalid custom page size"));
+        };
+        size
+    } else {
+        65_536
+    };
+    check_memory_limits_pagesize(min, max, memory64, pagesize).map(|ty| MemType { shared, ..ty })
 }
 
 fn parse_globaltype(reader: &mut Reader<'_>, types: &[DefType]) -> Result<GlobalType, Error> {

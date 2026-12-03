@@ -94,7 +94,6 @@ use crate::types::{
 };
 use crate::validate::{Body, Catch, LocalGroup};
 
-const PAGE: u64 = 65_536;
 const F32_SIGN: u32 = 0x8000_0000;
 const F64_SIGN: u64 = 0x8000_0000_0000_0000;
 
@@ -366,6 +365,7 @@ pub(crate) struct MemoryCore {
     maximum: Option<u64>,
     memory64: bool,
     shared: bool,
+    pagesize: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -374,7 +374,14 @@ pub(crate) struct LinearMemory {
 }
 
 impl LinearMemory {
-    fn new(bytes: Vec<u8>, pages: u64, maximum: Option<u64>, memory64: bool, shared: bool) -> Self {
+    fn new(
+        bytes: Vec<u8>,
+        pages: u64,
+        maximum: Option<u64>,
+        memory64: bool,
+        shared: bool,
+        pagesize: u32,
+    ) -> Self {
         Self {
             core: std::sync::Arc::new(MemoryCore {
                 state: std::sync::Mutex::new(MemoryState {
@@ -387,8 +394,13 @@ impl LinearMemory {
                 maximum,
                 memory64,
                 shared,
+                pagesize,
             }),
         }
+    }
+
+    fn pagesize(&self) -> u32 {
+        self.core.pagesize
     }
 
     /// Two memories are the same object when they share one core, regardless
@@ -486,15 +498,11 @@ impl LinearMemory {
                 return None;
             }
         }
-        let bound = if self.core.memory64 {
-            crate::types::MAX_I64_PAGES
-        } else {
-            crate::types::MAX_I32_PAGES
-        };
+        let bound = crate::types::max_pages(self.core.memory64, self.core.pagesize);
         if new > bound {
             return None;
         }
-        let added = usize::try_from(delta.checked_mul(65_536)?).ok()?;
+        let added = usize::try_from(delta.checked_mul(u64::from(self.core.pagesize))?).ok()?;
         state.bytes.try_reserve(added).ok()?;
         let new_len = state.bytes.len() + added;
         state.bytes.resize(new_len, 0);
@@ -832,6 +840,7 @@ impl Store {
             maximum.map(u64::from),
             false,
             false,
+            65_536,
         )))
     }
 
@@ -1184,6 +1193,7 @@ impl Instance {
                     None,
                     memory.ty.memory64,
                     memory.ty.shared,
+                    memory.ty.pagesize,
                 )));
                 if !memory.imported {
                     let index = memories.len() - 1;
@@ -6229,7 +6239,7 @@ fn elem_offset(
 }
 
 fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
-    let bytes = pages_to_bytes(ty.minimum)?;
+    let bytes = pages_to_bytes(ty.minimum, ty.pagesize)?;
     let mut storage = Vec::new();
     storage
         .try_reserve(bytes)
@@ -6241,6 +6251,7 @@ fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
         ty.maximum,
         ty.memory64,
         ty.shared,
+        ty.pagesize,
     ))
 }
 
@@ -6402,6 +6413,7 @@ fn check_shared_memory(declared: MemType, shared: &SharedMemory) -> Result<(), E
         maximum: memory.maximum(),
         memory64: memory.is_memory64(),
         shared: memory.is_shared(),
+        pagesize: memory.pagesize(),
     };
     if !declared.matches_import(actual) {
         return Err(Error::link("memory import"));
@@ -6429,6 +6441,7 @@ fn import_memory(
         maximum: maximum.map(u64::from),
         memory64: false,
         shared: false,
+        pagesize: 65_536,
     };
     if !declared.matches_import(actual) {
         return Err(Error::link("memory import"));
@@ -6439,11 +6452,14 @@ fn import_memory(
         maximum.map(u64::from),
         false,
         declared.shared,
+        65_536,
     ))
 }
 
-fn pages_to_bytes(pages: u64) -> Result<usize, Error> {
-    let bytes = pages.checked_mul(PAGE).ok_or(Error::resource("memory"))?;
+fn pages_to_bytes(pages: u64, pagesize: u32) -> Result<usize, Error> {
+    let bytes = pages
+        .checked_mul(u64::from(pagesize))
+        .ok_or(Error::resource("memory"))?;
     usize::try_from(bytes).map_err(|_| Error::resource("memory"))
 }
 

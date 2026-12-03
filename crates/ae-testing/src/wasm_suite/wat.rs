@@ -199,6 +199,26 @@ fn malformed_integer() -> WatError {
     WatError::malformed("malformed integer")
 }
 
+/// Memory limit numeral: a well-formed numeral that overflows `u64` is a
+/// range error, matching the upstream memory64 diagnostic; genuinely
+/// malformed text remains an integer error.
+fn parse_memory_limit_text(text: &str) -> Result<u64, WatError> {
+    let clean: String = text.chars().filter(|ch| *ch != '_').collect();
+    let numeric = if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+    } else {
+        !clean.is_empty() && clean.chars().all(|ch| ch.is_ascii_digit())
+    };
+    match parse_u64_text(text) {
+        Ok(value) => Ok(value),
+        Err(_) if numeric => Err(WatError::malformed("i64 constant out of range")),
+        Err(err) => Err(err),
+    }
+}
+
 fn parse_u64_text(text: &str) -> Result<u64, WatError> {
     let clean: String = text.chars().filter(|ch| *ch != '_').collect();
     if let Some(hex) = clean
@@ -894,6 +914,7 @@ struct MemoryDecl {
     min: u64,
     max: Option<u64>,
     shared: bool,
+    pagesize: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1596,7 +1617,15 @@ impl Compiler {
             }
             AddrType::I32
         };
-        if let Some(Sexp::List(part)) = rest.get(at) {
+        let mut inline_pagesize = None;
+        let mut data_at = at;
+        if let Some(Sexp::List(part)) = rest.get(data_at) {
+            if head(part) == Some("pagesize") {
+                inline_pagesize = Some(parse_pagesize(part)?);
+                data_at += 1;
+            }
+        }
+        if let Some(Sexp::List(part)) = rest.get(data_at) {
             if head(part) == Some("data") {
                 let mut bytes = Vec::new();
                 for node in &part[1..] {
@@ -1604,15 +1633,16 @@ impl Compiler {
                 }
                 let len =
                     u64::try_from(bytes.len()).map_err(|_| WatError::invalid("memory size"))?;
-                let min = len.div_ceil(65536);
+                let min = len.div_ceil(u64::from(inline_pagesize.unwrap_or(65_536)));
                 let index = usize::try_from(seed.index)
                     .map_err(|_| WatError::invalid("too many memories"))?;
                 if let Some(slot) = self.memories.get_mut(index) {
                     *slot = Some(MemoryDecl {
                         addr,
                         min,
-                        max: None,
+                        max: Some(min),
                         shared: false,
+                        pagesize: inline_pagesize,
                     });
                 }
                 self.inline_datas.push((seed.index, bytes));
@@ -1623,8 +1653,9 @@ impl Compiler {
                         desc: ImportDesc::Memory(MemoryDecl {
                             addr,
                             min,
-                            max: None,
+                            max: Some(min),
                             shared: false,
+                            pagesize: inline_pagesize,
                         }),
                     });
                 }
@@ -1634,12 +1665,12 @@ impl Compiler {
         let Some(Sexp::Atom(min_text)) = rest.get(at) else {
             return Err(WatError::malformed("unexpected token"));
         };
-        let min = parse_u64_text(min_text)?;
+        let min = parse_memory_limit_text(min_text)?;
         at += 1;
         let mut max = None;
         if let Some(Sexp::Atom(max_text)) = rest.get(at) {
             if max_text != "shared" {
-                max = Some(parse_u64_text(max_text)?);
+                max = Some(parse_memory_limit_text(max_text)?);
                 at += 1;
             }
         }
@@ -1647,6 +1678,13 @@ impl Compiler {
         if atom(rest, at) == Some("shared") {
             shared = true;
             at += 1;
+        }
+        let mut pagesize = None;
+        if let Some(Sexp::List(part)) = rest.get(at) {
+            if head(part) == Some("pagesize") {
+                pagesize = Some(parse_pagesize(part)?);
+                at += 1;
+            }
         }
         if at != rest.len() {
             return Err(WatError::malformed("unexpected token"));
@@ -1661,11 +1699,11 @@ impl Compiler {
                 "size minimum must not be greater than maximum",
             ));
         }
-        let bound = if addr == AddrType::I64 {
-            1u64 << 48
-        } else {
-            65_536
-        };
+        let size = pagesize.unwrap_or(65_536);
+        let shift: u32 = if addr == AddrType::I64 { 64 } else { 32 };
+        let space = 1u128 << shift;
+        let bound128 = (space / u128::from(size)).min(space - 1);
+        let bound = u64::try_from(bound128).unwrap_or(u64::MAX);
         if min > bound || max.is_some_and(|limit| limit > bound) {
             return Err(WatError::invalid("memory size"));
         }
@@ -1677,6 +1715,7 @@ impl Compiler {
                 min,
                 max,
                 shared,
+                pagesize,
             });
         }
         if seed.imported {
@@ -1688,6 +1727,7 @@ impl Compiler {
                     min,
                     max,
                     shared,
+                    pagesize,
                 }),
             });
         }
@@ -2729,6 +2769,26 @@ fn encode_subtype(out: &mut Vec<u8>, subtype: &SubType, in_rec: bool) {
     }
 }
 
+/// Parse a `(pagesize N)` memory attribute. The size must be a nonzero
+/// power of two in the text format; validity against the implemented set
+/// is the engine's validation concern.
+fn parse_pagesize(part: &[Sexp]) -> Result<u32, WatError> {
+    if part.len() != 2 {
+        return Err(WatError::malformed("unexpected token"));
+    }
+    let text = part
+        .get(1)
+        .and_then(Sexp::as_atom)
+        .ok_or_else(|| WatError::malformed("unexpected token"))?;
+    let value = parse_u64_text(text)?;
+    let value =
+        u32::try_from(value).map_err(|_| WatError::malformed("invalid custom page size"))?;
+    if value == 0 || !value.is_power_of_two() {
+        return Err(WatError::malformed("invalid custom page size"));
+    }
+    Ok(value)
+}
+
 fn encode_memory_type(out: &mut Vec<u8>, memory: &MemoryDecl) {
     let mut flags = if memory.max.is_some() { 1u8 } else { 0u8 };
     if memory.addr == AddrType::I64 {
@@ -2737,10 +2797,16 @@ fn encode_memory_type(out: &mut Vec<u8>, memory: &MemoryDecl) {
     if memory.shared {
         flags |= 2;
     }
+    if memory.pagesize.is_some() {
+        flags |= 8;
+    }
     out.push(flags);
     uleb64(out, memory.min);
     if let Some(max) = memory.max {
         uleb64(out, max);
+    }
+    if let Some(pagesize) = memory.pagesize {
+        uleb(out, pagesize.trailing_zeros());
     }
 }
 

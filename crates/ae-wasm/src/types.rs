@@ -193,12 +193,16 @@ pub struct MemType {
     pub memory64: bool,
     /// Threads proposal: this memory is shared between agents.
     pub shared: bool,
+    /// Custom-page-sizes proposal: bytes per page. Validated values are
+    /// exactly `1` or `65536`; the default is `65536`.
+    pub pagesize: u32,
 }
 
 impl MemType {
     pub(crate) fn matches_import(self, actual: Self) -> bool {
         if self.memory64 != actual.memory64
             || self.shared != actual.shared
+            || self.pagesize != actual.pagesize
             || actual.minimum < self.minimum
         {
             return false;
@@ -219,19 +223,29 @@ impl MemType {
     }
 }
 
-/// Maximum page count of a memory64 memory: 2^48 pages of 64 KiB.
-pub(crate) const MAX_I64_PAGES: u64 = 1 << 48;
+/// Maximum page count for a memory: the page count must be strictly below
+/// `2**N` in the `N`-bit index space and no larger than `2**N / pagesize`.
+/// Spec: WebAssembly custom-page-sizes proposal (memory type validation).
+pub(crate) fn max_pages(memory64: bool, pagesize: u32) -> u64 {
+    let shift: u32 = if memory64 { 64 } else { 32 };
+    let space = 1u128 << shift;
+    let size_bound = space / u128::from(pagesize.max(1));
+    let count_bound = space - 1;
+    u64::try_from(size_bound.min(count_bound)).unwrap_or(u64::MAX)
+}
 
-pub(crate) fn check_memory_limits(
+/// Limits validation with an explicit page size. The page size itself is
+/// restricted to `1` or `65536` bytes.
+pub(crate) fn check_memory_limits_pagesize(
     min: u64,
     max: Option<u64>,
     memory64: bool,
+    pagesize: u32,
 ) -> Result<MemType, Error> {
-    let bound = if memory64 {
-        MAX_I64_PAGES
-    } else {
-        MAX_I32_PAGES
-    };
+    if pagesize != 1 && pagesize != 65_536 {
+        return Err(Error::invalid("invalid custom page size"));
+    }
+    let bound = max_pages(memory64, pagesize);
     if min > bound {
         return Err(Error::invalid("memory minimum"));
     }
@@ -245,6 +259,7 @@ pub(crate) fn check_memory_limits(
         maximum,
         memory64,
         shared: false,
+        pagesize,
     })
 }
 

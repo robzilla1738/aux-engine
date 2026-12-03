@@ -8783,7 +8783,28 @@ fn memory64_is_supported_and_non_core_limits_are_malformed() -> Result<(), Error
             })
         ));
     }
-    let payload = vec![1, 0x08, 0];
+    // Custom-page-sizes proposal: flag bit 3 encodes a trailing page-size
+    // exponent. Exponent 0 is a page size of one byte; exponent 16 is the
+    // default 64 KiB. Flags 0x10 and above stay malformed.
+    let payload = vec![1, 0x08, 0, 0];
+    let bytes = module_bytes(&[section(5, &payload)?]);
+    let module = Module::parse(&bytes)?;
+    assert!(
+        module
+            .memories
+            .first()
+            .is_some_and(|mem| mem.ty.pagesize == 1)
+    );
+    let payload = vec![1, 0x08, 0, 16];
+    let bytes = module_bytes(&[section(5, &payload)?]);
+    let module = Module::parse(&bytes)?;
+    assert!(
+        module
+            .memories
+            .first()
+            .is_some_and(|mem| mem.ty.pagesize == 65_536)
+    );
+    let payload = vec![1, 0x10, 0];
     let bytes = module_bytes(&[section(5, &payload)?]);
     assert!(matches!(
         Module::parse(&bytes),

@@ -6,9 +6,8 @@
 use std::fmt;
 
 use ae_js_syntax::{
-    AssignOp, BinOp, Binding, BindingElement, Class, ClassElement, Expr, ForInit, ForLeft, Func,
-    MethodKind, NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase, UnaryOp, UpdateOp,
-    VarDecl, VarKind,
+    AssignOp, BinOp, Binding, Class, ClassElement, Expr, ForInit, ForLeft, Func, MethodKind,
+    NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase, UnaryOp, UpdateOp, VarDecl, VarKind,
 };
 
 use crate::op::{
@@ -115,7 +114,6 @@ enum Dest {
     Var,
     Let,
     Const,
-    Assign,
 }
 
 #[derive(Clone)]
@@ -2561,64 +2559,149 @@ impl Compiler {
     }
 
     fn bind_expr(&mut self, expr: &Expr, src: u32) -> Result<(), CompileError> {
+        self.bind_assign_target(expr, src)
+    }
+
+    /// Assignment destructuring over arbitrary target expressions
+    /// (ECMA-262 §13.15.5, `DestructuringAssignmentTarget`). Unlike binding
+    /// patterns, assignment targets may be member expressions (`[x.y] = z`),
+    /// which the `Binding` tree cannot represent — so this walks the expression
+    /// tree directly, mirroring the structure of `bind` for declarations.
+    fn bind_assign_target(&mut self, expr: &Expr, src: u32) -> Result<(), CompileError> {
         match peel(expr) {
-            Expr::Ident(name) => self.set_name(name, src),
+            Expr::Ident(name) => {
+                let name = name.clone();
+                self.set_name(&name, src)
+            }
+            Expr::Member { .. } | Expr::Super => {
+                let place = self.place(expr)?;
+                self.write_place(&place, src)
+            }
             Expr::Array(items) => {
-                let mut elements = Vec::new();
+                let iter = self.reg()?;
+                self.emit(Op::GetIterator { dst: iter, src });
                 let mut rest = None;
+                let mut count = 0usize;
                 for item in items {
                     match item {
-                        None => elements.push(None),
                         Some(Expr::Spread(inner)) => {
-                            rest = Some(Box::new(pattern_from_expr(inner)?));
+                            rest = Some((**inner).clone());
                         }
-                        Some(other) => elements.push(Some(element_from_expr(other)?)),
+                        _ => count += 1,
                     }
                 }
-                self.bind(&Binding::Array { elements, rest }, src, Dest::Assign)
+                let mut seen = 0usize;
+                for item in items {
+                    match item {
+                        None => {
+                            let value = self.reg()?;
+                            let done = self.emit(Op::IterStep {
+                                dst: value,
+                                iter,
+                                done_pc: 0,
+                            });
+                            let next = self.jump(0);
+                            let hole_pc = self.here()?;
+                            self.patch(done, hole_pc)?;
+                            let join = self.here()?;
+                            self.patch(next, join)?;
+                        }
+                        Some(Expr::Spread(_)) => {}
+                        Some(other) => {
+                            seen += 1;
+                            let (target, default) = split_assign_default(other);
+                            let value = self.reg()?;
+                            let done = self.emit(Op::IterStep {
+                                dst: value,
+                                iter,
+                                done_pc: 0,
+                            });
+                            // Live path: the iterator produced a value.
+                            let live_value =
+                                self.apply_default(default, value, expr_hint(target))?;
+                            self.bind_assign_target(target, live_value)?;
+                            let next = self.jump(0);
+                            // Hole path: exhausted iterator — the value is
+                            // undefined, then the default applies when present
+                            // (ECMA-262 §14.3.3.1).
+                            let hole_pc = self.here()?;
+                            self.patch(done, hole_pc)?;
+                            let undef = self.reg()?;
+                            self.emit(Op::LoadUndef { dst: undef });
+                            let hole_value =
+                                self.apply_default(default, undef, expr_hint(target))?;
+                            self.bind_assign_target(target, hole_value)?;
+                            let join = self.here()?;
+                            self.patch(next, join)?;
+                        }
+                    }
+                }
+                let _ = count;
+                let _ = seen;
+                if let Some(rest) = rest {
+                    let arr = self.reg()?;
+                    self.emit(Op::Array { dst: arr });
+                    let loop_pc = self.here()?;
+                    let value = self.reg()?;
+                    let done = self.emit(Op::IterStep {
+                        dst: value,
+                        iter,
+                        done_pc: 0,
+                    });
+                    self.emit(Op::ArrayElem { arr, src: value });
+                    let _ = self.jump(loop_pc);
+                    let end_pc = self.here()?;
+                    self.patch(done, end_pc)?;
+                    self.bind_assign_target(&rest, arr)?;
+                }
+                self.emit(Op::IterClose { iter });
+                Ok(())
             }
             Expr::Object(props) => {
-                let mut out = Vec::new();
-                let mut rest = None;
+                self.emit(Op::RequireCoercible { src });
                 let mut excluded = Vec::new();
+                let mut rest = None;
                 for prop in props {
                     match prop {
-                        ObjProp::Spread(expr) => rest = Some(Box::new(pattern_from_expr(expr)?)),
+                        ObjProp::Spread(inner) => rest = Some(inner.clone()),
                         ObjProp::Value { key, value, .. } => {
                             if let Some(name) = key_string(key) {
                                 excluded.push(name);
                             }
-                            let element = element_from_expr(value)?;
-                            out.push(ae_js_syntax::BindingProp {
-                                key: key.clone(),
-                                binding: element.binding,
-                                default: element.default,
+                            let (target, default) = split_assign_default(value);
+                            let key = self.compile_key(key)?;
+                            let rval = self.reg()?;
+                            self.emit(Op::GetProp {
+                                dst: rval,
+                                obj: src,
+                                key,
                             });
+                            let rval = self.apply_default(default, rval, expr_hint(target))?;
+                            self.bind_assign_target(target, rval)?;
                         }
                         ObjProp::Method { .. } => {
-                            return Err(err("method is not a binding pattern"));
+                            return Err(err("method is not an assignment pattern"));
                         }
                     }
                 }
-                let _ = excluded;
-                self.bind(&Binding::Object { props: out, rest }, src, Dest::Assign)
+                if let Some(rest) = rest {
+                    let names = self.intern_string(&excluded.join("\0"))?;
+                    let dst = self.reg()?;
+                    self.emit(Op::RestObj { dst, src, names });
+                    self.bind_assign_target(&rest, dst)?;
+                }
+                Ok(())
             }
-            _ => Err(err("invalid binding pattern")),
+            _ => Err(err("invalid destructuring assignment target")),
         }
     }
 
     fn bind(&mut self, binding: &Binding, src: u32, dest: Dest) -> Result<(), CompileError> {
         match binding {
             Binding::Ident(name) => match dest {
-                Dest::Assign | Dest::Var => {
-                    if dest == Dest::Var {
-                        self.declare(name, DECL_VAR)?;
-                    }
-                    if dest == Dest::Var {
-                        self.init_name(name, src)
-                    } else {
-                        self.set_name(name, src)
-                    }
+                Dest::Var => {
+                    self.declare(name, DECL_VAR)?;
+                    self.init_name(name, src)
                 }
                 Dest::Let | Dest::Const => self.init_name(name, src),
             },
@@ -2797,69 +2880,32 @@ fn is_arguments(binding: &Binding) -> bool {
     matches!(binding, Binding::Ident(name) if name == "arguments")
 }
 
+/// Splits an assignment-pattern element of the form `target = default` into
+/// its parts. Any other expression is a bare target with no default.
+fn split_assign_default(expr: &Expr) -> (&Expr, Option<&Expr>) {
+    if let Expr::Assign { left, op, right } = peel(expr) {
+        if *op == ae_js_syntax::AssignOp::Assign {
+            return (left, Some(right));
+        }
+    }
+    (expr, None)
+}
+
+/// Name-inference hint for expression targets: only plain identifiers carry
+/// one (ECMA-262 §13.15.5.5 IsIdentifierRef).
+fn expr_hint(expr: &Expr) -> Option<&str> {
+    match peel(expr) {
+        Expr::Ident(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 fn key_string(key: &PropKey) -> Option<String> {
     match key {
         PropKey::Ident(name) | PropKey::String(name) => Some(name.clone()),
         PropKey::Number(value) => Some(value.to_string()),
         PropKey::Computed(_) => None,
     }
-}
-
-fn pattern_from_expr(expr: &Expr) -> Result<Binding, CompileError> {
-    Ok(element_from_expr(expr)?.binding)
-}
-
-fn element_from_expr(expr: &Expr) -> Result<BindingElement, CompileError> {
-    if let Expr::Assign {
-        op: AssignOp::Assign,
-        left,
-        right,
-    } = peel(expr)
-    {
-        return Ok(BindingElement {
-            binding: pattern_from_expr(left)?,
-            default: Some((**right).clone()),
-        });
-    }
-    let binding = match peel(expr) {
-        Expr::Ident(name) => Binding::Ident(name.clone()),
-        Expr::Array(items) => {
-            let mut elements = Vec::new();
-            let mut rest = None;
-            for item in items {
-                match item {
-                    None => elements.push(None),
-                    Some(Expr::Spread(inner)) => rest = Some(Box::new(pattern_from_expr(inner)?)),
-                    Some(other) => elements.push(Some(element_from_expr(other)?)),
-                }
-            }
-            Binding::Array { elements, rest }
-        }
-        Expr::Object(props) => {
-            let mut out = Vec::new();
-            let mut rest = None;
-            for prop in props {
-                match prop {
-                    ObjProp::Spread(expr) => rest = Some(Box::new(pattern_from_expr(expr)?)),
-                    ObjProp::Value { key, value, .. } => {
-                        let element = element_from_expr(value)?;
-                        out.push(ae_js_syntax::BindingProp {
-                            key: key.clone(),
-                            binding: element.binding,
-                            default: element.default,
-                        });
-                    }
-                    ObjProp::Method { .. } => return Err(err("method is not a binding pattern")),
-                }
-            }
-            Binding::Object { props: out, rest }
-        }
-        _ => return Err(err("invalid binding pattern")),
-    };
-    Ok(BindingElement {
-        binding,
-        default: None,
-    })
 }
 
 fn bound_names(binding: &Binding, out: &mut Vec<String>) {

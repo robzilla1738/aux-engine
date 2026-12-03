@@ -1431,7 +1431,7 @@ impl Compiler {
         role: Role,
         hint: Option<&str>,
     ) -> Result<usize, CompileError> {
-        let idx = self.function_index(func, role, hint)?;
+        let idx = self.function_index(func, role, hint, false)?;
         Ok(idx)
     }
 
@@ -1441,7 +1441,26 @@ impl Compiler {
         role: Role,
         hint: Option<&str>,
     ) -> Result<u32, CompileError> {
-        let idx = self.function_index(func, role, hint)?;
+        self.compile_func_mode(func, role, hint, false)
+    }
+
+    fn compile_func_expr(
+        &mut self,
+        func: &Func,
+        role: Role,
+        hint: Option<&str>,
+    ) -> Result<u32, CompileError> {
+        self.compile_func_mode(func, role, hint, true)
+    }
+
+    fn compile_func_mode(
+        &mut self,
+        func: &Func,
+        role: Role,
+        hint: Option<&str>,
+        expression: bool,
+    ) -> Result<u32, CompileError> {
+        let idx = self.function_index(func, role, hint, expression)?;
         let dst = self.reg()?;
         let func_id = u32::try_from(idx).map_err(|_| err("function index overflow"))?;
         self.emit(Op::Closure { dst, func: func_id });
@@ -1453,6 +1472,7 @@ impl Compiler {
         func: &Func,
         role: Role,
         hint: Option<&str>,
+        expression: bool,
     ) -> Result<usize, CompileError> {
         let (arrow, derived, construct) = match role {
             Role::Function => (false, false, true),
@@ -1495,6 +1515,17 @@ impl Compiler {
         self.allows_super_call = matches!(role, Role::Constructor { derived: true })
             || (arrow && saved.allows_super_call);
         self.enter();
+        // Named function expressions bind their name immutably to the closure
+        // in an intermediate environment record (ECMA-262 §9.2.4): visible
+        // throughout the body, shadowed by parameters and body declarations.
+        if expression && matches!(role, Role::Function) {
+            if let Some(name) = func.name.clone() {
+                self.declare(&name, DECL_CONST)?;
+                let this_fn = self.reg()?;
+                self.emit(Op::Callee { dst: this_fn });
+                self.init_name(&name, this_fn)?;
+            }
+        }
         self.bind_params(func)?;
         if !arrow {
             let shadowed = func.params.iter().any(|param| is_arguments(&param.binding))
@@ -1562,7 +1593,7 @@ impl Compiler {
     /// (ECMA-262 §9.2.11, applied through §13.3/§14.3/§15.x inference rules).
     fn compile_expr_infer(&mut self, expr: &Expr, hint: &str) -> Result<u32, CompileError> {
         match expr {
-            Expr::Function(func) => self.compile_func(func, Role::Function, Some(hint)),
+            Expr::Function(func) => self.compile_func_expr(func, Role::Function, Some(hint)),
             Expr::Arrow(func) => self.compile_func(func, Role::Arrow, Some(hint)),
             Expr::Class(class) => self.compile_class(class, Some(hint)),
             _ => self.compile_expr(expr),
@@ -1696,7 +1727,7 @@ impl Compiler {
             }
             Expr::Array(items) => self.compile_array(items),
             Expr::Object(props) => self.compile_object(props),
-            Expr::Function(func) => self.compile_func(func, Role::Function, None),
+            Expr::Function(func) => self.compile_func_expr(func, Role::Function, None),
             Expr::Arrow(func) => self.compile_func(func, Role::Arrow, None),
             Expr::Class(class) => self.compile_class(class, None),
             Expr::Unary { op, argument } => self.compile_unary(*op, argument),

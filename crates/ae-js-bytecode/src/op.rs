@@ -594,6 +594,12 @@ pub enum Op {
     /// into the generator object in the suspended-start state. The body's
     /// first instruction only executes on the first `next`.
     GeneratorStart,
+    /// Load the current frame's callee function object (ECMA-262 §9.2.4 —
+    /// the immutable self-binding of a named function expression).
+    Callee {
+        /// Destination register.
+        dst: u32,
+    },
 }
 
 impl Program {
@@ -954,6 +960,10 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::Await { dst, src } => push3(words, 61, dst, src),
         Op::Yield { dst, src, delegate } => words.extend([62, dst, src, delegate]),
         Op::GeneratorStart => words.push(63),
+        Op::Callee { dst } => {
+            words.push(64);
+            words.push(dst);
+        }
     }
 }
 
@@ -1227,6 +1237,9 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             delegate: take(words, i)?,
         },
         63 => Op::GeneratorStart,
+        64 => Op::Callee {
+            dst: take(words, i)?,
+        },
         _ => {
             return Err(DecodeError {
                 message: "unknown opcode".to_owned(),

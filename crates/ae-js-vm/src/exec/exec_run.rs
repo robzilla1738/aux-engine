@@ -812,6 +812,14 @@ impl<'gc> Interp<'gc> {
             Op::Await { dst, src } => self.op_await(dst, src),
             Op::Yield { dst, src, delegate } => self.op_yield(dst, src, delegate != 0),
             Op::GeneratorStart => self.op_generator_start(),
+            Op::Callee { dst } => {
+                let callee = self
+                    .frames
+                    .last()
+                    .map(|frame| frame.callee)
+                    .unwrap_or(Val::undef());
+                self.write_reg(dst, callee)
+            }
         }
     }
 }

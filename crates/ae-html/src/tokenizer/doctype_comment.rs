@@ -684,7 +684,7 @@ impl Tokenizer<'_> {
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error("unexpected-characters-in-doctype");
+                self.record_error("unexpected-character-after-doctype-system-identifier");
                 self.state = TokenizerState::BogusDoctype;
             }
         }

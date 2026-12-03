@@ -424,7 +424,9 @@ impl<'a> Tokenizer<'a> {
     }
 
     /// Converts a byte position in the normalized input to one-based
-    /// (line, column) character coordinates per html5lib-tests conventions.
+    /// (line, column) coordinates per html5lib-tests conventions. Columns
+    /// count UTF-16 code units, not scalar values: html5lib-tests models the
+    /// input stream as UTF-16, so astral-plane characters occupy two columns.
     #[must_use]
     pub fn line_col(&self, pos: usize) -> (u64, u64) {
         let mut line = 1u64;
@@ -437,7 +439,7 @@ impl<'a> Tokenizer<'a> {
                 line += 1;
                 col = 1;
             } else {
-                col += 1;
+                col += ch.len_utf16() as u64;
             }
         }
         (line, col)

@@ -116,7 +116,7 @@ fn run() -> Result<(), String> {
                 TokenizerCaseStatus::HarnessError(_) => harness_errors += 1,
                 TokenizerCaseStatus::Match => {}
             }
-            if first_failures.len() < 8 {
+            if first_failures.len() < 400 {
                 first_failures.push(format!(
                     "{}:{} ({:?}): {:?}",
                     file.display(),

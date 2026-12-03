@@ -1033,7 +1033,10 @@ impl Tokenizer<'_> {
                     self.emit(Token::Eof);
                 }
                 _ => {
-                    self.record_error("unexpected-question-mark-instead-of-tag-name");
+                    // html5lib-tests models `<?` as unconditionally entering the
+                    // processing-instruction machinery: a non-alpha first target
+                    // character is this error, then the bogus-comment fallback.
+                    self.record_error("invalid-first-character-of-processing-instruction-target");
                     self.current_comment = format!("?{}", self.temp_buf);
                     self.state = TokenizerState::BogusComment;
                 }

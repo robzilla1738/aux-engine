@@ -6921,6 +6921,12 @@ impl<'gc> Interp<'gc> {
         }
         let done_raw = self.get_str(result, "done")?;
         let done = self.to_boolean(done_raw)?;
+        // ECMA-262 §7.4.6-8 IteratorStep/IteratorValue: a completed result
+        // never has its value read — the getter may throw, and observing
+        // the throw is a conformance failure in every consumer.
+        if done {
+            return Ok((true, Val::undef()));
+        }
         let value = self.get_str(result, "value")?;
         Ok((done, value))
     }

@@ -270,6 +270,8 @@ pub enum Stmt {
         right: Expr,
         /// Body.
         body: Box<Stmt>,
+        /// `for await` — async iteration (ECMA-262 §14.7.5).
+        is_await: bool,
     },
     /// `continue`.
     Continue(Option<String>),

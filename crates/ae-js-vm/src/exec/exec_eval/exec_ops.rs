@@ -2535,7 +2535,9 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn make_closure(&mut self, func: u32) -> Result<Val<'gc>, Fail<'gc>> {
         let meta = self.meta(func)?;
         let env = self.envs.last().copied();
-        let proto = if meta.is_async {
+        let proto = if meta.is_async && meta.is_generator {
+            self.async_generator_function_proto
+        } else if meta.is_async {
             self.async_function_proto
         } else if meta.is_generator {
             self.generator_function_proto
@@ -2615,7 +2617,12 @@ impl<'gc> Interp<'gc> {
         )?;
         let is_generator_fn = self.meta(func)?.is_generator && !meta.arrow;
         if is_generator_fn {
-            let prototype = self.alloc_ordinary(self.generator_proto)?;
+            let proto_parent = if meta.is_async {
+                self.async_generator_proto
+            } else {
+                self.generator_proto
+            };
+            let prototype = self.alloc_ordinary(proto_parent)?;
             self.def_val(
                 cell,
                 &PKey::Str("prototype".to_owned()),
@@ -5663,7 +5670,12 @@ impl<'gc> Interp<'gc> {
         let in_function = !meta.script;
         let arg_base = self.arg_stack.len();
         let mark_base = self.marks.len();
-        let async_promise = if meta.is_async {
+        // Async generators are not async functions: their calls produce the
+        // generator object through the GeneratorStart boundary, and results
+        // settle through the request queue — an async result promise here
+        // would shadow the generator back-reference in every frame capture
+        // (ECMA-262 §27.6.3.1 vs §27.7.5.1).
+        let async_promise = if meta.is_async && !meta.is_generator {
             Some(self.new_async_promise()?)
         } else {
             None
@@ -5835,6 +5847,7 @@ impl<'gc> Interp<'gc> {
             // `GeneratorComplete`: a return crossing the generator boundary
             // completes the machine and deposits the value for the resumer
             // instead of writing a caller register (ECMA-262 §27.3.3.3).
+            let async_gen = self.is_async_generator(generator)?;
             self.scope
                 .mutate_cell(generator, |cell, token| {
                     write_slot(token, &mut cell.promise_result, result);
@@ -5843,6 +5856,11 @@ impl<'gc> Interp<'gc> {
                 .map_err(fail_gc)?;
             self.envs.truncate(entry);
             self.frames.pop();
+            if async_gen {
+                // ECMA-262 §27.6.3.5: completion resolves the head-of-queue
+                // request with `done: true` and drains the rest of the queue.
+                self.agen_settle(generator, Ok((result, true)))?;
+            }
             return Ok(());
         }
         if let Some(promise) = async_promise {
@@ -6458,7 +6476,10 @@ fn ast_new_target_stmt(stmt: &ae_js_syntax::Stmt) -> bool {
                     .is_some_and(|expr| ast_new_target_expr(expr))
                 || ast_new_target_stmt(body)
         }
-        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
             (match left {
                 ForLeft::Expr(expr) => ast_new_target_expr(expr),
                 ForLeft::Decl { binding, .. } => ast_new_target_binding(binding),

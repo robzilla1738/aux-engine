@@ -133,7 +133,7 @@ mod tests {
         let commented = script("#!shebang\n<!-- html\nvar x = 1;\n-->\nx;")?;
         assert!(matches!(commented.body.first(), Some(Stmt::Var { .. })));
         assert!(script("function* g() {}").is_ok());
-        assert!(script("async function* g() {}").is_err());
+        assert!(script("async function* g() {}").is_ok());
         assert!(script("class C { #x = 1 }").is_err());
         assert!(script("import 'x';").is_err());
         let arrow = script("let f = (a, b) => a + b;")?;
@@ -165,7 +165,7 @@ mod tests {
             script("async function f() { function g() { var await = 1; return await; } }").is_ok()
         );
         assert!(script("class C { async constructor() {} }").is_err());
-        assert!(script("async function* g() {}").is_err());
+        assert!(script("async function* g() {}").is_ok());
         assert!(script("async function await() {}").is_ok());
         assert!(script("async function f() { function await() {} }").is_err());
         assert!(script(r"void \u0061sync function f() {}").is_err());

@@ -202,6 +202,12 @@ impl<'gc> Interp<'gc> {
         let generator_function_proto = scope
             .handle_from_named_root::<JsCell>("generator.function.proto")
             .map_err(host_gc)?;
+        let async_generator_proto = scope
+            .handle_from_named_root::<JsCell>("async.generator.proto")
+            .map_err(host_gc)?;
+        let async_generator_function_proto = scope
+            .handle_from_named_root::<JsCell>("async.generator.function.proto")
+            .map_err(host_gc)?;
         let array_proto = scope
             .handle_from_named_root::<JsCell>("array.proto")
             .map_err(host_gc)?;
@@ -311,6 +317,8 @@ impl<'gc> Interp<'gc> {
             async_function_proto,
             generator_proto,
             generator_function_proto,
+            async_generator_proto,
+            async_generator_function_proto,
             array_proto,
             string_proto,
             number_proto,

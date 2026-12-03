@@ -526,7 +526,7 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
     match feature {
         "Array.fromAsync" => Some("Array.fromAsync is absent from ae-js-vm"),
         "array-grouping" => Some("Object.groupBy and Map.groupBy are absent from ae-js-vm"),
-        "async-iteration" | "top-level-await" | "await-dictionary" => Some(
+        "top-level-await" | "await-dictionary" => Some(
             "async iteration, top-level await, and keyed await combinators are absent from ae-js-vm",
         ),
         "class-fields-private"
@@ -669,13 +669,14 @@ fn unsupported_in_stmt(statement: &Stmt) -> Option<&'static str> {
             unsupported_in_optional_expr(update.as_ref()),
             unsupported_in_stmt(body),
         ]),
-        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
-            first_capability([
-                unsupported_in_for_left(left),
-                unsupported_in_expr(right),
-                unsupported_in_stmt(body),
-            ])
-        }
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => first_capability([
+            unsupported_in_for_left(left),
+            unsupported_in_expr(right),
+            unsupported_in_stmt(body),
+        ]),
         Stmt::Return(expression) => unsupported_in_optional_expr(expression.as_ref()),
         Stmt::Try {
             block,
@@ -1081,7 +1082,7 @@ mod tests {
         let executor = fixture.executor()?;
         let outcome = execute(
             &executor,
-            "/*---\ndescription: unsupported async generator\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nasync function* unsupported() {}\n",
+            "/*---\ndescription: unsupported import declaration\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nimport 'unsupported';\n",
         )?;
         let Err(error) = outcome else {
             return Err("unsupported generator became a JavaScript completion".into());

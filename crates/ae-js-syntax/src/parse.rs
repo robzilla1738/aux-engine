@@ -350,11 +350,18 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     if self.at_kw(Kw::Function) && !self.cur.newline_before {
                         self.advance()?;
-                        if self.cur.kind == Tok::Star {
-                            return Err(self.err("async generators are not implemented"));
+                        let is_generator = self.cur.kind == Tok::Star;
+                        if is_generator {
+                            self.advance()?;
                         }
-                        let func =
-                            self.parse_function(depth + 1, false, false, false, true, false)?;
+                        let func = self.parse_function(
+                            depth + 1,
+                            false,
+                            false,
+                            false,
+                            true,
+                            is_generator,
+                        )?;
                         return Ok(Stmt::Function {
                             func,
                             annex_b: annex_ok,
@@ -520,6 +527,12 @@ impl<'a> Parser<'a> {
 
     fn parse_for(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.advance()?;
+        // `for await (` is valid only inside async contexts — async functions,
+        // async generators, and module top-levels (ECMA-262 §14.7.5).
+        let is_await = self.cur_is_exact("await") && self.in_async;
+        if is_await {
+            self.advance()?;
+        }
         self.expect(Tok::LParen, "'('")?;
         if self.bump_if(Tok::Semi)? {
             return self.finish_c_for(depth, None);
@@ -538,7 +551,7 @@ impl<'a> Parser<'a> {
             self.advance()?;
             let binding = self.parse_binding(depth + 1, kind != VarKind::Var)?;
             if self.at_kw(Kw::In) || self.cur_is("of") {
-                return self.finish_for_each(depth, ForLeft::Decl { kind, binding });
+                return self.finish_for_each(depth, ForLeft::Decl { kind, binding }, is_await);
             }
             let init_expr = if self.bump_if(Tok::Eq)? {
                 Some(self.parse_assign(depth + 1, false)?)
@@ -549,7 +562,7 @@ impl<'a> Parser<'a> {
                 if init_expr.is_some() {
                     return Err(self.err("for-in/of declaration cannot have an initializer"));
                 }
-                return self.finish_for_each(depth, ForLeft::Decl { kind, binding });
+                return self.finish_for_each(depth, ForLeft::Decl { kind, binding }, is_await);
             }
             let mut decls = vec![VarDecl {
                 binding,
@@ -563,24 +576,37 @@ impl<'a> Parser<'a> {
         }
         let expr = self.parse_expression(depth + 1, false)?;
         if self.at_kw(Kw::In) || self.cur_is("of") {
-            return self.finish_for_each(depth, ForLeft::Expr(expr));
+            return self.finish_for_each(depth, ForLeft::Expr(expr), is_await);
         }
         self.expect(Tok::Semi, "';'")?;
         self.finish_c_for(depth, Some(ForInit::Expr(expr)))
     }
 
-    fn finish_for_each(&mut self, depth: u32, left: ForLeft) -> Result<Stmt, SyntaxError> {
+    fn finish_for_each(
+        &mut self,
+        depth: u32,
+        left: ForLeft,
+        is_await: bool,
+    ) -> Result<Stmt, SyntaxError> {
         let of = self.cur_is("of");
         if of {
             self.advance()?;
         } else if !self.eat_kw(Kw::In)? {
             return Err(self.err("expected 'in' or 'of'"));
         }
+        if is_await && !of {
+            return Err(self.err("'for await' requires 'of', not 'in'"));
+        }
         let right = self.parse_expression(depth + 1, true)?;
         self.expect(Tok::RParen, "')'")?;
         let body = Box::new(self.parse_stmt(depth + 1, false)?);
         if of {
-            Ok(Stmt::ForOf { left, right, body })
+            Ok(Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            })
         } else {
             Ok(Stmt::ForIn { left, right, body })
         }
@@ -1179,8 +1205,9 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     if self.at_kw(Kw::Function) && !self.cur.newline_before {
                         self.advance()?;
-                        if self.cur.kind == Tok::Star {
-                            return Err(self.err("async generators are not implemented"));
+                        let is_generator = self.cur.kind == Tok::Star;
+                        if is_generator {
+                            self.advance()?;
                         }
                         return Ok(Expr::Function(self.parse_function(
                             depth + 1,
@@ -1188,7 +1215,7 @@ impl<'a> Parser<'a> {
                             false,
                             false,
                             true,
-                            false,
+                            is_generator,
                         )?));
                     }
                     if !self.cur.newline_before {
@@ -2296,7 +2323,10 @@ fn propagate_strict_stmt(stmt: &mut Stmt) {
             }
             propagate_strict_stmt(body);
         }
-        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
             if let ForLeft::Expr(expr) = left {
                 propagate_strict_expr(expr);
             }
@@ -2668,7 +2698,10 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
             }
             enforce_strict_stmt(body)
         }
-        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
             if let ForLeft::Expr(expr) = left {
                 enforce_strict_expr(expr)?;
             }

@@ -413,7 +413,12 @@ impl Compiler {
                 Vec::new(),
             ),
             Stmt::ForIn { left, right, body } => self.compile_for_in(left, right, body, Vec::new()),
-            Stmt::ForOf { left, right, body } => self.compile_for_of(left, right, body, Vec::new()),
+            Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => self.compile_for_of(left, right, body, Vec::new(), *is_await),
             Stmt::Continue(label) => self.jump_loop(label.as_deref(), true),
             Stmt::Break(label) => self.jump_loop(label.as_deref(), false),
             Stmt::Return(expr) => {
@@ -807,8 +812,12 @@ impl Compiler {
         right: &Expr,
         body: &Stmt,
         labels: Vec<String>,
+        is_await: bool,
     ) -> Result<(), CompileError> {
         reject_bare_lexical(body)?;
+        if is_await {
+            return self.compile_for_await_of(left, right, body, labels);
+        }
         let iterable = self.compile_expr(right)?;
         let iter = self.reg()?;
         self.emit(Op::GetIterator {
@@ -842,6 +851,93 @@ impl Compiler {
         let _ = self.jump(loop_pc);
         let close_pc = self.here()?;
         self.patch(done, close_pc)?;
+        self.emit(Op::IterClose { iter });
+        let end_pc = self.here()?;
+        self.finish_loop(loop_pc, end_pc)
+    }
+
+    /// `for await (… of …)` (ECMA-262 §14.7.5.7): each step calls the
+    /// iterator's `next`, awaits the result promise, and reads `done`/`value`
+    /// off the resolved object. Iterator acquisition uses the same protocol
+    /// walk as sync iteration — async iterators chain `Symbol.iterator` to
+    /// `this` through `%IteratorPrototype%`, while sync iterables step through
+    /// their own `next` and have their results awaited, which matches the
+    /// async-from-sync wrapper's observable stepping order.
+    fn compile_for_await_of(
+        &mut self,
+        left: &ForLeft,
+        right: &Expr,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        let iterable = self.compile_expr(right)?;
+        let iter = self.reg()?;
+        self.emit(Op::GetIterator {
+            dst: iter,
+            src: iterable,
+        });
+        let loop_pc = self.here()?;
+        // result = await iter.next()
+        let next_method = self.reg()?;
+        let key_next = self.intern_string("next")?;
+        self.emit(Op::GetProp {
+            dst: next_method,
+            obj: iter,
+            key: key_next,
+        });
+        let raw = self.reg()?;
+        self.emit(Op::ArgMark);
+        self.emit(Op::Call {
+            dst: raw,
+            callee: next_method,
+            this_reg: iter,
+            mode: CALL_METHOD,
+        });
+        let resolved = self.reg()?;
+        self.emit(Op::Await {
+            dst: resolved,
+            src: raw,
+        });
+        // if resolved.done → exit
+        let done_val = self.reg()?;
+        let key_done = self.intern_string("done")?;
+        self.emit(Op::GetProp {
+            dst: done_val,
+            obj: resolved,
+            key: key_done,
+        });
+        let skip_body = self.emit(Op::JumpIf {
+            src: done_val,
+            pc: 0,
+            when: WHEN_TRUTHY,
+        });
+        let value = self.reg()?;
+        let key_value = self.intern_string("value")?;
+        self.emit(Op::GetProp {
+            dst: value,
+            obj: resolved,
+            key: key_value,
+        });
+        let lexical = matches!(
+            left,
+            ForLeft::Decl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            }
+        );
+        let outer = self.env_depth;
+        if lexical {
+            self.enter();
+        }
+        self.bind_for_left(left, value)?;
+        self.push_loop(labels, outer, outer, true, Some(iter));
+        self.compile_stmt(body)?;
+        if lexical {
+            self.leave();
+        }
+        let _ = self.jump(loop_pc);
+        let close_pc = self.here()?;
+        self.patch(skip_body, close_pc)?;
         self.emit(Op::IterClose { iter });
         let end_pc = self.here()?;
         self.finish_loop(loop_pc, end_pc)
@@ -999,7 +1095,12 @@ impl Compiler {
                 body,
             } => self.compile_for(init.as_ref(), test.as_ref(), update.as_ref(), body, labels),
             Stmt::ForIn { left, right, body } => self.compile_for_in(left, right, body, labels),
-            Stmt::ForOf { left, right, body } => self.compile_for_of(left, right, body, labels),
+            Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => self.compile_for_of(left, right, body, labels, *is_await),
             Stmt::Switch {
                 discriminant,
                 cases,

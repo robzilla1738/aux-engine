@@ -25,11 +25,11 @@ use crate::cell::{
     KIND_PROMISE_RESOLVING, PromiseReaction, Slot,
 };
 use crate::native::{
-    N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT, N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT,
-    N_PROMISE_CAPABILITY_EXECUTOR, N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN,
-    N_PROMISE_REASON_THROWER, N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION,
-    N_PROMISE_SETTLED_FULFILL_ELEMENT, N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK,
-    SYM_SPECIES,
+    N_AGEN_YIELD_FULFILL, N_AGEN_YIELD_REJECT, N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT,
+    N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT, N_PROMISE_CAPABILITY_EXECUTOR,
+    N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN, N_PROMISE_REASON_THROWER,
+    N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION, N_PROMISE_SETTLED_FULFILL_ELEMENT,
+    N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK, SYM_SPECIES,
 };
 use crate::value;
 
@@ -1871,12 +1871,19 @@ impl<'gc> Interp<'gc> {
             .frames
             .pop()
             .ok_or_else(|| host("await without a frame"))?;
-        let Some(promise) = frame.async_promise else {
-            return Err(host("suspended frame is not async"));
-        };
         self.envs.truncate(frame.entry_envs);
         self.arg_stack.truncate(frame.arg_base);
         self.marks.truncate(frame.mark_base);
+        let Some(promise) = frame.async_promise else {
+            // Async generator frames suspend at `await` without an async result
+            // promise: the generator object was delivered when the machine
+            // started, and resumption flows through the queue machine instead
+            // (ECMA-262 §27.6.3.3). Nothing is owed to a caller here.
+            if frame.generator.is_some() {
+                return Ok(());
+            }
+            return Err(host("suspended frame is not async"));
+        };
         if frame.async_suspended {
             return Ok(());
         }
@@ -2208,7 +2215,19 @@ impl<'gc> Interp<'gc> {
         } else {
             None
         };
-        let fallback = self.generator_proto;
+        let is_async_gen = match callee.cell {
+            Some(cell) => {
+                let func_id = self.scope.get(cell).map_err(fail_gc)?.func_id;
+                let meta = self.meta(func_id)?;
+                meta.is_async && meta.is_generator
+            }
+            None => false,
+        };
+        let fallback = if is_async_gen {
+            self.async_generator_proto
+        } else {
+            self.generator_proto
+        };
         let generator = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_GENERATOR);
             cell.proto = match proto_cell {
@@ -2217,6 +2236,9 @@ impl<'gc> Interp<'gc> {
             };
             cell.iter_index = 0;
             cell.iter_done = false;
+            if is_async_gen {
+                cell.primitive_id = 1;
+            }
             cell
         })?;
         // The capture serializes the generator object as its back-reference,
@@ -2283,6 +2305,263 @@ impl<'gc> Interp<'gc> {
         self.arg_stack.truncate(arg_base);
         self.marks.truncate(mark_base);
         self.frames.pop();
+        if self.is_async_generator(generator)? {
+            // ECMA-262 §27.6.3.7 `AsyncGeneratorYield`: the yielded value is
+            // awaited before the head-of-queue request settles — a yielded
+            // promise's fulfillment becomes the result value and its rejection
+            // rejects the request (yield Promise.reject(x) ~ throw x).
+            self.agen_yield_settle(generator, value)?;
+        }
+        Ok(())
+    }
+
+    /// `AsyncGeneratorYield` settlement: the yielded value passes through the
+    /// promise resolution procedure; fulfillment and rejection continuations
+    /// carry the generator so the head request settles exactly once the value
+    /// resolves (ECMA-262 §27.6.3.7 steps 7–10).
+    fn agen_yield_settle(
+        &mut self,
+        generator: Gc<'gc, JsCell>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        if !self.is_object(value)? {
+            // Non-objects are never thenables; settle directly (ECMA-262
+            // §27.6.3.7 — the await of a primitive resolves immediately).
+            return self.agen_settle(generator, Ok((value, false)));
+        }
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let resolved = self.promise_resolve_op(intrinsic, value)?;
+        let state = self
+            .scope
+            .alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_ASYNC_CONTINUATION);
+                cell.target = token.field(generator);
+                cell
+            })
+            .map_err(fail_gc)?;
+        let fulfill = self.native_promise_function(N_AGEN_YIELD_FULFILL, 1, state)?;
+        let reject = self.native_promise_function(N_AGEN_YIELD_REJECT, 1, state)?;
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(resolved, fulfill, reject, capability)
+    }
+
+    /// Continuation for a settled yield value: `state.target` is the generator
+    /// and the queue head resolves with the value or rejects with the reason.
+    pub(crate) fn agen_yield_continue(
+        &mut self,
+        callee: Val<'gc>,
+        argument: Val<'gc>,
+        rejection: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("async generator yield continuation without a cell"));
+        };
+        let generator = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("yield continuation missing its generator"))?;
+        if rejection {
+            self.agen_settle(generator, Err(argument))?;
+        } else {
+            self.agen_settle(generator, Ok((argument, false)))?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// Whether the generator cell belongs to an async generator: the
+    /// constructor marks it in `primitive_id` (ECMA-262 §27.6).
+    pub(crate) fn is_async_generator(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+    ) -> Result<bool, Fail<'gc>> {
+        let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+        Ok(cell.primitive_id == 1)
+    }
+
+    /// The pending request queue lives in the cell's spare slot as a plain
+    /// array of request objects `{mode, value, resolve, reject}`.
+    fn agen_queue(&mut self, gen_obj: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+        let existing = {
+            let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+            cell.parent.raw().raw()
+        };
+        let existing_val = self.value_from_parts(0, existing)?;
+        if self.is_object(existing_val)? {
+            return Ok(existing_val);
+        }
+        let array = self.new_array()?;
+        let Some(array_cell) = array.cell else {
+            return Err(host("array allocation"));
+        };
+        self.scope
+            .mutate_cell(gen_obj, |cell, token| {
+                cell.parent = token.field(array_cell);
+            })
+            .map_err(fail_gc)?;
+        Ok(array)
+    }
+
+    /// `AsyncGeneratorEnqueue` (ECMA-262 §27.6.3.2): append the completion
+    /// request, drive the queue when the generator is idle, and hand back the
+    /// promise immediately — execution results always arrive asynchronously.
+    pub(crate) fn agen_enqueue(
+        &mut self,
+        this: Val<'gc>,
+        argument: Val<'gc>,
+        mode: u8,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(gen_obj) = this.cell else {
+            return Err(self.type_error("Async generator method on incompatible receiver"));
+        };
+        if self.kind(gen_obj)? != KIND_GENERATOR || !self.is_async_generator(gen_obj)? {
+            return Err(self.type_error("Async generator method on incompatible receiver"));
+        }
+        let promise_cell = self.new_async_promise()?;
+        let promise = Val::from_cell(promise_cell);
+        let resolving = self.create_resolving_functions(promise)?;
+        let request = self.new_object()?;
+        self.create_data_str(request, "mode", Val::number(f64::from(mode)))?;
+        self.create_data_str(request, "value", argument)?;
+        self.create_data_str(request, "promise", promise)?;
+        self.create_data_str(request, "resolve", resolving.resolve)?;
+        self.create_data_str(request, "reject", resolving.reject)?;
+        let queue = self.agen_queue(gen_obj)?;
+        let length = self.length_of(queue)? as u32;
+        self.create_data_index(queue, length, request)?;
+        let (_, running) = {
+            let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+            (cell.iter_index, cell.iter_done)
+        };
+        if !running {
+            self.agen_step(gen_obj)?;
+        }
+        Ok(promise)
+    }
+
+    /// `AsyncGeneratorStart` / drain driver: initiate execution for the head
+    /// request when the generator is idle. Resolution never happens here —
+    /// the yield, completion, and throw paths settle the head promise so
+    /// await-parked execution resolves in exactly the same way.
+    fn agen_step(&mut self, gen_obj: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        let (state, running) = {
+            let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+            (cell.iter_index, cell.iter_done)
+        };
+        if running {
+            return Ok(());
+        }
+        let queue = self.agen_queue(gen_obj)?;
+        if self.length_of(queue)? == 0.0 {
+            return Ok(());
+        }
+        let head = self.get_index(queue, 0)?;
+        let mode_bits = self.get_str(head, "mode")?;
+        let mode = self.to_number(mode_bits)? as u8;
+        let value = self.get_str(head, "value")?;
+        self.scope
+            .mutate_cell(gen_obj, |cell, _| cell.iter_done = true)
+            .map_err(fail_gc)?;
+        let depth = self.frames.len();
+        let outcome = if state == 2 {
+            self.agen_settle(gen_obj, Ok((Val::undef(), true)))?;
+            Ok(())
+        } else {
+            self.generator_drive(gen_obj, value, mode, depth)
+        };
+        if let Err(fail) = outcome {
+            if matches!(fail, Fail::Throw(_)) {
+                let reason = match fail {
+                    Fail::Throw(reason) => reason,
+                    other => return Err(other),
+                };
+                self.agen_settle(gen_obj, Err(reason))?;
+                return Ok(());
+            }
+            return Err(fail);
+        }
+        Ok(())
+    }
+
+    /// Shift the head request and settle its promise. `Ok((value, done))`
+    /// fulfills with an iterator result; `Err(reason)` rejects. Afterwards the
+    /// queue drains: a completed generator resolves every pending request with
+    /// `{value: undefined, done: true}` (ECMA-262 §27.6.3.8).
+    pub(crate) fn agen_settle(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+        result: Result<(Val<'gc>, bool), Val<'gc>>,
+    ) -> Result<(), Fail<'gc>> {
+        let queue = self.agen_queue(gen_obj)?;
+        if self.length_of(queue)? == 0.0 {
+            self.scope
+                .mutate_cell(gen_obj, |cell, _| cell.iter_done = false)
+                .map_err(fail_gc)?;
+            return Ok(());
+        }
+        let head = self.get_index(queue, 0)?;
+        self.array_shift_like(queue)?;
+        let promise = self.get_str(head, "promise")?;
+        let Some(promise_cell) = promise.cell else {
+            return Err(host("async generator request missing promise"));
+        };
+        let completed = match result {
+            Ok((value, done)) => {
+                let result_obj = self.iter_result(value, done)?;
+                self.fulfill_promise(promise_cell, result_obj)?;
+                done
+            }
+            Err(reason) => {
+                self.reject_promise(promise_cell, reason)?;
+                true
+            }
+        };
+        if completed {
+            self.scope
+                .mutate_cell(gen_obj, |cell, _| cell.iter_index = 2)
+                .map_err(fail_gc)?;
+        }
+        self.scope
+            .mutate_cell(gen_obj, |cell, _| cell.iter_done = false)
+            .map_err(fail_gc)?;
+        if completed {
+            loop {
+                let queue = self.agen_queue(gen_obj)?;
+                if self.length_of(queue)? == 0.0 {
+                    break;
+                }
+                let next = self.get_index(queue, 0)?;
+                self.array_shift_like(queue)?;
+                let promise = self.get_str(next, "promise")?;
+                let Some(promise_cell) = promise.cell else {
+                    continue;
+                };
+                let result_obj = self.iter_result(Val::undef(), true)?;
+                self.fulfill_promise(promise_cell, result_obj)?;
+            }
+            return Ok(());
+        }
+        self.agen_step(gen_obj)
+    }
+
+    /// Pop the first element of a dense array object, renumbering the rest.
+    fn array_shift_like(&mut self, array: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let length = self.length_of(array)? as u32;
+        if length == 0 {
+            return Ok(());
+        }
+        for index in 1..length {
+            let value = self.get_index(array, index)?;
+            self.create_data_index(array, index - 1, value)?;
+        }
+        self.delete_index(array, length - 1)?;
+        if let Some(cell) = array.cell {
+            self.scope
+                .mutate_cell(cell, |object, _| {
+                    object.length = f64::from(length - 1);
+                })
+                .map_err(fail_gc)?;
+        }
         Ok(())
     }
 

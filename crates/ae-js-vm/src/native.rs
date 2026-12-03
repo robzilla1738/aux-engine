@@ -299,6 +299,11 @@ pub(crate) const N_ASYNC_RESUME_REJECT: u32 = 270;
 pub(crate) const N_ASYNC_FUNCTION: u32 = 271;
 pub(crate) const N_GEN_FUNCTION: u32 = 360;
 pub(crate) const N_ASYNC_GEN_FUNCTION: u32 = 361;
+pub(crate) const N_AGEN_NEXT: u32 = 362;
+pub(crate) const N_AGEN_RETURN: u32 = 363;
+pub(crate) const N_AGEN_THROW: u32 = 364;
+pub(crate) const N_AGEN_YIELD_FULFILL: u32 = 365;
+pub(crate) const N_AGEN_YIELD_REJECT: u32 = 366;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -438,6 +443,9 @@ pub(crate) struct Boot {
     pub generator_function_proto: Root<JsCell>,
     pub generator_function_ctor: Root<JsCell>,
     pub iterator_proto: Root<JsCell>,
+    pub async_generator_proto: Root<JsCell>,
+    pub async_generator_function_proto: Root<JsCell>,
+    pub async_generator_function_ctor: Root<JsCell>,
     pub async_function_ctor: Root<JsCell>,
     pub array_proto: Root<JsCell>,
     pub string_proto: Root<JsCell>,
@@ -564,6 +572,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let generator_function_proto = generator_intrinsics.fn_proto;
     let generator_function_ctor = generator_intrinsics.ctor;
     let iterator_proto = generator_intrinsics.iterator_proto;
+    let async_gen = install_async_generator_intrinsics(
+        scope,
+        function_proto,
+        function_ctor,
+        iterator_proto,
+        string_proto,
+    )?;
+    let async_generator_proto = async_gen.proto;
+    let async_generator_function_proto = async_gen.fn_proto;
+    let async_generator_function_ctor = async_gen.ctor;
     let array_ctor = ctor(scope, "Array", 1, N_ARRAY, function_proto, array_proto)?;
     let string_ctor = ctor(scope, "String", 1, N_STRING, function_proto, string_proto)?;
     let number_ctor = ctor(scope, "Number", 1, N_NUMBER, function_proto, number_proto)?;
@@ -1898,6 +1916,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         generator_function_proto: scope.root(generator_function_proto)?,
         generator_function_ctor: scope.root(generator_function_ctor)?,
         iterator_proto: scope.root(iterator_proto)?,
+        async_generator_proto: scope.root(async_generator_proto)?,
+        async_generator_function_proto: scope.root(async_generator_function_proto)?,
+        async_generator_function_ctor: scope.root(async_generator_function_ctor)?,
         async_function_ctor: scope.root(async_function_ctor)?,
         array_proto: scope.root(array_proto)?,
         string_proto: scope.root(string_proto)?,
@@ -2357,6 +2378,11 @@ pub(crate) fn call<'gc>(
         N_ASYNC_GEN_FUNCTION => {
             vm.create_dynamic_function(args, true, true, callee, new_target, construct)
         }
+        N_AGEN_NEXT => vm.agen_enqueue(this, arg(0), 0),
+        N_AGEN_RETURN => vm.agen_enqueue(this, arg(0), 2),
+        N_AGEN_THROW => vm.agen_enqueue(this, arg(0), 1),
+        N_AGEN_YIELD_FULFILL => vm.agen_yield_continue(callee, arg(0), false),
+        N_AGEN_YIELD_REJECT => vm.agen_yield_continue(callee, arg(0), true),
         N_STORAGE => vm.storage_constructor(),
         N_STORAGE_LENGTH => vm.storage_length_method(this),
         N_STORAGE_KEY => vm.storage_key_method(this, arg(0)),
@@ -8249,6 +8275,87 @@ fn install_generator_intrinsics<'gc>(
         fn_proto,
         ctor,
         iterator_proto,
+    })
+}
+
+pub(crate) struct AsyncGenIntrinsics<'gc> {
+    pub proto: Gc<'gc, JsCell>,
+    pub fn_proto: Gc<'gc, JsCell>,
+    pub ctor: Gc<'gc, JsCell>,
+}
+
+fn install_async_generator_intrinsics<'gc>(
+    scope: &mut GcScope<'gc>,
+    function_proto: Gc<'gc, JsCell>,
+    function_ctor: Gc<'gc, JsCell>,
+    iterator_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+) -> Result<AsyncGenIntrinsics<'gc>, GcError> {
+    // Spec chain (ECMA-262 §27.7.2, §27.7.3): %AsyncGenerator% below
+    // %AsyncIteratorPrototype%-shaped wiring — here the iterator prototype
+    // carries @@asyncIterator identity — %AsyncGeneratorFunction.prototype%
+    // below %Function.prototype%, %AsyncGeneratorFunction% below %Function%.
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, iterator_proto)?;
+    let next = make_fn(scope, "next", 1, N_AGEN_NEXT, function_proto, false)?;
+    def_gc(scope, proto, "next", next, true, false, true)?;
+    let r#return = make_fn(scope, "return", 2, N_AGEN_RETURN, function_proto, false)?;
+    def_gc(scope, proto, "return", r#return, true, false, true)?;
+    let throw = make_fn(scope, "throw", 1, N_AGEN_THROW, function_proto, false)?;
+    def_gc(scope, proto, "throw", throw, true, false, true)?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "AsyncGenerator".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+
+    let fn_proto = ordinary(scope)?;
+    set_proto(scope, fn_proto, function_proto)?;
+    def_gc(scope, fn_proto, "prototype", proto, false, false, true)?;
+    let fn_tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "AsyncGeneratorFunction".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        fn_proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        fn_tag,
+        false,
+        false,
+        true,
+    )?;
+    def_gc(scope, proto, "constructor", fn_proto, false, false, true)?;
+
+    let ctor = make_fn(
+        scope,
+        "AsyncGeneratorFunction",
+        1,
+        N_ASYNC_GEN_FUNCTION,
+        function_ctor,
+        true,
+    )?;
+    def_gc(scope, ctor, "prototype", fn_proto, false, false, false)?;
+    def_gc(scope, fn_proto, "constructor", ctor, false, false, true)?;
+
+    Ok(AsyncGenIntrinsics {
+        proto,
+        fn_proto,
+        ctor,
     })
 }
 

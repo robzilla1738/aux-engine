@@ -100,6 +100,7 @@ pub(crate) const N_ARR_WITH: u32 = 283;
 pub(crate) const N_ARR_TO_REVERSED: u32 = 284;
 pub(crate) const N_ARR_TO_SORTED: u32 = 285;
 pub(crate) const N_ARR_TO_SPLICED: u32 = 286;
+pub(crate) const N_ARR_TO_STRING: u32 = 337;
 pub(crate) const N_DATE_CTOR: u32 = 287;
 pub(crate) const N_DATE_NOW: u32 = 288;
 pub(crate) const N_DATE_UTC: u32 = 289;
@@ -784,6 +785,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         string_proto,
         function_proto,
         &[
+            Method {
+                name: "toString",
+                id: N_ARR_TO_STRING,
+                length: 0,
+            },
             Method {
                 name: "push",
                 id: N_ARR_PUSH,
@@ -1979,6 +1985,7 @@ pub(crate) fn call<'gc>(
         N_ARR_SHIFT => array_shift(vm, this),
         N_ARR_UNSHIFT => array_unshift(vm, this, args),
         N_ARR_JOIN => array_join(vm, this, arg(0)),
+        N_ARR_TO_STRING => array_to_string(vm, this),
         N_ARR_MAP => array_map(vm, this, arg(0), arg(1)),
         N_ARR_FILTER => array_filter(vm, this, arg(0), arg(1)),
         N_ARR_REDUCE => array_reduce(vm, this, arg(0), args.get(1).copied()),
@@ -3179,48 +3186,58 @@ fn array_push<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let mut len = value::to_uint32(vm.length_of(this)?);
-    for value in args {
-        vm.set_index(this, len, *value)?;
-        len = len.saturating_add(1);
+    let mut len = array_len64(vm, this)?;
+    // `Set` operations for each appended element precede the length update,
+    // and the whole operation throws RangeError when the result would pass
+    // 2^53-1 (ECMA-262 §23.1.3.23 steps 2 and 6).
+    if len + args.len() as u64 > 9_007_199_254_740_991 {
+        return Err(vm.type_error("push exceeds the maximum length 2^53 - 1"));
     }
-    let n = f64::from(len);
+    for value in args {
+        vm.set_index64(this, len, *value)?;
+        len += 1;
+    }
+    let n = len as f64;
     vm.set_length(this, n)?;
     Ok(Val::number(n))
 }
 
 fn array_pop<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len64(vm, this)?;
     if len == 0 {
         vm.set_length(this, 0.0)?;
         return Ok(Val::undef());
     }
     let index = len - 1;
-    let value = vm.get_index(this, index)?;
-    vm.delete_index(this, index)?;
-    vm.set_length(this, f64::from(index))?;
+    let value = vm.get_index64(this, index)?;
+    vm.delete_index64(this, index)?;
+    vm.set_length(this, index as f64)?;
     Ok(value)
 }
 
 fn array_shift<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len64(vm, this)?;
     if len == 0 {
         vm.set_length(this, 0.0)?;
         return Ok(Val::undef());
     }
-    let first = vm.get_index(this, 0)?;
-    for index in 1..len {
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            vm.set_index(this, index - 1, value)?;
+    let first = vm.get_index64(this, 0)?;
+    // Ascending mirror of the unshift event scan: positions are observable
+    // only where the source key exists or the destination delete removes a
+    // key (ECMA-262 §23.1.3.30).
+    let events = vm.scan_events_fwd(this, len, 1)?;
+    for index in events {
+        if vm.has_index64(this, index)? {
+            let value = vm.get_index64(this, index)?;
+            vm.set_index64(this, index - 1, value)?;
         } else {
-            vm.delete_index(this, index - 1)?;
+            vm.delete_index64(this, index - 1)?;
         }
     }
-    vm.delete_index(this, len - 1)?;
-    vm.set_length(this, f64::from(len - 1))?;
+    vm.delete_index64(this, len - 1)?;
+    vm.set_length(this, (len - 1) as f64)?;
     Ok(first)
 }
 
@@ -3230,25 +3247,43 @@ fn array_unshift<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
-    let add = u32::try_from(args.len()).map_err(|_| host("unshift overflow"))?;
-    let mut index = len;
-    while index > 0 {
-        index -= 1;
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            vm.set_index(this, index + add, value)?;
+    let len = array_len64(vm, this)?;
+    let add = args.len() as u64;
+    // The spec scan descends k from len; a position is observable only when
+    // the source key exists (move) or the destination key exists (delete has
+    // an effect). Both families are sparse, so the scan processes exactly the
+    // union of the two event streams in descending order — every other
+    // position is a provable no-op (ECMA-262 §23.1.3.36).
+    let mut events = vm.scan_events_rev(this, len, add)?;
+    for index in events.drain(..) {
+        if vm.has_index64(this, index)? {
+            let value = vm.get_index64(this, index)?;
+            vm.set_index64(this, index + add, value)?;
         } else {
-            vm.delete_index(this, index + add)?;
+            vm.delete_index64(this, index + add)?;
         }
     }
     for (offset, value) in args.iter().copied().enumerate() {
-        let idx = u32::try_from(offset).map_err(|_| host("unshift overflow"))?;
-        vm.set_index(this, idx, value)?;
+        vm.set_index64(this, offset as u64, value)?;
     }
-    let n = f64::from(len.saturating_add(add));
+    let n = len as f64 + add as f64;
     vm.set_length(this, n)?;
     Ok(Val::number(n))
+}
+
+/// `Array.prototype.toString` (ECMA-262 §23.1.3.33): delegates to the
+/// receiver's own-or-inherited `join` when callable, falling back to the
+/// generic object tag conversion otherwise — so overridden joins and
+/// array-likes both observe the spec ordering.
+fn array_to_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let join = vm.get_str(this, "join")?;
+    if vm.is_callable(join)? {
+        return vm.call_value(join, this, &[], CallMode::Call);
+    }
+    let tag = vm.brand(this)?;
+    let text = format!("[object {tag}]");
+    vm.new_string(&text)
 }
 
 fn array_join<'gc>(
@@ -3262,7 +3297,7 @@ fn array_join<'gc>(
     } else {
         vm.to_string(sep)?
     };
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let mut out = String::new();
     // Separators depend only on index, never on presence: exactly `index`
     // separators precede the content at `index`, and `len - 1` total exist.
@@ -3308,7 +3343,7 @@ fn array_map<'gc>(
         return Err(vm.type_error("Array.prototype.map callback is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let out = vm.new_array()?;
     let mut index = 0u32;
     while index < len {
@@ -3344,7 +3379,7 @@ fn array_filter<'gc>(
         return Err(vm.type_error("Array.prototype.filter callback is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let out = vm.new_array()?;
     let mut next = 0u32;
     let mut index = 0u32;
@@ -3383,7 +3418,7 @@ fn array_reduce<'gc>(
         return Err(vm.type_error("Array.prototype.reduce callback is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let mut acc = initial;
     let mut index = 0u32;
     while index < len {
@@ -3420,7 +3455,7 @@ fn array_each<'gc>(
         return Err(vm.type_error("Array.prototype.forEach callback is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let mut index = 0u32;
     while index < len {
         if let Some(jumped) = vm.sparse_jump(this, index, len)? {
@@ -3451,7 +3486,7 @@ fn array_slice<'gc>(
     has_end: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let from = clamp_index(len, vm.to_integer(start)?);
     let to = if has_end {
         clamp_index(len, vm.to_integer(end)?)
@@ -3499,7 +3534,7 @@ fn array_scan<'gc>(
     scan: ArrayScan,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     if !vm.is_callable(callback)? {
         let name = match scan {
             ArrayScan::Find => "find",
@@ -3555,7 +3590,7 @@ fn array_flat<'gc>(
     depth: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let depth = if vm.is_undefined(depth) {
         1.0
     } else {
@@ -3575,7 +3610,7 @@ fn array_flat_map<'gc>(
     this_arg: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     if !vm.is_callable(mapper)? {
         return Err(vm.type_error("Array.prototype.flatMap callback is not a function"));
     }
@@ -3692,25 +3727,25 @@ fn array_reduce_right<'gc>(
         return Err(vm.type_error("Array.prototype.reduceRight callback is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len64(vm, this)?;
     let mut acc = initial;
     let mut index = len;
     while index > 0 {
         index -= 1;
         if let Some(jumped) = vm.sparse_jump_rev(this, index)? {
-            if jumped == u32::MAX {
+            if jumped == u64::MAX {
                 break;
             }
             index = jumped;
         }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
+        if vm.has_index64(this, index)? {
+            let value = vm.get_index64(this, index)?;
             acc = Some(match acc {
                 None => value,
                 Some(prev) => vm.call_value(
                     callback,
                     Val::undef(),
-                    &[prev, value, Val::number(f64::from(index)), this],
+                    &[prev, value, Val::number(index as f64), this],
                     CallMode::Call,
                 )?,
             });
@@ -3722,6 +3757,53 @@ fn array_reduce_right<'gc>(
 /// `Array.prototype.lastIndexOf` (ECMA-262 §23.1.3.17). The fromIndex is
 /// clamped to `len - 1` rather than `len`; negative values count back from
 /// the end, and a still-negative result means no search happens at all.
+/// `ToLength` of the receiver's `length` property, saturated to the array-index
+/// domain: negatives clamp to 0 and values beyond u32::MAX saturate, since no
+/// array index can exist at or above 2^32 (ECMA-262 §7.1.15, §6.1.7).
+/// Full `ToLength` result in the extended scan domain, clamped to 2^53-1
+/// (ECMA-262 §7.1.15). Generic array methods on array-likes can legally scan
+/// positions beyond the u32 array-index range.
+/// `clamp_index` in the extended scan domain (ECMA-262 §23.1.3.17 step 5):
+/// positive fromIndex truncates and clamps into `0..len`, negative counts
+/// back from the end with still-negative meaning "scan everything".
+fn clamp_index64(len: u64, n: f64) -> u64 {
+    if n == f64::INFINITY {
+        return len;
+    }
+    if n == f64::NEG_INFINITY {
+        return 0;
+    }
+    if n >= 0.0 {
+        let pos = n.trunc();
+        if pos >= len as f64 { len } else { pos as u64 }
+    } else {
+        let back = len as f64 + n.trunc();
+        if back < 0.0 { 0 } else { back as u64 }
+    }
+}
+
+fn array_len64<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<u64, Fail<'gc>> {
+    let n = vm.length_of(this)?;
+    if n.is_nan() || n <= 0.0 {
+        return Ok(0);
+    }
+    if !n.is_finite() || n >= 9_007_199_254_740_991.0 {
+        return Ok(9_007_199_254_740_991);
+    }
+    Ok(n.trunc() as u64)
+}
+
+fn array_len<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<u32, Fail<'gc>> {
+    let n = vm.length_of(this)?;
+    if n.is_nan() || n <= 0.0 {
+        return Ok(0);
+    }
+    if !n.is_finite() || n >= f64::from(u32::MAX) {
+        return Ok(u32::MAX);
+    }
+    Ok(n.trunc() as u32)
+}
+
 fn array_last_index_of<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -3729,41 +3811,41 @@ fn array_last_index_of<'gc>(
     from: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len64(vm, this)?;
     if len == 0 {
         return Ok(Val::number(-1.0));
     }
     let n = if vm.is_undefined(from) {
-        f64::from(len) - 1.0
+        len as f64 - 1.0
     } else {
         vm.to_integer(from)?
     };
-    let len_f = f64::from(len);
+    let len_f = len as f64;
     let start = if n == f64::INFINITY || n >= len_f {
         len - 1
     } else if n == f64::NEG_INFINITY {
         return Ok(Val::number(-1.0));
     } else if n >= 0.0 {
-        value::to_uint32(n).min(len - 1)
+        (n as u64).min(len - 1)
     } else {
         let back = len_f + n;
         if back < 0.0 {
             return Ok(Val::number(-1.0));
         }
-        value::to_uint32(back)
+        back as u64
     };
     let mut index = start;
     loop {
         if let Some(jumped) = vm.sparse_jump_rev(this, index)? {
-            if jumped == u32::MAX {
+            if jumped == u64::MAX {
                 break;
             }
             index = jumped;
         }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
+        if vm.has_index64(this, index)? {
+            let value = vm.get_index64(this, index)?;
             if vm.strict_eq(value, search)? {
-                return Ok(Val::number(f64::from(index)));
+                return Ok(Val::number(index as f64));
             }
         }
         if index == 0 {
@@ -3787,28 +3869,28 @@ fn array_scan_rev<'gc>(
         return Err(vm.type_error("Array.prototype.findLast callback is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len64(vm, this)?;
     let mut index = len;
     while index > 0 {
         index -= 1;
         if let Some(jumped) = vm.sparse_jump_rev(this, index)? {
-            if jumped == u32::MAX {
+            if jumped == u64::MAX {
                 break;
             }
             index = jumped;
         }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
+        if vm.has_index64(this, index)? {
+            let value = vm.get_index64(this, index)?;
             let hit = vm.call_value(
                 callback,
                 this_arg,
-                &[value, Val::number(f64::from(index)), this],
+                &[value, Val::number(index as f64), this],
                 CallMode::Call,
             )?;
             let yes = vm.to_boolean(hit)?;
             match scan {
                 ArrayScan::Find if yes => return Ok(value),
-                ArrayScan::FindIndex if yes => return Ok(Val::number(f64::from(index))),
+                ArrayScan::FindIndex if yes => return Ok(Val::number(index as f64)),
                 _ => {}
             }
         }
@@ -3826,7 +3908,7 @@ fn array_scan_rev<'gc>(
 /// code can observe plain-data intermediate states.
 fn array_reverse<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     if len > 65536 && vm.sparse_jump(this, 0, len)?.is_some() {
         let mut present = Vec::new();
         let mut index = 0u32;
@@ -3895,8 +3977,8 @@ fn array_fill<'gc>(
     end: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
-    let start = clamp_index(
+    let len = array_len64(vm, this)?;
+    let start = clamp_index64(
         len,
         if vm.is_undefined(start) {
             0.0
@@ -3904,17 +3986,17 @@ fn array_fill<'gc>(
             vm.to_integer(start)?
         },
     );
-    let end = clamp_index(
+    let end = clamp_index64(
         len,
         if vm.is_undefined(end) {
-            f64::from(len)
+            len as f64
         } else {
             vm.to_integer(end)?
         },
     );
     let mut index = start;
     while index < end {
-        vm.set_index(this, index, value)?;
+        vm.set_index64(this, index, value)?;
         index += 1;
     }
     Ok(this)
@@ -3931,13 +4013,13 @@ fn array_copy_within<'gc>(
     end: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
-    let to = clamp_index(len, vm.to_integer(target)?);
-    let from = clamp_index(len, vm.to_integer(from)?);
-    let final_ = clamp_index(
+    let len = array_len64(vm, this)?;
+    let to = clamp_index64(len, vm.to_integer(target)?);
+    let from = clamp_index64(len, vm.to_integer(from)?);
+    let final_ = clamp_index64(
         len,
         if vm.is_undefined(end) {
-            f64::from(len)
+            len as f64
         } else {
             vm.to_integer(end)?
         },
@@ -3953,22 +4035,22 @@ fn array_copy_within<'gc>(
             step -= 1;
             let from_i = from + step;
             let to_i = to + step;
-            if vm.has_index(this, from_i)? {
-                let value = vm.get_index(this, from_i)?;
-                vm.set_index(this, to_i, value)?;
+            if vm.has_index64(this, from_i)? {
+                let value = vm.get_index64(this, from_i)?;
+                vm.set_index64(this, to_i, value)?;
             } else {
-                vm.delete_index(this, to_i)?;
+                vm.delete_index64(this, to_i)?;
             }
         }
     } else {
         for step in 0..count {
             let from_i = from + step;
             let to_i = to + step;
-            if vm.has_index(this, from_i)? {
-                let value = vm.get_index(this, from_i)?;
-                vm.set_index(this, to_i, value)?;
+            if vm.has_index64(this, from_i)? {
+                let value = vm.get_index64(this, from_i)?;
+                vm.set_index64(this, to_i, value)?;
             } else {
-                vm.delete_index(this, to_i)?;
+                vm.delete_index64(this, to_i)?;
             }
         }
     }
@@ -3985,7 +4067,7 @@ fn array_splice<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let arg = |i: usize| args.get(i).copied().unwrap_or_else(Val::undef);
     let actual_start = clamp_index(
         len,
@@ -4005,45 +4087,65 @@ fn array_splice<'gc>(
         }
     };
     let removed = vm.new_array()?;
-    for k in 0..delete_count {
-        let from = actual_start + k;
-        if vm.has_index(this, from)? {
-            let value = vm.get_index(this, from)?;
-            vm.create_data_index(removed, k, value)?;
+    // Hole positions copy nothing, so the extraction scan walks present keys
+    // exactly rather than every position in the deleted range.
+    let extract_lo = u64::from(actual_start);
+    let extract_hi = extract_lo + u64::from(delete_count);
+    for key in vm.numeric_keys_in_range(this, extract_lo, extract_hi)? {
+        if vm.has_index64(this, key)? {
+            let value = vm.get_index64(this, key)?;
+            vm.create_data_index(removed, (key - extract_lo) as u32, value)?;
         }
     }
     vm.set_length(removed, f64::from(delete_count))?;
     if insert_count < delete_count {
         let shift = delete_count - insert_count;
-        let mut k = actual_start;
-        while k < len - delete_count {
-            let from = k + delete_count;
-            let to = k + insert_count;
-            if vm.has_index(this, from)? {
-                let value = vm.get_index(this, from)?;
-                vm.set_index(this, to, value)?;
+        let lo = u64::from(actual_start);
+        let hi = u64::from(len - delete_count);
+        for k in vm.scan_events_range(
+            this,
+            lo,
+            hi,
+            u64::from(delete_count),
+            u64::from(insert_count),
+            false,
+        )? {
+            let from = k + u64::from(delete_count);
+            let to = k + u64::from(insert_count);
+            if vm.has_index64(this, from)? {
+                let value = vm.get_index64(this, from)?;
+                vm.set_index64(this, to, value)?;
             } else {
-                vm.delete_index(this, to)?;
+                vm.delete_index64(this, to)?;
             }
-            k += 1;
         }
-        let mut k = len;
-        while k > len - shift {
-            k -= 1;
-            vm.delete_index(this, k)?;
+        // The vacated tail deletes are no-ops where already absent, so only
+        // present keys in the range need the operation.
+        let tail_lo = u64::from(len - shift);
+        for key in vm.numeric_keys_in_range(this, tail_lo, u64::from(len))? {
+            vm.delete_index64(this, key)?;
         }
     } else if insert_count > delete_count {
-        let mut k = len - delete_count;
-        while k > actual_start {
-            let from = k + delete_count - 1;
-            let to = k + insert_count - 1;
-            if vm.has_index(this, from)? {
-                let value = vm.get_index(this, from)?;
-                vm.set_index(this, to, value)?;
+        // Scan variable j = k - 1 reparametrizes the spec loop into
+        // `j in [start, len-delete)` descending with the same offsets.
+        let lo = u64::from(actual_start);
+        let hi = u64::from(len - delete_count);
+        for k in vm.scan_events_range(
+            this,
+            lo,
+            hi,
+            u64::from(delete_count),
+            u64::from(insert_count),
+            true,
+        )? {
+            let from = k + u64::from(delete_count);
+            let to = k + u64::from(insert_count);
+            if vm.has_index64(this, from)? {
+                let value = vm.get_index64(this, from)?;
+                vm.set_index64(this, to, value)?;
             } else {
-                vm.delete_index(this, to)?;
+                vm.delete_index64(this, to)?;
             }
-            k -= 1;
         }
     }
     for (i, item) in args.iter().skip(2).enumerate() {
@@ -4067,7 +4169,7 @@ fn array_sort<'gc>(
         return Err(vm.type_error("Array.prototype.sort comparator is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let mut items: Vec<Val<'gc>> = Vec::new();
     let mut index = 0u32;
     while index < len {
@@ -4208,7 +4310,7 @@ fn array_with<'gc>(
     value: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let n = vm.to_integer(index)?;
     let len_f = f64::from(len);
     let actual = if n >= 0.0 {
@@ -4232,7 +4334,7 @@ fn array_with<'gc>(
 /// holes reverse into `undefined` values, not holes.
 fn array_to_reversed<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let out = vm.new_array()?;
     let mut index = 0u32;
     while index < len {
@@ -4257,7 +4359,7 @@ fn array_to_sorted<'gc>(
         return Err(vm.type_error("Array.prototype.toSorted comparator is not a function"));
     }
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let out = dense_copy(vm, this, len)?;
     let sorted = array_sort(vm, out, comparator)?;
     Ok(sorted)
@@ -4271,7 +4373,7 @@ fn array_to_spliced<'gc>(
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     let copy = dense_copy(vm, this, len)?;
     array_splice(vm, copy, args)?;
     Ok(copy)
@@ -5051,7 +5153,7 @@ fn array_at<'gc>(
     index: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     // Spec: ECMA-262 §7.1.25 `ToAbsoluteIndex`. Non-finite values stay put.
     let mut k = vm.to_integer(index)?;
     if k.is_finite() && k < 0.0 {
@@ -5070,11 +5172,11 @@ fn array_index_of<'gc>(
     from: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len64(vm, this)?;
     if len == 0 {
         return Ok(Val::number(-1.0));
     }
-    let mut index = clamp_index(
+    let mut index = clamp_index64(
         len,
         if vm.is_undefined(from) {
             0.0
@@ -5083,16 +5185,16 @@ fn array_index_of<'gc>(
         },
     );
     while index < len {
-        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-            if jumped >= len {
+        if let Some(jumped) = vm.sparse_jump_fwd64(this, index)? {
+            if jumped == u64::MAX || jumped >= len {
                 break;
             }
             index = jumped;
         }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
+        if vm.has_index64(this, index)? {
+            let value = vm.get_index64(this, index)?;
             if vm.strict_eq(value, search)? {
-                return Ok(Val::number(f64::from(index)));
+                return Ok(Val::number(index as f64));
             }
         }
         index = index.saturating_add(1);
@@ -5107,7 +5209,7 @@ fn array_includes<'gc>(
     from: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
-    let len = value::to_uint32(vm.length_of(this)?);
+    let len = array_len(vm, this)?;
     if len == 0 {
         return Ok(Val::bool(false));
     }

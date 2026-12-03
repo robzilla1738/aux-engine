@@ -523,18 +523,9 @@ impl<'gc> Interp<'gc> {
         if !matches!(kind, KIND_ARRAY | KIND_ORDINARY | KIND_ARGUMENTS) {
             return Ok(false);
         }
-        // Own numeric properties may live in `props` (object-literal numeric keys
-        // are stored as strings) rather than `elements`; their presence makes the
-        // elements-only scan incomplete, so the fast path must not apply.
-        let own_has_numeric_props = {
-            let guard = self.scope.get(cell).map_err(fail_gc)?;
-            guard.props.iter().any(|prop| {
-                matches!(&prop.key, Key::Str(text) if text.as_bytes().first().is_some_and(u8::is_ascii_digit))
-            })
-        };
-        if own_has_numeric_props {
-            return Ok(false);
-        }
+        // Own numeric properties in `props` are not disqualifying: the scan
+        // jumps land on them exactly as jump targets. Non-canonical numeric
+        // keys can never be produced by integer scan positions.
         let mut current = self.proto_of(cell)?;
         let mut depth = 0u32;
         while let Some(proto) = current {
@@ -575,12 +566,28 @@ impl<'gc> Interp<'gc> {
         };
         let next = {
             let guard = self.scope.get(cell).map_err(fail_gc)?;
-            guard
+            // Keys can live in either keyspace: `elements` holds array-index
+            // keys while object-literal numeric properties land in `props` as
+            // strings. Both are exact landing targets; holes are skipped.
+            let mut best = guard
                 .elements
                 .range(index..len)
                 .next()
                 .map(|(key, _)| *key)
-                .unwrap_or(len)
+                .unwrap_or(len);
+            for prop in &guard.props {
+                if let Key::Str(text) = &prop.key {
+                    if let Some(value) = canonical_scan_key(text) {
+                        if value < u64::from(len) && value >= u64::from(index) {
+                            let narrow = value as u32;
+                            if narrow < best {
+                                best = narrow;
+                            }
+                        }
+                    }
+                }
+            }
+            best
         };
         Ok(Some(next))
     }
@@ -589,27 +596,277 @@ impl<'gc> Interp<'gc> {
     /// own element index in `0..=index`, or `u32::MAX` when none exists in
     /// range (the scan is finished). Same eligibility rules; re-validated by
     /// callers per jump so mutation during iteration stays spec-exact.
+    /// Property key for a scan position in the extended integer domain:
+    /// positions below 2^32-1 are array indices; positions at or above it are
+    /// canonical numeric strings (ECMA-262 §6.1.7, §22.1.3).
+    pub(crate) fn has_index64(&mut self, obj: Val<'gc>, index: u64) -> Result<bool, Fail<'gc>> {
+        if index < 4_294_967_295 {
+            self.has(obj, &PKey::Index(index as u32))
+        } else {
+            self.has(obj, &PKey::Str(index.to_string()))
+        }
+    }
+
+    pub(crate) fn get_index64(&mut self, obj: Val<'gc>, index: u64) -> Result<Val<'gc>, Fail<'gc>> {
+        if index < 4_294_967_295 {
+            self.get(obj, PKey::Index(index as u32), obj)
+        } else {
+            self.get(obj, PKey::Str(index.to_string()), obj)
+        }
+    }
+
+    /// Own numeric keys in the half-open scan range `[lo, hi)`, sorted
+    /// ascending. Prototype-chain numeric properties are excluded by the
+    /// caller-visible eligibility contract: position-shift scans may only
+    /// compress positions whose absence is unobservable.
+    pub(crate) fn numeric_keys_in_range(
+        &mut self,
+        this: Val<'gc>,
+        lo: u64,
+        hi: u64,
+    ) -> Result<Vec<u64>, Fail<'gc>> {
+        let mut keys: Vec<u64> = Vec::new();
+        if let Some(cell) = this.cell {
+            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            for key in guard.elements.keys() {
+                let wide = u64::from(*key);
+                if wide >= lo && wide < hi {
+                    keys.push(wide);
+                }
+            }
+            for prop in &guard.props {
+                if let Key::Str(text) = &prop.key {
+                    if let Some(value) = canonical_scan_key(text) {
+                        if value >= lo && value < hi {
+                            keys.push(value);
+                        }
+                    }
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    /// Scan-variable events for a position-shifting loop of the form
+    /// `source = k + src_off, dest = k + dst_off` over `k in [lo, hi)`: the
+    /// scan positions where the source key exists (a move happens) or the
+    /// destination key exists (the hole-delete removes something). All other
+    /// positions are provable no-ops on ordinary objects. `descending` picks
+    /// the emission order; the caller's direction must match the spec loop.
+    pub(crate) fn scan_events_range(
+        &mut self,
+        this: Val<'gc>,
+        lo: u64,
+        hi: u64,
+        src_off: u64,
+        dst_off: u64,
+        descending: bool,
+    ) -> Result<Vec<u64>, Fail<'gc>> {
+        let mut keys: Vec<u64> = Vec::new();
+        if let Some(cell) = this.cell {
+            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            for key in guard.elements.keys() {
+                keys.push(u64::from(*key));
+            }
+            for prop in &guard.props {
+                if let Key::Str(text) = &prop.key {
+                    if let Some(value) = canonical_scan_key(text) {
+                        keys.push(value);
+                    }
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut events: Vec<u64> = Vec::new();
+        for key in &keys {
+            if let Some(k) = key.checked_sub(src_off) {
+                if k >= lo && k < hi {
+                    events.push(k);
+                }
+            }
+            if let Some(k) = key.checked_sub(dst_off) {
+                if k >= lo && k < hi {
+                    events.push(k);
+                }
+            }
+        }
+        if descending {
+            events.sort_unstable_by(|a, b| b.cmp(a));
+        } else {
+            events.sort_unstable();
+        }
+        events.dedup();
+        Ok(events)
+    }
+
+    /// Ascending counterpart of [`Interp::scan_events_rev`] for shift-style
+    /// scans: positions in `add..len` where the source key exists or where
+    /// the destination `index - add` holds an own numeric key, in ascending
+    /// order (ECMA-262 §23.1.3.30).
+    pub(crate) fn scan_events_fwd(
+        &mut self,
+        this: Val<'gc>,
+        len: u64,
+        add: u64,
+    ) -> Result<Vec<u64>, Fail<'gc>> {
+        let mut keys: Vec<u64> = Vec::new();
+        if let Some(cell) = this.cell {
+            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            for key in guard.elements.keys() {
+                keys.push(u64::from(*key));
+            }
+            for prop in &guard.props {
+                if let Key::Str(text) = &prop.key {
+                    if let Some(value) = canonical_scan_key(text) {
+                        keys.push(value);
+                    }
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut events: Vec<u64> = Vec::new();
+        for key in &keys {
+            if *key >= add && *key < len {
+                events.push(*key);
+            }
+            let dest_event = key.saturating_add(add);
+            if dest_event >= add && dest_event < len {
+                events.push(dest_event);
+            }
+        }
+        events.sort_unstable();
+        events.dedup();
+        Ok(events)
+    }
+
+    /// Event positions for a descending position-shifting scan (unshift and
+    /// friends): the union, in descending order, of (a) own numeric keys in
+    /// `0..len` and (b) positions `p` in `0..len` whose shift destination
+    /// `p + add` holds an own numeric key. Positions outside both families
+    /// are provable no-ops for ordinary objects: the source is absent and
+    /// the destination delete removes nothing. Prototype-chain numeric
+    /// properties make this inapplicable, so the eligibility guard gates it.
+    pub(crate) fn scan_events_rev(
+        &mut self,
+        this: Val<'gc>,
+        len: u64,
+        add: u64,
+    ) -> Result<Vec<u64>, Fail<'gc>> {
+        let mut keys: Vec<u64> = Vec::new();
+        if let Some(cell) = this.cell {
+            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            for key in guard.elements.keys() {
+                keys.push(u64::from(*key));
+            }
+            for prop in &guard.props {
+                if let Key::Str(text) = &prop.key {
+                    if let Some(value) = canonical_scan_key(text) {
+                        keys.push(value);
+                    }
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut events: Vec<u64> = Vec::new();
+        for key in &keys {
+            if *key < len {
+                events.push(*key);
+            }
+            if *key >= add {
+                let pos = *key - add;
+                if pos < len {
+                    events.push(pos);
+                }
+            }
+        }
+        events.sort_unstable_by(|a, b| b.cmp(a));
+        events.dedup();
+        Ok(events)
+    }
+
+    /// Reverse sparse-scan jump in the extended u64 scan domain. Returns the
+    /// next scan position at or below `index` that can observably hold a
+    /// property: the greatest key present either in `elements` or in own
+    /// digit-leading canonical numeric `props`. `u64::MAX` signals "scan
+    /// exhausted". The prototype chain must carry no indexed properties —
+    /// verified by the eligibility guard — so holes are unobservable and may
+    /// be skipped; own keys are landed on exactly, preserving accessor and
+    /// mutation semantics because the guard re-validates on every hop.
     pub(crate) fn sparse_jump_rev(
         &mut self,
         this: Val<'gc>,
-        index: u32,
-    ) -> Result<Option<u32>, Fail<'gc>> {
+        index: u64,
+    ) -> Result<Option<u64>, Fail<'gc>> {
         if !self.sparse_scan_eligible(this)? {
             return Ok(None);
         }
         let Some(cell) = this.cell else {
             return Ok(None);
         };
-        let next = {
+        let mut best = u64::MAX;
+        {
             let guard = self.scope.get(cell).map_err(fail_gc)?;
-            guard
-                .elements
-                .range(..=index)
-                .next_back()
-                .map(|(key, _)| *key)
-                .unwrap_or(u32::MAX)
+            if index < 4_294_967_295 {
+                if let Some((key, _)) = guard.elements.range(..=(index as u32)).next_back() {
+                    best = u64::from(*key);
+                }
+            } else if let Some((key, _)) = guard.elements.iter().next_back() {
+                best = u64::from(*key);
+            }
+            for prop in &guard.props {
+                if let Key::Str(text) = &prop.key {
+                    if let Some(value) = canonical_scan_key(text) {
+                        if value <= index && (best == u64::MAX || value > best) {
+                            best = value;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(best))
+    }
+
+    /// Forward sparse-scan jump in the extended u64 scan domain: smallest
+    /// observable key at or above `index`, or `u64::MAX` when exhausted.
+    pub(crate) fn sparse_jump_fwd64(
+        &mut self,
+        this: Val<'gc>,
+        index: u64,
+    ) -> Result<Option<u64>, Fail<'gc>> {
+        if !self.sparse_scan_eligible(this)? {
+            return Ok(None);
+        }
+        let Some(cell) = this.cell else {
+            return Ok(None);
         };
-        Ok(Some(next))
+        let mut best = u64::MAX;
+        {
+            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            if index <= 4_294_967_294 {
+                if let Some((key, _)) = guard.elements.range((index as u32)..).next() {
+                    best = u64::from(*key);
+                }
+            }
+            for prop in &guard.props {
+                if let Key::Str(text) = &prop.key {
+                    if let Some(value) = canonical_scan_key(text) {
+                        if value >= index && value < best {
+                            best = value;
+                        }
+                    }
+                }
+            }
+        }
+        if best == u64::MAX && index <= 4_294_967_294 {
+            // No keys at or above the position: jump past the dense domain end.
+            return Ok(Some(u64::MAX));
+        }
+        Ok(Some(best))
     }
 
     /// Whether the value is an object of the given cell kind.
@@ -648,6 +905,28 @@ impl<'gc> Interp<'gc> {
 
     pub(crate) fn delete_index(&mut self, obj: Val<'gc>, index: u32) -> Result<(), Fail<'gc>> {
         let _removed = self.delete(obj, PKey::Index(index), true)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_index64(
+        &mut self,
+        obj: Val<'gc>,
+        index: u64,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        if index < 4_294_967_295 {
+            self.set(obj, PKey::Index(index as u32), value, obj, true)
+        } else {
+            self.set(obj, PKey::Str(index.to_string()), value, obj, true)
+        }
+    }
+
+    pub(crate) fn delete_index64(&mut self, obj: Val<'gc>, index: u64) -> Result<(), Fail<'gc>> {
+        if index < 4_294_967_295 {
+            let _removed = self.delete(obj, PKey::Index(index as u32), true)?;
+        } else {
+            let _removed = self.delete(obj, PKey::Str(index.to_string()), true)?;
+        }
         Ok(())
     }
 
@@ -5825,4 +6104,32 @@ fn ast_new_target_expr(expr: &ae_js_syntax::Expr) -> bool {
             TemplatePart::Expr(expr) => ast_new_target_expr(expr),
         }),
     }
+}
+
+/// Parses a canonical numeric property key in the scan domain: ASCII digits in
+/// canonical form (no leading zeros except `"0"` itself) with a value below
+/// 2^53. Non-canonical numeric strings are never produced by integer scan
+/// positions, so they cannot participate in array-method scans.
+fn canonical_scan_key(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    if bytes.len() > 16 {
+        return None;
+    }
+    let mut value = 0u64;
+    for b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    if value >= 9_007_199_254_740_991 {
+        return None;
+    }
+    Some(value)
 }

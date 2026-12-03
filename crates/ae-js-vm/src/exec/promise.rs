@@ -2241,7 +2241,7 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn op_yield(&mut self, dst: u32, src: u32, delegate: bool) -> Result<(), Fail<'gc>> {
         let value = self.read_reg(src)?;
         if delegate {
-            return Err(self.type_error("yield* delegation is not yet implemented"));
+            return self.op_yield_delegate(dst, value);
         }
         let generator = {
             let frame = self
@@ -2338,6 +2338,262 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `yield*` first step (ECMA-262 §14.4.4 `Evaluation of YieldDelegate`):
+    /// acquire the synchronous iterator record for the operand, invoke `next`
+    /// with no arguments, and either suspend with the first produced value or
+    /// complete the delegation immediately when the iterator is already done.
+    fn op_yield_delegate(&mut self, dst: u32, operand: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let generator = {
+            let frame = self
+                .frames
+                .last()
+                .ok_or_else(|| host("yield without a frame"))?;
+            frame
+                .generator
+                .ok_or_else(|| host("yield bytecode escaped a generator frame"))?
+        };
+        let iterator = self.get_iterator(operand)?;
+        let next = self.get_str(iterator, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        // Spec note: the first `next` invocation passes no arguments at all;
+        // subsequent sends forward the received value as a single argument.
+        let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+        if !self.is_object(result)? {
+            return Err(self.type_error("Iterator result is not an object"));
+        }
+        let done_val = self.get_str(result, "done")?;
+        let done = self.to_boolean(done_val)?;
+        let value = self.get_str(result, "value")?;
+        if done {
+            // The delegation never suspends: `yield*` evaluates to the final
+            // value directly and the body continues.
+            return self.write_reg(dst, value);
+        }
+        // Store the iterator record on the generator object. `home` carries
+        // the iterator, the captured-target slot pair carries the next method,
+        // and `strict` — meaningless on a generator object — is the
+        // delegation-active flag.
+        self.scope
+            .mutate_cell(generator, |cell, token| {
+                if let Some(iter_cell) = iterator.cell {
+                    cell.home = token.field(iter_cell);
+                }
+                if let Some(next_cell) = next.cell {
+                    cell.captured_target = token.field(next_cell);
+                    cell.captured_target_imm = value::heap_bits(next_cell.compressed().raw());
+                } else {
+                    cell.captured_target = token.field_option(None);
+                    cell.captured_target_imm = next.bits;
+                }
+                cell.strict = true;
+            })
+            .map_err(fail_gc)?;
+        let continuation = self.capture_async_frame(dst)?;
+        let frame = self
+            .frames
+            .last()
+            .ok_or_else(|| host("yield without a frame"))?;
+        let entry_envs = frame.entry_envs;
+        let arg_base = frame.arg_base;
+        let mark_base = frame.mark_base;
+        self.scope
+            .mutate_cell(generator, |cell, token| {
+                cell.target = token.field(continuation);
+                write_slot(token, &mut cell.promise_result, value);
+                cell.iter_index = 1;
+            })
+            .map_err(fail_gc)?;
+        self.envs.truncate(entry_envs);
+        self.arg_stack.truncate(arg_base);
+        self.marks.truncate(mark_base);
+        self.frames.pop();
+        Ok(())
+    }
+
+    /// Resume a suspended-delegating generator (ECMA-262 §14.4.4 the
+    /// `YieldDelegate` loop). Successful inner results either re-yield — the
+    /// frame is untouched and the delivery slot simply updates — or finish
+    /// the delegation, restoring the frame with the final value. Throws from
+    /// inner method calls inject at the suspension point so enclosing
+    /// try/catch in the body observes them.
+    fn generator_drive_delegated(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+        argument: Val<'gc>,
+        mode: u8,
+        depth: usize,
+    ) -> Result<(), Fail<'gc>> {
+        let (iterator, next) = {
+            let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+            let iter = cell.home.raw().raw();
+            (
+                iter,
+                (cell.captured_target_imm, cell.captured_target.raw().raw()),
+            )
+        };
+        let iterator = self.value_from_parts(0, iterator)?;
+        let next = self.value_from_parts(next.0, next.1)?;
+        match mode {
+            0 => {
+                // Forward the sent value to the inner `next`.
+                match self.call_value(next, iterator, &[argument], CallMode::Call) {
+                    Ok(result) => self.delegate_result(gen_obj, result, depth),
+                    Err(Fail::Throw(error)) => self.delegate_inject(gen_obj, error, depth),
+                    Err(fail) => Err(fail),
+                }
+            }
+            1 => {
+                // Forward to inner `throw` when it exists; otherwise close the
+                // iterator and inject the exception at the suspension point.
+                let throw_method = self.get_str(iterator, "throw")?;
+                if self.is_callable(throw_method)? {
+                    match self.call_value(throw_method, iterator, &[argument], CallMode::Call) {
+                        Ok(result) => self.delegate_result(gen_obj, result, depth),
+                        Err(Fail::Throw(error)) => self.delegate_inject(gen_obj, error, depth),
+                        Err(fail) => Err(fail),
+                    }
+                } else {
+                    self.iter_close(iterator)?;
+                    self.delegate_inject(gen_obj, argument, depth)
+                }
+            }
+            _ => {
+                // `return` completion: forward to inner `return` when present.
+                let return_method = self.get_str(iterator, "return")?;
+                if self.is_callable(return_method)? {
+                    match self.call_value(return_method, iterator, &[argument], CallMode::Call) {
+                        Ok(result) => {
+                            if !self.is_object(result)? {
+                                let proto = self.type_error_proto;
+                                let error = self.make_error(
+                                    proto,
+                                    "TypeError",
+                                    "Iterator result is not an object",
+                                )?;
+                                return self.delegate_inject(gen_obj, error, depth);
+                            }
+                            let done_val = self.get_str(result, "done")?;
+                            let done = self.to_boolean(done_val)?;
+                            let value = self.get_str(result, "value")?;
+                            if done {
+                                self.delegate_return(gen_obj, value, depth)
+                            } else {
+                                // Not done: the forwarded return produced another
+                                // yielded value — deliver it and stay suspended.
+                                self.scope
+                                    .mutate_cell(gen_obj, |cell, token| {
+                                        write_slot(token, &mut cell.promise_result, value);
+                                    })
+                                    .map_err(fail_gc)?;
+                                Ok(())
+                            }
+                        }
+                        Err(Fail::Throw(error)) => self.delegate_inject(gen_obj, error, depth),
+                        Err(fail) => Err(fail),
+                    }
+                } else {
+                    self.delegate_return(gen_obj, argument, depth)
+                }
+            }
+        }
+    }
+
+    /// Shared result handling for delegated next/throw forwarding: a finished
+    /// iterator completes the delegation into the resume register, an
+    /// unfinished one re-yields without touching the frame.
+    fn delegate_result(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+        result: Val<'gc>,
+        depth: usize,
+    ) -> Result<(), Fail<'gc>> {
+        if !self.is_object(result)? {
+            let proto = self.type_error_proto;
+            let error = self.make_error(proto, "TypeError", "Iterator result is not an object")?;
+            return self.delegate_inject(gen_obj, error, depth);
+        }
+        let done_val = self.get_str(result, "done")?;
+        let done = self.to_boolean(done_val)?;
+        let value = self.get_str(result, "value")?;
+        if done {
+            // Delegation complete: restore the frame with the final value in
+            // the yield* destination register.
+            self.delegate_clear(gen_obj)?;
+            let continuation = self
+                .scope
+                .read_field(gen_obj, |cell| &cell.target)
+                .map_err(fail_gc)?
+                .ok_or_else(|| host("suspended generator missing its continuation"))?;
+            let values = self.continuation_values(continuation)?;
+            let (_depth, resume_dst) = self.restore_async_frame(&values)?;
+            self.write_reg(resume_dst, value)?;
+            self.run_until(depth)
+        } else {
+            self.scope
+                .mutate_cell(gen_obj, |cell, token| {
+                    write_slot(token, &mut cell.promise_result, value);
+                })
+                .map_err(fail_gc)?;
+            Ok(())
+        }
+    }
+
+    /// Inject an exception at the delegation suspension point: restore the
+    /// frame and raise so internal try/catch observes it.
+    fn delegate_inject(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+        error: Val<'gc>,
+        depth: usize,
+    ) -> Result<(), Fail<'gc>> {
+        self.delegate_clear(gen_obj)?;
+        let continuation = self
+            .scope
+            .read_field(gen_obj, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("suspended generator missing its continuation"))?;
+        let values = self.continuation_values(continuation)?;
+        self.restore_async_frame(&values)?;
+        self.exception = Some(error);
+        self.raise()?;
+        self.run_until(depth)
+    }
+
+    /// Complete the generator with a return completion at the suspension
+    /// point, running enclosing finally chains through the ordinary
+    /// return-completion machinery.
+    fn delegate_return(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+        value: Val<'gc>,
+        depth: usize,
+    ) -> Result<(), Fail<'gc>> {
+        self.delegate_clear(gen_obj)?;
+        let continuation = self
+            .scope
+            .read_field(gen_obj, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("suspended generator missing its continuation"))?;
+        let values = self.continuation_values(continuation)?;
+        self.restore_async_frame(&values)?;
+        self.do_return(value)?;
+        self.run_until(depth)
+    }
+
+    fn delegate_clear(&mut self, gen_obj: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(gen_obj, |cell, token| {
+                cell.strict = false;
+                cell.home = token.field_option(None);
+                cell.captured_target = token.field_option(None);
+                cell.captured_target_imm = value::undef();
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
     fn generator_drive(
         &mut self,
         gen_obj: Gc<'gc, JsCell>,
@@ -2419,6 +2675,10 @@ impl<'gc> Interp<'gc> {
                 return Ok(());
             }
         } else {
+            let delegating = self.scope.get(gen_obj).map_err(fail_gc)?.strict;
+            if delegating {
+                return self.generator_drive_delegated(gen_obj, argument, mode, depth);
+            }
             // Suspended: restore the captured continuation.
             let continuation = self
                 .scope

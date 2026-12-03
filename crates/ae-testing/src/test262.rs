@@ -592,7 +592,7 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
     );
     root.insert(
         "diagnostic_samples".to_owned(),
-        diagnostic_samples_json(matrix, 8),
+        diagnostic_samples_json(matrix, 4096),
     );
     format!("{}\n", to_json_string_pretty(&JsonValue::Object(root)))
 }

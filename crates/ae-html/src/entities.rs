@@ -48,6 +48,31 @@ pub const fn decode_numeric_codepoint(code: u32) -> char {
     }
 }
 
+/// Whether `name` exactly equals a WHATWG HTML5 named character reference
+/// (with or without its trailing semicolon as stored in the table).
+///
+/// Spec: WHATWG HTML §13.2.5.73.
+#[must_use]
+pub fn is_exact_named_entity(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first >= 128 {
+        return false;
+    }
+    let Some(&(start, end)) = FIRST_BYTE_BUCKETS.get(usize::from(first)) else {
+        return false;
+    };
+    if start == end {
+        return false;
+    }
+    let Some(bucket) = NAMED_ENTITIES.get(usize::from(start)..usize::from(end)) else {
+        return false;
+    };
+    bucket.iter().any(|(entity, _)| *entity == name)
+}
+
 /// Matches the longest WHATWG HTML5 named character reference at the start of `after_amp`
 /// (the slice immediately following `&`).
 ///

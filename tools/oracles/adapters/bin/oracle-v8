@@ -1,0 +1,3 @@
+#!/bin/sh
+# V8 reference-oracle entrypoint (differential runner protocol: <executable> <input>).
+exec node "$(dirname "$0")/../oracle-js-shell.ts" "$1" v8

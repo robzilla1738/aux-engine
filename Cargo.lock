@@ -323,6 +323,7 @@ name = "ae-testing"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-html",
  "ae-ipc-schema",
  "ae-js-syntax",
  "ae-js-vm",

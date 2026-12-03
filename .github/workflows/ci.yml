@@ -102,3 +102,88 @@ jobs:
           cargo +nightly miri test -p ae-base -p ae-ipc-schema --lib
           cargo +nightly miri test -p ae-testing --lib
           cargo +nightly miri test -p xtask
+
+  corpora-oracles:
+    name: Pinned corpora & reference oracles (${{ matrix.os-name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            os-name: macOS arm64
+          - os: ubuntu-24.04
+            os-name: Linux x86-64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm & Node
+        uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: "pnpm"
+
+      - name: Cache pinned corpora
+        uses: actions/cache@v4
+        with:
+          path: .corpora
+          key: corpora-${{ runner.os }}-${{ hashFiles('corpus-pins.toml') }}
+          restore-keys: corpora-${{ runner.os }}-
+
+      - name: Provision pinned corpora & reference oracles
+        run: node tools/ci/provision-corpora.ts --corpora-root .corpora --out target/provision-report.json
+
+      - name: Verify corpus pins in strict verify-only mode
+        run: node tools/ci/provision-corpora.ts --corpora-root .corpora --out target/provision-verify.json --verify-only
+
+      - name: Build oracle adapters and runners
+        run: cargo build --release --bin ae_oracle_js --bin ae-specgen --bin corpus_smoke
+
+      - name: js-completion differential oracle (aux vs V8 vs JavaScriptCore)
+        if: runner.os == 'macOS'
+        run: |
+          printf '%s' '{"caseId":"ci-js-smoke","kind":"js-completion","source":"print(1+2); print(\"x\".toUpperCase()); print(typeof Promise); print([1,2,3].map(function(n){return n*2}).join(\",\"));"}' > target/oracle-input.json
+          node tools/oracles/run-differential-oracle.ts \
+            --case-id ci-js-smoke --kind js-completion \
+            --input target/oracle-input.json --output target/oracle-differential.json \
+            --aux tools/oracles/adapters/bin/oracle-aux \
+            --reference v8=tools/oracles/adapters/bin/oracle-v8 \
+            --reference javascriptcore=tools/oracles/adapters/bin/oracle-jsc
+          cat target/oracle-differential.json
+
+      - name: js-completion differential oracle (aux vs V8)
+        if: runner.os == 'Linux'
+        run: |
+          printf '%s' '{"caseId":"ci-js-smoke","kind":"js-completion","source":"print(1+2); print(\"x\".toUpperCase()); print(typeof Promise); print([1,2,3].map(function(n){return n*2}).join(\",\"));"}' > target/oracle-input.json
+          node tools/oracles/run-differential-oracle.ts \
+            --case-id ci-js-smoke --kind js-completion \
+            --input target/oracle-input.json --output target/oracle-differential.json \
+            --aux tools/oracles/adapters/bin/oracle-aux \
+            --reference v8=tools/oracles/adapters/bin/oracle-v8
+          cat target/oracle-differential.json
+
+      - name: ae-specgen determinism gate (zero diffs across runs)
+        run: |
+          ./target/release/ae-specgen --emit target/specgen-run1
+          ./target/release/ae-specgen --emit target/specgen-run2
+          diff -r target/specgen-run1 target/specgen-run2
+
+      - name: Upload oracle & provisioning evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpora-oracle-evidence-${{ matrix.os-name }}
+          path: |
+            target/provision-report.json
+            target/provision-verify.json
+            target/oracle-differential.json
+          retention-days: 30

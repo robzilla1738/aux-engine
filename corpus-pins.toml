@@ -1,0 +1,62 @@
+# Pinned upstream conformance corpora and reference oracle binaries for Aux Engine.
+#
+# Spec: Aux Engine SPEC §24 (Conformance Suites, Differential Oracles).
+#
+# Every corpus is pinned to an exact upstream revision; every oracle binary is pinned
+# to an exact versioned download with a SHA-256 digest. Provisioning is performed by
+# `tools/ci/provision-corpora.ts` (clone/fetch) which verifies each pin before use.
+# Pin bumps are deliberate: update revision/version and digest together in one commit
+# with re-measured evidence. Never float to a moving branch.
+
+[corpus.test262]
+url = "https://github.com/tc39/test262"
+revision = "380d42b73e4b386bdd4364655ca130b03c3ba735"
+purpose = "ECMA-262 conformance suite (N01 harness, N08 Tier 0 acceptance, N13 four-tier gate)"
+
+[corpus.wpt]
+url = "https://github.com/web-platform-tests/wpt"
+revision = "e537cb40fa870f31d68471d5ba37d72342a5acb2"
+purpose = "web-platform-tests across all standard directories (N01 harness, §1 north-star >= 98.5%)"
+
+[corpus.html5lib-tests]
+url = "https://github.com/html5lib/html5lib-tests"
+revision = "c5495c539ca8a79c3c5107f5f14010bcff9a35d5"
+purpose = "html5lib tokenizer/tree-construction/serializer corpora (N03 acceptance)"
+
+[corpus.webref]
+url = "https://github.com/w3c/webref"
+revision = "a25be9ee875449b4849f47c82c7da36a72f82e5a"
+purpose = "W3C machine-readable spec snapshots for ae-specgen tables (N01, §7)"
+
+[corpus.wasm-spec]
+url = "https://github.com/WebAssembly/spec"
+revision = "bd8d0ce97aec7c9e85cef104c387327a2c4e675b"
+purpose = "WebAssembly core/spec test suites (N16 acceptance)"
+
+# Reference oracle binaries. macOS arm64 is the primary platform per SPEC §1;
+# Linux x86-64/arm64 entries are provisioned on the Linux runners.
+
+[oracle.node-v8]
+engine = "v8"
+kind = "js-completion"
+provision = "ci-toolchain"
+version = "26.13.1"
+purpose = "V8 oracle via the pinned Node.js runtime already present in the CI toolchain"
+
+[oracle.jsc]
+engine = "javascriptcore"
+kind = "js-completion"
+provision = "system"
+darwin-path = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+purpose = "JavaScriptCore oracle from the pinned macOS system framework"
+
+[oracle.chrome-for-testing]
+engine = "chromium"
+kind = "browser"
+provision = "download"
+version = "160.0.8195.7"
+url-darwin-arm64 = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.7/mac-arm64/chrome-mac-arm64.zip"
+sha256-darwin-arm64 = "0836724e5522df39d9ca98ba139fedc827f2de897d90d4dddee13b3ef8bd528b"
+url-linux-x64 = "https://storage.googleapis.com/chrome-for-testing-public/160.0.8195.7/linux64/chrome-linux64.zip"
+sha256-linux-x64 = "887d74e27f32e3e269bb0ee42c28d0ff65c202ac30380ed58120b5e6198fe5ff"
+purpose = "Chromium reference oracle (pixel/layout/network kinds) via official Chrome-for-Testing builds"

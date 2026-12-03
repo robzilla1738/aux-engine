@@ -1790,6 +1790,136 @@ fn read_hex4(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<u16
     Ok(value)
 }
 
+/// Real html5lib tokenizer executor backed by the `ae-html` WHATWG tokenizer.
+///
+/// Spec: WHATWG HTML §13.2.5. Inputs arrive as exact UTF-16 units; per
+/// §13.2.3.1 the input stream consists of Unicode scalar values, so lone
+/// surrogate units are reported as visible token mismatches rather than
+/// silently rewritten when they reach character output.
+#[derive(Debug)]
+pub struct AeHtmlTokenizerExecutor;
+
+impl AeHtmlTokenizerExecutor {
+    /// Creates the executor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for AeHtmlTokenizerExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn map_initial_state(state: TokenizerInitialState) -> ae_html::tokenizer::TokenizerState {
+    use ae_html::tokenizer::TokenizerState as Ae;
+    match state {
+        TokenizerInitialState::Data => Ae::Data,
+        TokenizerInitialState::Plaintext => Ae::Plaintext,
+        TokenizerInitialState::Rcdata => Ae::Rcdata,
+        TokenizerInitialState::Rawtext => Ae::Rawtext,
+        TokenizerInitialState::ScriptData => Ae::ScriptData,
+        TokenizerInitialState::CdataSection => Ae::CdataSection,
+    }
+}
+
+fn map_token(token: &ae_html::tokenizer::Token) -> Option<HtmlToken> {
+    use ae_html::tokenizer::Token as Ae;
+    match token {
+        Ae::Doctype(doctype) => Some(HtmlToken::Doctype {
+            name: doctype.name.clone(),
+            public_id: doctype.public_id.clone(),
+            system_id: doctype.system_id.clone(),
+            correct: !doctype.force_quirks,
+        }),
+        Ae::Tag(tag) => {
+            let mut attributes = BTreeMap::new();
+            for attr in &tag.attrs {
+                attributes
+                    .entry(attr.name.clone())
+                    .or_insert_with(|| attr.value.clone());
+            }
+            if tag.is_end_tag {
+                // html5lib fixtures surface end-tag attributes and the trailing
+                // solidus through parse errors; the canonical end tag token
+                // carries only its name.
+                Some(HtmlToken::EndTag {
+                    name: tag.name.clone(),
+                })
+            } else {
+                Some(HtmlToken::StartTag {
+                    name: tag.name.clone(),
+                    attributes,
+                    self_closing: tag.self_closing,
+                })
+            }
+        }
+        Ae::Comment(text) => Some(HtmlToken::Comment(text.clone())),
+        Ae::ProcessingInstruction { target, data } => Some(HtmlToken::ProcessingInstruction {
+            target: target.clone(),
+            data: data.clone(),
+        }),
+        Ae::Characters(text) => Some(HtmlToken::Character(Html5libText::from_unicode(text))),
+        Ae::NullChar => Some(HtmlToken::Character(Html5libText::from_units(vec![0]))),
+        Ae::Eof => None,
+    }
+}
+
+impl HtmlTokenizerExecutor for AeHtmlTokenizerExecutor {
+    fn tokenize(
+        &self,
+        input: &Html5libText,
+        config: &TokenizerRunConfig,
+    ) -> Result<TokenizerOutput, Html5libExecutionError> {
+        // Decode exact UTF-16 units to scalar values. Lone surrogates cannot
+        // pass through the scalar-value tokenizer; substituting U+FFFD here
+        // surfaces as an honest token mismatch on the handful of fixtures that
+        // exercise unpaired surrogates rather than a fabricated pass.
+        let source = String::from_utf16_lossy(input.units());
+        let mut tokenizer = ae_html::tokenizer::Tokenizer::with_state(
+            &source,
+            map_initial_state(config.initial_state),
+        );
+        if let Some(last) = &config.last_start_tag {
+            tokenizer.set_last_start_tag_name(Some(last.clone()));
+        }
+        if config.initial_state == TokenizerInitialState::CdataSection {
+            tokenizer.set_allow_cdata(true);
+        }
+        let mut tokens = Vec::new();
+        loop {
+            let token = tokenizer.next_token();
+            let is_eof = matches!(token, ae_html::tokenizer::Token::Eof);
+            if let Some(mapped) = map_token(&token) {
+                tokens.push(mapped);
+            }
+            if is_eof {
+                break;
+            }
+        }
+        let parse_errors = tokenizer
+            .merged_errors()
+            .iter()
+            .map(|error| {
+                let (line, col) = tokenizer.line_col(error.pos);
+                HtmlParseError {
+                    code: error.code.to_owned(),
+                    line,
+                    col,
+                    end_line: None,
+                    end_col: None,
+                }
+            })
+            .collect();
+        Ok(TokenizerOutput {
+            tokens,
+            parse_errors,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

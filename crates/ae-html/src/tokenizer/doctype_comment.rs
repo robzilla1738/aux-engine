@@ -40,7 +40,7 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.current_comment.push('\u{FFFD}');
             }
             None => {
@@ -63,7 +63,7 @@ impl Tokenizer<'_> {
             }
             Some(b'>') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("abrupt-closing-of-empty-comment");
                 self.state = TokenizerState::Data;
                 self.emit_current_comment();
             }
@@ -79,12 +79,12 @@ impl Tokenizer<'_> {
             }
             Some(b'>') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("abrupt-closing-of-empty-comment");
                 self.state = TokenizerState::Data;
                 self.emit_current_comment();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-comment");
                 self.emit_current_comment();
                 self.emit(Token::Eof);
             }
@@ -114,11 +114,11 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.current_comment.push('\u{FFFD}');
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-comment");
                 self.emit_current_comment();
                 self.emit(Token::Eof);
             }
@@ -165,7 +165,7 @@ impl Tokenizer<'_> {
 
     fn step_comment_lt_bang_dash_dash(&mut self) {
         if !matches!(self.peek_byte(), Some(b'>') | None) {
-            self.record_error();
+            self.record_error("nested-comment");
         }
         self.state = TokenizerState::CommentEnd;
     }
@@ -177,7 +177,7 @@ impl Tokenizer<'_> {
                 self.state = TokenizerState::CommentEnd;
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-comment");
                 self.emit_current_comment();
                 self.emit(Token::Eof);
             }
@@ -204,7 +204,7 @@ impl Tokenizer<'_> {
                 self.current_comment.push('-');
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-comment");
                 self.emit_current_comment();
                 self.emit(Token::Eof);
             }
@@ -224,12 +224,12 @@ impl Tokenizer<'_> {
             }
             Some(b'>') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("incorrectly-closed-comment");
                 self.state = TokenizerState::Data;
                 self.emit_current_comment();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-comment");
                 self.emit_current_comment();
                 self.emit(Token::Eof);
             }
@@ -285,7 +285,7 @@ impl Tokenizer<'_> {
             }
             Some(b'>') => self.state = TokenizerState::BeforeDoctypeName,
             None => {
-                self.record_error();
+                self.record_error("eof-in-doctype");
                 self.current_doctype = DoctypeToken {
                     force_quirks: true,
                     ..DoctypeToken::default()
@@ -294,7 +294,7 @@ impl Tokenizer<'_> {
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error();
+                self.record_error("missing-whitespace-before-doctype-name");
                 self.state = TokenizerState::BeforeDoctypeName;
             }
         }
@@ -309,7 +309,7 @@ impl Tokenizer<'_> {
         match self.peek_byte() {
             Some(b'>') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("missing-doctype-name");
                 self.current_doctype = DoctypeToken {
                     force_quirks: true,
                     ..DoctypeToken::default()
@@ -318,7 +318,7 @@ impl Tokenizer<'_> {
                 self.emit_current_doctype();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-doctype");
                 self.current_doctype = DoctypeToken {
                     force_quirks: true,
                     ..DoctypeToken::default()
@@ -328,7 +328,7 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.current_doctype = DoctypeToken {
                     name: Some("\u{FFFD}".to_owned()),
                     ..DoctypeToken::default()
@@ -374,13 +374,13 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 if let Some(name) = &mut self.current_doctype.name {
                     name.push('\u{FFFD}');
                 }
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-doctype");
                 self.current_doctype.force_quirks = true;
                 self.emit_current_doctype();
                 self.emit(Token::Eof);
@@ -408,7 +408,7 @@ impl Tokenizer<'_> {
                 self.emit_current_doctype();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-doctype");
                 self.current_doctype.force_quirks = true;
                 self.emit_current_doctype();
                 self.emit(Token::Eof);
@@ -421,7 +421,7 @@ impl Tokenizer<'_> {
                     self.pos += 6;
                     self.state = TokenizerState::AfterDoctypeSystemKeyword;
                 } else {
-                    self.record_error();
+                    self.record_error("invalid-character-sequence-after-doctype-name");
                     self.current_doctype.force_quirks = true;
                     self.state = TokenizerState::BogusDoctype;
                 }
@@ -441,7 +441,11 @@ impl Tokenizer<'_> {
             }
             Some(b'"') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender(if is_public {
+                    "missing-whitespace-after-doctype-public-keyword"
+                } else {
+                    "missing-whitespace-after-doctype-system-keyword"
+                });
                 self.set_empty_doctype_id(is_public);
                 self.state = if is_public {
                     TokenizerState::DoctypePublicIdentifierDoubleQuoted
@@ -451,7 +455,11 @@ impl Tokenizer<'_> {
             }
             Some(b'\'') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender(if is_public {
+                    "missing-whitespace-after-doctype-public-keyword"
+                } else {
+                    "missing-whitespace-after-doctype-system-keyword"
+                });
                 self.set_empty_doctype_id(is_public);
                 self.state = if is_public {
                     TokenizerState::DoctypePublicIdentifierSingleQuoted
@@ -461,19 +469,27 @@ impl Tokenizer<'_> {
             }
             Some(b'>') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender(if is_public {
+                    "missing-doctype-public-identifier"
+                } else {
+                    "missing-doctype-system-identifier"
+                });
                 self.current_doctype.force_quirks = true;
                 self.state = TokenizerState::Data;
                 self.emit_current_doctype();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-doctype");
                 self.current_doctype.force_quirks = true;
                 self.emit_current_doctype();
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error();
+                self.record_error(if is_public {
+                    "missing-quote-before-doctype-public-identifier"
+                } else {
+                    "missing-quote-before-doctype-system-identifier"
+                });
                 self.current_doctype.force_quirks = true;
                 self.state = TokenizerState::BogusDoctype;
             }
@@ -508,20 +524,28 @@ impl Tokenizer<'_> {
             Some(b'>') => {
                 self.pos += 1;
                 if !is_between {
-                    self.record_error();
+                    self.record_error(if is_public {
+                        "missing-doctype-public-identifier"
+                    } else {
+                        "missing-doctype-system-identifier"
+                    });
                     self.current_doctype.force_quirks = true;
                 }
                 self.state = TokenizerState::Data;
                 self.emit_current_doctype();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-doctype");
                 self.current_doctype.force_quirks = true;
                 self.emit_current_doctype();
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error();
+                self.record_error(if is_public {
+                    "missing-quote-before-doctype-public-identifier"
+                } else {
+                    "missing-quote-before-doctype-system-identifier"
+                });
                 self.current_doctype.force_quirks = true;
                 self.state = TokenizerState::BogusDoctype;
             }
@@ -572,18 +596,22 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.push_doctype_id_char(is_public, '\u{FFFD}');
             }
             Some(b'>') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender(if is_public {
+                    "abrupt-doctype-public-identifier"
+                } else {
+                    "abrupt-doctype-system-identifier"
+                });
                 self.current_doctype.force_quirks = true;
                 self.state = TokenizerState::Data;
                 self.emit_current_doctype();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-doctype");
                 self.current_doctype.force_quirks = true;
                 self.emit_current_doctype();
                 self.emit(Token::Eof);
@@ -609,24 +637,28 @@ impl Tokenizer<'_> {
             }
             Some(b'"') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender(
+                    "missing-whitespace-between-doctype-public-and-system-identifiers",
+                );
                 self.current_doctype.system_id = Some(String::new());
                 self.state = TokenizerState::DoctypeSystemIdentifierDoubleQuoted;
             }
             Some(b'\'') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender(
+                    "missing-whitespace-between-doctype-public-and-system-identifiers",
+                );
                 self.current_doctype.system_id = Some(String::new());
                 self.state = TokenizerState::DoctypeSystemIdentifierSingleQuoted;
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-doctype");
                 self.current_doctype.force_quirks = true;
                 self.emit_current_doctype();
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error();
+                self.record_error("missing-quote-before-doctype-system-identifier");
                 self.current_doctype.force_quirks = true;
                 self.state = TokenizerState::BogusDoctype;
             }
@@ -646,13 +678,13 @@ impl Tokenizer<'_> {
                 self.emit_current_doctype();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-doctype");
                 self.current_doctype.force_quirks = true;
                 self.emit_current_doctype();
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error();
+                self.record_error("unexpected-characters-in-doctype");
                 self.state = TokenizerState::BogusDoctype;
             }
         }
@@ -668,7 +700,7 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
             }
             None => {
                 self.emit_current_doctype();

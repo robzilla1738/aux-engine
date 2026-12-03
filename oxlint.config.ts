@@ -27,6 +27,23 @@ export default defineConfig({
     perf: "error",
   },
   rules: {
+    // The oracle prelude executes inside foreign JS engines, where its global
+    // channel names are the cross-engine protocol surface; the underscore
+    // convention shields them from user-program identifier collisions.
+    "no-underscore-dangle": [
+      "error",
+      {
+        allow: [
+          "__oraclePrints",
+          "__oracleEmit",
+          "__oracleNormalize",
+          "__oracleTagOf",
+          "__oracleError",
+          "__oracleOutcome",
+          "__oracleErrorClass",
+        ],
+      },
+    ],
     "anti-slop/no-chained-type-assertions": "error",
     "anti-slop/no-conditional-empty-object-spread": "error",
     "anti-slop/no-known-value-widening": "error",

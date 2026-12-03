@@ -1,0 +1,11 @@
+#!/bin/sh
+# Aux Engine oracle entrypoint (differential runner protocol: <executable> <input>).
+# Resolves the workspace target directory relative to the adapter, falling back
+# to the release build produced by `cargo build --release`.
+here=$(cd "$(dirname "$0")" && pwd)
+workspace=$(cd "$here/../../../.." && pwd)
+bin="$workspace/target/release/ae_oracle_js"
+if [ ! -x "$bin" ]; then
+  bin="$workspace/target/debug/ae_oracle_js"
+fi
+exec "$bin" "$1" "$here/../oracle-js-prelude.js"

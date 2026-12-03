@@ -70,6 +70,20 @@ pub struct TagToken {
     pub attrs: Vec<RawAttribute>,
 }
 
+/// One tokenizer parse error: a WHATWG error code and the byte position in the
+/// newline-preprocessed input at which the error was detected.
+///
+/// Spec: WHATWG HTML §13.2.5 error conditions; positions interpret
+/// §13.2.3.5 preprocessed input so downstream consumers can derive exact
+/// one-based line/column coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenizeError {
+    /// WHATWG parse-error code (e.g. `unexpected-null-character`).
+    pub code: &'static str,
+    /// Byte position in the normalized input where the error was detected.
+    pub pos: usize,
+}
+
 /// Tokenizer state machine states per WHATWG HTML §13.2.5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenizerState {
@@ -252,6 +266,8 @@ pub struct Tokenizer<'a> {
     temp_buf: String,
     pending_tokens: VecDeque<Token>,
     parse_error_count: usize,
+    errors: Vec<TokenizeError>,
+    input_stream_errors: Vec<TokenizeError>,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -265,6 +281,7 @@ impl<'a> Tokenizer<'a> {
     #[must_use]
     pub fn with_state(input: &'a str, initial_state: TokenizerState) -> Self {
         let normalized = normalize_newlines(input);
+        let stream_errors = scan_input_stream_errors(&normalized);
         Self {
             input: normalized,
             pos: 0,
@@ -284,6 +301,8 @@ impl<'a> Tokenizer<'a> {
             temp_buf: String::new(),
             pending_tokens: VecDeque::with_capacity(8),
             parse_error_count: 0,
+            errors: Vec::new(),
+            input_stream_errors: stream_errors,
         }
     }
 
@@ -366,8 +385,62 @@ impl<'a> Tokenizer<'a> {
         Some(b)
     }
 
-    pub(super) fn record_error(&mut self) {
+    pub(super) fn record_error(&mut self, code: &'static str) {
+        self.record_error_at(code, self.pos);
+    }
+
+    /// Records a parse error for the single-byte offender consumed immediately
+    /// before this call: the error position is the offender's own byte position.
+    pub(super) fn record_error_offender(&mut self, code: &'static str) {
+        self.record_error_at(code, self.pos.saturating_sub(1));
+    }
+
+    /// Records a parse error at an explicit byte position. html5lib fixtures
+    /// report consumed offending characters at the character's own position
+    /// and end-of-input errors one past the final character.
+    pub(super) fn record_error_at(&mut self, code: &'static str, pos: usize) {
         self.parse_error_count += 1;
+        self.errors.push(TokenizeError { code, pos });
+    }
+
+    /// All parse errors observed so far, in detection order.
+    ///
+    /// Spec: WHATWG HTML §13.2.5 error conditions.
+    #[must_use]
+    pub fn errors(&self) -> &[TokenizeError] {
+        &self.errors
+    }
+
+    /// All parse errors including input-stream control/noncharacter conditions,
+    /// merged in input-position order per html5lib-tests expectations.
+    ///
+    /// Spec: WHATWG HTML §13.2.3.1 (input stream error conditions).
+    #[must_use]
+    pub fn merged_errors(&self) -> Vec<TokenizeError> {
+        let mut all = self.errors.clone();
+        all.extend(self.input_stream_errors.iter().cloned());
+        all.sort_by_key(|error| error.pos);
+        all
+    }
+
+    /// Converts a byte position in the normalized input to one-based
+    /// (line, column) character coordinates per html5lib-tests conventions.
+    #[must_use]
+    pub fn line_col(&self, pos: usize) -> (u64, u64) {
+        let mut line = 1u64;
+        let mut col = 1u64;
+        for (byte, ch) in self.input.char_indices() {
+            if byte >= pos {
+                break;
+            }
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        (line, col)
     }
 
     pub(super) fn emit(&mut self, token: Token) {
@@ -516,9 +589,33 @@ impl<'a> Tokenizer<'a> {
 
         if first.is_ascii_alphanumeric() {
             if let Some((consumed, decoded)) = match_named_entity(rest, in_attr) {
+                // Spec: WHATWG HTML section 13.2.5.73 — a named reference consumed
+                // without its terminating semicolon is a parse error.
+                let missing_semicolon = !rest[..consumed].ends_with(';');
                 self.pos += consumed;
+                if missing_semicolon {
+                    // html5lib reports a semicolon-less reference one position past
+                    // its final consumed character.
+                    self.record_error("missing-semicolon-after-character-reference");
+                }
                 self.push_char_ref_output(decoded);
             } else {
+                // An entity-shaped sequence that terminates with a semicolon yet
+                // shares no prefix with any named reference is its own parse
+                // error at the semicolon position. When a prefix entity exists
+                // (for example `not` inside `&noti;`) the input follows the
+                // ambiguous-ampersand path without an error.
+                let run_len = rest
+                    .as_bytes()
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric())
+                    .count();
+                let has_entity_prefix =
+                    (1..=run_len).any(|len| crate::entities::is_exact_named_entity(&rest[..len]));
+                if run_len > 0 && rest.as_bytes().get(run_len) == Some(&b';') && !has_entity_prefix
+                {
+                    self.record_error_at("unknown-named-character-reference", self.pos + run_len);
+                }
                 self.push_char_ref_char('&');
             }
             self.state = self.return_state;
@@ -540,7 +637,7 @@ impl<'a> Tokenizer<'a> {
         self.pos += 1;
         let bytes = self.remaining().as_bytes();
         let Some(&next) = bytes.first() else {
-            self.record_error();
+            self.record_error("absence-of-digits-in-numeric-character-reference");
             self.push_char_ref_output("&#");
             return;
         };
@@ -576,7 +673,7 @@ impl<'a> Tokenizer<'a> {
         }
 
         if count == 0 {
-            self.record_error();
+            self.record_error("absence-of-digits-in-numeric-character-reference");
             if let Some(xch) = prefix_char {
                 let mut lit = String::with_capacity(3);
                 lit.push_str("&#");
@@ -592,12 +689,26 @@ impl<'a> Tokenizer<'a> {
         if self.peek_byte() == Some(b';') {
             self.pos += 1;
         } else {
-            self.record_error();
+            self.record_error("missing-semicolon-after-character-reference");
         }
 
         let decoded = decode_numeric_codepoint(code);
-        if code == 0 || code > 0x10_FFFF || (0xD800..=0xDFFF).contains(&code) {
-            self.record_error();
+        // Spec: WHATWG HTML section 13.2.5.80 (numeric character reference end
+        // state). Each condition is a distinct parse error; the C1 controls that
+        // decode through the Windows-1252 table are still control references.
+        if code == 0 {
+            self.record_error("null-character-reference");
+        } else if code > 0x10_FFFF {
+            self.record_error("character-reference-outside-unicode-range");
+        } else if (0xD800..=0xDFFF).contains(&code) {
+            self.record_error("surrogate-character-reference");
+        } else if is_html_noncharacter(code) {
+            self.record_error("noncharacter-character-reference");
+        } else if code == 0x0D
+            || (code < 0x20 && !matches!(code, 0x09 | 0x0A | 0x0C | 0x0D | 0x20))
+            || (0x7F..=0x9F).contains(&code)
+        {
+            self.record_error("control-character-reference");
         }
         self.push_char_ref_char(decoded);
     }
@@ -626,6 +737,39 @@ impl<'a> Tokenizer<'a> {
 
 /// Normalizes `\r\n` and lone `\r` to `\n` per WHATWG HTML §13.2.3.5.
 /// Zero-copy (`Cow::Borrowed`) when input contains no `\r`.
+/// Scans the newline-preprocessed input for control-character and noncharacter
+/// input-stream parse errors per WHATWG HTML §13.2.3.1. NUL is excluded because
+/// the data-state machinery reports it as `unexpected-null-character`; line
+/// feed, tab, and form feed are ASCII whitespace, and carriage returns never
+/// survive preprocessing.
+fn scan_input_stream_errors(input: &str) -> Vec<TokenizeError> {
+    let mut errors = Vec::new();
+    for (byte, ch) in input.char_indices() {
+        let code = ch as u32;
+        let is_control =
+            (code < 0x20 && !matches!(code, 0x09 | 0x0A | 0x0C | 0x00)) || code == 0x7F;
+        if is_control {
+            errors.push(TokenizeError {
+                code: "control-character-in-input-stream",
+                pos: byte,
+            });
+        } else if is_html_noncharacter(code) {
+            errors.push(TokenizeError {
+                code: "noncharacter-in-input-stream",
+                pos: byte,
+            });
+        }
+    }
+    errors
+}
+
+/// Whether `code` is a Unicode noncharacter per WHATWG HTML section 13.2.5.80:
+/// U+FDD0..U+FDEF plus the U+FFFE/U+FFFF pair of every plane.
+#[must_use]
+pub(crate) const fn is_html_noncharacter(code: u32) -> bool {
+    (code >= 0xFDD0 && code <= 0xFDEF) || ((code & 0xFFFE) == 0xFFFE && code <= 0x10_FFFF)
+}
+
 fn normalize_newlines(input: &str) -> Cow<'_, str> {
     if !input.as_bytes().contains(&b'\r') {
         return Cow::Borrowed(input);

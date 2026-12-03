@@ -110,7 +110,7 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.emit(Token::NullChar);
             }
             Some(_) => {
@@ -142,7 +142,7 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.emit_char('\u{FFFD}');
             }
             Some(_) => {
@@ -169,7 +169,7 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.emit_char('\u{FFFD}');
             }
             Some(_) => {
@@ -196,7 +196,7 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.emit_char('\u{FFFD}');
             }
             Some(_) => {
@@ -219,7 +219,7 @@ impl Tokenizer<'_> {
             None => self.emit(Token::Eof),
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.emit_char('\u{FFFD}');
             }
             Some(_) => {
@@ -251,12 +251,12 @@ impl Tokenizer<'_> {
                 self.state = TokenizerState::ProcessingInstructionOpen;
             }
             None => {
-                self.record_error();
+                self.record_error("eof-before-tag-name");
                 self.emit_char('<');
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error();
+                self.record_error("invalid-first-character-of-tag-name");
                 self.emit_char('<');
                 self.state = TokenizerState::Data;
             }
@@ -272,16 +272,16 @@ impl Tokenizer<'_> {
             }
             Some(b'>') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("missing-end-tag-name");
                 self.state = TokenizerState::Data;
             }
             None => {
-                self.record_error();
+                self.record_error("eof-before-tag-name");
                 self.emit_chars("</");
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error();
+                self.record_error("invalid-first-character-of-tag-name");
                 self.current_comment.clear();
                 self.state = TokenizerState::BogusComment;
             }
@@ -322,13 +322,13 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 if let Some(tag) = &mut self.current_tag {
                     tag.name.push('\u{FFFD}');
                 }
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-tag");
                 self.emit(Token::Eof);
             }
             Some(_) => {
@@ -542,11 +542,11 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.emit_char('\u{FFFD}');
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-script-html-comment-like-text");
                 self.emit(Token::Eof);
             }
             Some(_) => {
@@ -584,12 +584,12 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.emit_char('\u{FFFD}');
                 self.state = base;
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-script-html-comment-like-text");
                 self.emit(Token::Eof);
             }
             Some(_) => {
@@ -628,12 +628,12 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.emit_char('\u{FFFD}');
                 self.state = base;
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-script-html-comment-like-text");
                 self.emit(Token::Eof);
             }
             Some(_) => {
@@ -697,7 +697,7 @@ impl Tokenizer<'_> {
             Some(b'/' | b'>') | None => self.state = TokenizerState::AfterAttributeName,
             Some(b'=') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-equals-sign-before-attribute-name");
                 self.start_new_attr();
                 self.current_attr_name.push('=');
                 self.state = TokenizerState::AttributeName;
@@ -736,12 +736,12 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.current_attr_name.push('\u{FFFD}');
             }
             Some(b'"' | b'\'' | b'<') => {
                 if let Some(b) = self.consume_ascii_byte() {
-                    self.record_error();
+                    self.record_error_offender("unexpected-character-in-attribute-name");
                     self.current_attr_name.push(char::from(b));
                 }
             }
@@ -774,7 +774,7 @@ impl Tokenizer<'_> {
                 self.emit_current_tag();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-tag");
                 self.emit(Token::Eof);
             }
             Some(_) => {
@@ -801,7 +801,7 @@ impl Tokenizer<'_> {
             }
             Some(b'>') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("missing-attribute-value");
                 self.state = TokenizerState::Data;
                 self.emit_current_tag();
             }
@@ -830,11 +830,11 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.current_attr_value.push('\u{FFFD}');
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-tag");
                 self.emit(Token::Eof);
             }
             Some(_) => {
@@ -871,17 +871,17 @@ impl Tokenizer<'_> {
             }
             Some(b'\0') => {
                 self.pos += 1;
-                self.record_error();
+                self.record_error_offender("unexpected-null-character");
                 self.current_attr_value.push('\u{FFFD}');
             }
             Some(b'"' | b'\'' | b'<' | b'=' | b'`') => {
                 if let Some(b) = self.consume_ascii_byte() {
-                    self.record_error();
+                    self.record_error_offender("unexpected-character-in-unquoted-attribute-value");
                     self.current_attr_value.push(char::from(b));
                 }
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-tag");
                 self.emit(Token::Eof);
             }
             Some(_) => {
@@ -908,11 +908,11 @@ impl Tokenizer<'_> {
                 self.emit_current_tag();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-tag");
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error();
+                self.record_error("missing-whitespace-between-attributes");
                 self.state = TokenizerState::BeforeAttributeName;
             }
         }
@@ -929,11 +929,11 @@ impl Tokenizer<'_> {
                 self.emit_current_tag();
             }
             None => {
-                self.record_error();
+                self.record_error("eof-in-tag");
                 self.emit(Token::Eof);
             }
             Some(_) => {
-                self.record_error();
+                self.record_error("unexpected-solidus-in-tag");
                 self.state = TokenizerState::BeforeAttributeName;
             }
         }
@@ -953,13 +953,13 @@ impl Tokenizer<'_> {
             if self.allow_cdata {
                 self.state = TokenizerState::CdataSection;
             } else {
-                self.record_error();
+                self.record_error_offender("cdata-in-html-content");
                 self.current_comment.clear();
                 self.current_comment.push_str("[CDATA[");
                 self.state = TokenizerState::BogusComment;
             }
         } else {
-            self.record_error();
+            self.record_error("incorrectly-opened-comment");
             self.current_comment.clear();
             self.state = TokenizerState::BogusComment;
         }
@@ -985,7 +985,7 @@ impl Tokenizer<'_> {
                         self.emit(Token::NullChar);
                     }
                     None => {
-                        self.record_error();
+                        self.record_error("eof-in-cdata");
                         self.emit(Token::Eof);
                     }
                     Some(_) => {
@@ -1029,11 +1029,11 @@ impl Tokenizer<'_> {
                     self.state = TokenizerState::ProcessingInstructionTarget;
                 }
                 None => {
-                    self.record_error();
+                    self.record_error("eof-in-processing-instruction");
                     self.emit(Token::Eof);
                 }
                 _ => {
-                    self.record_error();
+                    self.record_error("unexpected-question-mark-instead-of-tag-name");
                     self.current_comment = format!("?{}", self.temp_buf);
                     self.state = TokenizerState::BogusComment;
                 }
@@ -1044,7 +1044,7 @@ impl Tokenizer<'_> {
                     if target.eq_ignore_ascii_case("xml")
                         || target.eq_ignore_ascii_case("xml-stylesheet")
                     {
-                        self.record_error();
+                        self.record_error("unexpected-question-mark-instead-of-tag-name");
                         self.current_comment = format!("?{target}");
                         self.state = TokenizerState::BogusComment;
                     } else {
@@ -1058,11 +1058,11 @@ impl Tokenizer<'_> {
                     self.temp_buf.push(b as char);
                 }
                 None => {
-                    self.record_error();
+                    self.record_error("eof-in-processing-instruction");
                     self.emit(Token::Eof);
                 }
                 _ => {
-                    self.record_error();
+                    self.record_error("unexpected-question-mark-instead-of-tag-name");
                     self.current_comment = format!("?{}", self.temp_buf);
                     self.temp_buf.clear();
                     self.state = TokenizerState::BogusComment;
@@ -1085,7 +1085,7 @@ impl Tokenizer<'_> {
                     self.emit_current_pi();
                 }
                 None => {
-                    self.record_error();
+                    self.record_error("eof-in-processing-instruction");
                     self.emit(Token::Eof);
                 }
                 Some(_) => {
@@ -1101,7 +1101,7 @@ impl Tokenizer<'_> {
                     self.emit_current_pi();
                 }
                 None => {
-                    self.record_error();
+                    self.record_error("eof-in-processing-instruction");
                     self.emit(Token::Eof);
                 }
                 _ => {

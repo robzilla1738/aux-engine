@@ -371,6 +371,19 @@ pub(crate) const N_MATH_POW: u32 = 89;
 pub(crate) const N_MATH_SQRT: u32 = 90;
 pub(crate) const N_MATH_RANDOM: u32 = 91;
 pub(crate) const N_JSON_PARSE: u32 = 92;
+pub(crate) const N_STR_ANCHOR: u32 = 386;
+pub(crate) const N_STR_BIG: u32 = 387;
+pub(crate) const N_STR_BLINK: u32 = 388;
+pub(crate) const N_STR_BOLD: u32 = 389;
+pub(crate) const N_STR_FIXED: u32 = 390;
+pub(crate) const N_STR_FONTCOLOR: u32 = 391;
+pub(crate) const N_STR_FONTSIZE: u32 = 392;
+pub(crate) const N_STR_ITALICS: u32 = 393;
+pub(crate) const N_STR_LINK: u32 = 394;
+pub(crate) const N_STR_SMALL: u32 = 395;
+pub(crate) const N_STR_STRIKE: u32 = 396;
+pub(crate) const N_STR_SUB: u32 = 397;
+pub(crate) const N_STR_SUP: u32 = 398;
 pub(crate) const N_JSON_STRINGIFY: u32 = 93;
 pub(crate) const N_ERR_TO_STRING: u32 = 94;
 pub(crate) const N_SYM_FOR: u32 = 95;
@@ -1102,6 +1115,71 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 name: "substr",
                 id: N_STR_SUBSTR,
                 length: 2,
+            },
+            Method {
+                name: "anchor",
+                id: N_STR_ANCHOR,
+                length: 1,
+            },
+            Method {
+                name: "big",
+                id: N_STR_BIG,
+                length: 0,
+            },
+            Method {
+                name: "blink",
+                id: N_STR_BLINK,
+                length: 0,
+            },
+            Method {
+                name: "bold",
+                id: N_STR_BOLD,
+                length: 0,
+            },
+            Method {
+                name: "fixed",
+                id: N_STR_FIXED,
+                length: 0,
+            },
+            Method {
+                name: "fontcolor",
+                id: N_STR_FONTCOLOR,
+                length: 1,
+            },
+            Method {
+                name: "fontsize",
+                id: N_STR_FONTSIZE,
+                length: 1,
+            },
+            Method {
+                name: "italics",
+                id: N_STR_ITALICS,
+                length: 0,
+            },
+            Method {
+                name: "link",
+                id: N_STR_LINK,
+                length: 1,
+            },
+            Method {
+                name: "small",
+                id: N_STR_SMALL,
+                length: 0,
+            },
+            Method {
+                name: "strike",
+                id: N_STR_STRIKE,
+                length: 0,
+            },
+            Method {
+                name: "sub",
+                id: N_STR_SUB,
+                length: 0,
+            },
+            Method {
+                name: "sup",
+                id: N_STR_SUP,
+                length: 0,
             },
             Method {
                 name: "indexOf",
@@ -2301,6 +2379,19 @@ pub(crate) fn call<'gc>(
             vm.new_string(&piece)
         }
         N_STR_CHAR_CODE_AT => char_code_at(vm, this, arg(0)),
+        N_STR_ANCHOR => create_html(vm, this, arg(0), "a", Some("name")),
+        N_STR_BIG => create_html(vm, this, arg(0), "big", None),
+        N_STR_BLINK => create_html(vm, this, arg(0), "blink", None),
+        N_STR_BOLD => create_html(vm, this, arg(0), "b", None),
+        N_STR_FIXED => create_html(vm, this, arg(0), "tt", None),
+        N_STR_FONTCOLOR => create_html(vm, this, arg(0), "font", Some("color")),
+        N_STR_FONTSIZE => create_html(vm, this, arg(0), "font", Some("size")),
+        N_STR_ITALICS => create_html(vm, this, arg(0), "i", None),
+        N_STR_LINK => create_html(vm, this, arg(0), "a", Some("href")),
+        N_STR_SMALL => create_html(vm, this, arg(0), "small", None),
+        N_STR_STRIKE => create_html(vm, this, arg(0), "strike", None),
+        N_STR_SUB => create_html(vm, this, arg(0), "sub", None),
+        N_STR_SUP => create_html(vm, this, arg(0), "sup", None),
         N_STR_SLICE => {
             let text = vm.string_of(this)?;
             let piece = str_slice(&text, arg(0), arg(1), true, vm)?;
@@ -5631,6 +5722,31 @@ fn char_code_at<'gc>(
         Some(unit) => Ok(Val::number(f64::from(u32::from(unit)))),
         None => Ok(Val::number(f64::NAN)),
     }
+}
+
+/// ECMA-262 B.2.3.1 `CreateHTML(value, tag, attribute, value)` — the shared
+/// annexB HTML-wrapper operation: coerce the receiver, wrap it in the tag,
+/// and embed the attribute with `"` escaped as `&quot;` when present.
+fn create_html<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    attr: Val<'gc>,
+    tag: &str,
+    attribute: Option<&str>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype HTML methods require a coercible receiver"));
+    }
+    let text = vm.to_string(this)?;
+    let open = if let Some(name) = attribute {
+        let mut value = vm.to_string(attr)?;
+        value = value.replace('"', "&quot;");
+        format!("<{tag} {name}=\"{value}\">")
+    } else {
+        format!("<{tag}>")
+    };
+    let out = format!("{open}{text}</{tag}>");
+    vm.new_string(&out)
 }
 
 fn str_slice<'gc>(

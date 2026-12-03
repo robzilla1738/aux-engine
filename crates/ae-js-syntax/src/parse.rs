@@ -2897,9 +2897,19 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
 }
 
 fn enforce_func(func: &Func) -> Result<(), SyntaxError> {
+    enforce_func_impl(func, true)
+}
+
+/// `check_name` is false for method definitions: a method's name is a
+/// property name, never a binding, so strict reserved words stay valid
+/// (ECMA-262 §15.3/§15.4 — `class C { implements() {} }` is legal even
+/// though method bodies are strict mode code).
+fn enforce_func_impl(func: &Func, check_name: bool) -> Result<(), SyntaxError> {
     if func.strict {
-        if let Some(name) = &func.name {
-            reject_strict_binding_name(name)?;
+        if check_name {
+            if let Some(name) = &func.name {
+                reject_strict_binding_name(name)?;
+            }
         }
         reject_duplicate_or_strict_params(&func.params, func.rest.as_deref())?;
         for param in &func.params {
@@ -2954,7 +2964,7 @@ fn enforce_class(class: &Class) -> Result<(), SyntaxError> {
     }
     for element in &class.elements {
         match element {
-            ClassElement::Method { func, .. } => enforce_func(func)?,
+            ClassElement::Method { func, .. } => enforce_func_impl(func, false)?,
             ClassElement::Field { init, .. } => {
                 if let Some(init) = init {
                     enforce_strict_expr(init)?;
@@ -3025,7 +3035,7 @@ fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
                     ObjProp::Value { value, .. } | ObjProp::Spread(value) => {
                         enforce_strict_expr(value)?;
                     }
-                    ObjProp::Method { func, .. } => enforce_func(func)?,
+                    ObjProp::Method { func, .. } => enforce_func_impl(func, false)?,
                 }
             }
             Ok(())

@@ -2675,16 +2675,24 @@ impl<'gc> Interp<'gc> {
         // Spec note: the first `next` invocation passes no arguments at all;
         // subsequent sends forward the received value as a single argument.
         let result = self.call_value(next, iterator, &[], CallMode::Call)?;
-        if !self.is_object(result)? {
-            return Err(self.type_error("Iterator result is not an object"));
-        }
-        let done_val = self.get_str(result, "done")?;
-        let done = self.to_boolean(done_val)?;
-        let value = self.get_str(result, "value")?;
-        if done {
-            // The delegation never suspends: `yield*` evaluates to the final
-            // value directly and the body continues.
-            return self.write_reg(dst, value);
+        let mut value = Val::undef();
+        if async_gen {
+            // Async delegation awaits every inner result — the value is
+            // unknown until the promise settles, so the delivery slot stays
+            // undefined and the continuation fills it in. The done/value
+            // reads likewise defer into the continuation.
+        } else {
+            if !self.is_object(result)? {
+                return Err(self.type_error("Iterator result is not an object"));
+            }
+            let done_val = self.get_str(result, "done")?;
+            let done = self.to_boolean(done_val)?;
+            value = self.get_str(result, "value")?;
+            if done {
+                // The delegation never suspends: `yield*` evaluates to the final
+                // value directly and the body continues.
+                return self.write_reg(dst, value);
+            }
         }
         // Store the iterator record on the generator object. `home` carries
         // the iterator, the captured-target slot pair carries the next method,
@@ -2725,7 +2733,13 @@ impl<'gc> Interp<'gc> {
         self.marks.truncate(mark_base);
         self.frames.pop();
         if async_gen {
-            self.agen_yield_settle(generator, value)?;
+            // The first result routes through promise resolution like every
+            // subsequent step: the continuation processes done/value and
+            // either re-yields (settling the queue head) or completes the
+            // delegation. Depth is the current frame count — the acquisition
+            // runs inside the driving execution.
+            let depth = self.frames.len();
+            self.agen_delegate_route(generator, Ok(result), 0, depth)?;
         }
         Ok(())
     }
@@ -2736,6 +2750,135 @@ impl<'gc> Interp<'gc> {
     /// the delegation, restoring the frame with the final value. Throws from
     /// inner method calls inject at the suspension point so enclosing
     /// try/catch in the body observes them.
+    /// Promise-aware delegation continuation (ECMA-262 §27.6.3.6): the
+    /// awaited inner-method result arrives here. The generator rides in the
+    /// continuation's target slot and the forwarding mode in `primitive_id`.
+    /// Fulfillment processes the result object exactly like the synchronous
+    /// delegation paths — depth zero because continuations fire in microtask
+    /// checkpoints with an empty frame stack. Rejection injects at the
+    /// suspension point.
+    pub(crate) fn agen_delegate_continue(
+        &mut self,
+        callee: Val<'gc>,
+        argument: Val<'gc>,
+        rejection: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("delegation continuation without a cell"));
+        };
+        let generator = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("delegation continuation missing its generator"))?;
+        let mode = self.scope.get(function).map_err(fail_gc)?.primitive_id as u8;
+        if rejection {
+            let outcome = self.delegate_inject(generator, argument, 0);
+            self.agen_delegate_settle_escape(generator, outcome)?;
+            return Ok(Val::undef());
+        }
+        // Reading done/value after the await can itself throw — the abrupt
+        // completion injects at the suspension point so body try/catch
+        // observes it, exactly as a throw forwarded from the inner iterator
+        // would (ECMA-262 §27.6.3.6).
+        if !self.is_object(argument)? {
+            let proto = self.type_error_proto;
+            let error = self.make_error(proto, "TypeError", "Iterator result is not an object")?;
+            let outcome = self.delegate_inject(generator, error, 0);
+            self.agen_delegate_settle_escape(generator, outcome)?;
+            return Ok(Val::undef());
+        }
+        let reads = self.delegate_read_pair(argument);
+        let (done, value) = match reads {
+            Ok(pair) => pair,
+            Err(Fail::Throw(error)) => {
+                let outcome = self.delegate_inject(generator, error, 0);
+                self.agen_delegate_settle_escape(generator, outcome)?;
+                return Ok(Val::undef());
+            }
+            Err(fail) => return Err(fail),
+        };
+        let outcome = if mode == 2 && done {
+            self.delegate_return(generator, value, 0)
+        } else if mode == 2 {
+            // Forwarded-return with a non-done result: re-yield and stay
+            // suspended in the delegation.
+            let written = self
+                .scope
+                .mutate_cell(generator, |cell, token| {
+                    write_slot(token, &mut cell.promise_result, value);
+                })
+                .map_err(fail_gc);
+            match written {
+                Ok(()) => self.agen_yield_settle(generator, value),
+                Err(fail) => Err(fail),
+            }
+        } else {
+            self.delegate_result_core(generator, done, value, 0)
+        };
+        self.agen_delegate_settle_escape(generator, outcome)?;
+        Ok(Val::undef())
+    }
+
+    /// Read the done/value pair off an iterator result exactly once.
+    fn delegate_read_pair(&mut self, result: Val<'gc>) -> Result<(bool, Val<'gc>), Fail<'gc>> {
+        let done_val = self.get_str(result, "done")?;
+        let done = self.to_boolean(done_val)?;
+        let value = self.get_str(result, "value")?;
+        Ok((done, value))
+    }
+
+    /// A throw escaping delegation processing means the generator completed
+    /// abruptly: the queue head rejects with the reason, mirroring the drive
+    /// entry's outcome handling for ordinary bodies.
+    fn agen_delegate_settle_escape(
+        &mut self,
+        generator: Gc<'gc, JsCell>,
+        outcome: Result<(), Fail<'gc>>,
+    ) -> Result<(), Fail<'gc>> {
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(Fail::Throw(reason)) => self.agen_settle(generator, Err(reason)),
+            Err(fail) => Err(fail),
+        }
+    }
+
+    /// Route an inner-method result through promise resolution for async
+    /// delegation: every result — promise or plain object — settles in a
+    /// microtask, matching the spec's unconditional await. A synchronous
+    /// throw from the method call itself injects immediately at the
+    /// suspension point. The continuation carries the forwarding mode so
+    /// return-completion keeps its distinct endgame.
+    fn agen_delegate_route(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+        outcome: Result<Val<'gc>, Fail<'gc>>,
+        mode: u8,
+        depth: usize,
+    ) -> Result<(), Fail<'gc>> {
+        let result = match outcome {
+            Ok(result) => result,
+            Err(Fail::Throw(error)) => return self.delegate_inject(gen_obj, error, depth),
+            Err(fail) => return Err(fail),
+        };
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let resolved = self.promise_resolve_op(intrinsic, result)?;
+        let fulfill =
+            self.native_promise_function(crate::native::N_AGEN_DELEGATE_FULFILL, 1, gen_obj)?;
+        let reject =
+            self.native_promise_function(crate::native::N_AGEN_DELEGATE_REJECT, 1, gen_obj)?;
+        for function in [fulfill, reject] {
+            if let Some(cell) = function.cell {
+                self.scope
+                    .mutate_cell(cell, |c, _| c.primitive_id = u32::from(mode))
+                    .map_err(fail_gc)?;
+            }
+        }
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(resolved, fulfill, reject, capability)?;
+        Ok(())
+    }
+
     fn generator_drive_delegated(
         &mut self,
         gen_obj: Gc<'gc, JsCell>,
@@ -2753,6 +2896,33 @@ impl<'gc> Interp<'gc> {
         };
         let iterator = self.value_from_parts(0, iterator)?;
         let next = self.value_from_parts(next.0, next.1)?;
+        if self.is_async_generator(gen_obj)? {
+            // Async delegation: inner-method results are always awaited, so
+            // every outcome routes through promise resolution and the drive
+            // returns unsettled — the continuation settles the queue head
+            // when the inner promise resolves (ECMA-262 §27.6.3.6).
+            let outcome = match mode {
+                0 => self.call_value(next, iterator, &[argument], CallMode::Call),
+                1 => {
+                    let throw_method = self.get_str(iterator, "throw")?;
+                    if self.is_callable(throw_method)? {
+                        self.call_value(throw_method, iterator, &[argument], CallMode::Call)
+                    } else {
+                        let _ = self.iter_close(iterator);
+                        return self.delegate_inject(gen_obj, argument, depth);
+                    }
+                }
+                _ => {
+                    let return_method = self.get_str(iterator, "return")?;
+                    if self.is_callable(return_method)? {
+                        self.call_value(return_method, iterator, &[argument], CallMode::Call)
+                    } else {
+                        return self.delegate_return(gen_obj, argument, depth);
+                    }
+                }
+            };
+            return self.agen_delegate_route(gen_obj, outcome, mode, depth);
+        }
         match mode {
             0 => {
                 // Forward the sent value to the inner `next`.
@@ -2838,6 +3008,20 @@ impl<'gc> Interp<'gc> {
         let done_val = self.get_str(result, "done")?;
         let done = self.to_boolean(done_val)?;
         let value = self.get_str(result, "value")?;
+        self.delegate_result_core(gen_obj, done, value, depth)
+    }
+
+    /// Post-read delegation result handling shared by the synchronous drive
+    /// and the promise-aware continuation: done completes the delegation into
+    /// the resume register, unfinished re-yields and settles the queue head
+    /// for async generators.
+    fn delegate_result_core(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+        done: bool,
+        value: Val<'gc>,
+        depth: usize,
+    ) -> Result<(), Fail<'gc>> {
         if done {
             // Delegation complete: restore the frame with the final value in
             // the yield* destination register.

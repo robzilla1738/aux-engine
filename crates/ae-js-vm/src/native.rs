@@ -374,6 +374,8 @@ pub(crate) const N_JSON_PARSE: u32 = 92;
 pub(crate) const N_ITERATOR_CONCAT: u32 = 403;
 pub(crate) const N_ITERATOR_ZIP: u32 = 404;
 pub(crate) const N_ITERATOR_ZIP_KEYED: u32 = 405;
+pub(crate) const N_AGEN_DELEGATE_FULFILL: u32 = 406;
+pub(crate) const N_AGEN_DELEGATE_REJECT: u32 = 407;
 pub(crate) const N_ITER_INCLUDES: u32 = 399;
 pub(crate) const N_ITER_JOIN: u32 = 400;
 pub(crate) const N_ITER_CHUNKS: u32 = 401;
@@ -2563,6 +2565,8 @@ pub(crate) fn call<'gc>(
         N_AGEN_RETURN => vm.agen_enqueue(this, arg(0), 2),
         N_AGEN_THROW => vm.agen_enqueue(this, arg(0), 1),
         N_AGEN_YIELD_FULFILL => vm.agen_yield_continue(callee, arg(0), false),
+        N_AGEN_DELEGATE_FULFILL => vm.agen_delegate_continue(callee, arg(0), false),
+        N_AGEN_DELEGATE_REJECT => vm.agen_delegate_continue(callee, arg(0), true),
         N_AGEN_YIELD_REJECT => vm.agen_yield_continue(callee, arg(0), true),
         N_STORAGE => vm.storage_constructor(),
         N_STORAGE_LENGTH => vm.storage_length_method(this),

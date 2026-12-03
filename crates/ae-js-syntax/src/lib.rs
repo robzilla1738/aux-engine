@@ -197,3 +197,22 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod keyprobe {
+    #[test]
+    fn sloppy_keywords_are_property_names() {
+        for src in [
+            "var o = {static: 1};",
+            "var o = {yield: 1};",
+            "var o = {let: 1};",
+            "var o = {implements: 1};",
+            "var o = {a: 1};",
+        ] {
+            assert!(
+                crate::parse_script(src).is_ok(),
+                "sloppy keyword property name rejected: {src}"
+            );
+        }
+    }
+}

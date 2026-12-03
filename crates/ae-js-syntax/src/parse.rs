@@ -1726,12 +1726,19 @@ impl<'a> Parser<'a> {
             Some(self.take_name(strict_inherit, false)?)
         };
         self.in_async = false;
+        let outer_generator_params = self.in_generator;
+        self.in_generator = false;
         self.expect(Tok::LParen, "'('")?;
         let params_result = self.parse_params(depth + 1);
+        self.in_generator = outer_generator_params;
         let (params, rest) = params_result?;
         if is_async && async_params_are_invalid(&params, rest.as_deref()) {
             self.in_async = outer_async;
             return Err(self.err("'await' is not valid in async function parameters"));
+        }
+        if is_generator && generator_params_are_invalid(&params, rest.as_deref()) {
+            self.in_async = outer_async;
+            return Err(self.err("'yield' is not valid in generator function parameters"));
         }
         self.expect(Tok::RParen, "')'")?;
         self.expect(Tok::LBrace, "'{'")?;
@@ -2160,6 +2167,84 @@ fn bare_logical(expr: &Expr) -> Option<BinOp> {
     }
 }
 
+/// Generator parameter lists reject `yield` in every position: the keyword
+/// cannot start a yield expression because parameters evaluate before the
+/// generator object is resumable, and it cannot be an identifier reference
+/// or binding name either (ECMA-262 §14.4.1 static semantics).
+fn generator_params_are_invalid(params: &[BindingElement], rest: Option<&Binding>) -> bool {
+    params.iter().any(|param| {
+        binding_has_yield(&param.binding)
+            || param.default.as_ref().is_some_and(expr_has_yield_syntax)
+    }) || rest.is_some_and(binding_has_yield)
+}
+
+fn binding_has_yield(binding: &Binding) -> bool {
+    match binding {
+        Binding::Ident(name) => name == "yield",
+        Binding::Array { elements, rest } => {
+            elements.iter().flatten().any(|element| {
+                binding_has_yield(&element.binding)
+                    || element.default.as_ref().is_some_and(expr_has_yield_syntax)
+            }) || rest.as_deref().is_some_and(binding_has_yield)
+        }
+        Binding::Object { props, rest } => {
+            props.iter().any(|prop| {
+                binding_has_yield(&prop.binding)
+                    || prop.default.as_ref().is_some_and(expr_has_yield_syntax)
+            }) || rest.as_deref().is_some_and(binding_has_yield)
+        }
+    }
+}
+
+fn expr_has_yield_syntax(expr: &Expr) -> bool {
+    match expr {
+        Expr::Yield { .. } => true,
+        Expr::Ident(name) => name == "yield",
+        Expr::Function(_) | Expr::Class(_) => false,
+        Expr::Arrow(func) => generator_params_are_invalid(&func.params, func.rest.as_deref()),
+        Expr::Array(items) => items.iter().flatten().any(expr_has_yield_syntax),
+        Expr::Object(props) => props.iter().any(|prop| match prop {
+            ObjProp::Value { value, .. } | ObjProp::Spread(value) => expr_has_yield_syntax(value),
+            ObjProp::Method { .. } => false,
+        }),
+        Expr::Paren(inner) | Expr::Spread(inner) => expr_has_yield_syntax(inner),
+        Expr::Await(inner) => expr_has_yield_syntax(inner),
+        Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
+            expr_has_yield_syntax(argument)
+        }
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            expr_has_yield_syntax(left) || expr_has_yield_syntax(right)
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_has_yield_syntax(test)
+                || expr_has_yield_syntax(consequent)
+                || expr_has_yield_syntax(alternate)
+        }
+        Expr::Call {
+            callee, arguments, ..
+        }
+        | Expr::New { callee, arguments } => {
+            expr_has_yield_syntax(callee)
+                || arguments.iter().any(|arg| match arg {
+                    Arg::Expr(expr) | Arg::Spread(expr) => expr_has_yield_syntax(expr),
+                })
+        }
+        Expr::Member {
+            object, property, ..
+        } => expr_has_yield_syntax(object) || expr_has_yield_syntax(property),
+        Expr::Sequence(items) => items.iter().any(expr_has_yield_syntax),
+        Expr::Template(parts) => parts.iter().any(|part| match part {
+            TemplatePart::Expr(expr) => expr_has_yield_syntax(expr),
+            TemplatePart::Text(_) => false,
+        }),
+        _ => false,
+    }
+}
+
 fn async_params_are_invalid(params: &[BindingElement], rest: Option<&Binding>) -> bool {
     params.iter().any(|param| {
         binding_has_await(&param.binding)
@@ -2261,7 +2346,14 @@ fn sloppy_keyword_name(kw: Kw) -> Option<&'static str> {
 }
 
 fn keyword_token_name(kw: Kw) -> Option<&'static str> {
-    sloppy_keyword_name(kw).or(Some(match kw {
+    // The sloppy set is consulted first in lazy order: `Option::or` evaluates
+    // its argument eagerly, so routing through it would run the catch-all
+    // `return None` of the strict keyword match before the sloppy hit could
+    // ever surface.
+    if let Some(name) = sloppy_keyword_name(kw) {
+        return Some(name);
+    }
+    Some(match kw {
         Kw::Break => "break",
         Kw::Case => "case",
         Kw::Catch => "catch",
@@ -2299,7 +2391,7 @@ fn keyword_token_name(kw: Kw) -> Option<&'static str> {
         Kw::While => "while",
         Kw::With => "with",
         _ => return None,
-    }))
+    })
 }
 
 fn propagate_strict(body: &mut [Stmt]) {

@@ -326,7 +326,7 @@ impl Compiler {
             }
             for (name, func) in hoisted {
                 let role = Role::Function;
-                let value = self.compile_func(func, role)?;
+                let value = self.compile_func(func, role, None)?;
                 self.init_name(&name, value)?;
                 self.skip_fn.push(name);
             }
@@ -360,7 +360,7 @@ impl Compiler {
             {
                 if strict || func.is_generator || func.is_async {
                     if let Some(name) = &func.name {
-                        let value = self.compile_func(func, Role::Function)?;
+                        let value = self.compile_func(func, Role::Function, None)?;
                         self.init_name(name, value)?;
                         self.skip_fn.push(name.clone());
                     }
@@ -453,7 +453,7 @@ impl Compiler {
                         "function declarations in strict mode must be at the top level or inside a block",
                     ));
                 }
-                let value = self.compile_func(func, Role::Function)?;
+                let value = self.compile_func(func, Role::Function, None)?;
                 self.set_name(name, value)
             }
             Stmt::Class(class) => self.compile_class_stmt(class),
@@ -484,7 +484,10 @@ impl Compiler {
                 VarKind::Const => Dest::Const,
             };
             if let Some(init) = &decl.init {
-                let value = self.compile_expr(init)?;
+                let value = match Self::binding_hint(&decl.binding) {
+                    Some(hint) => self.compile_expr_infer(init, hint)?,
+                    None => self.compile_expr(init)?,
+                };
                 self.bind(&decl.binding, value, dest)?;
             } else if kind != VarKind::Var {
                 // LexicalBinding without an initializer is initialized to
@@ -1332,7 +1335,7 @@ impl Compiler {
 
     fn compile_method(&mut self, func: &Func, kind: MethodKind) -> Result<u32, CompileError> {
         let _ = kind;
-        self.compile_func(func, Role::Method)
+        self.compile_func(func, Role::Method, None)
     }
 
     fn compile_field_fn(
@@ -1414,19 +1417,29 @@ impl Compiler {
     }
 
     fn prepare_func(&mut self, func: &Func, role: Role) -> Result<usize, CompileError> {
-        let idx = self.function_index(func, role)?;
+        let idx = self.function_index(func, role, None)?;
         Ok(idx)
     }
 
-    fn compile_func(&mut self, func: &Func, role: Role) -> Result<u32, CompileError> {
-        let idx = self.function_index(func, role)?;
+    fn compile_func(
+        &mut self,
+        func: &Func,
+        role: Role,
+        hint: Option<&str>,
+    ) -> Result<u32, CompileError> {
+        let idx = self.function_index(func, role, hint)?;
         let dst = self.reg()?;
         let func_id = u32::try_from(idx).map_err(|_| err("function index overflow"))?;
         self.emit(Op::Closure { dst, func: func_id });
         Ok(dst)
     }
 
-    fn function_index(&mut self, func: &Func, role: Role) -> Result<usize, CompileError> {
+    fn function_index(
+        &mut self,
+        func: &Func,
+        role: Role,
+        hint: Option<&str>,
+    ) -> Result<usize, CompileError> {
         let (arrow, derived, construct) = match role {
             Role::Function => (false, false, true),
             Role::Arrow => (true, false, false),
@@ -1439,8 +1452,16 @@ impl Compiler {
             .position(|param| param.default.is_some())
             .unwrap_or(func.params.len());
         let length = u32::try_from(required).map_err(|_| err("parameter count overflow"))?;
+        // Anonymous function definitions in name-inferring positions take the
+        // binding identifier as their name (ECMA-262 §9.2.11 SetFunctionName);
+        // each evaluation instantiates a fresh closure, so compile-time
+        // metadata is observationally exact.
+        let inferred = func
+            .name
+            .clone()
+            .or_else(|| hint.map(std::borrow::ToOwned::to_owned));
         let idx = self.push_func(FuncMeta {
-            name: func.name.clone(),
+            name: inferred,
             length,
             strict: func.strict || matches!(role, Role::Method | Role::Constructor { .. }),
             arrow,
@@ -1499,7 +1520,11 @@ impl Compiler {
                 dst: src,
                 index: arg_index,
             });
-            let src = self.apply_default(param.default.as_ref(), src)?;
+            let src = self.apply_default(
+                param.default.as_ref(),
+                src,
+                Self::binding_hint(&param.binding),
+            )?;
             let dest = Dest::Var;
             if let Binding::Ident(name) = &param.binding {
                 self.declare(name, DECL_VAR)?;
@@ -1518,12 +1543,39 @@ impl Compiler {
         Ok(())
     }
 
-    fn apply_default(&mut self, default: Option<&Expr>, src: u32) -> Result<u32, CompileError> {
+    /// Compile an expression in a name-inferring position: anonymous function,
+    /// arrow, and class definitions acquire `hint` as their `name` property
+    /// (ECMA-262 §9.2.11, applied through §13.3/§14.3/§15.x inference rules).
+    fn compile_expr_infer(&mut self, expr: &Expr, hint: &str) -> Result<u32, CompileError> {
+        match expr {
+            Expr::Function(func) => self.compile_func(func, Role::Function, Some(hint)),
+            Expr::Arrow(func) => self.compile_func(func, Role::Arrow, Some(hint)),
+            _ => self.compile_expr(expr),
+        }
+    }
+
+    /// Name hint for a binding target: simple identifiers infer, patterns do not.
+    fn binding_hint(binding: &Binding) -> Option<&str> {
+        match binding {
+            Binding::Ident(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    fn apply_default(
+        &mut self,
+        default: Option<&Expr>,
+        src: u32,
+        hint: Option<&str>,
+    ) -> Result<u32, CompileError> {
         let Some(default) = default else {
             return Ok(src);
         };
         let jump = self.jump_if(src, WHEN_DEF);
-        let value = self.compile_expr(default)?;
+        let value = match hint {
+            Some(hint) => self.compile_expr_infer(default, hint)?,
+            None => self.compile_expr(default)?,
+        };
         self.emit(Op::Move {
             dst: src,
             src: value,
@@ -1629,8 +1681,8 @@ impl Compiler {
             }
             Expr::Array(items) => self.compile_array(items),
             Expr::Object(props) => self.compile_object(props),
-            Expr::Function(func) => self.compile_func(func, Role::Function),
-            Expr::Arrow(func) => self.compile_func(func, Role::Arrow),
+            Expr::Function(func) => self.compile_func(func, Role::Function, None),
+            Expr::Arrow(func) => self.compile_func(func, Role::Arrow, None),
             Expr::Class(class) => self.compile_class(class),
             Expr::Unary { op, argument } => self.compile_unary(*op, argument),
             Expr::Update {
@@ -2226,7 +2278,12 @@ impl Compiler {
         right: &Expr,
     ) -> Result<u32, CompileError> {
         if op == AssignOp::Assign {
-            let value = self.compile_expr(right)?;
+            // Assignment to a bare identifier reference infers the name of an
+            // anonymous function definition (ECMA-262 §13.15.2).
+            let value = match peel(left) {
+                Expr::Ident(name) => self.compile_expr_infer(right, name)?,
+                _ => self.compile_expr(right)?,
+            };
             self.assign_to(peel(left), value)?;
             return Ok(value);
         }
@@ -2423,7 +2480,11 @@ impl Compiler {
                     });
                     let use_value = self.here()?;
                     if let Some(element) = element {
-                        let value = self.apply_default(element.default.as_ref(), value)?;
+                        let value = self.apply_default(
+                            element.default.as_ref(),
+                            value,
+                            Self::binding_hint(&element.binding),
+                        )?;
                         self.bind(&element.binding, value, dest)?;
                     }
                     let next = self.jump(0);
@@ -2433,7 +2494,11 @@ impl Compiler {
                         if element.default.is_some() {
                             let undef = self.reg()?;
                             self.emit(Op::LoadUndef { dst: undef });
-                            let value = self.apply_default(element.default.as_ref(), undef)?;
+                            let value = self.apply_default(
+                                element.default.as_ref(),
+                                undef,
+                                Self::binding_hint(&element.binding),
+                            )?;
                             self.bind(&element.binding, value, dest)?;
                         }
                     }
@@ -2473,7 +2538,11 @@ impl Compiler {
                         obj: src,
                         key,
                     });
-                    let value = self.apply_default(prop.default.as_ref(), value)?;
+                    let value = self.apply_default(
+                        prop.default.as_ref(),
+                        value,
+                        Self::binding_hint(&prop.binding),
+                    )?;
                     self.bind(&prop.binding, value, dest)?;
                 }
                 if let Some(rest) = rest {

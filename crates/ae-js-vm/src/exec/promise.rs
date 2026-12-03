@@ -2779,6 +2779,13 @@ impl<'gc> Interp<'gc> {
         self.fa_state_write(state, "thisArg", this_arg)?;
         // Detection errors reject rather than throwing (§22.1.2.1 — the
         // entire input analysis lives inside the promise's async work).
+        if mapfn_present && !self.is_undefined(mapfn) && !self.is_callable(mapfn)? {
+            let fail = self.type_error("mapfn is not callable");
+            if let Fail::Throw(reason) = fail {
+                self.fa_settle(state, Err(reason))?;
+                return Ok(Val::from_cell(promise));
+            }
+        }
         let detected = self.fa_detect(items, state);
         if let Err(Fail::Throw(reason)) = detected {
             self.fa_settle(state, Err(reason))?;
@@ -2887,6 +2894,28 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    /// Best-effort iterator close ahead of error settlement: when the input
+    /// is an iterator (async or sync), mapping or reading failures must close
+    /// it through IteratorClose before the rejection propagates. Close errors
+    /// are swallowed — the original failure is the rejection reason.
+    fn fa_close_iter(&mut self, state: Val<'gc>) {
+        let kind_raw = self.fa_state(state, "kind");
+        let Ok(kind_val) = kind_raw else { return };
+        let Ok(kind) = self.to_number(kind_val) else {
+            return;
+        };
+        if kind == 3.0 {
+            return;
+        }
+        let Ok(iter) = self.fa_state(state, "iter") else {
+            return;
+        };
+        if self.is_undefined(iter) {
+            return;
+        }
+        let _ = self.iter_close(iter);
+    }
+
     /// Universal rejection continuation: any promise failure anywhere in the
     /// chain rejects the output promise with the same reason.
     pub(crate) fn fa_reject(
@@ -2895,6 +2924,7 @@ impl<'gc> Interp<'gc> {
         reason: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let state = self.fa_state_of(callee)?;
+        self.fa_close_iter(state);
         self.fa_settle(state, Err(reason))?;
         Ok(Val::undef())
     }
@@ -2918,12 +2948,13 @@ impl<'gc> Interp<'gc> {
         let outcome = self.fa_pull(state);
         match outcome {
             Err(Fail::Throw(reason)) => {
+                self.fa_close_iter(state);
                 self.fa_settle(state, Err(reason))?;
                 return Ok(Val::undef());
             }
             Err(fail) => return Err(fail),
             Ok(pulled) => pulled,
-        };
+        }
         Ok(Val::undef())
     }
 
@@ -3005,6 +3036,7 @@ impl<'gc> Interp<'gc> {
         let state = self.fa_state_of(callee)?;
         match self.fa_process_result(state, result) {
             Err(Fail::Throw(reason)) => {
+                self.fa_close_iter(state);
                 self.fa_settle(state, Err(reason))?;
             }
             Err(fail) => return Err(fail),
@@ -3032,6 +3064,7 @@ impl<'gc> Interp<'gc> {
             match self.call_value(mapfn, this_arg, &[value, Val::number(idx)], CallMode::Call) {
                 Ok(mapped) => mapped,
                 Err(Fail::Throw(reason)) => {
+                    self.fa_close_iter(state);
                     self.fa_settle(state, Err(reason))?;
                     return Ok(Val::undef());
                 }

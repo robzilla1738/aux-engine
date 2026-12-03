@@ -76,6 +76,11 @@ impl RunnerOptions {
                     }
                     limit = Some(parsed);
                 }
+                "--skip" => {
+                    skip = value
+                        .parse::<usize>()
+                        .map_err(|_| "--skip must be a non-negative integer".to_owned())?;
+                }
                 "--filter" => filter = Some(value.clone()),
                 "--jobs" => {
                     let parsed = value
@@ -253,6 +258,7 @@ mod tests {
             harness: fixture.root.join("harness"),
             out: fixture.root.join("out.json"),
             limit: Some(1),
+            skip: 0,
             filter: Some("z/".to_owned()),
             jobs: 1,
         };

@@ -275,7 +275,10 @@ pub struct Tokenizer<'a> {
     /// Tree-construction parse errors report the end position of the token
     /// being processed per html5lib-tests conventions.
     pending_positions: VecDeque<usize>,
+    pending_starts: VecDeque<usize>,
     last_token_end_pos: Option<usize>,
+    last_token_start_pos: Option<usize>,
+    pub(super) cur_markup_start: Option<usize>,
     parse_error_count: usize,
     errors: Vec<TokenizeError>,
     input_stream_errors: Vec<TokenizeError>,
@@ -313,7 +316,10 @@ impl<'a> Tokenizer<'a> {
             temp_buf: String::new(),
             pending_tokens: VecDeque::with_capacity(8),
             pending_positions: VecDeque::with_capacity(8),
+            pending_starts: VecDeque::with_capacity(8),
             last_token_end_pos: None,
+            last_token_start_pos: None,
+            cur_markup_start: None,
             parse_error_count: 0,
             errors: Vec::new(),
             input_stream_errors: stream_errors,
@@ -371,10 +377,16 @@ impl<'a> Tokenizer<'a> {
         self.last_token_end_pos
     }
 
+    #[must_use]
+    pub fn last_token_start_pos(&self) -> Option<usize> {
+        self.last_token_start_pos
+    }
+
     pub fn next_token(&mut self) -> Token {
         loop {
             if let Some(tok) = self.pending_tokens.pop_front() {
                 self.last_token_end_pos = self.pending_positions.pop_front();
+                self.last_token_start_pos = self.pending_starts.pop_front();
                 return tok;
             }
             if self.eof_emitted {
@@ -475,8 +487,16 @@ impl<'a> Tokenizer<'a> {
         if matches!(token, Token::Eof) {
             self.eof_emitted = true;
         }
+        let start = match &token {
+            Token::Tag(_)
+            | Token::Doctype(_)
+            | Token::Comment(_)
+            | Token::ProcessingInstruction { .. } => self.cur_markup_start.unwrap_or(self.pos),
+            _ => self.pos,
+        };
         self.pending_tokens.push_back(token);
         self.pending_positions.push_back(self.pos);
+        self.pending_starts.push_back(start);
     }
 
     pub(super) fn emit_chars(&mut self, text: &str) {
@@ -492,6 +512,7 @@ impl<'a> Tokenizer<'a> {
             self.pending_tokens
                 .push_back(Token::Characters(text.to_owned()));
             self.pending_positions.push_back(self.pos);
+            self.pending_starts.push_back(self.pos);
         }
     }
 
@@ -499,6 +520,7 @@ impl<'a> Tokenizer<'a> {
         if ch == '\0' {
             self.pending_tokens.push_back(Token::NullChar);
             self.pending_positions.push_back(self.pos);
+            self.pending_starts.push_back(self.pos);
             return;
         }
         if let Some(Token::Characters(existing)) = self.pending_tokens.back_mut() {
@@ -511,6 +533,7 @@ impl<'a> Tokenizer<'a> {
             s.push(ch);
             self.pending_tokens.push_back(Token::Characters(s));
             self.pending_positions.push_back(self.pos);
+            self.pending_starts.push_back(self.pos);
         }
     }
 

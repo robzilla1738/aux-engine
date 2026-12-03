@@ -2096,17 +2096,19 @@ impl HtmlTreeBuilderExecutor for AeHtmlTreeBuilderExecutor {
             order += 1;
         }
         for err in &result.errors {
-            let pos = err.token_end_pos.unwrap_or(0);
-            let (line, col) = byte_line_col(input, pos);
+            let start_pos = err.token_start_pos.or(err.token_end_pos).unwrap_or(0);
+            let end_pos = err.token_end_pos.unwrap_or(start_pos);
+            let (line, col) = byte_line_col(input, start_pos);
+            let (end_line, end_col) = byte_line_col(input, end_pos);
             merged.push((
-                pos,
+                start_pos,
                 order,
                 HtmlParseError {
                     code: err.code.to_owned(),
                     line,
                     col,
-                    end_line: None,
-                    end_col: None,
+                    end_line: Some(end_line),
+                    end_col: Some(end_col),
                 },
             ));
             order += 1;

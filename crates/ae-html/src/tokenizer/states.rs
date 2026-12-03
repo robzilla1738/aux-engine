@@ -106,6 +106,7 @@ impl Tokenizer<'_> {
             }
             Some(b'<') => {
                 self.pos += 1;
+                self.cur_markup_start = Some(self.pos - 1);
                 self.state = TokenizerState::TagOpen;
             }
             Some(b'\0') => {
@@ -138,6 +139,7 @@ impl Tokenizer<'_> {
             }
             Some(b'<') => {
                 self.pos += 1;
+                self.cur_markup_start = Some(self.pos - 1);
                 self.state = TokenizerState::RcdataLessThanSign;
             }
             Some(b'\0') => {
@@ -165,6 +167,7 @@ impl Tokenizer<'_> {
             None => self.emit(Token::Eof),
             Some(b'<') => {
                 self.pos += 1;
+                self.cur_markup_start = Some(self.pos - 1);
                 self.state = TokenizerState::RawtextLessThanSign;
             }
             Some(b'\0') => {
@@ -192,6 +195,7 @@ impl Tokenizer<'_> {
             None => self.emit(Token::Eof),
             Some(b'<') => {
                 self.pos += 1;
+                self.cur_markup_start = Some(self.pos - 1);
                 self.state = TokenizerState::ScriptDataLessThanSign;
             }
             Some(b'\0') => {

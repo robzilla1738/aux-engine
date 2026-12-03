@@ -108,6 +108,9 @@ pub struct HtmlParseError {
     /// observed, when the tokenizer reported one. html5lib-tests tree
     /// construction positions use the offending token's position.
     pub token_end_pos: Option<usize>,
+    /// Start byte position of the offending token, when the tokenizer
+    /// reported one; combined with `token_end_pos` this spans the token.
+    pub token_start_pos: Option<usize>,
 }
 
 /// Fatal parser capacity failure. Ordinary HTML parse errors never use this type.
@@ -576,10 +579,12 @@ impl<'a> TreeBuilder<'a> {
 
     pub(super) fn parse_error(&mut self, code: &'static str) {
         let token_end_pos = self.tokenizer.last_token_end_pos();
+        let token_start_pos = self.tokenizer.last_token_start_pos();
         self.errors.push(HtmlParseError {
             code,
             mode: self.mode,
             token_end_pos,
+            token_start_pos,
         });
     }
 

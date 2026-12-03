@@ -275,6 +275,9 @@ impl<'a> Parser<'a> {
         if self.in_async && name == "await" {
             return Err(self.err("'await' is not a valid binding name in an async function"));
         }
+        if self.in_generator && name == "yield" {
+            return Err(self.err("'yield' is not a valid binding name in a generator"));
+        }
         if strict && (name == "eval" || name == "arguments") {
             return Err(self.err("cannot bind 'eval' or 'arguments' in strict mode"));
         }
@@ -1246,6 +1249,20 @@ impl<'a> Parser<'a> {
                     Tok::Ident(name) => name.clone(),
                     _ => return Err(self.err("expected identifier")),
                 };
+                // `await` and `yield` are not IdentifierReference values in
+                // async function and generator bodies respectively — their
+                // use there is an early error even in sloppy mode, including
+                // the arrow-parameter form handled just below (ECMA-262
+                // §12.1.1, §13.1.1).
+                if self.in_async && owned == "await" {
+                    return Err(self
+                        .err("'await' is not a valid identifier reference in an async function"));
+                }
+                if self.in_generator && owned == "yield" {
+                    return Err(
+                        self.err("'yield' is not a valid identifier reference in a generator")
+                    );
+                }
                 self.advance()?;
                 if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
                     self.advance()?;
@@ -1328,6 +1345,16 @@ impl<'a> Parser<'a> {
             Tok::LBrace => self.parse_object(depth + 1),
             Tok::Kw(kw) if sloppy_keyword_name(kw).is_some() => {
                 let name = sloppy_keyword_name(kw).unwrap_or("").to_owned();
+                // Inside generator and async bodies the keyword forms of
+                // `yield` / `await` are never IdentifierReference values —
+                // positions that cannot parse as yield/await expressions are
+                // early errors rather than sloppy identifier references
+                // (ECMA-262 §12.1.1).
+                if self.in_generator && kw == Kw::Yield {
+                    return Err(
+                        self.err("'yield' is not a valid identifier reference in a generator")
+                    );
+                }
                 self.advance()?;
                 Ok(Expr::Ident(name))
             }

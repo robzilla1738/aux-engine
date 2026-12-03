@@ -3093,6 +3093,77 @@ impl<'gc> Interp<'gc> {
     fn iter_helper_next_inner(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         let (iterator, next, callback, state_len, kind, state) = self.iter_helper_state(cell)?;
         match kind {
+            6 => {
+                // chunks: pull up to `size` elements per step into a fresh
+                // array; the final partial chunk is yielded, empty never.
+                let size = if state_len > 0.0 { state_len as u32 } else { 1 };
+                let arr = self.new_array()?;
+                for _ in 0..size {
+                    let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+                    let (done, value) = self.iterator_result_pair(result)?;
+                    if done {
+                        self.iter_mark_exhausted(state);
+                        if self.length_of(arr)? > 0.0 {
+                            return self.iter_result(arr, false);
+                        }
+                        return self.iter_result(Val::undef(), true);
+                    }
+                    self.array_push_val(arr, value)?;
+                }
+                self.iter_result(arr, false)
+            }
+            7 => {
+                // windows: sliding window of `size`, advancing one element
+                // per step. Slot 3 is the persistent buffer, slot 4 the
+                // allow-partial flag, slot 8 the completion flag.
+                let size = if state_len > 0.0 { state_len as u32 } else { 1 };
+                let buffer = self.read_index(state, 3)?;
+                let completed = self.read_index(state, 8)?;
+                if !self.is_undefined(completed) {
+                    return self.iter_result(Val::undef(), true);
+                }
+                let partial_flag = self.read_index(state, 4)?;
+                let partial = !self.is_undefined(partial_flag);
+                loop {
+                    let len = self.length_of(buffer)? as u32;
+                    if len >= size {
+                        // Full window: yield a copy, then slide one element
+                        // off the front by rebuilding the buffer without its
+                        // head — array length does not shrink on writes.
+                        let out = self.new_array()?;
+                        for index in 0..size {
+                            let value = self.get_index(buffer, index)?;
+                            self.array_push_val(out, value)?;
+                        }
+                        let shifted = self.new_array()?;
+                        for index in 1..len {
+                            let value = self.get_index(buffer, index)?;
+                            self.array_push_val(shifted, value)?;
+                        }
+                        self.write_index(state, 3, shifted)?;
+                        return self.iter_result(out, false);
+                    }
+                    let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+                    let (done, value) = self.iterator_result_pair(result)?;
+                    if done {
+                        let len = self.length_of(buffer)? as u32;
+                        if partial && len > 0 && len < size {
+                            // One final partial window of whatever remains,
+                            // then completion on the following step.
+                            let out = self.new_array()?;
+                            for index in 0..len {
+                                let item = self.get_index(buffer, index)?;
+                                self.array_push_val(out, item)?;
+                            }
+                            self.write_index(state, 8, Val::number(1.0))?;
+                            return self.iter_result(out, false);
+                        }
+                        self.iter_mark_exhausted(state);
+                        return self.iter_result(Val::undef(), true);
+                    }
+                    self.array_push_val(buffer, value)?;
+                }
+            }
             1 => {
                 // map (§27.1.4.1): pull, apply the mapper, count.
                 let result = self.call_value(next, iterator, &[], CallMode::Call)?;
@@ -3303,6 +3374,145 @@ impl<'gc> Interp<'gc> {
                 return Ok(out);
             }
         }
+    }
+
+    /// `Iterator.prototype.includes` (ES2025 §27.1.4.x): SameValueZero scan
+    /// with IteratorClose on hit.
+    pub(crate) fn iter_includes(
+        &mut self,
+        this: Val<'gc>,
+        search: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Iterator includes on incompatible receiver"));
+        }
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        loop {
+            let result = self.call_value(next, this, &[], CallMode::Call)?;
+            let (done, value) = self.iterator_result_pair(result)?;
+            if done {
+                return Ok(Val::bool(false));
+            }
+            if self.same_value_zero(value, search)? {
+                self.iter_close(this)?;
+                return Ok(Val::bool(true));
+            }
+        }
+    }
+
+    /// `Iterator.prototype.join` — string-join of elements with Array-join
+    /// nullish semantics (empty string) and ToString conversion per element.
+    pub(crate) fn iter_join(
+        &mut self,
+        this: Val<'gc>,
+        separator: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Iterator join on incompatible receiver"));
+        }
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        let sep = if self.is_undefined(separator) {
+            ",".to_owned()
+        } else {
+            match self.to_string(separator) {
+                Ok(text) => text,
+                Err(fail) => {
+                    let _ = self.iter_close(this);
+                    return Err(fail);
+                }
+            }
+        };
+        let mut out = String::new();
+        let mut first = true;
+        loop {
+            let result = self.call_value(next, this, &[], CallMode::Call)?;
+            let (done, value) = self.iterator_result_pair(result)?;
+            if done {
+                return self.new_string(&out);
+            }
+            let piece = if self.is_nullish(value) {
+                String::new()
+            } else {
+                match self.to_string(value) {
+                    Ok(text) => text,
+                    Err(fail) => {
+                        let _ = self.iter_close(this);
+                        return Err(fail);
+                    }
+                }
+            };
+            if !first {
+                out.push_str(&sep);
+            }
+            out.push_str(&piece);
+            first = false;
+        }
+    }
+
+    /// `chunks`/`windows` entries (iterator-chunking proposal): the size must
+    /// be a number primitive — no coercion — integral and positive, else
+    /// RangeError; non-numbers are TypeError. Validation failure closes the
+    /// underlying iterator. `windows` takes an undersized mode string.
+    pub(crate) fn iter_chunk_entry(
+        &mut self,
+        this: Val<'gc>,
+        size: Val<'gc>,
+        kind: u32,
+        undersized: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Iterator helper method on incompatible receiver"));
+        }
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        // The chunking proposal validates the size as a number primitive
+        // with no coercion — objects throw TypeError without valueOf running.
+        let Some(n) = self.as_number(size) else {
+            let _ = self.iter_close(this);
+            return Err(self.type_error("chunk size must be a number"));
+        };
+        if n.is_nan() || n.is_infinite() || n < 1.0 || n.floor() != n {
+            let _ = self.iter_close(this);
+            return Err(self.range_error("chunk size must be a positive integer"));
+        }
+        if kind == 7 {
+            let mode = if self.is_undefined(undersized) {
+                "only-full".to_owned()
+            } else {
+                match self.to_string(undersized) {
+                    Ok(text) => text,
+                    Err(fail) => {
+                        let _ = self.iter_close(this);
+                        return Err(fail);
+                    }
+                }
+            };
+            if mode != "only-full" && mode != "allow-partial" {
+                let _ = self.iter_close(this);
+                return Err(self.range_error("undersized must be 'only-full' or 'allow-partial'"));
+            }
+            let helper = self.make_iter_helper(kind, this, next, Val::undef(), n)?;
+            // State slots: 3 = buffer array, 4 = partial-mode flag.
+            let Some(cell) = helper.cell else {
+                return Err(self.type_error("helper is not an object"));
+            };
+            let (_, _, _, _, _, state) = self.iter_helper_state(cell)?;
+            let buffer = self.new_array()?;
+            self.write_index(state, 3, buffer)?;
+            if mode == "allow-partial" {
+                self.write_index(state, 4, Val::bool(true))?;
+            }
+            return Ok(helper);
+        }
+        self.make_iter_helper(kind, this, next, Val::undef(), n)
     }
 
     /// `Iterator.prototype.toArray` (§27.1.4.11).

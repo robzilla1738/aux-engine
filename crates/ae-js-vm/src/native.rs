@@ -371,6 +371,10 @@ pub(crate) const N_MATH_POW: u32 = 89;
 pub(crate) const N_MATH_SQRT: u32 = 90;
 pub(crate) const N_MATH_RANDOM: u32 = 91;
 pub(crate) const N_JSON_PARSE: u32 = 92;
+pub(crate) const N_ITER_INCLUDES: u32 = 399;
+pub(crate) const N_ITER_JOIN: u32 = 400;
+pub(crate) const N_ITER_CHUNKS: u32 = 401;
+pub(crate) const N_ITER_WINDOWS: u32 = 402;
 pub(crate) const N_STR_ANCHOR: u32 = 386;
 pub(crate) const N_STR_BIG: u32 = 387;
 pub(crate) const N_STR_BLINK: u32 = 388;
@@ -2541,6 +2545,10 @@ pub(crate) fn call<'gc>(
         N_ITER_REDUCE => vm.iter_reduce(this, arg(0), args),
         N_ITER_FOREACH => vm.iter_consume(this, arg(0), 1),
         N_ITER_SOME => vm.iter_consume(this, arg(0), 2),
+        N_ITER_INCLUDES => vm.iter_includes(this, arg(0)),
+        N_ITER_JOIN => vm.iter_join(this, arg(0)),
+        N_ITER_CHUNKS => vm.iter_chunk_entry(this, arg(0), 6, arg(1)),
+        N_ITER_WINDOWS => vm.iter_chunk_entry(this, arg(0), 7, arg(1)),
         N_ITER_EVERY => vm.iter_consume(this, arg(0), 3),
         N_ITER_FIND => vm.iter_consume(this, arg(0), 4),
         N_ITER_TOARRAY => vm.iter_to_array(this),
@@ -8422,6 +8430,10 @@ fn install_iterator_intrinsics<'gc>(
         ("take", N_ITER_TAKE, 1),
         ("drop", N_ITER_DROP, 1),
         ("flatMap", N_ITER_FLATMAP, 1),
+        ("includes", N_ITER_INCLUDES, 1),
+        ("join", N_ITER_JOIN, 1),
+        ("chunks", N_ITER_CHUNKS, 1),
+        ("windows", N_ITER_WINDOWS, 1),
         ("reduce", N_ITER_REDUCE, 1),
         ("forEach", N_ITER_FOREACH, 1),
         ("some", N_ITER_SOME, 1),

@@ -893,6 +893,7 @@ struct MemoryDecl {
     addr: AddrType,
     min: u64,
     max: Option<u64>,
+    shared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1611,6 +1612,7 @@ impl Compiler {
                         addr,
                         min,
                         max: None,
+                        shared: false,
                     });
                 }
                 self.inline_datas.push((seed.index, bytes));
@@ -1622,6 +1624,7 @@ impl Compiler {
                             addr,
                             min,
                             max: None,
+                            shared: false,
                         }),
                     });
                 }
@@ -1635,11 +1638,21 @@ impl Compiler {
         at += 1;
         let mut max = None;
         if let Some(Sexp::Atom(max_text)) = rest.get(at) {
-            max = Some(parse_u64_text(max_text)?);
+            if max_text != "shared" {
+                max = Some(parse_u64_text(max_text)?);
+                at += 1;
+            }
+        }
+        let mut shared = false;
+        if atom(rest, at) == Some("shared") {
+            shared = true;
             at += 1;
         }
         if at != rest.len() {
             return Err(WatError::malformed("unexpected token"));
+        }
+        if shared && max.is_none() {
+            return Err(WatError::invalid("shared memory must have maximum"));
         }
         // Page bounds and ordering follow upstream diagnostics: ordering is
         // checked before bounds, memory64 memories bind at 2^48 pages.
@@ -1659,13 +1672,23 @@ impl Compiler {
         let index =
             usize::try_from(seed.index).map_err(|_| WatError::invalid("too many memories"))?;
         if let Some(slot) = self.memories.get_mut(index) {
-            *slot = Some(MemoryDecl { addr, min, max });
+            *slot = Some(MemoryDecl {
+                addr,
+                min,
+                max,
+                shared,
+            });
         }
         if seed.imported {
             self.imports.push(ImportEntry {
                 module: seed.import_module.clone(),
                 field: seed.import_name.clone(),
-                desc: ImportDesc::Memory(MemoryDecl { addr, min, max }),
+                desc: ImportDesc::Memory(MemoryDecl {
+                    addr,
+                    min,
+                    max,
+                    shared,
+                }),
             });
         }
         Ok(())
@@ -2711,6 +2734,9 @@ fn encode_memory_type(out: &mut Vec<u8>, memory: &MemoryDecl) {
     if memory.addr == AddrType::I64 {
         flags |= 4;
     }
+    if memory.shared {
+        flags |= 2;
+    }
     out.push(flags);
     uleb64(out, memory.min);
     if let Some(max) = memory.max {
@@ -3295,6 +3321,18 @@ impl InstrCompiler<'_, '_> {
         }
         if let Some(opcode) = plain_opcode(name) {
             self.out.push(opcode);
+            return Ok(());
+        }
+        if name == "atomic.fence" {
+            self.out.push(0xFE);
+            uleb(self.out, 0x03);
+            self.out.push(0x00);
+            return Ok(());
+        }
+        if let Some((sub, memkind)) = atomic_opcode(name) {
+            self.out.push(0xFE);
+            uleb(self.out, sub);
+            self.encode_memory_immediate(args, memkind)?;
             return Ok(());
         }
         if let Some((opcode, memkind)) = memory_opcode(name) {
@@ -4929,6 +4967,80 @@ fn parse_f64_arg(args: &[Sexp]) -> Result<u64, WatError> {
         return Err(WatError::malformed("unknown operator"));
     }
     parse_float_bits(text, false).map_err(|_| WatError::malformed("constant out of range"))
+}
+
+/// Threads proposal atomic instructions: sub-opcode of the `0xFE` prefix
+/// and the natural access size for memarg encoding.
+fn atomic_opcode(name: &str) -> Option<(u32, u64)> {
+    Some(match name {
+        "memory.atomic.notify" => (0x00, 4),
+        "memory.atomic.wait32" => (0x01, 4),
+        "memory.atomic.wait64" => (0x02, 8),
+        "i32.atomic.load" => (0x10, 4),
+        "i64.atomic.load" => (0x11, 8),
+        "i32.atomic.load8_u" => (0x12, 1),
+        "i32.atomic.load16_u" => (0x13, 2),
+        "i64.atomic.load8_u" => (0x14, 1),
+        "i64.atomic.load16_u" => (0x15, 2),
+        "i64.atomic.load32_u" => (0x16, 4),
+        "i32.atomic.store" => (0x17, 4),
+        "i64.atomic.store" => (0x18, 8),
+        "i32.atomic.store8" => (0x19, 1),
+        "i32.atomic.store16" => (0x1A, 2),
+        "i64.atomic.store8" => (0x1B, 1),
+        "i64.atomic.store16" => (0x1C, 2),
+        "i64.atomic.store32" => (0x1D, 4),
+        "i32.atomic.rmw.add" => (0x1E, 4),
+        "i64.atomic.rmw.add" => (0x1F, 8),
+        "i32.atomic.rmw8.add_u" => (0x20, 1),
+        "i32.atomic.rmw16.add_u" => (0x21, 2),
+        "i64.atomic.rmw8.add_u" => (0x22, 1),
+        "i64.atomic.rmw16.add_u" => (0x23, 2),
+        "i64.atomic.rmw32.add_u" => (0x24, 4),
+        "i32.atomic.rmw.sub" => (0x25, 4),
+        "i64.atomic.rmw.sub" => (0x26, 8),
+        "i32.atomic.rmw8.sub_u" => (0x27, 1),
+        "i32.atomic.rmw16.sub_u" => (0x28, 2),
+        "i64.atomic.rmw8.sub_u" => (0x29, 1),
+        "i64.atomic.rmw16.sub_u" => (0x2A, 2),
+        "i64.atomic.rmw32.sub_u" => (0x2B, 4),
+        "i32.atomic.rmw.and" => (0x2C, 4),
+        "i64.atomic.rmw.and" => (0x2D, 8),
+        "i32.atomic.rmw8.and_u" => (0x2E, 1),
+        "i32.atomic.rmw16.and_u" => (0x2F, 2),
+        "i64.atomic.rmw8.and_u" => (0x30, 1),
+        "i64.atomic.rmw16.and_u" => (0x31, 2),
+        "i64.atomic.rmw32.and_u" => (0x32, 4),
+        "i32.atomic.rmw.or" => (0x33, 4),
+        "i64.atomic.rmw.or" => (0x34, 8),
+        "i32.atomic.rmw8.or_u" => (0x35, 1),
+        "i32.atomic.rmw16.or_u" => (0x36, 2),
+        "i64.atomic.rmw8.or_u" => (0x37, 1),
+        "i64.atomic.rmw16.or_u" => (0x38, 2),
+        "i64.atomic.rmw32.or_u" => (0x39, 4),
+        "i32.atomic.rmw.xor" => (0x3A, 4),
+        "i64.atomic.rmw.xor" => (0x3B, 8),
+        "i32.atomic.rmw8.xor_u" => (0x3C, 1),
+        "i32.atomic.rmw16.xor_u" => (0x3D, 2),
+        "i64.atomic.rmw8.xor_u" => (0x3E, 1),
+        "i64.atomic.rmw16.xor_u" => (0x3F, 2),
+        "i64.atomic.rmw32.xor_u" => (0x40, 4),
+        "i32.atomic.rmw.xchg" => (0x41, 4),
+        "i64.atomic.rmw.xchg" => (0x42, 8),
+        "i32.atomic.rmw8.xchg_u" => (0x43, 1),
+        "i32.atomic.rmw16.xchg_u" => (0x44, 2),
+        "i64.atomic.rmw8.xchg_u" => (0x45, 1),
+        "i64.atomic.rmw16.xchg_u" => (0x46, 2),
+        "i64.atomic.rmw32.xchg_u" => (0x47, 4),
+        "i32.atomic.rmw.cmpxchg" => (0x48, 4),
+        "i64.atomic.rmw.cmpxchg" => (0x49, 8),
+        "i32.atomic.rmw8.cmpxchg_u" => (0x4A, 1),
+        "i32.atomic.rmw16.cmpxchg_u" => (0x4B, 2),
+        "i64.atomic.rmw8.cmpxchg_u" => (0x4C, 1),
+        "i64.atomic.rmw16.cmpxchg_u" => (0x4D, 2),
+        "i64.atomic.rmw32.cmpxchg_u" => (0x4E, 4),
+        _ => return None,
+    })
 }
 
 fn memory_opcode(name: &str) -> Option<(u8, u64)> {

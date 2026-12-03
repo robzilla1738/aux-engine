@@ -60,6 +60,10 @@ pub enum Error {
 pub enum Trap {
     /// `unreachable`.
     Unreachable,
+    /// An atomic wait or notify accessed a memory that is not shared.
+    UnsharedMemory,
+    /// An atomic access whose effective address is not naturally aligned.
+    UnalignedAtomic,
     /// Integer division or remainder by zero.
     IntegerDivideByZero,
     /// Signed division overflow (`MIN / -1`).
@@ -182,6 +186,8 @@ impl fmt::Display for Trap {
             Self::OutOfBoundsArray => "out of bounds array access",
             Self::CastFailure => "cast failure",
             Self::UncaughtException => "uncaught exception",
+            Self::UnsharedMemory => "expected shared memory",
+            Self::UnalignedAtomic => "unaligned atomic",
         })
     }
 }

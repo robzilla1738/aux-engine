@@ -417,6 +417,7 @@ fn invalid_message(detail: &str) -> &str {
         "table maximum" | "table size" => "table size",
         "table minimum" => "size minimum must not be greater than maximum",
         "alignment" => "alignment must not be larger than natural",
+        "atomic alignment" => "atomic alignment must be natural",
         "lane index" => "invalid lane index",
         "memory offset" => "offset out of range",
         "duplicate export" => "duplicate export name",

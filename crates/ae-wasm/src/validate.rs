@@ -750,6 +750,7 @@ impl Checker<'_> {
             0xFB => self.gc_prefixed(reader),
             0xFC => self.trunc_sat(reader),
             0xFD => self.simd(reader, offset),
+            0xFE => self.atomic(reader),
             byte if unsupported_opcode(byte) => Err(Error::unsupported("instruction")),
             byte => Err(Error::malformed_owned(
                 offset,
@@ -2870,6 +2871,173 @@ impl Checker<'_> {
             _ => return Err(Error::unsupported("instruction")),
         }
         Ok(false)
+    }
+
+    /// Threads proposal atomic memory instructions (`0xFE` prefix). Atomic
+    /// alignment must equal the access size exactly, and wait/notify carry
+    /// their result count on the stack.
+    /// Spec: WebAssembly threads proposal (atomic instructions).
+    fn atomic(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {
+        use crate::op::{AtomicAccess, AtomicOp, RmwKind};
+        let sub = reader.u32()?;
+        if sub == 0x03 {
+            if reader.u8()? != 0x00 {
+                return Err(Error::malformed(reader.abs(), "zero flag expected"));
+            }
+            self.ops.push(Op::AtomicFence);
+            return Ok(false);
+        }
+        let op = match sub {
+            0x00 => None,
+            0x01 => None,
+            0x02 => None,
+            0x10 => Some(AtomicOp::Load(AtomicAccess::I32)),
+            0x11 => Some(AtomicOp::Load(AtomicAccess::I64)),
+            0x12 => Some(AtomicOp::Load(AtomicAccess::I32x8)),
+            0x13 => Some(AtomicOp::Load(AtomicAccess::I32x16)),
+            0x14 => Some(AtomicOp::Load(AtomicAccess::I64x8)),
+            0x15 => Some(AtomicOp::Load(AtomicAccess::I64x16)),
+            0x16 => Some(AtomicOp::Load(AtomicAccess::I64x32)),
+            0x17 => Some(AtomicOp::Store(AtomicAccess::I32)),
+            0x18 => Some(AtomicOp::Store(AtomicAccess::I64)),
+            0x19 => Some(AtomicOp::Store(AtomicAccess::I32x8)),
+            0x1A => Some(AtomicOp::Store(AtomicAccess::I32x16)),
+            0x1B => Some(AtomicOp::Store(AtomicAccess::I64x8)),
+            0x1C => Some(AtomicOp::Store(AtomicAccess::I64x16)),
+            0x1D => Some(AtomicOp::Store(AtomicAccess::I64x32)),
+            0x1E => Some(AtomicOp::Rmw(RmwKind::Add, AtomicAccess::I32)),
+            0x1F => Some(AtomicOp::Rmw(RmwKind::Add, AtomicAccess::I64)),
+            0x20 => Some(AtomicOp::Rmw(RmwKind::Add, AtomicAccess::I32x8)),
+            0x21 => Some(AtomicOp::Rmw(RmwKind::Add, AtomicAccess::I32x16)),
+            0x22 => Some(AtomicOp::Rmw(RmwKind::Add, AtomicAccess::I64x8)),
+            0x23 => Some(AtomicOp::Rmw(RmwKind::Add, AtomicAccess::I64x16)),
+            0x24 => Some(AtomicOp::Rmw(RmwKind::Add, AtomicAccess::I64x32)),
+            0x25 => Some(AtomicOp::Rmw(RmwKind::Sub, AtomicAccess::I32)),
+            0x26 => Some(AtomicOp::Rmw(RmwKind::Sub, AtomicAccess::I64)),
+            0x27 => Some(AtomicOp::Rmw(RmwKind::Sub, AtomicAccess::I32x8)),
+            0x28 => Some(AtomicOp::Rmw(RmwKind::Sub, AtomicAccess::I32x16)),
+            0x29 => Some(AtomicOp::Rmw(RmwKind::Sub, AtomicAccess::I64x8)),
+            0x2A => Some(AtomicOp::Rmw(RmwKind::Sub, AtomicAccess::I64x16)),
+            0x2B => Some(AtomicOp::Rmw(RmwKind::Sub, AtomicAccess::I64x32)),
+            0x2C => Some(AtomicOp::Rmw(RmwKind::And, AtomicAccess::I32)),
+            0x2D => Some(AtomicOp::Rmw(RmwKind::And, AtomicAccess::I64)),
+            0x2E => Some(AtomicOp::Rmw(RmwKind::And, AtomicAccess::I32x8)),
+            0x2F => Some(AtomicOp::Rmw(RmwKind::And, AtomicAccess::I32x16)),
+            0x30 => Some(AtomicOp::Rmw(RmwKind::And, AtomicAccess::I64x8)),
+            0x31 => Some(AtomicOp::Rmw(RmwKind::And, AtomicAccess::I64x16)),
+            0x32 => Some(AtomicOp::Rmw(RmwKind::And, AtomicAccess::I64x32)),
+            0x33 => Some(AtomicOp::Rmw(RmwKind::Or, AtomicAccess::I32)),
+            0x34 => Some(AtomicOp::Rmw(RmwKind::Or, AtomicAccess::I64)),
+            0x35 => Some(AtomicOp::Rmw(RmwKind::Or, AtomicAccess::I32x8)),
+            0x36 => Some(AtomicOp::Rmw(RmwKind::Or, AtomicAccess::I32x16)),
+            0x37 => Some(AtomicOp::Rmw(RmwKind::Or, AtomicAccess::I64x8)),
+            0x38 => Some(AtomicOp::Rmw(RmwKind::Or, AtomicAccess::I64x16)),
+            0x39 => Some(AtomicOp::Rmw(RmwKind::Or, AtomicAccess::I64x32)),
+            0x3A => Some(AtomicOp::Rmw(RmwKind::Xor, AtomicAccess::I32)),
+            0x3B => Some(AtomicOp::Rmw(RmwKind::Xor, AtomicAccess::I64)),
+            0x3C => Some(AtomicOp::Rmw(RmwKind::Xor, AtomicAccess::I32x8)),
+            0x3D => Some(AtomicOp::Rmw(RmwKind::Xor, AtomicAccess::I32x16)),
+            0x3E => Some(AtomicOp::Rmw(RmwKind::Xor, AtomicAccess::I64x8)),
+            0x3F => Some(AtomicOp::Rmw(RmwKind::Xor, AtomicAccess::I64x16)),
+            0x40 => Some(AtomicOp::Rmw(RmwKind::Xor, AtomicAccess::I64x32)),
+            0x41 => Some(AtomicOp::Rmw(RmwKind::Xchg, AtomicAccess::I32)),
+            0x42 => Some(AtomicOp::Rmw(RmwKind::Xchg, AtomicAccess::I64)),
+            0x43 => Some(AtomicOp::Rmw(RmwKind::Xchg, AtomicAccess::I32x8)),
+            0x44 => Some(AtomicOp::Rmw(RmwKind::Xchg, AtomicAccess::I32x16)),
+            0x45 => Some(AtomicOp::Rmw(RmwKind::Xchg, AtomicAccess::I64x8)),
+            0x46 => Some(AtomicOp::Rmw(RmwKind::Xchg, AtomicAccess::I64x16)),
+            0x47 => Some(AtomicOp::Rmw(RmwKind::Xchg, AtomicAccess::I64x32)),
+            0x48 => Some(AtomicOp::Cmpxchg(AtomicAccess::I32)),
+            0x49 => Some(AtomicOp::Cmpxchg(AtomicAccess::I64)),
+            0x4A => Some(AtomicOp::Cmpxchg(AtomicAccess::I32x8)),
+            0x4B => Some(AtomicOp::Cmpxchg(AtomicAccess::I32x16)),
+            0x4C => Some(AtomicOp::Cmpxchg(AtomicAccess::I64x8)),
+            0x4D => Some(AtomicOp::Cmpxchg(AtomicAccess::I64x16)),
+            0x4E => Some(AtomicOp::Cmpxchg(AtomicAccess::I64x32)),
+            _ => return Err(Error::malformed(reader.abs(), "illegal opcode")),
+        };
+        let width = |access: AtomicAccess| match access.val_type() {
+            crate::op::Width::I32 => ValType::I32,
+            crate::op::Width::I64 => ValType::I64,
+        };
+        match (sub, op) {
+            (0x00, None) => {
+                let (mem, offset) = self.atomic_memarg(reader, 4)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(self.memory_type(mem)?.index_type())?;
+                self.push_val(ValType::I32)?;
+                self.ops.push(Op::AtomicNotify { mem, offset });
+            }
+            (0x01, None) => {
+                let (mem, offset) = self.atomic_memarg(reader, 4)?;
+                self.pop_expect(ValType::I64)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(self.memory_type(mem)?.index_type())?;
+                self.push_val(ValType::I32)?;
+                self.ops.push(Op::AtomicWait32 { mem, offset });
+            }
+            (0x02, None) => {
+                let (mem, offset) = self.atomic_memarg(reader, 8)?;
+                self.pop_expect(ValType::I64)?;
+                self.pop_expect(ValType::I64)?;
+                self.pop_expect(self.memory_type(mem)?.index_type())?;
+                self.push_val(ValType::I32)?;
+                self.ops.push(Op::AtomicWait64 { mem, offset });
+            }
+            (_, Some(op)) => {
+                let access = op.access();
+                let (mem, offset) = self.atomic_memarg(reader, access.access_size())?;
+                let ty = width(access);
+                match op {
+                    AtomicOp::Load(_) => {
+                        self.pop_expect(self.memory_type(mem)?.index_type())?;
+                        self.push_val(ty)?;
+                    }
+                    AtomicOp::Store(_) => {
+                        self.pop_expect(ty)?;
+                        self.pop_expect(self.memory_type(mem)?.index_type())?;
+                    }
+                    AtomicOp::Rmw(_, _) => {
+                        self.pop_expect(ty)?;
+                        self.pop_expect(self.memory_type(mem)?.index_type())?;
+                        self.push_val(ty)?;
+                    }
+                    AtomicOp::Cmpxchg(_) => {
+                        self.pop_expect(ty)?;
+                        self.pop_expect(ty)?;
+                        self.pop_expect(self.memory_type(mem)?.index_type())?;
+                        self.push_val(ty)?;
+                    }
+                }
+                self.ops.push(Op::AtomicMem { op, mem, offset });
+            }
+            _ => return Err(Error::broken("atomic decode")),
+        }
+        Ok(false)
+    }
+
+    /// Decode an atomic memory argument. Atomic alignment must equal the
+    /// access size exactly, unlike plain accesses which only bound it.
+    fn atomic_memarg(&self, reader: &mut Reader<'_>, access: u32) -> Result<(u32, u64), Error> {
+        let at = reader.abs();
+        let flags = reader.u32()?;
+        if flags >= 128 {
+            return Err(Error::malformed(at, "malformed memop flags"));
+        }
+        let (align, mem) = if flags >= 64 {
+            (flags - 64, reader.u32()?)
+        } else {
+            (flags, 0)
+        };
+        let offset = reader.u64()?;
+        self.memory_index(mem)?;
+        if 1u64.checked_shl(align).unwrap_or(0) != u64::from(access) {
+            return Err(Error::invalid("atomic alignment"));
+        }
+        if !self.memory_type(mem)?.memory64 && offset > u64::from(u32::MAX) {
+            return Err(Error::invalid("offset out of range"));
+        }
+        Ok((mem, offset))
     }
 
     fn trunc_sat(&mut self, reader: &mut Reader<'_>) -> Result<bool, Error> {

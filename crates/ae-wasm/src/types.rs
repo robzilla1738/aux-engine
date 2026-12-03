@@ -191,11 +191,16 @@ pub struct MemType {
     pub maximum: Option<u64>,
     /// Memory64: addresses, sizes, and limits for this memory are 64-bit.
     pub memory64: bool,
+    /// Threads proposal: this memory is shared between agents.
+    pub shared: bool,
 }
 
 impl MemType {
     pub(crate) fn matches_import(self, actual: Self) -> bool {
-        if self.memory64 != actual.memory64 || actual.minimum < self.minimum {
+        if self.memory64 != actual.memory64
+            || self.shared != actual.shared
+            || actual.minimum < self.minimum
+        {
             return false;
         }
         match self.maximum {
@@ -239,6 +244,7 @@ pub(crate) fn check_memory_limits(
         minimum: min,
         maximum,
         memory64,
+        shared: false,
     })
 }
 

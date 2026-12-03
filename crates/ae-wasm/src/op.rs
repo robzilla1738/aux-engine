@@ -155,6 +155,71 @@ pub(crate) enum Cvt {
     F64ReinterpretI64,
 }
 
+/// Atomic access width: full-width or a zero-extending sub-width access.
+///
+/// Spec: WebAssembly threads proposal (atomic memory accesses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomicAccess {
+    I32,
+    I64,
+    I32x8,
+    I32x16,
+    I64x8,
+    I64x16,
+    I64x32,
+}
+
+impl AtomicAccess {
+    pub(crate) const fn access_size(self) -> u32 {
+        match self {
+            Self::I32x8 | Self::I64x8 => 1,
+            Self::I32x16 | Self::I64x16 => 2,
+            Self::I32 | Self::I64x32 => 4,
+            Self::I64 => 8,
+        }
+    }
+
+    /// Value type of the operand and result: sub-width accesses still use the
+    /// full width's type.
+    pub(crate) const fn val_type(self) -> Width {
+        match self {
+            Self::I32 | Self::I32x8 | Self::I32x16 => Width::I32,
+            Self::I64 | Self::I64x8 | Self::I64x16 | Self::I64x32 => Width::I64,
+        }
+    }
+}
+
+/// Atomic read-modify-write operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RmwKind {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Xchg,
+}
+
+/// An atomic memory instruction's operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomicOp {
+    Load(AtomicAccess),
+    Store(AtomicAccess),
+    Rmw(RmwKind, AtomicAccess),
+    Cmpxchg(AtomicAccess),
+}
+
+impl AtomicOp {
+    pub(crate) const fn access(self) -> AtomicAccess {
+        match self {
+            Self::Load(access)
+            | Self::Store(access)
+            | Self::Rmw(_, access)
+            | Self::Cmpxchg(access) => access,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemOp {
     I32Load,
@@ -744,6 +809,29 @@ pub(crate) enum Op {
         mem: u32,
         offset: u64,
     },
+    /// Atomic memory access of the threads proposal.
+    AtomicMem {
+        op: AtomicOp,
+        mem: u32,
+        offset: u64,
+    },
+    /// `memory.atomic.wait32`: suspend until notified or timeout.
+    AtomicWait32 {
+        mem: u32,
+        offset: u64,
+    },
+    /// `memory.atomic.wait64`: suspend until notified or timeout.
+    AtomicWait64 {
+        mem: u32,
+        offset: u64,
+    },
+    /// `memory.atomic.notify`: wake waiters.
+    AtomicNotify {
+        mem: u32,
+        offset: u64,
+    },
+    /// `atomic.fence`: orders atomic accesses; a no-op for one agent.
+    AtomicFence,
     MemorySize(u32),
     MemoryGrow(u32),
     /// `memory.fill` of memory `index`.

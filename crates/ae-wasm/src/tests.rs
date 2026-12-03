@@ -8764,21 +8764,34 @@ fn memory64_is_supported_and_non_core_limits_are_malformed() -> Result<(), Error
         let module = Module::parse(&bytes)?;
         assert!(module.memories.first().is_some_and(|mem| mem.ty.memory64));
     }
-    for flag in [0x02, 0x03, 0x06, 0x07, 0x08] {
-        let payload = if flag & 0x01 == 0 {
-            vec![1, flag, 0]
-        } else {
-            vec![1, flag, 0, 0]
-        };
+    // Threads proposal: flag bit 1 declares a shared memory. Shared memories
+    // without a maximum decode but are invalid; flag 0x08 stays malformed.
+    for flag in [0x03, 0x07] {
+        let payload = vec![1, flag, 0, 0];
+        let bytes = module_bytes(&[section(5, &payload)?]);
+        let module = Module::parse(&bytes)?;
+        assert!(module.memories.first().is_some_and(|mem| mem.ty.shared));
+    }
+    for flag in [0x02, 0x06] {
+        let payload = vec![1, flag, 0];
         let bytes = module_bytes(&[section(5, &payload)?]);
         assert!(matches!(
             Module::parse(&bytes),
-            Err(Error::Malformed {
-                detail: std::borrow::Cow::Borrowed("malformed limits flags"),
+            Err(Error::Invalid {
+                detail: "shared memory must have maximum",
                 ..
             })
         ));
     }
+    let payload = vec![1, 0x08, 0];
+    let bytes = module_bytes(&[section(5, &payload)?]);
+    assert!(matches!(
+        Module::parse(&bytes),
+        Err(Error::Malformed {
+            detail: std::borrow::Cow::Borrowed("malformed limits flags"),
+            ..
+        })
+    ));
     Ok(())
 }
 

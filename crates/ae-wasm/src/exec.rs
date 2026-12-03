@@ -317,6 +317,7 @@ pub(crate) struct LinearMemory {
     pages: u64,
     maximum: Option<u64>,
     memory64: bool,
+    shared: bool,
 }
 
 #[derive(Debug)]
@@ -478,6 +479,7 @@ impl Store {
             pages,
             maximum: maximum.map(u64::from),
             memory64: false,
+            shared: false,
         }))
     }
 
@@ -829,6 +831,7 @@ impl Instance {
                     pages: 0,
                     maximum: None,
                     memory64: memory.ty.memory64,
+                    shared: memory.ty.shared,
                 }));
                 if !memory.imported {
                     let index = memories.len() - 1;
@@ -2893,6 +2896,13 @@ impl StoreInner {
                 self.set_global(env, index, value)?;
             }
             Op::Mem { op, mem, offset } => self.memory_op(env, stack, op, mem, offset)?,
+            Op::AtomicMem { op, mem, offset } => {
+                self.atomic_memory_op(env, stack, op, mem, offset)?
+            }
+            Op::AtomicWait32 { mem, offset } => self.atomic_wait(env, stack, mem, offset, false)?,
+            Op::AtomicWait64 { mem, offset } => self.atomic_wait(env, stack, mem, offset, true)?,
+            Op::AtomicNotify { mem, offset } => self.atomic_notify(env, stack, mem, offset)?,
+            Op::AtomicFence => {}
             Op::MemorySize(index) => {
                 let memory = self
                     .env(env)?
@@ -3424,6 +3434,250 @@ impl StoreInner {
             }
         };
         stack.push(Value::V128(out));
+        Ok(())
+    }
+
+    /// Atomic accesses trap when the effective address is not a multiple of
+    /// the access size.
+    fn check_atomic_aligned(addr: u64, offset: u64, size: usize) -> Result<(), Error> {
+        let effective = addr.wrapping_add(offset);
+        if size > 1 && !effective.is_multiple_of(size as u64) {
+            return Err(Trap::UnalignedAtomic.into());
+        }
+        Ok(())
+    }
+
+    /// Atomic memory accesses execute with the same single-agent semantics
+    /// as their plain counterparts plus read-modify-write composition: one
+    /// agent's operations are indivisible because no other agent can observe
+    /// the store between the load and the store.
+    /// Spec: WebAssembly threads proposal (atomic execution).
+    #[allow(clippy::cast_possible_truncation)]
+    fn atomic_memory_op(
+        &mut self,
+        env: usize,
+        stack: &mut Vec<Value>,
+        op: crate::op::AtomicOp,
+        mem: u32,
+        offset: u64,
+    ) -> Result<(), Error> {
+        use crate::op::{AtomicOp, RmwKind};
+        let access = op.access();
+        let size = to_index(access.access_size())?;
+        let memory = self
+            .env(env)?
+            .memories
+            .get(to_index(mem)?)
+            .ok_or(Error::broken("memory"))?;
+        let read = |bytes: &[u8]| -> u64 {
+            match size {
+                1 => u64::from(*bytes.first().unwrap_or(&0)),
+                2 => u64::from(read_u16(bytes).unwrap_or(0)),
+                4 => u64::from(read_u32(bytes).unwrap_or(0)),
+                _ => read_u64(bytes).unwrap_or(0),
+            }
+        };
+        match op {
+            AtomicOp::Load(_) => {
+                let addr = pop_addr(stack)?;
+                Self::check_atomic_aligned(addr, offset, size)?;
+                let memory = memory.borrow();
+                let start = address(addr, offset, size, memory.bytes.len())?;
+                let bytes = memory
+                    .bytes
+                    .get(start..start + size)
+                    .ok_or(Error::broken("load"))?;
+                let bits = read(bytes);
+                stack.push(match access.val_type() {
+                    crate::op::Width::I32 => Value::I32(bits as u32),
+                    crate::op::Width::I64 => Value::I64(bits),
+                });
+            }
+            AtomicOp::Store(_) => {
+                let value = pop(stack)?;
+                let addr = pop_addr(stack)?;
+                Self::check_atomic_aligned(addr, offset, size)?;
+                let mut memory = memory.borrow_mut();
+                let start = address(addr, offset, size, memory.bytes.len())?;
+                let bits = match value {
+                    Value::I32(bits) => u64::from(bits),
+                    Value::I64(bits) => bits,
+                    _ => return Err(Error::broken("store")),
+                };
+                let raw = bits.to_le_bytes();
+                let dest = memory
+                    .bytes
+                    .get_mut(start..start + size)
+                    .ok_or(Error::broken("store"))?;
+                dest.copy_from_slice(raw.get(..size).ok_or(Error::broken("store"))?);
+            }
+            AtomicOp::Rmw(kind, _) => {
+                let operand = pop(stack)?;
+                let addr = pop_addr(stack)?;
+                Self::check_atomic_aligned(addr, offset, size)?;
+                let mut memory = memory.borrow_mut();
+                let start = address(addr, offset, size, memory.bytes.len())?;
+                let bytes = memory
+                    .bytes
+                    .get_mut(start..start + size)
+                    .ok_or(Error::broken("rmw"))?;
+                let mask: u64 = match size {
+                    1 => 0xFF,
+                    2 => 0xFFFF,
+                    4 => 0xFFFF_FFFF,
+                    _ => u64::MAX,
+                };
+                let old = read(bytes) & mask;
+                let operand_bits = (match operand {
+                    Value::I32(bits) => u64::from(bits),
+                    Value::I64(bits) => bits,
+                    _ => return Err(Error::broken("rmw")),
+                }) & mask;
+                let new = match kind {
+                    RmwKind::Add => old.wrapping_add(operand_bits),
+                    RmwKind::Sub => old.wrapping_sub(operand_bits),
+                    RmwKind::And => old & operand_bits,
+                    RmwKind::Or => old | operand_bits,
+                    RmwKind::Xor => old ^ operand_bits,
+                    RmwKind::Xchg => operand_bits,
+                } & mask;
+                let raw = new.to_le_bytes();
+                bytes.copy_from_slice(raw.get(..size).ok_or(Error::broken("rmw"))?);
+                stack.push(match access.val_type() {
+                    crate::op::Width::I32 => Value::I32((old & mask) as u32),
+                    crate::op::Width::I64 => Value::I64(old & mask),
+                });
+            }
+            AtomicOp::Cmpxchg(_) => {
+                let replacement = pop(stack)?;
+                let expected = pop(stack)?;
+                let addr = pop_addr(stack)?;
+                Self::check_atomic_aligned(addr, offset, size)?;
+                let mut memory = memory.borrow_mut();
+                let start = address(addr, offset, size, memory.bytes.len())?;
+                let bytes = memory
+                    .bytes
+                    .get_mut(start..start + size)
+                    .ok_or(Error::broken("cmpxchg"))?;
+                let mask: u64 = match size {
+                    1 => 0xFF,
+                    2 => 0xFFFF,
+                    4 => 0xFFFF_FFFF,
+                    _ => u64::MAX,
+                };
+                let old = read(bytes) & mask;
+                let expected_bits = (match expected {
+                    Value::I32(bits) => u64::from(bits),
+                    Value::I64(bits) => bits,
+                    _ => return Err(Error::broken("cmpxchg")),
+                }) & mask;
+                if old == expected_bits {
+                    let new = (match replacement {
+                        Value::I32(bits) => u64::from(bits),
+                        Value::I64(bits) => bits,
+                        _ => return Err(Error::broken("cmpxchg")),
+                    }) & mask;
+                    let raw = new.to_le_bytes();
+                    bytes.copy_from_slice(raw.get(..size).ok_or(Error::broken("cmpxchg"))?);
+                }
+                stack.push(match access.val_type() {
+                    crate::op::Width::I32 => Value::I32((old & mask) as u32),
+                    crate::op::Width::I64 => Value::I64(old & mask),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `memory.atomic.wait32/64`: returns 1 when the memory value differs
+    /// from the expected operand, 2 when the timeout expires before any
+    /// notify, and 0 when woken by a notify. One agent cannot be woken by
+    /// another inside this runtime, so a matching wait with a finite timeout
+    /// expires and an infinite timeout suspends forever — which is the exact
+    /// semantics an embedder observes with no notifying agent.
+    fn atomic_wait(
+        &mut self,
+        env: usize,
+        stack: &mut Vec<Value>,
+        mem: u32,
+        offset: u64,
+        wide: bool,
+    ) -> Result<(), Error> {
+        let size = if wide { 8 } else { 4 };
+        let timeout = pop_i64(stack)?;
+        let expected = if wide {
+            pop_i64(stack)?
+        } else {
+            u64::from(pop_i32(stack)?)
+        };
+        let addr = pop_addr(stack)?;
+        let memory = self
+            .env(env)?
+            .memories
+            .get(to_index(mem)?)
+            .ok_or(Error::broken("memory"))?;
+        Self::check_atomic_aligned(addr, offset, size)?;
+        if !memory.borrow().shared {
+            return Err(Trap::UnsharedMemory.into());
+        }
+        let memory = memory.borrow();
+        let start = address(addr, offset, size, memory.bytes.len())?;
+        let bytes = memory
+            .bytes
+            .get(start..start + size)
+            .ok_or(Error::broken("wait"))?;
+        let current = if wide {
+            read_u64(bytes)?
+        } else {
+            u64::from(read_u32(bytes)?)
+        };
+        let signed_timeout = timeout.cast_signed();
+        if current != expected {
+            stack.push(Value::I32(1));
+        } else if signed_timeout == 0 {
+            stack.push(Value::I32(2));
+        } else if signed_timeout > 0 {
+            // No notifying agent exists inside one runtime instance, so a
+            // finite wait always expires — after the timeout has genuinely
+            // elapsed, since the passage of time is observable.
+            std::thread::sleep(std::time::Duration::from_nanos(timeout));
+            stack.push(Value::I32(2));
+        } else {
+            // A negative timeout suspends indefinitely. One agent cannot be
+            // woken inside this runtime, so the suspension is genuine.
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+        Ok(())
+    }
+
+    /// `memory.atomic.notify`: returns the count of woken waiters. One agent
+    /// never has waiters inside this runtime, so the count is zero whenever
+    /// the addressed memory location exists.
+    fn atomic_notify(
+        &mut self,
+        env: usize,
+        stack: &mut Vec<Value>,
+        mem: u32,
+        offset: u64,
+    ) -> Result<(), Error> {
+        let count = pop_i32(stack)?;
+        let addr = pop_addr(stack)?;
+        Self::check_atomic_aligned(addr, offset, 4)?;
+        let memory = self
+            .env(env)?
+            .memories
+            .get(to_index(mem)?)
+            .ok_or(Error::broken("memory"))?;
+        let memory = memory.borrow();
+        let start = address(addr, offset, 4, memory.bytes.len())?;
+        memory
+            .bytes
+            .get(start..start + 4)
+            .ok_or(Error::broken("notify"))?;
+        let _ = count;
+        stack.push(Value::I32(0));
         Ok(())
     }
 
@@ -5627,6 +5881,7 @@ fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
         pages: ty.minimum,
         maximum: ty.maximum,
         memory64: ty.memory64,
+        shared: ty.shared,
     })
 }
 
@@ -5787,6 +6042,7 @@ fn check_shared_memory(declared: MemType, shared: &SharedMemory) -> Result<(), E
         minimum: memory.pages,
         maximum: memory.maximum,
         memory64: memory.memory64,
+        shared: memory.shared,
     };
     if !declared.matches_import(actual) {
         return Err(Error::link("memory import"));
@@ -5813,6 +6069,7 @@ fn import_memory(
         minimum: pages,
         maximum: maximum.map(u64::from),
         memory64: false,
+        shared: false,
     };
     if !declared.matches_import(actual) {
         return Err(Error::link("memory import"));
@@ -5822,6 +6079,7 @@ fn import_memory(
         pages,
         maximum: maximum.map(u64::from),
         memory64: false,
+        shared: declared.shared,
     })
 }
 
@@ -6021,6 +6279,23 @@ fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
         | Value::I31Ref(_)
         | Value::StructRef(_)
         | Value::ArrayRef(_) => Err(Error::broken("i32 operand")),
+    }
+}
+
+fn pop_i64(stack: &mut Vec<Value>) -> Result<u64, Error> {
+    match pop(stack)? {
+        Value::I64(bits) => Ok(bits),
+        Value::I32(_)
+        | Value::F32(_)
+        | Value::F64(_)
+        | Value::V128(_)
+        | Value::FuncRef(_)
+        | Value::ExnRef(_)
+        | Value::ExternRef(_)
+        | Value::NullRef(_)
+        | Value::I31Ref(_)
+        | Value::StructRef(_)
+        | Value::ArrayRef(_) => Err(Error::broken("i64 operand")),
     }
 }
 

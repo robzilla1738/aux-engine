@@ -1324,21 +1324,19 @@ fn abstract_heap(tag: u8) -> Option<AbstractHeap> {
 /// supported i32-memory subset. All other flags are malformed in core 3.0.
 fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
     let offset = reader.abs();
-    match reader.u8()? {
-        0x00 => check_memory_limits(reader.u64()?, None, false),
-        0x01 => {
-            let min = reader.u64()?;
-            let max = reader.u64()?;
-            check_memory_limits(min, Some(max), false)
-        }
-        0x04 => check_memory_limits(reader.u64()?, None, true),
-        0x05 => {
-            let min = reader.u64()?;
-            let max = reader.u64()?;
-            check_memory_limits(min, Some(max), true)
-        }
-        _ => Err(Error::malformed(offset, "malformed limits flags")),
+    let flags = reader.u8()?;
+    if flags > 0x07 {
+        return Err(Error::malformed(offset, "malformed limits flags"));
     }
+    let memory64 = flags & 0x04 != 0;
+    let shared = flags & 0x02 != 0;
+    let has_max = flags & 0x01 != 0;
+    let min = reader.u64()?;
+    let max = if has_max { Some(reader.u64()?) } else { None };
+    if shared && max.is_none() {
+        return Err(Error::invalid("shared memory must have maximum"));
+    }
+    check_memory_limits(min, max, memory64).map(|ty| MemType { shared, ..ty })
 }
 
 fn parse_globaltype(reader: &mut Reader<'_>, types: &[DefType]) -> Result<GlobalType, Error> {

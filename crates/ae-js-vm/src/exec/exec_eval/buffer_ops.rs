@@ -624,63 +624,122 @@ impl<'gc> Interp<'gc> {
     /// Base64 decode per the uint8array-base64 proposal: ASCII whitespace
     /// skips, digits map through the selected alphabet, padding validates
     /// per the chunk handling mode.
+    /// Streaming base64 decoder: input is processed in 4-character quanta so
+    /// that complete quanta ahead of an error are still committed — the
+    /// `setFromBase64` contract writes valid chunks before reporting invalid
+    /// trailing input. Returns the committed bytes, the count of significant
+    /// input characters read, and whether decoding hit a syntax error.
     fn base64_decode(
         &mut self,
         text: &str,
         url: bool,
         chunk: &str,
-    ) -> Result<(Vec<u8>, usize), Fail<'gc>> {
-        let mut out = Vec::new();
-        let mut acc: u32 = 0;
-        let mut bits: u32 = 0;
-        let mut position = 0usize;
-        let mut padding = 0usize;
-        let chars: Vec<char> = text.chars().collect();
-        let mut consumed = chars.len();
-        for ch in &chars {
-            position += 1;
+    ) -> (Vec<u8>, usize, bool, usize) {
+        let digit_of = |ch: char, url: bool| -> Option<u32> {
+            match ch {
+                'A'..='Z' => Some(ch as u32 - 'A' as u32),
+                'a'..='z' => Some(ch as u32 - 'a' as u32 + 26),
+                '0'..='9' => Some(ch as u32 - '0' as u32 + 52),
+                '+' if !url => Some(62),
+                '/' if !url => Some(63),
+                '-' if url => Some(62),
+                '_' if url => Some(63),
+                _ => None,
+            }
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut group: Vec<u32> = Vec::new();
+        let mut significant = 0usize;
+        let mut error = false;
+        let mut padding_seen = 0usize;
+        for ch in text.chars() {
             if matches!(ch, '\u{9}' | '\u{a}' | '\u{c}' | '\u{d}' | '\u{20}') {
                 continue;
             }
-            if *ch == '=' {
-                padding += 1;
-                if padding > 2 {
-                    return Err(self.syntax_error("Invalid base64 padding"));
+            if ch == '=' {
+                padding_seen += 1;
+                if padding_seen > 2 {
+                    // Extra padding invalidates the final chunk: its bytes are
+                    // not committed, only prior complete quanta survive.
+                    error = true;
+                    break;
                 }
                 continue;
             }
-            if padding > 0 {
-                return Err(self.syntax_error("Invalid base64 character after padding"));
+            if padding_seen > 0 {
+                // Significant input after padding ends the chunk in error.
+                error = true;
+                break;
             }
-            let digit = match ch {
-                'A'..='Z' => *ch as u32 - 'A' as u32,
-                'a'..='z' => *ch as u32 - 'a' as u32 + 26,
-                '0'..='9' => *ch as u32 - '0' as u32 + 52,
-                '+' if !url => 62,
-                '/' if !url => 63,
-                '-' if url => 62,
-                '_' if url => 63,
-                _ => {
-                    if chunk == "stop-before-partial" {
-                        consumed = position - 1;
-                        break;
-                    }
-                    return Err(self.syntax_error("Invalid base64 character"));
-                }
+            let Some(digit) = digit_of(ch, url) else {
+                error = true;
+                break;
             };
-            acc = (acc << 6) | digit;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push(((acc >> bits) & 0xff) as u8);
+            significant += 1;
+            group.push(digit);
+            if group.len() == 4 {
+                let n = (group[0] << 18) | (group[1] << 12) | (group[2] << 6) | group[3];
+                out.push(((n >> 16) & 0xff) as u8);
+                out.push(((n >> 8) & 0xff) as u8);
+                out.push((n & 0xff) as u8);
+                group.clear();
             }
         }
-        if bits >= 6 || padding == 1 {
-            if chunk == "strict" {
-                return Err(self.syntax_error("Truncated base64 input"));
+        if error {
+            return (out, significant, true, 0);
+        }
+        // Tail handling: any partial final quantum resolves by mode.
+        if padding_seen > 0 || !group.is_empty() {
+            match group.len() {
+                0 => {
+                    if padding_seen > 0 {
+                        error = true;
+                    }
+                }
+                1 => {
+                    // A single trailing character cannot form a byte.
+                    if chunk == "strict" {
+                        error = true;
+                    } else if chunk == "loose" || chunk == "stop-before-partial" {
+                        // loose also rejects a lone character — 6 bits cannot
+                        // produce a byte under any mode.
+                        error = true;
+                    }
+                }
+                2 | 3 => {
+                    if padding_seen == 0 && chunk == "strict" {
+                        error = true;
+                    } else if chunk == "stop-before-partial" && padding_seen == 0 {
+                        // Partial chunk deliberately left unread.
+                        significant -= group.len();
+                    } else {
+                        let mut acc: u32 = 0;
+                        for digit in &group {
+                            acc = (acc << 6) | digit;
+                        }
+                        let total_bits = group.len() * 6;
+                        let bytes_here = (total_bits - total_bits % 8) / 8;
+                        let shift = total_bits - bytes_here * 8;
+                        for index in 0..bytes_here {
+                            let byte_shift = shift + (bytes_here - 1 - index) * 8;
+                            out.push(((acc >> byte_shift) & 0xff) as u8);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        Ok((out, consumed))
+        let tail = match group.len() {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        };
+        let tail = if error || (chunk == "stop-before-partial" && padding_seen == 0) {
+            0
+        } else {
+            tail
+        };
+        (out, significant, error, tail)
     }
 
     fn base64_encode(&mut self, bytes: &[u8], url: bool) -> String {
@@ -739,7 +798,11 @@ impl<'gc> Interp<'gc> {
         let text = self.to_string(input)?;
         let bytes = if base64 {
             let (url, chunk) = self.u8_decode_options(options, true)?;
-            self.base64_decode(&text, url, &chunk)?.0
+            let (bytes, _significant, error, _tail) = self.base64_decode(&text, url, &chunk);
+            if error {
+                return Err(self.syntax_error("Invalid base64 input"));
+            }
+            bytes
         } else {
             self.hex_decode(&text)?
         };
@@ -839,9 +902,14 @@ impl<'gc> Interp<'gc> {
         let text = self.to_string(input)?;
         let (bytes, view) = self.u8_bytes_of(this)?;
         let capacity = bytes.len() as u64;
+        let mut deferred_error = false;
+        let mut tail_bytes = 0usize;
         let (decoded, read) = if base64 {
             let (url, chunk) = self.u8_decode_options(options, true)?;
-            self.base64_decode(&text, url, &chunk)?
+            let (bytes, significant, error, tail) = self.base64_decode(&text, url, &chunk);
+            deferred_error = error;
+            tail_bytes = tail;
+            (bytes, significant)
         } else {
             (self.hex_decode(&text)?, text.len())
         };
@@ -851,20 +919,32 @@ impl<'gc> Interp<'gc> {
         // by the written portion (ECMA-262 proposal-uint8array-base64).
         let unit = if base64 { 3usize } else { 1 };
         let char_unit = if base64 { 4usize } else { 2 };
-        let fitting = if decoded.is_empty() {
-            0
+        let written_len = if !base64 {
+            (decoded.len()).min(capacity as usize)
         } else {
-            let full = decoded.len() / unit;
-            let mut quanta = full;
+            let complete_len = decoded.len() - tail_bytes;
+            let mut quanta = complete_len / unit;
             if quanta * unit > capacity as usize {
                 quanta = capacity as usize / unit;
             }
-            quanta
+            let aligned = quanta * unit;
+            let remaining = (capacity as usize).saturating_sub(aligned);
+            // Chunk atomicity: the final partial chunk is written only when it
+            // fits in full — a half-written chunk is never observable.
+            aligned
+                + if remaining >= tail_bytes {
+                    tail_bytes
+                } else {
+                    0
+                }
         };
-        let written_len = fitting * unit;
+        let fitting = written_len / unit;
         let truncated = &decoded[..written_len];
         let info = self.buf_of(view.buffer)?;
         self.write_span(info.handle, view.offset, truncated)?;
+        if deferred_error {
+            return Err(self.syntax_error("Invalid base64 input"));
+        }
         let result = self.new_object()?;
         let read_chars = if written_len == decoded.len() {
             read

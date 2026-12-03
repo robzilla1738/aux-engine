@@ -104,6 +104,10 @@ pub struct HtmlParseError {
     pub code: &'static str,
     /// Insertion mode active when the error was observed.
     pub mode: InsertionMode,
+    /// End byte position of the token being processed when the error was
+    /// observed, when the tokenizer reported one. html5lib-tests tree
+    /// construction positions use the offending token's position.
+    pub token_end_pos: Option<usize>,
 }
 
 /// Fatal parser capacity failure. Ordinary HTML parse errors never use this type.
@@ -128,6 +132,10 @@ pub struct HtmlParseResult {
     pub document: HtmlDocument,
     /// Recoverable parse errors in encounter order.
     pub errors: Vec<HtmlParseError>,
+    /// Tokenizer-stage parse errors with byte positions, including input-stream
+    /// conditions, in input order. Tree-construction conformance merging
+    /// interleaves these with `errors` by position per html5lib-tests.
+    pub tokenizer_errors: Vec<crate::tokenizer::TokenizeError>,
 }
 
 /// Parse a complete `text/html` document with default options.
@@ -393,9 +401,11 @@ impl<'a> TreeBuilder<'a> {
         if self.context_element.is_some() {
             self.finish_fragment();
         }
+        let tokenizer_errors = self.tokenizer.merged_errors();
         Ok(HtmlParseResult {
             document: self.document,
             errors: self.errors,
+            tokenizer_errors,
         })
     }
 
@@ -568,9 +578,11 @@ impl<'a> TreeBuilder<'a> {
     }
 
     pub(super) fn parse_error(&mut self, code: &'static str) {
+        let token_end_pos = self.tokenizer.last_token_end_pos();
         self.errors.push(HtmlParseError {
             code,
             mode: self.mode,
+            token_end_pos,
         });
     }
 

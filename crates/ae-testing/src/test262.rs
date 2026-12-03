@@ -384,6 +384,8 @@ pub fn run_test262_parity_matrix(
 /// Case order in the returned matrix remains the input order regardless of
 /// completion timing. `jobs` is clamped to the nonempty input length; zero is
 /// treated as one rather than silently disabling execution.
+static COMPLETED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[must_use]
 pub fn run_test262_parity_matrix_parallel<E>(
     cases: &[Test262Case],
@@ -400,36 +402,46 @@ where
     if jobs == 1 {
         return run_test262_parity_matrix(cases, executor);
     }
-    let chunk_len = cases.len().div_ceil(jobs);
-    let rows =
-        std::thread::scope(|scope| {
-            let mut workers = Vec::new();
-            for chunk in cases.chunks(chunk_len) {
-                let test_ids = chunk
-                    .iter()
-                    .map(|case| case.test_id.clone())
-                    .collect::<Vec<_>>();
-                workers.push((
-                    test_ids,
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|case| execute_case_matrix_catching(case, executor))
-                            .collect::<Vec<_>>()
-                    }),
-                ));
-            }
-            let mut rows = Vec::with_capacity(cases.len());
-            for (test_ids, worker) in workers {
-                match worker.join() {
-                    Ok(mut chunk_rows) => rows.append(&mut chunk_rows),
-                    Err(_) => rows.extend(test_ids.into_iter().map(|test_id| {
-                        harness_error_case_matrix(test_id, "worker thread panicked")
-                    })),
+    // Work-stealing granularity: contiguous chunks of the sorted corpus have
+    // wildly different costs (pathological tests cluster by directory), so a
+    // static split strands one worker with a long tail while the others idle.
+    // A shared atomic index lets fast workers steal remaining cases instead.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let rows = std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..jobs {
+            let next = &next;
+            workers.push(scope.spawn(move || {
+                let mut out = Vec::new();
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(case) = cases.get(index) else {
+                        break;
+                    };
+                    let row = execute_case_matrix_catching(case, executor);
+                    let completed =
+                        COMPLETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if completed.is_multiple_of(2000) {
+                        use std::io::Write as _;
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "test262 progress: {completed} done, steal index at {index}"
+                        );
+                    }
+                    out.push((index, row));
                 }
+                out
+            }));
+        }
+        let mut rows = Vec::with_capacity(cases.len());
+        for worker in workers {
+            if let Ok(mut chunk_rows) = worker.join() {
+                rows.append(&mut chunk_rows);
             }
-            rows
-        });
+        }
+        rows.sort_by_key(|(index, _)| *index);
+        rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()
+    });
     summarize_case_matrix(rows)
 }
 

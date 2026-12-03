@@ -146,6 +146,7 @@ impl HtmlFastPathParser {
                 result: HtmlParseResult {
                     document,
                     errors: Vec::new(),
+                    tokenizer_errors: Vec::new(),
                 },
                 used_fast_path: true,
             });

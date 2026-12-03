@@ -152,6 +152,12 @@ impl AeJsVmTest262Executor {
                 case.test_id
             ))
         })?;
+        // A pathological or non-terminating program must not consume a worker
+        // forever: one hundred million bytecode instructions is orders of
+        // magnitude beyond any legitimate Test262 test and bounds the worst
+        // case cooperatively. Fuel exhaustion surfaces as a host error and is
+        // counted as a failure, never a pass.
+        realm.set_instruction_fuel(100_000_000);
         if let Err(err) = realm.eval(PRINT_PRELUDE) {
             return Err(execution_error(format!(
                 "host print prelude did not complete normally: {err}"

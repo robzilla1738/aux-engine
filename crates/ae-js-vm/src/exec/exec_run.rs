@@ -337,6 +337,7 @@ impl<'gc> Interp<'gc> {
             debugger_hits: 0,
             microtasks: std::collections::VecDeque::new(),
             web_storage_host: None,
+            fuel: u64::MAX,
         })
     }
 
@@ -424,6 +425,10 @@ impl<'gc> Interp<'gc> {
             if self.frames.len() <= depth {
                 return Ok(());
             }
+            if self.fuel == 0 {
+                return Err(host("instruction fuel exhausted"));
+            }
+            self.fuel -= 1;
             match self.step() {
                 Ok(()) => {}
                 Err(Fail::Throw(value)) => {

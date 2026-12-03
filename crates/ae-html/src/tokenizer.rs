@@ -271,6 +271,11 @@ pub struct Tokenizer<'a> {
     current_doctype: DoctypeToken,
     temp_buf: String,
     pending_tokens: VecDeque<Token>,
+    /// End byte position of each pending token, parallel to `pending_tokens`.
+    /// Tree-construction parse errors report the end position of the token
+    /// being processed per html5lib-tests conventions.
+    pending_positions: VecDeque<usize>,
+    last_token_end_pos: Option<usize>,
     parse_error_count: usize,
     errors: Vec<TokenizeError>,
     input_stream_errors: Vec<TokenizeError>,
@@ -307,6 +312,8 @@ impl<'a> Tokenizer<'a> {
             current_doctype: DoctypeToken::default(),
             temp_buf: String::new(),
             pending_tokens: VecDeque::with_capacity(8),
+            pending_positions: VecDeque::with_capacity(8),
+            last_token_end_pos: None,
             parse_error_count: 0,
             errors: Vec::new(),
             input_stream_errors: stream_errors,
@@ -356,9 +363,18 @@ impl<'a> Tokenizer<'a> {
     }
 
     /// Advances the state machine and returns the next [`Token`].
+    /// End byte position of the most recently returned token, or `None`
+    /// before the first token. Tree construction uses this for parse-error
+    /// positions per html5lib-tests conventions.
+    #[must_use]
+    pub fn last_token_end_pos(&self) -> Option<usize> {
+        self.last_token_end_pos
+    }
+
     pub fn next_token(&mut self) -> Token {
         loop {
             if let Some(tok) = self.pending_tokens.pop_front() {
+                self.last_token_end_pos = self.pending_positions.pop_front();
                 return tok;
             }
             if self.eof_emitted {
@@ -460,6 +476,7 @@ impl<'a> Tokenizer<'a> {
             self.eof_emitted = true;
         }
         self.pending_tokens.push_back(token);
+        self.pending_positions.push_back(self.pos);
     }
 
     pub(super) fn emit_chars(&mut self, text: &str) {
@@ -468,23 +485,32 @@ impl<'a> Tokenizer<'a> {
         }
         if let Some(Token::Characters(existing)) = self.pending_tokens.back_mut() {
             existing.push_str(text);
+            if let Some(end) = self.pending_positions.back_mut() {
+                *end = self.pos;
+            }
         } else {
             self.pending_tokens
                 .push_back(Token::Characters(text.to_owned()));
+            self.pending_positions.push_back(self.pos);
         }
     }
 
     pub(super) fn emit_char(&mut self, ch: char) {
         if ch == '\0' {
             self.pending_tokens.push_back(Token::NullChar);
+            self.pending_positions.push_back(self.pos);
             return;
         }
         if let Some(Token::Characters(existing)) = self.pending_tokens.back_mut() {
             existing.push(ch);
+            if let Some(end) = self.pending_positions.back_mut() {
+                *end = self.pos;
+            }
         } else {
             let mut s = String::with_capacity(4);
             s.push(ch);
             self.pending_tokens.push_back(Token::Characters(s));
+            self.pending_positions.push_back(self.pos);
         }
     }
 

@@ -13,7 +13,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ae_testing::html5lib::{
-    AeHtmlTokenizerExecutor, TokenizerCaseStatus, load_tokenizer_test, run_tokenizer_cases,
+    AeHtmlTokenizerExecutor, AeHtmlTreeBuilderExecutor, TokenizerCaseStatus, TreeCaseStatus,
+    load_tokenizer_test, load_tree_construction_dat, run_tokenizer_cases,
+    run_tree_construction_cases,
 };
 
 fn main() {
@@ -28,6 +30,7 @@ struct RunnerArgs {
     out: PathBuf,
     limit: Option<usize>,
     filter: Option<String>,
+    tree_mode: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
@@ -35,6 +38,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut out = None;
     let mut limit = None;
     let mut filter = None;
+    let mut tree_mode = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -61,6 +65,9 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
                 index += 1;
                 filter = Some(args.get(index).ok_or("missing --filter value")?.clone());
             }
+            "--tree" => {
+                tree_mode = true;
+            }
             other => return Err(format!("unknown argument '{other}'")),
         }
         index += 1;
@@ -70,6 +77,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         out: out.ok_or("missing --out")?,
         limit,
         filter,
+        tree_mode,
     })
 }
 
@@ -80,12 +88,17 @@ fn run() -> Result<(), String> {
     let out = parsed.out;
     let limit = parsed.limit;
     let filter = parsed.filter;
+    let tree_mode = parsed.tree_mode;
 
     let mut files = Vec::new();
     collect_test_files(&tests, &mut files)?;
     files.sort();
     if let Some(filter) = &filter {
         files.retain(|path| path.display().to_string().contains(filter.as_str()));
+    }
+
+    if tree_mode {
+        return run_tree_mode(&files, limit, &out);
     }
 
     let executor = AeHtmlTokenizerExecutor::new();
@@ -158,6 +171,77 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn run_tree_mode(files: &[PathBuf], limit: Option<usize>, out: &Path) -> Result<(), String> {
+    let executor = AeHtmlTreeBuilderExecutor::new();
+    let mut total = 0usize;
+    let mut matched = 0usize;
+    let mut tree_mismatches = 0usize;
+    let mut error_mismatches = 0usize;
+    let mut count_mismatches = 0usize;
+    let mut harness_errors = 0usize;
+    let mut first_failures: Vec<String> = Vec::new();
+    let mut cases_seen = 0usize;
+    let mut per_file = Vec::new();
+
+    'files: for file in files {
+        if file.extension().is_none_or(|ext| ext != "dat") {
+            continue;
+        }
+        let cases = load_tree_construction_dat(file)
+            .map_err(|err| format!("load {}: {err}", file.display()))?;
+        let report = run_tree_construction_cases(&cases, &executor);
+        total += report.total_runs;
+        matched += report.matched;
+        cases_seen += cases.len();
+        for failure in &report.failures {
+            match &failure.status {
+                TreeCaseStatus::TreeMismatch { .. } => tree_mismatches += 1,
+                TreeCaseStatus::ParseErrorMismatch { .. } => error_mismatches += 1,
+                TreeCaseStatus::ParseErrorCountMismatch { .. } => count_mismatches += 1,
+                TreeCaseStatus::HarnessError(_) => harness_errors += 1,
+                TreeCaseStatus::Match => {}
+            }
+            if first_failures.len() < 10 {
+                first_failures.push(format!(
+                    "{}:{} scripting={}: {:?}",
+                    file.display(),
+                    failure.case_index,
+                    failure.scripting_enabled,
+                    failure.status
+                ));
+            }
+        }
+        per_file.push(format!(
+            "{}: {}/{} matched",
+            file.file_name().unwrap_or_default().to_string_lossy(),
+            report.matched,
+            report.total_runs
+        ));
+        if limit.is_some_and(|limit| cases_seen >= limit) {
+            break 'files;
+        }
+    }
+
+    let report = render_json_report(
+        total,
+        matched,
+        tree_mismatches,
+        error_mismatches + count_mismatches,
+        harness_errors,
+        &per_file,
+        &first_failures,
+    );
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    }
+    fs::write(out, &report).map_err(|err| format!("write {}: {err}", out.display()))?;
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "html5lib tree: {matched}/{total} matched ({tree_mismatches} tree, {error_mismatches} error, {count_mismatches} count, {harness_errors} harness)"
+    );
+    Ok(())
+}
+
 fn render_json_report(
     total_runs: usize,
     matched: usize,
@@ -207,7 +291,10 @@ fn collect_test_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
         let path = entry.path();
         if path.is_dir() {
             collect_test_files(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "test") {
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "test" || ext == "dat")
+        {
             out.push(path);
         }
     }

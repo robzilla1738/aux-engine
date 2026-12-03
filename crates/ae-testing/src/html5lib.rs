@@ -1920,6 +1920,227 @@ impl HtmlTokenizerExecutor for AeHtmlTokenizerExecutor {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Real ae-html tree-construction executor
+// ----------------------------------------------------------------------------
+
+/// Real html5lib tree-construction executor backed by the `ae-html` WHATWG
+/// tree builder. Serializes the arena DOM into html5lib tree shape and merges
+/// tokenizer-stage and tree-stage parse errors in input order.
+///
+/// Spec: WHATWG HTML §13.2.6 (tree construction) and §13.4 (fragments).
+#[derive(Debug, Default)]
+pub struct AeHtmlTreeBuilderExecutor;
+
+impl AeHtmlTreeBuilderExecutor {
+    /// Creates the executor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+fn map_namespace(ns: ae_html::Namespace) -> Html5libNamespace {
+    match ns {
+        ae_html::Namespace::Html => Html5libNamespace::Html,
+        ae_html::Namespace::Svg => Html5libNamespace::Svg,
+        ae_html::Namespace::MathMl => Html5libNamespace::MathMl,
+    }
+}
+
+fn map_attr_namespace(ns: ae_html::AttrNamespace) -> Html5libAttributeNamespace {
+    match ns {
+        ae_html::AttrNamespace::None => Html5libAttributeNamespace::None,
+        ae_html::AttrNamespace::XLink => Html5libAttributeNamespace::Xlink,
+        ae_html::AttrNamespace::Xml => Html5libAttributeNamespace::Xml,
+        ae_html::AttrNamespace::Xmlns => Html5libAttributeNamespace::Xmlns,
+    }
+}
+
+fn attr_sort_key(ns: Html5libAttributeNamespace, name: &str) -> String {
+    let prefix = match ns {
+        Html5libAttributeNamespace::None => "",
+        Html5libAttributeNamespace::Xlink => "xlink ",
+        Html5libAttributeNamespace::Xml => "xml ",
+        Html5libAttributeNamespace::Xmlns => "xmlns ",
+    };
+    format!("{prefix}{name}")
+}
+
+fn serialize_node(
+    doc: &ae_html::HtmlDocument,
+    slot: ae_base::NodeSlot,
+) -> Option<Html5libTreeNode> {
+    let node = doc.node(slot)?;
+    let data = match &node.kind {
+        ae_html::NodeKind::Document => Html5libNodeData::Document,
+        ae_html::NodeKind::DocumentFragment => Html5libNodeData::DocumentFragment,
+        ae_html::NodeKind::Doctype(dt) => Html5libNodeData::Doctype {
+            name: dt.name.clone().unwrap_or_default(),
+            public_id: dt.public_id.clone().filter(|v| !v.is_empty()),
+            system_id: dt.system_id.clone().filter(|v| !v.is_empty()),
+        },
+        ae_html::NodeKind::Element(el) => {
+            let name = doc.resolve_atom(el.tag)?.to_owned();
+            let mut attributes: Vec<Html5libAttribute> = el
+                .attributes
+                .iter()
+                .map(|attr| {
+                    let local = doc.resolve_atom(attr.local_name).unwrap_or("").to_owned();
+                    Html5libAttribute {
+                        namespace: map_attr_namespace(attr.namespace),
+                        name: local,
+                        value: attr.value.clone(),
+                    }
+                })
+                .collect();
+            attributes.sort_by(|a, b| {
+                attr_sort_key(a.namespace, &a.name).cmp(&attr_sort_key(b.namespace, &b.name))
+            });
+            Html5libNodeData::Element {
+                namespace: map_namespace(el.namespace),
+                name,
+                attributes,
+            }
+        }
+        ae_html::NodeKind::Text(text) => Html5libNodeData::Text(text.clone()),
+        ae_html::NodeKind::Comment(text) => Html5libNodeData::Comment(text.clone()),
+        ae_html::NodeKind::ProcessingInstruction { target, data } => {
+            Html5libNodeData::ProcessingInstruction {
+                target: target.clone(),
+                data: data.clone(),
+            }
+        }
+    };
+    let mut out = Html5libTreeNode::new(data);
+    for child in doc.children(slot) {
+        // Template elements serialize their inert contents through the
+        // dedicated template-content child rather than direct children.
+        let child_kind_is_template = matches!(
+            doc.node(child).map(|n| &n.kind),
+            Some(ae_html::NodeKind::Element(el)) if el.template_contents.is_some()
+        );
+        if let Some(serialized) = serialize_node(doc, child) {
+            out.children.push(serialized);
+        }
+        if child_kind_is_template {
+            // handled inside the element serialization below
+        }
+    }
+    // Template contents: html5lib serializes a `content` child for template.
+    if let ae_html::NodeKind::Element(el) = &node.kind
+        && let Some(contents_slot) = el.template_contents
+    {
+        let mut content_node = Html5libTreeNode::new(Html5libNodeData::TemplateContent);
+        for child in doc.children(contents_slot) {
+            if let Some(serialized) = serialize_node(doc, child) {
+                content_node.children.push(serialized);
+            }
+        }
+        out.children.push(content_node);
+    }
+    Some(out)
+}
+
+impl HtmlTreeBuilderExecutor for AeHtmlTreeBuilderExecutor {
+    fn parse_tree(
+        &self,
+        input: &str,
+        fragment_context: Option<&FragmentContext>,
+        scripting_enabled: bool,
+    ) -> Result<TreeBuilderOutput, Html5libExecutionError> {
+        let options = ae_html::HtmlParserOptions {
+            scripting_enabled,
+            ..Default::default()
+        };
+        let result = match fragment_context {
+            Some(ctx) => {
+                let ns = match ctx.namespace {
+                    Html5libNamespace::Html => ae_html::Namespace::Html,
+                    Html5libNamespace::Svg => ae_html::Namespace::Svg,
+                    Html5libNamespace::MathMl => ae_html::Namespace::MathMl,
+                };
+                ae_html::parse_fragment_with_options(ns, &ctx.local_name, input, options)
+            }
+            None => ae_html::parse_document_with_options(input, options),
+        }
+        .map_err(|failure| Html5libExecutionError {
+            message: format!("ae-html parser capacity failure: {failure}"),
+        })?;
+
+        let root = result.document.root();
+        let document =
+            serialize_node(&result.document, root).ok_or_else(|| Html5libExecutionError {
+                message: "serialize: document root missing".to_owned(),
+            })?;
+
+        // Merge tokenizer-stage and tree-stage errors in input order. Tokenizer
+        // positions are exact byte positions; tree-stage positions derive from
+        // the offending token end position. Merging is stable at ties with the
+        // tokenizer condition first, matching fixture recording order.
+        let mut merged: Vec<(usize, usize, HtmlParseError)> = Vec::new();
+        let mut order = 0usize;
+        for err in &result.tokenizer_errors {
+            let (line, col) = byte_line_col(input, err.pos);
+            merged.push((
+                err.pos,
+                order,
+                HtmlParseError {
+                    code: err.code.to_owned(),
+                    line,
+                    col,
+                    end_line: None,
+                    end_col: None,
+                },
+            ));
+            order += 1;
+        }
+        for err in &result.errors {
+            let pos = err.token_end_pos.unwrap_or(0);
+            let (line, col) = byte_line_col(input, pos);
+            merged.push((
+                pos,
+                order,
+                HtmlParseError {
+                    code: err.code.to_owned(),
+                    line,
+                    col,
+                    end_line: None,
+                    end_col: None,
+                },
+            ));
+            order += 1;
+        }
+        merged.sort_by_key(|(pos, order, _)| (*pos, *order));
+        let parse_errors = merged.into_iter().map(|(_, _, err)| err).collect();
+
+        Ok(TreeBuilderOutput {
+            document,
+            parse_errors,
+        })
+    }
+}
+
+/// Converts a byte position in the newline-normalized input to one-based
+/// (line, column) coordinates counting UTF-16 code units, matching the
+/// tokenizer executor's position model.
+fn byte_line_col(input: &str, pos: usize) -> (u64, u64) {
+    let mut line = 1u64;
+    let mut col = 1u64;
+    for (byte, ch) in input.char_indices() {
+        if byte >= pos {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += ch.len_utf16() as u64;
+        }
+    }
+    (line, col)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

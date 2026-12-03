@@ -96,6 +96,7 @@ pub struct Realm {
     dispatch_offsets: Vec<u32>,
     buffer_registry: FinalizationRegistryId,
     web_storage_host: Option<Box<dyn WebStorageHost>>,
+    instruction_fuel: u64,
 }
 
 impl fmt::Debug for Realm {
@@ -107,6 +108,13 @@ impl fmt::Debug for Realm {
 }
 
 impl Realm {
+    /// Sets the per-eval bytecode instruction budget. `u64::MAX` (the default)
+    /// is effectively unlimited. Conformance and embedding harnesses use a
+    /// finite budget to bound runaway programs cooperatively.
+    pub fn set_instruction_fuel(&mut self, fuel: u64) {
+        self.instruction_fuel = fuel;
+    }
+
     /// Production cage. The arm64 dispatch image is retained and snapshotted; it is not executed.
     ///
     /// # Errors
@@ -150,6 +158,7 @@ impl Realm {
             dispatch_offsets: image.handler_offsets,
             buffer_registry,
             web_storage_host: None,
+            instruction_fuel: u64::MAX,
         })
     }
 
@@ -205,6 +214,7 @@ impl Realm {
         let buffer_registry = self.buffer_registry;
         let program = self.program.clone();
         let mut web_storage_host = self.web_storage_host.take();
+        let instruction_fuel = self.instruction_fuel;
         let packed = self.heap.mutate(|scope| {
             let mut vm = match Interp::boot(
                 scope,
@@ -220,6 +230,7 @@ impl Realm {
                 Err(err) => return Err(err),
             };
             vm.web_storage_host = web_storage_host.take();
+            vm.fuel = instruction_fuel;
             let result = vm.run(main);
             let program = std::mem::replace(
                 &mut vm.program,
@@ -1059,6 +1070,11 @@ pub(crate) struct Interp<'gc> {
     debugger_hits: u32,
     microtasks: VecDeque<Microtask<'gc>>,
     pub(crate) web_storage_host: Option<Box<dyn WebStorageHost>>,
+    /// Remaining bytecode instruction budget. `u64::MAX` is effectively
+    /// unlimited for production use; conformance harnesses set a finite
+    /// budget so a pathological or non-terminating program unwinds with a
+    /// host error instead of consuming a worker forever.
+    pub(crate) fuel: u64,
 }
 
 mod exec_eval;

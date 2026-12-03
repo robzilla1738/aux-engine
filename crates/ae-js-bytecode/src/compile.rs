@@ -153,6 +153,13 @@ struct Compiler {
     skip_fn: Vec<String>,
     /// Receiver of the member access that produced the current callee.
     pending_receiver: Option<u32>,
+    /// Lexical private-name scopes: innermost class bodies last. Each entry
+    /// maps `#name` to the unguessable compile-time property key the private
+    /// element compiles to (ECMA-262 §15.7.1 — private names are lexically
+    /// scoped to the class body).
+    private_scopes: Vec<Vec<(String, String)>>,
+    /// Monotonic counter making every compiled private key globally unique.
+    private_counter: u32,
 }
 
 impl Compiler {
@@ -269,6 +276,20 @@ impl Compiler {
         let name = self.name_id(name)?;
         self.emit(Op::SetName { name, src });
         Ok(())
+    }
+
+    fn resolve_private(&self, name: &str) -> Option<String> {
+        for scope in self.private_scopes.iter().rev() {
+            if let Some((_, key)) = scope.iter().find(|(n, _)| n == name) {
+                return Some(key.clone());
+            }
+        }
+        None
+    }
+
+    fn private_key(&mut self, name: &str) -> String {
+        self.private_counter += 1;
+        format!("\u{0}#{name}#{}", self.private_counter)
     }
 
     fn enter(&mut self) {
@@ -1254,6 +1275,26 @@ impl Compiler {
 
     fn compile_class(&mut self, class: &Class, hint: Option<&str>) -> Result<u32, CompileError> {
         self.enter();
+        // ECMA-262 §15.7.1: private names are lexically scoped to the class
+        // body. Allocate the unguessable compile-time keys up front so every
+        // element — methods, fields, nested classes — resolves consistently.
+        let mut scope = Vec::new();
+        for element in &class.elements {
+            let key = match element {
+                ClassElement::Method { key, .. } | ClassElement::Field { key, .. } => key,
+                _ => continue,
+            };
+            if let PropKey::Private(name) = key {
+                if !scope.iter().any(|(n, _)| n == name) {
+                    let compiled = self.private_key(name);
+                    scope.push((name.clone(), compiled));
+                }
+            }
+        }
+        let pushed_private = !scope.is_empty();
+        if pushed_private {
+            self.private_scopes.push(scope);
+        }
         if let Some(name) = &class.name {
             self.declare(name, DECL_CONST)?;
         }
@@ -1461,6 +1502,9 @@ impl Compiler {
             }
         }
         self.functions[ctor_idx].field_inits = field_inits;
+        if pushed_private {
+            self.private_scopes.pop();
+        }
         self.leave();
         Ok(ctor)
     }
@@ -1872,6 +1916,14 @@ impl Compiler {
                     return Err(err("legacy octal escape is not allowed in strict mode"));
                 }
                 self.load_string(value)
+            }
+            Expr::PrivateName(name) => {
+                // Compiles to the resolved unguessable key constant — member
+                // access and `in` then flow through the ordinary machinery.
+                let resolved = self
+                    .resolve_private(name)
+                    .ok_or_else(|| err("private name referenced outside its class scope"))?;
+                self.load_string(&resolved)
             }
             Expr::Regex { pattern, flags } => {
                 let pattern = self.intern_string(pattern)?;
@@ -2336,6 +2388,10 @@ impl Compiler {
                 Ok(dst)
             }
             PropKey::Computed(expr) => self.compile_expr(expr),
+            PropKey::Private(name) => {
+                let resolved = self.resolve_private(name).unwrap_or_else(|| name.clone());
+                self.load_string(&resolved)
+            }
         }
     }
 
@@ -3011,6 +3067,7 @@ fn key_string(key: &PropKey) -> Option<String> {
         PropKey::Ident(name) | PropKey::String(name) => Some(name.clone()),
         PropKey::Number(value) => Some(value.to_string()),
         PropKey::Computed(_) => None,
+        PropKey::Private(name) => Some(name.clone()),
     }
 }
 

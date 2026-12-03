@@ -1158,6 +1158,11 @@ impl<'a> Parser<'a> {
     }
 
     fn property_name(&mut self) -> Result<Expr, SyntaxError> {
+        if let Tok::PrivateIdent(name) = &self.cur.kind {
+            let name = name.clone();
+            self.advance()?;
+            return Ok(Expr::PrivateName(name));
+        }
         if let Tok::EscapedKw(name) = &self.cur.kind {
             let name = name.clone();
             self.advance()?;
@@ -1214,6 +1219,13 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
         match self.cur.kind.clone() {
+            // `#x in obj` — a private name in primary position is valid only
+            // as the left operand of the relational `in` (ECMA-262 §15.7.1);
+            // any other use is rejected when the name fails to resolve.
+            Tok::PrivateIdent(name) => {
+                self.advance()?;
+                Ok(Expr::PrivateName(name))
+            }
             Tok::Ident(name) => {
                 if name == "async" && self.cur_is_exact("async") {
                     let mark = self.mark();
@@ -1693,6 +1705,16 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok((PropKey::Ident(name.clone()), Some(name)))
             }
+            Tok::PrivateIdent(name) => {
+                let name = name.clone();
+                // Spec: ECMA-262 §15.7.1 — `#constructor` is never a valid
+                // private element name.
+                if name == "constructor" {
+                    return Err(self.err("#constructor is not a valid private name"));
+                }
+                self.advance()?;
+                Ok((PropKey::Private(name.clone()), Some(name)))
+            }
             _ => Err(self.err("expected property name")),
         }
     }
@@ -2067,7 +2089,9 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            let (key, name_hint, kind, method_async) = self.parse_class_key(depth)?;
+            let (key, name_hint, kind, method_async, async_generator) =
+                self.parse_class_key(depth)?;
+            let method_generator = method_generator || async_generator;
             if self.cur.kind == Tok::Eq
                 || self.cur.kind == Tok::Semi
                 || self.cur.kind == Tok::RBrace
@@ -2104,7 +2128,7 @@ impl<'a> Parser<'a> {
     fn parse_class_key(
         &mut self,
         depth: u32,
-    ) -> Result<(PropKey, Option<String>, MethodKind, bool), SyntaxError> {
+    ) -> Result<(PropKey, Option<String>, MethodKind, bool, bool), SyntaxError> {
         if self.cur_is_exact("async") {
             let mark = self.mark();
             self.advance()?;
@@ -2114,13 +2138,19 @@ impl<'a> Parser<'a> {
                     Tok::LParen | Tok::Eq | Tok::Semi | Tok::RBrace | Tok::Comma
                 )
             {
+                // `async *method` — the generator star follows async rather
+                // than preceding it (ECMA-262 §15.7.3 AsyncGeneratorMethod).
+                let async_generator = self.cur.kind == Tok::Star;
+                if async_generator {
+                    self.advance()?;
+                }
                 let (key, name) = self.parse_prop_key(depth)?;
                 if self.cur.kind == Tok::LParen {
                     if matches!(&key, PropKey::Ident(text) | PropKey::String(text) if text == "constructor")
                     {
                         return Err(self.err("an async constructor is not allowed"));
                     }
-                    return Ok((key, name, MethodKind::Method, true));
+                    return Ok((key, name, MethodKind::Method, true, async_generator));
                 }
             }
             self.rewind(mark);
@@ -2140,11 +2170,11 @@ impl<'a> Parser<'a> {
                 self.rewind(mark);
             } else {
                 let (key, name) = self.parse_prop_key(depth)?;
-                return Ok((key, name, which, false));
+                return Ok((key, name, which, false, false));
             }
         }
         let (key, name) = self.parse_prop_key(depth)?;
-        Ok((key, name, MethodKind::Method, false))
+        Ok((key, name, MethodKind::Method, false, false))
     }
 
     fn parse_lhs(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
@@ -2316,6 +2346,7 @@ fn expr_has_await_syntax(expr: &Expr) -> bool {
             ObjProp::Method { .. } => false,
         }),
         Expr::Paren(inner) | Expr::Spread(inner) => expr_has_await_syntax(inner),
+        Expr::PrivateName(_) => false,
         Expr::Yield { value, .. } => value.as_deref().is_some_and(expr_has_await_syntax),
         Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
             expr_has_await_syntax(argument)
@@ -2556,6 +2587,7 @@ fn propagate_strict_class(class: &mut Class) {
 
 fn propagate_strict_expr(expr: &mut Expr) {
     match expr {
+        Expr::PrivateName(_) => {}
         Expr::Array(items) => {
             for item in items.iter_mut().flatten() {
                 propagate_strict_expr(item);
@@ -2986,6 +3018,7 @@ fn enforce_class(class: &Class) -> Result<(), SyntaxError> {
 
 fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
     match expr {
+        Expr::PrivateName(_) => Ok(()),
         Expr::Number { legacy, .. } if *legacy != NumericLegacy::None => Err(SyntaxError {
             message: "legacy octal numeric literal is not allowed in strict mode".to_owned(),
             line: 1,

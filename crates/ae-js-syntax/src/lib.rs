@@ -134,7 +134,7 @@ mod tests {
         assert!(matches!(commented.body.first(), Some(Stmt::Var { .. })));
         assert!(script("function* g() {}").is_ok());
         assert!(script("async function* g() {}").is_ok());
-        assert!(script("class C { #x = 1 }").is_err());
+        assert!(script("class C { #x = 1 }").is_ok());
         assert!(script("import 'x';").is_err());
         let arrow = script("let f = (a, b) => a + b;")?;
         assert!(matches!(arrow.body.first(), Some(Stmt::Var { .. })));

@@ -7226,6 +7226,7 @@ fn ast_new_target_expr(expr: &ae_js_syntax::Expr) -> bool {
         | Expr::BigInt(_)
         | Expr::String { .. }
         | Expr::Regex { .. }
+        | Expr::PrivateName(_)
         | Expr::Function(_) => false,
         Expr::Array(items) => items.iter().flatten().any(ast_new_target_expr),
         Expr::Yield { value, .. } => value.as_deref().is_some_and(ast_new_target_expr),

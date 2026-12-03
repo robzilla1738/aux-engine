@@ -65,6 +65,9 @@ pub(crate) enum Tok {
     /// but never as an `Identifier` (ECMA-262 §12.1.1: escape sequences may
     /// not spell reserved words in identifier positions).
     EscapedKw(String),
+    /// `#name` — a private identifier, only valid inside class bodies
+    /// (ECMA-262 §12.2).
+    PrivateIdent(String),
     Kw(Kw),
     Number {
         value: f64,
@@ -346,7 +349,13 @@ impl<'a> Lexer<'a> {
             '"' | '\'' => self.read_string(ch),
             c if c.is_ascii_digit() => self.read_number(),
             c if is_ident_start(c) || c == '\\' => self.read_ident(),
-            '#' => Err(self.error("private identifiers are not implemented")),
+            '#' => {
+                self.bump();
+                match self.read_ident()? {
+                    Tok::Ident(name) => Ok(Tok::PrivateIdent(name)),
+                    _ => Err(self.error("invalid private identifier")),
+                }
+            }
             '@' => Err(self.error("decorators are not implemented")),
             _ => Err(self.error(format!("unexpected character U+{:04X}", u32::from(ch)))),
         }

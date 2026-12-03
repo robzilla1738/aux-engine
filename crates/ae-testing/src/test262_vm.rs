@@ -529,14 +529,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "top-level-await" | "await-dictionary" => Some(
             "async iteration, top-level await, and keyed await combinators are absent from ae-js-vm",
         ),
-        "class-fields-private"
-        | "class-fields-private-in"
-        | "class-methods-private"
-        | "class-static-fields-private"
-        | "class-static-methods-private"
-        | "nonextensible-applies-to-private" => {
-            Some("private class elements are not implemented by ae-js-syntax")
-        }
         "caller" => Some("legacy Function caller/arguments properties are absent from ae-js-vm"),
         "cross-realm" | "ShadowRealm" => {
             Some("the Test262 createRealm host capability and ShadowRealm are unavailable")
@@ -766,7 +758,7 @@ fn unsupported_in_binding(binding: &Binding) -> Option<&'static str> {
 fn unsupported_in_prop_key(key: &PropKey) -> Option<&'static str> {
     match key {
         PropKey::Computed(expression) => unsupported_in_expr(expression),
-        PropKey::Ident(_) | PropKey::String(_) | PropKey::Number(_) => None,
+        PropKey::Ident(_) | PropKey::String(_) | PropKey::Number(_) | PropKey::Private(_) => None,
     }
 }
 
@@ -824,7 +816,8 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
         | Expr::Number { .. }
         | Expr::BigInt(_)
         | Expr::String { .. }
-        | Expr::Regex { .. } => None,
+        | Expr::Regex { .. }
+        | Expr::PrivateName(_) => None,
         Expr::Array(items) => items.iter().flatten().find_map(unsupported_in_expr),
         Expr::Object(props) => props.iter().find_map(unsupported_in_obj_prop),
         Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => unsupported_in_expr(inner),

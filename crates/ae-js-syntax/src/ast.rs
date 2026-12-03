@@ -70,6 +70,9 @@ pub struct BindingProp {
 pub enum PropKey {
     /// Identifier name.
     Ident(String),
+    /// `#name` — a private element name, lexically scoped to the class body
+    /// (ECMA-262 §15.7.1).
+    Private(String),
     /// String literal name.
     String(String),
     /// Numeric literal name.
@@ -491,6 +494,9 @@ pub enum TemplatePart {
 pub enum Expr {
     /// Identifier reference.
     Ident(String),
+    /// `#name` — a private name reference, valid only as a member-access
+    /// property or the left operand of `in` (ECMA-262 §15.7.1).
+    PrivateName(String),
     /// `this`.
     This,
     /// `super`.

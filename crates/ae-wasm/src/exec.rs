@@ -806,11 +806,13 @@ enum Flow {
         handler_len: u32,
     },
     /// `suspend`: unwind to the nearest resume boundary handling this tag.
-    Suspend { tag: u32, args: Vec<Value> },
+    Suspend {
+        tag: u32,
+        args: Vec<Value>,
+    },
     /// `switch`: tail-transfer to a continuation, abandoning the current one.
     Switch {
         cont: Value,
-        tag: u32,
         args: Vec<Value>,
     },
 }
@@ -951,6 +953,9 @@ pub(crate) struct Continuation {
     /// Arguments bound by `cont.bind` for a suspended continuation. These
     /// are pushed below the resumption arguments at the suspension point.
     bound: Vec<Value>,
+    /// Resume boundaries captured inside this continuation, as frame offsets
+    /// relative to the first captured frame, with their handler tables.
+    boundaries: Vec<(usize, Vec<crate::validate::ResumeHandler>)>,
 }
 
 #[derive(Debug, Default)]
@@ -2053,7 +2058,7 @@ impl StoreInner {
             | Value::F64(_)
             | Value::V128(_)
             | Value::ExnRef(_)
-        | Value::ContRef(_)
+            | Value::ContRef(_)
             | Value::I31Ref(_)
             | Value::StructRef(_)
             | Value::ArrayRef(_) => Err(Error::broken("table")),
@@ -2207,8 +2212,8 @@ impl StoreInner {
                 }
             };
             let tail = matches!(flow, Flow::ReturnCall(_, _));
-            let throw_tag = if let Flow::ResumeThrow { tag, .. } = &flow {
-                Some(*tag)
+            let throw_payload = if let Flow::ResumeThrow { tag, args, .. } = &flow {
+                Some((*tag, args.clone()))
             } else {
                 None
             };
@@ -2216,7 +2221,10 @@ impl StoreInner {
                 Flow::Next => {}
                 Flow::Done(values) => {
                     activations.pop();
-                    if boundaries.last().is_some_and(|b| b.base == activations.len()) {
+                    if boundaries
+                        .last()
+                        .is_some_and(|b| b.base == activations.len())
+                    {
                         boundaries.pop();
                     }
                     match activations.last_mut() {
@@ -2245,11 +2253,13 @@ impl StoreInner {
                     handler_len,
                     ..
                 } => {
-
                     let Value::ContRef(Some(cont_id)) = cont else {
                         return Err(Trap::NullContinuation.into());
                     };
-                    let frame_env = activations.last().map(|a| (a.env, a.func)).ok_or(Error::broken("resume"))?;
+                    let frame_env = activations
+                        .last()
+                        .map(|a| (a.env, a.func))
+                        .ok_or(Error::broken("resume"))?;
                     let body = self.body(frame_env.0, frame_env.1)?;
                     let start = to_index(handler_start)?;
                     let end = start
@@ -2270,50 +2280,113 @@ impl StoreInner {
                     let captured = std::mem::take(&mut cont_obj.frames);
                     let fresh = cont_obj.fresh.take();
                     let bound = std::mem::take(&mut cont_obj.bound);
+                    let captured_boundaries = std::mem::take(&mut cont_obj.boundaries);
                     boundaries.push(Boundary {
                         base: activations.len(),
                         handlers,
                     });
-                    if let Some((func_addr, bound_args)) = fresh {
-                        let mut all_args = bound_args;
-                        all_args.extend(resume_args);
+                    if let Some((func_addr, _)) = fresh {
+                        // For `resume_throw` the operand values form the
+                        // exception payload, never function arguments; the
+                        // frame's parameters are immaterial because injection
+                        // preempts the first instruction.
+                        let all_args = if throw_payload.is_some() {
+                            Vec::new()
+                        } else {
+                            let mut all_args = bound;
+                            all_args.extend(resume_args);
+                            all_args
+                        };
                         if let Some(done) = self.link(&mut activations, func_addr, all_args)? {
                             return Ok(done);
                         }
                     } else {
+                        let frame_base = activations.len();
                         for frame in captured {
                             activations.push(frame);
                         }
-                        let top = activations.last_mut().ok_or(Error::broken("resume"))?;
-                        for value in bound {
-                            top.stack.push(value);
+                        for (offset, handlers) in captured_boundaries {
+                            boundaries.push(Boundary {
+                                base: frame_base + offset,
+                                handlers,
+                            });
                         }
-                        top.stack.extend(resume_args);
+                        boundaries.sort_by_key(|b| b.base);
+                        let top = activations.last_mut().ok_or(Error::broken("resume"))?;
+                        if throw_payload.is_none() {
+                            for value in bound {
+                                top.stack.push(value);
+                            }
+                            top.stack.extend(resume_args);
+                        }
                     }
-                    if let Some(tag) = throw_tag {
-                        self.pending_exception = Some((tag, Vec::new(), None));
-                        let frame = activations.last_mut().ok_or(Error::broken("resume throw"))?;
-                        let env = frame.env;
-                        let func = frame.func;
+                    if let Some((tag, payload)) = throw_payload {
+                        // Inject the exception as though the continuation's
+                        // innermost frame threw it, then unwind across frames
+                        // and resume boundaries exactly like a natural throw.
+                        let tag = self.tag_identity(frame_env.0, tag)?;
+                        let mut caught = false;
+                        let innermost = activations
+                            .last_mut()
+                            .ok_or(Error::broken("resume throw"))?;
+                        let env = innermost.env;
+                        let func = innermost.func;
                         if self
                             .dispatch_exception(
                                 env,
                                 func,
                                 tag,
-                                Vec::new(),
+                                payload.clone(),
                                 None,
-                                &mut frame.pc,
-                                &mut frame.stack,
-                                &mut frame.ctrls,
+                                &mut innermost.pc,
+                                &mut innermost.stack,
+                                &mut innermost.ctrls,
                             )
-                            .is_err()
+                            .is_ok()
                         {
-                            return Err(Trap::UncaughtException.into());
+                            caught = true;
+                        }
+                        while !caught {
+                            activations.pop();
+                            if boundaries
+                                .last()
+                                .is_some_and(|b| b.base == activations.len())
+                            {
+                                boundaries.pop();
+                            }
+                            let Some(parent) = activations.last_mut() else {
+                                self.pending_exception = None;
+                                return Err(Trap::UncaughtException.into());
+                            };
+                            self.pending_exception = Some((tag, payload.clone(), None));
+                            let Some((ptag, pargs, pexn)) = self.pending_exception.take() else {
+                                return Err(Trap::UncaughtException.into());
+                            };
+                            let penv = parent.env;
+                            let pfunc = parent.func;
+                            if self
+                                .dispatch_exception(
+                                    penv,
+                                    pfunc,
+                                    ptag,
+                                    pargs,
+                                    pexn,
+                                    &mut parent.pc,
+                                    &mut parent.stack,
+                                    &mut parent.ctrls,
+                                )
+                                .is_ok()
+                            {
+                                caught = true;
+                            }
                         }
                         self.pending_exception = None;
                     }
                 }
-                Flow::Suspend { tag, args: sus_args } => {
+                Flow::Suspend {
+                    tag,
+                    args: sus_args,
+                } => {
                     // Find the innermost boundary handling this tag.
                     let mut handling = None;
                     for (position, boundary) in boundaries.iter().enumerate().rev() {
@@ -2336,10 +2409,15 @@ impl StoreInner {
                         captured.push(activations.pop().ok_or(Error::broken("suspend"))?);
                     }
                     captured.reverse();
+                    let inner_boundaries = boundaries[position + 1..]
+                        .iter()
+                        .map(|b| (b.base - base, b.handlers.clone()))
+                        .collect();
                     self.conts.push(Continuation {
                         frames: captured,
                         fresh: None,
                         bound: Vec::new(),
+                        boundaries: inner_boundaries,
                     });
                     let new_cont = u32::try_from(self.conts.len() - 1).unwrap_or(u32::MAX);
                     let handler = boundaries[position]
@@ -2358,20 +2436,81 @@ impl StoreInner {
                             let parent = activations.last_mut().ok_or(Error::broken("suspend"))?;
                             parent.stack.extend(sus_args);
                             parent.stack.push(Value::ContRef(Some(new_cont)));
-                            jump(
-                                label,
-                                &mut parent.stack,
-                                &mut parent.ctrls,
-                                &mut parent.pc,
-                            )?;
+                            jump(label, &mut parent.stack, &mut parent.ctrls, &mut parent.pc)?;
                         }
                         crate::validate::ResumeHandler::Switch { .. } => {
                             return Err(Trap::UnhandledSuspension.into());
                         }
                     }
                 }
-                Flow::Switch { .. } => {
-                    return Err(Trap::UnhandledSuspension.into());
+                Flow::Switch {
+                    cont,
+                    args: mut switch_args,
+                } => {
+                    // Tail-transfer: capture the current continuation's frames
+                    // above the nearest boundary into a fresh object, pass it
+                    // as the final argument, and install the target's frames
+                    // in the same resume slot.
+                    let Value::ContRef(Some(target_id)) = cont else {
+                        return Err(Trap::NullContinuation.into());
+                    };
+                    let Some(boundary) = boundaries.last() else {
+                        return Err(Trap::UnhandledSuspension.into());
+                    };
+                    let base = boundary.base;
+                    let mut captured = Vec::new();
+                    while activations.len() > base {
+                        captured.push(activations.pop().ok_or(Error::broken("switch"))?);
+                    }
+                    captured.reverse();
+                    let inner_boundaries = boundaries
+                        .iter()
+                        .filter(|b| b.base > base)
+                        .map(|b| (b.base - base, b.handlers.clone()))
+                        .collect();
+                    self.conts.push(Continuation {
+                        frames: captured,
+                        fresh: None,
+                        bound: Vec::new(),
+                        boundaries: inner_boundaries,
+                    });
+                    let captured_id = u32::try_from(self.conts.len() - 1).unwrap_or(u32::MAX);
+                    switch_args.push(Value::ContRef(Some(captured_id)));
+                    let cont_obj = self
+                        .conts
+                        .get_mut(to_index(target_id)?)
+                        .ok_or(Error::broken("continuation"))?;
+                    if cont_obj.frames.is_empty() && cont_obj.fresh.is_none() {
+                        return Err(Trap::ContinuationConsumed.into());
+                    }
+                    let captured_frames = std::mem::take(&mut cont_obj.frames);
+                    let fresh = cont_obj.fresh.take();
+                    let bound = std::mem::take(&mut cont_obj.bound);
+                    let captured_boundaries = std::mem::take(&mut cont_obj.boundaries);
+                    if let Some((func_addr, _)) = fresh {
+                        let mut all_args = bound;
+                        all_args.extend(switch_args);
+                        if let Some(done) = self.link(&mut activations, func_addr, all_args)? {
+                            return Ok(done);
+                        }
+                    } else {
+                        let frame_base = activations.len();
+                        for frame in captured_frames {
+                            activations.push(frame);
+                        }
+                        for (offset, handlers) in captured_boundaries {
+                            boundaries.push(Boundary {
+                                base: frame_base + offset,
+                                handlers,
+                            });
+                        }
+                        boundaries.sort_by_key(|b| b.base);
+                        let top = activations.last_mut().ok_or(Error::broken("switch"))?;
+                        for value in bound {
+                            top.stack.push(value);
+                        }
+                        top.stack.extend(switch_args);
+                    }
                 }
             }
         }
@@ -2714,7 +2853,7 @@ impl StoreInner {
         }
     }
 
-/// Number of leading arguments `cont.bind` consumes for these types.
+    /// Number of leading arguments `cont.bind` consumes for these types.
     fn cont_bind_arity(&self, env: usize, source: u32, target: u32) -> Result<usize, Error> {
         let module_types = &self.env(env)?.module.types;
         let source_func = module_types
@@ -2778,13 +2917,14 @@ impl StoreInner {
                     _ => return Err(Error::broken("funcref operand")),
                 };
                 let Some(func) = func else {
-                    return Err(Trap::NullContinuation.into());
+                    return Err(Trap::NullFunctionReference.into());
                 };
                 let _ = type_index;
                 self.conts.push(Continuation {
                     frames: Vec::new(),
                     fresh: Some((func, Vec::new())),
                     bound: Vec::new(),
+                    boundaries: Vec::new(),
                 });
                 let index = u32::try_from(self.conts.len() - 1).unwrap_or(u32::MAX);
                 stack.push(Value::ContRef(Some(index)));
@@ -2792,15 +2932,12 @@ impl StoreInner {
             }
             Op::ContBind(source, target) => {
                 let params = self.cont_bind_arity(env, source, target)?;
+                let cont = pop_contref(stack)?;
                 let bind_args = pop_args(stack, params)?;
-                let cont = match pop(stack)? {
-                    Value::ContRef(cont) => cont,
-                    _ => return Err(Error::broken("contref operand")),
-                };
                 let Some(cont) = cont else {
                     return Err(Trap::NullContinuation.into());
                 };
-                let (frames, fresh, mut prior) = {
+                let (frames, fresh, mut prior, prior_boundaries) = {
                     let cont_obj = self
                         .conts
                         .get_mut(to_index(cont)?)
@@ -2809,6 +2946,7 @@ impl StoreInner {
                         std::mem::take(&mut cont_obj.frames),
                         cont_obj.fresh.take(),
                         std::mem::take(&mut cont_obj.bound),
+                        std::mem::take(&mut cont_obj.boundaries),
                     )
                 };
                 prior.extend(bind_args);
@@ -2816,6 +2954,7 @@ impl StoreInner {
                     frames,
                     fresh,
                     bound: prior,
+                    boundaries: prior_boundaries,
                 });
                 let index = u32::try_from(self.conts.len() - 1).unwrap_or(u32::MAX);
                 stack.push(Value::ContRef(Some(index)));
@@ -2841,10 +2980,7 @@ impl StoreInner {
                 handler_len,
             } => {
                 let params = self.cont_params_len(env, cont)?;
-                let value = pop(stack)?;
-                let Value::ContRef(reference) = value else {
-                    return Err(Error::broken("contref operand"));
-                };
+                let reference = pop_contref(stack)?;
                 let args = pop_args(stack, params)?;
                 return Ok(Flow::Resume {
                     cont: Value::ContRef(reference),
@@ -2869,10 +3005,7 @@ impl StoreInner {
                 let sig = self
                     .func_type_at(env, type_index)
                     .map_err(|_| Error::broken("tag"))?;
-                let value = pop(stack)?;
-                let Value::ContRef(reference) = value else {
-                    return Err(Error::broken("contref operand"));
-                };
+                let reference = pop_contref(stack)?;
                 let args = pop_args(stack, sig.params.len())?;
                 let _ = cont;
                 return Ok(Flow::ResumeThrow {
@@ -2888,15 +3021,13 @@ impl StoreInner {
                 handler_start,
                 handler_len,
             } => {
-                let value = pop(stack)?;
-                let Value::ContRef(reference) = value else {
-                    return Err(Error::broken("contref operand"));
-                };
+                let reference = pop_contref(stack)?;
                 let exn = pop_exnref(stack)?;
                 let Some(exn) = exn else {
                     return Err(Trap::NullReference.into());
                 };
-                let exception = &self.exceptions[to_index(exn).map_err(|_| Error::broken("exnref"))?];
+                let exception =
+                    &self.exceptions[to_index(exn).map_err(|_| Error::broken("exnref"))?];
                 let tag = exception.tag;
                 let args = exception.payload.clone();
                 let _ = cont;
@@ -2908,16 +3039,15 @@ impl StoreInner {
                     handler_len,
                 });
             }
-            Op::Switch(cont, tag) => {
-                let params = self.cont_params_len(env, cont)?;
-                let value = pop(stack)?;
-                let Value::ContRef(reference) = value else {
-                    return Err(Error::broken("contref operand"));
-                };
+            Op::Switch(cont, _tag) => {
+                // The final parameter slot is filled implicitly by the
+                // captured current continuation; explicit operands are the
+                // leading arguments only.
+                let params = self.cont_params_len(env, cont)?.saturating_sub(1);
+                let reference = pop_contref(stack)?;
                 let args = pop_args(stack, params)?;
                 return Ok(Flow::Switch {
                     cont: Value::ContRef(reference),
-                    tag,
                     args,
                 });
             }
@@ -2946,7 +3076,7 @@ impl StoreInner {
             }
             Op::ThrowRef => {
                 let Some(exn) = pop_exnref(stack)? else {
-                    return Err(Trap::NullContinuation.into());
+                    return Err(Trap::NullReference.into());
                 };
                 let (tag, args) = {
                     let exception = self
@@ -3200,7 +3330,7 @@ impl StoreInner {
                                 | Value::StructRef(_)
                                 | Value::ArrayRef(_)
                                 | Value::ExnRef(_)
-        | Value::ContRef(_)
+                                | Value::ContRef(_)
                                 | Value::ExternRef(_)
                                 | Value::FuncRef(_)
                         ) {
@@ -3231,7 +3361,7 @@ impl StoreInner {
                 | HeapRef::Exn(None)
                 | HeapRef::Extern(None)
                 | HeapRef::Null(_) => {
-                    return Err(Trap::NullContinuation.into());
+                    return Err(Trap::NullReference.into());
                 }
                 other => push_heap_ref(stack, other),
             },
@@ -4800,7 +4930,7 @@ impl StoreInner {
                         | Value::StructRef(_)
                         | Value::ArrayRef(_)
                         | Value::ExnRef(_)
-        | Value::ContRef(_)
+                        | Value::ContRef(_)
                 ) {
                     return Err(Error::broken("table"));
                 }
@@ -4858,7 +4988,7 @@ impl StoreInner {
                         | Value::StructRef(_)
                         | Value::ArrayRef(_)
                         | Value::ExnRef(_)
-        | Value::ContRef(_)
+                        | Value::ContRef(_)
                 ) {
                     return Err(Error::broken("table"));
                 }
@@ -5788,8 +5918,9 @@ fn fits(types: &[DefType], value: Value, ty: ValType) -> bool {
             ty,
             ValType::Ref(RefType {
                 nullable: true,
-                heap: HeapType::Abstract(crate::types::AbstractHeap::Cont | crate::types::AbstractHeap::NoCont)
-                    | HeapType::Index(_),
+                heap: HeapType::Abstract(
+                    crate::types::AbstractHeap::Cont | crate::types::AbstractHeap::NoCont
+                ) | HeapType::Index(_),
             })
         ),
         Value::ContRef(Some(_)) => matches!(
@@ -5893,8 +6024,14 @@ fn null_fits(actual: AbstractHeap, ty: ValType) -> bool {
         Exn => matches!(reference.heap, HeapType::Abstract(Exn)),
         // Continuation references inhabit their own hierarchy, disjoint from
         // every other. Indexed continuation types are continuations.
-        NoCont => matches!(reference.heap, HeapType::Abstract(Cont | NoCont)),
-        Cont => matches!(reference.heap, HeapType::Abstract(Cont)),
+        NoCont => matches!(
+            reference.heap,
+            HeapType::Abstract(Cont | NoCont) | HeapType::Index(_)
+        ),
+        Cont => matches!(
+            reference.heap,
+            HeapType::Abstract(Cont) | HeapType::Index(_)
+        ),
     }
 }
 
@@ -5992,7 +6129,7 @@ fn init_table_initializers(
                         | Value::StructRef(_)
                         | Value::ArrayRef(_)
                         | Value::ExnRef(_)
-        | Value::ContRef(_)
+                        | Value::ContRef(_)
                 ) =>
             {
                 slots.fill(value);
@@ -6091,7 +6228,7 @@ fn init_elements(
                             | Value::StructRef(_)
                             | Value::ArrayRef(_)
                             | Value::ExnRef(_)
-        | Value::ContRef(_)
+                            | Value::ContRef(_)
                     ) {
                         return Err(Error::broken("element item"));
                     }
@@ -6149,7 +6286,7 @@ fn eval_elem_item(
                 Value::FuncRef(_)
                     | Value::ExternRef(_)
                     | Value::ExnRef(_)
-        | Value::ContRef(_)
+                    | Value::ContRef(_)
                     | Value::NullRef(_)
                     | Value::I31Ref(_)
                     | Value::StructRef(_)
@@ -6635,7 +6772,7 @@ fn elem_offset(
                 | Value::V128(_)
                 | Value::FuncRef(_)
                 | Value::ExnRef(_)
-        | Value::ContRef(_)
+                | Value::ContRef(_)
                 | Value::ExternRef(_)
                 | Value::NullRef(_)
                 | Value::I31Ref(_)
@@ -6656,7 +6793,7 @@ fn elem_offset(
                 | Value::V128(_)
                 | Value::FuncRef(_)
                 | Value::ExnRef(_)
-        | Value::ContRef(_)
+                | Value::ContRef(_)
                 | Value::ExternRef(_)
                 | Value::NullRef(_)
                 | Value::I31Ref(_)
@@ -7158,6 +7295,20 @@ fn pop_externref(stack: &mut Vec<Value>) -> Result<Option<u64>, Error> {
     }
 }
 
+/// Pop one continuation reference operand. Indexed-type null continuations
+/// carry the `NullRef` representation, abstract ones `ContRef(None)`; both
+/// are null and trap uniformly.
+fn pop_contref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
+    match pop(stack)? {
+        Value::ContRef(cont) => Ok(cont),
+        Value::NullRef(crate::types::AbstractHeap::Cont | crate::types::AbstractHeap::NoCont) => {
+            Ok(None)
+        }
+        Value::NullRef(_) => Err(Error::broken("contref operand")),
+        _ => Err(Error::broken("contref operand")),
+    }
+}
+
 fn pop_exnref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
     match pop(stack)? {
         Value::ExnRef(exn) => Ok(exn),
@@ -7326,7 +7477,7 @@ fn copy_values(
                         | Value::StructRef(_)
                         | Value::ArrayRef(_)
                         | Value::ExnRef(_)
-        | Value::ContRef(_)
+                        | Value::ContRef(_)
                 ) {
                     return Err(Error::broken("element item"));
                 }

@@ -405,6 +405,14 @@ fn parse_valtype_node(node: &Sexp, types: &BTreeMap<String, u32>) -> Result<Vt, 
                 nullable: true,
                 ht: Ht::Abs(-0x17),
             }),
+            "contref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x18),
+            }),
+            "nullcontref" => Ok(Vt::Ref {
+                nullable: true,
+                ht: Ht::Abs(-0x0B),
+            }),
             "anyref" => Ok(Vt::Ref {
                 nullable: true,
                 ht: Ht::Abs(-0x12),
@@ -1959,9 +1967,6 @@ impl Compiler {
                 _ => return Err(WatError::malformed("unexpected token")),
             }
         }
-        if !results.is_empty() {
-            return Err(WatError::invalid("non-empty tag result type"));
-        }
         let type_index = self.func_type_index(type_use, &params, &results)?;
         let index = usize::try_from(seed.index).map_err(|_| WatError::invalid("too many tags"))?;
         if let Some(slot) = self.tags.get_mut(index) {
@@ -3202,6 +3207,10 @@ impl InstrCompiler<'_, '_> {
                                 || (name == "select" && head(part) == Some("result"))
                                 || (matches!(name, "ref.test" | "ref.cast")
                                     && head(part) == Some("ref"))
+                                || (matches!(
+                                    name,
+                                    "resume" | "resume_throw" | "resume_throw_ref"
+                                ) && head(part) == Some("on"))
                                 || (name.starts_with("br_on_cast")
                                     && head(part) == Some("ref")) =>
                         {
@@ -3570,25 +3579,22 @@ impl InstrCompiler<'_, '_> {
                 }
                 let handlers: Vec<&Sexp> = args[at.min(args.len())..]
                     .iter()
-                    .filter(|node| node.as_list().is_some_and(|inner| head(inner) == Some("on")))
+                    .filter(|node| {
+                        node.as_list()
+                            .is_some_and(|inner| head(inner) == Some("on"))
+                    })
                     .collect();
                 uleb(self.out, u32::try_from(handlers.len()).unwrap_or(u32::MAX));
                 for handler in handlers {
                     let inner = handler.as_list().unwrap_or(&[]);
                     let tag = self.resolve_index(inner.get(1), &self.module.tag_names, "tag")?;
-                    match inner.get(2).and_then(Sexp::as_atom) {
-                        Some("switch") => {
-                            self.out.push(0x01);
-                            uleb(self.out, tag);
-                        }
-                        _ => {
-                            self.out.push(0x00);
-                            uleb(self.out, tag);
-                            uleb(
-                                self.out,
-                                self.resolve_label(inner.get(2))?,
-                            );
-                        }
+                    if inner.get(2).and_then(Sexp::as_atom) == Some("switch") {
+                        self.out.push(0x01);
+                        uleb(self.out, tag);
+                    } else {
+                        self.out.push(0x00);
+                        uleb(self.out, tag);
+                        uleb(self.out, self.resolve_label(inner.get(2))?);
                     }
                 }
                 Ok(())
@@ -5010,6 +5016,8 @@ fn flat_immediate_count(name: &str, seq: &[Sexp], start: usize) -> usize {
             | "call_ref"
             | "return_call_ref"
             | "throw"
+            | "cont.new"
+            | "suspend"
             | "local.get"
             | "local.set"
             | "local.tee"
@@ -5032,6 +5040,35 @@ fn flat_immediate_count(name: &str, seq: &[Sexp], start: usize) -> usize {
             seq.get(start),
             Some(Sexp::Atom(_) | Sexp::String(_) | Sexp::List(_))
         ));
+    }
+    if matches!(name, "cont.bind" | "switch" | "resume_throw") {
+        let mut count = 0;
+        while count < 2
+            && matches!(seq.get(start + count), Some(Sexp::Atom(atom)) if atom.starts_with('$') || atom.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            count += 1;
+        }
+        // resume_throw additionally consumes trailing (on ...) clauses.
+        if name == "resume_throw" {
+            let mut extra = count;
+            while matches!(seq.get(start + extra), Some(Sexp::List(inner)) if head(inner) == Some("on"))
+            {
+                extra += 1;
+            }
+            return extra;
+        }
+        return count;
+    }
+    if matches!(name, "resume" | "resume_throw_ref") {
+        let mut count = usize::from(matches!(
+            seq.get(start),
+            Some(Sexp::Atom(atom)) if atom.starts_with('$') || atom.bytes().all(|byte| byte.is_ascii_digit())
+        ));
+        while matches!(seq.get(start + count), Some(Sexp::List(inner)) if head(inner) == Some("on"))
+        {
+            count += 1;
+        }
+        return count;
     }
     if name == "br_table" {
         let mut count = 0;

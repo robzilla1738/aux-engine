@@ -246,6 +246,13 @@ pub enum WastDirective {
         /// Action expected to throw a WebAssembly exception.
         action: WastAction,
     },
+    /// `(assert_suspension action message)`.
+    AssertSuspension {
+        /// Action expected to suspend without a handling resume.
+        action: WastAction,
+        /// Canonical failure text.
+        message: String,
+    },
     /// `(thread $name (shared (module $m)...) directive*)`: spawn an agent
     /// running the nested directives with shared access to the listed
     /// modules' memories.
@@ -696,6 +703,18 @@ fn execute_directive(directive: &WastDirective, executor: &dyn WasmExecutor) -> 
                 message: err.message,
             },
         },
+        WastDirective::AssertSuspension { action, message } => {
+            match execute_action(action, executor) {
+                Ok(_) => WastCommandStatus::UnexpectedSuccess,
+                Err(err) if error_message_matches(&err.message, message) => {
+                    WastCommandStatus::Match
+                }
+                Err(err) => WastCommandStatus::ErrorMessageMismatch {
+                    expected: message.clone(),
+                    actual: err.message,
+                },
+            }
+        }
         WastDirective::Thread { name, shared, body } => {
             let thread_name = name.clone().unwrap_or_default();
             match executor.spawn_thread(&thread_name, shared, body.clone()) {
@@ -1376,6 +1395,7 @@ fn is_wast_command(sexp: &Sexp) -> bool {
                 | "assert_invalid"
                 | "assert_unlinkable"
                 | "assert_exception"
+                | "assert_suspension"
                 | "thread"
                 | "wait"
         )
@@ -1439,6 +1459,7 @@ fn parse_thread_directive(items: &[Sexp]) -> Result<WastDirective, WastError> {
     Ok(WastDirective::Thread { name, shared, body })
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_directive(sexp: &Sexp) -> Result<WastDirective, WastError> {
     let items = sexp
         .as_list()
@@ -1512,6 +1533,20 @@ fn parse_directive(sexp: &Sexp) -> Result<WastDirective, WastError> {
                     .ok_or_else(|| WastError::structure("assert_exception missing action"))?,
             )?;
             Ok(WastDirective::AssertException { action })
+        }
+        "assert_suspension" => {
+            if items.len() != 3 {
+                return Err(WastError::structure(
+                    "assert_suspension expects an action and a message",
+                ));
+            }
+            let action = parse_action_items(
+                items
+                    .get(1)
+                    .ok_or_else(|| WastError::structure("assert_suspension missing action"))?,
+            )?;
+            let message = string_item_utf8(items.get(2), "assertion failure text")?;
+            Ok(WastDirective::AssertSuspension { action, message })
         }
         "thread" => parse_thread_directive(items),
         "wait" => {

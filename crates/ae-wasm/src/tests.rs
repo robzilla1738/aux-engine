@@ -5868,26 +5868,22 @@ fn uncaught_throw_traps() -> Result<(), Error> {
         })
     ));
 
+    // Tags may wrap types with results: the stack-switching design uses
+    // result types on tags for suspension payoff typing.
     let results = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
         section(13, &[1, 0x00, 0])?,
     ]);
-    assert!(matches!(
-        Module::parse(&results),
-        Err(Error::Invalid { detail: "tag type" })
-    ));
-    // The function's own type has no results. The tag still names the type
-    // that returns i32.
+    assert!(Module::parse(&results).is_ok());
+    // The tag may name a type with results even beside a function whose own
+    // type has none.
     let results_beside_func = module_bytes(&[
         section(1, &[2, 0x60, 0, 0, 0x60, 0, 1, 0x7f])?,
         func_section(&[0])?,
         section(13, &[1, 0x00, 1])?,
         code(&[&[0x00, 0x0b]])?,
     ]);
-    assert!(matches!(
-        Module::parse(&results_beside_func),
-        Err(Error::Invalid { detail: "tag type" })
-    ));
+    assert!(Module::parse(&results_beside_func).is_ok());
     let missing_type = module_bytes(&[section(13, &[1, 0x00, 0])?]);
     assert!(matches!(
         Module::parse(&missing_type),
@@ -6272,14 +6268,13 @@ fn imported_tag_is_thrown_and_exported() -> Result<(), Error> {
             ..
         })
     ));
+    // Tags may wrap types with results: the stack-switching design uses
+    // result types on tags for suspension payoff typing.
     let results = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
         section(2, &[1, 1, b'e', 1, b't', 0x04, 0x00, 0])?,
     ]);
-    assert!(matches!(
-        Module::parse(&results),
-        Err(Error::Invalid { detail: "tag type" })
-    ));
+    assert!(Module::parse(&results).is_ok());
     Ok(())
 }
 
@@ -6648,7 +6643,8 @@ fn exn_id(value: Value) -> Result<u32, Error> {
         | Value::NullRef(_)
         | Value::I31Ref(_)
         | Value::StructRef(_)
-        | Value::ArrayRef(_) => Err(Error::broken("exception")),
+        | Value::ArrayRef(_)
+        | Value::ContRef(_) => Err(Error::broken("exception")),
     }
 }
 

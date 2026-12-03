@@ -435,7 +435,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-/// The function type index wrapped by continuation type `index`.
+    /// The function type index wrapped by continuation type `index`.
     fn cont_func_type(&self, index: u32) -> Result<u32, Error> {
         let ty = self
             .types
@@ -494,16 +494,31 @@ impl Checker<'_> {
                 let split = source_sig.params.len() - target_sig.params.len();
                 let bound = source_sig.params[..split].to_vec();
                 let rest = source_sig.params[split..].to_vec();
-                if rest != target_sig.params {
+                // The residual source type must match the target type as a
+                // function: target parameters are contravariant subtypes of
+                // the residual parameters, source results covariant subtypes
+                // of the target results.
+                let params_match = rest.len() == target_sig.params.len()
+                    && rest
+                        .iter()
+                        .zip(&target_sig.params)
+                        .all(|(residual, target)| val_subtype(self.types, *target, *residual));
+                let results_match = source_sig.results.len() == target_sig.results.len()
+                    && source_sig
+                        .results
+                        .iter()
+                        .zip(&target_sig.results)
+                        .all(|(source, target)| val_subtype(self.types, *source, *target));
+                if !params_match || !results_match {
                     return Err(Error::invalid("type mismatch in continuation types"));
-                }
-                for ty in bound.iter().rev() {
-                    self.pop_expect(*ty)?;
                 }
                 self.pop_expect(ValType::Ref(RefType {
                     nullable: true,
                     heap: HeapType::Index(source),
                 }))?;
+                for ty in bound.iter().rev() {
+                    self.pop_expect(*ty)?;
+                }
                 self.push_val(ValType::Ref(RefType {
                     nullable: false,
                     heap: HeapType::Index(target),
@@ -524,7 +539,7 @@ impl Checker<'_> {
                 self.ops.push(Op::Suspend(index));
                 Ok(false)
             }
-            0xE3 | 0xE4 | 0xE5 => {
+            0xE3..=0xE5 => {
                 // resume-family with a handler table.
                 let cont = reader.u32()?;
                 let tag = if opcode == 0xE4 {
@@ -534,42 +549,101 @@ impl Checker<'_> {
                 };
                 let count = reader.u32()?;
                 let start = count_u32(self.resume_handlers.len())?;
+                let mut raw_handlers = Vec::new();
                 for _ in 0..count {
                     let kind = reader.u8()?;
                     let handler_tag = reader.u32()?;
                     match kind {
                         0x00 => {
                             let label = reader.u32()?;
-                            self.resume_handlers.push(ResumeHandler::Tag {
+                            raw_handlers.push(ResumeHandler::Tag {
                                 tag: handler_tag,
                                 label,
                             });
                         }
                         0x01 => {
-                            self.resume_handlers.push(ResumeHandler::Switch { tag: handler_tag });
+                            raw_handlers.push(ResumeHandler::Switch { tag: handler_tag });
                         }
                         _ => return Err(Error::malformed(reader.abs(), "malformed on clause")),
                     }
                 }
-                let len = count_u32(self.resume_handlers.len())? - start;
+                let len = count_u32(raw_handlers.len())?;
                 let cont_func = self.cont_func_type(cont)?;
-                let sig = func_type(self.types, cont_func)?;
-                if let Some(tag) = tag {
-                    let tag_sig = self.tag_type(tag)?;
-                    for ty in tag_sig.params.iter().rev() {
-                        self.pop_expect(*ty)?;
+                let sig = func_type(self.types, cont_func)?.clone();
+                for handler in &raw_handlers {
+                    match *handler {
+                        ResumeHandler::Tag { tag, label } => {
+                            let tag_sig = self.tag_type(tag)?;
+                            let label_types = self.label_types(label)?;
+                            let Some(ValType::Ref(cont_ref)) = label_types.last().copied() else {
+                                return Err(Error::invalid("type mismatch"));
+                            };
+                            let HeapType::Index(cont_index) = cont_ref.heap else {
+                                return Err(Error::invalid("type mismatch"));
+                            };
+                            let wrapped = self.cont_func_type(cont_index)?;
+                            let wrapped_sig = func_type(self.types, wrapped)?;
+                            // The captured continuation must map the tag's
+                            // results to the resume's results.
+                            if wrapped_sig.params.len() != tag_sig.results.len()
+                                || wrapped_sig.results.len() != sig.results.len()
+                                || !tag_sig
+                                    .results
+                                    .iter()
+                                    .zip(&wrapped_sig.params)
+                                    .all(|(sub, sup)| val_subtype(self.types, *sup, *sub))
+                                || !sig
+                                    .results
+                                    .iter()
+                                    .zip(&wrapped_sig.results)
+                                    .all(|(sub, sup)| val_subtype(self.types, *sub, *sup))
+                            {
+                                return Err(Error::invalid("type mismatch in continuation type"));
+                            }
+                            // The label accepts the tag parameters plus the
+                            // continuation reference.
+                            if label_types.len() != tag_sig.params.len() + 1 {
+                                return Err(Error::invalid("type mismatch"));
+                            }
+                            for (provided, expected) in tag_sig
+                                .params
+                                .iter()
+                                .copied()
+                                .chain(std::iter::once(ValType::Ref(cont_ref)))
+                                .zip(label_types.iter().copied())
+                            {
+                                if !val_subtype(self.types, provided, expected) {
+                                    return Err(Error::invalid("type mismatch"));
+                                }
+                            }
+                        }
+                        ResumeHandler::Switch { tag } => {
+                            let tag_sig = self.tag_type(tag)?;
+                            if !tag_sig.params.is_empty() {
+                                return Err(Error::invalid("type mismatch tag type"));
+                            }
+                        }
                     }
+                    self.resume_handlers.push(*handler);
                 }
+                // The continuation reference is the top operand: pop it
+                // first, then the values beneath it.
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(cont),
+                }))?;
                 if opcode == 0xE5 {
                     self.pop_expect(ValType::Ref(RefType {
                         nullable: true,
                         heap: HeapType::Abstract(AbstractHeap::Exn),
                     }))?;
                 }
-                self.pop_expect(ValType::Ref(RefType {
-                    nullable: true,
-                    heap: HeapType::Index(cont),
-                }))?;
+                if let Some(tag) = tag {
+                    let tag_sig = self.tag_type(tag)?;
+                    for ty in tag_sig.params.iter().rev() {
+                        self.pop_expect(*ty)?;
+                    }
+                }
                 if opcode == 0xE3 {
                     for ty in sig.params.iter().rev() {
                         self.pop_expect(*ty)?;
@@ -599,21 +673,51 @@ impl Checker<'_> {
                 Ok(false)
             }
             0xE6 => {
-                // switch $ct $tag
+                // switch $ct $tag. The continuation type's final parameter
+                // must itself be a continuation reference; the tag must have
+                // empty parameters, and result types must compose.
                 let cont = reader.u32()?;
                 let tag = reader.u32()?;
                 let cont_func = self.cont_func_type(cont)?;
-                let sig = func_type(self.types, cont_func)?;
+                let sig = func_type(self.types, cont_func)?.clone();
+                let Some(ValType::Ref(inner_ref)) = sig.params.last().copied() else {
+                    return Err(Error::invalid("type mismatch"));
+                };
+                let HeapType::Index(inner_cont) = inner_ref.heap else {
+                    return Err(Error::invalid("type mismatch"));
+                };
+                let inner_func = self.cont_func_type(inner_cont)?;
+                let inner_sig = func_type(self.types, inner_func)?.clone();
+                let tag_sig = self.tag_type(tag)?;
+                if !tag_sig.params.is_empty() {
+                    return Err(Error::invalid("type mismatch in switch tag"));
+                }
+                let results_compose = sig.results.len() == tag_sig.results.len()
+                    && sig
+                        .results
+                        .iter()
+                        .zip(&tag_sig.results)
+                        .all(|(sub, sup)| val_subtype(self.types, *sub, *sup))
+                    && tag_sig.results.len() == inner_sig.results.len()
+                    && tag_sig
+                        .results
+                        .iter()
+                        .zip(&inner_sig.results)
+                        .all(|(sub, sup)| val_subtype(self.types, *sub, *sup));
+                if !results_compose {
+                    return Err(Error::invalid("type mismatch in continuation types"));
+                }
                 self.pop_expect(ValType::Ref(RefType {
                     nullable: true,
                     heap: HeapType::Index(cont),
                 }))?;
-                for ty in sig.params.iter().rev() {
+                for ty in sig.params[..sig.params.len() - 1].iter().rev() {
                     self.pop_expect(*ty)?;
                 }
-                let _ = tag;
+                for ty in &inner_sig.params {
+                    self.push_val(*ty)?;
+                }
                 self.ops.push(Op::Switch(cont, tag));
-                self.mark_unreachable()?;
                 Ok(false)
             }
             0x00 => {
@@ -957,7 +1061,7 @@ impl Checker<'_> {
                 reader.u8()?;
                 Ok((Vec::new(), Vec::new()))
             }
-            0x63 | 0x64 | 0x69..=0x74 | 0x7B..=0x7F => {
+            0x63 | 0x64 | 0x68..=0x75 | 0x7B..=0x7F => {
                 let ty = parse_valtype(reader)?;
                 check_valtype_heap(self.types, ty)?;
                 require_executable(self.types, ty)?;
@@ -2957,6 +3061,15 @@ impl Checker<'_> {
                     nullable: flags & 2 != 0,
                     heap: ht2,
                 };
+                for heap in [ht1, ht2] {
+                    if crate::types::heap_subtype(
+                        self.types,
+                        heap,
+                        HeapType::Abstract(AbstractHeap::Cont),
+                    ) {
+                        return Err(Error::invalid("invalid cast to continuation types"));
+                    }
+                }
                 // The target type must be a subtype of the source type.
                 let rt1_val = ValType::Ref(rt1);
                 let rt2_val = ValType::Ref(rt2);
@@ -3005,6 +3118,13 @@ impl Checker<'_> {
                     if to_index(index)? >= self.types.len() {
                         return Err(Error::invalid("type mismatch"));
                     }
+                }
+                if crate::types::heap_subtype(
+                    self.types,
+                    heap,
+                    HeapType::Abstract(AbstractHeap::Cont),
+                ) {
+                    return Err(Error::invalid("invalid cast to continuation types"));
                 }
                 let nullable = matches!(sub, 0x15 | 0x17);
                 let top = top_of_heap(self.types, heap);

@@ -522,6 +522,14 @@ fn check_indices(
             if !valid {
                 return Err(Error::invalid("unknown type"));
             }
+            // Continuation types must wrap function types. Spec: the
+            // stack-switching proposal's type well-formedness rule.
+            let wrapped = usize::try_from(*func_type)
+                .ok()
+                .and_then(|index| types.get(index));
+            if !matches!(wrapped, Some(ty) if matches!(ty.composite, Composite::Func(_))) {
+                return Err(Error::invalid("non-function type"));
+            }
         }
     }
     Ok(())
@@ -597,7 +605,11 @@ fn composite_matches(types: &[DefType], sub: &Composite, sup: &Composite) -> boo
         (Composite::Cont(sub_func), Composite::Cont(sup_func)) => {
             // Continuation types match when their wrapped function types
             // match as type uses — nominally, through the indexed closure.
-            heap_subtype(types, HeapType::Index(*sub_func), HeapType::Index(*sup_func))
+            heap_subtype(
+                types,
+                HeapType::Index(*sub_func),
+                HeapType::Index(*sup_func),
+            )
         }
         _ => false,
     }
@@ -639,7 +651,7 @@ fn ref_subtype(types: &[DefType], sub: RefType, sup: RefType) -> bool {
     heap_subtype(types, sub.heap, sup.heap)
 }
 
-fn heap_subtype(types: &[DefType], sub: HeapType, sup: HeapType) -> bool {
+pub(crate) fn heap_subtype(types: &[DefType], sub: HeapType, sup: HeapType) -> bool {
     if sub == sup {
         return true;
     }
@@ -709,8 +721,8 @@ fn abstract_accepts_index(types: &[DefType], sup: AbstractHeap, index: u32) -> b
 
 fn abstract_subtype(sub: AbstractHeap, sup: AbstractHeap) -> bool {
     use AbstractHeap::{
-        Any, Array, Cont, Eq, Extern, Func, I31, NoCont, NoExn, NoExtern, NoFunc,
-        None as Bottom, Struct,
+        Any, Array, Cont, Eq, Extern, Func, I31, NoCont, NoExn, NoExtern, NoFunc, None as Bottom,
+        Struct,
     };
     matches!(
         (sub, sup),

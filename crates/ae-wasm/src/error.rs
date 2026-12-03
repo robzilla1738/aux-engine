@@ -193,7 +193,7 @@ impl fmt::Display for Trap {
             Self::CastFailure => "cast failure",
             Self::UncaughtException => "uncaught exception",
             Self::ContinuationConsumed => "continuation already consumed",
-            Self::UnhandledSuspension => "unhandled suspension",
+            Self::UnhandledSuspension => "unhandled",
             Self::NullContinuation => "null continuation",
             Self::UnsharedMemory => "expected shared memory",
             Self::UnalignedAtomic => "unaligned atomic",

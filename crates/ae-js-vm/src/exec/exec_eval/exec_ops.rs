@@ -3252,13 +3252,26 @@ impl<'gc> Interp<'gc> {
                 });
             }
             let cval = self.num_val(counter);
-            let r = self.call_value(callback, Val::undef(), &[value, cval], CallMode::Call)?;
+            // Spec: §27.1.4.x — an abrupt callback completion closes the
+            // iterator before propagating, and early exits close through
+            // IteratorClose(NormalCompletion).
+            let r = match self.call_value(callback, Val::undef(), &[value, cval], CallMode::Call) {
+                Ok(r) => r,
+                Err(fail) => {
+                    let _ = self.iter_close(this);
+                    return Err(fail);
+                }
+            };
             counter += 1.0;
-            match mode {
-                2 if self.to_boolean(r)? => return Ok(Val::bool(true)),
-                3 if !self.to_boolean(r)? => return Ok(Val::bool(false)),
-                4 if self.to_boolean(r)? => return Ok(value),
-                _ => {}
+            let early = match mode {
+                2 if self.to_boolean(r)? => Some(Val::bool(true)),
+                3 if !self.to_boolean(r)? => Some(Val::bool(false)),
+                4 if self.to_boolean(r)? => Some(value),
+                _ => None,
+            };
+            if let Some(out) = early {
+                self.iter_close(this)?;
+                return Ok(out);
             }
         }
     }
@@ -3320,7 +3333,14 @@ impl<'gc> Interp<'gc> {
                 return Ok(acc);
             }
             let cval = self.num_val(counter);
-            acc = self.call_value(callback, Val::undef(), &[acc, value, cval], CallMode::Call)?;
+            acc = match self.call_value(callback, Val::undef(), &[acc, value, cval], CallMode::Call)
+            {
+                Ok(v) => v,
+                Err(fail) => {
+                    let _ = self.iter_close(this);
+                    return Err(fail);
+                }
+            };
             counter += 1.0;
         }
     }

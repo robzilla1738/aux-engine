@@ -3044,6 +3044,22 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Iterator helper next on incompatible receiver"));
         };
+        // Spec: §27.1.3.2 — the helper next is a generator body reached through
+        // GeneratorResume; a reentrant next while one is executing throws a
+        // TypeError (GeneratorValidate step 6). Slot 5 of the state array is
+        // the executing flag, reset on every exit path.
+        let state_probe = self.iter_helper_state(cell)?;
+        let executing = self.read_index(state_probe.5, 5)?;
+        if !self.is_undefined(executing) {
+            return Err(self.type_error("Iterator helper is already running"));
+        }
+        self.write_index(state_probe.5, 5, Val::number(1.0))?;
+        let result = self.iter_helper_next_inner(cell);
+        let _ = self.write_index(state_probe.5, 5, Val::undef());
+        result
+    }
+
+    fn iter_helper_next_inner(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         let (iterator, next, callback, state_len, kind, state) = self.iter_helper_state(cell)?;
         match kind {
             1 => {

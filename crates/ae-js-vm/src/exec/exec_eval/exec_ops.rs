@@ -1968,6 +1968,90 @@ impl<'gc> Interp<'gc> {
         self.def_accessor(obj, key, getter_func, setter_func, true)
     }
 
+    /// `SetIntegrityLevel` (ECMA-262 §10.1.4.4 fragment): prevent extensions,
+    /// then make every own property non-configurable and — for `frozen` —
+    /// every data property non-writable. Elements and named properties share
+    /// the attribute model, so both keyspaces are rewritten.
+    pub(crate) fn set_integrity_level(
+        &mut self,
+        obj: Val<'gc>,
+        frozen: bool,
+    ) -> Result<bool, Fail<'gc>> {
+        if !self.prevent_extensions(obj)? {
+            return Ok(false);
+        }
+        let Some(cell) = obj.cell else {
+            return Ok(false);
+        };
+        self.scope
+            .mutate_cell(cell, |object, _| {
+                for prop in &mut object.props {
+                    prop.configurable = false;
+                    if frozen && !prop.accessor {
+                        prop.writable = false;
+                    }
+                }
+                for element in object.elements.values_mut() {
+                    element.configurable = false;
+                    if frozen {
+                        element.writable = false;
+                    }
+                }
+                if frozen {
+                    // The array `length` data property freezes with the elements
+                    // (ECMA-262 §10.1.4.4 step 8 applied through §10.4.2.1).
+                    object.length_writable = false;
+                }
+            })
+            .map_err(fail_gc)?;
+        Ok(true)
+    }
+
+    /// `TestIntegrityLevel` (ECMA-262 §10.1.4.5): extensible objects are never
+    /// frozen or sealed; otherwise every own property must be non-configurable
+    /// and — for the frozen test — data properties non-writable.
+    pub(crate) fn test_integrity_level(
+        &mut self,
+        obj: Val<'gc>,
+        frozen: bool,
+    ) -> Result<bool, Fail<'gc>> {
+        if !self.is_object(obj)? {
+            return Ok(true);
+        }
+        let Some(cell) = obj.cell else {
+            return Ok(true);
+        };
+        if self.flags(cell)?.1 {
+            return Ok(false);
+        }
+        let guard = self.scope.get(cell).map_err(fail_gc)?;
+        for prop in &guard.props {
+            if prop.configurable {
+                return Ok(false);
+            }
+            if frozen && !prop.accessor && prop.writable {
+                return Ok(false);
+            }
+        }
+        for element in guard.elements.values() {
+            if element.configurable {
+                return Ok(false);
+            }
+            if frozen && element.writable {
+                return Ok(false);
+            }
+        }
+        // The array `length` property is a data property and counts for the
+        // frozen test even though it lives outside both keyspaces.
+        if frozen && self.kind(cell)? == KIND_ARRAY {
+            let length_writable = guard.length_writable;
+            if length_writable {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn prevent_extensions(&mut self, obj: Val<'gc>) -> Result<bool, Fail<'gc>> {
         let Some(cell) = obj.cell else {
             return Ok(false);

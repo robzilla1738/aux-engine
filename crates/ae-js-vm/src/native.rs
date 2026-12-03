@@ -101,6 +101,10 @@ pub(crate) const N_ARR_TO_REVERSED: u32 = 284;
 pub(crate) const N_ARR_TO_SORTED: u32 = 285;
 pub(crate) const N_ARR_TO_SPLICED: u32 = 286;
 pub(crate) const N_ARR_TO_STRING: u32 = 337;
+pub(crate) const N_OBJ_FREEZE: u32 = 338;
+pub(crate) const N_OBJ_IS_FROZEN: u32 = 339;
+pub(crate) const N_OBJ_SEAL: u32 = 340;
+pub(crate) const N_OBJ_IS_SEALED: u32 = 341;
 pub(crate) const N_DATE_CTOR: u32 = 287;
 pub(crate) const N_DATE_NOW: u32 = 288;
 pub(crate) const N_DATE_UTC: u32 = 289;
@@ -1332,6 +1336,26 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 1,
             },
             Method {
+                name: "freeze",
+                id: N_OBJ_FREEZE,
+                length: 1,
+            },
+            Method {
+                name: "isFrozen",
+                id: N_OBJ_IS_FROZEN,
+                length: 1,
+            },
+            Method {
+                name: "seal",
+                id: N_OBJ_SEAL,
+                length: 1,
+            },
+            Method {
+                name: "isSealed",
+                id: N_OBJ_IS_SEALED,
+                length: 1,
+            },
+            Method {
                 name: "isExtensible",
                 id: N_OBJ_IS_EXT,
                 length: 1,
@@ -1953,6 +1977,10 @@ pub(crate) fn call<'gc>(
         N_OBJ_IS => Ok(Val::bool(vm.same_value(arg(0), arg(1))?)),
         N_OBJ_CREATE => object_create(vm, arg(0), arg(1)),
         N_OBJ_PREVENT => prevent(vm, arg(0)),
+        N_OBJ_FREEZE => object_freeze_impl(vm, arg(0)),
+        N_OBJ_IS_FROZEN => object_is_frozen_impl(vm, arg(0)),
+        N_OBJ_SEAL => object_seal_impl(vm, arg(0)),
+        N_OBJ_IS_SEALED => object_is_sealed_impl(vm, arg(0)),
         N_OBJ_IS_EXT => is_extensible(vm, arg(0)),
         N_OBJ_HAS_OWN => object_has_own(vm, arg(0), arg(1)),
         N_HAS_OWN_PROP => object_proto_has_own(vm, this, arg(0)),
@@ -2903,6 +2931,40 @@ fn object_create<'gc>(
         vm.object_define_properties(obj, props)?;
     }
     Ok(obj)
+}
+
+/// `Object.freeze` (ECMA-262 §20.1.2.13): primitives pass through unchanged.
+fn object_freeze_impl<'gc>(vm: &mut Interp<'gc>, target: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    if !vm.is_object(target)? {
+        return Ok(target);
+    }
+    let _done = vm.set_integrity_level(target, true)?;
+    Ok(target)
+}
+
+/// `Object.isFrozen` (ECMA-262 §20.1.2.15).
+fn object_is_frozen_impl<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    Ok(Val::bool(vm.test_integrity_level(target, true)?))
+}
+
+/// `Object.seal` (ECMA-262 §20.1.2.25).
+fn object_seal_impl<'gc>(vm: &mut Interp<'gc>, target: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    if !vm.is_object(target)? {
+        return Ok(target);
+    }
+    let _done = vm.set_integrity_level(target, false)?;
+    Ok(target)
+}
+
+/// `Object.isSealed` (ECMA-262 §20.1.2.27).
+fn object_is_sealed_impl<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    Ok(Val::bool(vm.test_integrity_level(target, false)?))
 }
 
 fn prevent<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

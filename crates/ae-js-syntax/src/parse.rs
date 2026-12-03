@@ -1154,6 +1154,14 @@ impl<'a> Parser<'a> {
     }
 
     fn property_name(&mut self) -> Result<Expr, SyntaxError> {
+        if let Tok::EscapedKw(name) = &self.cur.kind {
+            let name = name.clone();
+            self.advance()?;
+            return Ok(Expr::String {
+                value: name,
+                legacy_octal_escape: false,
+            });
+        }
         if let Some(name) = self.ident_text() {
             self.advance()?;
             return Ok(Expr::String {
@@ -1593,6 +1601,10 @@ impl<'a> Parser<'a> {
             }
             return Err(self.err("generator method must be a method"));
         }
+        // An escaped-keyword key can never be shorthand: shorthand properties
+        // are identifier references, where escaped reserved words are invalid
+        // (ECMA-262 §12.1.1). Flag it so the shorthand fallback rejects.
+        let escaped_key = matches!(self.cur.kind, Tok::EscapedKw(_));
         let (key, method_name) = self.parse_prop_key(depth)?;
         if self.cur.kind == Tok::LParen {
             let func = self.parse_method_body(depth + 1, method_name, false, false)?;
@@ -1631,6 +1643,9 @@ impl<'a> Parser<'a> {
             });
         }
         if let PropKey::Ident(name) = key {
+            if escaped_key {
+                return Err(self.err("escaped reserved word is not a valid shorthand property"));
+            }
             return Ok(ObjProp::Value {
                 key: PropKey::Ident(name.clone()),
                 value: Expr::Ident(name),
@@ -1668,6 +1683,11 @@ impl<'a> Parser<'a> {
                 };
                 self.advance()?;
                 Ok((PropKey::Ident(name.to_owned()), Some(name.to_owned())))
+            }
+            Tok::EscapedKw(name) => {
+                let name = name.clone();
+                self.advance()?;
+                Ok((PropKey::Ident(name.clone()), Some(name)))
             }
             _ => Err(self.err("expected property name")),
         }

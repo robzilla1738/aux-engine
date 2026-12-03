@@ -199,6 +199,31 @@ mod tests {
 }
 
 #[cfg(test)]
+mod escprobe {
+    fn ok(src: &str) -> bool {
+        crate::parse_script(src).is_ok()
+    }
+
+    #[test]
+    fn escaped_keyword_positions() {
+        // Escaped reserved words are never identifiers.
+        assert!(!ok("var bre\\u0061k = 1;"));
+        assert!(!ok("bre\\u0061k = 1;"));
+        assert!(!ok("var x = { bre\\u0061k } = { break: 1 };"));
+        // Escaped contextual keywords are likewise invalid as identifiers.
+        assert!(!ok("var yi\\u0065ld = 1;"));
+        // But they are valid IdentifierName property keys and member names.
+        assert!(ok("var o = { bre\\u0061k: 1 };"));
+        assert!(ok("var o = {}; o.bre\\u0061k = 1;"));
+        assert!(ok("var o = { yi\\u0065ld: 1 };"));
+        // Escaped non-keywords are ordinary identifiers everywhere.
+        assert!(ok("var f\\u006fo = 1;"));
+        // Unescaped keywords as property keys still parse.
+        assert!(ok("var o = { break: 1 };"));
+    }
+}
+
+#[cfg(test)]
 mod keyprobe {
     #[test]
     fn sloppy_keywords_are_property_names() {

@@ -60,6 +60,11 @@ pub(crate) enum Kw {
 pub(crate) enum Tok {
     Eof,
     Ident(String),
+    /// An identifier spelled with a Unicode escape sequence whose resolved
+    /// text is a reserved word. Valid as an `IdentifierName` (property names)
+    /// but never as an `Identifier` (ECMA-262 §12.1.1: escape sequences may
+    /// not spell reserved words in identifier positions).
+    EscapedKw(String),
     Kw(Kw),
     Number {
         value: f64,
@@ -370,8 +375,10 @@ impl<'a> Lexer<'a> {
 
     fn read_ident(&mut self) -> Result<Tok, SyntaxError> {
         let mut name = String::new();
+        let mut escaped = false;
         loop {
             if self.peek() == Some('\\') {
+                escaped = true;
                 self.bump();
                 let ch = self.read_unicode_escape_ident()?;
                 let ok = if name.is_empty() {
@@ -399,6 +406,11 @@ impl<'a> Lexer<'a> {
         }
         if name.is_empty() {
             return Err(self.error("expected identifier"));
+        }
+        if escaped {
+            if keyword(&name).is_some() {
+                return Ok(Tok::EscapedKw(name));
+            }
         }
         Ok(keyword(&name).map_or(Tok::Ident(name), Tok::Kw))
     }

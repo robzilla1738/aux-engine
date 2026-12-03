@@ -508,38 +508,43 @@ fn storage_equal_cross(
     }
 }
 
-fn func_type_matches(
+/// Canonical nominal matching for function imports: canonical key identity
+/// (alpha-equivalence) or the exporter's declared supertype closure, compared
+/// in canonical-key space so recursive types terminate. Composite structures
+/// are never matched structurally across modules.
+/// Spec: WebAssembly 3.0 §3.4.5 (type matching).
+fn func_type_matches_nominal(
     import_module: &Module,
-    required: &FuncType,
+    required_index: u32,
     export_module: &Module,
-    actual: &FuncType,
+    actual_index: u32,
 ) -> bool {
-    required.params.len() == actual.params.len()
-        && required.results.len() == actual.results.len()
-        && required
-            .params
-            .iter()
-            .zip(actual.params.iter())
-            .all(|(required_param, actual_param)| {
-                val_subtype_cross(
-                    &import_module.types,
-                    *required_param,
-                    &export_module.types,
-                    *actual_param,
-                    0,
-                )
-            })
-        && actual.results.iter().zip(required.results.iter()).all(
-            |(actual_result, required_result)| {
-                val_subtype_cross(
-                    &export_module.types,
-                    *actual_result,
-                    &import_module.types,
-                    *required_result,
-                    0,
-                )
-            },
-        )
+    let to_idx = |index: u32| usize::try_from(index).ok().unwrap_or(usize::MAX);
+    let Some(required_ty) = import_module.types.get(to_idx(required_index)) else {
+        return false;
+    };
+    let Some(actual_ty) = export_module.types.get(to_idx(actual_index)) else {
+        return false;
+    };
+    if actual_ty.canon_key == required_ty.canon_key {
+        return true;
+    }
+    let mut pending = actual_ty.supers.clone();
+    let mut seen = vec![actual_index];
+    while let Some(sup) = pending.pop() {
+        if seen.contains(&sup) {
+            continue;
+        }
+        seen.push(sup);
+        let Some(sup_ty) = export_module.types.get(to_idx(sup)) else {
+            continue;
+        };
+        if sup_ty.canon_key == required_ty.canon_key {
+            return true;
+        }
+        pending.extend(sup_ty.supers.iter().copied());
+    }
+    false
 }
 
 fn val_invariant_cross(
@@ -729,21 +734,26 @@ impl Module {
         }
         match import.kind {
             ImportKind::Func => {
-                let Some(required) = import_module
+                let Some(required_index) = import_module
                     .funcs
                     .get(usize::try_from(import.index).ok().unwrap_or(usize::MAX))
-                    .and_then(|func| type_func(&import_module.types, func.type_index))
+                    .map(|func| func.type_index)
                 else {
                     return false;
                 };
-                let Some(actual) = self
+                let Some(actual_index) = self
                     .funcs
                     .get(usize::try_from(export.index).ok().unwrap_or(usize::MAX))
-                    .and_then(|func| type_func(&self.types, func.type_index))
+                    .map(|func| func.type_index)
                 else {
                     return false;
                 };
-                func_type_matches(import_module, required, self, actual)
+                if type_func(&import_module.types, required_index).is_none()
+                    || type_func(&self.types, actual_index).is_none()
+                {
+                    return false;
+                }
+                func_type_matches_nominal(import_module, required_index, self, actual_index)
             }
             ImportKind::Memory => {
                 let Some(required) = import_module

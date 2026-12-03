@@ -392,19 +392,48 @@ fn index_key(out: &mut String, index: u32, base: usize, size: usize, keys: &[Opt
     }
 }
 
+/// The end of the rec group containing `position`: types at or beyond this
+/// index are not yet in scope when the group is validated, so references to
+/// them are unknown rather than forward.
+fn group_end(position: usize, groups: &[(u32, u32)]) -> usize {
+    groups
+        .iter()
+        .find(|(start, len)| {
+            let start = usize::try_from(*start).ok().unwrap_or(usize::MAX);
+            let len = usize::try_from(*len).ok().unwrap_or(usize::MAX);
+            start <= position && position < start + len
+        })
+        .map(|(start, len)| {
+            usize::try_from(*start).ok().unwrap_or(usize::MAX)
+                + usize::try_from(*len).ok().unwrap_or(usize::MAX)
+        })
+        .unwrap_or(position + 1)
+}
+
 pub(crate) fn validate_types(types: &[DefType], groups: &[(u32, u32)]) -> Result<(), Error> {
     for (index, ty) in types.iter().enumerate() {
         check_indices(types, ty, index, groups)?;
     }
+    // Upstream validates every subtype's supertype reference before any
+    // subtype-match check: first existence in the types visible at the
+    // group's position, then the backwards-reference requirement.
+    // Spec: WebAssembly 3.0 §3.4.4 (recursive types).
     for (index, ty) in types.iter().enumerate() {
         let Some(super_index) = ty.supers.first().copied() else {
             continue;
         };
-        // Upstream: the supertype index must precede the subtype's own index —
-        // a forward reference is invalid even within one recursive group.
-        if usize::try_from(super_index).map_or(true, |at| at >= index) {
+        let super_at = usize::try_from(super_index).ok().unwrap_or(usize::MAX);
+        if super_at >= group_end(index, groups) || super_at >= types.len() {
+            return Err(Error::invalid("unknown type"));
+        }
+        if super_at >= index {
             return Err(Error::invalid("forward use of type"));
         }
+    }
+    for ty in types {
+        let Some(super_index) = ty.supers.first().copied() else {
+            continue;
+        };
         let super_at = usize::try_from(super_index).map_err(|_| Error::invalid("unknown type"))?;
         let Some(sup) = types.get(super_at) else {
             return Err(Error::invalid("unknown type"));

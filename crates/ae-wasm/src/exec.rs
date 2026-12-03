@@ -765,8 +765,11 @@ impl Instance {
                             .func_def_type(import.index)
                             .map(|ty| ty.canon_key.clone())
                             .unwrap_or_default();
-                        // Import compatibility is subtyping: the actual type's
-                        // canonical key is the wanted key or descends from it.
+                        // Import compatibility is nominal subtyping over
+                        // canonical types: key identity (alpha-equivalence) or
+                        // the declared supertype closure. Composite structures
+                        // are never compared structurally across modules.
+                        // Spec: WebAssembly 3.0 §3.4.5 (type matching).
                         if actual.canon_key != want
                             && !inner
                                 .type_ancestors

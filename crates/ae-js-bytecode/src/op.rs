@@ -35,6 +35,8 @@ pub struct ByteFunc {
     pub arrow: bool,
     /// Async function, method, or arrow (ECMA-262 §25.7).
     pub is_async: bool,
+    /// Generator function or method (ECMA-262 §27.3).
+    pub is_generator: bool,
     /// Derived class constructor (`extends`).
     pub derived: bool,
     /// `[[Construct]]` is present.
@@ -574,6 +576,17 @@ pub enum Op {
         /// Awaited value register.
         src: u32,
     },
+    /// `yield`: capture the generator frame into its generator object and unwind
+    /// to the resumer. Execution resumes at the next instruction with `dst`
+    /// holding the value passed to `next` (ECMA-262 §27.3.3).
+    Yield {
+        /// Destination register.
+        dst: u32,
+        /// Yielded value register.
+        src: u32,
+        /// `true` for `yield*` delegation.
+        delegate: u32,
+    },
 }
 
 impl Program {
@@ -608,6 +621,7 @@ impl Program {
             out.push(u8::from(func.strict));
             out.push(u8::from(func.arrow));
             out.push(u8::from(func.is_async));
+            out.push(u8::from(func.is_generator));
             out.push(u8::from(func.derived));
             out.push(u8::from(func.construct));
             out.push(u8::from(func.script));
@@ -663,6 +677,7 @@ impl Program {
             let strict = read_u8(bytes, &mut i)? == 1;
             let arrow = read_u8(bytes, &mut i)? == 1;
             let is_async = read_u8(bytes, &mut i)? == 1;
+            let is_generator = read_u8(bytes, &mut i)? == 1;
             let derived = read_u8(bytes, &mut i)? == 1;
             let construct = read_u8(bytes, &mut i)? == 1;
             let script = read_u8(bytes, &mut i)? == 1;
@@ -684,6 +699,7 @@ impl Program {
                 strict,
                 arrow,
                 is_async,
+                is_generator,
                 derived,
                 construct,
                 script,
@@ -929,6 +945,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::RestObj { dst, src, names } => words.extend([59, dst, src, names]),
         Op::Debugger => words.push(60),
         Op::Await { dst, src } => push3(words, 61, dst, src),
+        Op::Yield { dst, src, delegate } => words.extend([62, dst, src, delegate]),
     }
 }
 
@@ -1195,6 +1212,11 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         61 => Op::Await {
             dst: take(words, i)?,
             src: take(words, i)?,
+        },
+        62 => Op::Yield {
+            dst: take(words, i)?,
+            src: take(words, i)?,
+            delegate: take(words, i)?,
         },
         _ => {
             return Err(DecodeError {

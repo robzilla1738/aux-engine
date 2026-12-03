@@ -94,6 +94,13 @@ pub(crate) const KIND_ASYNC_CONTINUATION: u8 = 28;
 /// `Date` instance (ECMA-262 §21.4). `number` is the clipped time value in
 /// epoch milliseconds, or NaN for an invalid date.
 pub(crate) const KIND_DATE: u8 = 29;
+/// Generator object (ECMA-262 §27.3.1). `iter_index` is the state machine
+/// (0 suspended-start, 1 suspended-yield, 2 completed), `iter_done` is the
+/// reentrancy guard while running, `target` is the captured continuation,
+/// `promise_result` is the delivery slot for yielded/returned values, and
+/// before the first `next` the initial call inputs live in `func_id`, `env`,
+/// `captured_this`/`captured_target`, and `entries` (the argument list).
+pub(crate) const KIND_GENERATOR: u8 = 30;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

@@ -156,6 +156,7 @@ pub fn parse_dynamic_function(
         expression: None,
         arrow: false,
         is_async,
+        is_generator: false,
         strict: directive,
     })
 }
@@ -170,6 +171,7 @@ struct Parser<'a> {
     lex: Lexer<'a>,
     cur: Token,
     in_async: bool,
+    in_generator: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -180,6 +182,7 @@ impl<'a> Parser<'a> {
             lex,
             cur,
             in_async: false,
+            in_generator: false,
         })
     }
 
@@ -304,13 +307,15 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw(Kw::Function) => {
                 self.advance()?;
-                if self.cur.kind == Tok::Star {
-                    return Err(self.err("generators are not implemented"));
+                let is_generator = self.cur.kind == Tok::Star;
+                if is_generator {
+                    self.advance()?;
                 }
-                let func = self.parse_function(depth + 1, false, false, false, false)?;
+                let func =
+                    self.parse_function(depth + 1, false, false, false, false, is_generator)?;
                 Ok(Stmt::Function {
                     func,
-                    annex_b: annex_ok,
+                    annex_b: annex_ok && !is_generator,
                 })
             }
             Tok::Kw(Kw::Class) => {
@@ -345,7 +350,8 @@ impl<'a> Parser<'a> {
                         if self.cur.kind == Tok::Star {
                             return Err(self.err("async generators are not implemented"));
                         }
-                        let func = self.parse_function(depth + 1, false, false, false, true)?;
+                        let func =
+                            self.parse_function(depth + 1, false, false, false, true, false)?;
                         return Ok(Stmt::Function {
                             func,
                             annex_b: annex_ok,
@@ -748,6 +754,42 @@ impl<'a> Parser<'a> {
             let inner = self.parse_assign(depth + 1, allow_in)?;
             return Ok(Expr::Spread(Box::new(inner)));
         }
+        // Spec: ECMA-262 §27.3 `YieldExpression`. Valid only inside generator
+        // bodies; the operand is an assignment expression, `yield*` delegates,
+        // and a line break after `yield` ends the expression operand-less.
+        if self.in_generator && matches!(self.cur.kind, Tok::Kw(Kw::Yield)) {
+            self.advance()?;
+            if self.cur.kind == Tok::Star && !self.cur.newline_before {
+                self.advance()?;
+                let value = self.parse_assign(depth + 1, allow_in)?;
+                return Ok(Expr::Yield {
+                    delegate: true,
+                    value: Some(Box::new(value)),
+                });
+            }
+            let operandless = self.cur.newline_before
+                || matches!(
+                    self.cur.kind,
+                    Tok::RParen
+                        | Tok::RBrack
+                        | Tok::RBrace
+                        | Tok::Comma
+                        | Tok::Semi
+                        | Tok::Colon
+                        | Tok::Eof
+                );
+            if operandless {
+                return Ok(Expr::Yield {
+                    delegate: false,
+                    value: None,
+                });
+            }
+            let value = self.parse_assign(depth + 1, allow_in)?;
+            return Ok(Expr::Yield {
+                delegate: false,
+                value: Some(Box::new(value)),
+            });
+        }
         let left = self.parse_cond(depth + 1, allow_in)?;
         let Some(op) = assign_op(&self.cur.kind) else {
             return Ok(left);
@@ -1143,6 +1185,7 @@ impl<'a> Parser<'a> {
                             false,
                             false,
                             true,
+                            false,
                         )?));
                     }
                     if !self.cur.newline_before {
@@ -1210,8 +1253,9 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw(Kw::Function) => {
                 self.advance()?;
-                if self.cur.kind == Tok::Star {
-                    return Err(self.err("generators are not implemented"));
+                let is_generator = self.cur.kind == Tok::Star;
+                if is_generator {
+                    self.advance()?;
                 }
                 Ok(Expr::Function(self.parse_function(
                     depth + 1,
@@ -1219,6 +1263,7 @@ impl<'a> Parser<'a> {
                     false,
                     false,
                     false,
+                    is_generator,
                 )?))
             }
             Tok::Kw(Kw::Class) => {
@@ -1398,6 +1443,7 @@ impl<'a> Parser<'a> {
             expression,
             arrow: true,
             is_async,
+            is_generator: false,
             strict,
         }))
     }
@@ -1467,7 +1513,7 @@ impl<'a> Parser<'a> {
             {
                 let (async_key, async_name) = self.parse_prop_key(depth)?;
                 if self.cur.kind == Tok::LParen {
-                    let func = self.parse_method_body(depth + 1, async_name, true)?;
+                    let func = self.parse_method_body(depth + 1, async_name, true, false)?;
                     return Ok(ObjProp::Method {
                         key: async_key,
                         func,
@@ -1477,9 +1523,22 @@ impl<'a> Parser<'a> {
             }
             self.rewind(mark);
         }
+        if self.cur.kind == Tok::Star {
+            self.advance()?;
+            let (gen_key, gen_name) = self.parse_prop_key(depth)?;
+            if self.cur.kind == Tok::LParen {
+                let func = self.parse_method_body(depth + 1, gen_name, false, true)?;
+                return Ok(ObjProp::Method {
+                    key: gen_key,
+                    func,
+                    kind: MethodKind::Method,
+                });
+            }
+            return Err(self.err("generator method must be a method"));
+        }
         let (key, method_name) = self.parse_prop_key(depth)?;
         if self.cur.kind == Tok::LParen {
-            let func = self.parse_method_body(depth + 1, method_name, false)?;
+            let func = self.parse_method_body(depth + 1, method_name, false, false)?;
             return Ok(ObjProp::Method {
                 key,
                 func,
@@ -1498,7 +1557,7 @@ impl<'a> Parser<'a> {
                     MethodKind::Setter
                 };
                 let (real_key, method_name) = self.parse_prop_key(depth)?;
-                let func = self.parse_method_body(depth + 1, method_name, false)?;
+                let func = self.parse_method_body(depth + 1, method_name, false, false)?;
                 return Ok(ObjProp::Method {
                     key: real_key,
                     func,
@@ -1595,6 +1654,7 @@ impl<'a> Parser<'a> {
         strict_inherit: bool,
         method: bool,
         is_async: bool,
+        is_generator: bool,
     ) -> Result<Func, SyntaxError> {
         let outer_async = self.in_async;
         let name = if method {
@@ -1619,8 +1679,11 @@ impl<'a> Parser<'a> {
         self.expect(Tok::RParen, "')'")?;
         self.expect(Tok::LBrace, "'{'")?;
         self.in_async = is_async;
+        let outer_generator = self.in_generator;
+        self.in_generator = is_generator;
         let body_result = self.parse_stmt_list(depth + 1, false);
         self.in_async = outer_async;
+        self.in_generator = outer_generator;
         let body = body_result?;
         self.expect(Tok::RBrace, "'}'")?;
         let directive = has_use_strict(&body);
@@ -1644,6 +1707,7 @@ impl<'a> Parser<'a> {
             expression: None,
             arrow: false,
             is_async,
+            is_generator,
             strict,
         })
     }
@@ -1653,8 +1717,9 @@ impl<'a> Parser<'a> {
         depth: u32,
         name: Option<String>,
         is_async: bool,
+        is_generator: bool,
     ) -> Result<Func, SyntaxError> {
-        let mut func = self.parse_function(depth, true, true, true, is_async)?;
+        let mut func = self.parse_function(depth, true, true, true, is_async, is_generator)?;
         func.name = name;
         // ECMA-262 §15.7.1 / §14.3: every method definition is strict mode code.
         func.strict = true;
@@ -1901,9 +1966,12 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            if self.cur.kind == Tok::Star {
-                return Err(self.err("generators are not implemented"));
-            }
+            let method_generator = if self.cur.kind == Tok::Star {
+                self.advance()?;
+                true
+            } else {
+                false
+            };
             let (key, name_hint, kind, method_async) = self.parse_class_key(depth)?;
             if self.cur.kind == Tok::Eq
                 || self.cur.kind == Tok::Semi
@@ -1920,7 +1988,8 @@ impl<'a> Parser<'a> {
                     is_static,
                 });
             } else {
-                let func = self.parse_method_body(depth + 1, name_hint, method_async)?;
+                let func =
+                    self.parse_method_body(depth + 1, name_hint, method_async, method_generator)?;
                 elements.push(ClassElement::Method {
                     key,
                     func,
@@ -2074,6 +2143,7 @@ fn expr_has_await_syntax(expr: &Expr) -> bool {
             ObjProp::Method { .. } => false,
         }),
         Expr::Paren(inner) | Expr::Spread(inner) => expr_has_await_syntax(inner),
+        Expr::Yield { value, .. } => value.as_deref().is_some_and(expr_has_await_syntax),
         Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
             expr_has_await_syntax(argument)
         }
@@ -2315,6 +2385,11 @@ fn propagate_strict_expr(expr: &mut Expr) {
                     }
                     ObjProp::Method { func, .. } => propagate_strict_func(func),
                 }
+            }
+        }
+        Expr::Yield { value, .. } => {
+            if let Some(inner) = value.as_deref_mut() {
+                propagate_strict_expr(inner);
             }
         }
         Expr::Await(inner)
@@ -2768,6 +2843,12 @@ fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
             Ok(())
         }
         Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => enforce_strict_expr(inner),
+        Expr::Yield { value, .. } => {
+            if let Some(inner) = value.as_deref() {
+                enforce_strict_expr(inner)?;
+            }
+            Ok(())
+        }
         Expr::Function(func) | Expr::Arrow(func) => enforce_func(func),
         Expr::Class(class) => enforce_class(class),
         Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {

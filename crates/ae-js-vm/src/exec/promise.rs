@@ -16,11 +16,13 @@ use ae_gc::cage::CompressedPtr;
 use ae_gc::{Gc, GcBarrierToken};
 
 use super::exec_run::{fail_gc, write_slot};
-use super::{CallMode, Fail, Frame, Interp, Microtask, PKey, Pending, Phase, TryRec, Val, host};
+use super::{
+    CallMode, Fail, Frame, Interp, Microtask, NO_DST, PKey, Pending, Phase, TryRec, Val, host,
+};
 use crate::cell::{
-    Element, JsCell, KIND_ASYNC_CONTINUATION, KIND_ENV, KIND_FUNCTION, KIND_PROMISE,
-    KIND_PROMISE_CAPABILITY, KIND_PROMISE_COMBINATOR, KIND_PROMISE_ELEMENT, KIND_PROMISE_RESOLVING,
-    PromiseReaction, Slot,
+    Element, JsCell, KIND_ASYNC_CONTINUATION, KIND_ENV, KIND_FUNCTION, KIND_GENERATOR,
+    KIND_PROMISE, KIND_PROMISE_CAPABILITY, KIND_PROMISE_COMBINATOR, KIND_PROMISE_ELEMENT,
+    KIND_PROMISE_RESOLVING, PromiseReaction, Slot,
 };
 use crate::native::{
     N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT, N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT,
@@ -1704,16 +1706,27 @@ impl<'gc> Interp<'gc> {
         self.finish_async_suspend()
     }
 
-    fn capture_async_frame(&mut self, resume_dst: u32) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+    pub(crate) fn capture_async_frame(
+        &mut self,
+        resume_dst: u32,
+    ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let frame_index = self
             .frames
             .len()
             .checked_sub(1)
             .ok_or_else(|| host("await without a frame"))?;
         let frame = &self.frames[frame_index];
-        let Some(result_promise) = frame.async_promise else {
-            return Err(host("'await' bytecode escaped an async frame"));
+        // Async frames serialize their result promise as the back-reference;
+        // generator frames serialize the generator object. The slot is opaque
+        // to the frame format — each resume path interprets its own kind.
+        let back_ref = if let Some(promise) = frame.async_promise {
+            promise
+        } else if let Some(generator) = frame.generator {
+            generator
+        } else {
+            return Err(host("suspension escaped both async and generator frames"));
         };
+        let result_promise = back_ref;
         let env_base = frame.env_base;
         let arg_base = frame.arg_base;
         let mark_base = frame.mark_base;
@@ -1870,7 +1883,7 @@ impl<'gc> Interp<'gc> {
         self.store_result(frame.return_dst, Val::from_cell(promise))
     }
 
-    fn continuation_values(
+    pub(crate) fn continuation_values(
         &self,
         continuation: Gc<'gc, JsCell>,
     ) -> Result<Vec<Val<'gc>>, Fail<'gc>> {
@@ -1956,7 +1969,10 @@ impl<'gc> Interp<'gc> {
             .map_err(|_| host("async continuation scalar overflows usize"))
     }
 
-    fn restore_async_frame(&mut self, values: &[Val<'gc>]) -> Result<(usize, u32), Fail<'gc>> {
+    pub(crate) fn restore_async_frame(
+        &mut self,
+        values: &[Val<'gc>],
+    ) -> Result<(usize, u32), Fail<'gc>> {
         let mut index = 0_usize;
         let take = |values: &[Val<'gc>], index: &mut usize| -> Result<Val<'gc>, Fail<'gc>> {
             let value = values
@@ -1981,8 +1997,13 @@ impl<'gc> Interp<'gc> {
         let captured_env_value = take(values, &mut index)?;
         let exception_present = take(values, &mut index)?.bits == crate::value::bool_bits(true);
         let exception = take(values, &mut index)?;
-        let Some(result_promise) = promise_value.cell else {
-            return Err(host("async continuation missing its result promise"));
+        let back_cell = promise_value
+            .cell
+            .ok_or_else(|| host("continuation missing its back-reference"))?;
+        let (result_promise, generator_owner) = if self.kind(back_cell)? == KIND_GENERATOR {
+            (None, Some(back_cell))
+        } else {
+            (Some(back_cell), None)
         };
         let captured_env = match captured_env_value.cell {
             Some(env) if self.kind(env)? == KIND_ENV => Some(env),
@@ -2124,7 +2145,8 @@ impl<'gc> Interp<'gc> {
                 })
                 .unwrap_or(false),
             super_call: false,
-            async_promise: Some(result_promise),
+            async_promise: result_promise,
+            generator: generator_owner,
             async_suspended: flags & CONT_SUSPENDED != 0,
             arg_base,
             mark_base,
@@ -2152,5 +2174,299 @@ impl<'gc> Interp<'gc> {
         self.scope
             .handle_from_live::<JsCell>(CompressedPtr::from_raw(raw))
             .map_err(fail_gc)
+    }
+
+    // ---- Generators (ECMA-262 §27.3) ----
+    //
+    // A generator object stores its state machine in `iter_index`
+    // (0 suspended-start, 1 suspended-yield, 2 completed) and the reentrancy
+    // guard in `iter_done`. The captured continuation lives behind the
+    // `target` edge; the yielded or returned value awaiting collection lives
+    // in `promise_result`. Before the first `next`, the initial call inputs
+    // are lazy: `func_id`, the closure `env`, the receiver in
+    // `captured_this`, the callee closure behind `parent`, and the argument
+    // list in `entries` — the frame only materializes on first resumption.
+
+    /// Create a generator object for a generator-function invocation. The body
+    /// does not run: calling a generator function only captures the call.
+    pub(crate) fn new_generator(
+        &mut self,
+        callee: Val<'gc>,
+        func: u32,
+        receiver: Val<'gc>,
+        args: &[Val<'gc>],
+        env: Option<Gc<'gc, JsCell>>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: ECMA-262 §27.3.3.1 — the generator's prototype is the value of
+        // the function's `prototype` property at call time, falling back to
+        // %GeneratorPrototype% when that value is not an object.
+        let proto_prop = self.get_str(callee, "prototype")?;
+        let proto_cell = if self.is_object(proto_prop)? {
+            proto_prop.cell
+        } else {
+            None
+        };
+        let fallback = self.generator_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_GENERATOR);
+            cell.proto = match proto_cell {
+                Some(proto) => token.field(proto),
+                None => token.field(fallback),
+            };
+            cell.iter_index = 0;
+            cell.iter_done = false;
+            cell.func_id = func;
+            cell.env = token.field_option(env);
+            cell.captured_this_imm = receiver.bits;
+            cell.captured_this = token.field_option(receiver.cell);
+            cell.parent = token.field_option(callee.cell);
+            for value in args.iter().copied() {
+                let mut entry = crate::cell::MapEntry {
+                    key: crate::cell::Slot::undef(),
+                    value: crate::cell::Slot::undef(),
+                    empty: false,
+                };
+                write_slot(token, &mut entry.key, value);
+                write_slot(token, &mut entry.value, value);
+                cell.entries.push(entry);
+            }
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// `yield` (ECMA-262 §27.3.3.3): capture the frame into the generator
+    /// object, deposit the yielded value, and unwind to the resumer. The
+    /// resume register `dst` receives the next `next()` argument.
+    pub(crate) fn op_yield(&mut self, dst: u32, src: u32, delegate: bool) -> Result<(), Fail<'gc>> {
+        let value = self.read_reg(src)?;
+        if delegate {
+            return Err(self.type_error("yield* delegation is not yet implemented"));
+        }
+        let generator = {
+            let frame = self
+                .frames
+                .last()
+                .ok_or_else(|| host("yield without a frame"))?;
+            frame
+                .generator
+                .ok_or_else(|| host("yield bytecode escaped a generator frame"))?
+        };
+        let continuation = self.capture_async_frame(dst)?;
+        let frame = self
+            .frames
+            .last()
+            .ok_or_else(|| host("yield without a frame"))?;
+        let entry_envs = frame.entry_envs;
+        let arg_base = frame.arg_base;
+        let mark_base = frame.mark_base;
+        self.scope
+            .mutate_cell(generator, |cell, token| {
+                cell.target = token.field(continuation);
+                write_slot(token, &mut cell.promise_result, value);
+                cell.iter_index = 1;
+            })
+            .map_err(fail_gc)?;
+        self.envs.truncate(entry_envs);
+        self.arg_stack.truncate(arg_base);
+        self.marks.truncate(mark_base);
+        self.frames.pop();
+        Ok(())
+    }
+
+    /// Shared driver for `next` / `return` / `throw` (ECMA-262 §27.3.3.2–.4).
+    /// `mode` is 0 next, 1 throw, 2 return. Resumption either starts the lazy
+    /// frame or restores the captured continuation, then runs the body until
+    /// it yields, returns, or throws across the generator boundary.
+    pub(crate) fn generator_resume(
+        &mut self,
+        this: Val<'gc>,
+        argument: Val<'gc>,
+        mode: u8,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(gen_obj) = this.cell else {
+            return Err(self.type_error("Generator method called on an incompatible receiver"));
+        };
+        if self.kind(gen_obj)? != KIND_GENERATOR {
+            return Err(self.type_error("Generator method called on an incompatible receiver"));
+        }
+        let (state, running) = {
+            let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+            (cell.iter_index, cell.iter_done)
+        };
+        if running {
+            return Err(self.type_error("Generator is already running"));
+        }
+        if state == 2 {
+            return match mode {
+                1 => Err(Fail::Throw(argument)),
+                2 => self.iter_result(argument, true),
+                _ => self.iter_result(Val::undef(), true),
+            };
+        }
+        self.scope
+            .mutate_cell(gen_obj, |cell, _| cell.iter_done = true)
+            .map_err(fail_gc)?;
+        let depth = self.frames.len();
+        let outcome = self.generator_drive(gen_obj, argument, mode, depth);
+        match outcome {
+            Ok(()) => {
+                let (new_state, delivered) = {
+                    let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+                    (cell.iter_index, cell.promise_result.imm)
+                };
+                let _ = delivered;
+                self.scope
+                    .mutate_cell(gen_obj, |cell, _| cell.iter_done = false)
+                    .map_err(fail_gc)?;
+                let value = self.generator_delivery(gen_obj)?;
+                if new_state == 1 {
+                    self.iter_result(value, false)
+                } else {
+                    self.iter_result(value, true)
+                }
+            }
+            Err(fail) => {
+                self.scope
+                    .mutate_cell(gen_obj, |cell, _| {
+                        cell.iter_done = false;
+                        cell.iter_index = 2;
+                    })
+                    .map_err(fail_gc)?;
+                Err(fail)
+            }
+        }
+    }
+
+    fn generator_drive(
+        &mut self,
+        gen_obj: Gc<'gc, JsCell>,
+        argument: Val<'gc>,
+        mode: u8,
+        depth: usize,
+    ) -> Result<(), Fail<'gc>> {
+        let state = self.scope.get(gen_obj).map_err(fail_gc)?.iter_index;
+        if state == 0 {
+            // First resumption: materialize the frame from the lazy call inputs.
+            let (func, env, this_imm, this_raw, callee_raw) = {
+                let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+                (
+                    cell.func_id,
+                    cell.env.raw().raw(),
+                    cell.captured_this_imm,
+                    cell.captured_this.raw().raw(),
+                    cell.parent.raw().raw(),
+                )
+            };
+            let env_cell = if env == 0 {
+                None
+            } else {
+                Some(
+                    self.scope
+                        .handle_from_live::<JsCell>(CompressedPtr::from_raw(env))
+                        .map_err(fail_gc)?,
+                )
+            };
+            let this = self.value_from_parts(this_imm, this_raw)?;
+            let callee = if callee_raw == 0 {
+                Val::undef()
+            } else {
+                self.value_from_parts(0, callee_raw)?
+            };
+            let arg_len = self.scope.get(gen_obj).map_err(fail_gc)?.entries.len();
+            let mut args = Vec::with_capacity(arg_len);
+            for index in 0..arg_len {
+                args.push(self.map_slot(gen_obj, index, true)?);
+            }
+            self.push_frame(
+                func,
+                this,
+                false,
+                Val::undef(),
+                args,
+                env_cell,
+                false,
+                NO_DST,
+                callee,
+            )?;
+            if let Some(frame) = self.frames.last_mut() {
+                frame.generator = Some(gen_obj);
+            }
+            // A first `next` argument is dropped; `throw`/`return` before the
+            // body starts act at the first suspension point — here the frame
+            // start — so inject them immediately.
+            if mode == 1 {
+                self.exception = Some(argument);
+                self.raise()?;
+            } else if mode == 2 {
+                let entry = self
+                    .frames
+                    .last()
+                    .map(|frame| frame.entry_envs)
+                    .unwrap_or(0);
+                let arg_base = self.frames.last().map(|frame| frame.arg_base).unwrap_or(0);
+                let mark_base = self.frames.last().map(|frame| frame.mark_base).unwrap_or(0);
+                self.frames.pop();
+                self.envs.truncate(entry);
+                self.arg_stack.truncate(arg_base);
+                self.marks.truncate(mark_base);
+                self.scope
+                    .mutate_cell(gen_obj, |cell, token| {
+                        write_slot(token, &mut cell.promise_result, argument);
+                        cell.iter_index = 2;
+                    })
+                    .map_err(fail_gc)?;
+                return Ok(());
+            }
+        } else {
+            // Suspended: restore the captured continuation.
+            let continuation = self
+                .scope
+                .read_field(gen_obj, |cell| &cell.target)
+                .map_err(fail_gc)?
+                .ok_or_else(|| host("suspended generator missing its continuation"))?;
+            let values = self.continuation_values(continuation)?;
+            let (_depth, resume_dst) = self.restore_async_frame(&values)?;
+            if let Some(frame) = self.frames.last_mut() {
+                frame.generator = Some(gen_obj);
+            }
+            match mode {
+                1 => {
+                    self.exception = Some(argument);
+                    self.raise()?;
+                }
+                2 => {
+                    // `return` completion at the suspension point: route through
+                    // the ordinary return-completion machinery so enclosing
+                    // finally blocks execute before the boundary completes the
+                    // generator (ECMA-262 §27.3.3.4).
+                    self.do_return(argument)?;
+                    return self.run_until(depth);
+                }
+                _ => {
+                    self.write_reg(resume_dst, argument)?;
+                }
+            }
+        }
+        self.run_until(depth)
+    }
+
+    /// Read the delivery slot, clearing it so a misbehaving resumer cannot
+    /// observe a stale value.
+    fn generator_delivery(&mut self, gen_obj: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+        let (imm, raw) = {
+            let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
+            (
+                cell.promise_result.imm,
+                cell.promise_result.edge.raw().raw(),
+            )
+        };
+        let value = self.value_from_parts(imm, raw)?;
+        self.scope
+            .mutate_cell(gen_obj, |cell, token| {
+                write_slot(token, &mut cell.promise_result, Val::undef());
+            })
+            .map_err(fail_gc)?;
+        Ok(value)
     }
 }

@@ -196,6 +196,9 @@ impl<'gc> Interp<'gc> {
         let async_function_proto = scope
             .handle_from_named_root::<JsCell>("async.function.proto")
             .map_err(host_gc)?;
+        let generator_proto = scope
+            .handle_from_named_root::<JsCell>("generator.proto")
+            .map_err(host_gc)?;
         let array_proto = scope
             .handle_from_named_root::<JsCell>("array.proto")
             .map_err(host_gc)?;
@@ -303,6 +306,7 @@ impl<'gc> Interp<'gc> {
             object_proto,
             function_proto,
             async_function_proto,
+            generator_proto,
             array_proto,
             string_proto,
             number_proto,
@@ -403,6 +407,7 @@ impl<'gc> Interp<'gc> {
             super_property: false,
             super_call: false,
             async_promise: None,
+            generator: None,
             async_suspended: false,
             arg_base: 0,
             mark_base: 0,
@@ -799,6 +804,7 @@ impl<'gc> Interp<'gc> {
                 Ok(())
             }
             Op::Await { dst, src } => self.op_await(dst, src),
+            Op::Yield { dst, src, delegate } => self.op_yield(dst, src, delegate != 0),
         }
     }
 }

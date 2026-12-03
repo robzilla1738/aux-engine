@@ -132,7 +132,8 @@ mod tests {
     fn annex_b_comments_hashbang_and_rejected_syntax() -> Result<(), SyntaxError> {
         let commented = script("#!shebang\n<!-- html\nvar x = 1;\n-->\nx;")?;
         assert!(matches!(commented.body.first(), Some(Stmt::Var { .. })));
-        assert!(script("function* g() {}").is_err());
+        assert!(script("function* g() {}").is_ok());
+        assert!(script("async function* g() {}").is_err());
         assert!(script("class C { #x = 1 }").is_err());
         assert!(script("import 'x';").is_err());
         let arrow = script("let f = (a, b) => a + b;")?;

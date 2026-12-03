@@ -556,7 +556,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
             Some("weak references/finalization or a host-exposed GC hook are absent")
         }
         "Float16Array" => Some("Float16Array is absent from ae-js-vm"),
-        "generators" => Some("generators are not implemented by ae-js-syntax"),
         "IsHTMLDDA" => Some("the IsHTMLDDA host object is unavailable"),
         "iterator-chunking"
         | "iterator-helpers"
@@ -830,6 +829,7 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
         Expr::Array(items) => items.iter().flatten().find_map(unsupported_in_expr),
         Expr::Object(props) => props.iter().find_map(unsupported_in_obj_prop),
         Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => unsupported_in_expr(inner),
+        Expr::Yield { value, .. } => value.as_deref().and_then(unsupported_in_expr),
         Expr::Function(func) | Expr::Arrow(func) => unsupported_in_func(func),
         Expr::Class(class) => unsupported_in_class(class),
         Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
@@ -1081,7 +1081,7 @@ mod tests {
         let executor = fixture.executor()?;
         let outcome = execute(
             &executor,
-            "/*---\ndescription: unsupported generator\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nfunction* unsupported() {}\n",
+            "/*---\ndescription: unsupported async generator\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/\nasync function* unsupported() {}\n",
         )?;
         let Err(error) = outcome else {
             return Err("unsupported generator became a JavaScript completion".into());

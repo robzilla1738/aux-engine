@@ -25,7 +25,7 @@ use crate::cell::{JsCell, KIND_ARRAY_BUFFER};
 use crate::native;
 use crate::value;
 
-const NO_DST: u32 = u32::MAX;
+pub(crate) const NO_DST: u32 = u32::MAX;
 const ABSENT: u32 = u32::MAX;
 const TYPE_NAME: &str = "aux.engine.JsCell";
 const SIDE_MAGIC: &[u8; 8] = b"AEJSREAL";
@@ -519,6 +519,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("object.proto", &boot.object_proto),
         ("function.proto", &boot.function_proto),
         ("async.function.proto", &boot.async_function_proto),
+        ("generator.proto", &boot.generator_proto),
         ("async.function.ctor", &boot.async_function_ctor),
         ("array.proto", &boot.array_proto),
         ("string.proto", &boot.string_proto),
@@ -985,6 +986,10 @@ struct Frame<'gc> {
     /// Whether the current function environment is a derived constructor.
     super_call: bool,
     async_promise: Option<Gc<'gc, JsCell>>,
+    /// Generator object owning this frame while it executes a generator body
+    /// (ECMA-262 §27.3.1). Return/throw crossing the frame boundary completes
+    /// the generator instead of propagating into the resumer's register file.
+    generator: Option<Gc<'gc, JsCell>>,
     async_suspended: bool,
     arg_base: usize,
     mark_base: usize,
@@ -1000,6 +1005,7 @@ struct Meta {
     construct: bool,
     script: bool,
     is_async: bool,
+    is_generator: bool,
     field_inits: Vec<u32>,
 }
 
@@ -1034,6 +1040,7 @@ pub(crate) struct Interp<'gc> {
     object_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
     async_function_proto: Gc<'gc, JsCell>,
+    pub(crate) generator_proto: Gc<'gc, JsCell>,
     array_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
     number_proto: Gc<'gc, JsCell>,

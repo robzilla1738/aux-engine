@@ -76,6 +76,7 @@ pub fn compile_script_with_super(
         strict: script.strict,
         arrow: false,
         is_async: false,
+        is_generator: false,
         derived: false,
         construct: false,
         script: true,
@@ -134,6 +135,7 @@ struct FuncMeta {
     strict: bool,
     arrow: bool,
     is_async: bool,
+    is_generator: bool,
     derived: bool,
     construct: bool,
     script: bool,
@@ -165,6 +167,7 @@ impl Compiler {
             strict: meta.strict,
             arrow: meta.arrow,
             is_async: meta.is_async,
+            is_generator: meta.is_generator,
             derived: meta.derived,
             construct: meta.construct,
             script: meta.script,
@@ -1332,6 +1335,7 @@ impl Compiler {
             strict: true,
             arrow: false,
             is_async: false,
+            is_generator: false,
             derived: false,
             construct: false,
             script: false,
@@ -1372,6 +1376,7 @@ impl Compiler {
             strict: true,
             arrow: false,
             is_async: false,
+            is_generator: false,
             derived,
             construct: true,
             script: false,
@@ -1429,8 +1434,9 @@ impl Compiler {
             strict: func.strict || matches!(role, Role::Method | Role::Constructor { .. }),
             arrow,
             is_async: func.is_async,
+            is_generator: func.is_generator,
             derived,
-            construct: construct && !func.is_async,
+            construct: construct && !func.is_async && !func.is_generator,
             script: false,
         });
         let saved = self.snapshot();
@@ -1518,6 +1524,26 @@ impl Compiler {
                 let src = self.compile_expr(inner)?;
                 let dst = self.reg()?;
                 self.emit(Op::Await { dst, src });
+                Ok(dst)
+            }
+            Expr::Yield { delegate, value } => {
+                if !self.functions[self.current].is_generator {
+                    return Err(err("'yield' is only valid inside a generator function"));
+                }
+                let src = match value {
+                    Some(inner) => self.compile_expr(inner)?,
+                    None => {
+                        let reg = self.reg()?;
+                        self.emit(Op::LoadUndef { dst: reg });
+                        reg
+                    }
+                };
+                let dst = self.reg()?;
+                self.emit(Op::Yield {
+                    dst,
+                    src,
+                    delegate: u32::from(*delegate),
+                });
                 Ok(dst)
             }
             Expr::Paren(inner) => self.compile_expr(inner),

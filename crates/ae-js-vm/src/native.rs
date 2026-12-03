@@ -126,6 +126,10 @@ pub(crate) const N_STR_TRIM_START: u32 = 352;
 pub(crate) const N_STR_TRIM_END: u32 = 353;
 pub(crate) const N_STR_FROM_CODE_POINT: u32 = 354;
 pub(crate) const N_STR_FROM_CHAR_CODE: u32 = 355;
+pub(crate) const N_GEN_NEXT: u32 = 356;
+pub(crate) const N_GEN_RETURN: u32 = 357;
+pub(crate) const N_GEN_THROW: u32 = 358;
+pub(crate) const N_ITER_IDENTITY: u32 = 359;
 pub(crate) const N_DATE_CTOR: u32 = 287;
 pub(crate) const N_DATE_NOW: u32 = 288;
 pub(crate) const N_DATE_UTC: u32 = 289;
@@ -428,6 +432,7 @@ pub(crate) struct Boot {
     pub object_proto: Root<JsCell>,
     pub function_proto: Root<JsCell>,
     pub async_function_proto: Root<JsCell>,
+    pub generator_proto: Root<JsCell>,
     pub async_function_ctor: Root<JsCell>,
     pub array_proto: Root<JsCell>,
     pub string_proto: Root<JsCell>,
@@ -543,6 +548,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let (async_function_proto, async_function_ctor) =
         install_async_function_intrinsics(scope, function_proto, function_ctor, string_proto)?;
+    let generator_proto =
+        install_generator_intrinsics(scope, object_proto, function_proto, string_proto)?;
     let array_ctor = ctor(scope, "Array", 1, N_ARRAY, function_proto, array_proto)?;
     let string_ctor = ctor(scope, "String", 1, N_STRING, function_proto, string_proto)?;
     let number_ctor = ctor(scope, "Number", 1, N_NUMBER, function_proto, number_proto)?;
@@ -1873,6 +1880,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         object_proto: scope.root(object_proto)?,
         function_proto: scope.root(function_proto)?,
         async_function_proto: scope.root(async_function_proto)?,
+        generator_proto: scope.root(generator_proto)?,
         async_function_ctor: scope.root(async_function_ctor)?,
         array_proto: scope.root(array_proto)?,
         string_proto: scope.root(string_proto)?,
@@ -2249,6 +2257,10 @@ pub(crate) fn call<'gc>(
         }
         N_STR_FROM_CODE_POINT => str_from_code_point(vm, args),
         N_STR_FROM_CHAR_CODE => str_from_char_code(vm, args),
+        N_GEN_NEXT => vm.generator_resume(this, arg(0), 0),
+        N_GEN_RETURN => vm.generator_resume(this, arg(0), 2),
+        N_GEN_THROW => vm.generator_resume(this, arg(0), 1),
+        N_ITER_IDENTITY => Ok(this),
         N_STR_REPLACE => str_replace(vm, this, arg(0), arg(1)),
         N_STR_STARTS => str_edge(vm, this, arg(0), arg(1), true),
         N_STR_ENDS => str_edge(vm, this, arg(0), arg(1), false),
@@ -8099,6 +8111,53 @@ fn make_fn<'gc>(
 /// ECMA-262 §27.7. The constructor is intentionally not a global binding; it is
 /// reached through async function instances. Dynamic source compilation is a
 /// separate eval capability, so invocation remains an explicit capability error.
+/// %GeneratorPrototype% (ECMA-262 §27.3.1): the shared prototype of every
+/// generator object, carrying `next` / `return` / `throw` and the iterator
+/// identity. Its own prototype chain reaches `Object.prototype` through
+/// %IteratorPrototype% once that object exists; the ordinary-object fallback
+/// keeps the chain correct for the methods test262 exercises.
+fn install_generator_intrinsics<'gc>(
+    scope: &mut GcScope<'gc>,
+    object_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let proto = ordinary(scope)?;
+    set_proto(scope, proto, object_proto)?;
+    let next = make_fn(scope, "next", 1, N_GEN_NEXT, function_proto, false)?;
+    def_gc(scope, proto, "next", next, true, false, true)?;
+    let r#return = make_fn(scope, "return", 2, N_GEN_RETURN, function_proto, false)?;
+    def_gc(scope, proto, "return", r#return, true, false, true)?;
+    let throw = make_fn(scope, "throw", 1, N_GEN_THROW, function_proto, false)?;
+    def_gc(scope, proto, "throw", throw, true, false, true)?;
+    let iter = make_fn(
+        scope,
+        "[Symbol.iterator]",
+        0,
+        N_ITER_IDENTITY,
+        function_proto,
+        false,
+    )?;
+    def_sym(scope, proto, SYM_ITERATOR, iter)?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "Generator".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(proto)
+}
+
 fn install_async_function_intrinsics<'gc>(
     scope: &mut GcScope<'gc>,
     function_proto: Gc<'gc, JsCell>,

@@ -4032,7 +4032,7 @@ impl<'gc> Interp<'gc> {
         Ok(None)
     }
 
-    fn map_slot(
+    pub(crate) fn map_slot(
         &mut self,
         cell: Gc<'gc, JsCell>,
         index: usize,
@@ -5474,6 +5474,13 @@ impl<'gc> Interp<'gc> {
         } else {
             (self.coerce_this(this, snap.strict)?, Val::undef(), false)
         };
+        if self.meta(snap.func_id)?.is_generator {
+            // Spec: ECMA-262 §27.3.3.1 — calling a generator function captures
+            // the call into a generator object; the body does not start.
+            let generator = self.new_generator(callee, snap.func_id, receiver, &args, snap.env)?;
+            self.store_result(dst, generator)?;
+            return Ok(Invoke::Done(generator));
+        }
         self.push_frame(
             snap.func_id,
             receiver,
@@ -5615,7 +5622,7 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    fn push_frame(
+    pub(crate) fn push_frame(
         &mut self,
         func: u32,
         this: Val<'gc>,
@@ -5675,6 +5682,7 @@ impl<'gc> Interp<'gc> {
             super_property,
             super_call,
             async_promise,
+            generator: None,
             async_suspended: false,
             arg_base,
             mark_base,
@@ -5769,7 +5777,17 @@ impl<'gc> Interp<'gc> {
     }
 
     fn finish_return(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let (constructing, derived, this_uninit, this, entry, dst, async_promise, async_suspended) = {
+        let (
+            constructing,
+            derived,
+            this_uninit,
+            this,
+            entry,
+            dst,
+            async_promise,
+            async_suspended,
+            generator_owner,
+        ) = {
             let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
             (
                 frame.constructing,
@@ -5783,6 +5801,7 @@ impl<'gc> Interp<'gc> {
                 frame.return_dst,
                 frame.async_promise,
                 frame.async_suspended,
+                frame.generator,
             )
         };
         let result = if constructing {
@@ -5798,6 +5817,20 @@ impl<'gc> Interp<'gc> {
         } else {
             value
         };
+        if let Some(generator) = generator_owner {
+            // `GeneratorComplete`: a return crossing the generator boundary
+            // completes the machine and deposits the value for the resumer
+            // instead of writing a caller register (ECMA-262 §27.3.3.3).
+            self.scope
+                .mutate_cell(generator, |cell, token| {
+                    write_slot(token, &mut cell.promise_result, result);
+                    cell.iter_index = 2;
+                })
+                .map_err(fail_gc)?;
+            self.envs.truncate(entry);
+            self.frames.pop();
+            return Ok(());
+        }
         if let Some(promise) = async_promise {
             // `AsyncFunctionComplete` resolves the already-returned result
             // promise; resolution assimilates thenables through the ordinary
@@ -5913,7 +5946,11 @@ impl<'gc> Interp<'gc> {
         Ok(keys)
     }
 
-    fn iter_result(&mut self, value: Val<'gc>, done: bool) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn iter_result(
+        &mut self,
+        value: Val<'gc>,
+        done: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let obj = self.new_object()?;
         self.create_data_str(obj, "value", value)?;
         self.create_data_str(obj, "done", Val::bool(done))?;
@@ -6491,6 +6528,7 @@ fn ast_new_target_expr(expr: &ae_js_syntax::Expr) -> bool {
         | Expr::Regex { .. }
         | Expr::Function(_) => false,
         Expr::Array(items) => items.iter().flatten().any(ast_new_target_expr),
+        Expr::Yield { value, .. } => value.as_deref().is_some_and(ast_new_target_expr),
         Expr::Object(props) => props.iter().any(|prop| match prop {
             ObjProp::Value { key, value, .. } => {
                 matches!(key, PropKey::Computed(expr) if ast_new_target_expr(expr))

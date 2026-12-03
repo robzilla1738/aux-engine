@@ -1033,6 +1033,7 @@ impl<'gc> Interp<'gc> {
             construct: func.construct,
             script: func.script,
             is_async: func.is_async,
+            is_generator: func.is_generator,
             field_inits: func.field_inits.clone(),
         })
     }

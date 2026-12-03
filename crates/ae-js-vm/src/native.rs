@@ -5645,8 +5645,19 @@ fn array_concat<'gc>(
     let mut parts = vec![this];
     parts.extend_from_slice(args);
     for part in parts {
-        if vm.is_array(part)? {
-            let len = value::to_uint32(vm.length_of(part)?);
+        // ECMA-262 §22.1.3.1 IsConcatSpreadable: @@isConcatSpreadable when
+        // present overrides the default IsArray test — either direction.
+        let mut spreadable = vm.is_array(part)?;
+        if vm.is_object(part)? {
+            let mark = vm.get(part, crate::exec::PKey::Sym(SYM_IS_CONCAT_SPREADABLE), part)?;
+            if !vm.is_undefined(mark) {
+                spreadable = vm.to_boolean(mark)?;
+            }
+        }
+        if spreadable {
+            // ECMA-262 §7.1.15 ToLength: negative and NaN lengths clamp to
+            // zero — raw ToUint32 would wrap them into huge positives.
+            let len = value::to_uint32(vm.length_of(part)?.max(0.0));
             let mut index = 0u32;
             while index < len {
                 if let Some(jumped) = vm.sparse_jump(part, index, len)? {

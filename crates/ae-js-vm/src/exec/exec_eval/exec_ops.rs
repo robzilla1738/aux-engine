@@ -2975,7 +2975,7 @@ impl<'gc> Interp<'gc> {
     fn iter_helper_state(
         &mut self,
         cell: Gc<'gc, JsCell>,
-    ) -> Result<(Val<'gc>, Val<'gc>, Val<'gc>, f64, u32), Fail<'gc>> {
+    ) -> Result<(Val<'gc>, Val<'gc>, Val<'gc>, f64, u32, Val<'gc>), Fail<'gc>> {
         let state_cell = self
             .scope
             .read_field(cell, |c| &c.target)
@@ -2989,7 +2989,7 @@ impl<'gc> Interp<'gc> {
         let iterator = self.read_index(state_val, 0)?;
         let next = self.read_index(state_val, 1)?;
         let callback = self.read_index(state_val, 2)?;
-        Ok((iterator, next, callback, length, kind))
+        Ok((iterator, next, callback, length, kind, state_val))
     }
 
     fn iter_helper_write_len(
@@ -3004,11 +3004,46 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `%IteratorHelperPrototype%.next` — unified stepping per helper kind.
+    /// Numeric-index write used by helper state arrays.
+    pub(crate) fn write_index(
+        &mut self,
+        arr: Val<'gc>,
+        index: u32,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.create_data_property_or_throw(arr, &PKey::Index(index), value)
+    }
+
+    /// GetIteratorFlattenable (§27.1.1.2): objects with a callable `next`
+    /// pass through directly; everything else goes through @@iterator.
+    pub(crate) fn acquire_flattenable(
+        &mut self,
+        val: Val<'gc>,
+    ) -> Result<(Val<'gc>, Val<'gc>), Fail<'gc>> {
+        if !self.is_object(val)? {
+            return Err(self.type_error("flatMap result is not iterable"));
+        }
+        let next = self.get_str(val, "next")?;
+        if self.is_callable(next)? {
+            return Ok((val, next));
+        }
+        let method = self.get(val, PKey::Sym(SYM_ITERATOR), val)?;
+        if !self.is_callable(method)? {
+            return Err(self.type_error("flatMap result is not iterable"));
+        }
+        let iter = self.call_value(method, val, &[], CallMode::Call)?;
+        if !self.is_object(iter)? {
+            return Err(self.type_error("flatMap inner iterator is not an object"));
+        }
+        let inner_next = self.get_str(iter, "next")?;
+        Ok((iter, inner_next))
+    }
+
     pub(crate) fn iter_helper_next(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Iterator helper next on incompatible receiver"));
         };
-        let (iterator, next, callback, state_len, kind) = self.iter_helper_state(cell)?;
+        let (iterator, next, callback, state_len, kind, state) = self.iter_helper_state(cell)?;
         match kind {
             1 => {
                 // map (§27.1.4.1): pull, apply the mapper, count.
@@ -3076,6 +3111,63 @@ impl<'gc> Interp<'gc> {
                 }
                 self.iter_result(value, false)
             }
+            5 => {
+                // flatMap (§27.1.4.3): the mapper result is itself flattened
+                // one level — inner iterators persist across next calls in
+                // state slots 3 (iterator) and 4 (next method).
+                let mut counter = state_len;
+                loop {
+                    let inner = self.read_index(state, 3)?;
+                    if !self.is_undefined(inner) {
+                        let inner_next = self.read_index(state, 4)?;
+                        let result = match self.call_value(inner_next, inner, &[], CallMode::Call) {
+                            Ok(r) => r,
+                            Err(fail) => {
+                                let _ = self.iter_close(iterator);
+                                return Err(fail);
+                            }
+                        };
+                        let (done, value) = self.iterator_result_pair(result)?;
+                        if !done {
+                            return self.iter_result(value, false);
+                        }
+                        self.write_index(state, 3, Val::undef())?;
+                    }
+                    let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+                    let (done, value) = self.iterator_result_pair(result)?;
+                    if done {
+                        return self.iter_result(Val::undef(), true);
+                    }
+                    let cval = self.num_val(counter);
+                    let mapped = match self.call_value(
+                        callback,
+                        Val::undef(),
+                        &[value, cval],
+                        CallMode::Call,
+                    ) {
+                        Ok(m) => m,
+                        Err(fail) => {
+                            let _ = self.iter_close(iterator);
+                            return Err(fail);
+                        }
+                    };
+                    counter += 1.0;
+                    self.iter_helper_write_len(cell, counter)?;
+                    // GetIteratorFlattenable: iterators pass through; other
+                    // objects are acquired through @@iterator; anything else
+                    // is a TypeError that closes the outer iterator.
+                    let flattened = self.acquire_flattenable(mapped);
+                    let (inner_iter, inner_next) = match flattened {
+                        Ok(pair) => pair,
+                        Err(fail) => {
+                            let _ = self.iter_close(iterator);
+                            return Err(fail);
+                        }
+                    };
+                    self.write_index(state, 3, inner_iter)?;
+                    self.write_index(state, 4, inner_next)?;
+                }
+            }
             4 => {
                 // drop (§27.1.4.5): discard remaining, then forward.
                 let mut remaining = state_len;
@@ -3106,7 +3198,7 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Iterator helper return on incompatible receiver"));
         };
-        let (iterator, _, _, _, _) = self.iter_helper_state(cell)?;
+        let (iterator, _, _, _, _, _) = self.iter_helper_state(cell)?;
         self.iter_close(iterator)?;
         self.iter_result(Val::undef(), true)
     }

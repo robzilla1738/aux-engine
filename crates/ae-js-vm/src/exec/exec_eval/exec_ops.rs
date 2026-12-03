@@ -499,6 +499,77 @@ impl<'gc> Interp<'gc> {
         Ok(true)
     }
 
+    /// Sparse-scan fast path for array iteration methods (ECMA-262 §23.1.3).
+    ///
+    /// Holes in ordinary indexed storage are observable only through the prototype
+    /// chain. When `this` uses ordinary `BTreeMap` element storage and every
+    /// prototype-chain object is ordinary with no indexed properties — empty element
+    /// storage and no all-digit string keys, conservatively treating digit-leading
+    /// keys as potential canonical indices — per-index hole checks cannot be
+    /// observed, so iteration may jump directly to the next present own element.
+    /// Returns `Some(next)` with the next present own-element index at or after
+    /// `index` (`len` when none remain), or `None` when the fast path does not
+    /// apply and the caller must use spec-exact per-index stepping.
+    pub(crate) fn sparse_jump(
+        &mut self,
+        this: Val<'gc>,
+        index: u32,
+        len: u32,
+    ) -> Result<Option<u32>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Ok(None);
+        };
+        let kind = self.kind(cell)?;
+        if !matches!(kind, KIND_ARRAY | KIND_ORDINARY | KIND_ARGUMENTS) {
+            return Ok(None);
+        }
+        // Own numeric properties may live in `props` (object-literal numeric keys
+        // are stored as strings) rather than `elements`; their presence makes the
+        // elements-only scan incomplete, so the fast path must not apply.
+        let own_has_numeric_props = {
+            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            guard.props.iter().any(|prop| {
+                matches!(&prop.key, Key::Str(text) if text.as_bytes().first().is_some_and(u8::is_ascii_digit))
+            })
+        };
+        if own_has_numeric_props {
+            return Ok(None);
+        }
+        let mut current = self.proto_of(cell)?;
+        let mut depth = 0u32;
+        while let Some(proto) = current {
+            depth = depth.saturating_add(1);
+            if depth > 64 {
+                return Ok(None);
+            }
+            let pkind = self.kind(proto)?;
+            if !matches!(pkind, KIND_ARRAY | KIND_ORDINARY) {
+                return Ok(None);
+            }
+            let chain_has_indexed = {
+                let guard = self.scope.get(proto).map_err(fail_gc)?;
+                !guard.elements.is_empty()
+                    || guard.props.iter().any(|prop| {
+                        matches!(&prop.key, Key::Str(text) if text.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                    })
+            };
+            if chain_has_indexed {
+                return Ok(None);
+            }
+            current = self.proto_of(proto)?;
+        }
+        let next = {
+            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            guard
+                .elements
+                .range(index..len)
+                .next()
+                .map(|(key, _)| *key)
+                .unwrap_or(len)
+        };
+        Ok(Some(next))
+    }
+
     pub(crate) fn has_index(&mut self, obj: Val<'gc>, index: u32) -> Result<bool, Fail<'gc>> {
         self.has(obj, &PKey::Index(index))
     }

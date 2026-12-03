@@ -3076,7 +3076,14 @@ fn array_map<'gc>(
     let this = vm.to_object(this)?;
     let len = value::to_uint32(vm.length_of(this)?);
     let out = vm.new_array()?;
-    for index in 0..len {
+    let mut index = 0u32;
+    while index < len {
+        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped >= len {
+                break;
+            }
+            index = jumped;
+        }
         if vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
             let mapped = vm.call_value(
@@ -3087,6 +3094,7 @@ fn array_map<'gc>(
             )?;
             vm.create_data_index(out, index, mapped)?;
         }
+        index = index.saturating_add(1);
     }
     vm.set_length(out, f64::from(len))?;
     Ok(out)
@@ -3105,7 +3113,14 @@ fn array_filter<'gc>(
     let len = value::to_uint32(vm.length_of(this)?);
     let out = vm.new_array()?;
     let mut next = 0u32;
-    for index in 0..len {
+    let mut index = 0u32;
+    while index < len {
+        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped >= len {
+                break;
+            }
+            index = jumped;
+        }
         if vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
             let keep = vm.call_value(
@@ -3119,6 +3134,7 @@ fn array_filter<'gc>(
                 next = next.saturating_add(1);
             }
         }
+        index = index.saturating_add(1);
     }
     Ok(out)
 }
@@ -3135,7 +3151,14 @@ fn array_reduce<'gc>(
     let this = vm.to_object(this)?;
     let len = value::to_uint32(vm.length_of(this)?);
     let mut acc = initial;
-    for index in 0..len {
+    let mut index = 0u32;
+    while index < len {
+        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped >= len {
+                break;
+            }
+            index = jumped;
+        }
         if vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
             acc = Some(match acc {
@@ -3148,6 +3171,7 @@ fn array_reduce<'gc>(
                 )?,
             });
         }
+        index = index.saturating_add(1);
     }
     acc.ok_or_else(|| vm.type_error("Reduce of empty array with no initial value"))
 }
@@ -3163,7 +3187,14 @@ fn array_each<'gc>(
     }
     let this = vm.to_object(this)?;
     let len = value::to_uint32(vm.length_of(this)?);
-    for index in 0..len {
+    let mut index = 0u32;
+    while index < len {
+        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped >= len {
+                break;
+            }
+            index = jumped;
+        }
         if vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
             let _ = vm.call_value(
@@ -3173,6 +3204,7 @@ fn array_each<'gc>(
                 CallMode::Call,
             )?;
         }
+        index = index.saturating_add(1);
     }
     Ok(Val::undef())
 }
@@ -3186,21 +3218,30 @@ fn array_slice<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
     let len = value::to_uint32(vm.length_of(this)?);
-    let from = clamp_index(len, vm.to_integer(start)?, true);
+    let from = clamp_index(len, vm.to_integer(start)?);
     let to = if has_end {
-        clamp_index(len, vm.to_integer(end)?, true)
+        clamp_index(len, vm.to_integer(end)?)
     } else {
         len
     };
     let to = to.max(from);
     let out = vm.new_array()?;
     let mut next = 0u32;
-    for index in from..to {
+    let mut index = from;
+    while index < to {
+        if let Some(jumped) = vm.sparse_jump(this, index, to)? {
+            if jumped >= to {
+                break;
+            }
+            next = next.saturating_add(jumped.saturating_sub(index));
+            index = jumped;
+        }
         if vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
             vm.create_data_index(out, next, value)?;
         }
         next = next.saturating_add(1);
+        index = index.saturating_add(1);
     }
     vm.set_length(out, f64::from(to - from))?;
     Ok(out)
@@ -3236,25 +3277,32 @@ fn array_scan<'gc>(
             "Array.prototype.{name} callback is not a function"
         )));
     }
-    for index in 0..len {
-        if !vm.has_index(this, index)? {
-            continue;
+    let mut index = 0u32;
+    while index < len {
+        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped >= len {
+                break;
+            }
+            index = jumped;
         }
-        let value = vm.get_index(this, index)?;
-        let hit = vm.call_value(
-            callback,
-            this_arg,
-            &[value, Val::number(f64::from(index)), this],
-            CallMode::Call,
-        )?;
-        let yes = vm.to_boolean(hit)?;
-        match scan {
-            ArrayScan::Find if yes => return Ok(value),
-            ArrayScan::FindIndex if yes => return Ok(Val::number(f64::from(index))),
-            ArrayScan::Some if yes => return Ok(Val::bool(true)),
-            ArrayScan::Every if !yes => return Ok(Val::bool(false)),
-            _ => {}
+        if vm.has_index(this, index)? {
+            let value = vm.get_index(this, index)?;
+            let hit = vm.call_value(
+                callback,
+                this_arg,
+                &[value, Val::number(f64::from(index)), this],
+                CallMode::Call,
+            )?;
+            let yes = vm.to_boolean(hit)?;
+            match scan {
+                ArrayScan::Find if yes => return Ok(value),
+                ArrayScan::FindIndex if yes => return Ok(Val::number(f64::from(index))),
+                ArrayScan::Some if yes => return Ok(Val::bool(true)),
+                ArrayScan::Every if !yes => return Ok(Val::bool(false)),
+                _ => {}
+            }
         }
+        index = index.saturating_add(1);
     }
     Ok(match scan {
         ArrayScan::Find => Val::undef(),
@@ -3434,9 +3482,14 @@ fn array_index_of<'gc>(
         } else {
             vm.to_integer(from)?
         },
-        false,
     );
     while index < len {
+        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped >= len {
+                break;
+            }
+            index = jumped;
+        }
         if vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
             if vm.strict_eq(value, search)? {
@@ -3466,9 +3519,14 @@ fn array_includes<'gc>(
         } else {
             vm.to_integer(from)?
         },
-        false,
     );
     while index < len {
+        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped >= len {
+                break;
+            }
+            index = jumped;
+        }
         if vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
             if vm.same_value_zero(value, search)? {
@@ -3492,12 +3550,21 @@ fn array_concat<'gc>(
     for part in parts {
         if vm.is_array(part)? {
             let len = value::to_uint32(vm.length_of(part)?);
-            for index in 0..len {
+            let mut index = 0u32;
+            while index < len {
+                if let Some(jumped) = vm.sparse_jump(part, index, len)? {
+                    if jumped >= len {
+                        break;
+                    }
+                    next = next.saturating_add(jumped.saturating_sub(index));
+                    index = jumped;
+                }
                 if vm.has_index(part, index)? {
                     let value = vm.get_index(part, index)?;
                     vm.create_data_index(out, next, value)?;
                 }
                 next = next.saturating_add(1);
+                index = index.saturating_add(1);
             }
         } else {
             vm.create_data_index(out, next, part)?;
@@ -3555,11 +3622,11 @@ fn str_slice<'gc>(
 ) -> Result<String, Fail<'gc>> {
     let units = utf16(text);
     let len = u32::try_from(units.len()).unwrap_or(u32::MAX);
-    let from = clamp_index(len, vm.to_integer(start)?, true);
+    let from = clamp_index(len, vm.to_integer(start)?);
     let to = if vm.is_undefined(end) || !has_end {
         len
     } else {
-        clamp_index(len, vm.to_integer(end)?, true)
+        clamp_index(len, vm.to_integer(end)?)
     };
     Ok(slice_units(&units, from, to.max(from)))
 }
@@ -3908,14 +3975,31 @@ fn round_half_up(n: f64) -> f64 {
     (n + 0.5).floor()
 }
 
-fn clamp_index(len: u32, n: f64, relative_end: bool) -> u32 {
+/// Clamps a `ToIntegerOrInfinity` index argument into `0..=len` (ECMA-262 §23.1.3
+/// method index semantics). `+Infinity` clamps to `len` so iteration never starts
+/// and searches report not-found; `-Infinity` and `NaN` collapse to `0`. Finite
+/// negative values count back from the end. Using `ToUint32` here would be a spec
+/// bug: its modulo arithmetic maps `Infinity` to 0 and restarts scans from the
+/// first element.
+fn clamp_index(len: u32, n: f64) -> u32 {
     let len_f = f64::from(len);
+    if n.is_nan() {
+        return 0;
+    }
+    if n == f64::INFINITY {
+        return len;
+    }
+    if n == f64::NEG_INFINITY {
+        return 0;
+    }
     let n = if n < 0.0 { (len_f + n).max(0.0) } else { n };
-    let n = if relative_end { n.min(len_f) } else { n };
-    if n <= 0.0 {
+    let clamped = n.min(len_f);
+    if clamped <= 0.0 {
         0
     } else {
-        value::to_uint32(n).min(len)
+        // `clamped` is finite, non-negative, and at most `len`, so the modulo
+        // arithmetic inside `to_uint32` is exact here.
+        value::to_uint32(clamped).min(len)
     }
 }
 

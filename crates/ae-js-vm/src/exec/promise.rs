@@ -2187,19 +2187,21 @@ impl<'gc> Interp<'gc> {
     // `captured_this`, the callee closure behind `parent`, and the argument
     // list in `entries` — the frame only materializes on first resumption.
 
-    /// Create a generator object for a generator-function invocation. The body
-    /// does not run: calling a generator function only captures the call.
-    pub(crate) fn new_generator(
-        &mut self,
-        callee: Val<'gc>,
-        func: u32,
-        receiver: Val<'gc>,
-        args: &[Val<'gc>],
-        env: Option<Gc<'gc, JsCell>>,
-    ) -> Result<Val<'gc>, Fail<'gc>> {
-        // Spec: ECMA-262 §27.3.3.1 — the generator's prototype is the value of
-        // the function's `prototype` property at call time, falling back to
-        // %GeneratorPrototype% when that value is not an object.
+    /// `GeneratorStart` boundary (ECMA-262 §27.3.1.1): declaration
+    /// instantiation has completed eagerly in the running frame; capture it
+    /// into a fresh generator object and deliver the object as the call
+    /// result. The body only executes when the consumer first resumes.
+    pub(crate) fn op_generator_start(&mut self) -> Result<(), Fail<'gc>> {
+        let callee = {
+            let frame = self
+                .frames
+                .last()
+                .ok_or_else(|| host("generator start without a frame"))?;
+            frame.callee
+        };
+        // Spec: the generator's prototype is the value of the function's
+        // `prototype` property, falling back to %GeneratorPrototype% when
+        // that value is not an object (ECMA-262 §27.3.1.1 step 2).
         let proto_prop = self.get_str(callee, "prototype")?;
         let proto_cell = if self.is_object(proto_prop)? {
             proto_prop.cell
@@ -2207,7 +2209,7 @@ impl<'gc> Interp<'gc> {
             None
         };
         let fallback = self.generator_proto;
-        let cell = self.alloc_with(|token| {
+        let generator = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_GENERATOR);
             cell.proto = match proto_cell {
                 Some(proto) => token.field(proto),
@@ -2215,24 +2217,34 @@ impl<'gc> Interp<'gc> {
             };
             cell.iter_index = 0;
             cell.iter_done = false;
-            cell.func_id = func;
-            cell.env = token.field_option(env);
-            cell.captured_this_imm = receiver.bits;
-            cell.captured_this = token.field_option(receiver.cell);
-            cell.parent = token.field_option(callee.cell);
-            for value in args.iter().copied() {
-                let mut entry = crate::cell::MapEntry {
-                    key: crate::cell::Slot::undef(),
-                    value: crate::cell::Slot::undef(),
-                    empty: false,
-                };
-                write_slot(token, &mut entry.key, value);
-                write_slot(token, &mut entry.value, value);
-                cell.entries.push(entry);
-            }
             cell
         })?;
-        Ok(Val::from_cell(cell))
+        // The capture serializes the generator object as its back-reference,
+        // so the object must be attached to the frame before capture.
+        if let Some(frame) = self.frames.last_mut() {
+            frame.generator = Some(generator);
+        }
+        // NO_DST as the resume register discards the first `next` argument:
+        // no yield is waiting when the body starts (ECMA-262 §27.3.3.2).
+        let continuation = self.capture_async_frame(NO_DST)?;
+        let frame = self
+            .frames
+            .last()
+            .ok_or_else(|| host("generator start without a frame"))?;
+        let entry_envs = frame.entry_envs;
+        let arg_base = frame.arg_base;
+        let mark_base = frame.mark_base;
+        let return_dst = frame.return_dst;
+        self.scope
+            .mutate_cell(generator, |cell, token| {
+                cell.target = token.field(continuation);
+            })
+            .map_err(fail_gc)?;
+        self.envs.truncate(entry_envs);
+        self.arg_stack.truncate(arg_base);
+        self.marks.truncate(mark_base);
+        self.frames.pop();
+        self.store_result(return_dst, Val::from_cell(generator))
     }
 
     /// `yield` (ECMA-262 §27.3.3.3): capture the frame into the generator
@@ -2528,7 +2540,9 @@ impl<'gc> Interp<'gc> {
                 .ok_or_else(|| host("suspended generator missing its continuation"))?;
             let values = self.continuation_values(continuation)?;
             let (_depth, resume_dst) = self.restore_async_frame(&values)?;
-            self.write_reg(resume_dst, value)?;
+            if resume_dst != NO_DST {
+                self.write_reg(resume_dst, value)?;
+            }
             self.run_until(depth)
         } else {
             self.scope
@@ -2601,80 +2615,7 @@ impl<'gc> Interp<'gc> {
         mode: u8,
         depth: usize,
     ) -> Result<(), Fail<'gc>> {
-        let state = self.scope.get(gen_obj).map_err(fail_gc)?.iter_index;
-        if state == 0 {
-            // First resumption: materialize the frame from the lazy call inputs.
-            let (func, env, this_imm, this_raw, callee_raw) = {
-                let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
-                (
-                    cell.func_id,
-                    cell.env.raw().raw(),
-                    cell.captured_this_imm,
-                    cell.captured_this.raw().raw(),
-                    cell.parent.raw().raw(),
-                )
-            };
-            let env_cell = if env == 0 {
-                None
-            } else {
-                Some(
-                    self.scope
-                        .handle_from_live::<JsCell>(CompressedPtr::from_raw(env))
-                        .map_err(fail_gc)?,
-                )
-            };
-            let this = self.value_from_parts(this_imm, this_raw)?;
-            let callee = if callee_raw == 0 {
-                Val::undef()
-            } else {
-                self.value_from_parts(0, callee_raw)?
-            };
-            let arg_len = self.scope.get(gen_obj).map_err(fail_gc)?.entries.len();
-            let mut args = Vec::with_capacity(arg_len);
-            for index in 0..arg_len {
-                args.push(self.map_slot(gen_obj, index, true)?);
-            }
-            self.push_frame(
-                func,
-                this,
-                false,
-                Val::undef(),
-                args,
-                env_cell,
-                false,
-                NO_DST,
-                callee,
-            )?;
-            if let Some(frame) = self.frames.last_mut() {
-                frame.generator = Some(gen_obj);
-            }
-            // A first `next` argument is dropped; `throw`/`return` before the
-            // body starts act at the first suspension point — here the frame
-            // start — so inject them immediately.
-            if mode == 1 {
-                self.exception = Some(argument);
-                self.raise()?;
-            } else if mode == 2 {
-                let entry = self
-                    .frames
-                    .last()
-                    .map(|frame| frame.entry_envs)
-                    .unwrap_or(0);
-                let arg_base = self.frames.last().map(|frame| frame.arg_base).unwrap_or(0);
-                let mark_base = self.frames.last().map(|frame| frame.mark_base).unwrap_or(0);
-                self.frames.pop();
-                self.envs.truncate(entry);
-                self.arg_stack.truncate(arg_base);
-                self.marks.truncate(mark_base);
-                self.scope
-                    .mutate_cell(gen_obj, |cell, token| {
-                        write_slot(token, &mut cell.promise_result, argument);
-                        cell.iter_index = 2;
-                    })
-                    .map_err(fail_gc)?;
-                return Ok(());
-            }
-        } else {
+        {
             let delegating = self.scope.get(gen_obj).map_err(fail_gc)?.strict;
             if delegating {
                 return self.generator_drive_delegated(gen_obj, argument, mode, depth);
@@ -2704,7 +2645,12 @@ impl<'gc> Interp<'gc> {
                     return self.run_until(depth);
                 }
                 _ => {
-                    self.write_reg(resume_dst, argument)?;
+                    // NO_DST means the capture happened at the body-start
+                    // boundary: the first `next` argument is discarded because
+                    // no yield is waiting (ECMA-262 §27.3.3.2).
+                    if resume_dst != NO_DST {
+                        self.write_reg(resume_dst, argument)?;
+                    }
                 }
             }
         }

@@ -315,7 +315,7 @@ impl<'a> Parser<'a> {
                     self.parse_function(depth + 1, false, false, false, false, is_generator)?;
                 Ok(Stmt::Function {
                     func,
-                    annex_b: annex_ok && !is_generator,
+                    annex_b: annex_ok,
                 })
             }
             Tok::Kw(Kw::Class) => {

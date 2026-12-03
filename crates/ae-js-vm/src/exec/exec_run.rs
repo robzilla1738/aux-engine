@@ -805,6 +805,7 @@ impl<'gc> Interp<'gc> {
             }
             Op::Await { dst, src } => self.op_await(dst, src),
             Op::Yield { dst, src, delegate } => self.op_yield(dst, src, delegate != 0),
+            Op::GeneratorStart => self.op_generator_start(),
         }
     }
 }

@@ -1005,7 +1005,6 @@ struct Meta {
     construct: bool,
     script: bool,
     is_async: bool,
-    is_generator: bool,
     field_inits: Vec<u32>,
 }
 

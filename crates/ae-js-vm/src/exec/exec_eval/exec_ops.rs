@@ -5474,13 +5474,6 @@ impl<'gc> Interp<'gc> {
         } else {
             (self.coerce_this(this, snap.strict)?, Val::undef(), false)
         };
-        if self.meta(snap.func_id)?.is_generator {
-            // Spec: ECMA-262 §27.3.3.1 — calling a generator function captures
-            // the call into a generator object; the body does not start.
-            let generator = self.new_generator(callee, snap.func_id, receiver, &args, snap.env)?;
-            self.store_result(dst, generator)?;
-            return Ok(Invoke::Done(generator));
-        }
         self.push_frame(
             snap.func_id,
             receiver,

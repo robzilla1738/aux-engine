@@ -587,6 +587,13 @@ pub enum Op {
         /// `true` for `yield*` delegation.
         delegate: u32,
     },
+    /// Generator-body boundary (ECMA-262 §27.3.1.1 `EvaluateGeneratorBody`).
+    /// FunctionDeclarationInstantiation — parameter binding initialization,
+    /// the arguments object, and declaration instantiation — executes eagerly
+    /// at call time; this op fires when they complete, capturing the frame
+    /// into the generator object in the suspended-start state. The body's
+    /// first instruction only executes on the first `next`.
+    GeneratorStart,
 }
 
 impl Program {
@@ -946,6 +953,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::Debugger => words.push(60),
         Op::Await { dst, src } => push3(words, 61, dst, src),
         Op::Yield { dst, src, delegate } => words.extend([62, dst, src, delegate]),
+        Op::GeneratorStart => words.push(63),
     }
 }
 
@@ -1218,6 +1226,7 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             src: take(words, i)?,
             delegate: take(words, i)?,
         },
+        63 => Op::GeneratorStart,
         _ => {
             return Err(DecodeError {
                 message: "unknown opcode".to_owned(),

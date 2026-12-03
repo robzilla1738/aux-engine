@@ -347,13 +347,18 @@ impl Compiler {
         for name in &names {
             self.declare(name, DECL_LET)?;
         }
-        if strict {
-            for stmt in stmts {
-                if let Stmt::Function {
-                    func,
-                    annex_b: true,
-                } = stmt
-                {
+        // BlockDeclarationInstantiation initializes block-level functions when
+        // the block is entered (ECMA-262 §14.2.3): every function in strict
+        // mode, plus generators and async functions in every mode — Annex B
+        // var-hoisting never applies to them, so they are lexicals even in
+        // sloppy code and would otherwise sit in the dead zone.
+        for stmt in stmts {
+            if let Stmt::Function {
+                func,
+                annex_b: true,
+            } = stmt
+            {
+                if strict || func.is_generator || func.is_async {
                     if let Some(name) = &func.name {
                         let value = self.compile_func(func, Role::Function)?;
                         self.init_name(name, value)?;
@@ -1459,6 +1464,13 @@ impl Compiler {
                 self.declare("arguments", DECL_VAR)?;
                 self.init_name("arguments", args)?;
             }
+        }
+        if func.is_generator {
+            // Spec: ECMA-262 §27.3.1.1 — parameter binding initialization and
+            // declaration instantiation complete eagerly at call time; the
+            // boundary op captures the frame into the suspended-start
+            // generator object before any body instruction executes.
+            self.emit(Op::GeneratorStart);
         }
         self.compile_scope(&func.body, ScopeKind::Function)?;
         if let Some(expr) = &func.expression {
@@ -2668,7 +2680,7 @@ fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<String>) {
         Stmt::Function {
             func,
             annex_b: true,
-        } if strict => {
+        } if strict || func.is_generator || func.is_async => {
             if let Some(name) = &func.name {
                 out.push(name.clone());
             }
@@ -2691,10 +2703,12 @@ fn push_fn_var(
     out: &mut Vec<String>,
 ) {
     // Direct source-element functions are vars in both modes (ECMA-262 §14.1.1).
-    // Annex B.3.3 hoists sloppy block functions and statement-position functions as vars.
+    // Annex B.3.3 hoists sloppy block functions and statement-position functions as vars —
+    // but only plain functions: generators and async functions are block-scoped lexicals
+    // in every mode (ECMA-262 §B.3.3 restricts the legacy hoist to non-generator functions).
     // Strict block functions are lexicals, handled by `lexical_names`, not here.
     let hoist = if annex_b || in_statement {
-        !strict
+        !strict && !func.is_generator && !func.is_async
     } else {
         true
     };

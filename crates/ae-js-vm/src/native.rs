@@ -370,6 +370,32 @@ pub(crate) const N_MATH_MAX: u32 = 88;
 pub(crate) const N_MATH_POW: u32 = 89;
 pub(crate) const N_MATH_SQRT: u32 = 90;
 pub(crate) const N_MATH_RANDOM: u32 = 91;
+pub(crate) const N_MATH_SIN: u32 = 408;
+pub(crate) const N_MATH_COS: u32 = 409;
+pub(crate) const N_MATH_TAN: u32 = 410;
+pub(crate) const N_MATH_ASIN: u32 = 411;
+pub(crate) const N_MATH_ACOS: u32 = 412;
+pub(crate) const N_MATH_ATAN: u32 = 413;
+pub(crate) const N_MATH_ATAN2: u32 = 414;
+pub(crate) const N_MATH_EXP: u32 = 415;
+pub(crate) const N_MATH_LOG: u32 = 416;
+pub(crate) const N_MATH_LOG2: u32 = 417;
+pub(crate) const N_MATH_LOG10: u32 = 418;
+pub(crate) const N_MATH_LOG1P: u32 = 419;
+pub(crate) const N_MATH_EXPM1: u32 = 420;
+pub(crate) const N_MATH_CBRT: u32 = 421;
+pub(crate) const N_MATH_HYPOT: u32 = 422;
+pub(crate) const N_MATH_SIGN: u32 = 423;
+pub(crate) const N_MATH_TRUNC: u32 = 424;
+pub(crate) const N_MATH_CLZ32: u32 = 425;
+pub(crate) const N_MATH_IMUL: u32 = 426;
+pub(crate) const N_MATH_FROUND: u32 = 427;
+pub(crate) const N_MATH_SINH: u32 = 428;
+pub(crate) const N_MATH_COSH: u32 = 429;
+pub(crate) const N_MATH_TANH: u32 = 430;
+pub(crate) const N_MATH_ASINH: u32 = 431;
+pub(crate) const N_MATH_ACOSH: u32 = 432;
+pub(crate) const N_MATH_ATANH: u32 = 433;
 pub(crate) const N_JSON_PARSE: u32 = 92;
 pub(crate) const N_ITERATOR_CONCAT: u32 = 403;
 pub(crate) const N_ITERATOR_ZIP: u32 = 404;
@@ -1739,6 +1765,136 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 id: N_MATH_RANDOM,
                 length: 0,
             },
+            Method {
+                name: "sin",
+                id: N_MATH_SIN,
+                length: 1,
+            },
+            Method {
+                name: "cos",
+                id: N_MATH_COS,
+                length: 1,
+            },
+            Method {
+                name: "tan",
+                id: N_MATH_TAN,
+                length: 1,
+            },
+            Method {
+                name: "asin",
+                id: N_MATH_ASIN,
+                length: 1,
+            },
+            Method {
+                name: "acos",
+                id: N_MATH_ACOS,
+                length: 1,
+            },
+            Method {
+                name: "atan",
+                id: N_MATH_ATAN,
+                length: 1,
+            },
+            Method {
+                name: "atan2",
+                id: N_MATH_ATAN2,
+                length: 2,
+            },
+            Method {
+                name: "exp",
+                id: N_MATH_EXP,
+                length: 1,
+            },
+            Method {
+                name: "log",
+                id: N_MATH_LOG,
+                length: 1,
+            },
+            Method {
+                name: "log2",
+                id: N_MATH_LOG2,
+                length: 1,
+            },
+            Method {
+                name: "log10",
+                id: N_MATH_LOG10,
+                length: 1,
+            },
+            Method {
+                name: "log1p",
+                id: N_MATH_LOG1P,
+                length: 1,
+            },
+            Method {
+                name: "expm1",
+                id: N_MATH_EXPM1,
+                length: 1,
+            },
+            Method {
+                name: "cbrt",
+                id: N_MATH_CBRT,
+                length: 1,
+            },
+            Method {
+                name: "hypot",
+                id: N_MATH_HYPOT,
+                length: 2,
+            },
+            Method {
+                name: "sign",
+                id: N_MATH_SIGN,
+                length: 1,
+            },
+            Method {
+                name: "trunc",
+                id: N_MATH_TRUNC,
+                length: 1,
+            },
+            Method {
+                name: "clz32",
+                id: N_MATH_CLZ32,
+                length: 1,
+            },
+            Method {
+                name: "imul",
+                id: N_MATH_IMUL,
+                length: 2,
+            },
+            Method {
+                name: "fround",
+                id: N_MATH_FROUND,
+                length: 1,
+            },
+            Method {
+                name: "sinh",
+                id: N_MATH_SINH,
+                length: 1,
+            },
+            Method {
+                name: "cosh",
+                id: N_MATH_COSH,
+                length: 1,
+            },
+            Method {
+                name: "tanh",
+                id: N_MATH_TANH,
+                length: 1,
+            },
+            Method {
+                name: "asinh",
+                id: N_MATH_ASINH,
+                length: 1,
+            },
+            Method {
+                name: "acosh",
+                id: N_MATH_ACOSH,
+                length: 1,
+            },
+            Method {
+                name: "atanh",
+                id: N_MATH_ATANH,
+                length: 1,
+            },
         ],
     )?;
     def_num(
@@ -1759,6 +1915,24 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         false,
     )?;
+    for (name, constant) in [
+        ("LN2", std::f64::consts::LN_2),
+        ("LN10", std::f64::consts::LN_10),
+        ("LOG2E", std::f64::consts::LOG2_E),
+        ("LOG10E", std::f64::consts::LOG10_E),
+        ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
+        ("SQRT2", std::f64::consts::SQRT_2),
+    ] {
+        def_num(
+            scope,
+            math,
+            name,
+            value::float_bits(constant),
+            false,
+            false,
+            false,
+        )?;
+    }
     let reflect = ordinary(scope)?;
     set_proto(scope, reflect, object_proto)?;
     install(
@@ -2485,6 +2659,38 @@ pub(crate) fn call<'gc>(
         )),
         N_MATH_SQRT => Ok(Val::number(vm.to_number(arg(0))?.sqrt())),
         N_MATH_RANDOM => Ok(Val::number(vm.random())),
+        N_MATH_SIN => Ok(Val::number(vm.to_number(arg(0))?.sin())),
+        N_MATH_COS => Ok(Val::number(vm.to_number(arg(0))?.cos())),
+        N_MATH_TAN => Ok(Val::number(vm.to_number(arg(0))?.tan())),
+        N_MATH_ASIN => Ok(Val::number(vm.to_number(arg(0))?.asin())),
+        N_MATH_ACOS => Ok(Val::number(vm.to_number(arg(0))?.acos())),
+        N_MATH_ATAN => Ok(Val::number(vm.to_number(arg(0))?.atan())),
+        N_MATH_ATAN2 => Ok(Val::number(
+            vm.to_number(arg(0))?.atan2(vm.to_number(arg(1))?),
+        )),
+        N_MATH_EXP => Ok(Val::number(vm.to_number(arg(0))?.exp())),
+        N_MATH_LOG => Ok(Val::number(vm.to_number(arg(0))?.ln())),
+        N_MATH_LOG2 => Ok(Val::number(vm.to_number(arg(0))?.log2())),
+        N_MATH_LOG10 => Ok(Val::number(vm.to_number(arg(0))?.log10())),
+        N_MATH_LOG1P => Ok(Val::number(vm.to_number(arg(0))?.ln_1p())),
+        N_MATH_EXPM1 => Ok(Val::number(vm.to_number(arg(0))?.exp_m1())),
+        N_MATH_CBRT => Ok(Val::number(vm.to_number(arg(0))?.cbrt())),
+        N_MATH_SIGN => Ok(Val::number(math_sign(vm.to_number(arg(0))?))),
+        N_MATH_TRUNC => Ok(Val::number(vm.to_number(arg(0))?.trunc())),
+        N_MATH_CLZ32 => Ok(Val::number(f64::from(
+            (vm.to_number(arg(0))? as u32).leading_zeros(),
+        ))),
+        N_MATH_IMUL => Ok(Val::number(f64::from(
+            (vm.to_number(arg(0))? as i32).wrapping_mul(vm.to_number(arg(1))? as i32),
+        ))),
+        N_MATH_FROUND => Ok(Val::number(f64::from(vm.to_number(arg(0))? as f32))),
+        N_MATH_SINH => Ok(Val::number(vm.to_number(arg(0))?.sinh())),
+        N_MATH_COSH => Ok(Val::number(vm.to_number(arg(0))?.cosh())),
+        N_MATH_TANH => Ok(Val::number(vm.to_number(arg(0))?.tanh())),
+        N_MATH_ASINH => Ok(Val::number(vm.to_number(arg(0))?.asinh())),
+        N_MATH_ACOSH => Ok(Val::number(vm.to_number(arg(0))?.acosh())),
+        N_MATH_ATANH => Ok(Val::number(vm.to_number(arg(0))?.atanh())),
+        N_MATH_HYPOT => math_hypot(vm, args),
         N_JSON_PARSE => json_parse(vm, arg(0), arg(1)),
         N_JSON_STRINGIFY => json_stringify(vm, arg(0), arg(1), arg(2)),
         N_ERR_TO_STRING => error_to_string(vm, this),
@@ -6127,6 +6333,43 @@ fn math_fold<'gc>(
         acc = fold(acc, n);
     }
     Ok(Val::number(acc))
+}
+
+/// ECMA-262 §21.3.2.28 `Math.sign`: NaN and the signed zeros pass through
+/// exactly; every other value collapses to ±1.
+fn math_sign(n: f64) -> f64 {
+    if n.is_nan() || n == 0.0 {
+        return n;
+    }
+    if n < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// ECMA-262 §21.3.2.16 `Math.hypot`: variadic square root of the sum of
+/// squares. Any infinite argument makes the result infinite regardless of
+/// NaN siblings; otherwise NaN propagates. Scaling by the maximum magnitude
+/// avoids overflow in the intermediate squares.
+fn math_hypot<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+    let mut values = Vec::with_capacity(args.len());
+    let mut has_nan = false;
+    for arg in args {
+        let n = vm.to_number(*arg)?;
+        if n.is_infinite() {
+            return Ok(Val::number(f64::INFINITY));
+        }
+        if n.is_nan() {
+            has_nan = true;
+        }
+        values.push(n.abs());
+    }
+    if has_nan {
+        return Ok(Val::number(f64::NAN));
+    }
+    let max = values.iter().copied().fold(0.0f64, f64::max);
+    if max == 0.0 {
+        return Ok(Val::number(0.0));
+    }
+    let sum: f64 = values.iter().map(|v| (v / max) * (v / max)).sum();
+    Ok(Val::number(max * sum.sqrt()))
 }
 
 fn round_half_up(n: f64) -> f64 {

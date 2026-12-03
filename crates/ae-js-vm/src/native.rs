@@ -4569,7 +4569,7 @@ fn date_ctor<'gc>(
             if y.is_finite() && (0.0..=99.0).contains(&y.trunc()) {
                 y = 1900.0 + y.trunc();
             }
-            let mo = nums[1];
+            let mo = if args.len() > 1 { nums[1] } else { 0.0 };
             let d = if args.len() > 2 { nums[2] } else { 1.0 };
             let h = if args.len() > 3 { nums[3] } else { 0.0 };
             let mi = if args.len() > 4 { nums[4] } else { 0.0 };
@@ -4586,7 +4586,7 @@ fn date_ctor<'gc>(
 fn date_coerce_single<'gc>(vm: &mut Interp<'gc>, v: Val<'gc>) -> Result<f64, Fail<'gc>> {
     if vm.is_string(v)? || vm.cell_kind_is(v, KIND_STRING)? {
         let text = vm.to_string(v)?;
-        return Ok(date_parse_iso(&text).unwrap_or(f64::NAN));
+        return Ok(date_parse_string(&text).unwrap_or(f64::NAN));
     }
     let n = vm.to_number(v)?;
     Ok(date::time_clip(n))
@@ -4615,7 +4615,7 @@ fn date_utc_static<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'
     if y.is_finite() && (0.0..=99.0).contains(&y.trunc()) {
         y = 1900.0 + y.trunc();
     }
-    let mo = nums[1];
+    let mo = if args.len() > 1 { nums[1] } else { 0.0 };
     let d = if args.len() > 2 { nums[2] } else { 1.0 };
     let h = if args.len() > 3 { nums[3] } else { 0.0 };
     let mi = if args.len() > 4 { nums[4] } else { 0.0 };
@@ -4630,7 +4630,7 @@ fn date_utc_static<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'
 /// then implementation-specific fallbacks.
 fn date_parse_static<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let text = vm.to_string(value)?;
-    Ok(Val::number(date_parse_iso(&text).unwrap_or(f64::NAN)))
+    Ok(Val::number(date_parse_string(&text).unwrap_or(f64::NAN)))
 }
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -4792,7 +4792,11 @@ fn date_to_primitive<'gc>(
     if !vm.is_object(this)? {
         return Err(vm.type_error("Date.prototype[Symbol.toPrimitive] called on non-object"));
     }
-    let hint_text = vm.to_string(hint)?;
+    // The hint must already be a String primitive; no coercion is performed
+    // before the comparison (ECMA-262 §21.4.4.45 step 3).
+    let Some(hint_text) = vm.primitive_string(hint)? else {
+        return Err(vm.type_error("invalid hint"));
+    };
     let order: [&str; 2] = match hint_text.as_str() {
         "number" => ["valueOf", "toString"],
         "string" | "default" => ["toString", "valueOf"],
@@ -4812,6 +4816,94 @@ fn date_to_primitive<'gc>(
 
 type TakeNumFn<'a> = &'a dyn Fn(&[u8], &mut usize, usize) -> Option<f64>;
 type ExpectFn<'a> = &'a dyn Fn(&[u8], &mut usize, u8) -> bool;
+
+/// `Date.parse` entry: ISO 8601 first, then the host legacy formats so that
+/// `Date.parse(x.toString())`, `Date.parse(x.toUTCString())`, and
+/// `Date.parse(x.toISOString())` round-trip exactly for valid dates
+/// (ECMA-262 §21.4.3.2 interchange-format requirement).
+fn date_parse_string(text: &str) -> Option<f64> {
+    if let Some(v) = date_parse_iso(text) {
+        return Some(v);
+    }
+    date_parse_legacy(text)
+}
+
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Parses the two legacy formats this engine produces:
+/// - `toUTCString`: `Thu, 01 Jan 1970 00:00:00 GMT` (RFC 7231 IMF-fixdate)
+/// - `toString`: `Wed Dec 31 1969 18:00:00 GMT-0600 (Central Standard Time)`
+fn date_parse_legacy(text: &str) -> Option<f64> {
+    let text = text.trim();
+    // Strip the optional parenthesized zone name trailing toString output.
+    let text = match text.find(" (") {
+        Some(idx) => &text[..idx],
+        None => text,
+    };
+    let mut tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() < 5 {
+        return None;
+    }
+    // Drop a leading weekday token (`Thu,` or `Wed`).
+    if tokens[0].ends_with(',') || tokens.len() >= 6 {
+        let first = tokens[0];
+        if first.ends_with(',')
+            || matches!(first, "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
+        {
+            tokens.remove(0);
+        }
+    }
+    // Remaining shapes:
+    //   RFC:  [day, month, year, time, "GMT"]
+    //   ours: [month, day, year, time, "GMT±hhmm"]
+    let (month_tok, day_tok, year_tok);
+    if tokens.len() < 4 {
+        return None;
+    }
+    if MONTH_NAMES.contains(&tokens[0]) {
+        month_tok = tokens[0];
+        day_tok = tokens[1];
+        year_tok = tokens[2];
+    } else if tokens.len() >= 5 && MONTH_NAMES.contains(&tokens[1]) {
+        day_tok = tokens[0];
+        month_tok = tokens[1];
+        year_tok = tokens[2];
+    } else {
+        return None;
+    }
+    let month = MONTH_NAMES.iter().position(|m| *m == month_tok)? as f64;
+    let day: f64 = day_tok.parse().ok()?;
+    let year: f64 = year_tok.parse().ok()?;
+    let time_tok = tokens[3];
+    let mut parts = time_tok.split(':');
+    let hour: f64 = parts.next()?.parse().ok()?;
+    let min: f64 = parts.next()?.parse().ok()?;
+    let sec: f64 = parts.next().map_or(Ok(0.0), str::parse).ok()?;
+    // Zone: `GMT`, `GMT±hhmm`, or absent (local).
+    let zone = tokens.get(4).copied().unwrap_or("");
+    let make_utc = |y: f64, mo: f64, d: f64, h: f64, mi: f64, se: f64| -> f64 {
+        date::make_date(date::make_day(y, mo, d), date::make_time(h, mi, se, 0.0))
+    };
+    let naive = make_utc(year, month, day, hour, min, sec);
+    if zone.starts_with("GMT") || zone.starts_with("UTC") {
+        let rest = &zone[3..];
+        if rest.is_empty() {
+            return Some(naive);
+        }
+        let sign = if rest.starts_with('-') { -1.0 } else { 1.0 };
+        let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 4 {
+            let zh: f64 = digits[..2].parse().ok()?;
+            let zm: f64 = digits[2..].parse().ok()?;
+            return Some(naive - sign * (zh * date::MS_PER_HOUR + zm * date::MS_PER_MINUTE));
+        }
+        return Some(f64::NAN);
+    }
+    // No zone: legacy heuristic treats the civil fields as local time.
+    Some(date::local_to_utc(naive))
+}
 
 /// ISO 8601 subset parsing per ECMA-262 §21.4.3.2: `YYYY-MM-DD`,
 /// `YYYY-MM`, `YYYY`, and the full `...THH:mm:ss.sss` forms with `Z` or

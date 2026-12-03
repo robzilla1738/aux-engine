@@ -7,8 +7,8 @@
 
 /// Milliseconds in one day (ECMA-262 §21.4.1.2).
 pub(crate) const MS_PER_DAY: f64 = 86_400_000.0;
-const MS_PER_HOUR: f64 = 3_600_000.0;
-const MS_PER_MINUTE: f64 = 60_000.0;
+pub(crate) const MS_PER_HOUR: f64 = 3_600_000.0;
+pub(crate) const MS_PER_MINUTE: f64 = 60_000.0;
 const MS_PER_SECOND: f64 = 1_000.0;
 
 /// The largest magnitude of a valid time value (ECMA-262 §21.4.1.1).

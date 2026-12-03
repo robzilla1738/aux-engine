@@ -350,7 +350,7 @@ impl<'gc> Interp<'gc> {
         Ok(kind == KIND_STRING && !derived)
     }
 
-    fn primitive_string(&self, val: Val<'gc>) -> Result<Option<String>, Fail<'gc>> {
+    pub(crate) fn primitive_string(&self, val: Val<'gc>) -> Result<Option<String>, Fail<'gc>> {
         let Some(cell) = val.cell else {
             return Ok(None);
         };

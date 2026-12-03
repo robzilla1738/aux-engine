@@ -3577,8 +3577,12 @@ impl<'gc> Interp<'gc> {
             3 => {
                 // take (§27.1.4.4): remaining reaches zero → close + done.
                 if state_len <= 0.0 {
-                    self.iter_close(iterator)?;
+                    // Exhaustion is marked BEFORE the close: when the inner
+                    // return method throws, the error propagates but the
+                    // helper stays closed — subsequent next calls complete
+                    // normally instead of re-closing (§27.1.4.4).
                     self.iter_mark_exhausted(state);
+                    self.iter_close(iterator)?;
                     return self.iter_result(Val::undef(), true);
                 }
                 self.iter_helper_write_len(cell, state_len - 1.0)?;

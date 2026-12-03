@@ -1024,6 +1024,11 @@ impl<'a> Parser<'a> {
         if let Some(op) = op {
             self.advance()?;
             let argument = self.parse_unary(depth + 1)?;
+            // ECMA-262 §13.5.1.1: deleting a private reference is an early
+            // error in all code — private elements are not configurable.
+            if op == UnaryOp::Delete && expr_is_private_reference(&argument) {
+                return Err(self.err("private elements cannot be deleted"));
+            }
             return Ok(Expr::Unary {
                 op,
                 argument: Box::new(argument),
@@ -2132,11 +2137,18 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Tok::RBrace, "'}'")?;
-        Ok(Class {
+        // ECMA-262 §15.7: class bodies are strict mode code regardless of
+        // the surrounding context — propagate strictness into every element
+        // and run the strict early-error pass here rather than relying on
+        // the script-level pass, which only fires for strict scripts.
+        let mut class = Class {
             name,
             super_class,
             elements,
-        })
+        };
+        propagate_strict_class(&mut class);
+        enforce_class(&class)?;
+        Ok(class)
     }
 
     fn parse_class_key(
@@ -2468,6 +2480,17 @@ fn keyword_token_name(kw: Kw) -> Option<&'static str> {
         Kw::With => "with",
         _ => return None,
     })
+}
+
+/// True when the expression is a private member reference — `obj.#x` —
+/// the only production the `delete` early error applies to (ECMA-262
+/// §13.5.1.1). Parentheses do not shield it.
+fn expr_is_private_reference(expr: &Expr) -> bool {
+    match expr {
+        Expr::Member { property, .. } => matches!(property.as_ref(), Expr::PrivateName(_)),
+        Expr::Paren(inner) => expr_is_private_reference(inner),
+        _ => false,
+    }
 }
 
 fn propagate_strict(body: &mut [Stmt]) {

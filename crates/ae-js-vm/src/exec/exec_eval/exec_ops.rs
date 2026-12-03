@@ -27,7 +27,8 @@ use crate::cell::{
     Prop, Slot,
 };
 use crate::native::{
-    self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES, WEAK_SYMBOL_KEYS,
+    self, N_BOUND, SYM_ASYNC_ITERATOR, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
+    WEAK_SYMBOL_KEYS,
 };
 use crate::value::{self, TAG_UNINIT};
 
@@ -2808,6 +2809,22 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Iterator is not an object"));
         }
         Ok(iter)
+    }
+
+    /// `GetAsyncIterator` (ECMA-262 §7.4.2): the `Symbol.asyncIterator`
+    /// method wins when present; otherwise the synchronous iterator is used
+    /// directly — the loop awaits each `next` result, which reproduces the
+    /// async-from-sync wrapper's observable stepping order.
+    pub(crate) fn get_async_iterator(&mut self, src: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let method = self.get(src, PKey::Sym(SYM_ASYNC_ITERATOR), src)?;
+        if self.is_callable(method)? {
+            let iter = self.call_value(method, src, &[], CallMode::Call)?;
+            if !self.is_object(iter)? {
+                return Err(self.type_error("Iterator is not an object"));
+            }
+            return Ok(iter);
+        }
+        self.get_iterator(src)
     }
 
     pub(crate) fn iter_step_op(

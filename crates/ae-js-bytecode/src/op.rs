@@ -527,6 +527,15 @@ pub enum Op {
         /// Source register.
         src: u32,
     },
+    /// `GetAsyncIterator` (ECMA-262 §7.4.2): acquire the asynchronous
+    /// iterator, falling back to the synchronous iterator when no
+    /// `Symbol.asyncIterator` method exists (async-from-sync stepping).
+    GetAsyncIterator {
+        /// Destination register.
+        dst: u32,
+        /// Iterable source register.
+        src: u32,
+    },
     /// `super(...args)` using the argument stack.
     SuperCall {
         /// Destination register (`this` after the call).
@@ -967,6 +976,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::IterStep { dst, iter, done_pc } => words.extend([50, dst, iter, done_pc]),
         Op::IterClose { iter } => push3(words, 51, iter, 0),
         Op::RequireCoercible { src } => push3(words, 66, src, 0),
+        Op::GetAsyncIterator { dst, src } => push3(words, 67, dst, src),
         Op::SuperCall { dst } => push3(words, 52, dst, 0),
         Op::GetSuper { dst, key } => push3(words, 53, dst, key),
         Op::SetSuper { key, src } => push3(words, 54, key, src),
@@ -1280,6 +1290,10 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             let _pad = take(words, i)?;
             Op::RequireCoercible { src }
         }
+        67 => Op::GetAsyncIterator {
+            dst: take(words, i)?,
+            src: take(words, i)?,
+        },
         _ => {
             return Err(DecodeError {
                 message: "unknown opcode".to_owned(),

@@ -872,14 +872,14 @@ impl Compiler {
     ) -> Result<(), CompileError> {
         let iterable = self.compile_expr(right)?;
         let iter = self.reg()?;
-        self.emit(Op::GetIterator {
+        self.emit(Op::GetAsyncIterator {
             dst: iter,
             src: iterable,
         });
         let loop_pc = self.here()?;
         // result = await iter.next()
         let next_method = self.reg()?;
-        let key_next = self.intern_string("next")?;
+        let key_next = self.load_string("next")?;
         self.emit(Op::GetProp {
             dst: next_method,
             obj: iter,
@@ -900,7 +900,7 @@ impl Compiler {
         });
         // if resolved.done → exit
         let done_val = self.reg()?;
-        let key_done = self.intern_string("done")?;
+        let key_done = self.load_string("done")?;
         self.emit(Op::GetProp {
             dst: done_val,
             obj: resolved,
@@ -912,7 +912,7 @@ impl Compiler {
             when: WHEN_TRUTHY,
         });
         let value = self.reg()?;
-        let key_value = self.intern_string("value")?;
+        let key_value = self.load_string("value")?;
         self.emit(Op::GetProp {
             dst: value,
             obj: resolved,

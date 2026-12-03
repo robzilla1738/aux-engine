@@ -801,6 +801,11 @@ impl<'gc> Interp<'gc> {
                 self.write_reg(dst, iter)
             }
             Op::IterStep { dst, iter, done_pc } => self.iter_step_op(dst, iter, done_pc),
+            Op::GetAsyncIterator { dst, src } => {
+                let src = self.read_reg(src)?;
+                let iter = self.get_async_iterator(src)?;
+                self.write_reg(dst, iter)
+            }
             Op::RequireCoercible { src } => {
                 let value = self.read_reg(src)?;
                 if self.is_nullish(value) {

@@ -8291,12 +8291,30 @@ fn install_async_generator_intrinsics<'gc>(
     iterator_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
 ) -> Result<AsyncGenIntrinsics<'gc>, GcError> {
-    // Spec chain (ECMA-262 §27.7.2, §27.7.3): %AsyncGenerator% below
-    // %AsyncIteratorPrototype%-shaped wiring — here the iterator prototype
-    // carries @@asyncIterator identity — %AsyncGeneratorFunction.prototype%
-    // below %Function.prototype%, %AsyncGeneratorFunction% below %Function%.
+    // Spec chain (ECMA-262 §27.7.2, §27.7.3, §27.1.3): %AsyncGenerator% sits
+    // below %AsyncIteratorPrototype% — a distinct object carrying the
+    // @@asyncIterator identity — itself below %IteratorPrototype%;
+    // %AsyncGeneratorFunction.prototype% below %Function.prototype%,
+    // %AsyncGeneratorFunction% below %Function%.
+    let async_iterator_proto = ordinary(scope)?;
+    set_proto(scope, async_iterator_proto, iterator_proto)?;
+    let async_identity = make_fn(
+        scope,
+        "[Symbol.asyncIterator]",
+        0,
+        N_ITER_IDENTITY,
+        function_proto,
+        false,
+    )?;
+    let _ = async_identity;
+    def_sym(
+        scope,
+        async_iterator_proto,
+        SYM_ASYNC_ITERATOR,
+        async_identity,
+    )?;
     let proto = ordinary(scope)?;
-    set_proto(scope, proto, iterator_proto)?;
+    set_proto(scope, proto, async_iterator_proto)?;
     let next = make_fn(scope, "next", 1, N_AGEN_NEXT, function_proto, false)?;
     def_gc(scope, proto, "next", next, true, false, true)?;
     let r#return = make_fn(scope, "return", 2, N_AGEN_RETURN, function_proto, false)?;

@@ -2331,16 +2331,10 @@ impl<'gc> Interp<'gc> {
         }
         let intrinsic = Val::from_cell(self.promise_ctor);
         let resolved = self.promise_resolve_op(intrinsic, value)?;
-        let state = self
-            .scope
-            .alloc_with(|token| {
-                let mut cell = JsCell::blank(KIND_ASYNC_CONTINUATION);
-                cell.target = token.field(generator);
-                cell
-            })
-            .map_err(fail_gc)?;
-        let fulfill = self.native_promise_function(N_AGEN_YIELD_FULFILL, 1, state)?;
-        let reject = self.native_promise_function(N_AGEN_YIELD_REJECT, 1, state)?;
+        // The closures carry the generator itself as their native target —
+        // `agen_yield_continue` reads exactly that slot.
+        let fulfill = self.native_promise_function(N_AGEN_YIELD_FULFILL, 1, generator)?;
+        let reject = self.native_promise_function(N_AGEN_YIELD_REJECT, 1, generator)?;
         let capability = self.new_promise_capability(intrinsic)?;
         self.perform_promise_then(resolved, fulfill, reject, capability)
     }
@@ -2367,6 +2361,30 @@ impl<'gc> Interp<'gc> {
             self.agen_settle(generator, Ok((argument, false)))?;
         }
         Ok(Val::undef())
+    }
+
+    /// The queue's occupied indices straight from the elements map. The
+    /// array-length scalar is not authoritative here — indexed elements are
+    /// — and a BTreeMap iteration gives FIFO order for free.
+    fn agen_queue_indices(&mut self, queue: Val<'gc>) -> Result<Vec<u32>, Fail<'gc>> {
+        let Some(cell) = queue.cell else {
+            return Ok(Vec::new());
+        };
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        Ok(object.elements.keys().copied().collect())
+    }
+
+    fn agen_queue_push(&mut self, queue: Val<'gc>, request: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let next = self
+            .agen_queue_indices(queue)?
+            .last()
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        self.create_data_index(queue, next, request)
+    }
+
+    fn agen_queue_pop(&mut self, queue: Val<'gc>, index: u32) -> Result<(), Fail<'gc>> {
+        self.delete_index(queue, index)
     }
 
     /// Whether the generator cell belongs to an async generator: the
@@ -2426,8 +2444,7 @@ impl<'gc> Interp<'gc> {
         self.create_data_str(request, "resolve", resolving.resolve)?;
         self.create_data_str(request, "reject", resolving.reject)?;
         let queue = self.agen_queue(gen_obj)?;
-        let length = self.length_of(queue)? as u32;
-        self.create_data_index(queue, length, request)?;
+        self.agen_queue_push(queue, request)?;
         let (_, running) = {
             let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
             (cell.iter_index, cell.iter_done)
@@ -2451,10 +2468,11 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         let queue = self.agen_queue(gen_obj)?;
-        if self.length_of(queue)? == 0.0 {
+        let indices = self.agen_queue_indices(queue)?;
+        let Some(&head_index) = indices.first() else {
             return Ok(());
-        }
-        let head = self.get_index(queue, 0)?;
+        };
+        let head = self.get_index(queue, head_index)?;
         let mode_bits = self.get_str(head, "mode")?;
         let mode = self.to_number(mode_bits)? as u8;
         let value = self.get_str(head, "value")?;
@@ -2492,15 +2510,15 @@ impl<'gc> Interp<'gc> {
         result: Result<(Val<'gc>, bool), Val<'gc>>,
     ) -> Result<(), Fail<'gc>> {
         let queue = self.agen_queue(gen_obj)?;
-        let qlen = self.length_of(queue)?;
-        if qlen == 0.0 {
+        let indices = self.agen_queue_indices(queue)?;
+        let Some(&head_index) = indices.first() else {
             self.scope
                 .mutate_cell(gen_obj, |cell, _| cell.iter_done = false)
                 .map_err(fail_gc)?;
             return Ok(());
-        }
-        let head = self.get_index(queue, 0)?;
-        self.array_shift_like(queue)?;
+        };
+        let head = self.get_index(queue, head_index)?;
+        self.agen_queue_pop(queue, head_index)?;
         let promise = self.get_str(head, "promise")?;
         let Some(promise_cell) = promise.cell else {
             return Err(host("async generator request missing promise"));
@@ -2527,11 +2545,12 @@ impl<'gc> Interp<'gc> {
         if completed {
             loop {
                 let queue = self.agen_queue(gen_obj)?;
-                if self.length_of(queue)? == 0.0 {
+                let indices = self.agen_queue_indices(queue)?;
+                let Some(&next_index) = indices.first() else {
                     break;
-                }
-                let next = self.get_index(queue, 0)?;
-                self.array_shift_like(queue)?;
+                };
+                let next = self.get_index(queue, next_index)?;
+                self.agen_queue_pop(queue, next_index)?;
                 let promise = self.get_str(next, "promise")?;
                 let Some(promise_cell) = promise.cell else {
                     continue;
@@ -2542,27 +2561,6 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         self.agen_step(gen_obj)
-    }
-
-    /// Pop the first element of a dense array object, renumbering the rest.
-    fn array_shift_like(&mut self, array: Val<'gc>) -> Result<(), Fail<'gc>> {
-        let length = self.length_of(array)? as u32;
-        if length == 0 {
-            return Ok(());
-        }
-        for index in 1..length {
-            let value = self.get_index(array, index)?;
-            self.create_data_index(array, index - 1, value)?;
-        }
-        self.delete_index(array, length - 1)?;
-        if let Some(cell) = array.cell {
-            self.scope
-                .mutate_cell(cell, |object, _| {
-                    object.length = f64::from(length - 1);
-                })
-                .map_err(fail_gc)?;
-        }
-        Ok(())
     }
 
     /// Shared driver for `next` / `return` / `throw` (ECMA-262 §27.3.3.2–.4).

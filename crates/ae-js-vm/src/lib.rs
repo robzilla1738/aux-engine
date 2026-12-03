@@ -1470,11 +1470,15 @@ mod tests {
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }
-        assert_throws(
-            &mut realm,
-            "var source = new ArrayBuffer(4); var old = new Uint8Array(source); source.transfer(); source.byteLength",
-            "TypeError",
-        )?;
+        // Spec: §25.1.5.1 — the byteLength accessor returns +0 for detached
+        // buffers rather than throwing.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var source = new ArrayBuffer(4); var old = new Uint8Array(source); source.transfer(); source.byteLength"
+            )?,
+            "0"
+        );
         assert_throws(&mut realm, "new ArrayBuffer(4).resize(1)", "TypeError")?;
         assert_throws(
             &mut realm,

@@ -3005,6 +3005,13 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `%IteratorHelperPrototype%.next` — unified stepping per helper kind.
+    /// Mark a helper as exhausted — subsequent return() calls are no-ops
+    /// rather than forwarding to the underlying iterator (§27.1.3.3 note:
+    /// once the helper generator has completed, return forwarding stops).
+    fn iter_mark_exhausted(&mut self, state: Val<'gc>) {
+        let _ = self.write_index(state, 6, Val::number(1.0));
+    }
+
     /// Numeric-index write used by helper state arrays.
     pub(crate) fn write_index(
         &mut self,
@@ -3040,6 +3047,30 @@ impl<'gc> Interp<'gc> {
         Ok((iter, inner_next))
     }
 
+    /// Spec: §27.1.3.3 %IteratorHelperPrototype%.return — unless the helper
+    /// has already observed underlying exhaustion, forward the return to the
+    /// underlying iterator's own return method when one exists.
+    pub(crate) fn iter_helper_return(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Iterator helper return on incompatible receiver"));
+        };
+        let (iterator, _, _, _, _, state) = self.iter_helper_state(cell)?;
+        let exhausted = self.read_index(state, 6)?;
+        if !self.is_undefined(exhausted) {
+            return self.iter_result(Val::undef(), true);
+        }
+        self.iter_mark_exhausted(state);
+        let ret = self.get_str(iterator, "return")?;
+        if !self.is_callable(ret)? {
+            return self.iter_result(Val::undef(), true);
+        }
+        let inner = self.call_value(ret, iterator, &[], CallMode::Call)?;
+        if !self.is_object(inner)? {
+            return Err(self.type_error("Iterator return result is not an object"));
+        }
+        Ok(inner)
+    }
+
     pub(crate) fn iter_helper_next(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Iterator helper next on incompatible receiver"));
@@ -3067,6 +3098,7 @@ impl<'gc> Interp<'gc> {
                 let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                 let (done, value) = self.iterator_result_pair(result)?;
                 if done {
+                    self.iter_mark_exhausted(state);
                     return self.iter_result(Val::undef(), true);
                 }
                 let counter = self.num_val(state_len);
@@ -3092,6 +3124,7 @@ impl<'gc> Interp<'gc> {
                     let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                     let (done, value) = self.iterator_result_pair(result)?;
                     if done {
+                        self.iter_mark_exhausted(state);
                         return self.iter_result(Val::undef(), true);
                     }
                     let cval = self.num_val(counter);
@@ -3118,12 +3151,14 @@ impl<'gc> Interp<'gc> {
                 // take (§27.1.4.4): remaining reaches zero → close + done.
                 if state_len <= 0.0 {
                     self.iter_close(iterator)?;
+                    self.iter_mark_exhausted(state);
                     return self.iter_result(Val::undef(), true);
                 }
                 self.iter_helper_write_len(cell, state_len - 1.0)?;
                 let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                 let (done, value) = self.iterator_result_pair(result)?;
                 if done {
+                    self.iter_mark_exhausted(state);
                     return self.iter_result(Val::undef(), true);
                 }
                 self.iter_result(value, false)
@@ -3153,6 +3188,7 @@ impl<'gc> Interp<'gc> {
                     let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                     let (done, value) = self.iterator_result_pair(result)?;
                     if done {
+                        self.iter_mark_exhausted(state);
                         return self.iter_result(Val::undef(), true);
                     }
                     let cval = self.num_val(counter);
@@ -3193,6 +3229,7 @@ impl<'gc> Interp<'gc> {
                     let (done, _) = self.iterator_result_pair(result)?;
                     if done {
                         self.iter_helper_write_len(cell, 0.0)?;
+                        self.iter_mark_exhausted(state);
                         return self.iter_result(Val::undef(), true);
                     }
                     remaining -= 1.0;
@@ -3201,6 +3238,7 @@ impl<'gc> Interp<'gc> {
                 let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                 let (done, value) = self.iterator_result_pair(result)?;
                 if done {
+                    self.iter_mark_exhausted(state);
                     return self.iter_result(Val::undef(), true);
                 }
                 self.iter_result(value, false)
@@ -3211,15 +3249,6 @@ impl<'gc> Interp<'gc> {
 
     /// `%IteratorHelperPrototype%.return` — closes the underlying iterator
     /// and reports completion (§27.1.3.2).
-    pub(crate) fn iter_helper_return(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(cell) = this.cell else {
-            return Err(self.type_error("Iterator helper return on incompatible receiver"));
-        };
-        let (iterator, _, _, _, _, _) = self.iter_helper_state(cell)?;
-        self.iter_close(iterator)?;
-        self.iter_result(Val::undef(), true)
-    }
-
     /// Iterator-consumer shared loop for `forEach`/`some`/`every`/`find` —
     /// pulls values, applies the callback with a counter, closes nothing on
     /// exhaustion (the iterator finished on its own).

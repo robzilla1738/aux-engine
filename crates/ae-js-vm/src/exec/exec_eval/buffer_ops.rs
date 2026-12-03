@@ -116,6 +116,8 @@ impl<'gc> Interp<'gc> {
             native::N_TA_WITH => self.ta_with(this, arg(0), arg(1)),
             native::N_TA_SOME => self.ta_predicate(this, arg(0), arg(1), false),
             native::N_TA_EVERY => self.ta_predicate(this, arg(0), arg(1), true),
+            native::N_TA_ABSTRACT => Err(self.type_error("The TypedArray constructor is abstract")),
+            native::N_262_DETACH => self.host_detach_array_buffer(arg(0)),
             native::N_TA_FROM => self.ta_from(this, arg(0), arg(1), arg(2), args.len() >= 2),
             native::N_TA_OF => self.ta_of(this, args),
             native::N_DATA_VIEW => {
@@ -629,11 +631,26 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ab_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: §25.1.5.1 — the accessor returns +0 for detached buffers
+        // rather than throwing.
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("ArrayBuffer byteLength on incompatible receiver"));
+        };
+        if self.is_detached(cell)? {
+            return Ok(Val::number(0.0));
+        }
         let info = self.buffer_receiver(this)?;
         Ok(Val::number(info.len as f64))
     }
 
     fn ab_max_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: §25.1.5.3 — detached buffers report +0.
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("ArrayBuffer maxByteLength on incompatible receiver"));
+        };
+        if self.is_detached(cell)? {
+            return Ok(Val::number(0.0));
+        }
         let info = self.buffer_receiver(this)?;
         Ok(Val::number(
             if info.resizable { info.max } else { info.len } as f64,
@@ -685,6 +702,20 @@ impl<'gc> Interp<'gc> {
         let len = bytes.len() as u64;
         let cell = self.alloc_buffer(len, None, Some(bytes))?;
         Ok(Val::from_cell(cell))
+    }
+
+    /// test262 host hook `$262.detachArrayBuffer` (test262 INTERPRETING.md):
+    /// detach the buffer and return null. Not part of ECMA-262 — it exists so
+    /// host-detach conformance tests can exercise the detached-state machine.
+    fn host_detach_array_buffer(&mut self, buffer: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let info = self.buffer_receiver(buffer)?;
+        let token = u64::from(info.handle.raw());
+        self.scope
+            .finalization_unregister(self.buffer_registry, token);
+        self.scope
+            .mutate_cell(info.cell, |cell, _| cell.primitive_id = 0)
+            .map_err(fail_gc)?;
+        Ok(Val::null())
     }
 
     fn ab_transfer(

@@ -78,6 +78,8 @@ pub(crate) const N_ARR_INCLUDES: u32 = 55;
 pub(crate) const N_ARR_CONCAT: u32 = 56;
 pub(crate) const N_ARR_IS_ARRAY: u32 = 57;
 pub(crate) const N_ARR_FROM: u32 = 382;
+pub(crate) const N_TA_ABSTRACT: u32 = 384;
+pub(crate) const N_262_DETACH: u32 = 385;
 pub(crate) const N_ARR_ITER: u32 = 58;
 pub(crate) const N_ARR_FIND: u32 = 125;
 pub(crate) const N_ARR_FIND_INDEX: u32 = 126;
@@ -327,7 +329,10 @@ pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
 pub(crate) const WEB_STORAGE_SESSION_ROOT: &str = "web.storage.session";
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
-    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id) || (N_TA_KEYS..=N_TA_WITH).contains(&id)
+    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
+        || (N_TA_KEYS..=N_TA_WITH).contains(&id)
+        || id == N_TA_ABSTRACT
+        || id == N_262_DETACH
 }
 
 /// Hidden array of canonical cells for symbol WeakMap keys.
@@ -1800,9 +1805,32 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let (date_proto, date_ctor) = install_date(scope, object_proto, string_proto, function_proto)?;
     let symbol_keys = blank(scope, KIND_ARRAY)?;
 
+    // The test262 host object — ECMA-262 does not define it; the test262
+    // harness contract requires detachArrayBuffer at minimum (INTERPRETING.md).
+    let host_262 = ordinary(scope)?;
+    set_proto(scope, host_262, object_proto)?;
+    let detach = make_fn(
+        scope,
+        "detachArrayBuffer",
+        1,
+        N_262_DETACH,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        host_262,
+        "detachArrayBuffer",
+        detach,
+        true,
+        false,
+        true,
+    )?;
+
     let global = ordinary(scope)?;
     set_proto(scope, global, object_proto)?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
+        ("$262", host_262),
         ("Object", object_ctor),
         ("Function", function_ctor),
         ("Array", array_ctor),
@@ -2418,6 +2446,7 @@ pub(crate) fn call<'gc>(
         N_ITER_TAKE => vm.iter_limit_entry(this, arg(0), 3),
         N_ITER_DROP => vm.iter_limit_entry(this, arg(0), 4),
         N_ITER_FLATMAP => vm.iter_mapper_entry(this, arg(0), 5),
+        N_ITER_HELPER_RETURN => vm.iter_helper_return(this),
         N_ITER_REDUCE => vm.iter_reduce(this, arg(0), args),
         N_ITER_FOREACH => vm.iter_consume(this, arg(0), 1),
         N_ITER_SOME => vm.iter_consume(this, arg(0), 2),
@@ -2425,7 +2454,6 @@ pub(crate) fn call<'gc>(
         N_ITER_FIND => vm.iter_consume(this, arg(0), 4),
         N_ITER_TOARRAY => vm.iter_to_array(this),
         N_ITER_HELPER_NEXT => vm.iter_helper_next(this),
-        N_ITER_HELPER_RETURN => vm.iter_helper_return(this),
         N_AGEN_NEXT => vm.agen_enqueue(this, arg(0), 0),
         N_AGEN_RETURN => vm.agen_enqueue(this, arg(0), 2),
         N_AGEN_THROW => vm.agen_enqueue(this, arg(0), 1),
@@ -7073,19 +7101,40 @@ fn install_typed_kinds<'gc>(
 ) -> Result<TypedKindTables<'gc>, GcError> {
     let mut protos: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
     let mut ctors: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
+    // Spec: ECMA-262 §23.2.5 — %TypedArray% is the shared abstract constructor:
+    // the concrete constructors inherit from it, it carries the static from/of
+    // and its `prototype` is the shared %TypedArray%.prototype. Constructing it
+    // directly throws (the abstract native rejects every call).
+    let abstract_ctor = ctor(
+        scope,
+        "TypedArray",
+        0,
+        N_TA_ABSTRACT,
+        function_proto,
+        typed_proto,
+    )?;
+    let from = make_fn(scope, "from", 1, N_TA_FROM, function_proto, false)?;
+    let of_fn = make_fn(scope, "of", 0, N_TA_OF, function_proto, false)?;
+    def_gc(scope, abstract_ctor, "from", from, true, false, true)?;
+    def_gc(scope, abstract_ctor, "of", of_fn, true, false, true)?;
+    def_num(
+        scope,
+        abstract_ctor,
+        "BYTES_PER_ELEMENT",
+        0,
+        false,
+        false,
+        false,
+    )?;
     for element in crate::buffer::ELEMENTS {
         let proto = ordinary(scope)?;
         set_proto(scope, proto, typed_proto)?;
-        let ctor = ctor(scope, element.name, 3, N_TYPED_ARRAY, function_proto, proto)?;
+        let ctor = ctor(scope, element.name, 3, N_TYPED_ARRAY, abstract_ctor, proto)?;
         mutate(scope, ctor, |cell, _| cell.primitive_id = element.kind)?;
         let bits = value::float_bits(f64::from(element.size));
         def_num(scope, ctor, "BYTES_PER_ELEMENT", bits, false, false, false)?;
         def_num(scope, proto, "BYTES_PER_ELEMENT", bits, false, false, false)?;
         def_brand(scope, proto, string_proto, element.name)?;
-        let from = make_fn(scope, "from", 1, N_TA_FROM, function_proto, false)?;
-        let of_fn = make_fn(scope, "of", 0, N_TA_OF, function_proto, false)?;
-        def_gc(scope, ctor, "from", from, true, false, true)?;
-        def_gc(scope, ctor, "of", of_fn, true, false, true)?;
         let index = element.kind as usize;
         let proto_slot = protos.get_mut(index).ok_or(GcError::InvalidConfiguration(
             "typed array element kind is outside 0..11",

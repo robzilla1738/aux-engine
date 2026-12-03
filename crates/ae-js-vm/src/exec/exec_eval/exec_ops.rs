@@ -3745,11 +3745,14 @@ impl<'gc> Interp<'gc> {
         if self.iter_exhausted(iter)? {
             return Ok(());
         }
-        self.mark_closed(iter)?;
+        // ECMA-262 §7.4.9 IteratorClose: with no return method the close is
+        // a no-op and the iterator keeps its position — array iterators
+        // continue after early-exit scans. Only a real return call closes.
         let ret = self.get_str(iter, "return")?;
         if !self.is_callable(ret)? {
             return Ok(());
         }
+        self.mark_closed(iter)?;
         let result = self.call_value(ret, iter, &[], CallMode::Call)?;
         if !self.is_object(result)? {
             return Err(self.type_error("Iterator close returned a non-object"));

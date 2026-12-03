@@ -2382,13 +2382,12 @@ impl<'gc> Interp<'gc> {
     /// The pending request queue lives in the cell's spare slot as a plain
     /// array of request objects `{mode, value, resolve, reject}`.
     fn agen_queue(&mut self, gen_obj: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
-        let existing = {
-            let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
-            cell.parent.raw().raw()
-        };
-        let existing_val = self.value_from_parts(0, existing)?;
-        if self.is_object(existing_val)? {
-            return Ok(existing_val);
+        let existing = self
+            .scope
+            .read_field(gen_obj, |cell| &cell.parent)
+            .map_err(fail_gc)?;
+        if let Some(array) = existing {
+            return Ok(Val::from_cell(array));
         }
         let array = self.new_array()?;
         let Some(array_cell) = array.cell else {
@@ -2493,7 +2492,8 @@ impl<'gc> Interp<'gc> {
         result: Result<(Val<'gc>, bool), Val<'gc>>,
     ) -> Result<(), Fail<'gc>> {
         let queue = self.agen_queue(gen_obj)?;
-        if self.length_of(queue)? == 0.0 {
+        let qlen = self.length_of(queue)?;
+        if qlen == 0.0 {
             self.scope
                 .mutate_cell(gen_obj, |cell, _| cell.iter_done = false)
                 .map_err(fail_gc)?;

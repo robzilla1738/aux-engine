@@ -43,6 +43,7 @@ struct RunnerOptions {
     harness: PathBuf,
     out: PathBuf,
     limit: Option<usize>,
+    skip: usize,
     filter: Option<String>,
     jobs: usize,
 }
@@ -53,6 +54,7 @@ impl RunnerOptions {
         let mut harness = None;
         let mut out = None;
         let mut limit = None;
+        let mut skip = 0usize;
         let mut filter = None;
         let mut jobs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let mut index = 1;
@@ -98,6 +100,7 @@ impl RunnerOptions {
             harness: harness.ok_or_else(usage)?,
             out: out.ok_or_else(usage)?,
             limit,
+            skip,
             filter,
             jobs,
         })
@@ -138,6 +141,7 @@ fn load_selected_cases(options: &RunnerOptions) -> Result<Vec<Test262Case>, Stri
         ));
     }
     let mut selected = Vec::new();
+    let mut skipped = 0usize;
     for path in files {
         let test_id = path_test_id(&path, tests)?;
         if options
@@ -145,6 +149,10 @@ fn load_selected_cases(options: &RunnerOptions) -> Result<Vec<Test262Case>, Stri
             .as_ref()
             .is_some_and(|filter| !test_id.contains(filter))
         {
+            continue;
+        }
+        if skipped < options.skip {
+            skipped += 1;
             continue;
         }
         selected.push(path);

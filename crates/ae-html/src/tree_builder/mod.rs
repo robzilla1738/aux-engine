@@ -462,10 +462,7 @@ impl<'a> TreeBuilder<'a> {
             self.parse_error("doctype-in-body");
             return;
         }
-        let (error, quirks) = doctype_error_and_quirks(&doctype, self.options.iframe_srcdoc);
-        if error {
-            self.parse_error("bad-doctype");
-        }
+        let (_error, quirks) = doctype_error_and_quirks(&doctype, self.options.iframe_srcdoc);
         if let Some(node) =
             self.document
                 .create_doctype(doctype.name, doctype.public_id, doctype.system_id)
@@ -499,7 +496,7 @@ impl<'a> TreeBuilder<'a> {
             match result {
                 ProcessResult::Done => {
                     if self_closing_needs_ack {
-                        self.parse_error("unacknowledged-self-closing-tag");
+                        self.parse_error("non-void-html-element-start-tag-with-trailing-solidus");
                     }
                     let Some(next) = more_tokens.pop_front() else {
                         return;

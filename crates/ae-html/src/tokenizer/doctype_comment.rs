@@ -524,7 +524,7 @@ impl Tokenizer<'_> {
             Some(b'>') => {
                 self.pos += 1;
                 if !is_between {
-                    self.record_error(if is_public {
+                    self.record_error_offender(if is_public {
                         "missing-doctype-public-identifier"
                     } else {
                         "missing-doctype-system-identifier"

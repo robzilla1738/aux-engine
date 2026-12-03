@@ -201,7 +201,7 @@ fn run_tree_mode(files: &[PathBuf], limit: Option<usize>, out: &Path) -> Result<
                 TreeCaseStatus::HarnessError(_) => harness_errors += 1,
                 TreeCaseStatus::Match => {}
             }
-            if first_failures.len() < 10 {
+            if first_failures.len() < 500 {
                 first_failures.push(format!(
                     "{}:{} scripting={}: {:?}",
                     file.display(),

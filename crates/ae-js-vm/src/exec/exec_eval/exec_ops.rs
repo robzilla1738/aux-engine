@@ -19,11 +19,12 @@ use ae_regex::RegExp;
 
 use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
-    BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY,
-    ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARGUMENTS, KIND_ARRAY,
-    KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_MAP,
-    KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX,
-    KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE, Key, MapEntry, Prop, Slot,
+    BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_ARR_ENTRY, ITER_ARR_KEY, ITER_MAP_KEY,
+    ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY, JsCell,
+    KIND_ARGUMENTS, KIND_ARRAY, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ENV, KIND_ERROR,
+    KIND_FUNCTION, KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING,
+    KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE, Key, MapEntry,
+    Prop, Slot,
 };
 use crate::native::{
     self, N_BOUND, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES, WEAK_SYMBOL_KEYS,
@@ -510,18 +511,17 @@ impl<'gc> Interp<'gc> {
     /// Returns `Some(next)` with the next present own-element index at or after
     /// `index` (`len` when none remain), or `None` when the fast path does not
     /// apply and the caller must use spec-exact per-index stepping.
-    pub(crate) fn sparse_jump(
-        &mut self,
-        this: Val<'gc>,
-        index: u32,
-        len: u32,
-    ) -> Result<Option<u32>, Fail<'gc>> {
+    /// Whether indexed lookups on `this` can skip holes entirely: ordinary
+    /// element storage with no numeric props of its own and an ordinary
+    /// prototype chain carrying no indexed properties anywhere. When this
+    /// holds, holes are unobservable except through their absence.
+    fn sparse_scan_eligible(&mut self, this: Val<'gc>) -> Result<bool, Fail<'gc>> {
         let Some(cell) = this.cell else {
-            return Ok(None);
+            return Ok(false);
         };
         let kind = self.kind(cell)?;
         if !matches!(kind, KIND_ARRAY | KIND_ORDINARY | KIND_ARGUMENTS) {
-            return Ok(None);
+            return Ok(false);
         }
         // Own numeric properties may live in `props` (object-literal numeric keys
         // are stored as strings) rather than `elements`; their presence makes the
@@ -533,18 +533,18 @@ impl<'gc> Interp<'gc> {
             })
         };
         if own_has_numeric_props {
-            return Ok(None);
+            return Ok(false);
         }
         let mut current = self.proto_of(cell)?;
         let mut depth = 0u32;
         while let Some(proto) = current {
             depth = depth.saturating_add(1);
             if depth > 64 {
-                return Ok(None);
+                return Ok(false);
             }
             let pkind = self.kind(proto)?;
             if !matches!(pkind, KIND_ARRAY | KIND_ORDINARY) {
-                return Ok(None);
+                return Ok(false);
             }
             let chain_has_indexed = {
                 let guard = self.scope.get(proto).map_err(fail_gc)?;
@@ -554,10 +554,25 @@ impl<'gc> Interp<'gc> {
                     })
             };
             if chain_has_indexed {
-                return Ok(None);
+                return Ok(false);
             }
             current = self.proto_of(proto)?;
         }
+        Ok(true)
+    }
+
+    pub(crate) fn sparse_jump(
+        &mut self,
+        this: Val<'gc>,
+        index: u32,
+        len: u32,
+    ) -> Result<Option<u32>, Fail<'gc>> {
+        if !self.sparse_scan_eligible(this)? {
+            return Ok(None);
+        }
+        let Some(cell) = this.cell else {
+            return Ok(None);
+        };
         let next = {
             let guard = self.scope.get(cell).map_err(fail_gc)?;
             guard
@@ -566,6 +581,33 @@ impl<'gc> Interp<'gc> {
                 .next()
                 .map(|(key, _)| *key)
                 .unwrap_or(len)
+        };
+        Ok(Some(next))
+    }
+
+    /// Backward counterpart of [`Interp::sparse_jump`]: the greatest present
+    /// own element index in `0..=index`, or `u32::MAX` when none exists in
+    /// range (the scan is finished). Same eligibility rules; re-validated by
+    /// callers per jump so mutation during iteration stays spec-exact.
+    pub(crate) fn sparse_jump_rev(
+        &mut self,
+        this: Val<'gc>,
+        index: u32,
+    ) -> Result<Option<u32>, Fail<'gc>> {
+        if !self.sparse_scan_eligible(this)? {
+            return Ok(None);
+        }
+        let Some(cell) = this.cell else {
+            return Ok(None);
+        };
+        let next = {
+            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            guard
+                .elements
+                .range(..=index)
+                .next_back()
+                .map(|(key, _)| *key)
+                .unwrap_or(u32::MAX)
         };
         Ok(Some(next))
     }
@@ -2388,6 +2430,17 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn make_iterator(&mut self, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.make_iterator_mode(obj, 0)
+    }
+
+    /// Array iterator with an explicit cursor kind: `0` yields values,
+    /// [`ITER_ARR_KEY`] yields indices, [`ITER_ARR_ENTRY`] yields pairs.
+    /// `Array.prototype.keys/values/entries` (ECMA-262 §23.1.5).
+    pub(crate) fn make_iterator_mode(
+        &mut self,
+        obj: Val<'gc>,
+        mode: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(target) = obj.cell else {
             return Err(self.type_error("Cannot iterate a primitive"));
         };
@@ -2396,6 +2449,7 @@ impl<'gc> Interp<'gc> {
             let mut cell = JsCell::blank(KIND_ITER);
             cell.proto = token.field(proto);
             cell.target = token.field(target);
+            cell.primitive_id = mode;
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -2415,7 +2469,7 @@ impl<'gc> Interp<'gc> {
         if mode == ITER_TA_KEY || mode == ITER_TA_ENTRY {
             return self.typed_array_iterator_step(cell, mode);
         }
-        if mode != 0 {
+        if mode != 0 && mode != ITER_ARR_KEY && mode != ITER_ARR_ENTRY {
             return self.map_iterator_step(cell, mode);
         }
         let index = self.scope.get(cell).map_err(fail_gc)?.iter_index;
@@ -2445,9 +2499,22 @@ impl<'gc> Interp<'gc> {
             self.finish_iter(cell)?;
             return self.iter_result(Val::undef(), true);
         }
-        let value = self.get_index(target_val, index)?;
-        self.bump_iter(cell)?;
-        self.iter_result(value, false)
+        let yielded = if mode == ITER_ARR_KEY {
+            self.bump_iter(cell)?;
+            Val::number(f64::from(index))
+        } else if mode == ITER_ARR_ENTRY {
+            let value = self.get_index(target_val, index)?;
+            let pair = self.new_array()?;
+            self.create_data_index(pair, 0, Val::number(f64::from(index)))?;
+            self.create_data_index(pair, 1, value)?;
+            self.bump_iter(cell)?;
+            pair
+        } else {
+            let value = self.get_index(target_val, index)?;
+            self.bump_iter(cell)?;
+            value
+        };
+        self.iter_result(yielded, false)
     }
 
     /// `%TypedArray%.prototype.keys` and `entries` (ECMA-262 §23.2.3.16, §23.2.3.7).

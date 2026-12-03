@@ -84,6 +84,21 @@ pub(crate) const N_ARR_EVERY: u32 = 128;
 pub(crate) const N_ARR_AT: u32 = 129;
 pub(crate) const N_ARR_FLAT: u32 = 130;
 pub(crate) const N_ARR_FLAT_MAP: u32 = 131;
+pub(crate) const N_ARR_REDUCE_RIGHT: u32 = 272;
+pub(crate) const N_ARR_LAST_INDEX_OF: u32 = 273;
+pub(crate) const N_ARR_FIND_LAST: u32 = 274;
+pub(crate) const N_ARR_FIND_LAST_INDEX: u32 = 275;
+pub(crate) const N_ARR_REVERSE: u32 = 276;
+pub(crate) const N_ARR_FILL: u32 = 277;
+pub(crate) const N_ARR_COPY_WITHIN: u32 = 278;
+pub(crate) const N_ARR_KEYS: u32 = 279;
+pub(crate) const N_ARR_ENTRIES: u32 = 280;
+pub(crate) const N_ARR_SPLICE: u32 = 281;
+pub(crate) const N_ARR_SORT: u32 = 282;
+pub(crate) const N_ARR_WITH: u32 = 283;
+pub(crate) const N_ARR_TO_REVERSED: u32 = 284;
+pub(crate) const N_ARR_TO_SORTED: u32 = 285;
+pub(crate) const N_ARR_TO_SPLICED: u32 = 286;
 pub(crate) const N_WEAKMAP: u32 = 132;
 pub(crate) const N_WEAKMAP_DELETE: u32 = 133;
 pub(crate) const N_WEAKMAP_GET: u32 = 134;
@@ -786,6 +801,86 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 name: "find",
                 id: N_ARR_FIND,
                 length: 1,
+            },
+            Method {
+                name: "reduceRight",
+                id: N_ARR_REDUCE_RIGHT,
+                length: 1,
+            },
+            Method {
+                name: "lastIndexOf",
+                id: N_ARR_LAST_INDEX_OF,
+                length: 1,
+            },
+            Method {
+                name: "findLast",
+                id: N_ARR_FIND_LAST,
+                length: 1,
+            },
+            Method {
+                name: "findLastIndex",
+                id: N_ARR_FIND_LAST_INDEX,
+                length: 1,
+            },
+            Method {
+                name: "reverse",
+                id: N_ARR_REVERSE,
+                length: 0,
+            },
+            Method {
+                name: "fill",
+                id: N_ARR_FILL,
+                length: 1,
+            },
+            Method {
+                name: "copyWithin",
+                id: N_ARR_COPY_WITHIN,
+                length: 2,
+            },
+            Method {
+                name: "splice",
+                id: N_ARR_SPLICE,
+                length: 2,
+            },
+            Method {
+                name: "sort",
+                id: N_ARR_SORT,
+                length: 1,
+            },
+            Method {
+                name: "with",
+                id: N_ARR_WITH,
+                length: 2,
+            },
+            Method {
+                name: "toReversed",
+                id: N_ARR_TO_REVERSED,
+                length: 0,
+            },
+            Method {
+                name: "toSorted",
+                id: N_ARR_TO_SORTED,
+                length: 1,
+            },
+            Method {
+                name: "toSpliced",
+                id: N_ARR_TO_SPLICED,
+                length: 2,
+            },
+            Method {
+                name: "values",
+                id: N_ARR_ITER,
+                length: 0,
+            },
+            Method {
+                name: "keys",
+                id: N_ARR_KEYS,
+                length: 0,
+            },
+            Method {
+                name: "entries",
+                id: N_ARR_ENTRIES,
+                length: 0,
             },
             Method {
                 name: "findIndex",
@@ -1841,6 +1936,19 @@ pub(crate) fn call<'gc>(
         N_ARR_FIND_INDEX => array_scan(vm, this, arg(0), arg(1), ArrayScan::FindIndex),
         N_ARR_SOME => array_scan(vm, this, arg(0), arg(1), ArrayScan::Some),
         N_ARR_EVERY => array_scan(vm, this, arg(0), arg(1), ArrayScan::Every),
+        N_ARR_REDUCE_RIGHT => array_reduce_right(vm, this, arg(0), args.get(1).copied()),
+        N_ARR_REVERSE => array_reverse(vm, this),
+        N_ARR_FILL => array_fill(vm, this, arg(0), arg(1), arg(2)),
+        N_ARR_COPY_WITHIN => array_copy_within(vm, this, arg(0), arg(1), arg(2)),
+        N_ARR_SPLICE => array_splice(vm, this, args),
+        N_ARR_SORT => array_sort(vm, this, arg(0)),
+        N_ARR_WITH => array_with(vm, this, arg(0), arg(1)),
+        N_ARR_TO_REVERSED => array_to_reversed(vm, this),
+        N_ARR_TO_SORTED => array_to_sorted(vm, this, arg(0)),
+        N_ARR_TO_SPLICED => array_to_spliced(vm, this, args),
+        N_ARR_LAST_INDEX_OF => array_last_index_of(vm, this, arg(0), arg(1)),
+        N_ARR_FIND_LAST => array_scan_rev(vm, this, arg(0), arg(1), ArrayScan::Find),
+        N_ARR_FIND_LAST_INDEX => array_scan_rev(vm, this, arg(0), arg(1), ArrayScan::FindIndex),
         N_ARR_AT => array_at(vm, this, arg(0)),
         N_ARR_FLAT => array_flat(vm, this, arg(0)),
         N_ARR_FLAT_MAP => array_flat_map(vm, this, arg(0), arg(1)),
@@ -1859,6 +1967,8 @@ pub(crate) fn call<'gc>(
         N_WEAKSET_HAS => vm.weak_set_has(this, arg(0)),
         N_ARR_IS_ARRAY => Ok(Val::bool(vm.is_array(arg(0))?)),
         N_ARR_ITER => make_iterator(vm, this),
+        N_ARR_KEYS => make_iterator_keys(vm, this),
+        N_ARR_ENTRIES => make_iterator_entries(vm, this),
         N_ITER_NEXT => iter_next(vm, this),
         N_STR_CHAR_AT => {
             let text = vm.string_of(this)?;
@@ -3466,6 +3576,603 @@ fn flatten_into<'gc>(
 }
 
 /// `Array.prototype.at` (ECMA-262 §23.1.3.1). A negative index counts from the end.
+/// `Array.prototype.reduceRight` (ECMA-262 §23.1.3.24). Identical to
+/// `reduce` except elements are visited in descending index order.
+fn array_reduce_right<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    callback: Val<'gc>,
+    initial: Option<Val<'gc>>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !vm.is_callable(callback)? {
+        return Err(vm.type_error("Array.prototype.reduceRight callback is not a function"));
+    }
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let mut acc = initial;
+    let mut index = len;
+    while index > 0 {
+        index -= 1;
+        if let Some(jumped) = vm.sparse_jump_rev(this, index)? {
+            if jumped == u32::MAX {
+                break;
+            }
+            index = jumped;
+        }
+        if vm.has_index(this, index)? {
+            let value = vm.get_index(this, index)?;
+            acc = Some(match acc {
+                None => value,
+                Some(prev) => vm.call_value(
+                    callback,
+                    Val::undef(),
+                    &[prev, value, Val::number(f64::from(index)), this],
+                    CallMode::Call,
+                )?,
+            });
+        }
+    }
+    acc.ok_or_else(|| vm.type_error("Reduce of empty array with no initial value"))
+}
+
+/// `Array.prototype.lastIndexOf` (ECMA-262 §23.1.3.17). The fromIndex is
+/// clamped to `len - 1` rather than `len`; negative values count back from
+/// the end, and a still-negative result means no search happens at all.
+fn array_last_index_of<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    search: Val<'gc>,
+    from: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    if len == 0 {
+        return Ok(Val::number(-1.0));
+    }
+    let n = if vm.is_undefined(from) {
+        f64::from(len) - 1.0
+    } else {
+        vm.to_integer(from)?
+    };
+    let len_f = f64::from(len);
+    let start = if n == f64::INFINITY || n >= len_f {
+        len - 1
+    } else if n == f64::NEG_INFINITY {
+        return Ok(Val::number(-1.0));
+    } else if n >= 0.0 {
+        value::to_uint32(n).min(len - 1)
+    } else {
+        let back = len_f + n;
+        if back < 0.0 {
+            return Ok(Val::number(-1.0));
+        }
+        value::to_uint32(back)
+    };
+    let mut index = start;
+    loop {
+        if let Some(jumped) = vm.sparse_jump_rev(this, index)? {
+            if jumped == u32::MAX {
+                break;
+            }
+            index = jumped;
+        }
+        if vm.has_index(this, index)? {
+            let value = vm.get_index(this, index)?;
+            if vm.strict_eq(value, search)? {
+                return Ok(Val::number(f64::from(index)));
+            }
+        }
+        if index == 0 {
+            break;
+        }
+        index -= 1;
+    }
+    Ok(Val::number(-1.0))
+}
+
+/// `Array.prototype.findLast` / `findLastIndex` (ECMA-262 §23.1.3.10-11).
+/// The descending counterpart of [`array_scan`].
+fn array_scan_rev<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    callback: Val<'gc>,
+    this_arg: Val<'gc>,
+    scan: ArrayScan,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !vm.is_callable(callback)? {
+        return Err(vm.type_error("Array.prototype.findLast callback is not a function"));
+    }
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let mut index = len;
+    while index > 0 {
+        index -= 1;
+        if let Some(jumped) = vm.sparse_jump_rev(this, index)? {
+            if jumped == u32::MAX {
+                break;
+            }
+            index = jumped;
+        }
+        if vm.has_index(this, index)? {
+            let value = vm.get_index(this, index)?;
+            let hit = vm.call_value(
+                callback,
+                this_arg,
+                &[value, Val::number(f64::from(index)), this],
+                CallMode::Call,
+            )?;
+            let yes = vm.to_boolean(hit)?;
+            match scan {
+                ArrayScan::Find if yes => return Ok(value),
+                ArrayScan::FindIndex if yes => return Ok(Val::number(f64::from(index))),
+                _ => {}
+            }
+        }
+    }
+    Ok(match scan {
+        ArrayScan::Find => Val::undef(),
+        _ => Val::number(-1.0),
+    })
+}
+
+/// `Array.prototype.reverse` (ECMA-262 §23.1.3.25). Element pairs are
+/// swapped with full hole-preserving delete/set semantics; when the array is
+/// huge and sparse the equivalent key bijection `k -> len-1-k` is applied to
+/// present elements directly, which is indistinguishable because no user
+/// code can observe plain-data intermediate states.
+fn array_reverse<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    if len > 65536 && vm.sparse_jump(this, 0, len)?.is_some() {
+        let mut present = Vec::new();
+        let mut index = 0u32;
+        while index < len {
+            if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+                if jumped >= len {
+                    break;
+                }
+                index = jumped;
+            }
+            if vm.has_index(this, index)? {
+                present.push((index, vm.get_index(this, index)?));
+            }
+            index = index.saturating_add(1);
+        }
+        for (key, _) in &present {
+            vm.delete_index(this, *key)?;
+        }
+        for (key, value) in present {
+            vm.set_index(this, len - 1 - key, value)?;
+        }
+        return Ok(this);
+    }
+    let mut lower = 0u32;
+    while lower < len / 2 {
+        let upper = len - lower - 1;
+        let lower_exists = vm.has_index(this, lower)?;
+        let upper_exists = vm.has_index(this, upper)?;
+        let lower_value = if lower_exists {
+            vm.get_index(this, lower)?
+        } else {
+            Val::undef()
+        };
+        let upper_value = if upper_exists {
+            vm.get_index(this, upper)?
+        } else {
+            Val::undef()
+        };
+        match (lower_exists, upper_exists) {
+            (true, true) => {
+                vm.set_index(this, lower, upper_value)?;
+                vm.set_index(this, upper, lower_value)?;
+            }
+            (true, false) => {
+                vm.set_index(this, upper, lower_value)?;
+                vm.delete_index(this, lower)?;
+            }
+            (false, true) => {
+                vm.set_index(this, lower, upper_value)?;
+                vm.delete_index(this, upper)?;
+            }
+            (false, false) => {}
+        }
+        lower += 1;
+    }
+    Ok(this)
+}
+
+/// `Array.prototype.fill` (ECMA-262 §23.1.3.6). Fills are dense writes: the
+/// output range inherently costs one store per index in every engine.
+fn array_fill<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    value: Val<'gc>,
+    start: Val<'gc>,
+    end: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let start = clamp_index(
+        len,
+        if vm.is_undefined(start) {
+            0.0
+        } else {
+            vm.to_integer(start)?
+        },
+    );
+    let end = clamp_index(
+        len,
+        if vm.is_undefined(end) {
+            f64::from(len)
+        } else {
+            vm.to_integer(end)?
+        },
+    );
+    let mut index = start;
+    while index < end {
+        vm.set_index(this, index, value)?;
+        index += 1;
+    }
+    Ok(this)
+}
+
+/// `Array.prototype.copyWithin` (ECMA-262 §23.1.3.3). Copy direction is
+/// significant when the ranges overlap; holes in the source delete the
+/// corresponding target elements.
+fn array_copy_within<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    target: Val<'gc>,
+    from: Val<'gc>,
+    end: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let to = clamp_index(len, vm.to_integer(target)?);
+    let from = clamp_index(len, vm.to_integer(from)?);
+    let final_ = clamp_index(
+        len,
+        if vm.is_undefined(end) {
+            f64::from(len)
+        } else {
+            vm.to_integer(end)?
+        },
+    );
+    let count = final_.saturating_sub(from).min(len - to.min(len));
+    if count == 0 || to >= len {
+        return Ok(this);
+    }
+    let backward = from < to && to < from + count;
+    if backward {
+        let mut step = count;
+        while step > 0 {
+            step -= 1;
+            let from_i = from + step;
+            let to_i = to + step;
+            if vm.has_index(this, from_i)? {
+                let value = vm.get_index(this, from_i)?;
+                vm.set_index(this, to_i, value)?;
+            } else {
+                vm.delete_index(this, to_i)?;
+            }
+        }
+    } else {
+        for step in 0..count {
+            let from_i = from + step;
+            let to_i = to + step;
+            if vm.has_index(this, from_i)? {
+                let value = vm.get_index(this, from_i)?;
+                vm.set_index(this, to_i, value)?;
+            } else {
+                vm.delete_index(this, to_i)?;
+            }
+        }
+    }
+    Ok(this)
+}
+
+/// `Array.prototype.splice` (ECMA-262 §23.1.3.29). The deleted segment is
+/// copied out dense-with-holes first, then the tail is shifted in whichever
+/// direction the length delta requires — right shifts walk backward so no
+/// element is overwritten before it is read.
+fn array_splice<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    args: &[Val<'gc>],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let arg = |i: usize| args.get(i).copied().unwrap_or_else(Val::undef);
+    let actual_start = clamp_index(
+        len,
+        if args.is_empty() {
+            0.0
+        } else {
+            vm.to_integer(arg(0))?
+        },
+    );
+    let (insert_count, delete_count) = match args.len() {
+        0 => (0u32, 0u32),
+        1 => (0, len - actual_start),
+        n => {
+            let dc =
+                clamp_index(len - actual_start, vm.to_integer(arg(1))?).min(len - actual_start);
+            ((n - 2) as u32, dc)
+        }
+    };
+    let removed = vm.new_array()?;
+    for k in 0..delete_count {
+        let from = actual_start + k;
+        if vm.has_index(this, from)? {
+            let value = vm.get_index(this, from)?;
+            vm.create_data_index(removed, k, value)?;
+        }
+    }
+    vm.set_length(removed, f64::from(delete_count))?;
+    if insert_count < delete_count {
+        let shift = delete_count - insert_count;
+        let mut k = actual_start;
+        while k < len - delete_count {
+            let from = k + delete_count;
+            let to = k + insert_count;
+            if vm.has_index(this, from)? {
+                let value = vm.get_index(this, from)?;
+                vm.set_index(this, to, value)?;
+            } else {
+                vm.delete_index(this, to)?;
+            }
+            k += 1;
+        }
+        let mut k = len;
+        while k > len - shift {
+            k -= 1;
+            vm.delete_index(this, k)?;
+        }
+    } else if insert_count > delete_count {
+        let mut k = len - delete_count;
+        while k > actual_start {
+            let from = k + delete_count - 1;
+            let to = k + insert_count - 1;
+            if vm.has_index(this, from)? {
+                let value = vm.get_index(this, from)?;
+                vm.set_index(this, to, value)?;
+            } else {
+                vm.delete_index(this, to)?;
+            }
+            k -= 1;
+        }
+    }
+    for (i, item) in args.iter().skip(2).enumerate() {
+        vm.set_index(this, actual_start + i as u32, *item)?;
+    }
+    vm.set_length(this, f64::from(len - delete_count + insert_count))?;
+    Ok(removed)
+}
+
+/// `Array.prototype.sort` (ECMA-262 §23.1.3.30). Present values are snapshotted
+/// before any comparator call, sorted stably — `undefined` always orders after
+/// defined values and never reaches the comparator — written back densely, and
+/// the positions beyond the sorted count are deleted so holes stay holes.
+fn array_sort<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    comparator: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let has_comparator = !vm.is_undefined(comparator);
+    if has_comparator && !vm.is_callable(comparator)? {
+        return Err(vm.type_error("Array.prototype.sort comparator is not a function"));
+    }
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let mut items: Vec<Val<'gc>> = Vec::new();
+    let mut index = 0u32;
+    while index < len {
+        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped >= len {
+                break;
+            }
+            index = jumped;
+        }
+        if vm.has_index(this, index)? {
+            items.push(vm.get_index(this, index)?);
+        }
+        index = index.saturating_add(1);
+    }
+    // Bottom-up stable merge sort driven manually so comparator errors
+    // propagate immediately: the first thrown error aborts the sort.
+    let mut failure: Option<Fail<'gc>> = None;
+    let mut list: Vec<Val<'gc>> = Vec::new();
+    list.extend_from_slice(&items);
+    let len_items = list.len();
+    let mut width = 1usize;
+    let mut scratch: Vec<Val<'gc>> = Vec::new();
+    scratch.extend_from_slice(&list);
+    'outer: while width < len_items {
+        let mut i = 0usize;
+        while i < len_items {
+            let mid = (i + width).min(len_items);
+            let end = (i + 2 * width).min(len_items);
+            let (mut l, mut r, mut w) = (i, mid, i);
+            while l < mid && r < end {
+                let ord = match sort_compare(vm, list[l], list[r], comparator, has_comparator) {
+                    Ok(ord) => ord,
+                    Err(err) => {
+                        failure = Some(err);
+                        break 'outer;
+                    }
+                };
+                if ord == std::cmp::Ordering::Greater {
+                    scratch[w] = list[r];
+                    r += 1;
+                } else {
+                    scratch[w] = list[l];
+                    l += 1;
+                }
+                w += 1;
+            }
+            while l < mid {
+                scratch[w] = list[l];
+                l += 1;
+                w += 1;
+            }
+            while r < end {
+                scratch[w] = list[r];
+                r += 1;
+                w += 1;
+            }
+            i += 2 * width;
+        }
+        list.copy_from_slice(&scratch);
+        width *= 2;
+    }
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    let count = list.len() as u32;
+    for (i, value) in list.iter().enumerate() {
+        vm.set_index(this, i as u32, *value)?;
+    }
+    let mut k = count;
+    while k < len {
+        vm.delete_index(this, k)?;
+        k += 1;
+    }
+    Ok(this)
+}
+
+/// The shared sort ordering (ECMA-262 §23.1.3.30 `SortCompare`): `undefined`
+/// never reaches the comparator, and the default ordering compares string
+/// conversions by UTF-16 code unit.
+fn sort_compare<'gc>(
+    vm: &mut Interp<'gc>,
+    x: Val<'gc>,
+    y: Val<'gc>,
+    comparator: Val<'gc>,
+    has_comparator: bool,
+) -> Result<std::cmp::Ordering, Fail<'gc>> {
+    let x_undef = vm.is_undefined(x);
+    let y_undef = vm.is_undefined(y);
+    if x_undef && y_undef {
+        return Ok(std::cmp::Ordering::Equal);
+    }
+    if x_undef {
+        return Ok(std::cmp::Ordering::Greater);
+    }
+    if y_undef {
+        return Ok(std::cmp::Ordering::Less);
+    }
+    if has_comparator {
+        let result = vm.call_value(comparator, Val::undef(), &[x, y], CallMode::Call)?;
+        let n = vm.to_number(result)?;
+        if n == 0.0 || n.is_nan() {
+            return Ok(std::cmp::Ordering::Equal);
+        }
+        return Ok(if n < 0.0 {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        });
+    }
+    let xs = vm.to_string(x)?;
+    let ys = vm.to_string(y)?;
+    let xu: Vec<u16> = xs.encode_utf16().collect();
+    let yu: Vec<u16> = ys.encode_utf16().collect();
+    Ok(xu.cmp(&yu))
+}
+
+/// Reads every index in `0..len` through the prototype chain — the copying
+/// semantics shared by the immutable array methods, whose outputs are dense
+/// even where the input has holes (ECMA-262 §23.1.3.34-38).
+fn dense_copy<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>, len: u32) -> Result<Val<'gc>, Fail<'gc>> {
+    let out = vm.new_array()?;
+    let mut index = 0u32;
+    while index < len {
+        let value = vm.get_index(this, index)?;
+        vm.create_data_index(out, index, value)?;
+        index = index.saturating_add(1);
+    }
+    vm.set_length(out, f64::from(len))?;
+    Ok(out)
+}
+
+/// `Array.prototype.with` (ECMA-262 §23.1.3.38). Unlike `[[Set]]`, an
+/// out-of-range index is a RangeError rather than a length extension.
+fn array_with<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    index: Val<'gc>,
+    value: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let n = vm.to_integer(index)?;
+    let len_f = f64::from(len);
+    let actual = if n >= 0.0 {
+        if n == f64::INFINITY || n >= len_f {
+            return Err(vm.range_error("Invalid index"));
+        }
+        value::to_uint32(n)
+    } else {
+        let back = len_f + n;
+        if n == f64::NEG_INFINITY || back < 0.0 {
+            return Err(vm.range_error("Invalid index"));
+        }
+        value::to_uint32(back)
+    };
+    let out = dense_copy(vm, this, len)?;
+    vm.create_data_index(out, actual, value)?;
+    Ok(out)
+}
+
+/// `Array.prototype.toReversed` (ECMA-262 §23.1.3.34). The copy is dense:
+/// holes reverse into `undefined` values, not holes.
+fn array_to_reversed<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let out = vm.new_array()?;
+    let mut index = 0u32;
+    while index < len {
+        let value = vm.get_index(this, index)?;
+        vm.create_data_index(out, len - 1 - index, value)?;
+        index = index.saturating_add(1);
+    }
+    vm.set_length(out, f64::from(len))?;
+    Ok(out)
+}
+
+/// `Array.prototype.toSorted` (ECMA-262 §23.1.3.35). Sorts a dense copy, so
+/// holes participate as `undefined` values and order before the end exactly
+/// like real undefineds.
+fn array_to_sorted<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    comparator: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let has_comparator = !vm.is_undefined(comparator);
+    if has_comparator && !vm.is_callable(comparator)? {
+        return Err(vm.type_error("Array.prototype.toSorted comparator is not a function"));
+    }
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let out = dense_copy(vm, this, len)?;
+    let sorted = array_sort(vm, out, comparator)?;
+    Ok(sorted)
+}
+
+/// `Array.prototype.toSpliced` (ECMA-262 §23.1.3.36). Splices a dense copy;
+/// the result length is `len - deleteCount + insertCount`.
+fn array_to_spliced<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    args: &[Val<'gc>],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = value::to_uint32(vm.length_of(this)?);
+    let copy = dense_copy(vm, this, len)?;
+    array_splice(vm, copy, args)?;
+    Ok(copy)
+}
+
 fn array_at<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
@@ -3597,6 +4304,20 @@ fn array_concat<'gc>(
 fn make_iterator<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
     let obj = vm.to_object(this)?;
     vm.make_iterator(obj)
+}
+
+/// `Array.prototype.keys` (ECMA-262 §23.1.5.1). Holes yield their indices;
+/// the iterator is live against the target array.
+fn make_iterator_keys<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let obj = vm.to_object(this)?;
+    vm.make_iterator_mode(obj, 8)
+}
+
+/// `Array.prototype.entries` (ECMA-262 §23.1.5.3). Yields `[index, value]`
+/// pairs, with holes reading as `undefined` values.
+fn make_iterator_entries<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let obj = vm.to_object(this)?;
+    vm.make_iterator_mode(obj, 9)
 }
 
 fn iter_next<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {

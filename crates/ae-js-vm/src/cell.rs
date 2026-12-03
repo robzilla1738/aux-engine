@@ -106,6 +106,10 @@ pub(crate) const ITER_SET_ENTRY: u32 = 5;
 pub(crate) const ITER_TA_KEY: u32 = 6;
 /// `%TypedArray%.prototype.entries`. Each yield is `[index, value]`.
 pub(crate) const ITER_TA_ENTRY: u32 = 7;
+/// Iterator cursor kind for `Array.prototype.keys` — yields indices.
+pub(crate) const ITER_ARR_KEY: u32 = 8;
+/// Iterator cursor kind for `Array.prototype.entries` — yields `[index, value]` pairs.
+pub(crate) const ITER_ARR_ENTRY: u32 = 9;
 
 /// `var`
 pub(crate) const BIND_VAR: u8 = 0;

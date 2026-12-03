@@ -2092,15 +2092,29 @@ impl<'a> Parser<'a> {
             let (key, name_hint, kind, method_async, async_generator) =
                 self.parse_class_key(depth)?;
             let method_generator = method_generator || async_generator;
-            if self.cur.kind == Tok::Eq
-                || self.cur.kind == Tok::Semi
-                || self.cur.kind == Tok::RBrace
-            {
+            // ECMA-262 §15.7: the field/method decision is lexical. Getters
+            // and setters are always methods; anything else whose next token
+            // is not `(` is a field — the element terminates by semicolon,
+            // `}`, or ASI at a newline. `foo\n()` stays a method because
+            // MethodDefinition carries no newline restriction before the
+            // parameter list, while `foo\n["x"]` is a bare field followed
+            // by a computed-key element.
+            let is_getset = matches!(kind, MethodKind::Getter | MethodKind::Setter);
+            if !is_getset && self.cur.kind != Tok::LParen {
                 let init = if self.bump_if(Tok::Eq)? {
                     Some(self.parse_assign(depth + 1, true)?)
                 } else {
                     None
                 };
+                // Field termination is mandatory (§12.16 ASI rules): an
+                // explicit semicolon, the closing brace, or a newline. Two
+                // keys on one line — `class C { a b }` — are a syntax error.
+                if self.cur.kind != Tok::Semi
+                    && self.cur.kind != Tok::RBrace
+                    && !self.cur.newline_before
+                {
+                    return Err(self.err("expected ';' after class field"));
+                }
                 elements.push(ClassElement::Field {
                     key,
                     init,

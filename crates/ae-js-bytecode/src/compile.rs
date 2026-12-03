@@ -1145,14 +1145,14 @@ impl Compiler {
     }
 
     fn compile_class_stmt(&mut self, class: &Class) -> Result<(), CompileError> {
-        let value = self.compile_class(class)?;
+        let value = self.compile_class(class, None)?;
         if let Some(name) = &class.name {
             self.init_name(name, value)?;
         }
         Ok(())
     }
 
-    fn compile_class(&mut self, class: &Class) -> Result<u32, CompileError> {
+    fn compile_class(&mut self, class: &Class, hint: Option<&str>) -> Result<u32, CompileError> {
         self.enter();
         if let Some(name) = &class.name {
             self.declare(name, DECL_CONST)?;
@@ -1179,9 +1179,13 @@ impl Compiler {
             }
         }
         let ctor_idx = if let Some(func) = ctor_func {
-            self.prepare_func(func, Role::Constructor { derived })?
+            self.prepare_func(
+                func,
+                Role::Constructor { derived },
+                class.name.as_deref().or(hint),
+            )?
         } else {
-            self.synthetic_constructor(derived)?
+            self.synthetic_constructor(derived, class.name.as_deref().or(hint))?
         };
         let ctor = self.reg()?;
         let ctor_id = u32::try_from(ctor_idx).map_err(|_| err("function index overflow"))?;
@@ -1383,9 +1387,13 @@ impl Compiler {
         Ok(idx)
     }
 
-    fn synthetic_constructor(&mut self, derived: bool) -> Result<usize, CompileError> {
+    fn synthetic_constructor(
+        &mut self,
+        derived: bool,
+        hint: Option<&str>,
+    ) -> Result<usize, CompileError> {
         let idx = self.push_func(FuncMeta {
-            name: Some("constructor".to_owned()),
+            name: hint.map(std::borrow::ToOwned::to_owned),
             length: 0,
             strict: true,
             arrow: false,
@@ -1416,8 +1424,13 @@ impl Compiler {
         Ok(idx)
     }
 
-    fn prepare_func(&mut self, func: &Func, role: Role) -> Result<usize, CompileError> {
-        let idx = self.function_index(func, role, None)?;
+    fn prepare_func(
+        &mut self,
+        func: &Func,
+        role: Role,
+        hint: Option<&str>,
+    ) -> Result<usize, CompileError> {
+        let idx = self.function_index(func, role, hint)?;
         Ok(idx)
     }
 
@@ -1550,6 +1563,7 @@ impl Compiler {
         match expr {
             Expr::Function(func) => self.compile_func(func, Role::Function, Some(hint)),
             Expr::Arrow(func) => self.compile_func(func, Role::Arrow, Some(hint)),
+            Expr::Class(class) => self.compile_class(class, Some(hint)),
             _ => self.compile_expr(expr),
         }
     }
@@ -1683,7 +1697,7 @@ impl Compiler {
             Expr::Object(props) => self.compile_object(props),
             Expr::Function(func) => self.compile_func(func, Role::Function, None),
             Expr::Arrow(func) => self.compile_func(func, Role::Arrow, None),
-            Expr::Class(class) => self.compile_class(class),
+            Expr::Class(class) => self.compile_class(class, None),
             Expr::Unary { op, argument } => self.compile_unary(*op, argument),
             Expr::Update {
                 op,

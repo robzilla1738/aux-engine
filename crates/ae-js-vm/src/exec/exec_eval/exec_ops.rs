@@ -5965,7 +5965,11 @@ impl<'gc> Interp<'gc> {
             self.closed_iters.push(raw);
         }
         self.scope
-            .mutate_cell(cell, |object, _| object.iter_done = true)
+            .mutate_cell(cell, |object, _| {
+                if object.kind == KIND_ITER {
+                    object.iter_done = true;
+                }
+            })
             .map_err(fail_gc)?;
         Ok(())
     }

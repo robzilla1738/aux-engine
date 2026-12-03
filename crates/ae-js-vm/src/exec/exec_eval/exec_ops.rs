@@ -2844,6 +2844,90 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
+    /// Spec: ECMA-262 §22.1.2.1 `Array.from ( items [ , mapfn [ , thisArg ] ] )`.
+    /// Iterables are consumed through @@iterator; everything else is read as
+    /// an array-like through its length. Each element is optionally mapped
+    /// and installed with CreateDataPropertyOrThrow semantics.
+    pub(crate) fn array_from(
+        &mut self,
+        items: Val<'gc>,
+        mapfn: Val<'gc>,
+        this_arg: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let mapping = !self.is_undefined(mapfn);
+        if mapping && !self.is_callable(mapfn)? {
+            return Err(self.type_error("Array.from mapfn is not a function"));
+        }
+        let iter_method = self.get(items, PKey::Sym(SYM_ITERATOR), items)?;
+        let has_iter = !self.is_nullish(iter_method);
+        let out = self.new_array()?;
+        if has_iter {
+            if !self.is_callable(iter_method)? {
+                return Err(self.type_error("Array.from target is not iterable"));
+            }
+            let iter = self.call_value(iter_method, items, &[], CallMode::Call)?;
+            if !self.is_object(iter)? {
+                return Err(self.type_error("Array.from iterator is not an object"));
+            }
+            let next = self.get_str(iter, "next")?;
+            let mut k: u32 = 0;
+            loop {
+                if k == u32::MAX {
+                    return Err(self.type_error("Array.from result too long"));
+                }
+                let result = self.call_value(next, iter, &[], CallMode::Call)?;
+                if !self.is_object(result)? {
+                    return Err(self.type_error("Array.from iterator result is not an object"));
+                }
+                let done_raw = self.get_str(result, "done")?;
+                if self.to_boolean(done_raw)? {
+                    break;
+                }
+                let value = self.get_str(result, "value")?;
+                let mapped = if mapping {
+                    self.call_value(
+                        mapfn,
+                        this_arg,
+                        &[value, Val::number(f64::from(k))],
+                        CallMode::Call,
+                    )?
+                } else {
+                    value
+                };
+                self.create_data_str(out, &k.to_string(), mapped)?;
+                k += 1;
+            }
+            self.set_length(out, f64::from(k))?;
+            return Ok(out);
+        }
+        let len_raw = self.get_str(items, "length")?;
+        let len_num = self.to_number(len_raw)?;
+        let len = if len_num.is_nan() || len_num <= 0.0 {
+            0.0
+        } else {
+            len_num.floor().min(9007199254740991.0)
+        };
+        let mut k: u32 = 0;
+        while f64::from(k) < len {
+            let key = k.to_string();
+            let value = self.get_str(items, &key)?;
+            let mapped = if mapping {
+                self.call_value(
+                    mapfn,
+                    this_arg,
+                    &[value, Val::number(f64::from(k))],
+                    CallMode::Call,
+                )?
+            } else {
+                value
+            };
+            self.create_data_str(out, &key, mapped)?;
+            k += 1;
+        }
+        self.set_length(out, len)?;
+        Ok(out)
+    }
+
     /// Shared entry for the mapping family (`map`, `filter`, `flatMap`):
     /// receiver object + callable callback, then the helper object.
     pub(crate) fn iter_mapper_entry(

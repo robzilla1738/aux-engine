@@ -584,6 +584,300 @@ impl<'gc> Interp<'gc> {
         native::apply_new_target(self, Val::from_cell(cell), new_target)
     }
 
+    /// Decode options for the base64 proposal: alphabet selects the digit
+    /// table, lastChunkHandling controls trailing-padding strictness.
+    fn u8_decode_options(
+        &mut self,
+        options: Val<'gc>,
+        base64: bool,
+    ) -> Result<(bool, String), Fail<'gc>> {
+        let mut url = false;
+        let mut chunk = "loose".to_owned();
+        if !self.is_undefined(options) {
+            if !self.is_object(options)? {
+                return Err(self.type_error("options must be an object"));
+            }
+            if base64 {
+                let alpha = self.get_str(options, "alphabet")?;
+                if !self.is_undefined(alpha) {
+                    let text = self.to_string(alpha)?;
+                    if text == "base64url" {
+                        url = true;
+                    } else if text != "base64" {
+                        return Err(self.type_error("alphabet must be base64 or base64url"));
+                    }
+                }
+            }
+            let handling = self.get_str(options, "lastChunkHandling")?;
+            if !self.is_undefined(handling) {
+                let text = self.to_string(handling)?;
+                if text == "strict" || text == "stop-before-partial" {
+                    chunk = text;
+                } else if text != "loose" {
+                    return Err(self.type_error("invalid lastChunkHandling"));
+                }
+            }
+        }
+        Ok((url, chunk))
+    }
+
+    /// Base64 decode per the uint8array-base64 proposal: ASCII whitespace
+    /// skips, digits map through the selected alphabet, padding validates
+    /// per the chunk handling mode.
+    fn base64_decode(
+        &mut self,
+        text: &str,
+        url: bool,
+        chunk: &str,
+    ) -> Result<(Vec<u8>, usize), Fail<'gc>> {
+        let mut out = Vec::new();
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        let mut position = 0usize;
+        let mut padding = 0usize;
+        let chars: Vec<char> = text.chars().collect();
+        let mut consumed = chars.len();
+        for ch in &chars {
+            position += 1;
+            if matches!(ch, '\u{9}' | '\u{a}' | '\u{c}' | '\u{d}' | '\u{20}') {
+                continue;
+            }
+            if *ch == '=' {
+                padding += 1;
+                if padding > 2 {
+                    return Err(self.syntax_error("Invalid base64 padding"));
+                }
+                continue;
+            }
+            if padding > 0 {
+                return Err(self.syntax_error("Invalid base64 character after padding"));
+            }
+            let digit = match ch {
+                'A'..='Z' => *ch as u32 - 'A' as u32,
+                'a'..='z' => *ch as u32 - 'a' as u32 + 26,
+                '0'..='9' => *ch as u32 - '0' as u32 + 52,
+                '+' if !url => 62,
+                '/' if !url => 63,
+                '-' if url => 62,
+                '_' if url => 63,
+                _ => {
+                    if chunk == "stop-before-partial" {
+                        consumed = position - 1;
+                        break;
+                    }
+                    return Err(self.syntax_error("Invalid base64 character"));
+                }
+            };
+            acc = (acc << 6) | digit;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((acc >> bits) & 0xff) as u8);
+            }
+        }
+        if bits >= 6 || padding == 1 {
+            if chunk == "strict" {
+                return Err(self.syntax_error("Truncated base64 input"));
+            }
+        }
+        Ok((out, consumed))
+    }
+
+    fn base64_encode(&mut self, bytes: &[u8], url: bool) -> String {
+        let digits: &[u8] = if url {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        } else {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        };
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let a = u32::from(chunk[0]);
+            let b = u32::from(*chunk.get(1).unwrap_or(&0));
+            let c = u32::from(*chunk.get(2).unwrap_or(&0));
+            let n = (a << 16) | (b << 8) | c;
+            out.push(digits[(n >> 18) as usize & 63] as char);
+            out.push(digits[(n >> 12) as usize & 63] as char);
+            if chunk.len() > 1 {
+                out.push(digits[(n >> 6) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(digits[n as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn hex_decode(&mut self, text: &str) -> Result<Vec<u8>, Fail<'gc>> {
+        let chars: Vec<char> = text.chars().collect();
+        if !chars.len().is_multiple_of(2) {
+            return Err(self.syntax_error("Hex input must have even length"));
+        }
+        let mut out = Vec::new();
+        for pair in chars.chunks(2) {
+            let hi = pair[0].to_digit(16);
+            let lo = pair[1].to_digit(16);
+            match (hi, lo) {
+                (Some(hi), Some(lo)) => out.push(((hi << 4) | lo) as u8),
+                _ => return Err(self.syntax_error("Invalid hex character")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Uint8Array.fromBase64` / `fromHex`: decode the string and produce a
+    /// fresh Uint8Array over the bytes.
+    pub(crate) fn u8_from_encoded(
+        &mut self,
+        input: Val<'gc>,
+        options: Val<'gc>,
+        base64: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let text = self.to_string(input)?;
+        let bytes = if base64 {
+            let (url, chunk) = self.u8_decode_options(options, true)?;
+            self.base64_decode(&text, url, &chunk)?.0
+        } else {
+            self.hex_decode(&text)?
+        };
+        let len = bytes.len() as u64;
+        let buffer = self.alloc_buffer(len, None, Some(bytes))?;
+        self.uint8_view_over(buffer, len)
+    }
+
+    /// Shared view construction for fresh Uint8Array results.
+    fn uint8_view_over(
+        &mut self,
+        buffer: Gc<'gc, JsCell>,
+        len: u64,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let kind = crate::buffer::EL_UINT8;
+        let proto = self
+            .typed_protos
+            .get(usize::try_from(kind).unwrap_or(usize::MAX))
+            .copied()
+            .ok_or_else(|| self.type_error("bad typed array kind"))?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_TYPED_ARRAY);
+            cell.proto = token.field(proto);
+            cell.primitive_id = kind;
+            cell.number = 0.0;
+            cell.length = len as f64;
+            cell.target = token.field(buffer);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// Read the raw bytes of a Uint8Array receiver.
+    fn u8_bytes_of(&mut self, this: Val<'gc>) -> Result<(Vec<u8>, View<'gc>), Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("not a typed array"));
+        };
+        if self.cell_kind(this)? != Some(KIND_TYPED_ARRAY)
+            || self.cell_u32(cell)? != crate::buffer::EL_UINT8
+        {
+            return Err(self.type_error("receiver must be a Uint8Array"));
+        }
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        let info = self.buf_of(view.buffer)?;
+        let count = self.element_count(cell)?;
+        let bytes = self.read_span(info.handle, view.offset, count)?;
+        Ok((bytes, view))
+    }
+
+    /// `toBase64` / `toHex` instance encoders.
+    pub(crate) fn u8_to_encoded(
+        &mut self,
+        this: Val<'gc>,
+        options: Val<'gc>,
+        base64: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (bytes, _) = self.u8_bytes_of(this)?;
+        let out = if base64 {
+            let mut url = false;
+            if !self.is_undefined(options) {
+                if !self.is_object(options)? {
+                    return Err(self.type_error("options must be an object"));
+                }
+                let alpha = self.get_str(options, "alphabet")?;
+                if !self.is_undefined(alpha) {
+                    let text = self.to_string(alpha)?;
+                    if text == "base64url" {
+                        url = true;
+                    } else if text != "base64" {
+                        return Err(self.type_error("alphabet must be base64 or base64url"));
+                    }
+                }
+            }
+            self.base64_encode(&bytes, url)
+        } else {
+            {
+                use std::fmt::Write as _;
+                bytes.iter().fold(String::new(), |mut acc, b| {
+                    let _ = write!(acc, "{b:02x}");
+                    acc
+                })
+            }
+        };
+        self.new_string(&out)
+    }
+
+    /// `setFromBase64` / `setFromHex`: decode into the existing view,
+    /// returning `{read, written}` counts per the proposal.
+    pub(crate) fn u8_set_from_encoded(
+        &mut self,
+        this: Val<'gc>,
+        input: Val<'gc>,
+        options: Val<'gc>,
+        base64: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let text = self.to_string(input)?;
+        let (bytes, view) = self.u8_bytes_of(this)?;
+        let capacity = bytes.len() as u64;
+        let (decoded, read) = if base64 {
+            let (url, chunk) = self.u8_decode_options(options, true)?;
+            self.base64_decode(&text, url, &chunk)?
+        } else {
+            (self.hex_decode(&text)?, text.len())
+        };
+        // Capacity-aware truncation: the write fills complete decode quanta
+        // only — the first quantum whose bytes would overflow the target is
+        // not written at all, and `read` counts exactly the input consumed
+        // by the written portion (ECMA-262 proposal-uint8array-base64).
+        let unit = if base64 { 3usize } else { 1 };
+        let char_unit = if base64 { 4usize } else { 2 };
+        let fitting = if decoded.is_empty() {
+            0
+        } else {
+            let full = decoded.len() / unit;
+            let mut quanta = full;
+            if quanta * unit > capacity as usize {
+                quanta = capacity as usize / unit;
+            }
+            quanta
+        };
+        let written_len = fitting * unit;
+        let truncated = &decoded[..written_len];
+        let info = self.buf_of(view.buffer)?;
+        self.write_span(info.handle, view.offset, truncated)?;
+        let result = self.new_object()?;
+        let read_chars = if written_len == decoded.len() {
+            read
+        } else {
+            fitting * char_unit
+        };
+        let read_val = self.num_val(read_chars as f64);
+        let written_val = self.num_val(written_len as f64);
+        self.create_data_property_or_throw(result, &PKey::Str("read".to_owned()), read_val)?;
+        self.create_data_property_or_throw(result, &PKey::Str("written".to_owned()), written_val)?;
+        Ok(result)
+    }
+
     fn alloc_buffer(
         &mut self,
         len: u64,

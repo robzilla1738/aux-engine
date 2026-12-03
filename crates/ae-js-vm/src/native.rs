@@ -399,6 +399,12 @@ pub(crate) const N_MATH_ATANH: u32 = 433;
 pub(crate) const N_OBJ_GROUP_BY: u32 = 434;
 pub(crate) const N_MAP_GROUP_BY: u32 = 435;
 pub(crate) const N_REGEXP_ESCAPE: u32 = 436;
+pub(crate) const N_U8_FROM_BASE64: u32 = 437;
+pub(crate) const N_U8_FROM_HEX: u32 = 438;
+pub(crate) const N_U8_TO_BASE64: u32 = 439;
+pub(crate) const N_U8_TO_HEX: u32 = 440;
+pub(crate) const N_U8_SET_FROM_BASE64: u32 = 441;
+pub(crate) const N_U8_SET_FROM_HEX: u32 = 442;
 pub(crate) const N_JSON_PARSE: u32 = 92;
 pub(crate) const N_ITERATOR_CONCAT: u32 = 403;
 pub(crate) const N_ITERATOR_ZIP: u32 = 404;
@@ -2435,6 +2441,12 @@ pub(crate) fn call<'gc>(
         N_OBJ_GROUP_BY => vm.group_by(arg(0), arg(1), false),
         N_MAP_GROUP_BY => vm.group_by(arg(0), arg(1), true),
         N_REGEXP_ESCAPE => vm.regexp_escape(arg(0)),
+        N_U8_FROM_BASE64 => vm.u8_from_encoded(arg(0), arg(1), true),
+        N_U8_FROM_HEX => vm.u8_from_encoded(arg(0), arg(1), false),
+        N_U8_TO_BASE64 => vm.u8_to_encoded(this, arg(0), true),
+        N_U8_TO_HEX => vm.u8_to_encoded(this, arg(0), false),
+        N_U8_SET_FROM_BASE64 => vm.u8_set_from_encoded(this, arg(0), arg(1), true),
+        N_U8_SET_FROM_HEX => vm.u8_set_from_encoded(this, arg(0), arg(1), false),
         N_OBJ_ASSIGN => object_assign(vm, arg(0), &args[1.min(args.len())..]),
         N_OBJ_GET_PROTO => get_proto_builtin(vm, arg(0)),
         N_OBJ_SET_PROTO => set_proto_builtin(vm, arg(0), arg(1)),
@@ -7546,6 +7558,27 @@ fn install_typed_kinds<'gc>(
         def_num(scope, ctor, "BYTES_PER_ELEMENT", bits, false, false, false)?;
         def_num(scope, proto, "BYTES_PER_ELEMENT", bits, false, false, false)?;
         def_brand(scope, proto, string_proto, element.name)?;
+        if element.name == "Uint8Array" {
+            // The base64/hex proposal methods are Uint8Array-specific:
+            // static decoders on the constructor, instance encoders and
+            // in-place decoders on the prototype.
+            for (name, id, length) in [
+                ("fromBase64", N_U8_FROM_BASE64, 1u32),
+                ("fromHex", N_U8_FROM_HEX, 1),
+            ] {
+                let f = make_fn(scope, name, length, id, function_proto, false)?;
+                def_gc(scope, ctor, name, f, true, false, true)?;
+            }
+            for (name, id, length) in [
+                ("toBase64", N_U8_TO_BASE64, 0u32),
+                ("toHex", N_U8_TO_HEX, 0),
+                ("setFromBase64", N_U8_SET_FROM_BASE64, 1),
+                ("setFromHex", N_U8_SET_FROM_HEX, 1),
+            ] {
+                let f = make_fn(scope, name, length, id, function_proto, false)?;
+                def_gc(scope, proto, name, f, true, false, true)?;
+            }
+        }
         let index = element.kind as usize;
         let proto_slot = protos.get_mut(index).ok_or(GcError::InvalidConfiguration(
             "typed array element kind is outside 0..11",

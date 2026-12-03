@@ -2750,6 +2750,321 @@ impl<'gc> Interp<'gc> {
     /// the delegation, restoring the frame with the final value. Throws from
     /// inner method calls inject at the suspension point so enclosing
     /// try/catch in the body observes them.
+    /// `Array.fromAsync` (proposal-array-from-async): validation and input
+    /// detection run synchronously, but every failure mode rejects the
+    /// returned promise rather than throwing — the spec routes all input
+    /// errors through the async machinery. Driving is a continuation chain:
+    /// each element passes through result-settlement, value-settlement, and
+    /// optional mapper-settlement natives carrying the state object.
+    pub(crate) fn array_from_async(
+        &mut self,
+        items: Val<'gc>,
+        mapfn: Val<'gc>,
+        this_arg: Val<'gc>,
+        mapfn_present: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let capability = self.new_promise_capability(intrinsic)?;
+        let promise = self
+            .scope
+            .read_field(capability, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("capability missing its promise"))?;
+        let state = self.new_object()?;
+        self.fa_state_write(state, "cap", Val::from_cell(capability))?;
+        let initial_out = self.new_array()?;
+        self.fa_state_write(state, "out", initial_out)?;
+        self.fa_state_write(state, "idx", Val::number(0.0))?;
+        self.fa_state_write(state, "mapfn", mapfn)?;
+        self.fa_state_write(state, "thisArg", this_arg)?;
+        // Detection errors reject rather than throwing (§22.1.2.1 — the
+        // entire input analysis lives inside the promise's async work).
+        let detected = self.fa_detect(items, state);
+        if let Err(Fail::Throw(reason)) = detected {
+            self.fa_settle(state, Err(reason))?;
+            return Ok(Val::from_cell(promise));
+        }
+        detected?;
+        // Kick the step chain through a resolved-promise continuation so all
+        // iteration happens in microtasks per the spec's async evaluation.
+        self.fa_kick(state)?;
+        Ok(Val::from_cell(promise))
+    }
+
+    fn fa_state_write(
+        &mut self,
+        state: Val<'gc>,
+        key: &str,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.create_data_property_or_throw(state, &PKey::Str(key.to_owned()), value)
+    }
+
+    fn fa_state(&mut self, state: Val<'gc>, key: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        self.get_str(state, key)
+    }
+
+    /// Input analysis: async iterator method first, then sync, else the
+    /// array-like length path — the spec's method-reading order.
+    fn fa_detect(&mut self, items: Val<'gc>, state: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if self.is_nullish(items) {
+            // nullish input is treated as array-like per spec — length read
+            // on undefined/null throws inside the async rejection path.
+        }
+        let async_method = if self.is_nullish(items) {
+            Val::undef()
+        } else {
+            self.get(items, PKey::Sym(crate::native::SYM_ASYNC_ITERATOR), items)?
+        };
+        if !self.is_nullish(async_method) {
+            if !self.is_callable(async_method)? {
+                return Err(self.type_error("asyncIterator is not callable"));
+            }
+            let iter = self.call_value(async_method, items, &[], CallMode::Call)?;
+            let next = self.get_str(iter, "next")?;
+            self.fa_state_write(state, "kind", Val::number(1.0))?;
+            self.fa_state_write(state, "iter", iter)?;
+            self.fa_state_write(state, "next", next)?;
+            return Ok(());
+        }
+        let sync_method = if self.is_nullish(items) {
+            Val::undef()
+        } else {
+            self.get(items, PKey::Sym(crate::native::SYM_ITERATOR), items)?
+        };
+        if !self.is_nullish(sync_method) {
+            if !self.is_callable(sync_method)? {
+                return Err(self.type_error("iterator is not callable"));
+            }
+            let iter = self.call_value(sync_method, items, &[], CallMode::Call)?;
+            let next = self.get_str(iter, "next")?;
+            self.fa_state_write(state, "kind", Val::number(2.0))?;
+            self.fa_state_write(state, "iter", iter)?;
+            self.fa_state_write(state, "next", next)?;
+            return Ok(());
+        }
+        let len_val = self.get_str(items, "length")?;
+        let len = self.to_integer(len_val)?;
+        self.fa_state_write(state, "kind", Val::number(3.0))?;
+        self.fa_state_write(state, "src", items)?;
+        self.fa_state_write(state, "len", Val::number(len.max(0.0)))?;
+        Ok(())
+    }
+
+    /// Schedule the next driving step as a microtask continuation.
+    fn fa_kick(&mut self, state: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let resolved = self.promise_resolve_op(intrinsic, Val::undef())?;
+        let Some(state_cell) = state.cell else {
+            return Err(host("fromAsync state is not an object"));
+        };
+        let fulfill = self.native_promise_function(crate::native::N_FA_STEP, 1, state_cell)?;
+        let reject = self.native_promise_function(crate::native::N_FA_REJECT, 1, state_cell)?;
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(resolved, fulfill, reject, capability)?;
+        Ok(())
+    }
+
+    /// Settle the output promise: `Ok(value)` fulfills, `Err(reason)` rejects.
+    fn fa_settle(
+        &mut self,
+        state: Val<'gc>,
+        outcome: Result<Val<'gc>, Val<'gc>>,
+    ) -> Result<(), Fail<'gc>> {
+        let cap = self.fa_state(state, "cap")?;
+        let Some(cap_cell) = cap.cell else {
+            return Err(host("fromAsync capability is not an object"));
+        };
+        let (_, resolve, reject) = self.capability_parts(cap_cell)?;
+        match outcome {
+            Ok(value) => {
+                self.call_value(resolve, Val::undef(), &[value], CallMode::Call)?;
+            }
+            Err(reason) => {
+                self.call_value(reject, Val::undef(), &[reason], CallMode::Call)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Universal rejection continuation: any promise failure anywhere in the
+    /// chain rejects the output promise with the same reason.
+    pub(crate) fn fa_reject(
+        &mut self,
+        callee: Val<'gc>,
+        reason: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let state = self.fa_state_of(callee)?;
+        self.fa_settle(state, Err(reason))?;
+        Ok(Val::undef())
+    }
+
+    fn fa_state_of(&mut self, callee: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("fromAsync continuation without a cell"));
+        };
+        let state_cell = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("fromAsync continuation missing its state"))?;
+        Ok(Val::from_cell(state_cell))
+    }
+
+    /// Step driver: pull the next element according to the input kind and
+    /// route it through the settlement chain.
+    pub(crate) fn fa_step(&mut self, callee: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let state = self.fa_state_of(callee)?;
+        let outcome = self.fa_pull(state);
+        match outcome {
+            Err(Fail::Throw(reason)) => {
+                self.fa_settle(state, Err(reason))?;
+                return Ok(Val::undef());
+            }
+            Err(fail) => return Err(fail),
+            Ok(pulled) => pulled,
+        };
+        Ok(Val::undef())
+    }
+
+    /// One pull iteration: array-like index reads and sync iterator results
+    /// process inline; async iterator results chain through promise
+    /// settlement. Returns nothing — settlement happens downstream.
+    fn fa_pull(&mut self, state: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let kind_raw = self.fa_state(state, "kind")?;
+        let kind = self.to_number(kind_raw)?;
+        let idx_raw = self.fa_state(state, "idx")?;
+        let idx = self.to_number(idx_raw)? as u64;
+        if kind == 3.0 {
+            let len_raw = self.fa_state(state, "len")?;
+            let len = self.to_number(len_raw)? as u64;
+            if idx >= len {
+                let out = self.fa_state(state, "out")?;
+                self.fa_settle(state, Ok(out))?;
+                return Ok(());
+            }
+            let src = self.fa_state(state, "src")?;
+            let element = self.get_index(src, idx as u32)?;
+            self.fa_await_value(state, element)?;
+            return Ok(());
+        }
+        let iter = self.fa_state(state, "iter")?;
+        let next = self.fa_state(state, "next")?;
+        let result = self.call_value(next, iter, &[], CallMode::Call)?;
+        if kind == 1.0 {
+            // Async iterator: the result promise settles in a microtask.
+            let intrinsic = Val::from_cell(self.promise_ctor);
+            let resolved = self.promise_resolve_op(intrinsic, result)?;
+            let Some(state_cell) = state.cell else {
+                return Err(host("fromAsync state is not an object"));
+            };
+            let fulfill =
+                self.native_promise_function(crate::native::N_FA_RESULT, 1, state_cell)?;
+            let reject = self.native_promise_function(crate::native::N_FA_REJECT, 1, state_cell)?;
+            let capability = self.new_promise_capability(intrinsic)?;
+            self.perform_promise_then(resolved, fulfill, reject, capability)?;
+            return Ok(());
+        }
+        self.fa_process_result(state, result)
+    }
+
+    /// Shared result processing for sync results and settled async results.
+    fn fa_process_result(&mut self, state: Val<'gc>, result: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if !self.is_object(result)? {
+            return Err(self.type_error("Iterator result is not an object"));
+        }
+        let (done, value) = self.iterator_result_pair(result)?;
+        if done {
+            let out = self.fa_state(state, "out")?;
+            self.fa_settle(state, Ok(out))?;
+            return Ok(());
+        }
+        self.fa_await_value(state, value)
+    }
+
+    /// Await the element value, then continue into the mapping stage.
+    fn fa_await_value(&mut self, state: Val<'gc>, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let resolved = self.promise_resolve_op(intrinsic, value)?;
+        let Some(state_cell) = state.cell else {
+            return Err(host("fromAsync state is not an object"));
+        };
+        let fulfill = self.native_promise_function(crate::native::N_FA_VALUE, 1, state_cell)?;
+        let reject = self.native_promise_function(crate::native::N_FA_REJECT, 1, state_cell)?;
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(resolved, fulfill, reject, capability)?;
+        Ok(())
+    }
+
+    /// Settled async-iterator result continuation.
+    pub(crate) fn fa_result(
+        &mut self,
+        callee: Val<'gc>,
+        result: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let state = self.fa_state_of(callee)?;
+        match self.fa_process_result(state, result) {
+            Err(Fail::Throw(reason)) => {
+                self.fa_settle(state, Err(reason))?;
+            }
+            Err(fail) => return Err(fail),
+            Ok(()) => {}
+        }
+        Ok(Val::undef())
+    }
+
+    /// Settled element value: apply the mapper when present, awaiting its
+    /// result; otherwise the element passes through directly.
+    pub(crate) fn fa_value(
+        &mut self,
+        callee: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let state = self.fa_state_of(callee)?;
+        let mapfn = self.fa_state(state, "mapfn")?;
+        if self.is_undefined(mapfn) {
+            return self.fa_mapped(callee, value);
+        }
+        let idx_raw = self.fa_state(state, "idx")?;
+        let idx = self.to_number(idx_raw)?;
+        let this_arg = self.fa_state(state, "thisArg")?;
+        let mapped =
+            match self.call_value(mapfn, this_arg, &[value, Val::number(idx)], CallMode::Call) {
+                Ok(mapped) => mapped,
+                Err(Fail::Throw(reason)) => {
+                    self.fa_settle(state, Err(reason))?;
+                    return Ok(Val::undef());
+                }
+                Err(fail) => return Err(fail),
+            };
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let resolved = self.promise_resolve_op(intrinsic, mapped)?;
+        let Some(state_cell) = state.cell else {
+            return Err(host("fromAsync state is not an object"));
+        };
+        let fulfill = self.native_promise_function(crate::native::N_FA_MAPPED, 1, state_cell)?;
+        let reject = self.native_promise_function(crate::native::N_FA_REJECT, 1, state_cell)?;
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(resolved, fulfill, reject, capability)?;
+        Ok(Val::undef())
+    }
+
+    /// Final per-element stage: push the value and kick the next step.
+    pub(crate) fn fa_mapped(
+        &mut self,
+        callee: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let state = self.fa_state_of(callee)?;
+        let out = self.fa_state(state, "out")?;
+        self.array_push_val(out, value)?;
+        let idx_raw = self.fa_state(state, "idx")?;
+        let idx = self.to_number(idx_raw)?;
+        self.fa_state_write(state, "idx", Val::number(idx + 1.0))?;
+        self.fa_kick(state)?;
+        Ok(Val::undef())
+    }
+
     /// Promise-aware delegation continuation (ECMA-262 §27.6.3.6): the
     /// awaited inner-method result arrives here. The generator rides in the
     /// continuation's target slot and the forwarding mode in `primitive_id`.

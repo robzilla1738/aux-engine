@@ -405,6 +405,12 @@ pub(crate) const N_U8_TO_BASE64: u32 = 439;
 pub(crate) const N_U8_TO_HEX: u32 = 440;
 pub(crate) const N_U8_SET_FROM_BASE64: u32 = 441;
 pub(crate) const N_U8_SET_FROM_HEX: u32 = 442;
+pub(crate) const N_ARRAY_FROM_ASYNC: u32 = 443;
+pub(crate) const N_FA_STEP: u32 = 444;
+pub(crate) const N_FA_RESULT: u32 = 445;
+pub(crate) const N_FA_VALUE: u32 = 446;
+pub(crate) const N_FA_MAPPED: u32 = 447;
+pub(crate) const N_FA_REJECT: u32 = 448;
 pub(crate) const N_JSON_PARSE: u32 = 92;
 pub(crate) const N_ITERATOR_CONCAT: u32 = 403;
 pub(crate) const N_ITERATOR_ZIP: u32 = 404;
@@ -1629,6 +1635,23 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let is_array = make_fn(scope, "isArray", 1, N_ARR_IS_ARRAY, function_proto, false)?;
     def_gc(scope, array_ctor, "isArray", is_array, true, false, true)?;
+    let from_async = make_fn(
+        scope,
+        "fromAsync",
+        1,
+        N_ARRAY_FROM_ASYNC,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        array_ctor,
+        "fromAsync",
+        from_async,
+        true,
+        false,
+        true,
+    )?;
     let from = make_fn(scope, "from", 1, N_ARR_FROM, function_proto, false)?;
     def_gc(scope, array_ctor, "from", from, true, false, true)?;
     let from_code_point = make_fn(
@@ -2447,6 +2470,12 @@ pub(crate) fn call<'gc>(
         N_U8_TO_HEX => vm.u8_to_encoded(this, arg(0), false),
         N_U8_SET_FROM_BASE64 => vm.u8_set_from_encoded(this, arg(0), arg(1), true),
         N_U8_SET_FROM_HEX => vm.u8_set_from_encoded(this, arg(0), arg(1), false),
+        N_ARRAY_FROM_ASYNC => vm.array_from_async(arg(0), arg(1), arg(2), args.len() >= 2),
+        N_FA_STEP => vm.fa_step(callee),
+        N_FA_RESULT => vm.fa_result(callee, arg(0)),
+        N_FA_VALUE => vm.fa_value(callee, arg(0)),
+        N_FA_MAPPED => vm.fa_mapped(callee, arg(0)),
+        N_FA_REJECT => vm.fa_reject(callee, arg(0)),
         N_OBJ_ASSIGN => object_assign(vm, arg(0), &args[1.min(args.len())..]),
         N_OBJ_GET_PROTO => get_proto_builtin(vm, arg(0)),
         N_OBJ_SET_PROTO => set_proto_builtin(vm, arg(0), arg(1)),

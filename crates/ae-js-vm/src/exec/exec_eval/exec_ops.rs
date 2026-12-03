@@ -2965,8 +2965,9 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Iterator next is not a function"));
         }
         let n = self.to_number(limit)?;
+        // Spec: §27.1.4.4/5 — NaN and negative limits are RangeErrors.
         if n.is_nan() || n < 0.0 {
-            return Err(self.type_error("Iterator helper limit must be a non-negative integer"));
+            return Err(self.range_error("Iterator helper limit must be a non-negative integer"));
         }
         let n = n.floor();
         self.make_iter_helper(kind, this, next, Val::undef(), n)

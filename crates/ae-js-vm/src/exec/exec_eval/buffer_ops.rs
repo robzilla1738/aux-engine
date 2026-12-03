@@ -600,7 +600,12 @@ impl<'gc> Interp<'gc> {
             if base64 {
                 let alpha = self.get_str(options, "alphabet")?;
                 if !self.is_undefined(alpha) {
-                    let text = self.to_string(alpha)?;
+                    // Option values are string primitives only — objects are
+                    // never coerced (proposal-uint8array-base64 §GetOptionsObject
+                    // validation reads the primitive without ToString).
+                    let Some(text) = self.primitive_string(alpha)? else {
+                        return Err(self.type_error("alphabet must be a string"));
+                    };
                     if text == "base64url" {
                         url = true;
                     } else if text != "base64" {
@@ -610,7 +615,9 @@ impl<'gc> Interp<'gc> {
             }
             let handling = self.get_str(options, "lastChunkHandling")?;
             if !self.is_undefined(handling) {
-                let text = self.to_string(handling)?;
+                let Some(text) = self.primitive_string(handling)? else {
+                    return Err(self.type_error("lastChunkHandling must be a string"));
+                };
                 if text == "strict" || text == "stop-before-partial" {
                     chunk = text;
                 } else if text != "loose" {
@@ -624,122 +631,152 @@ impl<'gc> Interp<'gc> {
     /// Base64 decode per the uint8array-base64 proposal: ASCII whitespace
     /// skips, digits map through the selected alphabet, padding validates
     /// per the chunk handling mode.
-    /// Streaming base64 decoder: input is processed in 4-character quanta so
-    /// that complete quanta ahead of an error are still committed — the
-    /// `setFromBase64` contract writes valid chunks before reporting invalid
-    /// trailing input. Returns the committed bytes, the count of significant
-    /// input characters read, and whether decoding hit a syntax error.
+    /// Spec-exact FromBase64 (proposal-uint8array-base64 §10.3): input is
+    /// scanned linearly with ASCII whitespace skipped between significant
+    /// characters. `read` advances only when a complete unpadded quantum
+    /// finishes; end-of-input and padding-terminated decodes report the full
+    /// input length. Returns (bytes, read, error) — the caller writes bytes
+    /// before throwing so valid chunks ahead of an error stay committed.
     fn base64_decode(
         &mut self,
         text: &str,
         url: bool,
-        chunk: &str,
-    ) -> (Vec<u8>, usize, bool, usize) {
-        let digit_of = |ch: char, url: bool| -> Option<u32> {
-            match ch {
-                'A'..='Z' => Some(ch as u32 - 'A' as u32),
-                'a'..='z' => Some(ch as u32 - 'a' as u32 + 26),
-                '0'..='9' => Some(ch as u32 - '0' as u32 + 52),
-                '+' if !url => Some(62),
-                '/' if !url => Some(63),
-                '-' if url => Some(62),
-                '_' if url => Some(63),
+        chunk_mode: &str,
+        max_length: usize,
+    ) -> (Vec<u8>, usize, bool) {
+        if max_length == 0 {
+            return (Vec::new(), 0, false);
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let length = chars.len();
+        let whitespace = |c: char| matches!(c, '\u{9}' | '\u{a}' | '\u{c}' | '\u{d}' | '\u{20}');
+        let skip_ws = |mut index: usize| -> usize {
+            while index < length && whitespace(chars[index]) {
+                index += 1;
+            }
+            index
+        };
+        let digit_of = |c: char| -> Option<u32> {
+            match c {
+                'A'..='Z' => Some(c as u32 - 'A' as u32),
+                'a'..='z' => Some(c as u32 - 'a' as u32 + 26),
+                '0'..='9' => Some(c as u32 - '0' as u32 + 52),
+                '+' | '/' if !url => Some(if c == '+' { 62 } else { 63 }),
+                '-' | '_' if url => Some(if c == '-' { 62 } else { 63 }),
                 _ => None,
             }
         };
-        let mut out: Vec<u8> = Vec::new();
+        // DecodeBase64Chunk: 2/3/4 significant digits → 1/2/3 bytes. In strict
+        // mode the unused trailing bits of the final quantum must be zero.
+        let decode_chunk = |group: &[u32], throw_on_extra_bits: bool| -> Result<Vec<u8>, ()> {
+            let mut padded: Vec<u32> = group.to_vec();
+            let original = padded.len();
+            while padded.len() < 4 {
+                padded.push(0);
+            }
+            let n = (padded[0] << 18) | (padded[1] << 12) | (padded[2] << 6) | padded[3];
+            let full = [
+                ((n >> 16) & 0xff) as u8,
+                ((n >> 8) & 0xff) as u8,
+                (n & 0xff) as u8,
+            ];
+            match original {
+                2 => {
+                    if throw_on_extra_bits && full[1] != 0 {
+                        return Err(());
+                    }
+                    Ok(vec![full[0]])
+                }
+                3 => {
+                    if throw_on_extra_bits && full[2] != 0 {
+                        return Err(());
+                    }
+                    Ok(vec![full[0], full[1]])
+                }
+                _ => Ok(full.to_vec()),
+            }
+        };
+        let mut read = 0usize;
+        let mut bytes: Vec<u8> = Vec::new();
         let mut group: Vec<u32> = Vec::new();
-        let mut significant = 0usize;
-        let mut error = false;
-        let mut padding_seen = 0usize;
-        for ch in text.chars() {
-            if matches!(ch, '\u{9}' | '\u{a}' | '\u{c}' | '\u{d}' | '\u{20}') {
-                continue;
-            }
-            if ch == '=' {
-                padding_seen += 1;
-                if padding_seen > 2 {
-                    // Extra padding invalidates the final chunk: its bytes are
-                    // not committed, only prior complete quanta survive.
-                    error = true;
-                    break;
-                }
-                continue;
-            }
-            if padding_seen > 0 {
-                // Significant input after padding ends the chunk in error.
-                error = true;
-                break;
-            }
-            let Some(digit) = digit_of(ch, url) else {
-                error = true;
-                break;
-            };
-            significant += 1;
-            group.push(digit);
-            if group.len() == 4 {
-                let n = (group[0] << 18) | (group[1] << 12) | (group[2] << 6) | group[3];
-                out.push(((n >> 16) & 0xff) as u8);
-                out.push(((n >> 8) & 0xff) as u8);
-                out.push((n & 0xff) as u8);
-                group.clear();
-            }
-        }
-        if error {
-            return (out, significant, true, 0);
-        }
-        // Tail handling: any partial final quantum resolves by mode.
-        if padding_seen > 0 || !group.is_empty() {
-            match group.len() {
-                0 => {
-                    if padding_seen > 0 {
-                        error = true;
+        let mut index = 0usize;
+        loop {
+            index = skip_ws(index);
+            if index == length {
+                // End of input with a partial chunk outstanding.
+                if !group.is_empty() {
+                    if chunk_mode == "stop-before-partial" {
+                        return (bytes, read, false);
                     }
-                }
-                1 => {
-                    // A single trailing character cannot form a byte.
-                    if chunk == "strict" {
-                        error = true;
-                    } else if chunk == "loose" || chunk == "stop-before-partial" {
-                        // loose also rejects a lone character — 6 bits cannot
-                        // produce a byte under any mode.
-                        error = true;
-                    }
-                }
-                2 | 3 => {
-                    if padding_seen == 0 && chunk == "strict" {
-                        error = true;
-                    } else if chunk == "stop-before-partial" && padding_seen == 0 {
-                        // Partial chunk deliberately left unread.
-                        significant -= group.len();
+                    if chunk_mode == "loose" {
+                        if group.len() == 1 {
+                            return (bytes, read, true);
+                        }
+                        if let Ok(more) = decode_chunk(&group, false) {
+                            bytes.extend(more);
+                        }
                     } else {
-                        let mut acc: u32 = 0;
-                        for digit in &group {
-                            acc = (acc << 6) | digit;
-                        }
-                        let total_bits = group.len() * 6;
-                        let bytes_here = (total_bits - total_bits % 8) / 8;
-                        let shift = total_bits - bytes_here * 8;
-                        for index in 0..bytes_here {
-                            let byte_shift = shift + (bytes_here - 1 - index) * 8;
-                            out.push(((acc >> byte_shift) & 0xff) as u8);
-                        }
+                        return (bytes, read, true);
                     }
                 }
-                _ => {}
+                return (bytes, length, false);
+            }
+            let ch = chars[index];
+            index += 1;
+            if ch == '=' {
+                if group.len() < 2 {
+                    return (bytes, read, true);
+                }
+                index = skip_ws(index);
+                if group.len() == 2 {
+                    if index == length {
+                        if chunk_mode == "stop-before-partial" {
+                            return (bytes, read, false);
+                        }
+                        return (bytes, read, true);
+                    }
+                    if chars[index] != '=' {
+                        return (bytes, read, true);
+                    }
+                    index = skip_ws(index + 1);
+                    if index < length {
+                        return (bytes, read, true);
+                    }
+                } else {
+                    // 3-significant chunk takes exactly one padding char.
+                    if index < length {
+                        return (bytes, read, true);
+                    }
+                }
+                let strict_bits = chunk_mode == "strict";
+                match decode_chunk(&group, strict_bits) {
+                    Ok(more) => {
+                        bytes.extend(more);
+                        return (bytes, length, false);
+                    }
+                    Err(()) => return (bytes, read, true),
+                }
+            }
+            // Significant character: validate against the alphabet first.
+            if digit_of(ch).is_none() {
+                return (bytes, read, true);
+            }
+            let remaining = max_length - bytes.len();
+            if (remaining == 1 && group.len() == 2) || (remaining == 2 && group.len() == 3) {
+                return (bytes, read, false);
+            }
+            group.push(digit_of(ch).unwrap_or(0));
+            if group.len() == 4 {
+                if let Ok(more) = decode_chunk(&group, false) {
+                    bytes.extend(more);
+                }
+                group.clear();
+                read = index;
+                if bytes.len() == max_length {
+                    return (bytes, read, false);
+                }
             }
         }
-        let tail = match group.len() {
-            2 => 1,
-            3 => 2,
-            _ => 0,
-        };
-        let tail = if error || (chunk == "stop-before-partial" && padding_seen == 0) {
-            0
-        } else {
-            tail
-        };
-        (out, significant, error, tail)
     }
 
     fn base64_encode(&mut self, bytes: &[u8], url: bool) -> String {
@@ -770,48 +807,36 @@ impl<'gc> Interp<'gc> {
         out
     }
 
-    fn hex_decode(&mut self, text: &str) -> Result<Vec<u8>, Fail<'gc>> {
+    /// Spec-exact FromHex (§10.4): strict pairwise decode with no whitespace
+    /// skipping. Odd-length input errors before anything is read; invalid
+    /// hexits error with prior bytes committed. The capacity gate is per
+    /// byte — decoding stops cleanly when maxLength bytes have been written.
+    fn hex_decode(&mut self, text: &str, max_length: usize) -> (Vec<u8>, usize, bool) {
         let chars: Vec<char> = text.chars().collect();
-        if !chars.len().is_multiple_of(2) {
-            return Err(self.syntax_error("Hex input must have even length"));
+        let length = chars.len();
+        if !length.is_multiple_of(2) {
+            return (Vec::new(), 0, true);
         }
-        let mut out = Vec::new();
-        for pair in chars.chunks(2) {
-            let hi = pair[0].to_digit(16);
-            let lo = pair[1].to_digit(16);
-            match (hi, lo) {
-                (Some(hi), Some(lo)) => out.push(((hi << 4) | lo) as u8),
-                _ => return Err(self.syntax_error("Invalid hex character")),
-            }
+        let mut bytes = Vec::new();
+        let mut read = 0usize;
+        while read < length && bytes.len() < max_length {
+            let pair = [chars[read], chars[read + 1]];
+            let digit = |c: char| -> Option<u8> {
+                match c {
+                    '0'..='9' => Some(c as u8 - b'0'),
+                    'a'..='f' => Some(c as u8 - b'a' + 10),
+                    'A'..='F' => Some(c as u8 - b'A' + 10),
+                    _ => None,
+                }
+            };
+            let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) else {
+                return (bytes, read, true);
+            };
+            read += 2;
+            bytes.push((hi << 4) | lo);
         }
-        Ok(out)
+        (bytes, read, false)
     }
-
-    /// `Uint8Array.fromBase64` / `fromHex`: decode the string and produce a
-    /// fresh Uint8Array over the bytes.
-    pub(crate) fn u8_from_encoded(
-        &mut self,
-        input: Val<'gc>,
-        options: Val<'gc>,
-        base64: bool,
-    ) -> Result<Val<'gc>, Fail<'gc>> {
-        let text = self.to_string(input)?;
-        let bytes = if base64 {
-            let (url, chunk) = self.u8_decode_options(options, true)?;
-            let (bytes, _significant, error, _tail) = self.base64_decode(&text, url, &chunk);
-            if error {
-                return Err(self.syntax_error("Invalid base64 input"));
-            }
-            bytes
-        } else {
-            self.hex_decode(&text)?
-        };
-        let len = bytes.len() as u64;
-        let buffer = self.alloc_buffer(len, None, Some(bytes))?;
-        self.uint8_view_over(buffer, len)
-    }
-
-    /// Shared view construction for fresh Uint8Array results.
     fn uint8_view_over(
         &mut self,
         buffer: Gc<'gc, JsCell>,
@@ -836,6 +861,21 @@ impl<'gc> Interp<'gc> {
     }
 
     /// Read the raw bytes of a Uint8Array receiver.
+    /// ValidateUint8Array (§7): the receiver must carry the Uint8Array
+    /// typed-array kind — no detachment or bounds check here, since option
+    /// getters may still legitimately detach before the byte snapshot.
+    fn u8_validate_receiver(&mut self, this: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("not a typed array"));
+        };
+        if self.cell_kind(this)? != Some(KIND_TYPED_ARRAY)
+            || self.cell_u32(cell)? != crate::buffer::EL_UINT8
+        {
+            return Err(self.type_error("receiver must be a Uint8Array"));
+        }
+        Ok(())
+    }
+
     fn u8_bytes_of(&mut self, this: Val<'gc>) -> Result<(Vec<u8>, View<'gc>), Fail<'gc>> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("not a typed array"));
@@ -860,25 +900,43 @@ impl<'gc> Interp<'gc> {
         options: Val<'gc>,
         base64: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (bytes, _) = self.u8_bytes_of(this)?;
+        // ValidateUint8Array precedes everything (spec step 2): incompatible
+        // receivers throw before any option property is touched. The byte
+        // snapshot itself happens after option processing so getter side
+        // effects on the receiver are reflected in the output.
+        self.u8_validate_receiver(this)?;
         let out = if base64 {
             let mut url = false;
+            let mut omit_padding = false;
             if !self.is_undefined(options) {
                 if !self.is_object(options)? {
                     return Err(self.type_error("options must be an object"));
                 }
                 let alpha = self.get_str(options, "alphabet")?;
                 if !self.is_undefined(alpha) {
-                    let text = self.to_string(alpha)?;
+                    // The alphabet comparison is string equality — objects
+                    // fail both comparisons without any coercion.
+                    let Some(text) = self.primitive_string(alpha)? else {
+                        return Err(self.type_error("alphabet must be base64 or base64url"));
+                    };
                     if text == "base64url" {
                         url = true;
                     } else if text != "base64" {
                         return Err(self.type_error("alphabet must be base64 or base64url"));
                     }
                 }
+                let omit = self.get_str(options, "omitPadding")?;
+                omit_padding = self.to_boolean(omit)?;
             }
-            self.base64_encode(&bytes, url)
+            let (bytes, _) = self.u8_bytes_of(this)?;
+            let encoded = self.base64_encode(&bytes, url);
+            if omit_padding {
+                encoded.trim_end_matches('=').to_owned()
+            } else {
+                encoded
+            }
         } else {
+            let (bytes, _) = self.u8_bytes_of(this)?;
             {
                 use std::fmt::Write as _;
                 bytes.iter().fold(String::new(), |mut acc, b| {
@@ -899,63 +957,64 @@ impl<'gc> Interp<'gc> {
         options: Val<'gc>,
         base64: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let text = self.to_string(input)?;
-        let (bytes, view) = self.u8_bytes_of(this)?;
-        let capacity = bytes.len() as u64;
-        let mut deferred_error = false;
-        let mut tail_bytes = 0usize;
-        let (decoded, read) = if base64 {
+        let (bytes_len, view) = self.u8_bytes_of(this)?;
+        // The input must be a string primitive — objects are never coerced
+        // (spec step 3: "If string is not a String, throw a TypeError").
+        let Some(text) = self.primitive_string(input)? else {
+            return Err(self.type_error("input must be a string"));
+        };
+        let capacity = bytes_len.len();
+        let (decoded, read, error) = if base64 {
             let (url, chunk) = self.u8_decode_options(options, true)?;
-            let (bytes, significant, error, tail) = self.base64_decode(&text, url, &chunk);
-            deferred_error = error;
-            tail_bytes = tail;
-            (bytes, significant)
+            self.base64_decode(&text, url, &chunk, capacity)
         } else {
-            (self.hex_decode(&text)?, text.len())
+            self.hex_decode(&text, capacity)
         };
-        // Capacity-aware truncation: the write fills complete decode quanta
-        // only — the first quantum whose bytes would overflow the target is
-        // not written at all, and `read` counts exactly the input consumed
-        // by the written portion (ECMA-262 proposal-uint8array-base64).
-        let unit = if base64 { 3usize } else { 1 };
-        let char_unit = if base64 { 4usize } else { 2 };
-        let written_len = if !base64 {
-            (decoded.len()).min(capacity as usize)
-        } else {
-            let complete_len = decoded.len() - tail_bytes;
-            let mut quanta = complete_len / unit;
-            if quanta * unit > capacity as usize {
-                quanta = capacity as usize / unit;
-            }
-            let aligned = quanta * unit;
-            let remaining = (capacity as usize).saturating_sub(aligned);
-            // Chunk atomicity: the final partial chunk is written only when it
-            // fits in full — a half-written chunk is never observable.
-            aligned
-                + if remaining >= tail_bytes {
-                    tail_bytes
-                } else {
-                    0
-                }
-        };
-        let fitting = written_len / unit;
-        let truncated = &decoded[..written_len];
+        // Writes commit before any error throws (spec step order:
+        // SetUint8ArrayBytes precedes the error re-throw), so valid chunks
+        // ahead of invalid input remain observable in the target.
+        let written_len = decoded.len();
         let info = self.buf_of(view.buffer)?;
-        self.write_span(info.handle, view.offset, truncated)?;
-        if deferred_error {
-            return Err(self.syntax_error("Invalid base64 input"));
+        self.write_span(info.handle, view.offset, &decoded)?;
+        if error {
+            return Err(self.syntax_error("Invalid encoded input"));
         }
         let result = self.new_object()?;
-        let read_chars = if written_len == decoded.len() {
-            read
-        } else {
-            fitting * char_unit
-        };
-        let read_val = self.num_val(read_chars as f64);
+        let read_val = self.num_val(read as f64);
         let written_val = self.num_val(written_len as f64);
         self.create_data_property_or_throw(result, &PKey::Str("read".to_owned()), read_val)?;
         self.create_data_property_or_throw(result, &PKey::Str("written".to_owned()), written_val)?;
         Ok(result)
+    }
+
+    pub(crate) fn u8_from_encoded(
+        &mut self,
+        input: Val<'gc>,
+        options: Val<'gc>,
+        base64: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        // Input validation matches the prototype methods: string primitives
+        // only, never coerced (spec step 1 of both from-methods).
+        let Some(text) = self.primitive_string(input)? else {
+            return Err(self.type_error("input must be a string"));
+        };
+        let bytes = if base64 {
+            let (url, chunk) = self.u8_decode_options(options, true)?;
+            let (bytes, _read, error) = self.base64_decode(&text, url, &chunk, usize::MAX);
+            if error {
+                return Err(self.syntax_error("Invalid base64 input"));
+            }
+            bytes
+        } else {
+            let (bytes, _read, error) = self.hex_decode(&text, usize::MAX);
+            if error {
+                return Err(self.syntax_error("Invalid hex input"));
+            }
+            bytes
+        };
+        let len = bytes.len() as u64;
+        let buffer = self.alloc_buffer(len, None, Some(bytes))?;
+        self.uint8_view_over(buffer, len)
     }
 
     fn alloc_buffer(

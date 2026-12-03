@@ -98,6 +98,19 @@ pub(crate) struct Body {
     pub br_table: Vec<u32>,
     /// `try_table` catches. Each label depth is measured from that `try_table`.
     pub catches: Vec<Catch>,
+    /// `resume`-family `on` handlers. Each label depth is measured from the
+    /// resuming instruction.
+    pub resume_handlers: Vec<ResumeHandler>,
+}
+
+/// One handler on a `resume`-family instruction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResumeHandler {
+    /// `on $tag $label`. The label receives the tag's parameters and one
+    /// continuation reference.
+    Tag { tag: u32, label: u32 },
+    /// `on $tag switch`. The resuming continuation itself is switched through.
+    Switch { tag: u32 },
 }
 
 /// One handler on a `try_table`. `label` is a depth from that block.
@@ -170,6 +183,7 @@ struct Checker<'a> {
     ops: Vec<Op>,
     br_table: Vec<u32>,
     catches: Vec<Catch>,
+    resume_handlers: Vec<ResumeHandler>,
 }
 
 pub(crate) fn compile<'a>(
@@ -206,6 +220,7 @@ pub(crate) fn compile<'a>(
         ops: Vec::new(),
         br_table: Vec::new(),
         catches: Vec::new(),
+        resume_handlers: Vec::new(),
     };
     checker.ctrls.push(Ctrl {
         kind: Kind::Func,
@@ -233,6 +248,7 @@ pub(crate) fn compile<'a>(
         ops: checker.ops,
         br_table: checker.br_table,
         catches: checker.catches,
+        resume_handlers: checker.resume_handlers,
     })
 }
 
@@ -419,6 +435,28 @@ impl Checker<'_> {
         Ok(())
     }
 
+/// The function type index wrapped by continuation type `index`.
+    fn cont_func_type(&self, index: u32) -> Result<u32, Error> {
+        let ty = self
+            .types
+            .get(to_index(index)?)
+            .ok_or(Error::invalid("unknown type"))?;
+        match &ty.composite {
+            Composite::Cont(func) => Ok(*func),
+            _ => Err(Error::invalid("non-continuation type")),
+        }
+    }
+
+    /// The function type of tag `index`.
+    fn tag_type(&self, index: u32) -> Result<FuncType, Error> {
+        let type_index = self
+            .tags
+            .get(to_index(index)?)
+            .copied()
+            .ok_or(Error::invalid("unknown tag"))?;
+        func_type(self.types, type_index).cloned()
+    }
+
     fn instruction(
         &mut self,
         reader: &mut Reader<'_>,
@@ -426,6 +464,158 @@ impl Checker<'_> {
         opcode: u8,
     ) -> Result<bool, Error> {
         match opcode {
+            0xE0 => {
+                // cont.new $ct — pops a funcref of the wrapped type, pushes (ref $ct).
+                let index = reader.u32()?;
+                let func_type = self.cont_func_type(index)?;
+                let param = ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(func_type),
+                });
+                self.pop_expect(param)?;
+                self.push_val(ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(index),
+                }))?;
+                self.ops.push(Op::ContNew(index));
+                Ok(false)
+            }
+            0xE1 => {
+                // cont.bind $ct1 $ct2
+                let source = reader.u32()?;
+                let target = reader.u32()?;
+                let source_func = self.cont_func_type(source)?;
+                let target_func = self.cont_func_type(target)?;
+                let source_sig = func_type(self.types, source_func)?;
+                let target_sig = func_type(self.types, target_func)?;
+                if source_sig.params.len() < target_sig.params.len() {
+                    return Err(Error::invalid("type mismatch in continuation arguments"));
+                }
+                let split = source_sig.params.len() - target_sig.params.len();
+                let bound = source_sig.params[..split].to_vec();
+                let rest = source_sig.params[split..].to_vec();
+                if rest != target_sig.params {
+                    return Err(Error::invalid("type mismatch in continuation types"));
+                }
+                for ty in bound.iter().rev() {
+                    self.pop_expect(*ty)?;
+                }
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(source),
+                }))?;
+                self.push_val(ValType::Ref(RefType {
+                    nullable: false,
+                    heap: HeapType::Index(target),
+                }))?;
+                self.ops.push(Op::ContBind(source, target));
+                Ok(false)
+            }
+            0xE2 => {
+                // suspend $tag
+                let index = reader.u32()?;
+                let tag_type = self.tag_type(index)?;
+                for ty in tag_type.params.iter().rev() {
+                    self.pop_expect(*ty)?;
+                }
+                for ty in &tag_type.results {
+                    self.push_val(*ty)?;
+                }
+                self.ops.push(Op::Suspend(index));
+                Ok(false)
+            }
+            0xE3 | 0xE4 | 0xE5 => {
+                // resume-family with a handler table.
+                let cont = reader.u32()?;
+                let tag = if opcode == 0xE4 {
+                    Some(reader.u32()?)
+                } else {
+                    None
+                };
+                let count = reader.u32()?;
+                let start = count_u32(self.resume_handlers.len())?;
+                for _ in 0..count {
+                    let kind = reader.u8()?;
+                    let handler_tag = reader.u32()?;
+                    match kind {
+                        0x00 => {
+                            let label = reader.u32()?;
+                            self.resume_handlers.push(ResumeHandler::Tag {
+                                tag: handler_tag,
+                                label,
+                            });
+                        }
+                        0x01 => {
+                            self.resume_handlers.push(ResumeHandler::Switch { tag: handler_tag });
+                        }
+                        _ => return Err(Error::malformed(reader.abs(), "malformed on clause")),
+                    }
+                }
+                let len = count_u32(self.resume_handlers.len())? - start;
+                let cont_func = self.cont_func_type(cont)?;
+                let sig = func_type(self.types, cont_func)?;
+                if let Some(tag) = tag {
+                    let tag_sig = self.tag_type(tag)?;
+                    for ty in tag_sig.params.iter().rev() {
+                        self.pop_expect(*ty)?;
+                    }
+                }
+                if opcode == 0xE5 {
+                    self.pop_expect(ValType::Ref(RefType {
+                        nullable: true,
+                        heap: HeapType::Abstract(AbstractHeap::Exn),
+                    }))?;
+                }
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(cont),
+                }))?;
+                if opcode == 0xE3 {
+                    for ty in sig.params.iter().rev() {
+                        self.pop_expect(*ty)?;
+                    }
+                }
+                for ty in &sig.results {
+                    self.push_val(*ty)?;
+                }
+                self.ops.push(match opcode {
+                    0xE3 => Op::Resume {
+                        cont,
+                        handler_start: start,
+                        handler_len: len,
+                    },
+                    0xE4 => Op::ResumeThrow {
+                        cont,
+                        tag: tag.unwrap_or(0),
+                        handler_start: start,
+                        handler_len: len,
+                    },
+                    _ => Op::ResumeThrowRef {
+                        cont,
+                        handler_start: start,
+                        handler_len: len,
+                    },
+                });
+                Ok(false)
+            }
+            0xE6 => {
+                // switch $ct $tag
+                let cont = reader.u32()?;
+                let tag = reader.u32()?;
+                let cont_func = self.cont_func_type(cont)?;
+                let sig = func_type(self.types, cont_func)?;
+                self.pop_expect(ValType::Ref(RefType {
+                    nullable: true,
+                    heap: HeapType::Index(cont),
+                }))?;
+                for ty in sig.params.iter().rev() {
+                    self.pop_expect(*ty)?;
+                }
+                let _ = tag;
+                self.ops.push(Op::Switch(cont, tag));
+                self.mark_unreachable()?;
+                Ok(false)
+            }
             0x00 => {
                 self.ops.push(Op::Unreachable);
                 self.mark_unreachable()?;

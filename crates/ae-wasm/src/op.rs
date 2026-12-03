@@ -550,6 +550,36 @@ pub(crate) enum SimdOp {
 /// A validated instruction. Branch targets are instruction indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
+    /// `cont.new $ct`. Pops one funcref and produces a continuation reference.
+    /// The operand is the continuation type index.
+    ContNew(u32),
+    /// `cont.bind $ct1 $ct2`. Partially applies continuation arguments.
+    ContBind(u32, u32),
+    /// `suspend $tag`. Suspends the current continuation through this tag.
+    Suspend(u32),
+    /// `resume $ct` with a table of `on` handlers in the body side table.
+    /// `handler_start`/`handler_len` index [`crate::validate::Body::resume_handlers`].
+    Resume {
+        cont: u32,
+        handler_start: u32,
+        handler_len: u32,
+    },
+    /// `resume_throw $ct $tag` with a table of `on` handlers.
+    ResumeThrow {
+        cont: u32,
+        tag: u32,
+        handler_start: u32,
+        handler_len: u32,
+    },
+    /// `resume_throw_ref $ct` with a table of `on` handlers.
+    ResumeThrowRef {
+        cont: u32,
+        handler_start: u32,
+        handler_len: u32,
+    },
+    /// `switch $ct $tag`. Tail-switches to the continuation, abandoning the
+    /// current one through this tag.
+    Switch(u32, u32),
     Unreachable,
     /// `throw` of a tag index. Pops that tag's parameters.
     ///

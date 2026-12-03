@@ -353,6 +353,8 @@ fn abstract_heap_type(name: &str) -> Option<i32> {
         "nofunc" => Some(-0x0D),
         "exn" => Some(-0x17),
         "noexn" => Some(-0x0C),
+        "cont" => Some(-0x18),
+        "nocont" => Some(-0x0B),
         _ => None,
     }
 }
@@ -498,6 +500,9 @@ enum Composite {
     Array {
         mutable: bool,
         elem: Vt,
+    },
+    Cont {
+        func_type: u32,
     },
 }
 
@@ -691,6 +696,26 @@ fn parse_composite(items: &[Sexp], types: &BTreeMap<String, u32>) -> Result<Comp
                 return Err(WatError::malformed("unexpected token"));
             }
             Ok(Composite::Array { mutable, elem })
+        }
+        Some("cont") => {
+            if items.len() != 2 {
+                return Err(WatError::malformed("unexpected token"));
+            }
+            let node = items
+                .get(1)
+                .ok_or(WatError::malformed("unexpected token"))?;
+            let name = node
+                .as_atom()
+                .ok_or(WatError::malformed("unexpected token"))?;
+            let func_type = if let Some(index) = name.strip_prefix('$').and_then(|id| types.get(id))
+            {
+                *index
+            } else if let Ok(index) = parse_u32_text(name) {
+                index
+            } else {
+                return Err(WatError::malformed("unexpected token"));
+            };
+            Ok(Composite::Cont { func_type })
         }
         _ => Err(WatError::malformed("unexpected token")),
     }
@@ -960,6 +985,8 @@ fn valtype_node(vt: Vt) -> Sexp {
                     -0x16 => "array".to_string(),
                     -0x0F => "none".to_string(),
                     -0x0E => "noextern".to_string(),
+                    -0x18 => "cont".to_string(),
+                    -0x0B => "nocont".to_string(),
                     -0x0D => "nofunc".to_string(),
                     -0x17 => "exn".to_string(),
                     -0x0C => "noexn".to_string(),
@@ -2766,6 +2793,10 @@ fn encode_subtype(out: &mut Vec<u8>, subtype: &SubType, in_rec: bool) {
             elem.encode(out);
             out.push(u8::from(*mutable));
         }
+        Composite::Cont { func_type } => {
+            out.push(0x5D);
+            sleb(out, i64::from(*func_type));
+        }
     }
 }
 
@@ -3488,6 +3519,89 @@ impl InstrCompiler<'_, '_> {
                 uleb(
                     self.out,
                     self.resolve_index(args.first(), &self.module.tag_names, "tag")?,
+                );
+                Ok(())
+            }
+            "cont.new" => {
+                self.out.push(0xE0);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.type_names, "type")?,
+                );
+                Ok(())
+            }
+            "cont.bind" => {
+                self.out.push(0xE1);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.type_names, "type")?,
+                );
+                uleb(
+                    self.out,
+                    self.resolve_index(args.get(1), &self.module.type_names, "type")?,
+                );
+                Ok(())
+            }
+            "suspend" => {
+                self.out.push(0xE2);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.tag_names, "tag")?,
+                );
+                Ok(())
+            }
+            "resume" | "resume_throw" | "resume_throw_ref" => {
+                self.out.push(match name {
+                    "resume" => 0xE3,
+                    "resume_throw" => 0xE4,
+                    _ => 0xE5,
+                });
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.type_names, "type")?,
+                );
+                let mut at = 1;
+                if name == "resume_throw" {
+                    uleb(
+                        self.out,
+                        self.resolve_index(args.get(1), &self.module.tag_names, "tag")?,
+                    );
+                    at = 2;
+                }
+                let handlers: Vec<&Sexp> = args[at.min(args.len())..]
+                    .iter()
+                    .filter(|node| node.as_list().is_some_and(|inner| head(inner) == Some("on")))
+                    .collect();
+                uleb(self.out, u32::try_from(handlers.len()).unwrap_or(u32::MAX));
+                for handler in handlers {
+                    let inner = handler.as_list().unwrap_or(&[]);
+                    let tag = self.resolve_index(inner.get(1), &self.module.tag_names, "tag")?;
+                    match inner.get(2).and_then(Sexp::as_atom) {
+                        Some("switch") => {
+                            self.out.push(0x01);
+                            uleb(self.out, tag);
+                        }
+                        _ => {
+                            self.out.push(0x00);
+                            uleb(self.out, tag);
+                            uleb(
+                                self.out,
+                                self.resolve_label(inner.get(2))?,
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "switch" => {
+                self.out.push(0xE6);
+                uleb(
+                    self.out,
+                    self.resolve_index(args.first(), &self.module.type_names, "type")?,
+                );
+                uleb(
+                    self.out,
+                    self.resolve_index(args.get(1), &self.module.tag_names, "tag")?,
                 );
                 Ok(())
             }

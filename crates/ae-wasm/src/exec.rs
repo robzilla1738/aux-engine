@@ -116,6 +116,8 @@ pub enum Value {
     FuncRef(Option<u32>),
     /// Null is `None`. `Some` is an index in this instance's exception store.
     ExnRef(Option<u32>),
+    /// Null is `None`. `Some` is an index in this store's continuation arena.
+    ContRef(Option<u32>),
     /// Opaque host identity. The embedder owns the referent and its lifetime.
     /// The guest can carry the identity or test for null, but cannot create one.
     ExternRef(Option<u64>),
@@ -752,6 +754,7 @@ impl TableInstance {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 struct Frame {
     base: usize,
     branch: u32,
@@ -771,6 +774,7 @@ struct Frame {
 /// therefore do not consume this budget.
 const MAX_WASM_ACTIVATIONS: usize = 16384;
 
+#[derive(Clone, Debug)]
 struct Activation {
     env: usize,
     func: usize,
@@ -786,6 +790,29 @@ enum Flow {
     Call(u32, Vec<Value>),
     /// Tail call. The current activation is popped before `link`.
     ReturnCall(u32, Vec<Value>),
+    /// `resume`-family: transfer control to a continuation.
+    Resume {
+        cont: Value,
+        args: Vec<Value>,
+        handler_start: u32,
+        handler_len: u32,
+    },
+    /// `resume_throw`: resume with an exception injected at the entry point.
+    ResumeThrow {
+        cont: Value,
+        tag: u32,
+        args: Vec<Value>,
+        handler_start: u32,
+        handler_len: u32,
+    },
+    /// `suspend`: unwind to the nearest resume boundary handling this tag.
+    Suspend { tag: u32, args: Vec<Value> },
+    /// `switch`: tail-transfer to a continuation, abandoning the current one.
+    Switch {
+        cont: Value,
+        tag: u32,
+        args: Vec<Value>,
+    },
 }
 
 /// One exception allocated by `catch_ref`. `catch` and `catch_all` do not allocate.
@@ -909,11 +936,30 @@ impl Default for Store {
     }
 }
 
+/// One continuation object in the store arena. Continuations are affine:
+/// once resumed, their frames move onto the live activation stack and the
+/// object is empty until a later suspension captures frames into a fresh
+/// object. Resuming an empty continuation traps.
+#[derive(Debug)]
+pub(crate) struct Continuation {
+    /// Captured activations of a suspended continuation, innermost last.
+    /// Empty for a fresh continuation that has never started.
+    frames: Vec<Activation>,
+    /// Fresh continuations: the function instance address plus arguments
+    /// bound by `cont.bind`, applied before the resumption arguments.
+    fresh: Option<(u32, Vec<Value>)>,
+    /// Arguments bound by `cont.bind` for a suspended continuation. These
+    /// are pushed below the resumption arguments at the suspension point.
+    bound: Vec<Value>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct StoreInner {
     funcs: Vec<FuncInst>,
     instances: Vec<InstanceEnv>,
     exceptions: Vec<Exception>,
+    /// Continuation objects, indexed by `Value::ContRef`.
+    conts: Vec<Continuation>,
     /// Garbage-collected struct objects, indexed by `Value::StructRef`.
     /// Objects are never collected: collection is unobservable because
     /// references compare by arena identity rather than by reuse.
@@ -2007,6 +2053,7 @@ impl StoreInner {
             | Value::F64(_)
             | Value::V128(_)
             | Value::ExnRef(_)
+        | Value::ContRef(_)
             | Value::I31Ref(_)
             | Value::StructRef(_)
             | Value::ArrayRef(_) => Err(Error::broken("table")),
@@ -2095,6 +2142,14 @@ impl StoreInner {
         if let Some(done) = self.link(&mut activations, index, args)? {
             return Ok(done);
         }
+        /// One `resume` boundary: `base` is the activation count below the
+        /// continuation's frames, and `handlers` is the resume instruction's
+        /// `on` table snapshot.
+        struct Boundary {
+            base: usize,
+            handlers: Vec<crate::validate::ResumeHandler>,
+        }
+        let mut boundaries: Vec<Boundary> = Vec::new();
         loop {
             let flow = {
                 let frame = activations.last_mut().ok_or(Error::broken("call"))?;
@@ -2152,10 +2207,18 @@ impl StoreInner {
                 }
             };
             let tail = matches!(flow, Flow::ReturnCall(_, _));
+            let throw_tag = if let Flow::ResumeThrow { tag, .. } = &flow {
+                Some(*tag)
+            } else {
+                None
+            };
             match flow {
                 Flow::Next => {}
                 Flow::Done(values) => {
                     activations.pop();
+                    if boundaries.last().is_some_and(|b| b.base == activations.len()) {
+                        boundaries.pop();
+                    }
                     match activations.last_mut() {
                         None => return Ok(values),
                         Some(parent) => parent.stack.extend(values),
@@ -2168,6 +2231,147 @@ impl StoreInner {
                     if let Some(done) = self.link(&mut activations, callee, callee_args)? {
                         return Ok(done);
                     }
+                }
+                Flow::Resume {
+                    cont,
+                    args: resume_args,
+                    handler_start,
+                    handler_len,
+                }
+                | Flow::ResumeThrow {
+                    cont,
+                    args: resume_args,
+                    handler_start,
+                    handler_len,
+                    ..
+                } => {
+
+                    let Value::ContRef(Some(cont_id)) = cont else {
+                        return Err(Trap::NullContinuation.into());
+                    };
+                    let frame_env = activations.last().map(|a| (a.env, a.func)).ok_or(Error::broken("resume"))?;
+                    let body = self.body(frame_env.0, frame_env.1)?;
+                    let start = to_index(handler_start)?;
+                    let end = start
+                        .checked_add(to_index(handler_len)?)
+                        .ok_or(Error::broken("resume handlers"))?;
+                    let handlers = body
+                        .resume_handlers
+                        .get(start..end)
+                        .ok_or(Error::broken("resume handlers"))?
+                        .to_vec();
+                    let cont_obj = self
+                        .conts
+                        .get_mut(to_index(cont_id)?)
+                        .ok_or(Error::broken("continuation"))?;
+                    if cont_obj.frames.is_empty() && cont_obj.fresh.is_none() {
+                        return Err(Trap::ContinuationConsumed.into());
+                    }
+                    let captured = std::mem::take(&mut cont_obj.frames);
+                    let fresh = cont_obj.fresh.take();
+                    let bound = std::mem::take(&mut cont_obj.bound);
+                    boundaries.push(Boundary {
+                        base: activations.len(),
+                        handlers,
+                    });
+                    if let Some((func_addr, bound_args)) = fresh {
+                        let mut all_args = bound_args;
+                        all_args.extend(resume_args);
+                        if let Some(done) = self.link(&mut activations, func_addr, all_args)? {
+                            return Ok(done);
+                        }
+                    } else {
+                        for frame in captured {
+                            activations.push(frame);
+                        }
+                        let top = activations.last_mut().ok_or(Error::broken("resume"))?;
+                        for value in bound {
+                            top.stack.push(value);
+                        }
+                        top.stack.extend(resume_args);
+                    }
+                    if let Some(tag) = throw_tag {
+                        self.pending_exception = Some((tag, Vec::new(), None));
+                        let frame = activations.last_mut().ok_or(Error::broken("resume throw"))?;
+                        let env = frame.env;
+                        let func = frame.func;
+                        if self
+                            .dispatch_exception(
+                                env,
+                                func,
+                                tag,
+                                Vec::new(),
+                                None,
+                                &mut frame.pc,
+                                &mut frame.stack,
+                                &mut frame.ctrls,
+                            )
+                            .is_err()
+                        {
+                            return Err(Trap::UncaughtException.into());
+                        }
+                        self.pending_exception = None;
+                    }
+                }
+                Flow::Suspend { tag, args: sus_args } => {
+                    // Find the innermost boundary handling this tag.
+                    let mut handling = None;
+                    for (position, boundary) in boundaries.iter().enumerate().rev() {
+                        if boundary.handlers.iter().any(|h| match h {
+                            crate::validate::ResumeHandler::Tag { tag: t, .. }
+                            | crate::validate::ResumeHandler::Switch { tag: t } => *t == tag,
+                        }) {
+                            handling = Some(position);
+                            break;
+                        }
+                    }
+                    let Some(position) = handling else {
+                        return Err(Trap::UnhandledSuspension.into());
+                    };
+                    let base = boundaries[position].base;
+                    // Capture every frame above the boundary into a fresh
+                    // continuation object.
+                    let mut captured = Vec::new();
+                    while activations.len() > base {
+                        captured.push(activations.pop().ok_or(Error::broken("suspend"))?);
+                    }
+                    captured.reverse();
+                    self.conts.push(Continuation {
+                        frames: captured,
+                        fresh: None,
+                        bound: Vec::new(),
+                    });
+                    let new_cont = u32::try_from(self.conts.len() - 1).unwrap_or(u32::MAX);
+                    let handler = boundaries[position]
+                        .handlers
+                        .iter()
+                        .find(|h| match h {
+                            crate::validate::ResumeHandler::Tag { tag: t, .. }
+                            | crate::validate::ResumeHandler::Switch { tag: t } => *t == tag,
+                        })
+                        .copied()
+                        .ok_or(Error::broken("suspend handler"))?;
+                    boundaries.truncate(position + 1);
+                    boundaries.pop();
+                    match handler {
+                        crate::validate::ResumeHandler::Tag { label, .. } => {
+                            let parent = activations.last_mut().ok_or(Error::broken("suspend"))?;
+                            parent.stack.extend(sus_args);
+                            parent.stack.push(Value::ContRef(Some(new_cont)));
+                            jump(
+                                label,
+                                &mut parent.stack,
+                                &mut parent.ctrls,
+                                &mut parent.pc,
+                            )?;
+                        }
+                        crate::validate::ResumeHandler::Switch { .. } => {
+                            return Err(Trap::UnhandledSuspension.into());
+                        }
+                    }
+                }
+                Flow::Switch { .. } => {
+                    return Err(Trap::UnhandledSuspension.into());
                 }
             }
         }
@@ -2510,6 +2714,53 @@ impl StoreInner {
         }
     }
 
+/// Number of leading arguments `cont.bind` consumes for these types.
+    fn cont_bind_arity(&self, env: usize, source: u32, target: u32) -> Result<usize, Error> {
+        let module_types = &self.env(env)?.module.types;
+        let source_func = module_types
+            .get(to_index(source)?)
+            .and_then(|ty| match &ty.composite {
+                crate::types::Composite::Cont(func) => Some(*func),
+                _ => None,
+            })
+            .and_then(|func| module_types.get(to_index(func).ok()?))
+            .and_then(|ty| match &ty.composite {
+                crate::types::Composite::Func(func) => Some(func.params.len()),
+                _ => None,
+            })
+            .ok_or(Error::broken("cont type"))?;
+        let target_func = module_types
+            .get(to_index(target)?)
+            .and_then(|ty| match &ty.composite {
+                crate::types::Composite::Cont(func) => Some(*func),
+                _ => None,
+            })
+            .and_then(|func| module_types.get(to_index(func).ok()?))
+            .and_then(|ty| match &ty.composite {
+                crate::types::Composite::Func(func) => Some(func.params.len()),
+                _ => None,
+            })
+            .ok_or(Error::broken("cont type"))?;
+        Ok(source_func.saturating_sub(target_func))
+    }
+
+    /// Parameter count of the function type wrapped by continuation type `cont`.
+    fn cont_params_len(&self, env: usize, cont: u32) -> Result<usize, Error> {
+        let module_types = &self.env(env)?.module.types;
+        module_types
+            .get(to_index(cont)?)
+            .and_then(|ty| match &ty.composite {
+                crate::types::Composite::Cont(func) => Some(*func),
+                _ => None,
+            })
+            .and_then(|func| module_types.get(to_index(func).ok()?))
+            .and_then(|ty| match &ty.composite {
+                crate::types::Composite::Func(func) => Some(func.params.len()),
+                _ => None,
+            })
+            .ok_or(Error::broken("cont type"))
+    }
+
     fn step(
         &mut self,
         env: usize,
@@ -2521,6 +2772,155 @@ impl StoreInner {
         locals: &mut [Value],
     ) -> Result<Flow, Error> {
         match op {
+            Op::ContNew(type_index) => {
+                let func = match pop(stack)? {
+                    Value::FuncRef(func) => func,
+                    _ => return Err(Error::broken("funcref operand")),
+                };
+                let Some(func) = func else {
+                    return Err(Trap::NullContinuation.into());
+                };
+                let _ = type_index;
+                self.conts.push(Continuation {
+                    frames: Vec::new(),
+                    fresh: Some((func, Vec::new())),
+                    bound: Vec::new(),
+                });
+                let index = u32::try_from(self.conts.len() - 1).unwrap_or(u32::MAX);
+                stack.push(Value::ContRef(Some(index)));
+                return Ok(Flow::Next);
+            }
+            Op::ContBind(source, target) => {
+                let params = self.cont_bind_arity(env, source, target)?;
+                let bind_args = pop_args(stack, params)?;
+                let cont = match pop(stack)? {
+                    Value::ContRef(cont) => cont,
+                    _ => return Err(Error::broken("contref operand")),
+                };
+                let Some(cont) = cont else {
+                    return Err(Trap::NullContinuation.into());
+                };
+                let (frames, fresh, mut prior) = {
+                    let cont_obj = self
+                        .conts
+                        .get_mut(to_index(cont)?)
+                        .ok_or(Error::broken("continuation"))?;
+                    (
+                        std::mem::take(&mut cont_obj.frames),
+                        cont_obj.fresh.take(),
+                        std::mem::take(&mut cont_obj.bound),
+                    )
+                };
+                prior.extend(bind_args);
+                self.conts.push(Continuation {
+                    frames,
+                    fresh,
+                    bound: prior,
+                });
+                let index = u32::try_from(self.conts.len() - 1).unwrap_or(u32::MAX);
+                stack.push(Value::ContRef(Some(index)));
+                return Ok(Flow::Next);
+            }
+            Op::Suspend(tag) => {
+                let type_index = self
+                    .env(env)?
+                    .module
+                    .tags
+                    .get(to_index(tag)?)
+                    .copied()
+                    .ok_or(Error::broken("tag"))?;
+                let sig = self
+                    .func_type_at(env, type_index)
+                    .map_err(|_| Error::broken("tag"))?;
+                let args = pop_args(stack, sig.params.len())?;
+                return Ok(Flow::Suspend { tag, args });
+            }
+            Op::Resume {
+                cont,
+                handler_start,
+                handler_len,
+            } => {
+                let params = self.cont_params_len(env, cont)?;
+                let value = pop(stack)?;
+                let Value::ContRef(reference) = value else {
+                    return Err(Error::broken("contref operand"));
+                };
+                let args = pop_args(stack, params)?;
+                return Ok(Flow::Resume {
+                    cont: Value::ContRef(reference),
+                    args,
+                    handler_start,
+                    handler_len,
+                });
+            }
+            Op::ResumeThrow {
+                cont,
+                tag,
+                handler_start,
+                handler_len,
+            } => {
+                let type_index = self
+                    .env(env)?
+                    .module
+                    .tags
+                    .get(to_index(tag)?)
+                    .copied()
+                    .ok_or(Error::broken("tag"))?;
+                let sig = self
+                    .func_type_at(env, type_index)
+                    .map_err(|_| Error::broken("tag"))?;
+                let value = pop(stack)?;
+                let Value::ContRef(reference) = value else {
+                    return Err(Error::broken("contref operand"));
+                };
+                let args = pop_args(stack, sig.params.len())?;
+                let _ = cont;
+                return Ok(Flow::ResumeThrow {
+                    cont: Value::ContRef(reference),
+                    tag,
+                    args,
+                    handler_start,
+                    handler_len,
+                });
+            }
+            Op::ResumeThrowRef {
+                cont,
+                handler_start,
+                handler_len,
+            } => {
+                let value = pop(stack)?;
+                let Value::ContRef(reference) = value else {
+                    return Err(Error::broken("contref operand"));
+                };
+                let exn = pop_exnref(stack)?;
+                let Some(exn) = exn else {
+                    return Err(Trap::NullReference.into());
+                };
+                let exception = &self.exceptions[to_index(exn).map_err(|_| Error::broken("exnref"))?];
+                let tag = exception.tag;
+                let args = exception.payload.clone();
+                let _ = cont;
+                return Ok(Flow::ResumeThrow {
+                    cont: Value::ContRef(reference),
+                    tag,
+                    args,
+                    handler_start,
+                    handler_len,
+                });
+            }
+            Op::Switch(cont, tag) => {
+                let params = self.cont_params_len(env, cont)?;
+                let value = pop(stack)?;
+                let Value::ContRef(reference) = value else {
+                    return Err(Error::broken("contref operand"));
+                };
+                let args = pop_args(stack, params)?;
+                return Ok(Flow::Switch {
+                    cont: Value::ContRef(reference),
+                    tag,
+                    args,
+                });
+            }
             Op::Unreachable => return Err(Trap::Unreachable.into()),
             Op::Throw(index) => {
                 let type_index = self
@@ -2546,7 +2946,7 @@ impl StoreInner {
             }
             Op::ThrowRef => {
                 let Some(exn) = pop_exnref(stack)? else {
-                    return Err(Trap::NullReference.into());
+                    return Err(Trap::NullContinuation.into());
                 };
                 let (tag, args) = {
                     let exception = self
@@ -2800,6 +3200,7 @@ impl StoreInner {
                                 | Value::StructRef(_)
                                 | Value::ArrayRef(_)
                                 | Value::ExnRef(_)
+        | Value::ContRef(_)
                                 | Value::ExternRef(_)
                                 | Value::FuncRef(_)
                         ) {
@@ -2830,7 +3231,7 @@ impl StoreInner {
                 | HeapRef::Exn(None)
                 | HeapRef::Extern(None)
                 | HeapRef::Null(_) => {
-                    return Err(Trap::NullReference.into());
+                    return Err(Trap::NullContinuation.into());
                 }
                 other => push_heap_ref(stack, other),
             },
@@ -4399,6 +4800,7 @@ impl StoreInner {
                         | Value::StructRef(_)
                         | Value::ArrayRef(_)
                         | Value::ExnRef(_)
+        | Value::ContRef(_)
                 ) {
                     return Err(Error::broken("table"));
                 }
@@ -4456,6 +4858,7 @@ impl StoreInner {
                         | Value::StructRef(_)
                         | Value::ArrayRef(_)
                         | Value::ExnRef(_)
+        | Value::ContRef(_)
                 ) {
                     return Err(Error::broken("table"));
                 }
@@ -4603,6 +5006,7 @@ fn pop_v128(stack: &mut Vec<Value>) -> Result<[u8; 16], Error> {
         | Value::F64(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
+        | Value::ContRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
@@ -5380,6 +5784,21 @@ fn fits(types: &[DefType], value: Value, ty: ValType) -> bool {
         Value::FuncRef(Some(_)) => ty.is_funcref(),
         Value::ExnRef(None) => ty.is_nullable_exnref(),
         Value::ExnRef(Some(_)) => ty.is_exnref(),
+        Value::ContRef(None) => matches!(
+            ty,
+            ValType::Ref(RefType {
+                nullable: true,
+                heap: HeapType::Abstract(crate::types::AbstractHeap::Cont | crate::types::AbstractHeap::NoCont)
+                    | HeapType::Index(_),
+            })
+        ),
+        Value::ContRef(Some(_)) => matches!(
+            ty,
+            ValType::Ref(RefType {
+                heap: HeapType::Abstract(crate::types::AbstractHeap::Cont) | HeapType::Index(_),
+                ..
+            })
+        ),
         Value::ExternRef(None) => ty.is_nullable_externref(),
         // Host references are members of both the extern hierarchy and, once
         // internalized, the `any` hierarchy — never `eq` or below.
@@ -5447,7 +5866,8 @@ fn null_fits(actual: AbstractHeap, ty: ValType) -> bool {
         return false;
     }
     use AbstractHeap::{
-        Any, Array, Eq, Exn, Extern, Func, I31, NoExn, NoExtern, NoFunc, None as Bottom, Struct,
+        Any, Array, Cont, Eq, Exn, Extern, Func, I31, NoCont, NoExn, NoExtern, NoFunc,
+        None as Bottom, Struct,
     };
     match actual {
         NoFunc => matches!(
@@ -5471,6 +5891,10 @@ fn null_fits(actual: AbstractHeap, ty: ValType) -> bool {
         ),
         Extern => matches!(reference.heap, HeapType::Abstract(Extern)),
         Exn => matches!(reference.heap, HeapType::Abstract(Exn)),
+        // Continuation references inhabit their own hierarchy, disjoint from
+        // every other. Indexed continuation types are continuations.
+        NoCont => matches!(reference.heap, HeapType::Abstract(Cont | NoCont)),
+        Cont => matches!(reference.heap, HeapType::Abstract(Cont)),
     }
 }
 
@@ -5568,6 +5992,7 @@ fn init_table_initializers(
                         | Value::StructRef(_)
                         | Value::ArrayRef(_)
                         | Value::ExnRef(_)
+        | Value::ContRef(_)
                 ) =>
             {
                 slots.fill(value);
@@ -5666,6 +6091,7 @@ fn init_elements(
                             | Value::StructRef(_)
                             | Value::ArrayRef(_)
                             | Value::ExnRef(_)
+        | Value::ContRef(_)
                     ) {
                         return Err(Error::broken("element item"));
                     }
@@ -5723,6 +6149,7 @@ fn eval_elem_item(
                 Value::FuncRef(_)
                     | Value::ExternRef(_)
                     | Value::ExnRef(_)
+        | Value::ContRef(_)
                     | Value::NullRef(_)
                     | Value::I31Ref(_)
                     | Value::StructRef(_)
@@ -6208,6 +6635,7 @@ fn elem_offset(
                 | Value::V128(_)
                 | Value::FuncRef(_)
                 | Value::ExnRef(_)
+        | Value::ContRef(_)
                 | Value::ExternRef(_)
                 | Value::NullRef(_)
                 | Value::I31Ref(_)
@@ -6228,6 +6656,7 @@ fn elem_offset(
                 | Value::V128(_)
                 | Value::FuncRef(_)
                 | Value::ExnRef(_)
+        | Value::ContRef(_)
                 | Value::ExternRef(_)
                 | Value::NullRef(_)
                 | Value::I31Ref(_)
@@ -6624,6 +7053,7 @@ fn pop_i32(stack: &mut Vec<Value>) -> Result<u32, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
+        | Value::ContRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
@@ -6641,6 +7071,7 @@ fn pop_i64(stack: &mut Vec<Value>) -> Result<u64, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
+        | Value::ContRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
@@ -6668,9 +7099,12 @@ fn pop_heap_ref(stack: &mut Vec<Value>) -> Result<HeapRef, Error> {
         Value::ArrayRef(index) => Ok(HeapRef::Array(index)),
         Value::NullRef(heap) => Ok(HeapRef::Null(heap)),
         Value::I31Ref(bits) => Ok(HeapRef::I31(bits)),
-        Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::V128(_) => {
-            Err(Error::broken("reference operand"))
-        }
+        Value::I32(_)
+        | Value::I64(_)
+        | Value::F32(_)
+        | Value::F64(_)
+        | Value::V128(_)
+        | Value::ContRef(_) => Err(Error::broken("reference operand")),
     }
 }
 
@@ -6696,6 +7130,7 @@ fn pop_funcref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
         | Value::F64(_)
         | Value::V128(_)
         | Value::ExnRef(_)
+        | Value::ContRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
@@ -6716,6 +7151,7 @@ fn pop_externref(stack: &mut Vec<Value>) -> Result<Option<u64>, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
+        | Value::ContRef(_)
         | Value::I31Ref(_)
         | Value::StructRef(_)
         | Value::ArrayRef(_) => Err(Error::broken("externref operand")),
@@ -6736,7 +7172,8 @@ fn pop_exnref(stack: &mut Vec<Value>) -> Result<Option<u32>, Error> {
         | Value::ExternRef(_)
         | Value::I31Ref(_)
         | Value::StructRef(_)
-        | Value::ArrayRef(_) => Err(Error::broken("exnref operand")),
+        | Value::ArrayRef(_)
+        | Value::ContRef(_) => Err(Error::broken("exnref operand")),
     }
 }
 
@@ -6889,6 +7326,7 @@ fn copy_values(
                         | Value::StructRef(_)
                         | Value::ArrayRef(_)
                         | Value::ExnRef(_)
+        | Value::ContRef(_)
                 ) {
                     return Err(Error::broken("element item"));
                 }
@@ -7585,6 +8023,7 @@ fn i32_bits(value: Value) -> Result<u32, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
+        | Value::ContRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
@@ -7602,6 +8041,7 @@ fn i64_bits(value: Value) -> Result<u64, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
+        | Value::ContRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
@@ -7619,6 +8059,7 @@ fn f32_bits(value: Value) -> Result<u32, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
+        | Value::ContRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
@@ -7636,6 +8077,7 @@ fn f64_bits(value: Value) -> Result<u64, Error> {
         | Value::V128(_)
         | Value::FuncRef(_)
         | Value::ExnRef(_)
+        | Value::ContRef(_)
         | Value::ExternRef(_)
         | Value::NullRef(_)
         | Value::I31Ref(_)
@@ -7816,7 +8258,7 @@ fn abstract_hierarchy(value: &Value, heap: crate::types::AbstractHeap) -> bool {
         Ah::Func => matches!(value, Value::FuncRef(Some(_))),
         Ah::Extern => matches!(value, Value::ExternRef(Some(_))),
         Ah::Exn => matches!(value, Value::ExnRef(Some(_))),
-        Ah::None | Ah::NoFunc | Ah::NoExtern | Ah::NoExn => false,
+        Ah::None | Ah::NoFunc | Ah::NoExtern | Ah::NoExn | Ah::Cont | Ah::NoCont => false,
     }
 }
 

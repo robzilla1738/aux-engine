@@ -98,6 +98,12 @@ pub enum Trap {
     CastFailure,
     /// `throw` left the function with no catching handler.
     UncaughtException,
+    /// Resuming a continuation whose frames were already consumed.
+    ContinuationConsumed,
+    /// A suspension escaped every enclosing resume boundary.
+    UnhandledSuspension,
+    /// A continuation reference operand was null.
+    NullContinuation,
 }
 
 impl Error {
@@ -186,6 +192,9 @@ impl fmt::Display for Trap {
             Self::OutOfBoundsArray => "out of bounds array access",
             Self::CastFailure => "cast failure",
             Self::UncaughtException => "uncaught exception",
+            Self::ContinuationConsumed => "continuation already consumed",
+            Self::UnhandledSuspension => "unhandled suspension",
+            Self::NullContinuation => "null continuation",
             Self::UnsharedMemory => "expected shared memory",
             Self::UnalignedAtomic => "unaligned atomic",
         })

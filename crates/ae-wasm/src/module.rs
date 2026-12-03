@@ -1153,7 +1153,7 @@ fn parse_subtype(reader: &mut Reader<'_>, types: &mut Vec<DefType>, tag: u8) -> 
             });
             Ok(())
         }
-        0x5E..=0x60 => {
+        0x5D..=0x60 => {
             let composite = parse_composite_tag(reader, tag)?;
             types.push(DefType {
                 is_final: true,
@@ -1193,6 +1193,7 @@ fn parse_composite_tag(reader: &mut Reader<'_>, tag: u8) -> Result<Composite, Er
             params: parse_result(reader)?,
             results: parse_result(reader)?,
         })),
+        0x5D => Ok(Composite::Cont(reader.u32()?)),
         _ => Err(Error::malformed(reader.abs(), "composite type")),
     }
 }
@@ -1293,6 +1294,8 @@ pub(crate) fn parse_heap(reader: &mut Reader<'_>) -> Result<HeapType, Error> {
         -21 => AbstractHeap::Struct,
         -22 => AbstractHeap::Array,
         -23 => AbstractHeap::Exn,
+        -24 => AbstractHeap::Cont,
+        -11 => AbstractHeap::NoCont,
         _ => return Err(Error::malformed(offset, "heap type")),
     };
     Ok(HeapType::Abstract(heap))
@@ -1312,6 +1315,8 @@ fn abstract_heap(tag: u8) -> Option<AbstractHeap> {
         0x72 => AbstractHeap::NoExtern,
         0x73 => AbstractHeap::NoFunc,
         0x74 => AbstractHeap::NoExn,
+        0x68 => AbstractHeap::Cont,
+        0x75 => AbstractHeap::NoCont,
         _ => return None,
     })
 }

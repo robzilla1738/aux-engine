@@ -12,6 +12,10 @@ pub(crate) const MAX_I32_PAGES: u64 = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbstractHeap {
+    /// Stack-switching: top of the continuation reference hierarchy.
+    Cont,
+    /// Stack-switching: bottom of the continuation reference hierarchy.
+    NoCont,
     Exn,
     Array,
     Struct,
@@ -164,6 +168,9 @@ pub(crate) enum Composite {
     Func(FuncType),
     Struct(StructType),
     Array(ArrayType),
+    /// Stack-switching proposal: a continuation type wrapping the index of
+    /// the function type it executes.
+    Cont(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +362,11 @@ fn def_key(ty: &DefType, base: usize, size: usize, keys: &[Option<Box<str>>]) ->
             }
             out.push('>');
         }
+        Composite::Cont(func_type) => {
+            out.push_str("c<");
+            index_key(&mut out, *func_type, base, size, keys);
+            out.push('>');
+        }
         Composite::Array(array) => {
             out.push_str("a<");
             out.push_str(if array.field.mutability == Mutability::Var {
@@ -503,6 +515,14 @@ fn check_indices(
             }
         }
         Composite::Array(array) => check_storage(types, array.field.storage, end)?,
+        Composite::Cont(func_type) => {
+            let valid = usize::try_from(*func_type)
+                .ok()
+                .is_some_and(|index| index < types.len() && index < end);
+            if !valid {
+                return Err(Error::invalid("unknown type"));
+            }
+        }
     }
     Ok(())
 }
@@ -574,6 +594,11 @@ fn composite_matches(types: &[DefType], sub: &Composite, sup: &Composite) -> boo
                     .zip(sup.results.iter())
                     .all(|(sub_result, sup_result)| val_subtype(types, *sub_result, *sup_result))
         }
+        (Composite::Cont(sub_func), Composite::Cont(sup_func)) => {
+            // Continuation types match when their wrapped function types
+            // match as type uses — nominally, through the indexed closure.
+            heap_subtype(types, HeapType::Index(*sub_func), HeapType::Index(*sup_func))
+        }
         _ => false,
     }
 }
@@ -629,6 +654,9 @@ fn heap_subtype(types: &[DefType], sub: HeapType, sup: HeapType) -> bool {
         (HeapType::Abstract(AbstractHeap::NoFunc), HeapType::Index(index)) => {
             type_at(types, index).is_some_and(|ty| matches!(ty.composite, Composite::Func(_)))
         }
+        (HeapType::Abstract(AbstractHeap::NoCont), HeapType::Index(index)) => {
+            type_at(types, index).is_some_and(|ty| matches!(ty.composite, Composite::Cont(_)))
+        }
         (HeapType::Abstract(_), HeapType::Index(_)) => false,
     }
 }
@@ -675,12 +703,14 @@ fn abstract_accepts_index(types: &[DefType], sup: AbstractHeap, index: u32) -> b
                 Composite::Array(_),
                 AbstractHeap::Array | AbstractHeap::Eq | AbstractHeap::Any
             )
+            | (Composite::Cont(_), AbstractHeap::Cont)
     )
 }
 
 fn abstract_subtype(sub: AbstractHeap, sup: AbstractHeap) -> bool {
     use AbstractHeap::{
-        Any, Array, Eq, Extern, Func, I31, NoExn, NoExtern, NoFunc, None as Bottom, Struct,
+        Any, Array, Cont, Eq, Extern, Func, I31, NoCont, NoExn, NoExtern, NoFunc,
+        None as Bottom, Struct,
     };
     matches!(
         (sub, sup),
@@ -690,6 +720,7 @@ fn abstract_subtype(sub: AbstractHeap, sup: AbstractHeap) -> bool {
             | (NoFunc, Func)
             | (NoExtern, Extern)
             | (NoExn, AbstractHeap::Exn)
+            | (NoCont, Cont)
     )
 }
 
@@ -705,6 +736,7 @@ pub(crate) fn null_heap_class(types: &[DefType], heap: HeapType) -> AbstractHeap
             Some(Composite::Func(_)) => AbstractHeap::Func,
             Some(Composite::Struct(_)) => AbstractHeap::Struct,
             Some(Composite::Array(_)) => AbstractHeap::Array,
+            Some(Composite::Cont(_)) => AbstractHeap::Cont,
             None => AbstractHeap::None,
         },
     }

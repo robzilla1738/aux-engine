@@ -929,9 +929,13 @@ fn wasm_value(value: Value) -> WasmValue {
                 AbstractHeap::NoFunc => "nofunc",
                 AbstractHeap::NoExn => "noexn",
                 AbstractHeap::Exn => "exn",
+                AbstractHeap::Cont => "cont",
+                AbstractHeap::NoCont => "nocont",
             }
             .to_string(),
         ),
+        Value::ContRef(Some(_)) => WasmValue::RefNull("cont".to_string()),
+        Value::ContRef(None) => WasmValue::RefNull("nocont".to_string()),
         Value::V128(bytes) => WasmValue::V128(bytes),
     }
 }

@@ -3050,15 +3050,35 @@ fn array_join<'gc>(
     };
     let len = value::to_uint32(vm.length_of(this)?);
     let mut out = String::new();
-    for index in 0..len {
-        if index > 0 {
-            out.push_str(&sep);
+    // Separators depend only on index, never on presence: exactly `index`
+    // separators precede the content at `index`, and `len - 1` total exist.
+    // Sparse jumping therefore needs only separator-count arithmetic.
+    let mut emitted: u32 = 0;
+    let mut index = 0u32;
+    while index < len {
+        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped >= len {
+                break;
+            }
+            index = jumped;
+        }
+        let need = index.saturating_sub(emitted);
+        if need > 0 {
+            out.push_str(&sep.repeat(need as usize));
+            emitted = index;
         }
         if vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
             if !vm.is_nullish(value) {
                 out.push_str(&vm.to_string(value)?);
             }
+        }
+        index = index.saturating_add(1);
+    }
+    if len > 0 {
+        let trailing = (len - 1).saturating_sub(emitted);
+        if trailing > 0 {
+            out.push_str(&sep.repeat(trailing as usize));
         }
     }
     vm.new_string(&out)

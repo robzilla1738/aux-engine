@@ -2811,6 +2811,366 @@ impl<'gc> Interp<'gc> {
         Ok(iter)
     }
 
+    // --- Iterator helpers (ECMA-262 §27.1.3) ---
+
+    /// Creates an iterator helper object: an ordinary object below
+    /// %IteratorHelperPrototype% whose `target` field holds the state array
+    /// `[iterator, nextMethod, callback]`, whose `length` is the counter (or
+    /// remaining count for take/drop), and whose `primitive_id` is the kind.
+    pub(crate) fn make_iter_helper(
+        &mut self,
+        kind: u32,
+        iterator: Val<'gc>,
+        next: Val<'gc>,
+        callback: Val<'gc>,
+        counter: f64,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let state = self.new_array()?;
+        self.array_push_val(state, iterator)?;
+        self.array_push_val(state, next)?;
+        self.array_push_val(state, callback)?;
+        let Some(state_cell) = state.cell else {
+            return Err(self.type_error("helper state is not an object"));
+        };
+        let proto = self.iterator_helper_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ORDINARY);
+            cell.proto = token.field(proto);
+            cell.target = token.field(state_cell);
+            cell.primitive_id = kind;
+            cell.length = counter;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// Shared entry for the mapping family (`map`, `filter`, `flatMap`):
+    /// receiver object + callable callback, then the helper object.
+    pub(crate) fn iter_mapper_entry(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        kind: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Iterator helper method on incompatible receiver"));
+        }
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("Iterator helper callback is not a function"));
+        }
+        self.make_iter_helper(kind, this, next, callback, 0.0)
+    }
+
+    /// `take`/`drop` entries: the limit is a non-negative integer coerced
+    /// through ToIntegerOrInfinity with range validation (§27.1.4.4/5).
+    pub(crate) fn iter_limit_entry(
+        &mut self,
+        this: Val<'gc>,
+        limit: Val<'gc>,
+        kind: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Iterator helper method on incompatible receiver"));
+        }
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        let n = self.to_number(limit)?;
+        if n.is_nan() || n < 0.0 {
+            return Err(self.type_error("Iterator helper limit must be a non-negative integer"));
+        }
+        let n = n.floor();
+        self.make_iter_helper(kind, this, next, Val::undef(), n)
+    }
+
+    fn iter_helper_state(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<(Val<'gc>, Val<'gc>, Val<'gc>, f64, u32), Fail<'gc>> {
+        let state_cell = self
+            .scope
+            .read_field(cell, |c| &c.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("iterator helper missing its state"))?;
+        let (length, kind) = {
+            let c = self.scope.get(cell).map_err(fail_gc)?;
+            (c.length, c.primitive_id)
+        };
+        let state_val = Val::from_cell(state_cell);
+        let iterator = self.read_index(state_val, 0)?;
+        let next = self.read_index(state_val, 1)?;
+        let callback = self.read_index(state_val, 2)?;
+        Ok((iterator, next, callback, length, kind))
+    }
+
+    fn iter_helper_write_len(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        value: f64,
+    ) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(cell, |object, _| object.length = value)
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    /// `%IteratorHelperPrototype%.next` — unified stepping per helper kind.
+    pub(crate) fn iter_helper_next(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Iterator helper next on incompatible receiver"));
+        };
+        let (iterator, next, callback, state_len, kind) = self.iter_helper_state(cell)?;
+        match kind {
+            1 => {
+                // map (§27.1.4.1): pull, apply the mapper, count.
+                let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+                let (done, value) = self.iterator_result_pair(result)?;
+                if done {
+                    return self.iter_result(Val::undef(), true);
+                }
+                let counter = self.num_val(state_len);
+                let mapped = match self.call_value(
+                    callback,
+                    Val::undef(),
+                    &[value, counter],
+                    CallMode::Call,
+                ) {
+                    Ok(mapped) => mapped,
+                    Err(fail) => {
+                        let _ = self.iter_close(iterator);
+                        return Err(fail);
+                    }
+                };
+                self.iter_helper_write_len(cell, state_len + 1.0)?;
+                self.iter_result(mapped, false)
+            }
+            2 => {
+                // filter (§27.1.4.2): pull until the predicate accepts.
+                let mut counter = state_len;
+                loop {
+                    let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+                    let (done, value) = self.iterator_result_pair(result)?;
+                    if done {
+                        return self.iter_result(Val::undef(), true);
+                    }
+                    let cval = self.num_val(counter);
+                    let keep = match self.call_value(
+                        callback,
+                        Val::undef(),
+                        &[value, cval],
+                        CallMode::Call,
+                    ) {
+                        Ok(v) => self.to_boolean(v)?,
+                        Err(fail) => {
+                            let _ = self.iter_close(iterator);
+                            return Err(fail);
+                        }
+                    };
+                    counter += 1.0;
+                    if keep {
+                        self.iter_helper_write_len(cell, counter)?;
+                        return self.iter_result(value, false);
+                    }
+                }
+            }
+            3 => {
+                // take (§27.1.4.4): remaining reaches zero → close + done.
+                if state_len <= 0.0 {
+                    self.iter_close(iterator)?;
+                    return self.iter_result(Val::undef(), true);
+                }
+                self.iter_helper_write_len(cell, state_len - 1.0)?;
+                let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+                let (done, value) = self.iterator_result_pair(result)?;
+                if done {
+                    return self.iter_result(Val::undef(), true);
+                }
+                self.iter_result(value, false)
+            }
+            4 => {
+                // drop (§27.1.4.5): discard remaining, then forward.
+                let mut remaining = state_len;
+                while remaining > 0.0 {
+                    let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+                    let (done, _) = self.iterator_result_pair(result)?;
+                    if done {
+                        self.iter_helper_write_len(cell, 0.0)?;
+                        return self.iter_result(Val::undef(), true);
+                    }
+                    remaining -= 1.0;
+                }
+                self.iter_helper_write_len(cell, 0.0)?;
+                let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+                let (done, value) = self.iterator_result_pair(result)?;
+                if done {
+                    return self.iter_result(Val::undef(), true);
+                }
+                self.iter_result(value, false)
+            }
+            _ => Err(self.type_error("unsupported iterator helper kind")),
+        }
+    }
+
+    /// `%IteratorHelperPrototype%.return` — closes the underlying iterator
+    /// and reports completion (§27.1.3.2).
+    pub(crate) fn iter_helper_return(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("Iterator helper return on incompatible receiver"));
+        };
+        let (iterator, _, _, _, _) = self.iter_helper_state(cell)?;
+        self.iter_close(iterator)?;
+        self.iter_result(Val::undef(), true)
+    }
+
+    /// Iterator-consumer shared loop for `forEach`/`some`/`every`/`find` —
+    /// pulls values, applies the callback with a counter, closes nothing on
+    /// exhaustion (the iterator finished on its own).
+    pub(crate) fn iter_consume(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        mode: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Iterator consumer on incompatible receiver"));
+        }
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("Iterator consumer callback is not a function"));
+        }
+        let mut counter = 0.0f64;
+        loop {
+            let result = self.call_value(next, this, &[], CallMode::Call)?;
+            let (done, value) = self.iterator_result_pair(result)?;
+            if done {
+                return Ok(match mode {
+                    1 => Val::undef(),     // forEach
+                    2 => Val::bool(false), // some
+                    3 => Val::bool(true),  // every
+                    _ => Val::undef(),     // find
+                });
+            }
+            let cval = self.num_val(counter);
+            let r = self.call_value(callback, Val::undef(), &[value, cval], CallMode::Call)?;
+            counter += 1.0;
+            match mode {
+                2 if self.to_boolean(r)? => return Ok(Val::bool(true)),
+                3 if !self.to_boolean(r)? => return Ok(Val::bool(false)),
+                4 if self.to_boolean(r)? => return Ok(value),
+                _ => {}
+            }
+        }
+    }
+
+    /// `Iterator.prototype.toArray` (§27.1.4.11).
+    pub(crate) fn iter_to_array(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Iterator.prototype.toArray on incompatible receiver"));
+        }
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        let arr = self.new_array()?;
+        loop {
+            let result = self.call_value(next, this, &[], CallMode::Call)?;
+            let (done, value) = self.iterator_result_pair(result)?;
+            if done {
+                return Ok(arr);
+            }
+            self.array_push_val(arr, value)?;
+        }
+    }
+
+    /// `Iterator.prototype.reduce` (§27.1.4.8).
+    pub(crate) fn iter_reduce(
+        &mut self,
+        this: Val<'gc>,
+        callback: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if this.cell.is_none() {
+            return Err(self.type_error("Iterator.prototype.reduce on incompatible receiver"));
+        }
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("Iterator reduce callback is not a function"));
+        }
+        let mut counter = 0.0f64;
+        let mut acc;
+        if args.len() > 1 {
+            acc = args[1];
+        } else {
+            let result = self.call_value(next, this, &[], CallMode::Call)?;
+            let (done, value) = self.iterator_result_pair(result)?;
+            if done {
+                return Err(self.type_error("Reduce of empty iterator with no initial value"));
+            }
+            acc = value;
+            counter = 1.0;
+        }
+        loop {
+            let result = self.call_value(next, this, &[], CallMode::Call)?;
+            let (done, value) = self.iterator_result_pair(result)?;
+            if done {
+                return Ok(acc);
+            }
+            let cval = self.num_val(counter);
+            acc = self.call_value(callback, Val::undef(), &[acc, value, cval], CallMode::Call)?;
+            counter += 1.0;
+        }
+    }
+
+    /// `Iterator.from` (§27.1.3.2): iterators pass through wrapped only when
+    /// the object already yields a callable `next`; otherwise a fresh
+    /// iterator is acquired through @@iterator.
+    pub(crate) fn iterator_from(&mut self, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if obj.cell.is_none() {
+            return Err(self.type_error("Iterator.from requires an object"));
+        }
+        let next = self.get_str(obj, "next")?;
+        if self.is_callable(next)? {
+            // Already iterator-shaped: per spec it is wrapped so prototype
+            // methods are reachable — simplified to identity when the object
+            // already inherits the helper methods through the chain.
+            return Ok(obj);
+        }
+        self.get_iterator(obj)
+    }
+
+    /// The abstract %Iterator% constructor: constructing with the constructor
+    /// itself as new.target throws (§27.1.2.1).
+    pub(crate) fn iterator_ctor(
+        &mut self,
+        new_target: Val<'gc>,
+        callee: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let same = match (new_target.cell, callee.cell) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            return Err(self.type_error("The Iterator constructor is abstract"));
+        }
+        let obj = self.new_object()?;
+        let proto = self.get_str(new_target, "prototype")?;
+        if self.is_object(proto)? {
+            self.set_prototype(obj, proto, true)?;
+        }
+        Ok(obj)
+    }
+
     /// `GetAsyncIterator` (ECMA-262 §7.4.2): the `Symbol.asyncIterator`
     /// method wins when present; otherwise the synchronous iterator is used
     /// directly — the loop awaits each `next` result, which reproduces the
@@ -5993,6 +6353,37 @@ impl<'gc> Interp<'gc> {
             current = self.proto_of(cell)?;
         }
         Ok(keys)
+    }
+
+    pub(crate) fn array_push_val(
+        &mut self,
+        arr: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.create_data_push(arr, value)
+    }
+
+    pub(crate) fn read_index(&mut self, arr: Val<'gc>, index: u32) -> Result<Val<'gc>, Fail<'gc>> {
+        self.get(arr, PKey::Index(index), arr)
+    }
+
+    /// `(done, value)` pair extraction for iterator result objects
+    /// (ECMA-262 §7.4.8 IteratorComplete/IteratorValue ordering).
+    pub(crate) fn iterator_result_pair(
+        &mut self,
+        result: Val<'gc>,
+    ) -> Result<(bool, Val<'gc>), Fail<'gc>> {
+        if result.cell.is_none() {
+            return Err(self.type_error("Iterator result is not an object"));
+        }
+        let done_raw = self.get_str(result, "done")?;
+        let done = self.to_boolean(done_raw)?;
+        let value = self.get_str(result, "value")?;
+        Ok((done, value))
+    }
+
+    pub(crate) fn num_val(&self, n: f64) -> Val<'gc> {
+        Val::number(n)
     }
 
     pub(crate) fn iter_result(

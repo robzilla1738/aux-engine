@@ -130,6 +130,21 @@ pub(crate) const N_GEN_NEXT: u32 = 356;
 pub(crate) const N_GEN_RETURN: u32 = 357;
 pub(crate) const N_GEN_THROW: u32 = 358;
 pub(crate) const N_ITER_IDENTITY: u32 = 359;
+pub(crate) const N_ITERATOR_CTOR: u32 = 367;
+pub(crate) const N_ITERATOR_FROM: u32 = 368;
+pub(crate) const N_ITER_MAP: u32 = 369;
+pub(crate) const N_ITER_FILTER: u32 = 370;
+pub(crate) const N_ITER_TAKE: u32 = 371;
+pub(crate) const N_ITER_DROP: u32 = 372;
+pub(crate) const N_ITER_FLATMAP: u32 = 373;
+pub(crate) const N_ITER_REDUCE: u32 = 374;
+pub(crate) const N_ITER_FOREACH: u32 = 375;
+pub(crate) const N_ITER_SOME: u32 = 376;
+pub(crate) const N_ITER_EVERY: u32 = 377;
+pub(crate) const N_ITER_FIND: u32 = 378;
+pub(crate) const N_ITER_TOARRAY: u32 = 379;
+pub(crate) const N_ITER_HELPER_NEXT: u32 = 380;
+pub(crate) const N_ITER_HELPER_RETURN: u32 = 381;
 pub(crate) const N_DATE_CTOR: u32 = 287;
 pub(crate) const N_DATE_NOW: u32 = 288;
 pub(crate) const N_DATE_UTC: u32 = 289;
@@ -440,6 +455,7 @@ pub(crate) struct Boot {
     pub function_proto: Root<JsCell>,
     pub async_function_proto: Root<JsCell>,
     pub generator_proto: Root<JsCell>,
+    pub iterator_helper_proto: Root<JsCell>,
     pub generator_function_proto: Root<JsCell>,
     pub generator_function_ctor: Root<JsCell>,
     pub iterator_proto: Root<JsCell>,
@@ -572,6 +588,17 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let generator_function_proto = generator_intrinsics.fn_proto;
     let generator_function_ctor = generator_intrinsics.ctor;
     let iterator_proto = generator_intrinsics.iterator_proto;
+    // Spec chain (ECMA-262 §23.1.3): %ArrayIteratorPrototype% — and every
+    // other builtin iterator prototype — sits below %IteratorPrototype%, so
+    // the helper methods reach every iterator in the system.
+    set_proto(scope, iter_proto, iterator_proto)?;
+    let iterator_intrinsics = install_iterator_intrinsics(
+        scope,
+        iterator_proto,
+        function_proto,
+        function_ctor,
+        string_proto,
+    )?;
     let async_gen = install_async_generator_intrinsics(
         scope,
         function_proto,
@@ -1776,6 +1803,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Object", object_ctor),
         ("Function", function_ctor),
         ("Array", array_ctor),
+        ("Iterator", iterator_intrinsics.ctor),
         ("String", string_ctor),
         ("Number", number_ctor),
         ("Boolean", boolean_ctor),
@@ -1913,6 +1941,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         function_proto: scope.root(function_proto)?,
         async_function_proto: scope.root(async_function_proto)?,
         generator_proto: scope.root(generator_proto)?,
+        iterator_helper_proto: scope.root(iterator_intrinsics.helper_proto)?,
         generator_function_proto: scope.root(generator_function_proto)?,
         generator_function_ctor: scope.root(generator_function_ctor)?,
         iterator_proto: scope.root(iterator_proto)?,
@@ -2378,6 +2407,21 @@ pub(crate) fn call<'gc>(
         N_ASYNC_GEN_FUNCTION => {
             vm.create_dynamic_function(args, true, true, callee, new_target, construct)
         }
+        N_ITERATOR_CTOR => vm.iterator_ctor(new_target, callee),
+        N_ITERATOR_FROM => vm.iterator_from(arg(0)),
+        N_ITER_MAP => vm.iter_mapper_entry(this, arg(0), 1),
+        N_ITER_FILTER => vm.iter_mapper_entry(this, arg(0), 2),
+        N_ITER_TAKE => vm.iter_limit_entry(this, arg(0), 3),
+        N_ITER_DROP => vm.iter_limit_entry(this, arg(0), 4),
+        N_ITER_FLATMAP => vm.iter_mapper_entry(this, arg(0), 5),
+        N_ITER_REDUCE => vm.iter_reduce(this, arg(0), args),
+        N_ITER_FOREACH => vm.iter_consume(this, arg(0), 1),
+        N_ITER_SOME => vm.iter_consume(this, arg(0), 2),
+        N_ITER_EVERY => vm.iter_consume(this, arg(0), 3),
+        N_ITER_FIND => vm.iter_consume(this, arg(0), 4),
+        N_ITER_TOARRAY => vm.iter_to_array(this),
+        N_ITER_HELPER_NEXT => vm.iter_helper_next(this),
+        N_ITER_HELPER_RETURN => vm.iter_helper_return(this),
         N_AGEN_NEXT => vm.agen_enqueue(this, arg(0), 0),
         N_AGEN_RETURN => vm.agen_enqueue(this, arg(0), 2),
         N_AGEN_THROW => vm.agen_enqueue(this, arg(0), 1),
@@ -8172,6 +8216,98 @@ pub(crate) struct GenIntrinsics<'gc> {
     pub fn_proto: Gc<'gc, JsCell>,
     pub ctor: Gc<'gc, JsCell>,
     pub iterator_proto: Gc<'gc, JsCell>,
+}
+
+pub(crate) struct IteratorIntrinsics<'gc> {
+    pub ctor: Gc<'gc, JsCell>,
+    pub helper_proto: Gc<'gc, JsCell>,
+}
+
+/// ECMA-262 §27.1.2–27.1.4 (iterator helpers): %Iterator% is an abstract
+/// constructor whose `.prototype` IS the shared %IteratorPrototype% root;
+/// helper methods live on that root so every iterator inherits them.
+/// %IteratorHelperPrototype% carries the unified `next`/`return` natives and
+/// chains to the root.
+fn install_iterator_intrinsics<'gc>(
+    scope: &mut GcScope<'gc>,
+    iterator_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+    function_ctor: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+) -> Result<IteratorIntrinsics<'gc>, GcError> {
+    // Helper methods on the shared root — every iterator inherits them.
+    for (name, id, length) in [
+        ("map", N_ITER_MAP, 1),
+        ("filter", N_ITER_FILTER, 1),
+        ("take", N_ITER_TAKE, 1),
+        ("drop", N_ITER_DROP, 1),
+        ("flatMap", N_ITER_FLATMAP, 1),
+        ("reduce", N_ITER_REDUCE, 1),
+        ("forEach", N_ITER_FOREACH, 1),
+        ("some", N_ITER_SOME, 1),
+        ("every", N_ITER_EVERY, 1),
+        ("find", N_ITER_FIND, 1),
+        ("toArray", N_ITER_TOARRAY, 0),
+    ] {
+        let func = make_fn(scope, name, length, id, function_proto, false)?;
+        def_gc(scope, iterator_proto, name, func, true, false, true)?;
+    }
+
+    // %IteratorHelperPrototype% — §27.1.3.1.
+    let helper_proto = ordinary(scope)?;
+    set_proto(scope, helper_proto, iterator_proto)?;
+    let hnext = make_fn(scope, "next", 0, N_ITER_HELPER_NEXT, function_proto, false)?;
+    def_gc(scope, helper_proto, "next", hnext, true, false, true)?;
+    let hret = make_fn(
+        scope,
+        "return",
+        0,
+        N_ITER_HELPER_RETURN,
+        function_proto,
+        false,
+    )?;
+    def_gc(scope, helper_proto, "return", hret, true, false, true)?;
+    let htag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "Iterator Helper".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        helper_proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        htag,
+        false,
+        false,
+        true,
+    )?;
+
+    // %Iterator% — abstract constructor (§27.1.2.1): calling or constructing
+    // with new.target === %Iterator% throws; subclassing is the use case.
+    let ctor = make_fn(scope, "Iterator", 0, N_ITERATOR_CTOR, function_ctor, true)?;
+    def_gc(
+        scope,
+        ctor,
+        "prototype",
+        iterator_proto,
+        false,
+        false,
+        false,
+    )?;
+    def_gc(
+        scope,
+        iterator_proto,
+        "constructor",
+        ctor,
+        true,
+        false,
+        true,
+    )?;
+    let from = make_fn(scope, "from", 1, N_ITERATOR_FROM, function_proto, false)?;
+    def_gc(scope, ctor, "from", from, true, false, true)?;
+    Ok(IteratorIntrinsics { ctor, helper_proto })
 }
 
 fn install_generator_intrinsics<'gc>(

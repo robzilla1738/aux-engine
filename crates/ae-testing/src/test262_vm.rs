@@ -557,7 +557,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "Float16Array" => Some("Float16Array is absent from ae-js-vm"),
         "IsHTMLDDA" => Some("the IsHTMLDDA host object is unavailable"),
         "iterator-chunking"
-        | "iterator-helpers"
         | "iterator-includes"
         | "iterator-sequencing"
         | "joint-iteration"
@@ -603,7 +602,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
         "Atomics" => Some("Atomics"),
         "FinalizationRegistry" => Some("FinalizationRegistry"),
         "Intl" => Some("Intl"),
-        "Iterator" => Some("Iterator"),
         "Proxy" => Some("Proxy"),
         "ShadowRealm" => Some("ShadowRealm"),
         "SharedArrayBuffer" => Some("SharedArrayBuffer"),

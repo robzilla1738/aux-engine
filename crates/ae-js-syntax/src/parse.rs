@@ -993,7 +993,11 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self, depth: u32) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
-        if !self.cur.newline_before && matches!(self.cur.kind, Tok::Inc | Tok::Dec) {
+        // Prefix update expressions have no newline restriction — the
+        // no-LineTerminator rule applies only to postfix ++/-- (ECMA-262
+        // §13.4.1.1). Gating the prefix path on newline_before broke every
+        //  that started its own line after ASI.
+        if matches!(self.cur.kind, Tok::Inc | Tok::Dec) {
             let op = if self.cur.kind == Tok::Inc {
                 UpdateOp::Inc
             } else {

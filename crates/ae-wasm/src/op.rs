@@ -155,6 +155,17 @@ pub(crate) enum Cvt {
     F64ReinterpretI64,
 }
 
+/// Wide-arithmetic operations producing 128-bit results as `lo, hi` pairs.
+///
+/// Spec: WebAssembly wide-arithmetic proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WideOp {
+    Add128,
+    Sub128,
+    MulWideS,
+    MulWideU,
+}
+
 /// Atomic access width: full-width or a zero-extending sub-width access.
 ///
 /// Spec: WebAssembly threads proposal (atomic memory accesses).
@@ -832,6 +843,8 @@ pub(crate) enum Op {
     },
     /// `atomic.fence`: orders atomic accesses; a no-op for one agent.
     AtomicFence,
+    /// Wide-arithmetic `i64.*128` and `i64.mul_wide_*` operations.
+    Wide(WideOp),
     MemorySize(u32),
     MemoryGrow(u32),
     /// `memory.fill` of memory `index`.

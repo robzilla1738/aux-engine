@@ -3323,6 +3323,17 @@ impl InstrCompiler<'_, '_> {
             self.out.push(opcode);
             return Ok(());
         }
+        if let Some(sub) = match name {
+            "i64.add128" => Some(0x13),
+            "i64.sub128" => Some(0x14),
+            "i64.mul_wide_s" => Some(0x15),
+            "i64.mul_wide_u" => Some(0x16),
+            _ => None,
+        } {
+            self.out.push(0xFC);
+            uleb(self.out, sub);
+            return Ok(());
+        }
         if name == "atomic.fence" {
             self.out.push(0xFE);
             uleb(self.out, 0x03);

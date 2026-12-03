@@ -2903,6 +2903,7 @@ impl StoreInner {
             Op::AtomicWait64 { mem, offset } => self.atomic_wait(env, stack, mem, offset, true)?,
             Op::AtomicNotify { mem, offset } => self.atomic_notify(env, stack, mem, offset)?,
             Op::AtomicFence => {}
+            Op::Wide(op) => Self::wide_op(stack, op)?,
             Op::MemorySize(index) => {
                 let memory = self
                     .env(env)?
@@ -3434,6 +3435,43 @@ impl StoreInner {
             }
         };
         stack.push(Value::V128(out));
+        Ok(())
+    }
+
+    /// Wide-arithmetic composition: operands and results are `lo, hi` pairs
+    /// with the high word on top of the stack.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn wide_op(stack: &mut Vec<Value>, op: crate::op::WideOp) -> Result<(), Error> {
+        use crate::op::WideOp;
+        let (result_lo, result_hi) = match op {
+            WideOp::Add128 | WideOp::Sub128 => {
+                let yhi = pop_i64(stack)?;
+                let ylo = pop_i64(stack)?;
+                let xhi = pop_i64(stack)?;
+                let xlo = pop_i64(stack)?;
+                let x = (u128::from(xhi) << 64) | u128::from(xlo);
+                let y = (u128::from(yhi) << 64) | u128::from(ylo);
+                let result = match op {
+                    WideOp::Add128 => x.wrapping_add(y),
+                    _ => x.wrapping_sub(y),
+                };
+                (result as u64, (result >> 64) as u64)
+            }
+            WideOp::MulWideS => {
+                let rhs = pop_i64(stack)?.cast_signed();
+                let lhs = pop_i64(stack)?.cast_signed();
+                let result = i128::from(lhs).wrapping_mul(i128::from(rhs));
+                (result as u64, (result >> 64) as u64)
+            }
+            WideOp::MulWideU => {
+                let rhs = pop_i64(stack)?;
+                let lhs = pop_i64(stack)?;
+                let result = u128::from(lhs).wrapping_mul(u128::from(rhs));
+                (result as u64, (result >> 64) as u64)
+            }
+        };
+        stack.push(Value::I64(result_lo));
+        stack.push(Value::I64(result_hi));
         Ok(())
     }
 

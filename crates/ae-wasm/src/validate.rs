@@ -2873,6 +2873,23 @@ impl Checker<'_> {
         Ok(false)
     }
 
+    /// Wide-arithmetic operations: `add128`/`sub128` take four `i64`
+    /// operands and `mul_wide_*` take two; all produce a `lo, hi` pair.
+    fn wide(&mut self, op: crate::op::WideOp) -> Result<bool, Error> {
+        use crate::op::WideOp;
+        let operands = match op {
+            WideOp::Add128 | WideOp::Sub128 => 4,
+            WideOp::MulWideS | WideOp::MulWideU => 2,
+        };
+        for _ in 0..operands {
+            self.pop_expect(ValType::I64)?;
+        }
+        self.push_val(ValType::I64)?;
+        self.push_val(ValType::I64)?;
+        self.ops.push(Op::Wide(op));
+        Ok(false)
+    }
+
     /// Threads proposal atomic memory instructions (`0xFE` prefix). Atomic
     /// alignment must equal the access size exactly, and wait/notify carry
     /// their result count on the stack.
@@ -3060,6 +3077,10 @@ impl Checker<'_> {
             0x0F => self.table_grow(reader),
             0x10 => self.table_size(reader),
             0x11 => self.table_fill(reader),
+            0x13 => self.wide(crate::op::WideOp::Add128),
+            0x14 => self.wide(crate::op::WideOp::Sub128),
+            0x15 => self.wide(crate::op::WideOp::MulWideS),
+            0x16 => self.wide(crate::op::WideOp::MulWideU),
             _ => Err(Error::unsupported("instruction")),
         }
     }

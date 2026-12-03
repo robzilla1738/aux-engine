@@ -371,6 +371,7 @@ pub(crate) const N_MATH_POW: u32 = 89;
 pub(crate) const N_MATH_SQRT: u32 = 90;
 pub(crate) const N_MATH_RANDOM: u32 = 91;
 pub(crate) const N_JSON_PARSE: u32 = 92;
+pub(crate) const N_ITERATOR_CONCAT: u32 = 403;
 pub(crate) const N_ITER_INCLUDES: u32 = 399;
 pub(crate) const N_ITER_JOIN: u32 = 400;
 pub(crate) const N_ITER_CHUNKS: u32 = 401;
@@ -2536,6 +2537,7 @@ pub(crate) fn call<'gc>(
         }
         N_ITERATOR_CTOR => vm.iterator_ctor(new_target, callee),
         N_ITERATOR_FROM => vm.iterator_from(arg(0)),
+        N_ITERATOR_CONCAT => vm.iterator_concat(args),
         N_ITER_MAP => vm.iter_mapper_entry(this, arg(0), 1),
         N_ITER_FILTER => vm.iter_mapper_entry(this, arg(0), 2),
         N_ITER_TAKE => vm.iter_limit_entry(this, arg(0), 3),
@@ -8498,6 +8500,8 @@ fn install_iterator_intrinsics<'gc>(
         true,
     )?;
     let from = make_fn(scope, "from", 1, N_ITERATOR_FROM, function_proto, false)?;
+    let concat = make_fn(scope, "concat", 0, N_ITERATOR_CONCAT, function_proto, false)?;
+    def_gc(scope, ctor, "concat", concat, true, false, true)?;
     def_gc(scope, ctor, "from", from, true, false, true)?;
     Ok(IteratorIntrinsics { ctor, helper_proto })
 }

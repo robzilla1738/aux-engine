@@ -2930,6 +2930,33 @@ impl<'gc> Interp<'gc> {
 
     /// Shared entry for the mapping family (`map`, `filter`, `flatMap`):
     /// receiver object + callable callback, then the helper object.
+    /// `Iterator.concat(...items)` (iterator-sequencing proposal): items
+    /// validate eagerly — objects with their @@iterator methods read in
+    /// order — but iterators are acquired lazily as concatenation proceeds.
+    /// State layout reuses the helper slots: 0/1 are the *current* iterator
+    /// and next method so return-forwarding closes the active one, slot 3 is
+    /// the validated item pairs, the length field is the current index.
+    pub(crate) fn iterator_concat(&mut self, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+        let items = self.new_array()?;
+        for item in args {
+            if !self.is_object(*item)? {
+                return Err(self.type_error("Iterator.concat arguments must be objects"));
+            }
+            let method = self.get(*item, PKey::Sym(SYM_ITERATOR), *item)?;
+            let pair = self.new_array()?;
+            self.array_push_val(pair, *item)?;
+            self.array_push_val(pair, method)?;
+            self.array_push_val(items, pair)?;
+        }
+        let helper = self.make_iter_helper(8, Val::undef(), Val::undef(), Val::undef(), 0.0)?;
+        let Some(cell) = helper.cell else {
+            return Err(self.type_error("helper is not an object"));
+        };
+        let (_, _, _, _, _, state) = self.iter_helper_state(cell)?;
+        self.write_index(state, 3, items)?;
+        Ok(helper)
+    }
+
     pub(crate) fn iter_mapper_entry(
         &mut self,
         this: Val<'gc>,
@@ -3093,6 +3120,57 @@ impl<'gc> Interp<'gc> {
     fn iter_helper_next_inner(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         let (iterator, next, callback, state_len, kind, state) = self.iter_helper_state(cell)?;
         match kind {
+            8 => {
+                // concat: pull from the current iterator; on exhaustion
+                // advance to the next item, acquiring its iterator lazily.
+                let items = self.read_index(state, 3)?;
+                let mut idx = state_len as u32;
+                loop {
+                    let mut cur_iter = self.read_index(state, 0)?;
+                    let mut cur_next = self.read_index(state, 1)?;
+                    if self.is_undefined(cur_next) {
+                        let count = self.length_of(items)? as u32;
+                        if idx >= count {
+                            self.iter_mark_exhausted(state);
+                            return self.iter_result(Val::undef(), true);
+                        }
+                        let pair = self.get_index(items, idx)?;
+                        let item = self.get_index(pair, 0)?;
+                        let method = self.get_index(pair, 1)?;
+                        let iter = if self.is_callable(method)? {
+                            let produced = self.call_value(method, item, &[], CallMode::Call)?;
+                            if !self.is_object(produced)? {
+                                return Err(
+                                    self.type_error("concat iterator result is not an object")
+                                );
+                            }
+                            produced
+                        } else {
+                            item
+                        };
+                        let inext = self.get_str(iter, "next")?;
+                        if !self.is_callable(inext)? {
+                            return Err(
+                                self.type_error("concat item iterator next is not a function")
+                            );
+                        }
+                        self.write_index(state, 0, iter)?;
+                        self.write_index(state, 1, inext)?;
+                        cur_iter = iter;
+                        cur_next = inext;
+                    }
+                    let result = self.call_value(cur_next, cur_iter, &[], CallMode::Call)?;
+                    let (done, value) = self.iterator_result_pair(result)?;
+                    if done {
+                        self.write_index(state, 0, Val::undef())?;
+                        self.write_index(state, 1, Val::undef())?;
+                        idx += 1;
+                        self.iter_helper_write_len(cell, f64::from(idx))?;
+                        continue;
+                    }
+                    return self.iter_result(value, false);
+                }
+            }
             6 => {
                 // chunks: pull up to `size` elements per step into a fresh
                 // array; the final partial chunk is yielded, empty never.

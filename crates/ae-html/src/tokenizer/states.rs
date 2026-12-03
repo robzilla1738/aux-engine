@@ -722,10 +722,12 @@ impl Tokenizer<'_> {
         }
         match self.peek_byte() {
             Some(b) if is_html_space(b) || matches!(b, b'/' | b'>') => {
+                self.check_duplicate_attr_name();
                 self.state = TokenizerState::AfterAttributeName;
             }
             None => self.state = TokenizerState::AfterAttributeName,
             Some(b'=') => {
+                self.check_duplicate_attr_name();
                 self.pos += 1;
                 self.state = TokenizerState::BeforeAttributeValue;
             }
@@ -1053,6 +1055,7 @@ impl Tokenizer<'_> {
                     } else {
                         self.current_pi_target = target;
                         self.current_pi_data.clear();
+                        self.pi_target_end_pos = self.pos;
                         self.state = TokenizerState::AfterProcessingInstructionTarget;
                     }
                 }
@@ -1088,7 +1091,7 @@ impl Tokenizer<'_> {
                     self.emit_current_pi();
                 }
                 None => {
-                    self.record_error("eof-in-processing-instruction");
+                    self.record_error_at("eof-in-processing-instruction", self.pi_target_end_pos);
                     self.emit(Token::Eof);
                 }
                 Some(_) => {
@@ -1104,7 +1107,7 @@ impl Tokenizer<'_> {
                     self.emit_current_pi();
                 }
                 None => {
-                    self.record_error("eof-in-processing-instruction");
+                    self.record_error_at("eof-in-processing-instruction", self.pi_target_end_pos);
                     self.emit(Token::Eof);
                 }
                 _ => {

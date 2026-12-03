@@ -246,6 +246,9 @@ pub enum TokenizerState {
 /// WHATWG HTML5 streaming tokenizer.
 ///
 /// Spec: WHATWG HTML §13.2.5.
+const ATTR_ACTIVE: u8 = 1;
+const ATTR_DUPLICATE: u8 = 2;
+
 #[derive(Debug)]
 pub struct Tokenizer<'a> {
     input: Cow<'a, str>,
@@ -258,10 +261,13 @@ pub struct Tokenizer<'a> {
     current_tag: Option<TagToken>,
     current_attr_name: String,
     current_attr_value: String,
-    in_attr: bool,
+    /// Bit 0: an attribute is being accumulated. Bit 1: the current attribute
+    /// duplicates one already present on the tag.
+    attr_flags: u8,
     current_comment: String,
     current_pi_target: String,
     current_pi_data: String,
+    pi_target_end_pos: usize,
     current_doctype: DoctypeToken,
     temp_buf: String,
     pending_tokens: VecDeque<Token>,
@@ -293,10 +299,11 @@ impl<'a> Tokenizer<'a> {
             current_tag: None,
             current_attr_name: String::new(),
             current_attr_value: String::new(),
-            in_attr: false,
+            attr_flags: 0,
             current_comment: String::new(),
             current_pi_target: String::new(),
             current_pi_data: String::new(),
+            pi_target_end_pos: 0,
             current_doctype: DoctypeToken::default(),
             temp_buf: String::new(),
             pending_tokens: VecDeque::with_capacity(8),
@@ -417,8 +424,11 @@ impl<'a> Tokenizer<'a> {
     /// Spec: WHATWG HTML §13.2.3.1 (input stream error conditions).
     #[must_use]
     pub fn merged_errors(&self) -> Vec<TokenizeError> {
-        let mut all = self.errors.clone();
-        all.extend(self.input_stream_errors.iter().cloned());
+        // Input-stream conditions precede tokenizer-state errors at equal byte
+        // positions: the stream scan observes the character before the state
+        // machine consumes it, which is the order html5lib fixtures record.
+        let mut all = self.input_stream_errors.clone();
+        all.extend(self.errors.iter().cloned());
         all.sort_by_key(|error| error.pos);
         all
     }
@@ -479,7 +489,7 @@ impl<'a> Tokenizer<'a> {
     }
 
     pub(super) fn start_new_tag(&mut self, is_end_tag: bool) {
-        self.in_attr = false;
+        self.attr_flags &= !ATTR_ACTIVE;
         self.current_attr_name.clear();
         self.current_attr_value.clear();
         self.current_tag = Some(TagToken {
@@ -494,19 +504,43 @@ impl<'a> Tokenizer<'a> {
         self.finish_current_attr();
         self.current_attr_name.clear();
         self.current_attr_value.clear();
-        self.in_attr = true;
+        self.attr_flags = (self.attr_flags & !ATTR_DUPLICATE) | ATTR_ACTIVE;
+    }
+
+    /// Spec: WHATWG HTML §13.2.5.33 — when the parser leaves the attribute
+    /// name state and the completed name duplicates an attribute already on
+    /// the tag, this is a duplicate-attribute parse error at the position
+    /// where the name ended; the duplicate is dropped when the attribute
+    /// finishes. html5lib-tests pins both the timing and the position.
+    pub(super) fn check_duplicate_attr_name(&mut self) {
+        if self.attr_flags & ATTR_ACTIVE == 0 || self.attr_flags & ATTR_DUPLICATE != 0 {
+            return;
+        }
+        if let Some(tag) = &self.current_tag
+            && tag
+                .attrs
+                .iter()
+                .any(|existing| existing.name == self.current_attr_name)
+        {
+            self.attr_flags |= ATTR_DUPLICATE;
+            self.record_error("duplicate-attribute");
+        }
     }
 
     pub(super) fn finish_current_attr(&mut self) {
-        if !self.in_attr {
+        if self.attr_flags & ATTR_ACTIVE == 0 {
             return;
         }
-        self.in_attr = false;
+        self.attr_flags &= !ATTR_ACTIVE;
         let name = std::mem::take(&mut self.current_attr_name);
         let value = std::mem::take(&mut self.current_attr_value);
+        let is_duplicate = self.attr_flags & ATTR_DUPLICATE != 0;
+        self.attr_flags &= !ATTR_DUPLICATE;
         if let Some(tag) = &mut self.current_tag {
-            if tag.attrs.iter().any(|existing| existing.name == name) {
-                self.parse_error_count += 1;
+            if is_duplicate {
+                // Already reported when the attribute name state was left.
+            } else if tag.attrs.iter().any(|existing| existing.name == name) {
+                self.record_error("duplicate-attribute");
             } else {
                 tag.attrs.push(RawAttribute { name, value });
             }
@@ -518,10 +552,14 @@ impl<'a> Tokenizer<'a> {
         if let Some(tag) = self.current_tag.take() {
             if tag.is_end_tag {
                 if !tag.attrs.is_empty() {
-                    self.parse_error_count += 1;
+                    // Spec: WHATWG HTML §13.2.5.8 — end tags must not carry
+                    // attributes; the attributes are dropped with the token.
+                    self.record_error_offender("end-tag-with-attributes");
                 }
                 if tag.self_closing {
-                    self.parse_error_count += 1;
+                    // Spec: WHATWG HTML §13.2.5.8 — the self-closing flag on an
+                    // end tag is a parse error.
+                    self.record_error_offender("end-tag-with-trailing-solidus");
                 }
             } else {
                 self.last_start_tag_name = Some(tag.name.clone());
@@ -748,8 +786,10 @@ fn scan_input_stream_errors(input: &str) -> Vec<TokenizeError> {
     let mut errors = Vec::new();
     for (byte, ch) in input.char_indices() {
         let code = ch as u32;
-        let is_control =
-            (code < 0x20 && !matches!(code, 0x09 | 0x0A | 0x0C | 0x00)) || code == 0x7F;
+        // Spec: WHATWG HTML §13.2.3.1 — controls are C0 controls other than ASCII
+        // whitespace, plus U+007F DELETE through U+009F inclusive (C1 controls).
+        let is_control = (code < 0x20 && !matches!(code, 0x09 | 0x0A | 0x0C | 0x00))
+            || (0x7F..=0x9F).contains(&code);
         if is_control {
             errors.push(TokenizeError {
                 code: "control-character-in-input-stream",

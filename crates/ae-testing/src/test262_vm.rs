@@ -548,7 +548,7 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         }
         "Float16Array" => Some("Float16Array is absent from ae-js-vm"),
         "IsHTMLDDA" => Some("the IsHTMLDDA host object is unavailable"),
-        "joint-iteration" => Some("joint iteration is absent from ae-js-vm"),
+
         "json-parse-with-source" => Some("JSON parse source text access is absent from ae-js-vm"),
         "Math.sumPrecise" => Some("Math.sumPrecise is absent from ae-js-vm"),
         "Object.fromEntries" => {

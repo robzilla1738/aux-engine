@@ -2957,6 +2957,82 @@ impl<'gc> Interp<'gc> {
         Ok(helper)
     }
 
+    /// `Iterator.zip(iterables, options)` (joint-iteration proposal).
+    /// Options validate first — mode is a string primitive in
+    /// shortest/longest/strict with no coercion; padding is read only for
+    /// longest and must be an object. The input iterables are then consumed
+    /// eagerly through GetIteratorFlattenable validation. State slots: 3 =
+    /// `[iter, next]` pairs, 4 = mode string, 7 = padding, 8 = padding
+    /// iterator once acquired.
+    pub(crate) fn iterator_zip(
+        &mut self,
+        iterables: Val<'gc>,
+        options: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let mut mode = "shortest".to_owned();
+        let mut padding = Val::undef();
+        if !self.is_undefined(options) {
+            if !self.is_object(options)? {
+                return Err(self.type_error("Iterator.zip options must be an object"));
+            }
+            let mode_val = self.get_str(options, "mode")?;
+            if !self.is_undefined(mode_val) {
+                let Some(text) = self.primitive_string(mode_val)? else {
+                    return Err(self.type_error("Iterator.zip mode must be a string"));
+                };
+                if text != "shortest" && text != "longest" && text != "strict" {
+                    return Err(
+                        self.type_error("Iterator.zip mode must be shortest, longest, or strict")
+                    );
+                }
+                mode = text;
+            }
+            if mode == "longest" {
+                padding = self.get_str(options, "padding")?;
+                if !self.is_undefined(padding) && !self.is_object(padding)? {
+                    return Err(self.type_error("Iterator.zip padding must be an object"));
+                }
+            }
+        }
+        // Eager input resolution: iterate `iterables` to completion now,
+        // validating each item through GetIteratorFlattenable.
+        let outer_next_method = self.get(iterables, PKey::Sym(SYM_ITERATOR), iterables)?;
+        if !self.is_callable(outer_next_method)? {
+            return Err(self.type_error("Iterator.zip input is not iterable"));
+        }
+        let outer = self.call_value(outer_next_method, iterables, &[], CallMode::Call)?;
+        if !self.is_object(outer)? {
+            return Err(self.type_error("Iterator.zip input iterator is not an object"));
+        }
+        let outer_next = self.get_str(outer, "next")?;
+        let pairs = self.new_array()?;
+        loop {
+            let result = self.call_value(outer_next, outer, &[], CallMode::Call)?;
+            let (done, item) = self.iterator_result_pair(result)?;
+            if done {
+                break;
+            }
+            if !self.is_object(item)? {
+                return Err(self.type_error("Iterator.zip inputs must be objects"));
+            }
+            let (iter, next) = self.acquire_flattenable(item)?;
+            let pair = self.new_array()?;
+            self.array_push_val(pair, iter)?;
+            self.array_push_val(pair, next)?;
+            self.array_push_val(pairs, pair)?;
+        }
+        let helper = self.make_iter_helper(9, Val::undef(), Val::undef(), Val::undef(), 0.0)?;
+        let Some(cell) = helper.cell else {
+            return Err(self.type_error("helper is not an object"));
+        };
+        let (_, _, _, _, _, state) = self.iter_helper_state(cell)?;
+        self.write_index(state, 3, pairs)?;
+        let mode_val = self.new_string(&mode)?;
+        self.write_index(state, 4, mode_val)?;
+        self.write_index(state, 7, padding)?;
+        Ok(helper)
+    }
+
     pub(crate) fn iter_mapper_entry(
         &mut self,
         this: Val<'gc>,
@@ -3120,6 +3196,122 @@ impl<'gc> Interp<'gc> {
     fn iter_helper_next_inner(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         let (iterator, next, callback, state_len, kind, state) = self.iter_helper_state(cell)?;
         match kind {
+            9 => {
+                // zip: pull one element from every input per step.
+                // shortest — first exhaustion ends iteration; longest —
+                // exhausted positions substitute padding; strict — a length
+                // mismatch is a TypeError. Slot 3 = pairs, 4 = mode,
+                // 7 = padding object, 9 = per-position exhaustion bitmask
+                // as a number, 10 = padding values array.
+                let pairs = self.read_index(state, 3)?;
+                let mode_val = self.read_index(state, 4)?;
+                let mode = self.string_of(mode_val)?;
+                let count = self.length_of(pairs)? as u32;
+                if count == 0 {
+                    self.iter_mark_exhausted(state);
+                    return self.iter_result(Val::undef(), true);
+                }
+                let mut values = Vec::new();
+                let mut dones = Vec::new();
+                for index in 0..count {
+                    let pair = self.get_index(pairs, index)?;
+                    let iter = self.get_index(pair, 0)?;
+                    let next = self.get_index(pair, 1)?;
+                    let mask = self.read_index(state, 9)?;
+                    let mask_bits = self.as_number(mask).unwrap_or(0.0) as u64;
+                    if mask_bits & (1u64 << index) != 0 {
+                        dones.push(true);
+                        values.push(Val::undef());
+                        continue;
+                    }
+                    let result = self.call_value(next, iter, &[], CallMode::Call)?;
+                    let (done, value) = self.iterator_result_pair(result)?;
+                    if done {
+                        let new_bits = mask_bits | (1u64 << index);
+                        self.write_index(state, 9, Val::number(new_bits as f64))?;
+                    }
+                    dones.push(done);
+                    values.push(value);
+                }
+                let out_of_range = count >= 64;
+                let any_done = dones.iter().any(|done| *done) || out_of_range;
+                let all_done = dones.iter().all(|done| *done);
+                if mode == "strict" {
+                    if all_done {
+                        self.iter_mark_exhausted(state);
+                        return self.iter_result(Val::undef(), true);
+                    }
+                    if any_done {
+                        for index in 0..count {
+                            let pair = self.get_index(pairs, index)?;
+                            let iter = self.get_index(pair, 0)?;
+                            let _ = self.iter_close(iter);
+                        }
+                        return Err(
+                            self.type_error("Iterator.zip strict mode requires equal lengths")
+                        );
+                    }
+                } else if mode == "longest" {
+                    if all_done {
+                        self.iter_mark_exhausted(state);
+                        return self.iter_result(Val::undef(), true);
+                    }
+                    // Substitute padding for exhausted positions, iterating
+                    // the padding object lazily one pull per position.
+                    if dones.iter().any(|done| *done) {
+                        let padding = self.read_index(state, 7)?;
+                        if !self.is_undefined(padding) {
+                            let mut pad_iter = self.read_index(state, 8)?;
+                            if self.is_undefined(pad_iter) {
+                                let (pi, pn) = self.acquire_flattenable(padding)?;
+                                let pair = self.new_array()?;
+                                self.array_push_val(pair, pi)?;
+                                self.array_push_val(pair, pn)?;
+                                self.write_index(state, 8, pair)?;
+                                pad_iter = pair;
+                            }
+                            let pad_vals = self.read_index(state, 10)?;
+                            let have_pad_vals = !self.is_undefined(pad_vals);
+                            for index in 0..count {
+                                if !dones[index as usize] {
+                                    continue;
+                                }
+                                let mut pval = Val::undef();
+                                if have_pad_vals {
+                                    let cached = self.get_index(pad_vals, index)?;
+                                    if !self.is_undefined(cached) {
+                                        pval = cached;
+                                        values[index as usize] = pval;
+                                        continue;
+                                    }
+                                }
+                                let pi = self.get_index(pad_iter, 0)?;
+                                let pn = self.get_index(pad_iter, 1)?;
+                                let result = self.call_value(pn, pi, &[], CallMode::Call)?;
+                                let (pdone, pv) = self.iterator_result_pair(result)?;
+                                if !pdone {
+                                    pval = pv;
+                                }
+                                values[index as usize] = pval;
+                            }
+                        }
+                    }
+                } else if any_done {
+                    // shortest: close every input and complete.
+                    for index in 0..count {
+                        let pair = self.get_index(pairs, index)?;
+                        let iter = self.get_index(pair, 0)?;
+                        let _ = self.iter_close(iter);
+                    }
+                    self.iter_mark_exhausted(state);
+                    return self.iter_result(Val::undef(), true);
+                }
+                let arr = self.new_array()?;
+                for value in values {
+                    self.array_push_val(arr, value)?;
+                }
+                self.iter_result(arr, false)
+            }
             8 => {
                 // concat: pull from the current iterator; on exhaustion
                 // advance to the next item, acquiring its iterator lazily.

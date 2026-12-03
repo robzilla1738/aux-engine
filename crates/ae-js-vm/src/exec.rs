@@ -520,6 +520,9 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("function.proto", &boot.function_proto),
         ("async.function.proto", &boot.async_function_proto),
         ("generator.proto", &boot.generator_proto),
+        ("generator.function.proto", &boot.generator_function_proto),
+        ("generator.function.ctor", &boot.generator_function_ctor),
+        ("iterator.proto", &boot.iterator_proto),
         ("async.function.ctor", &boot.async_function_ctor),
         ("array.proto", &boot.array_proto),
         ("string.proto", &boot.string_proto),
@@ -1005,6 +1008,7 @@ struct Meta {
     construct: bool,
     script: bool,
     is_async: bool,
+    is_generator: bool,
     field_inits: Vec<u32>,
 }
 
@@ -1040,6 +1044,7 @@ pub(crate) struct Interp<'gc> {
     function_proto: Gc<'gc, JsCell>,
     async_function_proto: Gc<'gc, JsCell>,
     pub(crate) generator_proto: Gc<'gc, JsCell>,
+    pub(crate) generator_function_proto: Gc<'gc, JsCell>,
     array_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
     number_proto: Gc<'gc, JsCell>,

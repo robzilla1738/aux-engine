@@ -107,6 +107,7 @@ pub fn parse_dynamic_function(
     parameters: &str,
     body_source: &str,
     is_async: bool,
+    is_generator: bool,
 ) -> Result<Func, SyntaxError> {
     let parameter_source = format!("({parameters})");
     let mut parameter_parser = Parser::new(&parameter_source)?;
@@ -128,8 +129,10 @@ pub fn parse_dynamic_function(
     let mut body_parser = Parser::new(&wrapped_body)?;
     body_parser.expect(Tok::LBrace, "'{'")?;
     body_parser.in_async = is_async;
+    body_parser.in_generator = is_generator;
     let mut body = body_parser.parse_stmt_list(1, false)?;
     body_parser.in_async = false;
+    body_parser.in_generator = false;
     body_parser.expect(Tok::RBrace, "'}'")?;
     if body_parser.cur.kind != Tok::Eof {
         return Err(body_parser.err("unexpected token after function body"));
@@ -156,7 +159,7 @@ pub fn parse_dynamic_function(
         expression: None,
         arrow: false,
         is_async,
-        is_generator: false,
+        is_generator,
         strict: directive,
     })
 }

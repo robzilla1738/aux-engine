@@ -2537,6 +2537,8 @@ impl<'gc> Interp<'gc> {
         let env = self.envs.last().copied();
         let proto = if meta.is_async {
             self.async_function_proto
+        } else if meta.is_generator {
+            self.generator_function_proto
         } else {
             self.function_proto
         };
@@ -2611,6 +2613,18 @@ impl<'gc> Interp<'gc> {
             false,
             true,
         )?;
+        let is_generator_fn = self.meta(func)?.is_generator && !meta.arrow;
+        if is_generator_fn {
+            let prototype = self.alloc_ordinary(self.generator_proto)?;
+            self.def_val(
+                cell,
+                &PKey::Str("prototype".to_owned()),
+                prototype,
+                true,
+                false,
+                false,
+            )?;
+        }
         if constructable {
             let prototype = self.alloc_ordinary(self.object_proto)?;
             let Some(proto_cell) = prototype.cell else {
@@ -5005,6 +5019,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         args: &[Val<'gc>],
         is_async: bool,
+        is_generator: bool,
         callee: Val<'gc>,
         new_target: Val<'gc>,
         construct: bool,
@@ -5031,7 +5046,7 @@ impl<'gc> Interp<'gc> {
         }
         let body_source = texts.pop().unwrap_or_default();
         let parameters = texts.join(",");
-        let mut func = parse_dynamic_function(&parameters, &body_source, is_async)
+        let mut func = parse_dynamic_function(&parameters, &body_source, is_async, is_generator)
             .map_err(|err| self.syntax_error(&err.to_string()))?;
         func.name = Some("anonymous".to_owned());
         let script = ae_js_syntax::Script {

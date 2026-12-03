@@ -297,6 +297,8 @@ pub(crate) const N_OBJ_IS: u32 = 255;
 pub(crate) const N_ASYNC_RESUME_FULFILL: u32 = 269;
 pub(crate) const N_ASYNC_RESUME_REJECT: u32 = 270;
 pub(crate) const N_ASYNC_FUNCTION: u32 = 271;
+pub(crate) const N_GEN_FUNCTION: u32 = 360;
+pub(crate) const N_ASYNC_GEN_FUNCTION: u32 = 361;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -433,6 +435,9 @@ pub(crate) struct Boot {
     pub function_proto: Root<JsCell>,
     pub async_function_proto: Root<JsCell>,
     pub generator_proto: Root<JsCell>,
+    pub generator_function_proto: Root<JsCell>,
+    pub generator_function_ctor: Root<JsCell>,
+    pub iterator_proto: Root<JsCell>,
     pub async_function_ctor: Root<JsCell>,
     pub array_proto: Root<JsCell>,
     pub string_proto: Root<JsCell>,
@@ -548,8 +553,17 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let (async_function_proto, async_function_ctor) =
         install_async_function_intrinsics(scope, function_proto, function_ctor, string_proto)?;
-    let generator_proto =
-        install_generator_intrinsics(scope, object_proto, function_proto, string_proto)?;
+    let generator_intrinsics = install_generator_intrinsics(
+        scope,
+        object_proto,
+        function_proto,
+        function_ctor,
+        string_proto,
+    )?;
+    let generator_proto = generator_intrinsics.proto;
+    let generator_function_proto = generator_intrinsics.fn_proto;
+    let generator_function_ctor = generator_intrinsics.ctor;
+    let iterator_proto = generator_intrinsics.iterator_proto;
     let array_ctor = ctor(scope, "Array", 1, N_ARRAY, function_proto, array_proto)?;
     let string_ctor = ctor(scope, "String", 1, N_STRING, function_proto, string_proto)?;
     let number_ctor = ctor(scope, "Number", 1, N_NUMBER, function_proto, number_proto)?;
@@ -1881,6 +1895,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         function_proto: scope.root(function_proto)?,
         async_function_proto: scope.root(async_function_proto)?,
         generator_proto: scope.root(generator_proto)?,
+        generator_function_proto: scope.root(generator_function_proto)?,
+        generator_function_ctor: scope.root(generator_function_ctor)?,
+        iterator_proto: scope.root(iterator_proto)?,
         async_function_ctor: scope.root(async_function_ctor)?,
         array_proto: scope.root(array_proto)?,
         string_proto: scope.root(string_proto)?,
@@ -1927,7 +1944,7 @@ pub(crate) fn call<'gc>(
     match id {
         N_NOP => Ok(Val::undef()),
         N_OBJECT => object_ctor(vm, arg(0), construct, new_target),
-        N_FUNCTION => vm.create_dynamic_function(args, false, callee, new_target, construct),
+        N_FUNCTION => vm.create_dynamic_function(args, false, false, callee, new_target, construct),
         N_ARRAY => array_ctor(vm, args, construct, new_target),
         N_STRING => string_ctor(vm, arg(0), args.is_empty(), construct),
         N_NUMBER => number_ctor(vm, arg(0), args.is_empty(), construct),
@@ -2331,7 +2348,15 @@ pub(crate) fn call<'gc>(
         N_PROMISE_REASON_THROWER => vm.promise_reason_thrower(callee, construct),
         N_ASYNC_RESUME_FULFILL => vm.async_resume(callee, arg(0), false, construct),
         N_ASYNC_RESUME_REJECT => vm.async_resume(callee, arg(0), true, construct),
-        N_ASYNC_FUNCTION => vm.create_dynamic_function(args, true, callee, new_target, construct),
+        N_ASYNC_FUNCTION => {
+            vm.create_dynamic_function(args, true, false, callee, new_target, construct)
+        }
+        N_GEN_FUNCTION => {
+            vm.create_dynamic_function(args, false, true, callee, new_target, construct)
+        }
+        N_ASYNC_GEN_FUNCTION => {
+            vm.create_dynamic_function(args, true, true, callee, new_target, construct)
+        }
         N_STORAGE => vm.storage_constructor(),
         N_STORAGE_LENGTH => vm.storage_length_method(this),
         N_STORAGE_KEY => vm.storage_key_method(this, arg(0)),
@@ -8116,14 +8141,41 @@ fn make_fn<'gc>(
 /// identity. Its own prototype chain reaches `Object.prototype` through
 /// %IteratorPrototype% once that object exists; the ordinary-object fallback
 /// keeps the chain correct for the methods test262 exercises.
+pub(crate) struct GenIntrinsics<'gc> {
+    pub proto: Gc<'gc, JsCell>,
+    pub fn_proto: Gc<'gc, JsCell>,
+    pub ctor: Gc<'gc, JsCell>,
+    pub iterator_proto: Gc<'gc, JsCell>,
+}
+
 fn install_generator_intrinsics<'gc>(
     scope: &mut GcScope<'gc>,
     object_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
+    function_ctor: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
-) -> Result<Gc<'gc, JsCell>, GcError> {
+) -> Result<GenIntrinsics<'gc>, GcError> {
+    // Spec chain (ECMA-262 §27.2.1, §27.3.2, §27.3.3):
+    //   generator object      -> the function's own `prototype` property
+    //                            (fallback %GeneratorFunction.prototype.prototype%)
+    //   %Generator%           -> %IteratorPrototype% -> %Object.prototype%
+    //   generator functions   -> %GeneratorFunction.prototype% -> %Function.prototype%
+    //   %GeneratorFunction%   -> %Function% (the constructor itself)
+    let iterator_proto = ordinary(scope)?;
+    set_proto(scope, iterator_proto, object_proto)?;
+    let iter_identity = make_fn(
+        scope,
+        "[Symbol.iterator]",
+        0,
+        N_ITER_IDENTITY,
+        function_proto,
+        false,
+    )?;
+    let _ = iter_identity;
+    def_sym(scope, iterator_proto, SYM_ITERATOR, iter_identity)?;
+
     let proto = ordinary(scope)?;
-    set_proto(scope, proto, object_proto)?;
+    set_proto(scope, proto, iterator_proto)?;
     let next = make_fn(scope, "next", 1, N_GEN_NEXT, function_proto, false)?;
     def_gc(scope, proto, "next", next, true, false, true)?;
     let r#return = make_fn(scope, "return", 2, N_GEN_RETURN, function_proto, false)?;
@@ -8155,7 +8207,49 @@ fn install_generator_intrinsics<'gc>(
         false,
         true,
     )?;
-    Ok(proto)
+
+    // %GeneratorFunction.prototype% — an ordinary object (not callable) whose
+    // proto is %Function.prototype% (ECMA-262 §27.3.2.1).
+    let fn_proto = ordinary(scope)?;
+    set_proto(scope, fn_proto, function_proto)?;
+    def_gc(scope, fn_proto, "prototype", proto, false, false, true)?;
+    let fn_tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(KIND_STRING);
+        cell.extensible = false;
+        "GeneratorFunction".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        fn_proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        fn_tag,
+        false,
+        false,
+        true,
+    )?;
+    // %Generator%.constructor is %GeneratorFunction.prototype%, non-enumerable.
+    def_gc(scope, proto, "constructor", fn_proto, false, false, true)?;
+
+    // %GeneratorFunction% — a constructor object whose own proto is %Function%.
+    let ctor = make_fn(
+        scope,
+        "GeneratorFunction",
+        1,
+        N_GEN_FUNCTION,
+        function_ctor,
+        true,
+    )?;
+    def_gc(scope, ctor, "prototype", fn_proto, false, false, false)?;
+    def_gc(scope, fn_proto, "constructor", ctor, false, false, true)?;
+
+    Ok(GenIntrinsics {
+        proto,
+        fn_proto,
+        ctor,
+        iterator_proto,
+    })
 }
 
 fn install_async_function_intrinsics<'gc>(

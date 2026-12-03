@@ -1547,11 +1547,23 @@ impl Compiler {
         let this_reg = self.reg()?;
         self.emit(Op::LoadThis { dst: this_reg });
         let key_reg = self.compile_key(key)?;
-        self.emit(Op::SetProp {
-            obj: this_reg,
-            key: key_reg,
-            src: value,
-        });
+        // ECMA-262 §15.7.5/§10.1: private fields install with define
+        // semantics (writable, non-enumerable, configurable) — a SetProp
+        // would trip the brand check because the element does not exist yet.
+        if matches!(key, PropKey::Private(_)) {
+            self.emit(Op::DefMethod {
+                obj: this_reg,
+                key: key_reg,
+                src: value,
+                attrs: 0b101,
+            });
+        } else {
+            self.emit(Op::SetProp {
+                obj: this_reg,
+                key: key_reg,
+                src: value,
+            });
+        }
         let ret = self.reg()?;
         self.emit(Op::LoadUndef { dst: ret });
         self.emit(Op::Return { src: ret });

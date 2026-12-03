@@ -170,6 +170,20 @@ pub(crate) fn json_escape(text: &str) -> String {
     out
 }
 
+/// Matches the exact shape the compiler emits for private elements:
+/// `\u{0}#name#<decimal counter>` (see `private_key` in ae-js-bytecode).
+/// Bare NUL-prefixed user keys — legal property names — must not trip the
+/// brand check, so the trailing counter is verified as decimal digits.
+fn compiled_private_key(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('\0') else {
+        return false;
+    };
+    let Some((_, tail)) = rest.rsplit_once('#') else {
+        return false;
+    };
+    !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 impl<'gc> Interp<'gc> {
     pub(crate) fn boot(
         scope: GcScope<'gc>,
@@ -682,13 +696,35 @@ impl<'gc> Interp<'gc> {
             Op::GetProp { dst, obj, key } => {
                 let obj = self.read_reg(obj)?;
                 let key = self.val_key(self.read_reg(key)?)?;
-                let value = self.get(obj, key, obj)?;
+                let private =
+                    matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text));
+                let value = self.get(obj, key.clone(), obj)?;
+                // ECMA-262 §15.7.1: reading a private element the receiver
+                // lacks is a brand-check failure — TypeError, not undefined.
+                // Compiled private keys are unguessable NUL-prefixed strings,
+                // so legitimate public access never reaches this branch.
+                if private && self.is_undefined(value) && !self.has(obj, &key)? {
+                    return Err(self.type_error(
+                        "cannot read private member from an object whose class did not declare it",
+                    ));
+                }
                 self.write_reg(dst, value)
             }
             Op::SetProp { obj, key, src } => {
                 let obj = self.read_reg(obj)?;
                 let key = self.val_key(self.read_reg(key)?)?;
                 let value = self.read_reg(src)?;
+                // Writes to a private element the receiver lacks throw —
+                // assignment never creates private fields (ECMA-262 §15.7.1).
+                // Field installation uses define semantics, so this branch
+                // only sees genuine assignments.
+                if matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text))
+                    && !self.has(obj, &key)?
+                {
+                    return Err(self.type_error(
+                        "cannot write private member to an object whose class did not declare it",
+                    ));
+                }
                 self.set(obj, key, value, obj, self.frame_strict())
             }
             Op::DelProp { dst, obj, key } => {

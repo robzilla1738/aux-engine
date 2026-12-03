@@ -2617,9 +2617,11 @@ impl Compiler {
                                 done_pc: 0,
                             });
                             // Live path: the iterator produced a value.
+                            let try_at = self.close_region_start();
                             let live_value =
                                 self.apply_default(default, value, expr_hint(target))?;
                             self.bind_assign_target(target, live_value)?;
+                            self.close_region_end(try_at, iter)?;
                             let next = self.jump(0);
                             // Hole path: exhausted iterator — the value is
                             // undefined, then the default applies when present
@@ -2628,9 +2630,11 @@ impl Compiler {
                             self.patch(done, hole_pc)?;
                             let undef = self.reg()?;
                             self.emit(Op::LoadUndef { dst: undef });
+                            let try_at = self.close_region_start();
                             let hole_value =
                                 self.apply_default(default, undef, expr_hint(target))?;
                             self.bind_assign_target(target, hole_value)?;
+                            self.close_region_end(try_at, iter)?;
                             let join = self.here()?;
                             self.patch(next, join)?;
                         }
@@ -2652,7 +2656,9 @@ impl Compiler {
                     let _ = self.jump(loop_pc);
                     let end_pc = self.here()?;
                     self.patch(done, end_pc)?;
+                    let try_at = self.close_region_start();
                     self.bind_assign_target(&rest, arr)?;
+                    self.close_region_end(try_at, iter)?;
                 }
                 self.emit(Op::IterClose { iter });
                 Ok(())
@@ -2696,6 +2702,47 @@ impl Compiler {
         }
     }
 
+    /// Opens the close-on-abrupt region around destructuring binding work.
+    /// Exceptions escaping the iterator's own `next` skip the close, but
+    /// exceptions from target evaluation, defaults, or nested binding close
+    /// the iterator before propagating (ECMA-262 §14.3.3.1, §13.15.5.5 —
+    /// the close covers `BindingInitialization`, not `IteratorStep`).
+    fn close_region_start(&mut self) -> usize {
+        self.emit(Op::Try {
+            catch_pc: u32::MAX,
+            finally_pc: u32::MAX,
+            end_pc: 0,
+        })
+    }
+
+    /// Closes a region opened by `close_region_start`: normal completion falls
+    /// through; the catch path closes the iterator and rethrows.
+    fn close_region_end(&mut self, try_at: usize, iter: u32) -> Result<(), CompileError> {
+        self.emit(Op::TryEnd);
+        let skip = self.jump(0);
+        let catch_pc = self.here()?;
+        self.emit(Op::IterClose { iter });
+        let exc = self.reg()?;
+        self.emit(Op::LoadException { dst: exc });
+        self.emit(Op::Throw { src: exc });
+        let end_pc = self.here()?;
+        self.patch(skip, end_pc)?;
+        let op = self.functions[self.current]
+            .ops
+            .get_mut(try_at)
+            .ok_or_else(|| err("missing try"))?;
+        if let Op::Try {
+            catch_pc: catch_slot,
+            end_pc: end_slot,
+            ..
+        } = op
+        {
+            *catch_slot = catch_pc;
+            *end_slot = end_pc;
+        }
+        Ok(())
+    }
+
     fn bind(&mut self, binding: &Binding, src: u32, dest: Dest) -> Result<(), CompileError> {
         match binding {
             Binding::Ident(name) => match dest {
@@ -2717,12 +2764,14 @@ impl Compiler {
                     });
                     let use_value = self.here()?;
                     if let Some(element) = element {
+                        let try_at = self.close_region_start();
                         let value = self.apply_default(
                             element.default.as_ref(),
                             value,
                             Self::binding_hint(&element.binding),
                         )?;
                         self.bind(&element.binding, value, dest)?;
+                        self.close_region_end(try_at, iter)?;
                     }
                     let next = self.jump(0);
                     let hole_pc = self.here()?;
@@ -2735,12 +2784,14 @@ impl Compiler {
                         // runs unconditionally).
                         let undef = self.reg()?;
                         self.emit(Op::LoadUndef { dst: undef });
+                        let try_at = self.close_region_start();
                         let value = self.apply_default(
                             element.default.as_ref(),
                             undef,
                             Self::binding_hint(&element.binding),
                         )?;
                         self.bind(&element.binding, value, dest)?;
+                        self.close_region_end(try_at, iter)?;
                     }
                     let join = self.here()?;
                     self.patch(next, join)?;
@@ -2760,7 +2811,9 @@ impl Compiler {
                     let _ = self.jump(loop_pc);
                     let end_pc = self.here()?;
                     self.patch(done, end_pc)?;
+                    let try_at = self.close_region_start();
                     self.bind(rest, arr, dest)?;
+                    self.close_region_end(try_at, iter)?;
                 }
                 self.emit(Op::IterClose { iter });
                 Ok(())

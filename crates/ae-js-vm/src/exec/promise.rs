@@ -2641,7 +2641,33 @@ impl<'gc> Interp<'gc> {
                 .generator
                 .ok_or_else(|| host("yield bytecode escaped a generator frame"))?
         };
-        let iterator = self.get_iterator(operand)?;
+        let async_gen = self.is_async_generator(generator)?;
+        let iterator = if async_gen {
+            // ECMA-262 §27.6.3.6: async delegation acquires through
+            // GetAsyncIterator — the asyncIterator method when present,
+            // otherwise the sync iterator with results awaited per step
+            // (the observable behavior of the async-from-sync wrapper for
+            // forward-only iteration).
+            let async_method = self.get(
+                operand,
+                PKey::Sym(crate::native::SYM_ASYNC_ITERATOR),
+                operand,
+            )?;
+            if self.is_undefined(async_method) || self.is_null(async_method) {
+                self.get_iterator(operand)?
+            } else {
+                if !self.is_callable(async_method)? {
+                    return Err(self.type_error("Symbol.asyncIterator is not a function"));
+                }
+                let iter = self.call_value(async_method, operand, &[], CallMode::Call)?;
+                if !self.is_object(iter)? {
+                    return Err(self.type_error("asyncIterator result is not an object"));
+                }
+                iter
+            }
+        } else {
+            self.get_iterator(operand)?
+        };
         let next = self.get_str(iterator, "next")?;
         if !self.is_callable(next)? {
             return Err(self.type_error("Iterator next is not a function"));
@@ -2698,6 +2724,9 @@ impl<'gc> Interp<'gc> {
         self.arg_stack.truncate(arg_base);
         self.marks.truncate(mark_base);
         self.frames.pop();
+        if async_gen {
+            self.agen_yield_settle(generator, value)?;
+        }
         Ok(())
     }
 
@@ -2776,6 +2805,9 @@ impl<'gc> Interp<'gc> {
                                         write_slot(token, &mut cell.promise_result, value);
                                     })
                                     .map_err(fail_gc)?;
+                                if self.is_async_generator(gen_obj)? {
+                                    self.agen_yield_settle(gen_obj, value)?;
+                                }
                                 Ok(())
                             }
                         }
@@ -2827,6 +2859,9 @@ impl<'gc> Interp<'gc> {
                     write_slot(token, &mut cell.promise_result, value);
                 })
                 .map_err(fail_gc)?;
+            if self.is_async_generator(gen_obj)? {
+                self.agen_yield_settle(gen_obj, value)?;
+            }
             Ok(())
         }
     }

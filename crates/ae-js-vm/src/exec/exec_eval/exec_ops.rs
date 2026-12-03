@@ -3033,6 +3033,74 @@ impl<'gc> Interp<'gc> {
         Ok(helper)
     }
 
+    /// `Iterator.zipKeyed(iterables, options)` — the keyed zip variant:
+    /// input is an object whose own enumerable string keys are snapshotted,
+    /// each value validated through GetIteratorFlattenable, and results are
+    /// objects keyed by those names rather than arrays. Options validate
+    /// identically to zip. Slot 11 carries the keys array; its presence
+    /// switches the kind-9 result construction to object mode.
+    pub(crate) fn iterator_zip_keyed(
+        &mut self,
+        iterables: Val<'gc>,
+        options: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let mut mode = "shortest".to_owned();
+        let mut padding = Val::undef();
+        if !self.is_undefined(options) {
+            if !self.is_object(options)? {
+                return Err(self.type_error("Iterator.zipKeyed options must be an object"));
+            }
+            let mode_val = self.get_str(options, "mode")?;
+            if !self.is_undefined(mode_val) {
+                let Some(text) = self.primitive_string(mode_val)? else {
+                    return Err(self.type_error("Iterator.zipKeyed mode must be a string"));
+                };
+                if text != "shortest" && text != "longest" && text != "strict" {
+                    return Err(self.type_error(
+                        "Iterator.zipKeyed mode must be shortest, longest, or strict",
+                    ));
+                }
+                mode = text;
+            }
+            if mode == "longest" {
+                padding = self.get_str(options, "padding")?;
+                if !self.is_undefined(padding) && !self.is_object(padding)? {
+                    return Err(self.type_error("Iterator.zipKeyed padding must be an object"));
+                }
+            }
+        }
+        if !self.is_object(iterables)? {
+            return Err(self.type_error("Iterator.zipKeyed input must be an object"));
+        }
+        let keys = self.own_keys(iterables, true)?;
+        let keys_arr = self.new_array()?;
+        let pairs = self.new_array()?;
+        for key in &keys {
+            let item = self.get_str(iterables, key)?;
+            if !self.is_object(item)? {
+                return Err(self.type_error("Iterator.zipKeyed inputs must be objects"));
+            }
+            let (iter, next) = self.acquire_flattenable(item)?;
+            let pair = self.new_array()?;
+            self.array_push_val(pair, iter)?;
+            self.array_push_val(pair, next)?;
+            self.array_push_val(pairs, pair)?;
+            let key_val = self.new_string(key)?;
+            self.array_push_val(keys_arr, key_val)?;
+        }
+        let helper = self.make_iter_helper(9, Val::undef(), Val::undef(), Val::undef(), 0.0)?;
+        let Some(cell) = helper.cell else {
+            return Err(self.type_error("helper is not an object"));
+        };
+        let (_, _, _, _, _, state) = self.iter_helper_state(cell)?;
+        self.write_index(state, 3, pairs)?;
+        let mode_val = self.new_string(&mode)?;
+        self.write_index(state, 4, mode_val)?;
+        self.write_index(state, 7, padding)?;
+        self.write_index(state, 11, keys_arr)?;
+        Ok(helper)
+    }
+
     pub(crate) fn iter_mapper_entry(
         &mut self,
         this: Val<'gc>,
@@ -3306,11 +3374,22 @@ impl<'gc> Interp<'gc> {
                     self.iter_mark_exhausted(state);
                     return self.iter_result(Val::undef(), true);
                 }
-                let arr = self.new_array()?;
-                for value in values {
-                    self.array_push_val(arr, value)?;
+                let keys_arr = self.read_index(state, 11)?;
+                if self.is_undefined(keys_arr) {
+                    let arr = self.new_array()?;
+                    for value in values {
+                        self.array_push_val(arr, value)?;
+                    }
+                    return self.iter_result(arr, false);
                 }
-                self.iter_result(arr, false)
+                let out = self.new_object()?;
+                for (index, value) in values.into_iter().enumerate() {
+                    let key_val = self.get_index(keys_arr, index as u32)?;
+                    let key_text = self.string_of(key_val)?;
+                    let key = parse_key(&key_text);
+                    self.create_data_property_or_throw(out, &key, value)?;
+                }
+                self.iter_result(out, false)
             }
             8 => {
                 // concat: pull from the current iterator; on exhaustion

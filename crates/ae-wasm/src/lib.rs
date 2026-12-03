@@ -161,7 +161,9 @@ mod types;
 mod validate;
 
 pub use error::{Error, Trap};
-pub use exec::{ImportValue, Instance, SharedGlobal, SharedMemory, SharedTable, Store, Value};
+pub use exec::{
+    ImportValue, Instance, MemoryCoreHandle, SharedGlobal, SharedMemory, SharedTable, Store, Value,
+};
 pub use gc::{Engine, StructInit, StructRef};
 pub use module::{Export, ExportKind, Import, ImportKind, Module};
 pub use types::{AbstractHeap, FuncType, GlobalType, HeapType, MemType, RefType, ValType};

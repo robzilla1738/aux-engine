@@ -20,11 +20,12 @@
 
 use super::wat::{WatErrorKind, compile_wast_module};
 use super::{
-    WasmConst, WasmExecutionError, WasmExecutionErrorKind, WasmExecutor, WasmValue, WastModule,
+    WasmConst, WasmExecutionError, WasmExecutionErrorKind, WasmExecutor, WasmValue, WastDirective,
+    WastModule, WastRunReport,
 };
 use ae_wasm::{
-    AbstractHeap, Error as EngineError, HeapType, ImportValue, Instance, Module, SharedMemory,
-    SharedTable, Store, Trap, ValType, Value,
+    AbstractHeap, Error as EngineError, HeapType, ImportValue, Instance, MemoryCoreHandle, Module,
+    SharedMemory, SharedTable, Store, Trap, ValType, Value,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -53,6 +54,13 @@ struct ExecutorState {
     latest_instance: Option<usize>,
     registry: BTreeMap<String, usize>,
     synthetic_keys: u64,
+    /// Shared memory cores of parent-agent modules, keyed by module name then
+    /// export name. Populated before an agent thread starts.
+    shared_cores: BTreeMap<String, Vec<(String, MemoryCoreHandle)>>,
+    /// Registration of an import module name to a shared parent module.
+    shared_registry: BTreeMap<String, String>,
+    /// Live agent threads keyed by thread name.
+    threads: BTreeMap<String, std::thread::JoinHandle<super::WastRunReport>>,
 }
 
 /// Production WebAssembly executor backed by `ae-wasm`.
@@ -138,6 +146,29 @@ impl AeWasmExecutor {
                 };
                 imports.push(value?);
                 continue;
+            }
+            // Agent threads resolve imports of shared parent modules to
+            // fresh wrappers around the same memory cores.
+            if import.kind == ae_wasm::ImportKind::Memory {
+                let core = {
+                    let state = self.state.borrow();
+                    state
+                        .shared_registry
+                        .get(&import.module)
+                        .and_then(|module| state.shared_cores.get(module))
+                        .and_then(|exports| {
+                            exports
+                                .iter()
+                                .find(|(export, _)| export == &import.name)
+                                .map(|(_, core)| core.clone())
+                        })
+                };
+                if let Some(core) = core {
+                    imports.push(ImportValue::SharedMemory(SharedMemory::from_core_handle(
+                        &core,
+                    )));
+                    continue;
+                }
             }
             let instance_index = {
                 let state = self.state.borrow();
@@ -273,15 +304,34 @@ impl WasmExecutor for AeWasmExecutor {
                 None => state.latest_instance,
             }
         };
-        let Some(index) = index else {
+        if let Some(index) = index {
+            self.state
+                .borrow_mut()
+                .registry
+                .insert(import_name.to_string(), index);
+            return Ok(());
+        }
+        // Inside an agent thread the name can denote a shared module
+        // of the parent agent; registration links its memory cores.
+        let shared = {
+            let state = self.state.borrow();
+            module.and_then(|name| {
+                if state.shared_cores.contains_key(name) {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(shared) = shared else {
             return Err(WasmExecutionError::harness(
                 "no module instance to register",
             ));
         };
         self.state
             .borrow_mut()
-            .registry
-            .insert(import_name.to_string(), index);
+            .shared_registry
+            .insert(import_name.to_string(), shared);
         Ok(())
     }
 
@@ -320,6 +370,91 @@ impl WasmExecutor for AeWasmExecutor {
             .global(export)
             .map(|value| vec![wasm_value(value)])
             .map_err(|err| engine_error(err, Phase::Action))
+    }
+
+    fn spawn_thread(
+        &self,
+        name: &str,
+        shared: &[String],
+        body: Vec<WastDirective>,
+    ) -> Result<(), WasmExecutionError> {
+        let mut shared_cores: BTreeMap<String, Vec<(String, MemoryCoreHandle)>> = BTreeMap::new();
+        for module_name in shared {
+            // Nested agents re-share cores that were shared with their own
+            // agent; only a top-level agent resolves actual instances.
+            let inherited = {
+                let state = self.state.borrow();
+                state.shared_cores.get(module_name).cloned()
+            };
+            if let Some(cores) = inherited {
+                shared_cores.insert(module_name.clone(), cores);
+                continue;
+            }
+            let entry = {
+                let state = self.state.borrow();
+                state
+                    .named_instances
+                    .get(module_name)
+                    .and_then(|index| state.instances.get(*index).cloned())
+            };
+            let Some(entry) = entry else {
+                return Err(WasmExecutionError::harness(
+                    "shared module instance not found",
+                ));
+            };
+            let mut exports = Vec::new();
+            let export_names: Vec<String> = {
+                let borrowed = entry
+                    .try_borrow()
+                    .map_err(|_| WasmExecutionError::harness("reentrant shared inspection"))?;
+                borrowed
+                    .exports
+                    .iter()
+                    .filter(|export| export.kind == ae_wasm::ExportKind::Memory)
+                    .map(|export| export.name.clone())
+                    .collect()
+            };
+            for export_name in export_names {
+                let memory = {
+                    let borrowed = entry
+                        .try_borrow()
+                        .map_err(|_| WasmExecutionError::harness("reentrant shared memory"))?;
+                    borrowed
+                        .instance
+                        .shared_memory(&export_name)
+                        .map_err(|err| engine_error(err, Phase::Instantiation))?
+                };
+                exports.push((export_name, memory.core_handle()));
+            }
+            shared_cores.insert(module_name.clone(), exports);
+        }
+        let handle = std::thread::spawn(move || {
+            let executor = AeWasmExecutor::new();
+            executor.state.borrow_mut().shared_cores = shared_cores;
+            super::run_wast_directives(&body, &executor)
+        });
+        self.state
+            .borrow_mut()
+            .threads
+            .insert(name.to_string(), handle);
+        Ok(())
+    }
+
+    fn wait_thread(&self, name: &str) -> Result<(), WasmExecutionError> {
+        let handle = self.state.borrow_mut().threads.remove(name);
+        let Some(handle) = handle else {
+            return Err(WasmExecutionError::harness("unknown agent thread"));
+        };
+        let report: WastRunReport = handle
+            .join()
+            .map_err(|_| WasmExecutionError::harness("agent thread panicked"))?;
+        if report.failures.is_empty() {
+            Ok(())
+        } else {
+            Err(WasmExecutionError::harness(
+                "agent thread assertions failed",
+            ))
+        }
     }
 }
 

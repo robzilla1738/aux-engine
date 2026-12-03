@@ -246,6 +246,22 @@ pub enum WastDirective {
         /// Action expected to throw a WebAssembly exception.
         action: WastAction,
     },
+    /// `(thread $name (shared (module $m)...) directive*)`: spawn an agent
+    /// running the nested directives with shared access to the listed
+    /// modules' memories.
+    Thread {
+        /// Optional thread `$name` for `(wait ...)`.
+        name: Option<String>,
+        /// Shared module names.
+        shared: Vec<String>,
+        /// Nested directives the agent executes.
+        body: Vec<WastDirective>,
+    },
+    /// `(wait $name)`: join the named agent thread.
+    Wait {
+        /// Thread `$name`.
+        name: String,
+    },
 }
 
 /// One lane pattern in a nondeterministic SIMD result.
@@ -435,6 +451,39 @@ pub trait WasmExecutor {
         module: Option<&str>,
         export: &str,
     ) -> Result<Vec<WasmValue>, WasmExecutionError>;
+
+    /// Spawns an agent thread executing `body` with shared access to the
+    /// memories of the named modules. The default is honest non-support.
+    ///
+    /// # Errors
+    /// Returns a classified [`WasmExecutionError`]; executors without agent
+    /// support report [`WasmExecutionErrorKind::Unsupported`].
+    fn spawn_thread(
+        &self,
+        name: &str,
+        shared: &[String],
+        body: Vec<WastDirective>,
+    ) -> Result<(), WasmExecutionError> {
+        let _ = (name, shared, body);
+        Err(WasmExecutionError {
+            kind: WasmExecutionErrorKind::Unsupported,
+            message: "agent threads are not implemented in this executor".to_string(),
+        })
+    }
+
+    /// Joins the named agent thread. Fails when the agent's nested
+    /// directives produced failures.
+    ///
+    /// # Errors
+    /// Returns a classified [`WasmExecutionError`] for unknown names, agent
+    /// panics, or failed nested assertions.
+    fn wait_thread(&self, name: &str) -> Result<(), WasmExecutionError> {
+        let _ = name;
+        Err(WasmExecutionError {
+            kind: WasmExecutionErrorKind::Unsupported,
+            message: "agent threads are not implemented in this executor".to_string(),
+        })
+    }
 }
 
 /// Result classification for one top-level `.wast` command.
@@ -646,6 +695,17 @@ fn execute_directive(directive: &WastDirective, executor: &dyn WasmExecutor) -> 
                 actual: err.kind,
                 message: err.message,
             },
+        },
+        WastDirective::Thread { name, shared, body } => {
+            let thread_name = name.clone().unwrap_or_default();
+            match executor.spawn_thread(&thread_name, shared, body.clone()) {
+                Ok(()) => WastCommandStatus::Match,
+                Err(err) => WastCommandStatus::UnexpectedError(err),
+            }
+        }
+        WastDirective::Wait { name } => match executor.wait_thread(name) {
+            Ok(()) => WastCommandStatus::Match,
+            Err(err) => WastCommandStatus::UnexpectedError(err),
         },
     }
 }
@@ -1316,6 +1376,8 @@ fn is_wast_command(sexp: &Sexp) -> bool {
                 | "assert_invalid"
                 | "assert_unlinkable"
                 | "assert_exception"
+                | "thread"
+                | "wait"
         )
     )
 }
@@ -1340,6 +1402,41 @@ fn is_module_field(sexp: &Sexp) -> bool {
                 | "tag"
         )
     )
+}
+
+fn parse_thread_directive(items: &[Sexp]) -> Result<WastDirective, WastError> {
+    let mut index = 1;
+    let mut name = None;
+    if let Some(atom) = items.get(1).and_then(Sexp::as_atom)
+        && atom.starts_with('$')
+    {
+        name = Some(atom.trim_start_matches('$').to_string());
+        index += 1;
+    }
+    let mut shared = Vec::new();
+    if let Some(shared_list) = items.get(index).and_then(Sexp::as_list)
+        && shared_list.first().and_then(Sexp::as_atom) == Some("shared")
+    {
+        for module_item in shared_list.iter().skip(1) {
+            let module_items = module_item
+                .as_list()
+                .ok_or_else(|| WastError::structure("shared expects module references"))?;
+            if module_items.first().and_then(Sexp::as_atom) != Some("module") {
+                return Err(WastError::structure("shared expects (module $name)"));
+            }
+            let module_name = module_items
+                .get(1)
+                .and_then(Sexp::as_atom)
+                .ok_or_else(|| WastError::structure("shared module missing name"))?;
+            shared.push(module_name.trim_start_matches('$').to_string());
+        }
+        index += 1;
+    }
+    let mut body = Vec::new();
+    for item in items.iter().skip(index) {
+        body.push(parse_directive(item)?);
+    }
+    Ok(WastDirective::Thread { name, shared, body })
 }
 
 fn parse_directive(sexp: &Sexp) -> Result<WastDirective, WastError> {
@@ -1415,6 +1512,19 @@ fn parse_directive(sexp: &Sexp) -> Result<WastDirective, WastError> {
                     .ok_or_else(|| WastError::structure("assert_exception missing action"))?,
             )?;
             Ok(WastDirective::AssertException { action })
+        }
+        "thread" => parse_thread_directive(items),
+        "wait" => {
+            if items.len() != 2 {
+                return Err(WastError::structure("wait expects one thread name"));
+            }
+            let name = items
+                .get(1)
+                .and_then(Sexp::as_atom)
+                .ok_or_else(|| WastError::structure("wait expects a thread name"))?;
+            Ok(WastDirective::Wait {
+                name: name.trim_start_matches('$').to_string(),
+            })
         }
         other => Err(WastError::structure(format!(
             "unsupported .wast directive '{other}'"

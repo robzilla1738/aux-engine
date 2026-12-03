@@ -179,7 +179,31 @@ impl SharedMemory {
     pub(crate) fn borrow(&self) -> std::cell::Ref<'_, LinearMemory> {
         self.0.borrow()
     }
+
+    /// Opaque thread-safe handle to this memory's shared core. Agents in
+    /// other threads wrap the handle in their own memory objects; every
+    /// wrapper observes one shared byte storage.
+    #[must_use]
+    pub fn core_handle(&self) -> MemoryCoreHandle {
+        MemoryCoreHandle(self.0.borrow().core.clone())
+    }
+
+    /// Wrap a shared core handle in a memory object for this agent. The
+    /// memory type facts travel inside the core, so linking validation
+    /// observes the same type as in the originating agent.
+    #[must_use]
+    pub fn from_core_handle(handle: &MemoryCoreHandle) -> Self {
+        Self(Rc::new(RefCell::new(LinearMemory {
+            core: handle.0.clone(),
+        })))
+    }
 }
+
+/// Thread-safe shared core of one linear memory, for linking one memory
+/// into instances running in separate agents. Cloning the handle clones
+/// the `Arc`; the underlying storage is one object.
+#[derive(Clone, Debug)]
+pub struct MemoryCoreHandle(std::sync::Arc<MemoryCore>);
 
 /// Shared storage for one linked table.
 ///

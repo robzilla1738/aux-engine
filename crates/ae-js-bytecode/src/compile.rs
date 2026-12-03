@@ -1254,17 +1254,23 @@ impl Compiler {
             let end_pc = self.here()?;
             self.patch(end_jump, end_pc)?;
         }
+        // ECMA-262 §15.7.10/§9.2.5: the constructor's `prototype` property is
+        // non-writable, non-enumerable, non-configurable; the prototype's
+        // `constructor` property is writable and configurable but
+        // non-enumerable — both install with define semantics.
         let key = self.load_string("prototype")?;
-        self.emit(Op::SetProp {
+        self.emit(Op::DefMethod {
             obj: ctor,
             key,
             src: proto,
+            attrs: 0,
         });
         let key = self.load_string("constructor")?;
-        self.emit(Op::SetProp {
+        self.emit(Op::DefMethod {
             obj: proto,
             key,
             src: ctor,
+            attrs: 0b101,
         });
         let mut field_inits = Vec::new();
         for element in elements {
@@ -1295,10 +1301,11 @@ impl Compiler {
                             });
                         }
                         MethodKind::Method => {
-                            self.emit(Op::SetProp {
+                            self.emit(Op::DefMethod {
                                 obj: home,
                                 key,
                                 src: method,
+                                attrs: 0b101,
                             });
                         }
                     }

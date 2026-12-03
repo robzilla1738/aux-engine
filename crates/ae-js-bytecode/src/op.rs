@@ -600,6 +600,21 @@ pub enum Op {
         /// Destination register.
         dst: u32,
     },
+    /// Define a method as an own data property — writable and configurable,
+    /// non-enumerable — using define semantics so it can replace the
+    /// non-writable but configurable `name`/`length` inherited attributes of
+    /// the class constructor object (ECMA-262 §15.7.10 DefineMethod, §28.x
+    /// `CreateMethodProperty`-style non-enumerable installation).
+    DefMethod {
+        /// Object register.
+        obj: u32,
+        /// Key register.
+        key: u32,
+        /// Method function register.
+        src: u32,
+        /// Attributes: bit0 writable, bit1 enumerable, bit2 configurable.
+        attrs: u32,
+    },
 }
 
 impl Program {
@@ -964,6 +979,12 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
             words.push(64);
             words.push(dst);
         }
+        Op::DefMethod {
+            obj,
+            key,
+            src,
+            attrs,
+        } => words.extend([65, obj, key, src, attrs]),
     }
 }
 
@@ -1239,6 +1260,12 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         63 => Op::GeneratorStart,
         64 => Op::Callee {
             dst: take(words, i)?,
+        },
+        65 => Op::DefMethod {
+            obj: take(words, i)?,
+            key: take(words, i)?,
+            src: take(words, i)?,
+            attrs: take(words, i)?,
         },
         _ => {
             return Err(DecodeError {

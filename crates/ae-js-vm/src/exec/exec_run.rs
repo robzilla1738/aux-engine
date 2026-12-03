@@ -681,6 +681,27 @@ impl<'gc> Interp<'gc> {
                 let bit = self.delete(obj, key, self.frame_strict())?;
                 self.write_reg(dst, Val::bool(bit))
             }
+            Op::DefMethod {
+                obj,
+                key,
+                src,
+                attrs,
+            } => {
+                let obj = self.read_reg(obj)?;
+                let Some(cell) = obj.cell else {
+                    return Err(self.type_error("method target is not an object"));
+                };
+                let key = self.val_key(self.read_reg(key)?)?;
+                let value = self.read_reg(src)?;
+                self.def_val(
+                    cell,
+                    &key,
+                    value,
+                    attrs & 1 != 0,
+                    attrs & 2 != 0,
+                    attrs & 4 != 0,
+                )
+            }
             Op::ArrayElem { arr, src } => {
                 let arr = self.read_reg(arr)?;
                 let value = self.read_reg(src)?;

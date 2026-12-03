@@ -119,6 +119,8 @@ pub(crate) const N_SET_SYM_DIFF: u32 = 345;
 pub(crate) const N_SET_IS_SUBSET: u32 = 346;
 pub(crate) const N_SET_IS_SUPERSET: u32 = 347;
 pub(crate) const N_SET_IS_DISJOINT: u32 = 348;
+pub(crate) const N_MAP_GET_OR_INSERT: u32 = 349;
+pub(crate) const N_MAP_GET_OR_INSERT_COMPUTED: u32 = 350;
 pub(crate) const N_DATE_CTOR: u32 = 287;
 pub(crate) const N_DATE_NOW: u32 = 288;
 pub(crate) const N_DATE_UTC: u32 = 289;
@@ -1886,6 +1888,8 @@ pub(crate) fn call<'gc>(
         N_BIGINT_AS_UINT_N => bigint_as_n(vm, arg(0), arg(1), false),
         N_MAP => map_ctor(vm, arg(0), construct, new_target),
         N_MAP_SET => vm.map_set(this, arg(0), arg(1)),
+        N_MAP_GET_OR_INSERT => vm.map_get_or_insert(this, arg(0), arg(1), false),
+        N_MAP_GET_OR_INSERT_COMPUTED => vm.map_get_or_insert(this, arg(0), arg(1), true),
         N_MAP_GET => vm.map_get(this, arg(0)),
         N_MAP_HAS => vm.map_has(this, arg(0)),
         N_MAP_DELETE => vm.map_delete(this, arg(0)),
@@ -7496,6 +7500,16 @@ fn install_map<'gc>(
             Method {
                 name: "set",
                 id: N_MAP_SET,
+                length: 2,
+            },
+            Method {
+                name: "getOrInsert",
+                id: N_MAP_GET_OR_INSERT,
+                length: 2,
+            },
+            Method {
+                name: "getOrInsertComputed",
+                id: N_MAP_GET_OR_INSERT_COMPUTED,
                 length: 2,
             },
             Method {

@@ -2994,6 +2994,58 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `Map.prototype.getOrInsert` / `getOrInsertComputed` (ECMA-262 §24.1.4). The
+    /// key canonicalizes before lookup; an existing entry returns its value without
+    /// invoking the callback. For the computing form the callback runs with `key`
+    /// as its sole argument. The computed value overwrites any reentrant insertion
+    /// the callback performed, per the spec's post-call write.
+    pub(crate) fn map_get_or_insert(
+        &mut self,
+        this: Val<'gc>,
+        key: Val<'gc>,
+        value_or_callback: Val<'gc>,
+        computed: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.require_map(this)?;
+        if computed && !self.is_callable(value_or_callback)? {
+            return Err(self.type_error("getOrInsertComputed callback is not callable"));
+        }
+        let key = self.canonicalize_keyed_key(key);
+        if let Some(index) = self.map_find(cell, key)? {
+            return self.map_slot(cell, index, false);
+        }
+        let value = if computed {
+            self.call_value(value_or_callback, Val::undef(), &[key], CallMode::Call)?
+        } else {
+            value_or_callback
+        };
+        // A reentrant insertion during the callback is overwritten: the computed
+        // value always wins, per the spec's post-call write.
+        if let Some(index) = self.map_find(cell, key)? {
+            self.scope
+                .mutate_cell(cell, |object, token| {
+                    if let Some(entry) = object.entries.get_mut(index) {
+                        write_slot(token, &mut entry.value, value);
+                    }
+                })
+                .map_err(fail_gc)?;
+            return Ok(value);
+        }
+        self.scope
+            .mutate_cell(cell, |object, token| {
+                let mut entry = MapEntry {
+                    key: Slot::undef(),
+                    value: Slot::undef(),
+                    empty: false,
+                };
+                write_slot(token, &mut entry.key, key);
+                write_slot(token, &mut entry.value, value);
+                object.entries.push(entry);
+            })
+            .map_err(fail_gc)?;
+        Ok(value)
+    }
+
     /// `Map.prototype.has` (ECMA-262 §24.1.3.7).
     pub(crate) fn map_has(&mut self, this: Val<'gc>, key: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.require_map(this)?;

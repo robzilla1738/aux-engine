@@ -578,7 +578,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "regexp-modifiers" | "regexp-v-flag" | "regexp-unicode-property-escapes" => {
             Some("the requested RegExp syntax is not implemented by ae-regex")
         }
-        "upsert" => Some("the requested Map upsert methods are absent"),
         "SharedArrayBuffer" => Some("SharedArrayBuffer is absent from ae-js-vm"),
         "String.fromCodePoint"
         | "String.prototype.at"

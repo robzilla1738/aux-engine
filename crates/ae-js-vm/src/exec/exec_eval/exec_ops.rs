@@ -3731,13 +3731,57 @@ impl<'gc> Interp<'gc> {
         &mut self,
         this: Val<'gc>,
         search: Val<'gc>,
+        skipped: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         if this.cell.is_none() {
             return Err(self.type_error("Iterator includes on incompatible receiver"));
         }
+        // The skipped count validates before iteration begins: a number
+        // primitive with no coercion — TypeError for non-numbers and
+        // non-integral values, RangeError for negative or infinite ones.
+        // Validation failure closes the underlying iterator.
+        let mut skip = 0u64;
+        let mut skip_infinite = false;
+        if !self.is_undefined(skipped) {
+            let Some(n) = self.as_number(skipped) else {
+                let _ = self.iter_close(this);
+                return Err(self.type_error("includes skipped count must be a number"));
+            };
+            if n.floor() != n && !n.is_nan() && !n.is_infinite() {
+                let _ = self.iter_close(this);
+                return Err(self.type_error("includes skipped count must be integral"));
+            }
+            if n.is_nan() {
+                let _ = self.iter_close(this);
+                return Err(self.type_error("includes skipped count must be a number"));
+            }
+            if n < 0.0 || n == f64::NEG_INFINITY {
+                let _ = self.iter_close(this);
+                return Err(self.range_error("includes skipped count must be non-negative"));
+            }
+            if n == f64::INFINITY {
+                skip_infinite = true;
+            } else {
+                skip = n as u64;
+            }
+        }
         let next = self.get_str(this, "next")?;
         if !self.is_callable(next)? {
             return Err(self.type_error("Iterator next is not a function"));
+        }
+        if skip_infinite {
+            self.iter_close(this)?;
+            return Ok(Val::bool(false));
+        }
+        // Skip phase: elements pulled while counting down are not scanned —
+        // and per spec the skip does not close on completion of the skip.
+        while skip > 0 {
+            let result = self.call_value(next, this, &[], CallMode::Call)?;
+            let (done, _) = self.iterator_result_pair(result)?;
+            if done {
+                return Ok(Val::bool(false));
+            }
+            skip -= 1;
         }
         loop {
             let result = self.call_value(next, this, &[], CallMode::Call)?;

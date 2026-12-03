@@ -2537,16 +2537,19 @@ impl Compiler {
                     let hole_pc = self.here()?;
                     self.patch(done, hole_pc)?;
                     if let Some(element) = element {
-                        if element.default.is_some() {
-                            let undef = self.reg()?;
-                            self.emit(Op::LoadUndef { dst: undef });
-                            let value = self.apply_default(
-                                element.default.as_ref(),
-                                undef,
-                                Self::binding_hint(&element.binding),
-                            )?;
-                            self.bind(&element.binding, value, dest)?;
-                        }
+                        // An exhausted iterator still initializes the element
+                        // binding — to the default when present, otherwise to
+                        // undefined (ECMA-262 §14.3.3.1: if [[done]] is true
+                        // the value is undefined, then BindingInitialization
+                        // runs unconditionally).
+                        let undef = self.reg()?;
+                        self.emit(Op::LoadUndef { dst: undef });
+                        let value = self.apply_default(
+                            element.default.as_ref(),
+                            undef,
+                            Self::binding_hint(&element.binding),
+                        )?;
+                        self.bind(&element.binding, value, dest)?;
                     }
                     let join = self.here()?;
                     self.patch(next, join)?;

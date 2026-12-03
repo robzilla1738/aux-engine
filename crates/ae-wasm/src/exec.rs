@@ -2178,6 +2178,15 @@ impl StoreInner {
                         let mut uncaught = error;
                         loop {
                             activations.pop();
+                            // A continuation whose frames unwind below a
+                            // resume boundary is gone; its boundary must not
+                            // route later suspensions.
+                            if boundaries
+                                .last()
+                                .is_some_and(|b| b.base == activations.len())
+                            {
+                                boundaries.pop();
+                            }
                             let Some(parent) = activations.last_mut() else {
                                 self.pending_exception = None;
                                 return Err(uncaught);
@@ -2323,8 +2332,16 @@ impl StoreInner {
                             all_args.extend(resume_args);
                             all_args
                         };
+                        let depth_before = activations.len();
                         if let Some(done) = self.link(&mut activations, func_addr, all_args)? {
                             return Ok(done);
+                        }
+                        if activations.len() == depth_before {
+                            // A host-function continuation completes
+                            // synchronously: it can never suspend, so its
+                            // boundary is inert and must not misroute later
+                            // suspensions.
+                            boundaries.pop();
                         }
                     } else {
                         let frame_base = activations.len();
@@ -2994,6 +3011,9 @@ impl StoreInner {
                         .conts
                         .get_mut(to_index(cont)?)
                         .ok_or(Error::broken("continuation"))?;
+                    if cont_obj.frames.is_empty() && cont_obj.fresh.is_none() {
+                        return Err(Trap::ContinuationConsumed.into());
+                    }
                     (
                         std::mem::take(&mut cont_obj.frames),
                         cont_obj.fresh.take(),

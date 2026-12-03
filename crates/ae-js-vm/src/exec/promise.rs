@@ -2571,7 +2571,7 @@ impl<'gc> Interp<'gc> {
         let values = self.continuation_values(continuation)?;
         self.restore_async_frame(&values)?;
         self.exception = Some(error);
-        self.raise()?;
+        self.raise_within(depth)?;
         self.run_until(depth)
     }
 
@@ -2608,6 +2608,19 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    /// Raise the pending exception with the throw floor pinned at `depth`:
+    /// unwinding may cross generator-internal frames but never the resumer's
+    /// activation — an exception uncaught inside the generator surfaces as
+    /// the resume call's own throw completion, which the resumer's ordinary
+    /// error handling then observes (ECMA-262 §27.3.3.3).
+    fn raise_within(&mut self, depth: usize) -> Result<(), Fail<'gc>> {
+        let saved = self.throw_floor;
+        self.throw_floor = depth;
+        let raised = self.raise();
+        self.throw_floor = saved;
+        raised
+    }
+
     fn generator_drive(
         &mut self,
         gen_obj: Gc<'gc, JsCell>,
@@ -2634,7 +2647,7 @@ impl<'gc> Interp<'gc> {
             match mode {
                 1 => {
                     self.exception = Some(argument);
-                    self.raise()?;
+                    self.raise_within(depth)?;
                 }
                 2 => {
                     // `return` completion at the suspension point: route through

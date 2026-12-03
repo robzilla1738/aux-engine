@@ -1038,6 +1038,12 @@ impl Compiler {
             }
             self.compile_scope(&catch.body, ScopeKind::Block)?;
             self.leave();
+            // The catch-completion path re-enters the ordinary try lifecycle:
+            // TryEnd pops the activation's record — or routes into the finally
+            // region when one exists — so the frame's try-record stack stays
+            // ordered and an enclosing try never observes the stale inner
+            // record above its own (ECMA-262 §14.15.2).
+            self.emit(Op::TryEnd);
             pc
         } else {
             u32::MAX

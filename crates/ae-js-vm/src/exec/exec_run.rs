@@ -512,6 +512,12 @@ impl<'gc> Interp<'gc> {
                 self.jump(info.finally_pc)?;
                 return Ok(true);
             }
+            // The exception propagates through a region whose handlers do not
+            // capture it — no finally to run and either no catch or an
+            // already-entered catch. The try activation is exited, so its
+            // record leaves the stack instead of corrupting the ordering an
+            // enclosing TryEnd depends on (ECMA-262 §14.15.2).
+            self.pop_try()?;
         }
         Ok(false)
     }

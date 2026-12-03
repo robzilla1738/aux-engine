@@ -5878,7 +5878,7 @@ impl<'gc> Interp<'gc> {
             .len())
     }
 
-    fn pop_try(&mut self) -> Result<(), Fail<'gc>> {
+    pub(crate) fn pop_try(&mut self) -> Result<(), Fail<'gc>> {
         let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
         if frame.tries.pop().is_none() {
             return Err(host("pop empty try"));

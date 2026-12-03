@@ -463,7 +463,7 @@ pub(crate) fn validate_types(types: &[DefType], groups: &[(u32, u32)]) -> Result
             return Err(Error::invalid("forward use of type"));
         }
     }
-    for ty in types {
+    for (index, ty) in types.iter().enumerate() {
         let Some(super_index) = ty.supers.first().copied() else {
             continue;
         };
@@ -475,7 +475,9 @@ pub(crate) fn validate_types(types: &[DefType], groups: &[(u32, u32)]) -> Result
             return Err(Error::invalid("sub type of a final type"));
         }
         if !composite_matches(types, &ty.composite, &sup.composite) {
-            return Err(Error::invalid("sub type does not match its supertype"));
+            return Err(Error::invalid_owned(format!(
+                "sub type {index} does not match super type {super_index}"
+            )));
         }
     }
     Ok(())

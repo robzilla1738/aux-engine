@@ -814,6 +814,7 @@ enum Flow {
     /// `switch`: tail-transfer to a continuation, abandoning the current one.
     Switch {
         cont: Value,
+        tag: u32,
         args: Vec<Value>,
     },
 }
@@ -2277,7 +2278,24 @@ impl StoreInner {
                         .resume_handlers
                         .get(start..end)
                         .ok_or(Error::broken("resume handlers"))?
-                        .to_vec();
+                        .iter()
+                        .map(|handler| {
+                            let resolve = |tag| self.tag_identity(frame_env.0, tag);
+                            match *handler {
+                                crate::validate::ResumeHandler::Tag { tag, label } => {
+                                    Ok(crate::validate::ResumeHandler::Tag {
+                                        tag: resolve(tag)?,
+                                        label,
+                                    })
+                                }
+                                crate::validate::ResumeHandler::Switch { tag } => {
+                                    Ok(crate::validate::ResumeHandler::Switch {
+                                        tag: resolve(tag)?,
+                                    })
+                                }
+                            }
+                        })
+                        .collect::<Result<Vec<_>, Error>>()?;
                     let cont_obj = self
                         .conts
                         .get_mut(to_index(cont_id)?)
@@ -2399,13 +2417,17 @@ impl StoreInner {
                     tag,
                     args: sus_args,
                 } => {
-                    // Find the innermost boundary handling this tag.
+                    // Find the innermost boundary handling this tag with an
+                    // on-label handler. Switch handlers do not catch plain
+                    // suspensions; unmatched boundaries are captured into the
+                    // continuation along with their frames.
                     let mut handling = None;
                     for (position, boundary) in boundaries.iter().enumerate().rev() {
-                        if boundary.handlers.iter().any(|h| match h {
-                            crate::validate::ResumeHandler::Tag { tag: t, .. }
-                            | crate::validate::ResumeHandler::Switch { tag: t } => *t == tag,
-                        }) {
+                        if boundary
+                            .handlers
+                            .iter()
+                            .any(|h| matches!(h, crate::validate::ResumeHandler::Tag { tag: t, .. } if *t == tag))
+                        {
                             handling = Some(position);
                             break;
                         }
@@ -2435,10 +2457,7 @@ impl StoreInner {
                     let handler = boundaries[position]
                         .handlers
                         .iter()
-                        .find(|h| match h {
-                            crate::validate::ResumeHandler::Tag { tag: t, .. }
-                            | crate::validate::ResumeHandler::Switch { tag: t } => *t == tag,
-                        })
+                        .find(|h| matches!(h, crate::validate::ResumeHandler::Tag { tag: t, .. } if *t == tag))
                         .copied()
                         .ok_or(Error::broken("suspend handler"))?;
                     boundaries.truncate(position + 1);
@@ -2457,29 +2476,43 @@ impl StoreInner {
                 }
                 Flow::Switch {
                     cont,
+                    tag,
                     args: mut switch_args,
                 } => {
-                    // Tail-transfer: capture the current continuation's frames
-                    // above the nearest boundary into a fresh object, pass it
-                    // as the final argument, and install the target's frames
-                    // in the same resume slot.
+                    // Tail-transfer. A switch suspension travels outward like
+                    // a plain suspension but is caught only by on-switch
+                    // handlers. At the handling boundary the switching
+                    // computation's frames are captured and passed to the
+                    // target, which resumes under the same prompt — the
+                    // boundary is not consumed.
                     let Value::ContRef(Some(target_id)) = cont else {
                         return Err(Trap::NullContinuation.into());
                     };
-                    let Some(boundary) = boundaries.last() else {
+                    let mut handling = None;
+                    for (position, boundary) in boundaries.iter().enumerate().rev() {
+                        if boundary
+                            .handlers
+                            .iter()
+                            .any(|h| matches!(h, crate::validate::ResumeHandler::Switch { tag: t } if *t == tag))
+                        {
+                            handling = Some(position);
+                            break;
+                        }
+                    }
+                    let Some(position) = handling else {
                         return Err(Trap::UnhandledSuspension.into());
                     };
-                    let base = boundary.base;
+                    let base = boundaries[position].base;
                     let mut captured = Vec::new();
                     while activations.len() > base {
                         captured.push(activations.pop().ok_or(Error::broken("switch"))?);
                     }
                     captured.reverse();
-                    let inner_boundaries = boundaries
-                        .iter()
-                        .filter(|b| b.base > base)
-                        .map(|b| (b.base - base, b.handlers.clone()))
-                        .collect();
+                    let inner_boundaries: Vec<(usize, Vec<crate::validate::ResumeHandler>)> =
+                        boundaries[position + 1..]
+                            .iter()
+                            .map(|b| (b.base - base, b.handlers.clone()))
+                            .collect();
                     self.conts.push(Continuation {
                         frames: captured,
                         fresh: None,
@@ -2487,7 +2520,14 @@ impl StoreInner {
                         boundaries: inner_boundaries,
                     });
                     let captured_id = u32::try_from(self.conts.len() - 1).unwrap_or(u32::MAX);
+                    // The captured continuation is the final argument: the
+                    // last parameter slot of the target's type.
                     switch_args.push(Value::ContRef(Some(captured_id)));
+                    // Boundaries deeper than the handling one leave the live
+                    // stack with the captured frames; the handling boundary
+                    // itself stays live because the target resumes under the
+                    // same prompt.
+                    boundaries.truncate(position + 1);
                     let cont_obj = self
                         .conts
                         .get_mut(to_index(target_id)?)
@@ -2984,6 +3024,7 @@ impl StoreInner {
                     .func_type_at(env, type_index)
                     .map_err(|_| Error::broken("tag"))?;
                 let args = pop_args(stack, sig.params.len())?;
+                let tag = self.tag_identity(env, tag)?;
                 return Ok(Flow::Suspend { tag, args });
             }
             Op::Resume {
@@ -3053,15 +3094,17 @@ impl StoreInner {
                     resolved: true,
                 });
             }
-            Op::Switch(cont, _tag) => {
+            Op::Switch(cont, tag) => {
                 // The final parameter slot is filled implicitly by the
                 // captured current continuation; explicit operands are the
                 // leading arguments only.
                 let params = self.cont_params_len(env, cont)?.saturating_sub(1);
                 let reference = pop_contref(stack)?;
                 let args = pop_args(stack, params)?;
+                let tag = self.tag_identity(env, tag)?;
                 return Ok(Flow::Switch {
                     cont: Value::ContRef(reference),
+                    tag,
                     args,
                 });
             }

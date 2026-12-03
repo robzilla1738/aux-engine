@@ -29,6 +29,12 @@ pub enum Error {
         /// Index named by the failing validation rule.
         index: u32,
     },
+    /// Validation failed with a diagnostic naming module positions, such as
+    /// the subtype indices of a supertype mismatch.
+    InvalidOwned {
+        /// Validation diagnostic with positions already rendered.
+        detail: String,
+    },
     /// A recognized feature this slice does not execute.
     Unsupported {
         /// Feature name.
@@ -130,6 +136,10 @@ impl Error {
         Self::InvalidIndexed { detail, index }
     }
 
+    pub(crate) fn invalid_owned(detail: String) -> Self {
+        Self::InvalidOwned { detail }
+    }
+
     pub(crate) const fn unsupported(detail: &'static str) -> Self {
         Self::Unsupported { detail }
     }
@@ -161,6 +171,7 @@ impl fmt::Display for Error {
             Self::InvalidIndexed { detail, index } => {
                 write!(f, "invalid wasm: {detail} {index}")
             }
+            Self::InvalidOwned { detail } => write!(f, "invalid wasm: {detail}"),
             Self::Unsupported { detail } => write!(f, "unsupported wasm feature: {detail}"),
             Self::Link { detail } => write!(f, "wasm link error: {detail}"),
             Self::Resource { detail } => write!(f, "wasm resource limit: {detail}"),

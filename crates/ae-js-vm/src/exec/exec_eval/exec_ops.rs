@@ -3289,6 +3289,306 @@ impl<'gc> Interp<'gc> {
         Ok(Val::number(self.map_live_count(cell)?))
     }
 
+    /// `GetSetRecord` (ECMA-262 §24.2.1.2): validate a set-like object's `size`,
+    /// `has`, and `keys` surface before any element traffic. The size must be a
+    /// number, is truncated with `ToIntegerOrInfinity`, and negatives are a `RangeError`.
+    fn set_record(&mut self, other: Val<'gc>) -> Result<(f64, Val<'gc>, Val<'gc>), Fail<'gc>> {
+        let size_val = self.get_str(other, "size")?;
+        let Some(raw) = value::as_f64(size_val.bits) else {
+            return Err(self.type_error("Set-like object size must be a number"));
+        };
+        let truncated = raw.trunc();
+        let size = if truncated.is_nan() { 0.0 } else { truncated };
+        if size < 0.0 {
+            return Err(self.range_error("Set-like object size must not be negative"));
+        }
+        let has_fn = self.get_str(other, "has")?;
+        if !self.is_callable(has_fn)? {
+            return Err(self.type_error("Set-like object has is not callable"));
+        }
+        let keys_fn = self.get_str(other, "keys")?;
+        if !self.is_callable(keys_fn)? {
+            return Err(self.type_error("Set-like object keys is not callable"));
+        }
+        Ok((size, has_fn, keys_fn))
+    }
+
+    /// `GetIteratorFromMethod` over the set-like's `keys` (ECMA-262 §7.4.2).
+    fn set_keys_iter(&mut self, other: Val<'gc>, keys_fn: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let iter = self.call_value(keys_fn, other, &[], CallMode::Call)?;
+        if !self.is_object(iter)? {
+            return Err(self.type_error("Set-like keys result is not an object"));
+        }
+        Ok(iter)
+    }
+
+    /// Copy the live elements of `cell` into the result set in insertion order.
+    fn set_copy_live(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        result: Gc<'gc, JsCell>,
+    ) -> Result<(), Fail<'gc>> {
+        let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        for pos in 0..len {
+            if self
+                .scope
+                .get(cell)
+                .map_err(fail_gc)?
+                .entries
+                .get(pos)
+                .is_none_or(|entry| entry.empty)
+            {
+                continue;
+            }
+            let key = self.map_slot(cell, pos, true)?;
+            self.set_push_raw(result, key)?;
+        }
+        Ok(())
+    }
+
+    /// Read the live entry key at `pos`, or `None` when empty/missing. Centralizes
+    /// the live-list index scan shared by the Set method receiver loops.
+    fn set_live_key(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        pos: usize,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+        if self
+            .scope
+            .get(cell)
+            .map_err(fail_gc)?
+            .entries
+            .get(pos)
+            .is_none_or(|entry| entry.empty)
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.map_slot(cell, pos, true)?))
+    }
+
+    /// Append an already-canonicalized key without a membership check.
+    fn set_push_raw(&mut self, result: Gc<'gc, JsCell>, key: Val<'gc>) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(result, |object, token| {
+                let mut entry = MapEntry {
+                    key: Slot::undef(),
+                    value: Slot::undef(),
+                    empty: false,
+                };
+                write_slot(token, &mut entry.key, key);
+                write_slot(token, &mut entry.value, key);
+                object.entries.push(entry);
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    /// Punch the hole delete used by difference and symmetricDifference.
+    fn set_remove_key(&mut self, result: Gc<'gc, JsCell>, key: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if let Some(index) = self.map_find(result, key)? {
+            self.scope
+                .mutate_cell(result, |object, token| {
+                    if let Some(entry) = object.entries.get_mut(index) {
+                        write_slot(token, &mut entry.key, Val::undef());
+                        write_slot(token, &mut entry.value, Val::undef());
+                        entry.empty = true;
+                    }
+                })
+                .map_err(fail_gc)?;
+        }
+        Ok(())
+    }
+
+    /// `Set.prototype.union` / `intersection` / `difference` / `symmetricDifference`
+    /// (ECMA-262 §24.2.4). All four share `GetSetRecord` validation, live-list
+    /// iteration over the receiver (user `has` callbacks may mutate it mid-scan —
+    /// entries only ever append, so index iteration re-reading the length matches
+    /// the spec's live list), and canonicalized membership in the result.
+    pub(crate) fn set_combine(
+        &mut self,
+        this: Val<'gc>,
+        other: Val<'gc>,
+        op: u8,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        use crate::native::{
+            SET_OP_DIFFERENCE, SET_OP_INTERSECTION, SET_OP_SYM_DIFF, SET_OP_UNION,
+        };
+        let cell = self.require_set(this)?;
+        let (other_size, has_fn, keys_fn) = self.set_record(other)?;
+        let result_val = self.new_set()?;
+        let Some(result) = result_val.cell else {
+            return Err(self.type_error("Set result allocation produced no object"));
+        };
+        let this_size = self.map_live_count(cell)?;
+        let iterate_this = this_size <= other_size;
+        // union and symmetricDifference always start from a copy of the receiver;
+        // difference copies only on its keys-consuming branch, intersection never.
+        if op == SET_OP_SYM_DIFF || op == SET_OP_UNION || (op == SET_OP_DIFFERENCE && !iterate_this)
+        {
+            self.set_copy_live(cell, result)?;
+        }
+        if iterate_this && (op == SET_OP_INTERSECTION || op == SET_OP_DIFFERENCE) {
+            // Branch iterating the receiver's own elements, consulting `has`.
+            let mut pos = 0usize;
+            loop {
+                let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+                if pos >= len {
+                    break;
+                }
+                let Some(key) = self.set_live_key(cell, pos)? else {
+                    pos += 1;
+                    continue;
+                };
+                pos += 1;
+                let in_other_raw = self.call_value(has_fn, other, &[key], CallMode::Call)?;
+                let in_other = self.to_boolean(in_other_raw)?;
+                let keep = match op {
+                    SET_OP_INTERSECTION => in_other,
+                    SET_OP_DIFFERENCE => !in_other,
+                    _ => false,
+                };
+                if keep && self.map_find(result, key)?.is_none() {
+                    self.set_push_raw(result, key)?;
+                }
+            }
+            return Ok(result_val);
+        }
+        // Branch consuming the set-like's keys iterator.
+        let iter = self.set_keys_iter(other, keys_fn)?;
+        loop {
+            let step = self.map_iter_value(iter);
+            let next_value = match step {
+                Ok(None) => break,
+                Ok(Some(value)) => value,
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
+            };
+            let key = self.canonicalize_keyed_key(next_value);
+            let step_result = match op {
+                SET_OP_INTERSECTION => {
+                    if self.map_find(cell, key)?.is_some() && self.map_find(result, key)?.is_none()
+                    {
+                        self.set_push_raw(result, key)
+                    } else {
+                        Ok(())
+                    }
+                }
+                SET_OP_DIFFERENCE => self.set_remove_key(result, key),
+                SET_OP_SYM_DIFF => {
+                    if self.map_find(result, key)?.is_some() {
+                        self.set_remove_key(result, key)
+                    } else {
+                        self.set_push_raw(result, key)
+                    }
+                }
+                // union
+                _ => {
+                    if self.map_find(result, key)?.is_none() {
+                        self.set_push_raw(result, key)
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            if let Err(fail) = step_result {
+                return Err(self.close_on_fail(iter, fail));
+            }
+        }
+        Ok(result_val)
+    }
+
+    /// `Set.prototype.isSubsetOf` / `isSupersetOf` / `isDisjointFrom`
+    /// (ECMA-262 §24.2.4). Same record validation and branch structure as the
+    /// combining methods, short-circuiting on the size comparison first.
+    pub(crate) fn set_compare(
+        &mut self,
+        this: Val<'gc>,
+        other: Val<'gc>,
+        op: u8,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        use crate::native::{SET_OP_IS_DISJOINT, SET_OP_IS_SUBSET};
+        let cell = self.require_set(this)?;
+        let (other_size, has_fn, keys_fn) = self.set_record(other)?;
+        let this_size = self.map_live_count(cell)?;
+        let answer = |value: bool| Ok(Val::bool(value));
+        if op == SET_OP_IS_SUBSET {
+            if this_size > other_size {
+                return answer(false);
+            }
+            let mut pos = 0usize;
+            loop {
+                let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+                if pos >= len {
+                    break;
+                }
+                let Some(key) = self.set_live_key(cell, pos)? else {
+                    pos += 1;
+                    continue;
+                };
+                pos += 1;
+                let present_raw = self.call_value(has_fn, other, &[key], CallMode::Call)?;
+                if !self.to_boolean(present_raw)? {
+                    return answer(false);
+                }
+            }
+            return answer(true);
+        }
+        let iterate_this = op == SET_OP_IS_DISJOINT && this_size <= other_size;
+        if op != SET_OP_IS_DISJOINT {
+            // isSupersetOf: small-superset fast path.
+            if this_size < other_size {
+                return answer(false);
+            }
+        }
+        if iterate_this {
+            let mut pos = 0usize;
+            loop {
+                let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+                if pos >= len {
+                    break;
+                }
+                let Some(key) = self.set_live_key(cell, pos)? else {
+                    pos += 1;
+                    continue;
+                };
+                pos += 1;
+                let overlap_raw = self.call_value(has_fn, other, &[key], CallMode::Call)?;
+                if self.to_boolean(overlap_raw)? {
+                    return answer(false);
+                }
+            }
+            return answer(true);
+        }
+        // Consume the keys iterator.
+        let iter = self.set_keys_iter(other, keys_fn)?;
+        loop {
+            let step = self.map_iter_value(iter);
+            let next_value = match step {
+                Ok(None) => break,
+                Ok(Some(value)) => value,
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
+            };
+            let key = self.canonicalize_keyed_key(next_value);
+            let present = match self.map_find(cell, key) {
+                Ok(found) => found.is_some(),
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
+            };
+            // isDisjointFrom terminates on overlap; isSupersetOf terminates on a
+            // missing key. Either way the iterator closes before answering false.
+            let terminates = if op == SET_OP_IS_DISJOINT {
+                present
+            } else {
+                !present
+            };
+            if terminates {
+                match self.iter_close(iter) {
+                    Ok(()) => return answer(false),
+                    Err(close_fail) => return Err(close_fail),
+                }
+            }
+        }
+        answer(true)
+    }
+
     /// `Set.prototype.forEach` (ECMA-262 §24.2.3.6). Both callback arguments are the value.
     pub(crate) fn set_for_each(
         &mut self,

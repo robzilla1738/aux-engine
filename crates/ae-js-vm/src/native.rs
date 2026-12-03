@@ -105,6 +105,20 @@ pub(crate) const N_OBJ_FREEZE: u32 = 338;
 pub(crate) const N_OBJ_IS_FROZEN: u32 = 339;
 pub(crate) const N_OBJ_SEAL: u32 = 340;
 pub(crate) const N_OBJ_IS_SEALED: u32 = 341;
+pub(crate) const SET_OP_UNION: u8 = 0;
+pub(crate) const SET_OP_INTERSECTION: u8 = 1;
+pub(crate) const SET_OP_DIFFERENCE: u8 = 2;
+pub(crate) const SET_OP_SYM_DIFF: u8 = 3;
+pub(crate) const SET_OP_IS_SUBSET: u8 = 4;
+pub(crate) const SET_OP_IS_SUPERSET: u8 = 5;
+pub(crate) const SET_OP_IS_DISJOINT: u8 = 6;
+pub(crate) const N_SET_UNION: u32 = 342;
+pub(crate) const N_SET_INTERSECTION: u32 = 343;
+pub(crate) const N_SET_DIFFERENCE: u32 = 344;
+pub(crate) const N_SET_SYM_DIFF: u32 = 345;
+pub(crate) const N_SET_IS_SUBSET: u32 = 346;
+pub(crate) const N_SET_IS_SUPERSET: u32 = 347;
+pub(crate) const N_SET_IS_DISJOINT: u32 = 348;
 pub(crate) const N_DATE_CTOR: u32 = 287;
 pub(crate) const N_DATE_NOW: u32 = 288;
 pub(crate) const N_DATE_UTC: u32 = 289;
@@ -1890,6 +1904,13 @@ pub(crate) fn call<'gc>(
         N_SET_VALUES => vm.make_map_iterator(this, ITER_SET_VALUE),
         N_SET_ENTRIES => vm.make_map_iterator(this, ITER_SET_ENTRY),
         N_SET_SIZE => vm.set_size_value(this),
+        N_SET_UNION => vm.set_combine(this, arg(0), SET_OP_UNION),
+        N_SET_INTERSECTION => vm.set_combine(this, arg(0), SET_OP_INTERSECTION),
+        N_SET_DIFFERENCE => vm.set_combine(this, arg(0), SET_OP_DIFFERENCE),
+        N_SET_SYM_DIFF => vm.set_combine(this, arg(0), SET_OP_SYM_DIFF),
+        N_SET_IS_SUBSET => vm.set_compare(this, arg(0), SET_OP_IS_SUBSET),
+        N_SET_IS_SUPERSET => vm.set_compare(this, arg(0), SET_OP_IS_SUPERSET),
+        N_SET_IS_DISJOINT => vm.set_compare(this, arg(0), SET_OP_IS_DISJOINT),
         N_ITER_SELF => Ok(this),
         N_PARSE_INT | N_NUM_PARSE_INT => {
             Ok(Val::number(parse_int(&vm.to_string(arg(0))?, arg(1), vm)?))
@@ -7391,6 +7412,41 @@ fn install_set<'gc>(
             Method {
                 name: "forEach",
                 id: N_SET_FOREACH,
+                length: 1,
+            },
+            Method {
+                name: "union",
+                id: N_SET_UNION,
+                length: 1,
+            },
+            Method {
+                name: "intersection",
+                id: N_SET_INTERSECTION,
+                length: 1,
+            },
+            Method {
+                name: "difference",
+                id: N_SET_DIFFERENCE,
+                length: 1,
+            },
+            Method {
+                name: "symmetricDifference",
+                id: N_SET_SYM_DIFF,
+                length: 1,
+            },
+            Method {
+                name: "isSubsetOf",
+                id: N_SET_IS_SUBSET,
+                length: 1,
+            },
+            Method {
+                name: "isSupersetOf",
+                id: N_SET_IS_SUPERSET,
+                length: 1,
+            },
+            Method {
+                name: "isDisjointFrom",
+                id: N_SET_IS_DISJOINT,
                 length: 1,
             },
         ],

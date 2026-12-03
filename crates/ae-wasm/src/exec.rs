@@ -170,16 +170,14 @@ impl SharedMemory {
         Self(Rc::new(RefCell::new(memory)))
     }
 
+    /// Memories are the same object when their cores coincide, even when
+    /// distinct wrapper copies exist in different agents.
     pub(crate) fn same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Rc::ptr_eq(&self.0, &other.0) || self.0.borrow().same_core(&other.0.borrow())
     }
 
     pub(crate) fn borrow(&self) -> std::cell::Ref<'_, LinearMemory> {
         self.0.borrow()
-    }
-
-    pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, LinearMemory> {
-        self.0.borrow_mut()
     }
 }
 
@@ -311,13 +309,242 @@ impl fmt::Debug for HostFn {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct LinearMemory {
+/// The mutable state of one memory, shared across agents. Byte storage and
+/// the page count move together under one lock because `memory.grow`
+/// re-sizes both indivisibly; immutable type facts live outside it.
+#[derive(Debug)]
+struct MemoryState {
     bytes: Vec<u8>,
     pages: u64,
+}
+
+/// The shareable core of one linear memory. Instances in different agents
+/// hold their own thin wrappers around one `Arc` of this, so writes are
+/// visible across threads and every access is indivisible at the lock
+/// granularity — a strictly stronger ordering than the wasm memory model
+/// requires.
+#[derive(Debug)]
+pub(crate) struct MemoryCore {
+    state: std::sync::Mutex<MemoryState>,
     maximum: Option<u64>,
     memory64: bool,
     shared: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LinearMemory {
+    core: std::sync::Arc<MemoryCore>,
+}
+
+impl LinearMemory {
+    fn new(bytes: Vec<u8>, pages: u64, maximum: Option<u64>, memory64: bool, shared: bool) -> Self {
+        Self {
+            core: std::sync::Arc::new(MemoryCore {
+                state: std::sync::Mutex::new(MemoryState { bytes, pages }),
+                maximum,
+                memory64,
+                shared,
+            }),
+        }
+    }
+
+    /// Two memories are the same object when they share one core, regardless
+    /// of how many wrapper copies exist across agents.
+    fn same_core(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.core, &other.core)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MemoryState> {
+        self.core
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn byte_len(&self) -> usize {
+        self.lock().bytes.len()
+    }
+
+    fn pages(&self) -> u64 {
+        self.lock().pages
+    }
+
+    fn maximum(&self) -> Option<u64> {
+        self.core.maximum
+    }
+
+    fn is_memory64(&self) -> bool {
+        self.core.memory64
+    }
+
+    fn is_shared(&self) -> bool {
+        self.core.shared
+    }
+
+    /// Read `size` bytes into a fixed buffer. Loads are at most 16 bytes.
+    fn load_bytes(&self, start: usize, size: usize) -> Option<[u8; 16]> {
+        let state = self.lock();
+        let slice = state.bytes.get(start..start + size)?;
+        let mut out = [0u8; 16];
+        out.get_mut(..size)?.copy_from_slice(slice);
+        Some(out)
+    }
+
+    fn store_bytes(&self, start: usize, bytes: &[u8]) -> bool {
+        let mut state = self.lock();
+        let Some(dest) = state.bytes.get_mut(start..start + bytes.len()) else {
+            return false;
+        };
+        dest.copy_from_slice(bytes);
+        true
+    }
+
+    fn fill_bytes(&self, start: usize, byte: u8, count: usize) -> bool {
+        let mut state = self.lock();
+        let Some(end) = start.checked_add(count) else {
+            return false;
+        };
+        let Some(region) = state.bytes.get_mut(start..end) else {
+            return false;
+        };
+        region.fill(byte);
+        true
+    }
+
+    fn copy_within_bytes(&self, dest: usize, src: usize, count: usize) -> bool {
+        let mut state = self.lock();
+        let len = state.bytes.len();
+        if dest.checked_add(count).is_none_or(|end| end > len)
+            || src.checked_add(count).is_none_or(|end| end > len)
+        {
+            return false;
+        }
+        state.bytes.copy_within(src..src + count, dest);
+        true
+    }
+
+    fn write_from_slice(&self, start: usize, src: &[u8]) -> bool {
+        self.store_bytes(start, src)
+    }
+
+    fn read_into(&self, start: usize, count: usize) -> Option<Vec<u8>> {
+        let state = self.lock();
+        state.bytes.get(start..start + count).map(Vec::from)
+    }
+
+    /// Grow by `delta` pages, returning the previous page count. A failed
+    /// growth writes nothing.
+    fn grow_pages(&self, delta: u64) -> Option<u64> {
+        let mut state = self.lock();
+        let old = state.pages;
+        let new = old.checked_add(delta)?;
+        if let Some(max) = self.core.maximum {
+            if new > max {
+                return None;
+            }
+        }
+        let bound = if self.core.memory64 {
+            crate::types::MAX_I64_PAGES
+        } else {
+            crate::types::MAX_I32_PAGES
+        };
+        if new > bound {
+            return None;
+        }
+        let added = usize::try_from(delta.checked_mul(65_536)?).ok()?;
+        state.bytes.try_reserve(added).ok()?;
+        let new_len = state.bytes.len() + added;
+        state.bytes.resize(new_len, 0);
+        state.pages = new;
+        Some(old)
+    }
+
+    /// Read `size` bytes little-endian and zero-extend to `u64`, atomically.
+    fn atomic_load(&self, start: usize, size: usize) -> Option<u64> {
+        let state = self.lock();
+        let bytes = state.bytes.get(start..start + size)?;
+        Some(read_bits(bytes, size))
+    }
+
+    /// Write the low `size` bytes of `bits` little-endian, atomically.
+    fn atomic_store(&self, start: usize, size: usize, bits: u64) -> bool {
+        let mut state = self.lock();
+        let Some(dest) = state.bytes.get_mut(start..start + size) else {
+            return false;
+        };
+        let raw = bits.to_le_bytes();
+        let Some(src) = raw.get(..size) else {
+            return false;
+        };
+        dest.copy_from_slice(src);
+        true
+    }
+
+    /// Read-modify-write under one lock: compute the new value from the
+    /// masked old value, write it, and return the old value.
+    fn atomic_rmw(
+        &self,
+        start: usize,
+        size: usize,
+        operand: u64,
+        kind: crate::op::RmwKind,
+    ) -> Option<u64> {
+        use crate::op::RmwKind;
+        let mut state = self.lock();
+        let bytes = state.bytes.get_mut(start..start + size)?;
+        let mask = bits_mask(size);
+        let old = read_bits(bytes, size) & mask;
+        let operand = operand & mask;
+        let new = match kind {
+            RmwKind::Add => old.wrapping_add(operand),
+            RmwKind::Sub => old.wrapping_sub(operand),
+            RmwKind::And => old & operand,
+            RmwKind::Or => old | operand,
+            RmwKind::Xor => old ^ operand,
+            RmwKind::Xchg => operand,
+        } & mask;
+        let raw = new.to_le_bytes();
+        bytes.copy_from_slice(raw.get(..size)?);
+        Some(old)
+    }
+
+    /// Compare-exchange under one lock: store `replacement` when the masked
+    /// memory value equals `expected`; always return the masked old value.
+    fn atomic_cmpxchg(
+        &self,
+        start: usize,
+        size: usize,
+        expected: u64,
+        replacement: u64,
+    ) -> Option<u64> {
+        let mut state = self.lock();
+        let bytes = state.bytes.get_mut(start..start + size)?;
+        let mask = bits_mask(size);
+        let old = read_bits(bytes, size) & mask;
+        if old == (expected & mask) {
+            let raw = (replacement & mask).to_le_bytes();
+            bytes.copy_from_slice(raw.get(..size)?);
+        }
+        Some(old)
+    }
+}
+
+fn bits_mask(size: usize) -> u64 {
+    match size {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        4 => 0xFFFF_FFFF,
+        _ => u64::MAX,
+    }
+}
+
+fn read_bits(bytes: &[u8], size: usize) -> u64 {
+    match size {
+        1 => u64::from(*bytes.first().unwrap_or(&0)),
+        2 => u64::from(read_u16(bytes).unwrap_or(0)),
+        4 => u64::from(read_u32(bytes).unwrap_or(0)),
+        _ => read_u64(bytes).unwrap_or(0),
+    }
 }
 
 #[derive(Debug)]
@@ -474,13 +701,13 @@ impl Store {
         if maximum.is_some_and(|max| pages > u64::from(max) || u64::from(max) > MAX_I32_PAGES) {
             return Err(Error::invalid("memory maximum"));
         }
-        Ok(SharedMemory::new(LinearMemory {
+        Ok(SharedMemory::new(LinearMemory::new(
             bytes,
             pages,
-            maximum: maximum.map(u64::from),
-            memory64: false,
-            shared: false,
-        }))
+            maximum.map(u64::from),
+            false,
+            false,
+        )))
     }
 
     /// Create an empty nullable funcref table owned by this store.
@@ -826,13 +1053,13 @@ impl Instance {
                 .try_reserve(module.memories.len())
                 .map_err(|_| Error::resource("memory"))?;
             for memory in &module.memories {
-                memories.push(SharedMemory::new(LinearMemory {
-                    bytes: Vec::new(),
-                    pages: 0,
-                    maximum: None,
-                    memory64: memory.ty.memory64,
-                    shared: memory.ty.shared,
-                }));
+                memories.push(SharedMemory::new(LinearMemory::new(
+                    Vec::new(),
+                    0,
+                    None,
+                    memory.ty.memory64,
+                    memory.ty.shared,
+                )));
                 if !memory.imported {
                     let index = memories.len() - 1;
                     memories[index] = SharedMemory::new(allocate_memory(memory.ty)?);
@@ -1210,7 +1437,13 @@ impl Instance {
         let index = export_index(&env.module, name, ExportKind::Memory)?;
         env.memories
             .get(to_index(index)?)
-            .map(|memory| memory.0.borrow().bytes.clone())
+            .map(|memory| {
+                memory
+                    .0
+                    .borrow()
+                    .read_into(0, memory.0.borrow().byte_len())
+                    .unwrap_or_default()
+            })
             .ok_or(Error::invalid("memory export"))
     }
 
@@ -2912,10 +3145,11 @@ impl StoreInner {
                     .ok_or(Error::broken("memory"))?
                     .borrow()
                     .clone();
-                if memory.memory64 {
-                    stack.push(Value::I64(memory.pages));
+                if memory.is_memory64() {
+                    stack.push(Value::I64(memory.pages()));
                 } else {
-                    let pages = u32::try_from(memory.pages).map_err(|_| Error::broken("memory"))?;
+                    let pages =
+                        u32::try_from(memory.pages()).map_err(|_| Error::broken("memory"))?;
                     stack.push(Value::I32(pages));
                 }
             }
@@ -2925,10 +3159,10 @@ impl StoreInner {
                     .memories
                     .get(to_index(index)?)
                     .ok_or(Error::broken("memory"))?;
-                let mut memory = memory.borrow_mut();
+                let memory = memory.borrow();
                 let delta = pop_addr(stack)?;
-                let result = grow(&mut memory, delta);
-                if memory.memory64 {
+                let result = memory.grow_pages(delta).unwrap_or(u64::MAX);
+                if memory.is_memory64() {
                     stack.push(Value::I64(result));
                 } else {
                     // Successful growth of an i32 memory never exceeds the
@@ -3363,23 +3597,22 @@ impl StoreInner {
                 .memories
                 .get(to_index(mem)?)
                 .ok_or(Error::broken("memory"))?;
-            let mut memory = memory.borrow_mut();
-            let start = address(addr, offset, size, memory.bytes.len())?;
-            let dest = memory
-                .bytes
-                .get_mut(start..start + size)
-                .ok_or(Error::broken("simd store"))?;
-            match op {
-                SimdMemOp::Store => dest.copy_from_slice(&vector),
+            let memory = memory.borrow();
+            let start = address(addr, offset, size, memory.byte_len())?;
+            let stored = match op {
+                SimdMemOp::Store => memory.store_bytes(start, &vector),
                 SimdMemOp::StoreLane { width, lane } => {
                     let lane_at = usize::from(lane) * usize::from(width);
                     let width = usize::from(width);
                     let src = vector
                         .get(lane_at..lane_at + width)
                         .ok_or(Error::broken("simd lane store"))?;
-                    dest.copy_from_slice(src);
+                    memory.store_bytes(start, src)
                 }
                 _ => return Err(Error::broken("simd store")),
+            };
+            if !stored {
+                return Err(Error::broken("simd store"));
             }
             return Ok(());
         }
@@ -3396,11 +3629,11 @@ impl StoreInner {
             .get(to_index(mem)?)
             .ok_or(Error::broken("memory"))?;
         let memory = memory.borrow();
-        let start = address(addr, offset, size, memory.bytes.len())?;
-        let bytes = memory
-            .bytes
-            .get(start..start + size)
+        let start = address(addr, offset, size, memory.byte_len())?;
+        let loaded = memory
+            .load_bytes(start, size)
             .ok_or(Error::broken("simd load"))?;
+        let bytes = loaded.get(..size).ok_or(Error::broken("simd load"))?;
         let out = match op {
             SimdMemOp::Load => {
                 <[u8; 16]>::try_from(bytes).map_err(|_| Error::broken("v128 load"))?
@@ -3499,7 +3732,7 @@ impl StoreInner {
         mem: u32,
         offset: u64,
     ) -> Result<(), Error> {
-        use crate::op::{AtomicOp, RmwKind};
+        use crate::op::AtomicOp;
         let access = op.access();
         let size = to_index(access.access_size())?;
         let memory = self
@@ -3507,25 +3740,15 @@ impl StoreInner {
             .memories
             .get(to_index(mem)?)
             .ok_or(Error::broken("memory"))?;
-        let read = |bytes: &[u8]| -> u64 {
-            match size {
-                1 => u64::from(*bytes.first().unwrap_or(&0)),
-                2 => u64::from(read_u16(bytes).unwrap_or(0)),
-                4 => u64::from(read_u32(bytes).unwrap_or(0)),
-                _ => read_u64(bytes).unwrap_or(0),
-            }
-        };
         match op {
             AtomicOp::Load(_) => {
                 let addr = pop_addr(stack)?;
                 Self::check_atomic_aligned(addr, offset, size)?;
                 let memory = memory.borrow();
-                let start = address(addr, offset, size, memory.bytes.len())?;
-                let bytes = memory
-                    .bytes
-                    .get(start..start + size)
+                let start = address(addr, offset, size, memory.byte_len())?;
+                let bits = memory
+                    .atomic_load(start, size)
                     .ok_or(Error::broken("load"))?;
-                let bits = read(bytes);
                 stack.push(match access.val_type() {
                     crate::op::Width::I32 => Value::I32(bits as u32),
                     crate::op::Width::I64 => Value::I64(bits),
@@ -3535,52 +3758,32 @@ impl StoreInner {
                 let value = pop(stack)?;
                 let addr = pop_addr(stack)?;
                 Self::check_atomic_aligned(addr, offset, size)?;
-                let mut memory = memory.borrow_mut();
-                let start = address(addr, offset, size, memory.bytes.len())?;
+                let memory = memory.borrow();
+                let start = address(addr, offset, size, memory.byte_len())?;
                 let bits = match value {
                     Value::I32(bits) => u64::from(bits),
                     Value::I64(bits) => bits,
                     _ => return Err(Error::broken("store")),
                 };
-                let raw = bits.to_le_bytes();
-                let dest = memory
-                    .bytes
-                    .get_mut(start..start + size)
-                    .ok_or(Error::broken("store"))?;
-                dest.copy_from_slice(raw.get(..size).ok_or(Error::broken("store"))?);
+                if !memory.atomic_store(start, size, bits) {
+                    return Err(Error::broken("store"));
+                }
             }
             AtomicOp::Rmw(kind, _) => {
                 let operand = pop(stack)?;
                 let addr = pop_addr(stack)?;
                 Self::check_atomic_aligned(addr, offset, size)?;
-                let mut memory = memory.borrow_mut();
-                let start = address(addr, offset, size, memory.bytes.len())?;
-                let bytes = memory
-                    .bytes
-                    .get_mut(start..start + size)
-                    .ok_or(Error::broken("rmw"))?;
-                let mask: u64 = match size {
-                    1 => 0xFF,
-                    2 => 0xFFFF,
-                    4 => 0xFFFF_FFFF,
-                    _ => u64::MAX,
-                };
-                let old = read(bytes) & mask;
+                let memory = memory.borrow();
+                let start = address(addr, offset, size, memory.byte_len())?;
+                let mask = bits_mask(size);
                 let operand_bits = (match operand {
                     Value::I32(bits) => u64::from(bits),
                     Value::I64(bits) => bits,
                     _ => return Err(Error::broken("rmw")),
                 }) & mask;
-                let new = match kind {
-                    RmwKind::Add => old.wrapping_add(operand_bits),
-                    RmwKind::Sub => old.wrapping_sub(operand_bits),
-                    RmwKind::And => old & operand_bits,
-                    RmwKind::Or => old | operand_bits,
-                    RmwKind::Xor => old ^ operand_bits,
-                    RmwKind::Xchg => operand_bits,
-                } & mask;
-                let raw = new.to_le_bytes();
-                bytes.copy_from_slice(raw.get(..size).ok_or(Error::broken("rmw"))?);
+                let old = memory
+                    .atomic_rmw(start, size, operand_bits, kind)
+                    .ok_or(Error::broken("rmw"))?;
                 stack.push(match access.val_type() {
                     crate::op::Width::I32 => Value::I32((old & mask) as u32),
                     crate::op::Width::I64 => Value::I64(old & mask),
@@ -3591,33 +3794,22 @@ impl StoreInner {
                 let expected = pop(stack)?;
                 let addr = pop_addr(stack)?;
                 Self::check_atomic_aligned(addr, offset, size)?;
-                let mut memory = memory.borrow_mut();
-                let start = address(addr, offset, size, memory.bytes.len())?;
-                let bytes = memory
-                    .bytes
-                    .get_mut(start..start + size)
-                    .ok_or(Error::broken("cmpxchg"))?;
-                let mask: u64 = match size {
-                    1 => 0xFF,
-                    2 => 0xFFFF,
-                    4 => 0xFFFF_FFFF,
-                    _ => u64::MAX,
-                };
-                let old = read(bytes) & mask;
-                let expected_bits = (match expected {
+                let memory = memory.borrow();
+                let start = address(addr, offset, size, memory.byte_len())?;
+                let expected_bits = match expected {
                     Value::I32(bits) => u64::from(bits),
                     Value::I64(bits) => bits,
                     _ => return Err(Error::broken("cmpxchg")),
-                }) & mask;
-                if old == expected_bits {
-                    let new = (match replacement {
-                        Value::I32(bits) => u64::from(bits),
-                        Value::I64(bits) => bits,
-                        _ => return Err(Error::broken("cmpxchg")),
-                    }) & mask;
-                    let raw = new.to_le_bytes();
-                    bytes.copy_from_slice(raw.get(..size).ok_or(Error::broken("cmpxchg"))?);
-                }
+                };
+                let replacement_bits = match replacement {
+                    Value::I32(bits) => u64::from(bits),
+                    Value::I64(bits) => bits,
+                    _ => return Err(Error::broken("cmpxchg")),
+                };
+                let mask = bits_mask(size);
+                let old = memory
+                    .atomic_cmpxchg(start, size, expected_bits, replacement_bits)
+                    .ok_or(Error::broken("cmpxchg"))?;
                 stack.push(match access.val_type() {
                     crate::op::Width::I32 => Value::I32((old & mask) as u32),
                     crate::op::Width::I64 => Value::I64(old & mask),
@@ -3655,20 +3847,14 @@ impl StoreInner {
             .get(to_index(mem)?)
             .ok_or(Error::broken("memory"))?;
         Self::check_atomic_aligned(addr, offset, size)?;
-        if !memory.borrow().shared {
+        if !memory.borrow().is_shared() {
             return Err(Trap::UnsharedMemory.into());
         }
         let memory = memory.borrow();
-        let start = address(addr, offset, size, memory.bytes.len())?;
-        let bytes = memory
-            .bytes
-            .get(start..start + size)
+        let start = address(addr, offset, size, memory.byte_len())?;
+        let current = memory
+            .atomic_load(start, size)
             .ok_or(Error::broken("wait"))?;
-        let current = if wide {
-            read_u64(bytes)?
-        } else {
-            u64::from(read_u32(bytes)?)
-        };
         let signed_timeout = timeout.cast_signed();
         if current != expected {
             stack.push(Value::I32(1));
@@ -3709,10 +3895,9 @@ impl StoreInner {
             .get(to_index(mem)?)
             .ok_or(Error::broken("memory"))?;
         let memory = memory.borrow();
-        let start = address(addr, offset, 4, memory.bytes.len())?;
+        let start = address(addr, offset, 4, memory.byte_len())?;
         memory
-            .bytes
-            .get(start..start + 4)
+            .atomic_load(start, 4)
             .ok_or(Error::broken("notify"))?;
         let _ = count;
         stack.push(Value::I32(0));
@@ -3736,16 +3921,14 @@ impl StoreInner {
                 .memories
                 .get(to_index(mem)?)
                 .ok_or(Error::broken("memory"))?;
-            let mut memory = memory.borrow_mut();
-            let start = address(addr, offset, size, memory.bytes.len())?;
+            let memory = memory.borrow();
+            let start = address(addr, offset, size, memory.byte_len())?;
             let bits = store_bits(op, value)?;
             let raw = bits.to_le_bytes();
             let src = raw.get(..size).ok_or(Error::broken("store"))?;
-            let dest = memory
-                .bytes
-                .get_mut(start..start + size)
-                .ok_or(Error::broken("store"))?;
-            dest.copy_from_slice(src);
+            if !memory.store_bytes(start, src) {
+                return Err(Error::broken("store"));
+            }
             return Ok(());
         }
         let addr = pop_addr(stack)?;
@@ -3755,11 +3938,11 @@ impl StoreInner {
             .get(to_index(mem)?)
             .ok_or(Error::broken("memory"))?;
         let memory = memory.borrow();
-        let start = address(addr, offset, size, memory.bytes.len())?;
-        let bytes = memory
-            .bytes
-            .get(start..start + size)
+        let start = address(addr, offset, size, memory.byte_len())?;
+        let loaded = memory
+            .load_bytes(start, size)
             .ok_or(Error::broken("load"))?;
+        let bytes = loaded.get(..size).ok_or(Error::broken("load"))?;
         stack.push(load_value(op, bytes)?);
         Ok(())
     }
@@ -3773,17 +3956,21 @@ impl StoreInner {
             .memories
             .get(to_index(index)?)
             .ok_or(Error::broken("memory"))?;
-        let mut memory = memory.borrow_mut();
-        range_fits(dest, len, memory.bytes.len())?;
+        let memory = memory.borrow();
+        range_fits(
+            dest,
+            len,
+            memory
+                .byte_len()
+                .try_into()
+                .map_err(|_| Error::broken("memory"))?,
+        )?;
         let start = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
         let count = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
-        let end = start.checked_add(count).ok_or(Error::broken("memory"))?;
-        let region = memory
-            .bytes
-            .get_mut(start..end)
-            .ok_or(Error::broken("memory"))?;
         let [byte, _, _, _] = value.to_le_bytes();
-        region.fill(byte);
+        if !memory.fill_bytes(start, byte, count) {
+            return Err(Error::broken("memory"));
+        }
         Ok(())
     }
 
@@ -3814,23 +4001,40 @@ impl StoreInner {
             .memories
             .get(src_at)
             .ok_or(Error::broken("memory"))?;
-        if dst_shared.same(src_shared) {
-            let mut memory = dst_shared.borrow_mut();
-            range_fits(dest_addr, len, memory.bytes.len())?;
-            range_fits(src_addr, len, memory.bytes.len())?;
-            return copy_within_memory(&mut memory.bytes, dest_addr, src_addr, len);
-        }
-        let mut dst_memory = dst_shared.borrow_mut();
+        let same = dst_shared.same(src_shared);
+        let dst_memory = dst_shared.borrow();
         let src_memory = src_shared.borrow();
-        range_fits(dest_addr, len, dst_memory.bytes.len())?;
-        range_fits(src_addr, len, src_memory.bytes.len())?;
-        copy_between_memories(
-            &mut dst_memory.bytes,
-            &src_memory.bytes,
-            dest_addr,
-            src_addr,
-            len,
-        )
+        let dst_len = dst_memory
+            .byte_len()
+            .try_into()
+            .map_err(|_| Error::broken("memory"))?;
+        let src_len = src_memory
+            .byte_len()
+            .try_into()
+            .map_err(|_| Error::broken("memory"))?;
+        range_fits(dest_addr, len, dst_len)?;
+        range_fits(src_addr, len, src_len)?;
+        if same {
+            let count = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
+            let dest = usize::try_from(dest_addr).map_err(|_| Error::broken("memory"))?;
+            let src = usize::try_from(src_addr).map_err(|_| Error::broken("memory"))?;
+            if !dst_memory.copy_within_bytes(dest, src, count) {
+                return Err(Error::broken("memory"));
+            }
+            return Ok(());
+        }
+        // Byte-level copying across distinct memories cannot overlap, so a
+        // snapshot read then a write is observationally identical.
+        let count = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
+        let src = usize::try_from(src_addr).map_err(|_| Error::broken("memory"))?;
+        let dest = usize::try_from(dest_addr).map_err(|_| Error::broken("memory"))?;
+        let bytes = src_memory
+            .read_into(src, count)
+            .ok_or(Error::broken("memory"))?;
+        if !dst_memory.write_from_slice(dest, &bytes) {
+            return Err(Error::broken("memory"));
+        }
+        Ok(())
     }
 
     /// Copy `n` bytes from data segment `data` at `src` into memory `mem` at `dest`.
@@ -3854,7 +4058,7 @@ impl StoreInner {
             .memories
             .get(mem_at)
             .ok_or(Error::broken("memory"))?;
-        let mem_len = shared.borrow().bytes.len();
+        let mem_len = shared.borrow().byte_len();
         let seg_len = self
             .env(env)?
             .module
@@ -3876,8 +4080,14 @@ impl StoreInner {
             .ok_or(Error::broken("data"))?
             .bytes
             .as_slice();
-        let mut memory = shared.borrow_mut();
-        copy_from_segment(memory.bytes.as_mut_slice(), segment, start, from, count)
+        let memory = shared.borrow();
+        let bytes = segment
+            .get(from..from + count)
+            .ok_or(Error::broken("data"))?;
+        if !memory.write_from_slice(start, bytes) {
+            return Err(Error::broken("memory"));
+        }
+        Ok(())
     }
 
     /// Copy `n` slots from element segment `elem` at `src` into the table at
@@ -5714,24 +5924,21 @@ fn init_data(
         let memory = memories
             .get(to_index(memory_index)?)
             .ok_or(Error::invalid("data memory"))?;
-        let mut memory = memory.borrow_mut();
-        range_fits(offset, u64::from(len), memory.bytes.len())?;
+        let memory = memory.borrow();
+        let mem_len = memory.byte_len();
+        range_fits(offset, u64::from(len), mem_len)?;
         let start = usize::try_from(offset).map_err(|_| Error::broken("memory"))?;
-        let end = start
-            .checked_add(module.data[index].bytes.len())
-            .ok_or(Error::broken("memory"))?;
-        copy_bytes(&mut memory.bytes, start, end, &module.data[index].bytes)?;
+        let segment = module
+            .data
+            .get(index)
+            .ok_or(Error::broken("data"))?
+            .bytes
+            .clone();
+        if !memory.write_from_slice(start, &segment) {
+            return Err(Error::broken("memory"));
+        }
         module.data[index].bytes = Vec::new();
     }
-    Ok(())
-}
-
-fn copy_bytes(memory: &mut [u8], start: usize, end: usize, bytes: &[u8]) -> Result<(), Error> {
-    let dest = memory.get_mut(start..end).ok_or(Error::broken("memory"))?;
-    if dest.len() != bytes.len() {
-        return Err(Error::broken("memory"));
-    }
-    dest.copy_from_slice(bytes);
     Ok(())
 }
 
@@ -5914,13 +6121,13 @@ fn allocate_memory(ty: MemType) -> Result<LinearMemory, Error> {
         .try_reserve(bytes)
         .map_err(|_| Error::resource("memory"))?;
     storage.resize(bytes, 0);
-    Ok(LinearMemory {
-        bytes: storage,
-        pages: ty.minimum,
-        maximum: ty.maximum,
-        memory64: ty.memory64,
-        shared: ty.shared,
-    })
+    Ok(LinearMemory::new(
+        storage,
+        ty.minimum,
+        ty.maximum,
+        ty.memory64,
+        ty.shared,
+    ))
 }
 
 /// The host length must fit in `u32` and be at least the declared minimum.
@@ -6077,10 +6284,10 @@ fn null_slots(kind: ElemKind, len: usize) -> Result<TableSlots, Error> {
 fn check_shared_memory(declared: MemType, shared: &SharedMemory) -> Result<(), Error> {
     let memory = shared.borrow();
     let actual = MemType {
-        minimum: memory.pages,
-        maximum: memory.maximum,
-        memory64: memory.memory64,
-        shared: memory.shared,
+        minimum: memory.pages(),
+        maximum: memory.maximum(),
+        memory64: memory.is_memory64(),
+        shared: memory.is_shared(),
     };
     if !declared.matches_import(actual) {
         return Err(Error::link("memory import"));
@@ -6112,43 +6319,18 @@ fn import_memory(
     if !declared.matches_import(actual) {
         return Err(Error::link("memory import"));
     }
-    Ok(LinearMemory {
+    Ok(LinearMemory::new(
         bytes,
         pages,
-        maximum: maximum.map(u64::from),
-        memory64: false,
-        shared: declared.shared,
-    })
+        maximum.map(u64::from),
+        false,
+        declared.shared,
+    ))
 }
 
 fn pages_to_bytes(pages: u64) -> Result<usize, Error> {
     let bytes = pages.checked_mul(PAGE).ok_or(Error::resource("memory"))?;
     usize::try_from(bytes).map_err(|_| Error::resource("memory"))
-}
-
-fn grow(memory: &mut LinearMemory, delta: u64) -> u64 {
-    let bound = if memory.memory64 {
-        crate::types::MAX_I64_PAGES
-    } else {
-        MAX_I32_PAGES
-    };
-    let Some(new_pages) = memory.pages.checked_add(delta) else {
-        return u64::MAX;
-    };
-    if new_pages > bound || memory.maximum.is_some_and(|max| new_pages > max) {
-        return u64::MAX;
-    }
-    let Ok(bytes) = pages_to_bytes(new_pages) else {
-        return u64::MAX;
-    };
-    let extra = bytes.saturating_sub(memory.bytes.len());
-    if memory.bytes.try_reserve(extra).is_err() {
-        return u64::MAX;
-    }
-    memory.bytes.resize(bytes, 0);
-    let old = memory.pages;
-    memory.pages = new_pages;
-    old
 }
 
 /// Default local value, or the unreachable null placeholder for a non-null
@@ -6584,72 +6766,6 @@ fn copy_values(
             }
         }
     }
-    Ok(())
-}
-
-/// Copy `len` bytes between two distinct memories. The buffers cannot alias.
-fn copy_between_memories(
-    dst_memory: &mut [u8],
-    src_memory: &[u8],
-    dest: u64,
-    src: u64,
-    len: u64,
-) -> Result<(), Error> {
-    let dest = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
-    let src = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
-    let len = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
-    copy_from_segment(dst_memory, src_memory, dest, src, len)
-}
-
-/// Copy `len` bytes from `segment` into `memory`. The buffers do not alias.
-fn copy_from_segment(
-    memory: &mut [u8],
-    segment: &[u8],
-    dest: usize,
-    src: usize,
-    len: usize,
-) -> Result<(), Error> {
-    let dest_end = dest.checked_add(len).ok_or(Error::broken("memory"))?;
-    let src_end = src.checked_add(len).ok_or(Error::broken("memory"))?;
-    let from = segment.get(src..src_end).ok_or(Error::broken("memory"))?;
-    let to = memory
-        .get_mut(dest..dest_end)
-        .ok_or(Error::broken("memory"))?;
-    if to.len() != from.len() {
-        return Err(Error::broken("memory"));
-    }
-    to.copy_from_slice(from);
-    Ok(())
-}
-
-/// Move `len` bytes inside one memory, like `memmove`.
-fn copy_within_memory(bytes: &mut [u8], dest: u64, src: u64, len: u64) -> Result<(), Error> {
-    let dest = usize::try_from(dest).map_err(|_| Error::broken("memory"))?;
-    let src = usize::try_from(src).map_err(|_| Error::broken("memory"))?;
-    let len = usize::try_from(len).map_err(|_| Error::broken("memory"))?;
-    if dest <= src {
-        let mut index = 0usize;
-        while index < len {
-            let from = src.checked_add(index).ok_or(Error::broken("memory"))?;
-            let to = dest.checked_add(index).ok_or(Error::broken("memory"))?;
-            move_byte(bytes, to, from)?;
-            index = index.checked_add(1).ok_or(Error::broken("memory"))?;
-        }
-    } else {
-        let mut index = len;
-        while index > 0 {
-            index = index.checked_sub(1).ok_or(Error::broken("memory"))?;
-            let from = src.checked_add(index).ok_or(Error::broken("memory"))?;
-            let to = dest.checked_add(index).ok_or(Error::broken("memory"))?;
-            move_byte(bytes, to, from)?;
-        }
-    }
-    Ok(())
-}
-
-fn move_byte(bytes: &mut [u8], dest: usize, src: usize) -> Result<(), Error> {
-    let byte = *bytes.get(src).ok_or(Error::broken("memory"))?;
-    *bytes.get_mut(dest).ok_or(Error::broken("memory"))? = byte;
     Ok(())
 }
 

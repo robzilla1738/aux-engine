@@ -801,6 +801,13 @@ impl<'gc> Interp<'gc> {
                 self.write_reg(dst, iter)
             }
             Op::IterStep { dst, iter, done_pc } => self.iter_step_op(dst, iter, done_pc),
+            Op::RequireCoercible { src } => {
+                let value = self.read_reg(src)?;
+                if self.is_nullish(value) {
+                    return Err(self.type_error("Cannot destructure null or undefined value"));
+                }
+                Ok(())
+            }
             Op::IterClose { iter } => {
                 let iter = self.read_reg(iter)?;
                 self.iter_close(iter)

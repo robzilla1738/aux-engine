@@ -520,6 +520,13 @@ pub enum Op {
         /// Iterator-record register.
         iter: u32,
     },
+    /// `RequireObjectCoercible` (ECMA-262 §7.2.1): throw a TypeError when the
+    /// register holds `null` or `undefined`; otherwise a no-op. Emitted at the
+    /// head of object binding patterns — even empty ones coerce.
+    RequireCoercible {
+        /// Source register.
+        src: u32,
+    },
     /// `super(...args)` using the argument stack.
     SuperCall {
         /// Destination register (`this` after the call).
@@ -959,6 +966,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::GetIterator { dst, src } => push3(words, 49, dst, src),
         Op::IterStep { dst, iter, done_pc } => words.extend([50, dst, iter, done_pc]),
         Op::IterClose { iter } => push3(words, 51, iter, 0),
+        Op::RequireCoercible { src } => push3(words, 66, src, 0),
         Op::SuperCall { dst } => push3(words, 52, dst, 0),
         Op::GetSuper { dst, key } => push3(words, 53, dst, key),
         Op::SetSuper { key, src } => push3(words, 54, key, src),
@@ -1267,6 +1275,11 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             src: take(words, i)?,
             attrs: take(words, i)?,
         },
+        66 => {
+            let src = take(words, i)?;
+            let _pad = take(words, i)?;
+            Op::RequireCoercible { src }
+        }
         _ => {
             return Err(DecodeError {
                 message: "unknown opcode".to_owned(),

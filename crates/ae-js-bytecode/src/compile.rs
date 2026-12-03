@@ -2683,6 +2683,10 @@ impl Compiler {
                 Ok(())
             }
             Binding::Object { props, rest } => {
+                // Object binding patterns coerce their source before any
+                // property read — including the empty pattern, whose coercion
+                // is its only observable effect (ECMA-262 §14.3.3).
+                self.emit(Op::RequireCoercible { src });
                 let mut excluded = Vec::new();
                 for prop in props {
                     if let Some(name) = key_string(&prop.key) {

@@ -145,8 +145,12 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         index: f64,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: §23.2.4.1 IntegerIndexedElementGet — detached and
+        // out-of-bounds reads produce undefined rather than throwing.
         let view = self.typed_view(cell)?;
-        self.require_attached(view.buffer)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(Val::undef());
+        }
         let exposed = self.exposed_count(&view)?;
         let Some(index) = finite_index(index) else {
             return Ok(Val::undef());
@@ -199,8 +203,12 @@ impl<'gc> Interp<'gc> {
         &mut self,
         cell: Gc<'gc, JsCell>,
     ) -> Result<f64, Fail<'gc>> {
+        // Spec: §23.2.4 TypedArrayLength — out-of-bounds views (including
+        // detached buffers) report length +0 rather than throwing.
         let view = self.typed_view(cell)?;
-        self.require_attached(view.buffer)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(0.0);
+        }
         Ok(self.exposed_count(&view)? as f64)
     }
 
@@ -791,8 +799,11 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ta_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: §23.2.4.2 — detached views are out of bounds and report +0.
         let view = self.typed_receiver(this)?;
-        self.require_attached(view.buffer)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(Val::number(0.0));
+        }
         if self.view_oob(&view)? {
             return Ok(Val::number(0.0));
         }
@@ -802,8 +813,11 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ta_byte_offset(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: §23.2.4.3 — detached views are out of bounds and report +0.
         let view = self.typed_receiver(this)?;
-        self.require_attached(view.buffer)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(Val::number(0.0));
+        }
         if self.view_oob(&view)? {
             return Ok(Val::number(0.0));
         }
@@ -1641,7 +1655,17 @@ impl<'gc> Interp<'gc> {
         })
     }
 
-    fn is_detached(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+    /// True when the cell is a typed array whose backing buffer is detached —
+    /// the per-step iteration validation of CreateTypedArrayIterator.
+    pub(crate) fn typed_backing_detached(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<bool, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        self.is_detached(view.buffer)
+    }
+
+    pub(crate) fn is_detached(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.primitive_id == 0)
     }
 

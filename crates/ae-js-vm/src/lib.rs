@@ -1274,6 +1274,10 @@ mod tests {
             "var indexed = new Uint8Array([1]); indexed[0] === 1 && indexed['-0'] === undefined && indexed.hasOwnProperty('-0') === false && ('1.5' in indexed) === false",
             "indexed['1.5'] = 3; indexed.hasOwnProperty('1.5') === false && indexed[1] === undefined",
             "delete indexed[0] === false && indexed[0] === 1 && delete indexed[3] === true",
+            // Spec: IntegerIndexedElementGet and the byte accessors treat a
+            // detached backing buffer as out-of-bounds — reads are undefined
+            // and lengths are +0, never throws.
+            "var detached = new ArrayBuffer(4); var view = new Uint8Array(detached); detached.transfer(); view[0] === undefined && view.length === 0 && view.byteLength === 0 && view.byteOffset === 0",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }
@@ -1318,8 +1322,6 @@ mod tests {
             "DataView(new ArrayBuffer(8))",
             "new Uint8Array(new BigInt64Array(1))",
             "new BigInt64Array(new Uint8Array(8))",
-            "var detached = new ArrayBuffer(4); var view = new Uint8Array(detached); detached.transfer(); view[0]",
-            "var detached = new ArrayBuffer(4); var view = new Uint8Array(detached); detached.transfer(); view.byteLength",
             "var wide = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 16 }), 0, 8); wide[0] = 1n",
             "'use strict'; delete new Uint8Array([1])[0]",
         ] {

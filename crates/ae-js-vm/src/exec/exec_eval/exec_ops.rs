@@ -3534,6 +3534,11 @@ impl<'gc> Interp<'gc> {
             let value = self.new_string(&text)?;
             return self.iter_result(value, false);
         }
+        if self.kind(target)? == KIND_TYPED_ARRAY {
+            if self.typed_backing_detached(target)? {
+                return Err(self.type_error("TypedArray iterator backing buffer is detached"));
+            }
+        }
         let len = value::to_uint32(self.length_of(target_val)?);
         if index >= len {
             self.finish_iter(cell)?;
@@ -3578,6 +3583,11 @@ impl<'gc> Interp<'gc> {
             return self.iter_result(Val::undef(), true);
         }
         let target_val = Val::from_cell(target);
+        // Spec: CreateTypedArrayIterator steps validate attachment on every
+        // next — detaching the backing buffer mid-iteration is a TypeError.
+        if self.typed_backing_detached(target)? {
+            return Err(self.type_error("TypedArray iterator backing buffer is detached"));
+        }
         let len = value::to_uint32(self.length_of(target_val)?);
         if index >= len {
             self.finish_iter(iter)?;

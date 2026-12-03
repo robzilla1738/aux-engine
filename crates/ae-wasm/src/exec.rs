@@ -804,6 +804,7 @@ enum Flow {
         args: Vec<Value>,
         handler_start: u32,
         handler_len: u32,
+        resolved: bool,
     },
     /// `suspend`: unwind to the nearest resume boundary handling this tag.
     Suspend {
@@ -2212,10 +2213,17 @@ impl StoreInner {
                 }
             };
             let tail = matches!(flow, Flow::ReturnCall(_, _));
-            let throw_payload = if let Flow::ResumeThrow { tag, args, .. } = &flow {
-                Some((*tag, args.clone()))
-            } else {
-                None
+            // For `resume_throw` the tag is module-local and resolves against
+            // the resumer instance; for `resume_throw_ref` it is already a
+            // store-level identity carried by the exception object.
+            let (throw_payload, throw_resolved) = match &flow {
+                Flow::ResumeThrow {
+                    tag,
+                    args,
+                    resolved,
+                    ..
+                } => (Some((*tag, args.clone())), *resolved),
+                _ => (None, false),
             };
             match flow {
                 Flow::Next => {}
@@ -2324,7 +2332,11 @@ impl StoreInner {
                         // Inject the exception as though the continuation's
                         // innermost frame threw it, then unwind across frames
                         // and resume boundaries exactly like a natural throw.
-                        let tag = self.tag_identity(frame_env.0, tag)?;
+                        let tag = if throw_resolved {
+                            tag
+                        } else {
+                            self.tag_identity(frame_env.0, tag)?
+                        };
                         let mut caught = false;
                         let innermost = activations
                             .last_mut()
@@ -3014,6 +3026,7 @@ impl StoreInner {
                     args,
                     handler_start,
                     handler_len,
+                    resolved: false,
                 });
             }
             Op::ResumeThrowRef {
@@ -3037,6 +3050,7 @@ impl StoreInner {
                     args,
                     handler_start,
                     handler_len,
+                    resolved: true,
                 });
             }
             Op::Switch(cont, _tag) => {

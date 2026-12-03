@@ -396,6 +396,9 @@ pub(crate) const N_MATH_TANH: u32 = 430;
 pub(crate) const N_MATH_ASINH: u32 = 431;
 pub(crate) const N_MATH_ACOSH: u32 = 432;
 pub(crate) const N_MATH_ATANH: u32 = 433;
+pub(crate) const N_OBJ_GROUP_BY: u32 = 434;
+pub(crate) const N_MAP_GROUP_BY: u32 = 435;
+pub(crate) const N_REGEXP_ESCAPE: u32 = 436;
 pub(crate) const N_JSON_PARSE: u32 = 92;
 pub(crate) const N_ITERATOR_CONCAT: u32 = 403;
 pub(crate) const N_ITERATOR_ZIP: u32 = 404;
@@ -793,6 +796,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         aggregate_error_proto,
     )?;
     let regexp_ctor = ctor(scope, "RegExp", 2, N_REGEXP, function_proto, regexp_proto)?;
+    let regexp_escape = make_fn(scope, "escape", 1, N_REGEXP_ESCAPE, function_proto, false)?;
+    def_gc(
+        scope,
+        regexp_ctor,
+        "escape",
+        regexp_escape,
+        true,
+        false,
+        true,
+    )?;
     let symbol_ctor = make_fn(scope, "Symbol", 0, N_SYMBOL, function_proto, false)?;
     let bigint_ctor = make_bigint_ctor(scope, function_proto)?;
     let bigint_proto = install_bigint_prototype(
@@ -1502,6 +1515,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 1,
             },
             Method {
+                name: "groupBy",
+                id: N_OBJ_GROUP_BY,
+                length: 2,
+            },
+            Method {
                 name: "assign",
                 id: N_OBJ_ASSIGN,
                 length: 2,
@@ -2051,6 +2069,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let map_proto = ordinary(scope)?;
     set_proto(scope, map_proto, object_proto)?;
     let map_ctor = install_map(scope, map_proto, string_proto, function_proto)?;
+    let map_group_by = make_fn(scope, "groupBy", 2, N_MAP_GROUP_BY, function_proto, false)?;
+    def_gc(scope, map_ctor, "groupBy", map_group_by, true, false, true)?;
     let set_prototype = ordinary(scope)?;
     set_proto(scope, set_prototype, object_proto)?;
     let set_ctor = install_set(scope, set_prototype, string_proto, function_proto)?;
@@ -2412,6 +2432,9 @@ pub(crate) fn call<'gc>(
         N_REFLECT_SET => reflect_set(vm, arg(0), arg(1), arg(2), arg(3), args.len() >= 4),
         N_REFLECT_SET_PROTO => reflect_set_prototype(vm, arg(0), arg(1)),
         N_OBJ_KEYS => object_keys(vm, arg(0)),
+        N_OBJ_GROUP_BY => vm.group_by(arg(0), arg(1), false),
+        N_MAP_GROUP_BY => vm.group_by(arg(0), arg(1), true),
+        N_REGEXP_ESCAPE => vm.regexp_escape(arg(0)),
         N_OBJ_ASSIGN => object_assign(vm, arg(0), &args[1.min(args.len())..]),
         N_OBJ_GET_PROTO => get_proto_builtin(vm, arg(0)),
         N_OBJ_SET_PROTO => set_proto_builtin(vm, arg(0), arg(1)),

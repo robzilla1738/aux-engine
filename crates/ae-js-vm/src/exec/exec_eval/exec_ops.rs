@@ -3101,6 +3101,123 @@ impl<'gc> Interp<'gc> {
         Ok(helper)
     }
 
+    /// `Object.groupBy` / `Map.groupBy` (array-grouping proposal,
+    /// ECMA-262 §20.1.2.10/§24.1.2.2): iterate the items, key each element
+    /// through the callback, and collect same-key elements into arrays.
+    /// The Object variant coerces keys with ToPropertyKey semantics and
+    /// builds a null-prototype object; the Map variant keeps keys exact.
+    pub(crate) fn group_by(
+        &mut self,
+        items: Val<'gc>,
+        callback: Val<'gc>,
+        use_map: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(items) {
+            return Err(self.type_error("groupBy items must not be nullish"));
+        }
+        if !self.is_callable(callback)? {
+            return Err(self.type_error("groupBy callback is not a function"));
+        }
+        let result = if use_map {
+            self.new_map()?
+        } else {
+            let obj = self.new_object()?;
+            self.set_prototype(obj, Val::null(), true)?;
+            obj
+        };
+        let iter = self.get_iterator(items)?;
+        let next = self.get_str(iter, "next")?;
+        let mut index = 0u32;
+        loop {
+            let iteration = self.call_value(next, iter, &[], CallMode::Call)?;
+            let (done, element) = self.iterator_result_pair(iteration)?;
+            if done {
+                break;
+            }
+            let index_val = self.num_val(f64::from(index));
+            let key = self.call_value(
+                callback,
+                Val::undef(),
+                &[element, index_val],
+                CallMode::Call,
+            )?;
+            if use_map {
+                let group = self.map_get(result, key)?;
+                if self.is_undefined(group) {
+                    let arr = self.new_array()?;
+                    self.array_push_val(arr, element)?;
+                    self.map_set(result, key, arr)?;
+                } else {
+                    self.array_push_val(group, element)?;
+                }
+            } else {
+                let key_text = self.to_string(key)?;
+                let group_key = parse_key(&key_text);
+                let existing = self.get(result, group_key.clone(), result)?;
+                if self.is_undefined(existing) {
+                    let arr = self.new_array()?;
+                    self.array_push_val(arr, element)?;
+                    self.create_data_property_or_throw(result, &group_key, arr)?;
+                } else {
+                    self.array_push_val(existing, element)?;
+                }
+            }
+            index = index.wrapping_add(1);
+        }
+        Ok(result)
+    }
+
+    /// `RegExp.escape` (proposal-regexp-escaping): the input must be a string
+    /// primitive — no coercion. Syntax characters and the solidus take a
+    /// simple backslash; control characters use their shorthands; other
+    /// non-alphanumeric ASCII code units hex-escape, and a leading ASCII
+    /// digit or letter hex-escapes so the result can never reparse as a
+    /// different token.
+    pub(crate) fn regexp_escape(&mut self, input: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(text) = self.primitive_string(input)? else {
+            return Err(self.type_error("RegExp.escape requires a string"));
+        };
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for (position, ch) in text.chars().enumerate() {
+            let code = ch as u32;
+            if "^$.*+?()[]{}|/\\".contains(ch) {
+                out.push('\\');
+                out.push(ch);
+                continue;
+            }
+            let shorthand = match ch {
+                '\u{9}' => Some("\\t"),
+                '\u{a}' => Some("\\n"),
+                '\u{b}' => Some("\\v"),
+                '\u{c}' => Some("\\f"),
+                '\u{d}' => Some("\\r"),
+                _ => None,
+            };
+            if let Some(short) = shorthand {
+                out.push_str(short);
+                continue;
+            }
+            let ascii_alnum = ch.is_ascii_alphanumeric() || ch == '_';
+            let leading = position == 0 && (ch.is_ascii_digit() || ch.is_ascii_alphabetic());
+            if code < 0x80 && (!ascii_alnum || leading) {
+                let _ = write!(out, "\\x{code:02x}");
+                continue;
+            }
+            if code == 0x2028 || code == 0x2029 {
+                let _ = write!(out, "\\u{code:04x}");
+                continue;
+            }
+            if position == 0 && ch.is_ascii_digit() {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\x{code:02x}");
+                continue;
+            }
+            out.push(ch);
+        }
+        self.new_string(&out)
+    }
+
     pub(crate) fn iter_mapper_entry(
         &mut self,
         this: Val<'gc>,

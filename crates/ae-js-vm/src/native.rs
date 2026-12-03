@@ -7028,8 +7028,6 @@ fn install_date<'gc>(
         ("toDateString", N_DATE_TO_DATE_STRING, 0),
         ("toTimeString", N_DATE_TO_TIME_STRING, 0),
         ("toISOString", N_DATE_TO_ISO, 0),
-        ("toUTCString", N_DATE_TO_UTC_STRING, 0),
-        ("toGMTString", N_DATE_TO_UTC_STRING, 0),
         ("toJSON", N_DATE_TO_JSON, 1),
         ("toLocaleString", N_DATE_TO_LOCALE_STRING, 0),
         ("toLocaleDateString", N_DATE_TO_LOCALE_DATE, 0),
@@ -7050,6 +7048,34 @@ fn install_date<'gc>(
         string_proto,
         function_proto,
         &entries,
+    )?;
+    // Annex B: `toGMTString` is the *same function object* as `toUTCString`,
+    // not merely the same behavior (ECMA-262 §B.2.4.3).
+    let utc_string_fn = make_fn(
+        scope,
+        "toUTCString",
+        0,
+        N_DATE_TO_UTC_STRING,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        proto,
+        "toUTCString",
+        utc_string_fn,
+        true,
+        false,
+        true,
+    )?;
+    def_gc(
+        scope,
+        proto,
+        "toGMTString",
+        utc_string_fn,
+        true,
+        false,
+        true,
     )?;
     // Static methods.
     let now_fn = make_fn(scope, "now", 0, N_DATE_NOW, function_proto, false)?;

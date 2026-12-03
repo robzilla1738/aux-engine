@@ -6566,6 +6566,7 @@ fn ast_new_target_class(class: &ae_js_syntax::Class) -> bool {
                 matches!(key, ae_js_syntax::PropKey::Computed(expr) if ast_new_target_expr(expr))
                     || init.as_ref().is_some_and(|expr| ast_new_target_expr(expr))
             }
+            ae_js_syntax::ClassElement::StaticBlock { .. } => false,
         })
 }
 

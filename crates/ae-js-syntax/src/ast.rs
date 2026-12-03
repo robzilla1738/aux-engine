@@ -146,6 +146,11 @@ pub enum ClassElement {
         /// `static` field.
         is_static: bool,
     },
+    /// Class static initialization block (ECMA-262 §15.7.14).
+    StaticBlock {
+        /// Block body.
+        body: Vec<Stmt>,
+    },
 }
 
 /// Variable declarator.

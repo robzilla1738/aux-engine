@@ -1437,6 +1437,27 @@ impl Compiler {
                         );
                     }
                 }
+                ClassElement::StaticBlock { body } => {
+                    // Static fields and blocks share one evaluation order —
+                    // textual — because both compile to immediate constructor-
+                    // receiver calls in element order (ECMA-262 §15.7.14).
+                    let block_idx = self.compile_static_block_fn(body)?;
+                    self.emit(Op::ArgMark);
+                    let call = self.reg()?;
+                    let func = self.reg()?;
+                    let id =
+                        u32::try_from(block_idx).map_err(|_| err("function index overflow"))?;
+                    self.emit(Op::Closure {
+                        dst: func,
+                        func: id,
+                    });
+                    self.emit(Op::Call {
+                        dst: call,
+                        callee: func,
+                        this_reg: ctor,
+                        mode: CALL_METHOD,
+                    });
+                }
             }
         }
         self.functions[ctor_idx].field_inits = field_inits;
@@ -1490,6 +1511,38 @@ impl Compiler {
         let ret = self.reg()?;
         self.emit(Op::LoadUndef { dst: ret });
         self.emit(Op::Return { src: ret });
+        self.restore(saved);
+        Ok(idx)
+    }
+
+    /// Compiles a class static block body as a synthetic zero-argument
+    /// function. The block runs once at class definition time with `this`
+    /// bound to the constructor (ECMA-262 §15.7.14); its completion value is
+    /// discarded.
+    fn compile_static_block_fn(&mut self, body: &[Stmt]) -> Result<usize, CompileError> {
+        let idx = self.push_func(FuncMeta {
+            name: None,
+            length: 0,
+            strict: true,
+            arrow: false,
+            is_async: false,
+            is_generator: false,
+            derived: false,
+            construct: false,
+            script: false,
+        });
+        let saved = self.snapshot();
+        self.current = idx;
+        self.env_depth = 0;
+        self.loops.clear();
+        self.completing = false;
+        self.allows_super = true;
+        self.enter();
+        self.compile_scope(body, ScopeKind::Block)?;
+        let ret = self.reg()?;
+        self.emit(Op::LoadUndef { dst: ret });
+        self.emit(Op::Return { src: ret });
+        self.leave();
         self.restore(saved);
         Ok(idx)
     }

@@ -537,7 +537,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         | "nonextensible-applies-to-private" => {
             Some("private class elements are not implemented by ae-js-syntax")
         }
-        "class-static-block" => Some("class static blocks are not implemented by ae-js-syntax"),
         "caller" => Some("legacy Function caller/arguments properties are absent from ae-js-vm"),
         "cross-realm" | "ShadowRealm" => {
             Some("the Test262 createRealm host capability and ShadowRealm are unavailable")
@@ -793,6 +792,7 @@ fn unsupported_in_class(class: &Class) -> Option<&'static str> {
                 unsupported_in_prop_key(key),
                 unsupported_in_optional_expr(init.as_ref()),
             ]),
+            ClassElement::StaticBlock { body } => body.iter().find_map(unsupported_in_stmt),
         }),
     ])
 }

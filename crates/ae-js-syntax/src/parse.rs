@@ -2043,7 +2043,14 @@ impl<'a> Parser<'a> {
                     self.rewind(mark);
                     false
                 } else if self.cur.kind == Tok::LBrace {
-                    return Err(self.err("static blocks are not implemented"));
+                    // Class static initialization block (ECMA-262 §15.7.14):
+                    // a statement list evaluated once at class definition
+                    // time with `this` bound to the constructor.
+                    self.advance()?;
+                    let body = self.parse_stmt_list(depth + 1, false)?;
+                    self.expect(Tok::RBrace, "'}'")?;
+                    elements.push(ClassElement::StaticBlock { body });
+                    continue;
                 } else {
                     true
                 }
@@ -2538,6 +2545,7 @@ fn propagate_strict_class(class: &mut Class) {
                     propagate_strict_expr(init);
                 }
             }
+            ClassElement::StaticBlock { body } => propagate_strict(body),
         }
     }
 }
@@ -2950,6 +2958,11 @@ fn enforce_class(class: &Class) -> Result<(), SyntaxError> {
             ClassElement::Field { init, .. } => {
                 if let Some(init) = init {
                     enforce_strict_expr(init)?;
+                }
+            }
+            ClassElement::StaticBlock { body } => {
+                for stmt in body {
+                    enforce_strict_stmt(stmt)?;
                 }
             }
         }

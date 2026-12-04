@@ -1914,6 +1914,21 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     }
 
     let math = ordinary(scope)?;
+    let math_tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        "Math".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        math,
+        Key::Sym(SYM_TO_STRING_TAG),
+        math_tag,
+        false,
+        false,
+        true,
+    )?;
     set_proto(scope, math, object_proto)?;
     install(
         scope,
@@ -2230,6 +2245,21 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
 
     let json = ordinary(scope)?;
     set_proto(scope, json, object_proto)?;
+    let json_tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        "JSON".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        json,
+        Key::Sym(SYM_TO_STRING_TAG),
+        json_tag,
+        false,
+        false,
+        true,
+    )?;
     install(
         scope,
         json,

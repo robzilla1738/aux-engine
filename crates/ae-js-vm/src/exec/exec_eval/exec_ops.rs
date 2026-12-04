@@ -3117,9 +3117,12 @@ impl<'gc> Interp<'gc> {
         let global = self.global;
         let key = PKey::Str(name.to_owned());
         if self.prop_at(global, &key)?.is_none() {
-            // CreateGlobalVarBinding uses a non-configurable property for declared
-            // globals; sloppy undelcared assignments remain configurable through Set.
-            self.def_val(global, &key, Val::undef(), true, true, false)?;
+            // CreateGlobalVarBinding is non-configurable for script-level
+            // declarations, but eval-instantiated globals are configurable
+            // (ECMA-262 §19.2.1.3 step 13.b.ii.4 — the attribute depends on
+            // the instantiation, not the name).
+            let in_eval = self.frames.last().is_some_and(|frame| frame.eval_frame);
+            self.def_val(global, &key, Val::undef(), true, true, in_eval)?;
         }
         Ok(())
     }

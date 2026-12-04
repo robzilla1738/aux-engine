@@ -9826,7 +9826,7 @@ fn install_iterator_intrinsics<'gc>(
         ("take", N_ITER_TAKE, 1),
         ("drop", N_ITER_DROP, 1),
         ("flatMap", N_ITER_FLATMAP, 1),
-        ("includes", N_ITER_INCLUDES, 2),
+        ("includes", N_ITER_INCLUDES, 1),
         ("join", N_ITER_JOIN, 1),
         ("chunks", N_ITER_CHUNKS, 1),
         ("windows", N_ITER_WINDOWS, 1),

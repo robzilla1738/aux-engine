@@ -4237,12 +4237,13 @@ impl<'gc> Interp<'gc> {
         if this.cell.is_none() {
             return Err(self.type_error("Iterator helper method on incompatible receiver"));
         }
+        if !self.is_callable(callback)? {
+            let _ = self.iter_close(this);
+            return Err(self.type_error("Iterator helper callback is not a function"));
+        }
         let next = self.get_str(this, "next")?;
         if !self.is_callable(next)? {
             return Err(self.type_error("Iterator next is not a function"));
-        }
-        if !self.is_callable(callback)? {
-            return Err(self.type_error("Iterator helper callback is not a function"));
         }
         self.make_iter_helper(kind, this, next, callback, 0.0)
     }
@@ -4258,23 +4259,29 @@ impl<'gc> Interp<'gc> {
         if this.cell.is_none() {
             return Err(self.type_error("Iterator helper method on incompatible receiver"));
         }
-        let next = self.get_str(this, "next")?;
-        if !self.is_callable(next)? {
-            return Err(self.type_error("Iterator next is not a function"));
-        }
-        let n = self.to_number(limit)?;
-        // Spec: §27.1.4.4/5 — the limit truncates toward zero BEFORE the
-        // range check, so -0.5 becomes -0 and passes while -1 rejects. NaN
-        // is a RangeError, and finite results beyond 2^53-1 reject while
-        // infinity remains a valid unbounded limit.
+        // Spec: §27.1.4.4/5 — the limit coerces and validates BEFORE the
+        // iterator's `next` is read; validation failure closes the iterator
+        // via its `return` method without ever touching `next`.
+        let n = match self.to_number(limit) {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = self.iter_close(this);
+                return Err(err);
+            }
+        };
         let truncated = n.trunc();
         if n.is_nan()
             || truncated < 0.0
             || (truncated.is_finite() && truncated > 9007199254740991.0)
         {
+            let _ = self.iter_close(this);
             return Err(self.range_error("Iterator helper limit must be a non-negative integer"));
         }
         let n = truncated;
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
         self.make_iter_helper(kind, this, next, Val::undef(), n)
     }
 
@@ -5000,12 +5007,9 @@ impl<'gc> Interp<'gc> {
         if this.cell.is_none() {
             return Err(self.type_error("Iterator helper method on incompatible receiver"));
         }
-        let next = self.get_str(this, "next")?;
-        if !self.is_callable(next)? {
-            return Err(self.type_error("Iterator next is not a function"));
-        }
         // The chunking proposal validates the size as a number primitive
         // with no coercion — objects throw TypeError without valueOf running.
+        // Validation precedes reading the iterator's `next` (effect order).
         let Some(n) = self.as_number(size) else {
             let _ = self.iter_close(this);
             return Err(self.type_error("chunk size must be a number"));
@@ -5030,6 +5034,10 @@ impl<'gc> Interp<'gc> {
                 let _ = self.iter_close(this);
                 return Err(self.range_error("undersized must be 'only-full' or 'allow-partial'"));
             }
+            let next = self.get_str(this, "next")?;
+            if !self.is_callable(next)? {
+                return Err(self.type_error("Iterator next is not a function"));
+            }
             let helper = self.make_iter_helper(kind, this, next, Val::undef(), n)?;
             // State slots: 3 = buffer array, 4 = partial-mode flag.
             let Some(cell) = helper.cell else {
@@ -5042,6 +5050,10 @@ impl<'gc> Interp<'gc> {
                 self.write_index(state, 4, Val::bool(true))?;
             }
             return Ok(helper);
+        }
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
         }
         self.make_iter_helper(kind, this, next, Val::undef(), n)
     }

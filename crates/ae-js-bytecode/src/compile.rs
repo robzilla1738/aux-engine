@@ -690,31 +690,49 @@ impl Compiler {
         body: &Stmt,
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
-        let mut carried = Vec::new();
+        // Per-iteration copy semantics (ECMA-262 §14.7.4.3): the initializer
+        // destructures exactly once; every later iteration creates fresh
+        // bindings initialized by copying the previous iteration's values by
+        // NAME — never by re-destructuring the original source. The carried
+        // slots therefore hold one register per bound name rather than the
+        // destructuring source.
+        type Carried = (Vec<String>, Vec<(String, u32)>);
+        let mut carried: Vec<Carried> = Vec::new();
+        self.enter();
         for decl in decls {
             let mut names = Vec::new();
             bound_names(&decl.binding, &mut names);
-            let mut slots = Vec::new();
-            if let Some(init) = &decl.init {
-                let value = self.compile_expr(init)?;
-                if names.len() == 1 {
-                    slots.push(value);
-                } else {
-                    // One source value destructured later; carry it in a single register.
-                    slots.push(value);
-                }
-            } else {
+            let Some(init) = &decl.init else {
                 return Err(err("missing initializer in for-loop lexical declaration"));
+            };
+            let value = self.compile_expr(init)?;
+            self.declare_binding(&decl.binding, kind)?;
+            self.bind(&decl.binding, value, dest_kind(kind))?;
+            let mut slots = Vec::new();
+            for name in &names {
+                let dst = self.reg()?;
+                let name_id = self.name_id(name)?;
+                self.emit(Op::GetName { dst, name: name_id });
+                slots.push((name.clone(), dst));
             }
-            carried.push((decl.binding.clone(), slots));
+            carried.push((names, slots));
         }
+        self.leave();
         let loop_pc = self.here()?;
         let body_depth = self.env_depth + 1;
         self.enter();
-        for (binding, slots) in &carried {
-            let src = *slots.first().ok_or_else(|| err("missing for-loop value"))?;
-            self.declare_binding(binding, kind)?;
-            self.bind(binding, src, dest_kind(kind))?;
+        for (names, slots) in &carried {
+            for (name, slot) in names.iter().zip(slots.iter()) {
+                self.declare(
+                    name,
+                    if matches!(kind, VarKind::Const) {
+                        DECL_CONST
+                    } else {
+                        DECL_LET
+                    },
+                )?;
+                self.init_name(name, slot.1)?;
+            }
         }
         let end_jump = if let Some(test) = test {
             let value = self.compile_expr(test)?;
@@ -723,8 +741,8 @@ impl Compiler {
             None
         };
         let mut loop_names = Vec::new();
-        for (binding, _) in &carried {
-            bound_names(binding, &mut loop_names);
+        for (names, _) in &carried {
+            loop_names.extend(names.iter().cloned());
         }
         let mut body_vars = Vec::new();
         let strict = self.functions[self.current].strict;
@@ -739,59 +757,53 @@ impl Compiler {
         self.push_loop(labels, self.env_depth - 1, body_depth, true, None);
         self.compile_stmt(body)?;
         let continue_pc = self.here()?;
+        // Copy every bound name forward: read the values out of the closing
+        // iteration environment, open the next one, and initialize the fresh
+        // bindings there before the update expression runs (ECMA-262
+        // §14.7.4.4 — the update evaluates in the new iteration's scope).
         let mut temps = Vec::new();
-        for (binding, _) in &carried {
-            let mut names = Vec::new();
-            bound_names(binding, &mut names);
+        for (names, _) in &carried {
             let mut regs = Vec::new();
             for name in names {
                 let dst = self.reg()?;
-                let name_id = self.name_id(&name)?;
+                let name_id = self.name_id(name)?;
                 self.emit(Op::GetName { dst, name: name_id });
-                regs.push((name, dst));
+                regs.push((name.clone(), dst));
             }
             temps.push(regs);
         }
         self.leave();
         self.enter();
-        for (index, (binding, _)) in carried.iter().enumerate() {
-            self.declare_binding(binding, kind)?;
-            let Some(regs) = temps.get(index) else {
-                return Err(err("missing carried for-loop binding"));
-            };
+        for regs in &temps {
             for (name, reg) in regs {
+                self.declare(
+                    name,
+                    if matches!(kind, VarKind::Const) {
+                        DECL_CONST
+                    } else {
+                        DECL_LET
+                    },
+                )?;
                 self.init_name(name, *reg)?;
             }
         }
         if let Some(update) = update {
             let _ = self.compile_expr(update)?;
         }
-        let mut next = Vec::new();
-        for (binding, _) in &carried {
-            let mut names = Vec::new();
-            bound_names(binding, &mut names);
-            if names.len() == 1 {
-                let dst = self.reg()?;
-                let name = self.name_id(&names[0])?;
-                self.emit(Op::GetName { dst, name });
-                next.push(dst);
-            } else {
-                return Err(err(
-                    "destructuring for-loop update is not supported in this form",
-                ));
+        // After the update, capture the values back into the carried slots so
+        // the next loop-top copy observes them.
+        for (index, (names, _)) in carried.iter().enumerate() {
+            for (name, slot) in names.iter().zip(carried[index].1.iter()) {
+                let src = self.reg()?;
+                let name_id = self.name_id(name)?;
+                self.emit(Op::GetName {
+                    dst: src,
+                    name: name_id,
+                });
+                self.emit(Op::Move { dst: slot.1, src });
             }
         }
         self.leave();
-        // The next iteration reads `carried` registers. Reload them by writing back
-        // into the original registers via Move before looping.
-        for (index, (_, slots)) in carried.iter().enumerate() {
-            if let (Some(dst), Some(src)) = (slots.first(), next.get(index)) {
-                self.emit(Op::Move {
-                    dst: *dst,
-                    src: *src,
-                });
-            }
-        }
         let _ = self.jump(loop_pc);
         if let Some(index) = end_jump {
             // The test-false path is still inside the body environment. The compiler

@@ -1649,6 +1649,7 @@ impl Compiler {
                                 obj: home,
                                 key,
                                 src: method,
+                                enumerable: 0,
                             });
                         }
                         MethodKind::Setter => {
@@ -1656,6 +1657,7 @@ impl Compiler {
                                 obj: home,
                                 key,
                                 src: method,
+                                enumerable: 0,
                             });
                         }
                         MethodKind::Method => {
@@ -2653,6 +2655,7 @@ impl Compiler {
                                 obj: dst,
                                 key,
                                 src: method,
+                                enumerable: 1,
                             });
                         }
                         MethodKind::Setter => {
@@ -2660,6 +2663,7 @@ impl Compiler {
                                 obj: dst,
                                 key,
                                 src: method,
+                                enumerable: 1,
                             });
                         }
                         MethodKind::Method => {

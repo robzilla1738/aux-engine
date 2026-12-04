@@ -818,19 +818,29 @@ impl<'gc> Interp<'gc> {
                 let home = self.read_reg(home)?;
                 self.set_home(func, home)
             }
-            Op::DefGetter { obj, key, src } => {
+            Op::DefGetter {
+                obj,
+                key,
+                src,
+                enumerable,
+            } => {
                 let obj = self.read_reg(obj)?;
                 let key = self.val_key(self.read_reg(key)?)?;
                 let src = self.read_reg(src)?;
                 self.set_function_name_runtime(src, &key, "get ")?;
-                self.def_accessor(obj, &key, Some(src), None, true)
+                self.def_accessor(obj, &key, Some(src), None, enumerable != 0)
             }
-            Op::DefSetter { obj, key, src } => {
+            Op::DefSetter {
+                obj,
+                key,
+                src,
+                enumerable,
+            } => {
                 let obj = self.read_reg(obj)?;
                 let key = self.val_key(self.read_reg(key)?)?;
                 let src = self.read_reg(src)?;
                 self.set_function_name_runtime(src, &key, "set ")?;
-                self.def_accessor(obj, &key, None, Some(src), true)
+                self.def_accessor(obj, &key, None, Some(src), enumerable != 0)
             }
             Op::Try {
                 catch_pc,

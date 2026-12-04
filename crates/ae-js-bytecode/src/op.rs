@@ -468,6 +468,8 @@ pub enum Op {
         key: u32,
         /// Function register.
         src: u32,
+        /// Enumerable flag — object literals are enumerable, class accessors are not.
+        enumerable: u32,
     },
     /// Define a setter.
     DefSetter {
@@ -477,6 +479,8 @@ pub enum Op {
         key: u32,
         /// Function register.
         src: u32,
+        /// Enumerable flag — object literals are enumerable, class accessors are not.
+        enumerable: u32,
     },
     /// Enter a `try`. Zero means "absent" for `catch_pc` / `finally_pc` (pc 0 is the
     /// prologue, never a real handler target; the compiler uses `u32::MAX` for absent).
@@ -971,8 +975,18 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::Throw { src } => push3(words, 39, src, 0),
         Op::Closure { dst, func } => push3(words, 40, dst, func),
         Op::SetHome { func, home } => push3(words, 41, func, home),
-        Op::DefGetter { obj, key, src } => words.extend([42, obj, key, src]),
-        Op::DefSetter { obj, key, src } => words.extend([43, obj, key, src]),
+        Op::DefGetter {
+            obj,
+            key,
+            src,
+            enumerable,
+        } => words.extend([42, obj, key, src, enumerable]),
+        Op::DefSetter {
+            obj,
+            key,
+            src,
+            enumerable,
+        } => words.extend([43, obj, key, src, enumerable]),
         Op::Try {
             catch_pc,
             finally_pc,
@@ -1215,11 +1229,13 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             obj: take(words, i)?,
             key: take(words, i)?,
             src: take(words, i)?,
+            enumerable: take(words, i)?,
         },
         43 => Op::DefSetter {
             obj: take(words, i)?,
             key: take(words, i)?,
             src: take(words, i)?,
+            enumerable: take(words, i)?,
         },
         44 => Op::Try {
             catch_pc: take(words, i)?,

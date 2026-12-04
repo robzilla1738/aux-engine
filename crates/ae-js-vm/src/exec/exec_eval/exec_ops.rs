@@ -2691,9 +2691,6 @@ impl<'gc> Interp<'gc> {
         let mut keys = Vec::new();
         for index in 0..len {
             let element = self.get_str(result, &index.to_string())?;
-            if self.is_undefined(element) {
-                continue;
-            }
             // `CreateListFromArrayLike` with a string/symbol element type
             // (ECMA-262 §10.5.11 step 8): only genuine strings and symbols are
             // legal keys — numbers, objects, and everything else throw rather
@@ -8321,23 +8318,50 @@ impl<'gc> Interp<'gc> {
         let mut keys = Vec::new();
         let mut seen = Vec::new();
         let start = if self.is_object(obj)? {
-            obj.cell
+            obj
         } else {
-            self.to_object(obj)?.cell
+            self.to_object(obj)?
         };
-        let mut current = start;
-        while let Some(cell) = current {
+        let mut current = Some(start);
+        while let Some(cursor) = current {
+            let Some(cell) = cursor.cell else {
+                break;
+            };
             let raw = cell.compressed().raw();
             if seen.contains(&raw) {
                 break;
             }
             seen.push(raw);
-            for key in self.string_keys(cell, true)? {
-                if !keys.iter().any(|found| found == &key) {
-                    keys.push(key);
+            // EnumerateObjectProperties (ECMA-262 §14.7.5.11) reads each
+            // chain object's full `[[OwnPropertyKeys]]` and tests enumerability
+            // through `[[GetOwnProperty]]` — both of which fire traps for
+            // proxies — rather than walking raw cell fields.
+            for key in self.own_property_keys(cursor)? {
+                // Symbols never enumerate in for-in; canonical numeric index
+                // keys enumerate under their string spellings (ECMA-262
+                // §7.1.17 canonical numeric strings).
+                let text = match &key {
+                    PKey::Str(text) => text.clone(),
+                    PKey::Index(index) => index.to_string(),
+                    PKey::Sym(_) => continue,
+                };
+                if keys.iter().any(|found| found == &text) {
+                    continue;
+                }
+                let enumerable = match self.own_property(cursor, &key)? {
+                    Some(own) => own.enumerable,
+                    None => false,
+                };
+                if enumerable {
+                    keys.push(text);
                 }
             }
-            current = self.proto_of(cell)?;
+            let parent = self.get_prototype(cursor)?;
+            current = if parent.cell.is_some() {
+                Some(parent)
+            } else {
+                None
+            };
         }
         Ok(keys)
     }

@@ -703,10 +703,24 @@ impl Compiler {
         for decl in decls {
             let mut names = Vec::new();
             bound_names(&decl.binding, &mut names);
-            let Some(init) = &decl.init else {
-                return Err(err("missing initializer in for-loop lexical declaration"));
+            // A classic for-loop `let` may omit the initializer; the binding
+            // starts undefined exactly as a no-initializer lexical declaration
+            // does, and the per-iteration copies proceed by name either way
+            // (ECMA-262 §14.7.4.3 step 2, §14.3.1.2). `const` without an
+            // initializer is a parse error before compilation.
+            let value = if let Some(init) = &decl.init {
+                self.compile_expr(init)?
+            } else {
+                if matches!(kind, VarKind::Const) {
+                    // `for (const x; ...)` omits the required initializer —
+                    // the per-iteration form only forgives `let`
+                    // (ECMA-262 §14.7.4.1 early error, §14.3.1).
+                    return Err(err("missing initializer in for-loop lexical declaration"));
+                }
+                let dst = self.reg()?;
+                self.emit(Op::LoadUndef { dst });
+                dst
             };
-            let value = self.compile_expr(init)?;
             self.declare_binding(&decl.binding, kind)?;
             self.bind(&decl.binding, value, dest_kind(kind))?;
             let mut slots = Vec::new();

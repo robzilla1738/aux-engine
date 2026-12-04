@@ -1416,6 +1416,14 @@ impl Compiler {
             src: ctor,
             attrs: 0b101,
         });
+        // ECMA-262 §15.7.10: the constructor is a method definition whose
+        // [[HomeObject]] is the class prototype, so `super` property
+        // references inside the constructor body resolve against the
+        // superclass prototype.
+        self.emit(Op::SetHome {
+            func: ctor,
+            home: proto,
+        });
         let mut field_inits = Vec::new();
         for element in elements {
             match element {
@@ -1470,6 +1478,10 @@ impl Compiler {
                             dst: func,
                             func: id,
                         });
+                        // Static field initializers home-bind to the class
+                        // constructor itself so `super` resolves against the
+                        // superclass static surface (ECMA-262 §15.7.14).
+                        self.emit(Op::SetHome { func, home: ctor });
                         self.emit(Op::Call {
                             dst: call,
                             callee: func,
@@ -2099,12 +2111,16 @@ impl Compiler {
     }
 
     fn compile_super(&mut self, links: &[Link<'_>]) -> Result<u32, CompileError> {
+        // A super call is any chain whose first link is a non-optional call —
+        // `super()["x"]` is still a super call whose result is then accessed,
+        // so the derived-constructor requirement applies to the whole chain
+        // (ECMA-262 §12.3.5.1).
         let super_call = matches!(
-            links,
-            [Link::Call {
+            links.first(),
+            Some(Link::Call {
                 optional: false,
                 ..
-            },]
+            })
         );
         if (super_call && !self.allows_super_call) || (!super_call && !self.allows_super) {
             return Err(err(if super_call {
@@ -2113,23 +2129,24 @@ impl Compiler {
                 "'super' is only valid inside a method or constructor"
             }));
         }
-        if let [
-            Link::Call {
-                args,
-                optional: false,
-            },
-        ] = links
-        {
-            self.emit_args(args)?;
-            let dst = self.reg()?;
-            self.emit(Op::SuperCall { dst });
-            return Ok(dst);
-        }
         let result = self.reg()?;
-        self.emit(Op::LoadUndef { dst: result });
+        let mut rest = links;
+        // After a super call the chain continues with ordinary property
+        // accesses and calls on the call result — the `saw_prop` state of the
+        // loop below is exactly that mode.
         let mut saw_prop = false;
+        if super_call {
+            if let Some(Link::Call { args, .. }) = links.first() {
+                self.emit_args(args)?;
+                self.emit(Op::SuperCall { dst: result });
+                rest = &links[1..];
+                saw_prop = true;
+            }
+        } else {
+            self.emit(Op::LoadUndef { dst: result });
+        }
         let mut end_jumps = Vec::new();
-        for link in links {
+        for link in rest {
             match link {
                 Link::Prop { key, optional, .. } => {
                     if *optional && !saw_prop {

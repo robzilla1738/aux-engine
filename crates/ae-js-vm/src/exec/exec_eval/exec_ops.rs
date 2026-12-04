@@ -2519,7 +2519,7 @@ impl<'gc> Interp<'gc> {
         self.set_frame_this(result)?;
         self.write_reg(dst, result)?;
         let inits = self.meta(func)?.field_inits;
-        self.run_inits(&inits, result, env)
+        self.run_inits(&inits, result, env, callee)
     }
 
     pub(crate) fn do_return(&mut self, value: Val<'gc>) -> Result<(), Fail<'gc>> {
@@ -7013,7 +7013,7 @@ impl<'gc> Interp<'gc> {
         }
         let instance = self.make_instance(new_target)?;
         let inits = self.meta(snap.func_id)?.field_inits;
-        self.run_inits(&inits, instance, snap.env)?;
+        self.run_inits(&inits, instance, snap.env, callee)?;
         self.push_frame(
             snap.func_id,
             instance,
@@ -7097,9 +7097,24 @@ impl<'gc> Interp<'gc> {
         ids: &[u32],
         this: Val<'gc>,
         env: Option<Gc<'gc, JsCell>>,
+        ctor: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
+        // ECMA-262 §15.7.14: field initializers are function objects whose
+        // [[HomeObject]] is the class prototype, so `super` references inside
+        // initializers resolve against the superclass. The frame's explicit
+        // captured environment drives scoping; the closure object exists to
+        // carry the home binding for super resolution.
+        let home = if ctor.cell.is_some() {
+            self.get_str(ctor, "prototype").ok()
+        } else {
+            None
+        };
         for id in ids {
             let depth = self.frames.len();
+            let callee = self.make_closure(*id)?;
+            if let Some(home) = home {
+                self.set_home(callee, home)?;
+            }
             self.push_frame(
                 *id,
                 this,
@@ -7109,7 +7124,7 @@ impl<'gc> Interp<'gc> {
                 env,
                 false,
                 NO_DST,
-                Val::undef(),
+                callee,
             )?;
             self.run_until(depth)?;
         }

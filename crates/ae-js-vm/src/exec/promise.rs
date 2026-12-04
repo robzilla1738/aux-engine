@@ -1504,7 +1504,11 @@ impl<'gc> Interp<'gc> {
 
     /// `InstallErrorCause` (ECMA-262 §20.5.8.1): when options is an object with
     /// a `"cause"` property, the value becomes a non-enumerable own property.
-    fn install_error_cause(&mut self, obj: Val<'gc>, options: Val<'gc>) -> Result<(), Fail<'gc>> {
+    pub(crate) fn install_error_cause(
+        &mut self,
+        obj: Val<'gc>,
+        options: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
         if !self.is_object(options)? {
             return Ok(());
         }

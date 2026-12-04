@@ -411,6 +411,11 @@ pub(crate) const N_FA_RESULT: u32 = 445;
 pub(crate) const N_FA_VALUE: u32 = 446;
 pub(crate) const N_FA_MAPPED: u32 = 447;
 pub(crate) const N_FA_REJECT: u32 = 448;
+pub(crate) const N_OBJ_FROM_ENTRIES: u32 = 449;
+pub(crate) const N_ERROR_IS_ERROR: u32 = 450;
+pub(crate) const N_STR_IS_WELL_FORMED: u32 = 451;
+pub(crate) const N_STR_TO_WELL_FORMED: u32 = 452;
+pub(crate) const N_STR_REPLACE_ALL: u32 = 453;
 pub(crate) const N_JSON_PARSE: u32 = 92;
 pub(crate) const N_ITERATOR_CONCAT: u32 = 403;
 pub(crate) const N_ITERATOR_ZIP: u32 = 404;
@@ -751,6 +756,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         boolean_proto,
     )?;
     let error_ctor = ctor(scope, "Error", 1, N_ERROR, function_proto, error_proto)?;
+    let is_error = make_fn(scope, "isError", 1, N_ERROR_IS_ERROR, function_proto, false)?;
+    def_gc(scope, error_ctor, "isError", is_error, true, false, true)?;
     let type_error_ctor = ctor(
         scope,
         "TypeError",
@@ -1292,6 +1299,21 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 2,
             },
             Method {
+                name: "replaceAll",
+                id: N_STR_REPLACE_ALL,
+                length: 2,
+            },
+            Method {
+                name: "isWellFormed",
+                id: N_STR_IS_WELL_FORMED,
+                length: 0,
+            },
+            Method {
+                name: "toWellFormed",
+                id: N_STR_TO_WELL_FORMED,
+                length: 0,
+            },
+            Method {
                 name: "startsWith",
                 id: N_STR_STARTS,
                 length: 1,
@@ -1559,6 +1581,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             Method {
                 name: "entries",
                 id: N_OBJ_ENTRIES,
+                length: 1,
+            },
+            Method {
+                name: "fromEntries",
+                id: N_OBJ_FROM_ENTRIES,
                 length: 1,
             },
             Method {
@@ -2340,13 +2367,19 @@ pub(crate) fn call<'gc>(
         N_STRING => string_ctor(vm, arg(0), args.is_empty(), construct),
         N_NUMBER => number_ctor(vm, arg(0), args.is_empty(), construct),
         N_BOOLEAN => bool_ctor(vm, arg(0), construct),
-        N_ERROR => error_ctor(vm, vm.error_proto, "Error", arg(0)),
-        N_TYPE_ERROR => error_ctor(vm, vm.type_error_proto, "TypeError", arg(0)),
-        N_REF_ERROR => error_ctor(vm, vm.reference_error_proto, "ReferenceError", arg(0)),
-        N_SYNTAX_ERROR => error_ctor(vm, vm.syntax_error_proto, "SyntaxError", arg(0)),
-        N_RANGE_ERROR => error_ctor(vm, vm.range_error_proto, "RangeError", arg(0)),
-        N_EVAL_ERROR => error_ctor(vm, vm.eval_error_proto, "EvalError", arg(0)),
-        N_URI_ERROR => error_ctor(vm, vm.uri_error_proto, "URIError", arg(0)),
+        N_ERROR => error_ctor(vm, vm.error_proto, "Error", arg(0), arg(1)),
+        N_TYPE_ERROR => error_ctor(vm, vm.type_error_proto, "TypeError", arg(0), arg(1)),
+        N_REF_ERROR => error_ctor(
+            vm,
+            vm.reference_error_proto,
+            "ReferenceError",
+            arg(0),
+            arg(1),
+        ),
+        N_SYNTAX_ERROR => error_ctor(vm, vm.syntax_error_proto, "SyntaxError", arg(0), arg(1)),
+        N_RANGE_ERROR => error_ctor(vm, vm.range_error_proto, "RangeError", arg(0), arg(1)),
+        N_EVAL_ERROR => error_ctor(vm, vm.eval_error_proto, "EvalError", arg(0), arg(1)),
+        N_URI_ERROR => error_ctor(vm, vm.uri_error_proto, "URIError", arg(0), arg(1)),
         N_REGEXP => regexp_ctor(vm, arg(0), arg(1)),
         N_SYMBOL => symbol_ctor(vm, arg(0), construct),
         N_BIGINT => bigint_ctor_fn(vm, arg(0), construct),
@@ -2506,6 +2539,11 @@ pub(crate) fn call<'gc>(
         N_OBJ_GET_OWN_DESC => object_get_own_property_descriptor(vm, arg(0), arg(1)),
         N_OBJ_GET_OWN_NAMES => object_get_own_property_keys(vm, arg(0), false),
         N_OBJ_GET_OWN_SYMBOLS => object_get_own_property_keys(vm, arg(0), true),
+        N_OBJ_FROM_ENTRIES => vm.object_from_entries(arg(0)),
+        N_ERROR_IS_ERROR => vm.error_is_error(arg(0)),
+        N_STR_IS_WELL_FORMED => vm.str_well_formed(this, false),
+        N_STR_TO_WELL_FORMED => vm.str_well_formed(this, true),
+        N_STR_REPLACE_ALL => str_replace_all(vm, this, arg(0), arg(1)),
         N_OBJ_TO_STRING => {
             let text = object_tag(vm, this)?;
             vm.new_string(&text)
@@ -2985,13 +3023,18 @@ fn error_ctor<'gc>(
     proto: Gc<'gc, JsCell>,
     name: &str,
     message: Val<'gc>,
+    options: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let text = if vm.is_undefined(message) {
         String::new()
     } else {
         vm.to_string(message)?
     };
-    vm.make_error(proto, name, &text)
+    let err = vm.make_error(proto, name, &text)?;
+    // error-cause: an object options argument contributes a non-enumerable
+    // own `cause` property when it carries one (ECMA-262 §20.5.1.1).
+    vm.install_error_cause(err, options)?;
+    Ok(err)
 }
 
 fn regexp_ctor<'gc>(
@@ -6224,6 +6267,67 @@ fn str_replace<'gc>(
     out.push_str(&replacement);
     out.push_str(&text[pos + needle.len()..]);
     vm.new_string(&out)
+}
+
+/// Spec: ECMA-262 §22.1.3.19. `replaceAll` requires a global regular
+/// expression when given one; string patterns replace every occurrence, each
+/// passing through GetSubstitution so `$` patterns expand per match.
+fn str_replace_all<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    search: Val<'gc>,
+    replace: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let text = vm.string_of(this)?;
+    if vm.is_regexp(search)? {
+        let (_, flags) = vm.regexp_source(search)?;
+        if !flags.contains('g') {
+            return Err(vm.type_error("replaceAll requires a global regular expression"));
+        }
+        return replace_regexp_all(vm, &text, search, replace);
+    }
+    let needle = vm.to_string(search)?;
+    let mut out = String::new();
+    if needle.is_empty() {
+        // Empty needle inserts the replacement at every position boundary.
+        let mut pos = 0usize;
+        while pos <= text.len() {
+            let replacement = replacement(vm, replace, "", &[], pos, &text)?;
+            out.push_str(&replacement);
+            if pos < text.len() {
+                let ch_len = text[pos..].chars().next().map(char::len_utf8).unwrap_or(0);
+                out.push_str(&text[pos..pos + ch_len]);
+                pos += ch_len;
+            } else {
+                break;
+            }
+        }
+        return vm.new_string(&out);
+    }
+    let mut cursor = 0usize;
+    while let Some(found) = text[cursor..].find(&needle) {
+        let pos = cursor + found;
+        let matched = &text[pos..pos + needle.len()];
+        let replacement = replacement(vm, replace, matched, &[], pos, &text)?;
+        out.push_str(&text[cursor..pos]);
+        out.push_str(&replacement);
+        cursor = pos + needle.len();
+    }
+    out.push_str(&text[cursor..]);
+    vm.new_string(&out)
+}
+
+/// Global-regex variant: every match advances through the pattern with the
+/// same substitution expansion as `replace`.
+fn replace_regexp_all<'gc>(
+    vm: &mut Interp<'gc>,
+    text: &str,
+    search: Val<'gc>,
+    replace: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    // The engine's regex path already iterates global matches for replace —
+    // delegate so both entry points share the substitution machinery.
+    replace_regexp(vm, text, search, replace)
 }
 
 fn str_edge<'gc>(

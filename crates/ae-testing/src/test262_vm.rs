@@ -535,9 +535,7 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "dynamic-import" | "import.meta" | "json-modules" | "arbitrary-module-namespace-names" => {
             Some("module evaluation is absent from ae-js-vm")
         }
-        "Error.isError" | "error-cause" | "error-stack-accessor" => {
-            Some("the requested Error capability is absent from ae-js-vm")
-        }
+        "error-stack-accessor" => Some("error stack accessors are absent from ae-js-vm"),
         "explicit-resource-management" => {
             Some("explicit resource management is not implemented by ae-js-syntax")
         }
@@ -549,9 +547,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
 
         "json-parse-with-source" => Some("JSON parse source text access is absent from ae-js-vm"),
         "Math.sumPrecise" => Some("Math.sumPrecise is absent from ae-js-vm"),
-        "Object.fromEntries" => {
-            Some("the requested Object constructor capability is absent from ae-js-vm")
-        }
         "Proxy" | "proxy-missing-checks" => Some("Proxy is absent from ae-js-vm"),
         "regexp-duplicate-named-groups" | "regexp-named-groups" => {
             Some("named capture groups are not implemented by ae-regex")
@@ -561,15 +556,7 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
             Some("the requested RegExp syntax is not implemented by ae-regex")
         }
         "SharedArrayBuffer" => Some("SharedArrayBuffer is absent from ae-js-vm"),
-        "String.prototype.isWellFormed"
-        | "String.prototype.matchAll"
-        | "String.prototype.replaceAll"
-        | "String.prototype.toWellFormed" => {
-            Some("the requested String capability is absent from ae-js-vm")
-        }
-        "Symbol.prototype.description" => {
-            Some("the requested well-known Symbol capability is absent from ae-js-vm")
-        }
+        "String.prototype.matchAll" => Some("String.prototype.matchAll is absent from ae-js-vm"),
         "Temporal" | "canonical-tz" => Some("Temporal/time-zone support is absent from ae-js-vm"),
         _ => None,
     }

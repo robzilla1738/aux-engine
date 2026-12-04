@@ -3173,6 +3173,116 @@ impl<'gc> Interp<'gc> {
     /// non-alphanumeric ASCII code units hex-escape, and a leading ASCII
     /// digit or letter hex-escapes so the result can never reparse as a
     /// different token.
+    /// Object.fromEntries (ECMA-262 §24.1.1.4? — proposal): iterate the input
+    /// with the iterator protocol; each entry must be an object whose "0"/"1"
+    /// properties contribute key/value. Entries close the iterator on failure.
+    pub(crate) fn object_from_entries(
+        &mut self,
+        iterable: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let obj = self.new_object()?;
+        let iter = self.get_iterator(iterable)?;
+        let next = self.get_str(iter, "next")?;
+        loop {
+            let result = self.call_value(next, iter, &[], CallMode::Call)?;
+            if !self.is_object(result)? {
+                self.iter_close(iter)?;
+                return Err(self.type_error("Iterator result is not an object"));
+            }
+            let (done, entry) = self.iterator_result_pair(result)?;
+            if done {
+                break;
+            }
+            if !self.is_object(entry)? {
+                self.iter_close(iter)?;
+                return Err(self.type_error("Iterator entry is not an object"));
+            }
+            let key = match self.get_str(entry, "0") {
+                Ok(key) => key,
+                Err(fail) => {
+                    let _ = self.iter_close(iter);
+                    return Err(fail);
+                }
+            };
+            let value = match self.get_str(entry, "1") {
+                Ok(value) => value,
+                Err(fail) => {
+                    let _ = self.iter_close(iter);
+                    return Err(fail);
+                }
+            };
+            let key = self.to_property_key(key)?;
+            self.create_data_property_or_throw(obj, &key, value)?;
+        }
+        Ok(obj)
+    }
+
+    /// Error.isError (ES2025): the internal brand is the error object kind.
+    pub(crate) fn error_is_error(&mut self, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        Ok(Val::bool(self.cell_kind_is(value, KIND_ERROR)?))
+    }
+
+    /// String.prototype.isWellFormed / toWellFormed: Unicode well-formedness
+    /// is the absence of unpaired surrogates in the UTF-16 code-unit view.
+    pub(crate) fn str_well_formed(
+        &mut self,
+        this: Val<'gc>,
+        convert: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let text = self.string_of(this)?;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut well = true;
+        let mut index = 0usize;
+        while index < units.len() {
+            let unit = units[index];
+            if (0xD800..0xDC00).contains(&unit) {
+                if index + 1 < units.len() && (0xDC00..0xE000).contains(&units[index + 1]) {
+                    index += 2;
+                    continue;
+                }
+                well = false;
+                break;
+            }
+            if (0xDC00..0xE000).contains(&unit) {
+                well = false;
+                break;
+            }
+            index += 1;
+        }
+        if !convert {
+            return Ok(Val::bool(well));
+        }
+        if well {
+            return self.new_string(&text);
+        }
+        let mut out = String::new();
+        let mut index = 0usize;
+        while index < units.len() {
+            let unit = units[index];
+            if (0xD800..0xDC00).contains(&unit) {
+                if index + 1 < units.len() && (0xDC00..0xE000).contains(&units[index + 1]) {
+                    out.push(
+                        char::from_u32(
+                            0x10000
+                                + (((u32::from(unit) - 0xD800) << 10)
+                                    | (u32::from(units[index + 1]) - 0xDC00)),
+                        )
+                        .unwrap_or('\u{FFFD}'),
+                    );
+                    index += 2;
+                    continue;
+                }
+                out.push('\u{FFFD}');
+            } else if (0xDC00..0xE000).contains(&unit) {
+                out.push('\u{FFFD}');
+            } else {
+                out.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'));
+            }
+            index += 1;
+        }
+        self.new_string(&out)
+    }
+
     pub(crate) fn regexp_escape(&mut self, input: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(text) = self.primitive_string(input)? else {
             return Err(self.type_error("RegExp.escape requires a string"));

@@ -1609,7 +1609,7 @@ impl Compiler {
                                 obj: home,
                                 key,
                                 src: method,
-                                attrs: 0b101,
+                                attrs: 0b1101,
                             });
                         }
                     }
@@ -2567,10 +2567,24 @@ impl Compiler {
                     let proto = self.compile_expr(value)?;
                     self.emit(Op::SetProto { obj: dst, proto });
                 }
-                ObjProp::Value { key, value, .. } => {
+                ObjProp::Value {
+                    key,
+                    value,
+                    shorthand,
+                } => {
                     let src = self.compile_expr(value)?;
                     let key = self.compile_key(key)?;
-                    self.emit(Op::SetProp { obj: dst, key, src });
+                    // Object-literal data properties use define semantics, and
+                    // anonymous function values infer the property key as their
+                    // name — but only in `key: value` form, never shorthand
+                    // (ECMA-262 §13.3.5.5); bit 8 of attrs enables inference.
+                    let attrs = if *shorthand { 7 } else { 15 };
+                    self.emit(Op::DefMethod {
+                        obj: dst,
+                        key,
+                        src,
+                        attrs,
+                    });
                 }
                 ObjProp::Method { key, func, kind } => {
                     let method = self.compile_method(func, *kind)?;
@@ -2595,10 +2609,11 @@ impl Compiler {
                             });
                         }
                         MethodKind::Method => {
-                            self.emit(Op::SetProp {
+                            self.emit(Op::DefMethod {
                                 obj: dst,
                                 key,
                                 src: method,
+                                attrs: 15,
                             });
                         }
                     }

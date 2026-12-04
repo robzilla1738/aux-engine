@@ -750,6 +750,9 @@ impl<'gc> Interp<'gc> {
                 };
                 let key = self.val_key(self.read_reg(key)?)?;
                 let value = self.read_reg(src)?;
+                if attrs & 8 != 0 {
+                    self.set_function_name_runtime(value, &key, "")?;
+                }
                 self.def_val(
                     cell,
                     &key,
@@ -819,12 +822,14 @@ impl<'gc> Interp<'gc> {
                 let obj = self.read_reg(obj)?;
                 let key = self.val_key(self.read_reg(key)?)?;
                 let src = self.read_reg(src)?;
+                self.set_function_name_runtime(src, &key, "get ")?;
                 self.def_accessor(obj, &key, Some(src), None, true)
             }
             Op::DefSetter { obj, key, src } => {
                 let obj = self.read_reg(obj)?;
                 let key = self.val_key(self.read_reg(key)?)?;
                 let src = self.read_reg(src)?;
+                self.set_function_name_runtime(src, &key, "set ")?;
                 self.def_accessor(obj, &key, None, Some(src), true)
             }
             Op::Try {

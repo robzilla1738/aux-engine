@@ -7659,6 +7659,52 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `SetFunctionName` for computed method keys: literal keys bake their
+    /// names at compile time, but computed keys only exist at evaluation —
+    /// strings name directly, described symbols bracket their description,
+    /// anonymous symbols leave the empty name (ECMA-262 §9.2.11). Only an
+    /// empty current name is replaced, so literal-key closures keep theirs.
+    pub(crate) fn set_function_name_runtime(
+        &mut self,
+        func: Val<'gc>,
+        key: &PKey,
+        prefix: &str,
+    ) -> Result<(), Fail<'gc>> {
+        let Some(cell) = func.cell else {
+            return Ok(());
+        };
+        if self.kind(cell)? != KIND_FUNCTION {
+            return Ok(());
+        }
+        let current = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+        if !current.is_empty() {
+            return Ok(());
+        }
+        let base = match key {
+            PKey::Str(text) => format!("{prefix}{text}"),
+            PKey::Index(index) => format!("{prefix}{index}"),
+            PKey::Sym(id) => {
+                let body = self
+                    .symbol_description(*id)
+                    .map(|desc| format!("[{desc}]"))
+                    .unwrap_or_default();
+                format!("{prefix}{body}")
+            }
+        };
+        let name_val = self.new_string(&base)?;
+        self.scope
+            .mutate_cell(cell, |object, _| object.name = base)
+            .map_err(fail_gc)?;
+        self.def_val(
+            cell,
+            &PKey::Str("name".to_owned()),
+            name_val,
+            false,
+            false,
+            true,
+        )
+    }
+
     pub(crate) fn function_name(&self, func: Val<'gc>) -> Result<String, Fail<'gc>> {
         let Some(cell) = func.cell else {
             return Ok(String::new());

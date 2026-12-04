@@ -1778,7 +1778,10 @@ impl<'a> Parser<'a> {
                     return Err(self.err("#constructor is not a valid private name"));
                 }
                 self.advance()?;
-                Ok((PropKey::Private(name.clone()), Some(name)))
+                // Private methods take the `#`-prefixed spelling as their
+                // function name (ECMA-262 §9.2.11 SetFunctionName — the key
+                // of a private element is the Private Name itself).
+                Ok((PropKey::Private(name.clone()), Some(format!("#{name}"))))
             }
             _ => Err(self.err("expected property name")),
         }

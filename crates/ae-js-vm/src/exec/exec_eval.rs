@@ -136,6 +136,10 @@ impl<'gc> Interp<'gc> {
         let err = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ERROR);
             cell.proto = token.field(proto);
+            // The `iter_done` bit doubles as the error-data brand: only
+            // constructed error instances carry it, which is exactly the
+            // population whose inherited `stack` accessor answers a string.
+            cell.iter_done = true;
             name.clone_into(&mut cell.name);
             message.clone_into(&mut cell.text);
             cell

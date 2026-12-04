@@ -82,6 +82,8 @@ pub(crate) const N_TA_ABSTRACT: u32 = 384;
 pub(crate) const N_262_DETACH: u32 = 385;
 pub(crate) const N_262_CREATE_REALM: u32 = 520;
 pub(crate) const N_262_REALM_EVAL: u32 = 521;
+pub(crate) const N_ERR_STACK_GET: u32 = 522;
+pub(crate) const N_ERR_STACK_SET: u32 = 523;
 pub(crate) const N_ARR_ITER: u32 = 58;
 pub(crate) const N_ARR_FIND: u32 = 125;
 pub(crate) const N_ARR_FIND_INDEX: u32 = 126;
@@ -797,6 +799,33 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let error_ctor = ctor(scope, "Error", 1, N_ERROR, function_proto, error_proto)?;
     let is_error = make_fn(scope, "isError", 1, N_ERROR_IS_ERROR, function_proto, false)?;
     def_gc(scope, error_ctor, "isError", is_error, true, false, true)?;
+    // Error stack accessor proposal: `Error.prototype.stack` is an
+    // inherited accessor pair — the getter answers the implementation-defined
+    // trace for branded error instances and undefined elsewhere; the setter
+    // accepts only primitive strings and shadows with an own data property.
+    let stack_getter = make_fn(
+        scope,
+        "get stack",
+        0,
+        N_ERR_STACK_GET,
+        function_proto,
+        false,
+    )?;
+    let stack_setter = make_fn(
+        scope,
+        "set stack",
+        1,
+        N_ERR_STACK_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair(
+        scope,
+        error_proto,
+        "stack",
+        Some(stack_getter),
+        Some(stack_setter),
+    )?;
     let type_error_ctor = ctor(
         scope,
         "TypeError",
@@ -2661,6 +2690,8 @@ pub(crate) fn call<'gc>(
         N_REFLECT_SET_PROTO => reflect_set_prototype(vm, arg(0), arg(1)),
         N_262_CREATE_REALM => vm.realm_create(),
         N_262_REALM_EVAL => vm.realm_eval(this, arg(0)),
+        N_ERR_STACK_GET => vm.error_stack_get(this),
+        N_ERR_STACK_SET => vm.error_stack_set(this, arg(0)),
         N_OBJ_KEYS => object_keys(vm, arg(0)),
         N_OBJ_GROUP_BY => vm.group_by(arg(0), arg(1), false),
         N_MAP_GROUP_BY => vm.group_by(arg(0), arg(1), true),

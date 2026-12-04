@@ -533,7 +533,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "dynamic-import" | "import.meta" | "json-modules" | "arbitrary-module-namespace-names" => {
             Some("module evaluation is absent from ae-js-vm")
         }
-        "error-stack-accessor" => Some("error stack accessors are absent from ae-js-vm"),
         "explicit-resource-management" => {
             Some("explicit resource management is not implemented by ae-js-syntax")
         }

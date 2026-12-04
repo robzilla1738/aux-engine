@@ -8218,6 +8218,94 @@ impl<'gc> Interp<'gc> {
         Ok(function)
     }
 
+    /// `get Error.prototype.stack` (error stack accessor proposal): the
+    /// inherited getter throws on non-object receivers, answers undefined
+    /// for receivers without error data — including every prototype in the
+    /// error hierarchy — and synthesizes the implementation-defined trace
+    /// string for branded error instances.
+    pub(crate) fn error_stack_get(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? {
+            return Err(self.type_error("Error stack getter requires an object receiver"));
+        }
+        let Some(cell) = this.cell else {
+            return Ok(Val::undef());
+        };
+        let (kind, branded) = {
+            let guard = self.scope.get(cell).map_err(fail_gc)?;
+            (guard.kind, guard.iter_done)
+        };
+        if kind != KIND_ERROR || !branded {
+            return Ok(Val::undef());
+        }
+        let name_val = self.get_str(this, "name")?;
+        let name = if self.is_undefined(name_val) {
+            "Error".to_owned()
+        } else {
+            self.to_string(name_val)?
+        };
+        let message_val = self.get_str(this, "message")?;
+        let message = if self.is_undefined(message_val) {
+            String::new()
+        } else {
+            self.to_string(message_val)?
+        };
+        let header = if message.is_empty() {
+            name
+        } else {
+            format!("{name}: {message}")
+        };
+        self.new_string(&format!("{header}\n    at <anonymous>"))
+    }
+
+    /// `set Error.prototype.stack` (error stack accessor proposal): the value
+    /// must already be a primitive string — no coercion — and shadows the
+    /// inherited accessor with an own data property on the receiver.
+    pub(crate) fn error_stack_set(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? {
+            return Err(self.type_error("Error stack setter requires an object receiver"));
+        }
+        if self.primitive_string(value)?.is_none() {
+            return Err(self.type_error("Error stack value must be a string"));
+        }
+        // The setter applies [[Set]] semantics against the receiver's *own*
+        // descriptor only: an own accessor's setter receives the value, an
+        // own data property updates in place keeping its attributes, and
+        // with no own property a fresh data property shadows the inherited
+        // accessor. The prototype chain is never consulted — otherwise the
+        // inherited setter would invoke itself without terminating.
+        let key = PKey::Str("stack".to_owned());
+        if let Some(own) = self.own_property(this, &key)? {
+            if own.accessor {
+                if let Some(setter) = own.setter {
+                    // Assigning through the prototype itself resolves the own
+                    // accessor to this very setter — invoking it would never
+                    // terminate, and the spec's SetterThatIgnoresPrototypeProperties
+                    // surfaces that shape as a TypeError instead.
+                    if let Some(setter_cell) = setter.cell {
+                        let native = self.scope.get(setter_cell).map_err(fail_gc)?.native_id;
+                        if native == crate::native::N_ERR_STACK_SET {
+                            return Err(self.type_error("Cannot set stack on the prototype itself"));
+                        }
+                    }
+                    self.call_value(setter, this, &[value], CallMode::Call)?;
+                    return Ok(Val::undef());
+                }
+                return Err(self.type_error("Cannot set stack with a getter-only accessor"));
+            }
+            if !own.writable {
+                return Err(self.type_error("Cannot assign to non-writable stack"));
+            }
+            self.set_str(this, "stack", value, true)?;
+            return Ok(Val::undef());
+        }
+        self.create_data_str(this, "stack", value)?;
+        Ok(Val::undef())
+    }
+
     /// `$262.createRealm` (test262 host contract): bootstraps a fresh,
     /// independent intrinsic set inside the shared heap. The slots array
     /// holding every intrinsic in canonical order lives in the realm object's

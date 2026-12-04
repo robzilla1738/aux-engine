@@ -6528,6 +6528,39 @@ impl<'gc> Interp<'gc> {
         self.new_regexp(&source, flags)
     }
 
+    /// The `JSON.stringify` gap conversion (ECMA-262 §25.5.2 steps 4-7):
+    /// boxed numbers and strings unbox first, the numeric count clamps to
+    /// the integer range 1-10 with everything below one empty, and a string
+    /// gap truncates to ten code units.
+    pub(crate) fn json_gap(&mut self, space: Val<'gc>) -> Result<String, Fail<'gc>> {
+        let mut space = space;
+        if let Some(cell) = space.cell {
+            let kind = self.kind(cell)?;
+            // The brand check reads the internal slot, but the conversion is
+            // the ordinary ToNumber/ToString — an overridden valueOf decides.
+            if self.flags(cell)?.0 {
+                if kind == crate::cell::KIND_NUMBER {
+                    let number = self.to_number(space)?;
+                    space = Val::number(number);
+                } else if kind == KIND_STRING {
+                    let text = self.to_string(space)?;
+                    space = self.new_string(&text)?;
+                }
+            }
+        }
+        if let Some(n) = self.as_number(space) {
+            if !n.is_finite() || n < 1.0 {
+                return Ok(String::new());
+            }
+            let count = n.floor().min(10.0) as usize;
+            return Ok(" ".repeat(count));
+        }
+        if let Some(text) = self.primitive_string(space)? {
+            return Ok(text.chars().take(10).collect());
+        }
+        Ok(String::new())
+    }
+
     /// `InternalizeJSONProperty` (ECMA-262 §25.5.1.1): post-order reviver
     /// walk — children internalize before their holder's own reviver call,
     /// an undefined result deletes the property, anything else replaces it

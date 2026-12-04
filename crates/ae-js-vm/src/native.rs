@@ -7201,16 +7201,7 @@ fn hex4(bytes: &[u8], index: usize) -> Option<u32> {
 }
 
 fn json_gap<'gc>(vm: &mut Interp<'gc>, space: Val<'gc>) -> Result<String, Fail<'gc>> {
-    if let Some(n) = vm.as_number(space) {
-        let count = value::to_uint32(n).min(10);
-        return Ok(" ".repeat(value::u32_as_usize(count)));
-    }
-    if vm.is_string(space)? {
-        let text = vm.string_text(space)?;
-        let count = text.chars().count().min(10);
-        return Ok(text.chars().take(count).collect());
-    }
-    Ok(String::new())
+    vm.json_gap(space)
 }
 
 fn replacement<'gc>(

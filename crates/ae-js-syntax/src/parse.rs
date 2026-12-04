@@ -1618,6 +1618,21 @@ impl<'a> Parser<'a> {
                     Tok::Colon | Tok::Comma | Tok::RBrace | Tok::LParen | Tok::Eq
                 )
             {
+                // `async *name()` — an async generator method reads the star
+                // before its key, exactly as the class-element grammar does.
+                if self.cur.kind == Tok::Star {
+                    self.advance()?;
+                    let (gen_key, gen_name) = self.parse_prop_key(depth)?;
+                    if self.cur.kind == Tok::LParen {
+                        let func = self.parse_method_body(depth + 1, gen_name, true, true)?;
+                        return Ok(ObjProp::Method {
+                            key: gen_key,
+                            func,
+                            kind: MethodKind::Method,
+                        });
+                    }
+                    return Err(self.err("async generator method must be a method"));
+                }
                 let (async_key, async_name) = self.parse_prop_key(depth)?;
                 if self.cur.kind == Tok::LParen {
                     let func = self.parse_method_body(depth + 1, async_name, true, false)?;

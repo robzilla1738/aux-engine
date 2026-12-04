@@ -1678,7 +1678,20 @@ impl Compiler {
     }
 
     fn compile_method(&mut self, func: &Func, kind: MethodKind) -> Result<u32, CompileError> {
-        let _ = kind;
+        // Accessors carry the `get `/`set ` prefix in their function name
+        // (ECMA-262 §14.3.9/§14.4.10 SetFunctionName with the prefix step).
+        if matches!(kind, MethodKind::Getter | MethodKind::Setter) {
+            if let Some(name) = &func.name {
+                let prefix = if matches!(kind, MethodKind::Getter) {
+                    "get "
+                } else {
+                    "set "
+                };
+                let mut cloned = func.clone();
+                cloned.name = Some(format!("{prefix}{name}"));
+                return self.compile_func(&cloned, Role::Method, None);
+            }
+        }
         self.compile_func(func, Role::Method, None)
     }
 

@@ -590,6 +590,30 @@ pub fn test262_parity_matrix_json(matrix: &Test262ParityMatrix) -> String {
         "case_count".to_owned(),
         json_u64(u64::try_from(matrix.cases.len()).unwrap_or(u64::MAX)),
     );
+    // Every tier-0 expectation failure with its completion — the actionable
+    // defect list, since tier0 is the reference interpreter.
+    let mut tier0_failures = Vec::new();
+    for case in &matrix.cases {
+        if let Some(cell) = case.cells.get(&Test262Tier::Tier0Interpreter)
+            && !cell.expectation_passed
+        {
+            let completion = match &cell.outcome {
+                Ok(done) => format!("{done:?}"),
+                Err(message) => format!("harness error: {message}"),
+            };
+            let mut row = BTreeMap::new();
+            row.insert("id".to_owned(), JsonValue::String(case.test_id.clone()));
+            row.insert(
+                "completion".to_owned(),
+                JsonValue::String(completion.chars().take(240).collect()),
+            );
+            tier0_failures.push(JsonValue::Object(row));
+        }
+    }
+    root.insert(
+        "tier0_failures".to_owned(),
+        JsonValue::Array(tier0_failures),
+    );
     root.insert(
         "diagnostic_samples".to_owned(),
         diagnostic_samples_json(matrix, 4096),

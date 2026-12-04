@@ -8681,6 +8681,23 @@ impl<'gc> Interp<'gc> {
     }
 
     fn instance_of(&mut self, value: Val<'gc>, ctor: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        // ECMA-262 §13.10.2 InstanceofOperator ordering: the operand must be
+        // an object, then the well-known `Symbol.hasInstance` method decides
+        // when present — the callable requirement applies only to the ordinary
+        // prototype-walk fallback, so a plain object carrying a custom
+        // hasInstance method is a legal right operand.
+        if !self.is_object(ctor)? {
+            return Err(self.type_error("Right-hand side of 'instanceof' is not an object"));
+        }
+        let sym_key = PKey::Sym(crate::native::SYM_HAS_INSTANCE);
+        let method = self.get(ctor, sym_key, ctor)?;
+        if !self.is_undefined(method) {
+            if !self.is_callable(method)? {
+                return Err(self.type_error("Symbol.hasInstance is not a function"));
+            }
+            let result = self.call_value(method, ctor, &[value], CallMode::Call)?;
+            return self.to_boolean(result);
+        }
         if !self.is_callable(ctor)? {
             return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
         }
@@ -8703,7 +8720,11 @@ impl<'gc> Interp<'gc> {
                 return Ok(false);
             }
             seen.push(raw);
-            let Some(parent) = self.proto_of(cell)? else {
+            // OrdinaryHasInstance reads the full `[[GetPrototypeOf]]` chain
+            // (ECMA-262 §21.3.6.3 step 5) — for proxies in the chain the trap
+            // decides the reported parent rather than the stored field.
+            let parent_val = self.get_prototype(Val::from_cell(cell))?;
+            let Some(parent) = parent_val.cell else {
                 return Ok(false);
             };
             if parent.compressed().raw() == proto_raw {

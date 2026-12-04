@@ -548,10 +548,11 @@ impl Compiler {
         consequent: &Stmt,
         alternate: Option<&Stmt>,
     ) -> Result<(), CompileError> {
-        reject_bare_lexical(consequent)?;
+        let strict = self.functions[self.current].strict;
+        reject_bare_lexical(consequent, strict, false)?;
         self.reset_completion()?;
         if let Some(alt) = alternate {
-            reject_bare_lexical(alt)?;
+            reject_bare_lexical(alt, strict, false)?;
         }
         let test = self.compile_expr(test)?;
         let else_jump = self.jump_if(test, WHEN_FALSY);
@@ -576,7 +577,7 @@ impl Compiler {
         body: &Stmt,
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
-        reject_bare_lexical(body)?;
+        reject_bare_lexical(body, self.functions[self.current].strict, true)?;
         self.reset_completion()?;
         let loop_pc = self.here()?;
         let test = self.compile_expr(test)?;
@@ -595,7 +596,7 @@ impl Compiler {
         test: &Expr,
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
-        reject_bare_lexical(body)?;
+        reject_bare_lexical(body, self.functions[self.current].strict, true)?;
         self.reset_completion()?;
         let loop_pc = self.here()?;
         self.push_loop(labels, self.env_depth, self.env_depth, true, None);
@@ -617,7 +618,7 @@ impl Compiler {
         body: &Stmt,
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
-        reject_bare_lexical(body)?;
+        reject_bare_lexical(body, self.functions[self.current].strict, true)?;
         self.reset_completion()?;
         let lexical = matches!(
             init,
@@ -823,7 +824,7 @@ impl Compiler {
         body: &Stmt,
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
-        reject_bare_lexical(body)?;
+        reject_bare_lexical(body, self.functions[self.current].strict, true)?;
         self.reset_completion()?;
         let obj = self.compile_expr(right)?;
         let iter = self.reg()?;
@@ -866,7 +867,7 @@ impl Compiler {
         labels: Vec<String>,
         is_await: bool,
     ) -> Result<(), CompileError> {
-        reject_bare_lexical(body)?;
+        reject_bare_lexical(body, self.functions[self.current].strict, true)?;
         self.reset_completion()?;
         if is_await {
             return self.compile_for_await_of(left, right, body, labels);
@@ -3193,7 +3194,7 @@ fn bound_names(binding: &Binding, out: &mut Vec<String>) {
     }
 }
 
-fn reject_bare_lexical(stmt: &Stmt) -> Result<(), CompileError> {
+fn reject_bare_lexical(stmt: &Stmt, strict: bool, loop_body: bool) -> Result<(), CompileError> {
     match stmt {
         Stmt::Var {
             kind: VarKind::Let | VarKind::Const,
@@ -3202,7 +3203,19 @@ fn reject_bare_lexical(stmt: &Stmt) -> Result<(), CompileError> {
         | Stmt::Class(_) => Err(err(
             "lexical declaration is not allowed in a single-statement context",
         )),
-        Stmt::Function { .. } => Ok(()),
+        // ECMA-262 §14.7/§14.6 vs §B.3.4: a function declaration is never a
+        // valid loop body, but sloppy mode allows plain functions — never
+        // generators or async functions — as if-statement clauses.
+        Stmt::Function { func, .. } => {
+            let legal_sloppy_if = !loop_body && !strict && !func.is_generator && !func.is_async;
+            if legal_sloppy_if {
+                Ok(())
+            } else {
+                Err(err(
+                    "function declaration is not allowed in a single-statement context",
+                ))
+            }
+        }
         _ => Ok(()),
     }
 }

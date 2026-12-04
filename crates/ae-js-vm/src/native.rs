@@ -82,6 +82,7 @@ pub(crate) const N_TA_ABSTRACT: u32 = 384;
 pub(crate) const N_262_DETACH: u32 = 385;
 pub(crate) const N_262_CREATE_REALM: u32 = 520;
 pub(crate) const N_262_REALM_EVAL: u32 = 521;
+pub(crate) const N_THROW_TYPE_ERROR: u32 = 525;
 pub(crate) const N_ERR_STACK_GET: u32 = 522;
 pub(crate) const N_ERR_STACK_SET: u32 = 523;
 pub(crate) const N_ARR_ITER: u32 = 58;
@@ -827,6 +828,21 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         Some(stack_getter),
         Some(stack_setter),
     )?;
+
+    // %ThrowTypeError% (ECMA-262 §10.2.4): one anonymous intrinsic whose only
+    // behavior is throwing. It backs the legacy `caller`/`arguments` poison
+    // pills on %Function.prototype% — strict and non-strict functions alike
+    // inherit the throwing accessors (ECMA-262 §20.2.5).
+    let throw_type_error = make_fn(scope, "", 0, N_THROW_TYPE_ERROR, function_proto, false)?;
+    for key in ["caller", "arguments"] {
+        def_accessor_pair(
+            scope,
+            function_proto,
+            key,
+            Some(throw_type_error),
+            Some(throw_type_error),
+        )?;
+    }
     let type_error_ctor = ctor(
         scope,
         "TypeError",
@@ -2961,6 +2977,7 @@ pub(crate) fn call<'gc>(
         N_BOOL_TO_STRING | N_BOOL_VALUE_OF => Ok(Val::bool(vm.bool_of(this)?)),
         N_RE_TEST => regexp_test(vm, this, arg(0)),
         N_RE_COMPILE => vm.regexp_compile_method(this, arg(0), arg(1)),
+        N_THROW_TYPE_ERROR => Err(vm.type_error("'caller' and 'arguments' are restricted")),
         N_RE_EXEC => regexp_exec_builtin(vm, this, arg(0)),
         N_RE_TO_STRING => regexp_to_string(vm, this),
         N_MATH_ABS => Ok(Val::number(vm.to_number(arg(0))?.abs())),

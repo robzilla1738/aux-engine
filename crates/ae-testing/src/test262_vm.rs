@@ -527,7 +527,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "top-level-await" | "await-dictionary" => Some(
             "async iteration, top-level await, and keyed await combinators are absent from ae-js-vm",
         ),
-        "caller" => Some("legacy Function caller/arguments properties are absent from ae-js-vm"),
         "ShadowRealm" => Some("ShadowRealm is unavailable"),
         "decorators" => Some("decorators are not implemented by ae-js-syntax"),
         "dynamic-import" | "import.meta" | "json-modules" | "arbitrary-module-namespace-names" => {

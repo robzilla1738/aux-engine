@@ -6536,7 +6536,7 @@ fn str_includes<'gc>(
     search: Val<'gc>,
     from: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    if vm.is_regexp(search)? {
+    if vm.is_regexp_spec(search)? {
         return Err(vm.type_error(
             "First argument to String.prototype.includes must not be a regular expression",
         ));
@@ -6581,7 +6581,7 @@ fn str_split<'gc>(
         vm.create_data_index(out, 0, value)?;
         return Ok(out);
     }
-    if vm.is_regexp(sep)? {
+    if vm.is_regexp_spec(sep)? {
         return split_regexp(vm, &text, sep, cap);
     }
     let sep = vm.to_string(sep)?;
@@ -6631,7 +6631,7 @@ fn str_replace<'gc>(
         }
     }
     let text = vm.string_of(this)?;
-    if vm.is_regexp(search)? {
+    if vm.is_regexp_spec(search)? {
         return replace_regexp(vm, &text, search, replace);
     }
     let needle = vm.to_string(search)?;
@@ -6657,7 +6657,7 @@ fn str_replace_all<'gc>(
     replace: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let text = vm.string_of(this)?;
-    if vm.is_regexp(search)? {
+    if vm.is_regexp_spec(search)? {
         let (_, flags) = vm.regexp_source(search)?;
         if !flags.contains('g') {
             return Err(vm.type_error("replaceAll requires a global regular expression"));
@@ -6715,7 +6715,7 @@ fn str_edge<'gc>(
     from: Val<'gc>,
     start: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    if vm.is_regexp(search)? {
+    if vm.is_regexp_spec(search)? {
         return Err(vm.type_error("First argument must not be a regular expression"));
     }
     let hay = utf16(&vm.string_of(this)?);

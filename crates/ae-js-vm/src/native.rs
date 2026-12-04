@@ -6511,11 +6511,18 @@ fn str_substring<'gc>(
 ) -> Result<String, Fail<'gc>> {
     let units = utf16(text);
     let len = u32::try_from(units.len()).unwrap_or(u32::MAX);
-    let mut from = value::to_uint32(vm.to_integer(start)?.max(0.0)).min(len);
+    // `ToIntegerOrInfinity` clamps against the length — the modular `ToUint32`
+    // conversion must not apply, or `Infinity` drops to zero and huge values
+    // wrap (ECMA-262 §22.1.3.23).
+    let clamp = |v: f64| -> u32 {
+        let v = v.max(0.0).min(f64::from(len));
+        if v.is_nan() { 0 } else { v as u32 }
+    };
+    let mut from = clamp(vm.to_integer(start)?);
     let mut to = if vm.is_undefined(end) {
         len
     } else {
-        value::to_uint32(vm.to_integer(end)?.max(0.0)).min(len)
+        clamp(vm.to_integer(end)?)
     };
     if from > to {
         std::mem::swap(&mut from, &mut to);
@@ -6540,17 +6547,17 @@ fn str_substr<'gc>(
         from = 0.0;
     }
     let from = value::to_uint32(from).min(len);
+    // The length is an unbounded integer clamped against the string — *not*
+    // the modular `ToUint32` conversion, which would drop `Infinity` to zero
+    // and wrap large values (ECMA-262 §B.2.3.1).
     let size = if has_len {
         vm.to_integer(len_val)?.max(0.0)
     } else {
         f64::from(len)
     };
-    let size = value::to_uint32(size);
-    Ok(slice_units(
-        &units,
-        from,
-        from.saturating_add(size).min(len),
-    ))
+    let end = (f64::from(from) + size).min(f64::from(len));
+    let end = if end < 0.0 { 0 } else { end as u32 };
+    Ok(slice_units(&units, from, end))
 }
 
 fn str_index<'gc>(

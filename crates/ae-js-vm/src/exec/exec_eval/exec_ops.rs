@@ -9332,14 +9332,16 @@ impl<'gc> Interp<'gc> {
     }
 
     fn read_binding(
-        &self,
+        &mut self,
         env: Gc<'gc, JsCell>,
         index: usize,
         check_tdz: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let view = self.binding_view(env, index)?;
         if check_tdz && !view.initialized {
-            return Err(host("temporal dead zone"));
+            // ECMA-262 §13.3.1 — reading an uninitialized lexical binding is a
+            // catchable ReferenceError, never a host condition.
+            return Err(self.reference_error("cannot access binding before initialization"));
         }
         self.read_edge(env, view.imm, view.edge, move |object| {
             object

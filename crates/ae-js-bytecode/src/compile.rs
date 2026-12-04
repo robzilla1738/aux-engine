@@ -529,6 +529,19 @@ impl Compiler {
         Ok(())
     }
 
+    /// ECMA-262 UpdateEmpty semantics: composite statements complete with
+    /// `undefined` — never the empty completion — when their bodies produce
+    /// no value, so the completion register resets before the statement runs.
+    /// Value-producing statements inside the body overwrite it afterward.
+    fn reset_completion(&mut self) -> Result<(), CompileError> {
+        if self.completing {
+            let reg = self.reg()?;
+            self.emit(Op::LoadUndef { dst: reg });
+            self.emit(Op::SetCompletion { src: reg });
+        }
+        Ok(())
+    }
+
     fn compile_if(
         &mut self,
         test: &Expr,
@@ -536,6 +549,7 @@ impl Compiler {
         alternate: Option<&Stmt>,
     ) -> Result<(), CompileError> {
         reject_bare_lexical(consequent)?;
+        self.reset_completion()?;
         if let Some(alt) = alternate {
             reject_bare_lexical(alt)?;
         }
@@ -563,6 +577,7 @@ impl Compiler {
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
         reject_bare_lexical(body)?;
+        self.reset_completion()?;
         let loop_pc = self.here()?;
         let test = self.compile_expr(test)?;
         let end_jump = self.jump_if(test, WHEN_FALSY);
@@ -581,6 +596,7 @@ impl Compiler {
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
         reject_bare_lexical(body)?;
+        self.reset_completion()?;
         let loop_pc = self.here()?;
         self.push_loop(labels, self.env_depth, self.env_depth, true, None);
         self.compile_stmt(body)?;
@@ -602,6 +618,7 @@ impl Compiler {
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
         reject_bare_lexical(body)?;
+        self.reset_completion()?;
         let lexical = matches!(
             init,
             Some(ForInit::Decl {
@@ -795,6 +812,7 @@ impl Compiler {
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
         reject_bare_lexical(body)?;
+        self.reset_completion()?;
         let obj = self.compile_expr(right)?;
         let iter = self.reg()?;
         self.emit(Op::ForIn { dst: iter, obj });
@@ -837,6 +855,7 @@ impl Compiler {
         is_await: bool,
     ) -> Result<(), CompileError> {
         reject_bare_lexical(body)?;
+        self.reset_completion()?;
         if is_await {
             return self.compile_for_await_of(left, right, body, labels);
         }
@@ -892,6 +911,7 @@ impl Compiler {
         body: &Stmt,
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
+        self.reset_completion()?;
         let iterable = self.compile_expr(right)?;
         let iter = self.reg()?;
         self.emit(Op::GetAsyncIterator {
@@ -1145,6 +1165,7 @@ impl Compiler {
         if handler.is_none() && finalizer.is_none() {
             return Err(err("'try' requires 'catch' or 'finally'"));
         }
+        self.reset_completion()?;
         let try_at = self.emit(Op::Try {
             catch_pc: u32::MAX,
             finally_pc: u32::MAX,
@@ -1210,6 +1231,7 @@ impl Compiler {
         cases: &[SwitchCase],
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
+        self.reset_completion()?;
         let value = self.compile_expr(discriminant)?;
         self.enter();
         let mut flat = Vec::new();

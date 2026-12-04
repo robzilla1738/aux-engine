@@ -6456,7 +6456,7 @@ impl<'gc> Interp<'gc> {
                     let end = u32::try_from(item.end).unwrap_or(u32::MAX);
                     self.set_last_index(re, f64::from(end))?;
                 }
-                self.note_match(&matched.groups)?;
+                self.note_match(&matched.groups, text, item.start, item.end)?;
                 Ok(Some(matched))
             }
             None => {
@@ -9759,21 +9759,75 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    fn note_match(&mut self, groups: &[Option<String>]) -> Result<(), Fail<'gc>> {
-        let global = self.global_val();
-        let ctor = self.get_str(global, "RegExp")?;
+    /// `regexp_statics` slots 0-8 are the `$1`-`$9` capture texts; slots
+    /// 9-13 carry the legacy statics derived from the last match — input,
+    /// lastMatch, lastParen, leftContext, rightContext (ECMA-262 §B.2.4).
+    /// Positions arrive in the input's own code units.
+    fn note_match(
+        &mut self,
+        groups: &[Option<String>],
+        input: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<(), Fail<'gc>> {
         for index in 0..9 {
             let text = groups.get(index).cloned().flatten().unwrap_or_default();
             self.regexp_statics[index].clone_from(&text);
-            if self.is_object(ctor)? {
-                let n = index + 1;
-                let key = format!("${n}");
-                let value = self.new_string(&text)?;
-                // A non-writable `$n` on the constructor does not fail the match.
-                let _ = self.set_str(ctor, &key, value, false);
-            }
         }
+        let units = utf16_units(input);
+        let slice = |from: usize, to: usize| {
+            slice_units(&units, from.min(units.len()), to.min(units.len()))
+        };
+        input.clone_into(&mut self.regexp_statics[9]);
+        self.regexp_statics[10] = slice(start, end);
+        let last_paren = groups
+            .iter()
+            .rev()
+            .find_map(|group| group.as_ref().filter(|text| !text.is_empty()).cloned())
+            .unwrap_or_default();
+        self.regexp_statics[11] = last_paren;
+        self.regexp_statics[12] = slice(0, start);
+        self.regexp_statics[13] = slice(end, units.len());
         Ok(())
+    }
+
+    /// §B.2.4 legacy statics accessor pair: both directions brand-check the
+    /// receiver against the realm's own `%RegExp%` constructor; the getter
+    /// answers the stored static text while the setter discards its value.
+    pub(crate) fn regexp_static_getter(
+        &mut self,
+        this: Val<'gc>,
+        slot: usize,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let global = self.global_val();
+        let ctor = self.get_str(global, "RegExp")?;
+        if !self.same_value_zero(this, ctor)? {
+            return Err(
+                self.type_error("Receiver of RegExp static getter must be the RegExp constructor")
+            );
+        }
+        let text = self.regexp_statics.get(slot).cloned().unwrap_or_default();
+        self.new_string(&text)
+    }
+
+    pub(crate) fn regexp_static_setter(
+        &mut self,
+        this: Val<'gc>,
+        slot: usize,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let global = self.global_val();
+        let ctor = self.get_str(global, "RegExp")?;
+        if !self.same_value_zero(this, ctor)? {
+            return Err(
+                self.type_error("Receiver of RegExp static setter must be the RegExp constructor")
+            );
+        }
+        let text = self.to_string(value)?;
+        if let Some(slot) = self.regexp_statics.get_mut(slot) {
+            *slot = text;
+        }
+        Ok(Val::undef())
     }
 
     fn read_partial(&self, cell: Gc<'gc, JsCell>) -> Result<Vec<Val<'gc>>, Fail<'gc>> {

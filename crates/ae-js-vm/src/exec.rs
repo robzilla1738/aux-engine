@@ -90,7 +90,7 @@ pub struct Realm {
     symbols: Vec<Option<String>>,
     symbol_registry: Vec<(String, u32)>,
     bigints: Vec<BigInt>,
-    regexp_statics: [String; 9],
+    regexp_statics: [String; 14],
     prng: u64,
     dispatch: Vec<u8>,
     dispatch_offsets: Vec<u32>,
@@ -376,7 +376,7 @@ impl Realm {
             let key = String::from_utf8(key_bytes).map_err(|err| VmError::Host(err.to_string()))?;
             symbol_registry.push((key, cur.u32()?));
         }
-        let mut regexp_statics: [String; 9] = std::array::from_fn(|_| String::new());
+        let mut regexp_statics: [String; 14] = std::array::from_fn(|_| String::new());
         for slot in &mut regexp_statics {
             let bytes = cur.bytes_owned()?;
             *slot = String::from_utf8(bytes).map_err(|err| VmError::Host(err.to_string()))?;
@@ -1052,7 +1052,7 @@ pub(crate) struct Interp<'gc> {
     symbols: Vec<Option<String>>,
     symbol_registry: Vec<(String, u32)>,
     bigints: Vec<BigInt>,
-    regexp_statics: [String; 9],
+    regexp_statics: [String; 14],
     prng: u64,
     pub(crate) global: Gc<'gc, JsCell>,
     lexical: Gc<'gc, JsCell>,

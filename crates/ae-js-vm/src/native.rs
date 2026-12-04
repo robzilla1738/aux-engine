@@ -535,6 +535,10 @@ pub(crate) const N_RE_G_UNICODE: u32 = 463;
 pub(crate) const N_RE_G_UNICODESETS: u32 = 464;
 pub(crate) const N_RE_G_DOTALL: u32 = 465;
 pub(crate) const N_RE_G_HASINDICES: u32 = 526;
+// Legacy statics (ECMA-262 §B.2.4): getter ids are 600+slot and setter ids
+// are 614+slot for slots 0-13 of `regexp_statics`.
+pub(crate) const N_RE_STATIC_GET: u32 = 600;
+pub(crate) const N_RE_STATIC_SET: u32 = 614;
 pub(crate) const N_RE_SYM_MATCH: u32 = 466;
 pub(crate) const N_RE_SYM_SEARCH: u32 = 467;
 pub(crate) const N_STR_MATCH: u32 = 468;
@@ -926,6 +930,54 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         def_sym(scope, regexp_proto, sym, f)?;
     }
     let regexp_ctor = ctor(scope, "RegExp", 2, N_REGEXP, function_proto, regexp_proto)?;
+    // The legacy statics are accessor pairs on the constructor itself —
+    // `input`/`$_` share the input slot, the `$&`/`$+`/`$``/`$'` aliases share
+    // the derived slots, and `$1`..`$9` read the capture slots (§B.2.4).
+    for (names, slot) in [
+        (vec!["input", "$_"], 9u32),
+        (vec!["lastMatch", "$&"], 10),
+        (vec!["lastParen", "$+"], 11),
+        (vec!["leftContext", "$`"], 12),
+        (vec!["rightContext", "$'"], 13),
+    ] {
+        for key in names {
+            let getter = make_fn(
+                scope,
+                &format!("get {key}"),
+                0,
+                N_RE_STATIC_GET + slot,
+                function_proto,
+                false,
+            )?;
+            // `input`/`$_` keep their legacy setter — it rewrites the stored
+            // input text — while the derived statics are getter-only.
+            let setter = if slot == 9 {
+                Some(make_fn(
+                    scope,
+                    &format!("set {key}"),
+                    1,
+                    N_RE_STATIC_SET + slot,
+                    function_proto,
+                    false,
+                )?)
+            } else {
+                None
+            };
+            def_accessor_pair(scope, regexp_ctor, key, Some(getter), setter)?;
+        }
+    }
+    for index in 0..9u32 {
+        let key = format!("${}", index + 1);
+        let getter = make_fn(
+            scope,
+            &format!("get {key}"),
+            0,
+            N_RE_STATIC_GET + index,
+            function_proto,
+            false,
+        )?;
+        def_accessor_pair(scope, regexp_ctor, &key, Some(getter), None)?;
+    }
     let regexp_escape = make_fn(scope, "escape", 1, N_REGEXP_ESCAPE, function_proto, false)?;
     def_gc(
         scope,
@@ -2597,6 +2649,12 @@ pub(crate) fn call<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
+        id if (N_RE_STATIC_GET..N_RE_STATIC_GET + 14).contains(&id) => {
+            vm.regexp_static_getter(this, (id - N_RE_STATIC_GET) as usize)
+        }
+        id if (N_RE_STATIC_SET..N_RE_STATIC_SET + 14).contains(&id) => {
+            vm.regexp_static_setter(this, (id - N_RE_STATIC_SET) as usize, arg(0))
+        }
         N_NOP => Ok(Val::undef()),
         N_OBJECT => object_ctor(vm, arg(0), construct, new_target),
         N_FUNCTION => vm.create_dynamic_function(args, false, false, callee, new_target, construct),

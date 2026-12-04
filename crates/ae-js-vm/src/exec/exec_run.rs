@@ -191,7 +191,7 @@ impl<'gc> Interp<'gc> {
         symbols: Vec<Option<String>>,
         symbol_registry: Vec<(String, u32)>,
         bigints: Vec<crate::bigint::BigInt>,
-        regexp_statics: [String; 9],
+        regexp_statics: [String; 14],
         prng: u64,
         buffer_registry: ae_gc::FinalizationRegistryId,
     ) -> Result<Self, VmError> {

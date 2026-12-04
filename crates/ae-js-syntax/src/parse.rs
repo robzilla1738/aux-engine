@@ -3171,6 +3171,29 @@ fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
             line: 1,
             column: 1,
         }),
+        // ECMA-262 §12.1.1 — strict-mode reserved names cannot appear as
+        // identifier references at all; `eval`/`arguments` stay readable and
+        // are restricted only at write positions above.
+        Expr::Ident(name)
+            if matches!(
+                name.as_str(),
+                "implements"
+                    | "interface"
+                    | "let"
+                    | "package"
+                    | "private"
+                    | "protected"
+                    | "public"
+                    | "static"
+                    | "yield"
+            ) =>
+        {
+            Err(SyntaxError {
+                message: format!("'{name}' is not a valid identifier in strict mode"),
+                line: 1,
+                column: 1,
+            })
+        }
         Expr::Ident(_)
         | Expr::This
         | Expr::Super

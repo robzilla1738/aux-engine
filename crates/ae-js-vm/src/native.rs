@@ -347,6 +347,8 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
         || id == N_STR_SEARCH
         || id == N_RE_SYM_REPLACE
         || id == N_RE_SYM_SPLIT
+        || id == N_RE_SYM_MATCHALL
+        || id == N_STR_MATCHALL
         || id == N_262_DETACH
 }
 
@@ -531,6 +533,8 @@ pub(crate) const N_STR_MATCH: u32 = 468;
 pub(crate) const N_STR_SEARCH: u32 = 469;
 pub(crate) const N_RE_SYM_REPLACE: u32 = 470;
 pub(crate) const N_RE_SYM_SPLIT: u32 = 471;
+pub(crate) const N_RE_SYM_MATCHALL: u32 = 472;
+pub(crate) const N_STR_MATCHALL: u32 = 473;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -865,6 +869,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         (SYM_SEARCH, "[Symbol.search]", N_RE_SYM_SEARCH),
         (SYM_REPLACE, "[Symbol.replace]", N_RE_SYM_REPLACE),
         (SYM_SPLIT, "[Symbol.split]", N_RE_SYM_SPLIT),
+        (SYM_MATCH_ALL, "[Symbol.matchAll]", N_RE_SYM_MATCHALL),
     ] {
         let f = make_fn(scope, name, 1, id, function_proto, false)?;
         def_sym(scope, regexp_proto, sym, f)?;
@@ -1351,6 +1356,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             Method {
                 name: "match",
                 id: N_STR_MATCH,
+                length: 1,
+            },
+            Method {
+                name: "matchAll",
+                id: N_STR_MATCHALL,
                 length: 1,
             },
             Method {
@@ -2508,6 +2518,8 @@ pub(crate) fn call<'gc>(
         N_RE_SYM_SEARCH => vm.regexp_sym_search(this, arg(0)),
         N_RE_SYM_REPLACE => vm.regexp_sym_replace(this, arg(0), arg(1)),
         N_RE_SYM_SPLIT => vm.regexp_sym_split(this, arg(0), arg(1)),
+        N_RE_SYM_MATCHALL => vm.regexp_sym_match_all(this, arg(0)),
+        N_STR_MATCHALL => vm.string_proto_match_all(this, arg(0)),
         N_STR_MATCH => vm.string_proto_match(this, arg(0)),
         N_STR_SEARCH => vm.string_proto_search(this, arg(0)),
         N_SYMBOL => symbol_ctor(vm, arg(0), construct),

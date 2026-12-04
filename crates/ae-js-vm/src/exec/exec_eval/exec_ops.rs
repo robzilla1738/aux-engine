@@ -20,8 +20,8 @@ use ae_regex::RegExp;
 use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_ARR_ENTRY, ITER_ARR_KEY, ITER_MAP_KEY,
-    ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY, JsCell,
-    KIND_ARGUMENTS, KIND_ARRAY, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ENV, KIND_ERROR,
+    ITER_MAP_VALUE, ITER_RE_MATCHALL, ITER_SET_ENTRY, ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY,
+    JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ENV, KIND_ERROR,
     KIND_FUNCTION, KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET,
     KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE,
     Key, MapEntry, Prop, Slot,
@@ -5228,6 +5228,9 @@ impl<'gc> Interp<'gc> {
             return self.iter_result(Val::undef(), true);
         }
         let mode = self.scope.get(cell).map_err(fail_gc)?.primitive_id;
+        if mode == ITER_RE_MATCHALL {
+            return self.regexp_iterator_step(cell);
+        }
         if mode == ITER_TA_KEY || mode == ITER_TA_ENTRY {
             return self.typed_array_iterator_step(cell, mode);
         }
@@ -6511,6 +6514,25 @@ impl<'gc> Interp<'gc> {
         self.new_regexp(&source, "")
     }
 
+    /// `regexp_create_from` with an explicit flag override for the
+    /// matchAll fallback path, which always constructs global patterns.
+    pub(crate) fn regexp_create_from_with_flags(
+        &mut self,
+        pattern: Val<'gc>,
+        flags: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_regexp(pattern)? {
+            let (source, _) = self.regexp_source(pattern)?;
+            return self.new_regexp(&source, flags);
+        }
+        let source = if self.is_undefined(pattern) {
+            String::new()
+        } else {
+            self.to_string(pattern)?
+        };
+        self.new_regexp(&source, flags)
+    }
+
     /// `RegExpExec` (ECMA-262 §22.2.7.1): the overridable dispatch point for
     /// every regexp consumer — a callable own or inherited `exec` decides,
     /// otherwise the builtin runs after the brand check.
@@ -6875,6 +6897,96 @@ impl<'gc> Interp<'gc> {
         Ok(out)
     }
 
+    /// `RegExp.prototype [Symbol.matchAll]` (ECMA-262 §22.2.6.12): clones the
+    /// regexp through the species constructor preserving flags and lastIndex,
+    /// then answers a live string iterator over the clone.
+    pub(crate) fn regexp_sym_match_all(
+        &mut self,
+        this: Val<'gc>,
+        string: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? {
+            return Err(self.type_error("Symbol.matchAll requires an object receiver"));
+        }
+        let text = self.to_string(string)?;
+        let ctor_val = self.get_str(this, "constructor")?;
+        let species = if self.is_undefined(ctor_val) {
+            self.get_str(self.global_val(), "RegExp")?
+        } else {
+            if !self.is_object(ctor_val)? {
+                return Err(self.type_error("RegExp constructor is not an object"));
+            }
+            let sym_key = PKey::Sym(crate::native::SYM_SPECIES);
+            let sp = self.get(ctor_val, sym_key, ctor_val)?;
+            if self.is_undefined(sp) || self.is_null(sp) {
+                self.get_str(self.global_val(), "RegExp")?
+            } else {
+                sp
+            }
+        };
+        let flags_val = self.get_str(this, "flags")?;
+        let flags = self.to_string(flags_val)?;
+        let flags_arg = self.new_string(&flags)?;
+        let matcher = self.construct(species, vec![this, flags_arg])?;
+        let last = self.get_str(this, "lastIndex")?;
+        let last_num = self.to_number(last)?;
+        self.set_str(matcher, "lastIndex", Val::number(last_num.max(0.0)), false)?;
+        let global = flags.contains('g');
+        let proto = self.iter_proto;
+        let clone_cell = matcher
+            .cell
+            .ok_or_else(|| host("matchAll clone without a cell"))?;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ITER);
+            cell.proto = token.field(proto);
+            cell.target = token.field(clone_cell);
+            cell.primitive_id = ITER_RE_MATCHALL;
+            cell.number = if global { 1.0 } else { 0.0 };
+            cell.text.clone_from(&text);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// The `CreateRegExpStringIterator` step (ECMA-262 §22.2.9.2.1): each
+    /// advance runs RegExpExec on the clone — global matches advance past
+    /// empty hits through the clone's own lastIndex, and non-global regexps
+    /// yield exactly one result before finishing.
+    pub(crate) fn regexp_iterator_step(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (text, global) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (object.text.clone(), object.number == 1.0)
+        };
+        let target = self
+            .scope
+            .read_field(cell, |object| &object.target)
+            .map_err(fail_gc)?;
+        let Some(target) = target else {
+            self.finish_iter(cell)?;
+            return self.iter_result(Val::undef(), true);
+        };
+        let rx = Val::from_cell(target);
+        let result = self.regexp_exec_abstract(rx, &text)?;
+        if result.cell.is_none() {
+            self.finish_iter(cell)?;
+            return self.iter_result(Val::undef(), true);
+        }
+        if !global {
+            self.finish_iter(cell)?;
+            return self.iter_result(result, false);
+        }
+        let matched = self.get_str(result, "0")?;
+        if self.to_string(matched)?.is_empty() {
+            let last = self.get_str(rx, "lastIndex")?;
+            let last_num = self.to_number(last)?;
+            self.set_str(rx, "lastIndex", Val::number(last_num + 1.0), false)?;
+        }
+        self.iter_result(result, false)
+    }
+
     /// `RegExp.prototype [Symbol.search]` (ECMA-262 §22.2.6.9): runs one exec
     /// from the start while preserving the caller-visible lastIndex exactly.
     pub(crate) fn regexp_sym_search(
@@ -6898,6 +7010,42 @@ impl<'gc> Interp<'gc> {
             return Ok(Val::number(-1.0));
         }
         self.get_str(result, "index")
+    }
+
+    /// `String.prototype.matchAll` (ECMA-262 §22.1.3.15): regexps must be
+    /// global — the check observes the flags getter — then delegation runs
+    /// through the well-known method like the other string consumers.
+    pub(crate) fn string_proto_match_all(
+        &mut self,
+        this: Val<'gc>,
+        regexp: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(this) {
+            return Err(self.type_error("String.prototype.matchAll requires a coercible receiver"));
+        }
+        if self.is_object(regexp)? {
+            if self.is_regexp(regexp)? {
+                let flags_val = self.get_str(regexp, "flags")?;
+                let flags = self.to_string(flags_val)?;
+                if !flags.contains('g') {
+                    return Err(self.type_error("matchAll requires a global RegExp"));
+                }
+            }
+            let sym_key = PKey::Sym(crate::native::SYM_MATCH_ALL);
+            let method = self.get(regexp, sym_key, regexp)?;
+            if !self.is_undefined(method) && !self.is_null(method) {
+                if !self.is_callable(method)? {
+                    return Err(self.type_error("Symbol.matchAll is not a function"));
+                }
+                return self.call_value(method, regexp, &[this], CallMode::Call);
+            }
+        }
+        let text = self.to_string(this)?;
+        let pattern = self.regexp_create_from_with_flags(regexp, "g")?;
+        let sym_key = PKey::Sym(crate::native::SYM_MATCH_ALL);
+        let method = self.get(pattern, sym_key, pattern)?;
+        let text_val = self.new_string(&text)?;
+        self.call_value(method, pattern, &[text_val], CallMode::Call)
     }
 
     /// `String.prototype.match` (ECMA-262 §22.1.3.12): delegates to the

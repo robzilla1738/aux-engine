@@ -124,6 +124,7 @@ pub(crate) const ITER_TA_ENTRY: u32 = 7;
 pub(crate) const ITER_ARR_KEY: u32 = 8;
 /// Iterator cursor kind for `Array.prototype.entries` — yields `[index, value]` pairs.
 pub(crate) const ITER_ARR_ENTRY: u32 = 9;
+pub(crate) const ITER_RE_MATCHALL: u32 = 10;
 
 /// `var`
 pub(crate) const BIND_VAR: u8 = 0;

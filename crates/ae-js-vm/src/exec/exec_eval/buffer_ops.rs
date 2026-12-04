@@ -143,6 +143,7 @@ impl<'gc> Interp<'gc> {
             native::N_TA_SLICE => self.ta_slice(this, arg(0), arg(1), args.len() >= 2),
             native::N_TA_FILL => self.ta_fill(this, arg(0), arg(1), arg(2), args.len() >= 3),
             native::N_TA_JOIN => self.ta_join(this, arg(0)),
+            native::N_TA_LOCALE_STR => self.ta_join(this, Val::undef()),
             native::N_TA_REVERSE => self.ta_reverse(this),
             native::N_TA_INDEX_OF => self.ta_search(this, arg(0), arg(1), false),
             native::N_TA_INCLUDES => self.ta_search(this, arg(0), arg(1), true),

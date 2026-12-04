@@ -3435,6 +3435,28 @@ impl<'gc> Interp<'gc> {
         } else {
             (value::undef(), None, false, Val::undef())
         };
+        // ECMA-262 §13.3.7.1 — the home object is lexical: an arrow created
+        // inside a method or field initializer inherits the enclosing frame's
+        // home binding so `super` resolves identically inside and outside the
+        // arrow. The capture is transitive because nested arrows copy it again.
+        let arrow_home = if meta.arrow {
+            let owner_index = self
+                .frames
+                .last()
+                .and_then(|frame| frame.this_owner)
+                .unwrap_or_else(|| self.frames.len().saturating_sub(1));
+            self.frames
+                .get(owner_index)
+                .and_then(|frame| frame.callee.cell)
+                .and_then(|cell| {
+                    self.scope
+                        .read_field(cell, |object| &object.home)
+                        .ok()
+                        .flatten()
+                })
+        } else {
+            None
+        };
         let target_cell = target.cell;
         let target_bits = target.bits;
         let name = meta.name.clone();
@@ -3462,6 +3484,7 @@ impl<'gc> Interp<'gc> {
             cell.captured_this = token.field_option(this_cell);
             cell.captured_target_imm = target_bits;
             cell.captured_target = token.field_option(target_cell);
+            cell.home = token.field_option(arrow_home);
             cell
         })?;
         let function = Val::from_cell(cell);

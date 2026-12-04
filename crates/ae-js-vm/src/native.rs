@@ -341,6 +341,7 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
         || (N_SAB_CTOR..=N_ATOMICS_PAUSE).contains(&id)
         || (N_TA_KEYS..=N_TA_WITH).contains(&id)
         || id == N_TA_ABSTRACT
+        || id == N_TA_LOCALE_STR
         || id == N_RE_G_FLAGS
         || id == N_RE_G_SOURCE
         || id == N_RE_G_GLOBAL
@@ -509,6 +510,7 @@ pub(crate) const N_ATOMICS_PAUSE: u32 = 821;
 pub(crate) const N_STR_CONCAT: u32 = 822;
 /// `String.prototype.lastIndexOf`.
 pub(crate) const N_STR_LAST_INDEX_OF: u32 = 823;
+pub(crate) const N_TA_LOCALE_STR: u32 = 824;
 pub(crate) const N_ERR_TO_STRING: u32 = 94;
 pub(crate) const N_SYM_FOR: u32 = 95;
 pub(crate) const N_SYM_KEY_FOR: u32 = 96;
@@ -1488,7 +1490,17 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 0,
             },
             Method {
+                name: "toLocaleLowerCase",
+                id: N_STR_LOWER,
+                length: 0,
+            },
+            Method {
                 name: "toUpperCase",
+                id: N_STR_UPPER,
+                length: 0,
+            },
+            Method {
+                name: "toLocaleUpperCase",
                 id: N_STR_UPPER,
                 length: 0,
             },
@@ -3185,10 +3197,20 @@ pub(crate) fn call<'gc>(
         N_STR_INCLUDES => str_includes(vm, this, arg(0), arg(1)),
         N_STR_SPLIT => str_split(vm, this, arg(0), arg(1), args.len() >= 2),
         N_STR_LOWER => {
+            if vm.is_nullish(this) {
+                return Err(
+                    vm.type_error("String.prototype.toLowerCase called on null or undefined")
+                );
+            }
             let text = vm.string_of(this)?.to_lowercase();
             vm.new_string(&text)
         }
         N_STR_UPPER => {
+            if vm.is_nullish(this) {
+                return Err(
+                    vm.type_error("String.prototype.toUpperCase called on null or undefined")
+                );
+            }
             let text = vm.string_of(this)?.to_uppercase();
             vm.new_string(&text)
         }
@@ -8144,6 +8166,11 @@ fn install_buffers<'gc>(
                 name: "join",
                 id: N_TA_JOIN,
                 length: 1,
+            },
+            Method {
+                name: "toLocaleString",
+                id: N_TA_LOCALE_STR,
+                length: 0,
             },
             Method {
                 name: "reverse",

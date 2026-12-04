@@ -7063,6 +7063,11 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(false);
         };
+        if self.kind(cell)? == KIND_PROXY {
+            // HasOwnProperty reads the object's full `[[GetOwnProperty]]`
+            // (ECMA-262 §7.3.13) — for proxies the trap decides presence.
+            return Ok(self.proxy_get_own_property(cell, key)?.is_some());
+        }
         self.cell_has(cell, key)
     }
 

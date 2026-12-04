@@ -1165,7 +1165,19 @@ impl Parser {
                 }
                 Some(0)
             }
-            'x' => return self.hex_digits(2),
+            'x' => {
+                // ECMA-262 B.1.2 — in non-unicode mode a malformed hex escape
+                // degrades to the literal character rather than an error.
+                if !unicode {
+                    let save = self.i;
+                    if let Ok(v) = self.hex_digits(2) {
+                        return Ok(v);
+                    }
+                    self.i = save;
+                    return Ok(cp);
+                }
+                return self.hex_digits(2);
+            }
             'u' => {
                 if self.peek() == Some(u32::from('{')) {
                     if !unicode {
@@ -1177,6 +1189,14 @@ impl Parser {
                     if cp > 0x10_ffff {
                         return Err(self.err("code point out of range"));
                     }
+                    return Ok(cp);
+                }
+                if !unicode {
+                    let save = self.i;
+                    if let Ok(v) = self.unicode_escape_sequence(false) {
+                        return Ok(v);
+                    }
+                    self.i = save;
                     return Ok(cp);
                 }
                 return self.unicode_escape_sequence(unicode);

@@ -382,6 +382,7 @@ pub(crate) const N_BOOL_VALUE_OF: u32 = 79;
 pub(crate) const N_RE_TEST: u32 = 80;
 pub(crate) const N_RE_EXEC: u32 = 81;
 pub(crate) const N_RE_TO_STRING: u32 = 82;
+pub(crate) const N_RE_COMPILE: u32 = 524;
 pub(crate) const N_MATH_ABS: u32 = 83;
 pub(crate) const N_MATH_FLOOR: u32 = 84;
 pub(crate) const N_MATH_CEIL: u32 = 85;
@@ -1514,6 +1515,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 name: "toString",
                 id: N_RE_TO_STRING,
                 length: 0,
+            },
+            Method {
+                name: "compile",
+                id: N_RE_COMPILE,
+                length: 2,
             },
         ],
     )?;
@@ -2947,6 +2953,7 @@ pub(crate) fn call<'gc>(
         N_NUM_TO_FIXED => number_to_fixed(vm, this, arg(0)),
         N_BOOL_TO_STRING | N_BOOL_VALUE_OF => Ok(Val::bool(vm.bool_of(this)?)),
         N_RE_TEST => regexp_test(vm, this, arg(0)),
+        N_RE_COMPILE => vm.regexp_compile_method(this, arg(0), arg(1)),
         N_RE_EXEC => regexp_exec_builtin(vm, this, arg(0)),
         N_RE_TO_STRING => regexp_to_string(vm, this),
         N_MATH_ABS => Ok(Val::number(vm.to_number(arg(0))?.abs())),

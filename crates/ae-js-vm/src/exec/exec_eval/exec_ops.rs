@@ -6385,6 +6385,52 @@ impl<'gc> Interp<'gc> {
         })
     }
 
+    /// Legacy `RegExp.prototype.compile` (ECMA-262 §B.2.4.1): reinitializes
+    /// the receiver in place — pattern and flags replace the stored source
+    /// exactly as construction would, and lastIndex resets to zero.
+    pub(crate) fn regexp_compile_method(
+        &mut self,
+        this: Val<'gc>,
+        pattern: Val<'gc>,
+        flags: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_regexp(this)? {
+            return Err(self.type_error("RegExp.prototype.compile requires a RegExp receiver"));
+        }
+        let (source, flag_text) = if self.is_regexp(pattern)? {
+            if !self.is_undefined(flags) {
+                return Err(
+                    self.type_error("Cannot supply flags when compiling a RegExp from another")
+                );
+            }
+            self.regexp_source(pattern)?
+        } else {
+            let source = if self.is_undefined(pattern) {
+                String::new()
+            } else {
+                self.to_string(pattern)?
+            };
+            let flag_text = if self.is_undefined(flags) {
+                String::new()
+            } else {
+                self.to_string(flags)?
+            };
+            (source, flag_text)
+        };
+        RegExp::compile(&source, &flag_text).map_err(|err| self.syntax_error(&err.to_string()))?;
+        let Some(cell) = this.cell else {
+            return Err(host("regexp missing"));
+        };
+        self.scope
+            .mutate_cell(cell, |object, _| {
+                object.text.clone_from(&source);
+                object.flags.clone_from(&flag_text);
+                object.number = 0.0;
+            })
+            .map_err(fail_gc)?;
+        Ok(this)
+    }
+
     pub(crate) fn regexp_test(
         &mut self,
         re: Val<'gc>,

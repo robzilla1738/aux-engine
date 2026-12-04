@@ -64,6 +64,12 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn type_name(&mut self, val: Val<'gc>) -> Result<String, Fail<'gc>> {
+        // Spec: ECMA-262 §B.5.2 — [[IsHTMLDDA]] objects report `undefined`.
+        if let Some(cell) = val.cell {
+            if self.kind(cell)? == crate::cell::KIND_HTMLDDA {
+                return Ok("undefined".to_owned());
+            }
+        }
         if self.is_callable(val)? {
             return Ok("function".to_owned());
         }
@@ -442,6 +448,12 @@ impl<'gc> Interp<'gc> {
             return Ok(!bigint.is_zero());
         }
         if self.is_object(val)? {
+            // Spec: ECMA-262 §B.5.3 — [[IsHTMLDDA]] objects are falsy.
+            if let Some(cell) = val.cell {
+                if self.kind(cell)? == crate::cell::KIND_HTMLDDA {
+                    return Ok(false);
+                }
+            }
             return Ok(true);
         }
         if let Some(text) = self.primitive_string(val)? {
@@ -769,6 +781,17 @@ impl<'gc> Interp<'gc> {
             return Ok(true);
         }
         if self.is_nullish(left) && self.is_nullish(right) {
+            return Ok(true);
+        }
+        // Spec: ECMA-262 §B.5.4 — an [[IsHTMLDDA]] object compares equal to
+        // null and undefined under loose equality.
+        let dda = |v: Val<'gc>| -> Result<bool, Fail<'gc>> {
+            Ok(match v.cell {
+                Some(cell) => self.kind(cell)? == crate::cell::KIND_HTMLDDA,
+                None => false,
+            })
+        };
+        if (dda(left)? && self.is_nullish(right)) || (dda(right)? && self.is_nullish(left)) {
             return Ok(true);
         }
         // Spec: ECMA-262 §7.2.14 `BigInt` steps (vs String via `StringToBigInt`,

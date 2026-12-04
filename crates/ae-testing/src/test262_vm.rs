@@ -540,7 +540,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
             Some("weak references/finalization or a host-exposed GC hook are absent")
         }
         "Float16Array" => Some("Float16Array is absent from ae-js-vm"),
-        "IsHTMLDDA" => Some("the IsHTMLDDA host object is unavailable"),
 
         "json-parse-with-source" => Some("JSON parse source text access is absent from ae-js-vm"),
         "Math.sumPrecise" => Some("Math.sumPrecise is absent from ae-js-vm"),

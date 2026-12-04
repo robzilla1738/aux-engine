@@ -105,6 +105,11 @@ pub(crate) const KIND_GENERATOR: u8 = 30;
 /// `parent` is the handler object, and `iter_done` is the revoked flag: once
 /// revoked both references are cleared and every internal method throws.
 pub(crate) const KIND_PROXY: u8 = 31;
+/// The legacy `document.all` shape (ECMA-262 §B.5.1): an ordinary object in
+/// every internal-method respect except the three [[IsHTMLDDA]] behaviors —
+/// typeof reports `undefined`, loose equality treats it as nullish, and
+/// boolean conversion answers false.
+pub(crate) const KIND_HTMLDDA: u8 = 32;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

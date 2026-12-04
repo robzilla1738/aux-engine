@@ -2296,6 +2296,13 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         true,
     )?;
 
+    // test262 host contract: the [[IsHTMLDDA]] object emulates `document.all`
+    // for the annex-B emulation tests — an ordinary object in every respect
+    // except the three typeof/equality/truthiness behaviors its kind carries.
+    let htmldda = blank(scope, crate::cell::KIND_HTMLDDA)?;
+    set_proto(scope, htmldda, object_proto)?;
+    def_gc(scope, host_262, "IsHTMLDDA", htmldda, true, false, true)?;
+
     // %Proxy% (ECMA-262 §28.2.1) — a constructor with no prototype object:
     // proxy instances derive every behavior from their target through the
     // trap machinery rather than inheriting from a shared prototype.

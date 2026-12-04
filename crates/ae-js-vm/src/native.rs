@@ -3388,7 +3388,7 @@ fn regexp_ctor<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     // ECMA-262 §22.2.4.1: a regexp pattern donates its source in every case;
     // the flags come from the argument when given, else from the pattern.
-    if vm.is_regexp(pattern)? {
+    if vm.is_regexp_spec(pattern)? {
         let (source, pattern_flags) = vm.regexp_source(pattern)?;
         let flag = if vm.is_undefined(flags) {
             pattern_flags

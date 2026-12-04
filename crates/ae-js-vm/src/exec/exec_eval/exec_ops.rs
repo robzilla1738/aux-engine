@@ -6438,6 +6438,20 @@ impl<'gc> Interp<'gc> {
     /// Legacy `RegExp.prototype.compile` (ECMA-262 §B.2.4.1): reinitializes
     /// the receiver in place — pattern and flags replace the stored source
     /// exactly as construction would, and lastIndex resets to zero.
+    /// `IsRegExp` (ECMA-262 §22.2.2.3): the `Symbol.match` property decides
+    /// when present — reading it runs user code — and only its absence falls
+    /// back to the internal brand.
+    pub(crate) fn is_regexp_spec(&mut self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if !self.is_object(val)? {
+            return Ok(false);
+        }
+        let marker = self.get(val, PKey::Sym(crate::native::SYM_MATCH), val)?;
+        if !self.is_undefined(marker) {
+            return self.to_boolean(marker);
+        }
+        self.is_regexp(val)
+    }
+
     pub(crate) fn regexp_compile_method(
         &mut self,
         this: Val<'gc>,
@@ -6475,9 +6489,18 @@ impl<'gc> Interp<'gc> {
             .mutate_cell(cell, |object, _| {
                 object.text.clone_from(&source);
                 object.flags.clone_from(&flag_text);
-                object.number = 0.0;
             })
             .map_err(fail_gc)?;
+        // The lastIndex reset is a strict `[[Set]]` (ECMA-262 §B.2.4.1) — a
+        // non-writable own property throws *after* the source and flags have
+        // already been replaced.
+        self.set(
+            this,
+            PKey::Str("lastIndex".to_owned()),
+            Val::number(0.0),
+            this,
+            true,
+        )?;
         Ok(this)
     }
 

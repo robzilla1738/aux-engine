@@ -611,8 +611,16 @@ impl Compiler {
         if sloppy {
             if let Stmt::Function { func, .. } = stmt {
                 if !func.is_generator && !func.is_async && func.name.is_some() {
+                    // The parser marks statement positions `annex_b: false`
+                    // since the flag tracks block membership — but the
+                    // synthetic block *is* the annex-B production (§B.3.3),
+                    // so the copy compiled here carries the flag itself.
+                    let fixed = Stmt::Function {
+                        func: func.clone(),
+                        annex_b: true,
+                    };
                     self.enter();
-                    self.compile_scope(std::slice::from_ref(stmt), ScopeKind::Block)?;
+                    self.compile_scope(std::slice::from_ref(&fixed), ScopeKind::Block)?;
                     self.leave();
                     return Ok(());
                 }

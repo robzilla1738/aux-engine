@@ -1025,6 +1025,7 @@ mod tests {
             construct: false,
             script: false,
             field_inits: Vec::new(),
+            no_arguments: false,
         }
     }
 
@@ -1235,6 +1236,7 @@ mod tests {
             construct: false,
             script: false,
             field_inits: Vec::new(),
+            no_arguments: false,
         };
         let constants = [Constant::Number(2.0), Constant::Number(4.0)];
         let code = require_code(&func, &constants)?;
@@ -1312,6 +1314,7 @@ mod tests {
             construct: false,
             script: false,
             field_inits: Vec::new(),
+            no_arguments: false,
         };
         let constants = [Constant::Number(1_000_000.0)];
         let code = require_code(&func, &constants)?;
@@ -1879,6 +1882,7 @@ mod tests {
             construct: false,
             script: false,
             field_inits: Vec::new(),
+            no_arguments: false,
         }
     }
 
@@ -1904,6 +1908,7 @@ mod tests {
             construct: false,
             script: false,
             field_inits: Vec::new(),
+            no_arguments: false,
         }
     }
 }

@@ -45,6 +45,10 @@ pub struct ByteFunc {
     pub script: bool,
     /// Instance field initializers, invoked from the constructor (ECMA-262 §15.7.14).
     pub field_inits: Vec<u32>,
+    /// Lexically inside a class field initializer or static block, where the
+    /// `arguments` object does not exist and eval code inheriting this context
+    /// must reject `arguments` as an early error (ECMA-262 §15.7.1).
+    pub no_arguments: bool,
 }
 
 /// Compiled script and the functions it closes over.
@@ -684,6 +688,7 @@ impl Program {
             out.push(u8::from(func.derived));
             out.push(u8::from(func.construct));
             out.push(u8::from(func.script));
+            out.push(u8::from(func.no_arguments));
             write_u32(&mut out, u32_len(func.field_inits.len()));
             for id in &func.field_inits {
                 write_u32(&mut out, *id);
@@ -740,6 +745,7 @@ impl Program {
             let derived = read_u8(bytes, &mut i)? == 1;
             let construct = read_u8(bytes, &mut i)? == 1;
             let script = read_u8(bytes, &mut i)? == 1;
+            let no_arguments = read_u8(bytes, &mut i)? == 1;
             let init_len = read_u32(bytes, &mut i)?;
             let mut field_inits = Vec::new();
             for _ in 0..init_len {
@@ -763,6 +769,7 @@ impl Program {
                 construct,
                 script,
                 field_inits,
+                no_arguments,
             });
         }
         if i != bytes.len() {

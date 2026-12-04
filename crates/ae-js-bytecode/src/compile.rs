@@ -46,7 +46,7 @@ fn err(message: impl Into<String>) -> CompileError {
 /// Returns [`CompileError`] for a statement or expression that cannot be lowered.
 /// The compiler does not skip statements.
 pub fn compile_script(script: &Script) -> Result<Program, CompileError> {
-    compile_script_with_super(script, false, false)
+    compile_script_with_super(script, false, false, false)
 }
 
 /// Compiles eval source with the direct caller's `super` availability.
@@ -63,10 +63,12 @@ pub fn compile_script_with_super(
     script: &Script,
     allow_super_property: bool,
     allow_super_call: bool,
+    no_arguments: bool,
 ) -> Result<Program, CompileError> {
     let mut compiler = Compiler {
         allows_super: allow_super_property,
         allows_super_call: allow_super_call,
+        no_arguments,
         ..Compiler::default()
     };
     compiler.push_func(FuncMeta {
@@ -79,6 +81,7 @@ pub fn compile_script_with_super(
         derived: false,
         construct: false,
         script: true,
+        no_arguments,
     });
     compiler.current = 0;
     compiler.env_depth = 1;
@@ -137,6 +140,7 @@ struct FuncMeta {
     derived: bool,
     construct: bool,
     script: bool,
+    no_arguments: bool,
 }
 
 #[derive(Default)]
@@ -149,6 +153,7 @@ struct Compiler {
     completing: bool,
     allows_super: bool,
     allows_super_call: bool,
+    no_arguments: bool,
     /// Function names already initialized for the active body.
     skip_fn: Vec<String>,
     /// Sloppy annex-B block functions instantiated at block entry — their
@@ -179,6 +184,7 @@ impl Compiler {
             construct: meta.construct,
             script: meta.script,
             field_inits: Vec::new(),
+            no_arguments: meta.no_arguments,
         });
         self.functions.len() - 1
     }
@@ -1766,10 +1772,12 @@ impl Compiler {
             derived: false,
             construct: false,
             script: false,
+            no_arguments: true,
         });
         let saved = self.snapshot();
         self.current = idx;
         self.env_depth = 0;
+        self.no_arguments = true;
         self.loops.clear();
         self.completing = false;
         self.allows_super = true;
@@ -1834,10 +1842,12 @@ impl Compiler {
             derived: false,
             construct: false,
             script: false,
+            no_arguments: true,
         });
         let saved = self.snapshot();
         self.current = idx;
         self.env_depth = 0;
+        self.no_arguments = true;
         self.loops.clear();
         self.completing = false;
         self.allows_super = true;
@@ -1866,6 +1876,7 @@ impl Compiler {
             derived,
             construct: true,
             script: false,
+            no_arguments: false,
         });
         let saved = self.snapshot();
         self.current = idx;
@@ -1957,6 +1968,10 @@ impl Compiler {
             .name
             .clone()
             .or_else(|| hint.map(std::borrow::ToOwned::to_owned));
+        // ECMA-262 §15.7.1 — the arguments-less context of field initializers
+        // propagates lexically into nested arrows but stops at ordinary
+        // functions, which bind an arguments object of their own.
+        let no_arguments = arrow && self.no_arguments;
         let idx = self.push_func(FuncMeta {
             name: inferred,
             length,
@@ -1967,12 +1982,14 @@ impl Compiler {
             derived,
             construct: construct && !func.is_async && !func.is_generator,
             script: false,
+            no_arguments,
         });
         let saved = self.snapshot();
         self.current = idx;
         self.env_depth = 0;
         self.loops.clear();
         self.completing = false;
+        self.no_arguments = no_arguments;
         self.allows_super = matches!(role, Role::Method | Role::Constructor { .. })
             || (arrow && saved.allows_super);
         self.allows_super_call = matches!(role, Role::Constructor { derived: true })
@@ -2559,6 +2576,7 @@ impl Compiler {
             completing: self.completing,
             allows_super: self.allows_super,
             allows_super_call: self.allows_super_call,
+            no_arguments: self.no_arguments,
             skip_len: self.skip_fn.len(),
             pending_receiver: self.pending_receiver,
         }
@@ -2571,6 +2589,7 @@ impl Compiler {
         self.completing = snap.completing;
         self.allows_super = snap.allows_super;
         self.allows_super_call = snap.allows_super_call;
+        self.no_arguments = snap.no_arguments;
         self.skip_fn.truncate(snap.skip_len);
         self.pending_receiver = snap.pending_receiver;
     }
@@ -3814,6 +3833,7 @@ fn check_nested(stmt: &Stmt, strict: bool) -> Result<(), CompileError> {
 }
 
 struct Snap {
+    no_arguments: bool,
     current: usize,
     env_depth: u32,
     loops: Vec<Loop>,
@@ -3957,6 +3977,13 @@ fn binding_contains_arguments(binding: &Binding) -> bool {
             }) || rest.as_deref().is_some_and(binding_contains_arguments)
         }
     }
+}
+
+/// Scans eval-parsed statement lists for lexically-visible `arguments`
+/// references, honoring the ordinary-function boundary (ECMA-262 §15.7.1).
+#[must_use]
+pub fn script_contains_arguments(body: &[Stmt]) -> bool {
+    body.iter().any(stmt_contains_arguments)
 }
 
 fn stmt_contains_arguments(stmt: &Stmt) -> bool {

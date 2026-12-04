@@ -8487,7 +8487,7 @@ impl<'gc> Interp<'gc> {
             body: vec![ae_js_syntax::Stmt::Expr(ae_js_syntax::Expr::Function(func))],
             strict: false,
         };
-        let compiled = compile_script_with_super(&script, false, false)
+        let compiled = compile_script_with_super(&script, false, false, false)
             .map_err(|err| self.syntax_error(&err.to_string()))?;
         let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
 
@@ -8941,8 +8941,25 @@ impl<'gc> Interp<'gc> {
         }
         let allow_super_property = direct && caller_super_property;
         let allow_super_call = direct && caller_super_call;
-        let compiled = compile_script_with_super(&script, allow_super_property, allow_super_call)
-            .map_err(|err| self.syntax_error(&err.to_string()))?;
+        // ECMA-262 §15.7.1 — direct eval inside a class field initializer or
+        // static block inherits the arguments-less lexical context, so its
+        // source text is scanned before any compilation or execution.
+        let caller_no_arguments = direct
+            && self
+                .frames
+                .get(caller_index)
+                .is_some_and(|frame| self.meta(frame.func).is_ok_and(|meta| meta.no_arguments));
+        if caller_no_arguments && ae_js_bytecode::script_contains_arguments(&script.body) {
+            return Err(self
+                .syntax_error("'arguments' is not allowed in class field initializer eval code"));
+        }
+        let compiled = compile_script_with_super(
+            &script,
+            allow_super_property,
+            allow_super_call,
+            caller_no_arguments,
+        )
+        .map_err(|err| self.syntax_error(&err.to_string()))?;
         let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
 
         // Spec: ECMA-262 §19.2.1.1 steps 16–18. Both direct and indirect eval
@@ -9086,8 +9103,25 @@ impl<'gc> Interp<'gc> {
         }
         let allow_super_property = direct && caller_super_property;
         let allow_super_call = direct && caller_super_call;
-        let compiled = compile_script_with_super(&script, allow_super_property, allow_super_call)
-            .map_err(|err| self.syntax_error(&err.to_string()))?;
+        // ECMA-262 §15.7.1 — direct eval inside a class field initializer or
+        // static block inherits the arguments-less lexical context, so its
+        // source text is scanned before any compilation or execution.
+        let caller_no_arguments = direct
+            && self
+                .frames
+                .get(caller_index)
+                .is_some_and(|frame| self.meta(frame.func).is_ok_and(|meta| meta.no_arguments));
+        if caller_no_arguments && ae_js_bytecode::script_contains_arguments(&script.body) {
+            return Err(self
+                .syntax_error("'arguments' is not allowed in class field initializer eval code"));
+        }
+        let compiled = compile_script_with_super(
+            &script,
+            allow_super_property,
+            allow_super_call,
+            caller_no_arguments,
+        )
+        .map_err(|err| self.syntax_error(&err.to_string()))?;
         let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
 
         // Spec: ECMA-262 §19.2.1.1 steps 16–18. Both direct and indirect eval

@@ -1096,6 +1096,7 @@ impl<'gc> Interp<'gc> {
             is_async: func.is_async,
             is_generator: func.is_generator,
             field_inits: func.field_inits.clone(),
+            no_arguments: func.no_arguments,
         })
     }
 

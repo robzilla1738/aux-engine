@@ -6713,11 +6713,16 @@ fn json_parse<'gc>(
     text: Val<'gc>,
     reviver: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    if !vm.is_undefined(reviver) {
-        return Err(vm.type_error("JSON.parse reviver is not supported"));
-    }
     let text = vm.to_string(text)?;
-    parse_json(vm, &text)
+    let parsed = parse_json(vm, &text)?;
+    if vm.is_callable(reviver)? {
+        // §25.5.1 step 8-10: the root internalizes through a fresh wrapper
+        // object under the empty key, exactly like nested properties.
+        let holder = vm.new_object()?;
+        vm.create_data_property_or_throw(holder, &PKey::Str(String::new()), parsed)?;
+        return vm.json_internalize(holder, "", reviver);
+    }
+    Ok(parsed)
 }
 
 fn json_stringify<'gc>(

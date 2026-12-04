@@ -6528,6 +6528,47 @@ impl<'gc> Interp<'gc> {
         self.new_regexp(&source, flags)
     }
 
+    /// `InternalizeJSONProperty` (ECMA-262 §25.5.1.1): post-order reviver
+    /// walk — children internalize before their holder's own reviver call,
+    /// an undefined result deletes the property, anything else replaces it
+    /// through an ordinary data definition.
+    pub(crate) fn json_internalize(
+        &mut self,
+        holder: Val<'gc>,
+        key: &str,
+        reviver: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let value = self.get_str(holder, key)?;
+        if self.is_object(value)? {
+            if self.is_array(value)? {
+                let len = value::to_uint32(self.length_of(value)?);
+                for index in 0..len {
+                    let name = index.to_string();
+                    let item = self.json_internalize(value, &name, reviver)?;
+                    // Elements write through their canonical index key — the
+                    // string form would miss the array element storage.
+                    if self.is_undefined(item) {
+                        let _ = self.delete(value, PKey::Index(index), false);
+                    } else {
+                        self.create_data_property(value, &PKey::Index(index), item)?;
+                    }
+                }
+            } else {
+                let keys = self.own_keys(value, true)?;
+                for name in keys {
+                    let item = self.json_internalize(value, &name, reviver)?;
+                    if self.is_undefined(item) {
+                        let _ = self.delete(value, PKey::Str(name), false);
+                    } else {
+                        self.create_data_property(value, &PKey::Str(name), item)?;
+                    }
+                }
+            }
+        }
+        let key_val = self.new_string(key)?;
+        self.call_value(reviver, holder, &[key_val, value], CallMode::Call)
+    }
+
     /// `RegExpExec` (ECMA-262 §22.2.7.1): the overridable dispatch point for
     /// every regexp consumer — a callable own or inherited `exec` decides,
     /// otherwise the builtin runs after the brand check.

@@ -2160,6 +2160,17 @@ impl<'a> Parser<'a> {
             let (key, name_hint, kind, method_async, async_generator) =
                 self.parse_class_key(depth)?;
             let method_generator = method_generator || async_generator;
+            // ECMA-262 §15.7.1: static elements literally named `prototype`
+            // are an early error; computed spellings fail at evaluation when
+            // the define conflicts with the constructor property.
+            if is_static
+                && matches!(
+                    &key,
+                    PropKey::Ident(text) | PropKey::String(text) if text == "prototype"
+                )
+            {
+                return Err(self.err("static class elements may not be named 'prototype'"));
+            }
             // ECMA-262 §15.7: the field/method decision is lexical. Getters
             // and setters are always methods; anything else whose next token
             // is not `(` is a field — the element terminates by semicolon,

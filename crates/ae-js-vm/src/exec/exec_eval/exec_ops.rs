@@ -50,9 +50,9 @@ enum Numeric {
 pub(in crate::exec) struct PropView {
     index: usize,
     accessor: bool,
-    writable: bool,
+    pub(in crate::exec) writable: bool,
     enumerable: bool,
-    configurable: bool,
+    pub(in crate::exec) configurable: bool,
     imm: u64,
     edge: u32,
     getter: u32,

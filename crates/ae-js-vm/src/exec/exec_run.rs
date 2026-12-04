@@ -753,6 +753,24 @@ impl<'gc> Interp<'gc> {
                 if attrs & 8 != 0 {
                     self.set_function_name_runtime(value, &key, "")?;
                 }
+                // DefineMethodProperty runs [[DefineOwnProperty]] validation:
+                // overwriting a non-configurable own property — the class
+                // constructor's own `prototype` in particular — is a
+                // TypeError (ECMA-262 §15.7.14, §10.1.6.3).
+                // Incompatibility per [[DefineOwnProperty]] validation: a
+                // non-configurable, non-writable data property cannot become
+                // writable or configurable, which is exactly the shape of a
+                // method definition colliding with the constructor's own
+                // `prototype` (ECMA-262 §10.1.6.3).
+                let writable = attrs & 1 != 0;
+                let configurable = attrs & 4 != 0;
+                if let Some(cell) = obj.cell
+                    && let Some(view) = self.prop_at(cell, &key)?
+                    && !view.configurable
+                    && (configurable || (writable && !view.writable))
+                {
+                    return Err(self.type_error("Cannot redefine a non-configurable property"));
+                }
                 self.def_val(
                     cell,
                     &key,

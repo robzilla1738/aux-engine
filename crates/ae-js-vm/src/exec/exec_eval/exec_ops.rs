@@ -5207,12 +5207,9 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn iter_close(&mut self, iter: Val<'gc>) -> Result<(), Fail<'gc>> {
-        if self.iter_exhausted(iter)? {
-            return Ok(());
-        }
-        // ECMA-262 §7.4.9 IteratorClose: with no return method the close is
-        // a no-op and the iterator keeps its position — array iterators
-        // continue after early-exit scans. Only a real return call closes.
+        // ECMA-262 §7.4.9 IteratorClose invokes `return` on every call —
+        // there is no close latch in the spec. Engine-internal exhaustion
+        // state gates only implicit iteration, never explicit closes.
         let ret = self.get_str(iter, "return")?;
         if !self.is_callable(ret)? {
             return Ok(());
@@ -10092,17 +10089,6 @@ impl<'gc> Interp<'gc> {
     fn mark_closed(&mut self, iter: Val<'gc>) -> Result<(), Fail<'gc>> {
         let Some(cell) = iter.cell else { return Ok(()) };
         self.finish_iter(cell)
-    }
-
-    fn iter_exhausted(&self, iter: Val<'gc>) -> Result<bool, Fail<'gc>> {
-        let Some(cell) = iter.cell else {
-            return Ok(true);
-        };
-        if self.closed_iters.contains(&cell.compressed().raw()) {
-            return Ok(true);
-        }
-        let object = self.scope.get(cell).map_err(fail_gc)?;
-        Ok(object.kind == KIND_ITER && object.iter_done)
     }
 
     fn regexp_parts(&mut self, re: Val<'gc>) -> Result<(String, String, f64), Fail<'gc>> {

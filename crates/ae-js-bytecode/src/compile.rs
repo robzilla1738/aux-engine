@@ -1015,7 +1015,6 @@ impl Compiler {
         let _ = self.jump(loop_pc);
         let close_pc = self.here()?;
         self.patch(done, close_pc)?;
-        self.emit(Op::IterClose { iter });
         let end_pc = self.here()?;
         self.finish_loop(loop_pc, end_pc)
     }
@@ -1103,7 +1102,6 @@ impl Compiler {
         let _ = self.jump(loop_pc);
         let close_pc = self.here()?;
         self.patch(skip_body, close_pc)?;
-        self.emit(Op::IterClose { iter });
         let end_pc = self.here()?;
         self.finish_loop(loop_pc, end_pc)
     }
@@ -3115,8 +3113,27 @@ impl Compiler {
                         _ => count += 1,
                     }
                 }
+                // IteratorClose semantics mirror `bind` for declarations:
+                // the close fires exactly when the pattern completes without
+                // observing `done: true`.  Hole paths chain directly into the
+                // next hole — or past the rest loop — so an exhausted
+                // iterator is never stepped again and never closed
+                // (ECMA-262 §13.15.5.3).
+                let n = items.len();
+                let last_consume = items
+                    .iter()
+                    .rposition(|item| !matches!(item, Some(Expr::Spread(_))));
+                let rest_arr = if rest.is_some() {
+                    let arr = self.reg()?;
+                    self.emit(Op::Array { dst: arr });
+                    Some(arr)
+                } else {
+                    None
+                };
+                let mut pending_hole_chain: Option<usize> = None;
                 let mut seen = 0usize;
-                for item in items {
+                for (idx, item) in items.iter().enumerate() {
+                    let last = Some(idx) == last_consume;
                     match item {
                         None => {
                             let value = self.reg()?;
@@ -3125,9 +3142,18 @@ impl Compiler {
                                 iter,
                                 done_pc: 0,
                             });
+                            if last && rest.is_none() {
+                                self.emit(Op::IterClose { iter });
+                            }
                             let next = self.jump(0);
                             let hole_pc = self.here()?;
                             self.patch(done, hole_pc)?;
+                            if let Some(chain) = pending_hole_chain.take() {
+                                self.patch(chain, hole_pc)?;
+                            }
+                            if !last || rest.is_some() {
+                                pending_hole_chain = Some(self.jump(0));
+                            }
                             let join = self.here()?;
                             self.patch(next, join)?;
                         }
@@ -3147,19 +3173,27 @@ impl Compiler {
                                 self.apply_default(default, value, expr_hint(target))?;
                             self.bind_assign_target(target, live_value)?;
                             self.close_region_end(try_at, iter)?;
+                            if last && rest.is_none() {
+                                self.emit(Op::IterClose { iter });
+                            }
                             let next = self.jump(0);
                             // Hole path: exhausted iterator — the value is
                             // undefined, then the default applies when present
-                            // (ECMA-262 §14.3.3.1).
+                            // (ECMA-262 §14.3.3.1).  No close region: errors
+                            // after exhaustion propagate without closing.
                             let hole_pc = self.here()?;
                             self.patch(done, hole_pc)?;
+                            if let Some(chain) = pending_hole_chain.take() {
+                                self.patch(chain, hole_pc)?;
+                            }
                             let undef = self.reg()?;
                             self.emit(Op::LoadUndef { dst: undef });
-                            let try_at = self.close_region_start();
                             let hole_value =
                                 self.apply_default(default, undef, expr_hint(target))?;
                             self.bind_assign_target(target, hole_value)?;
-                            self.close_region_end(try_at, iter)?;
+                            if !last || rest.is_some() {
+                                pending_hole_chain = Some(self.jump(0));
+                            }
                             let join = self.here()?;
                             self.patch(next, join)?;
                         }
@@ -3167,9 +3201,11 @@ impl Compiler {
                 }
                 let _ = count;
                 let _ = seen;
+                if n == 0 && rest.is_none() {
+                    self.emit(Op::IterClose { iter });
+                }
                 if let Some(rest) = rest {
-                    let arr = self.reg()?;
-                    self.emit(Op::Array { dst: arr });
+                    let arr = rest_arr.ok_or_else(|| err("missing rest array"))?;
                     let loop_pc = self.here()?;
                     let value = self.reg()?;
                     let done = self.emit(Op::IterStep {
@@ -3181,13 +3217,15 @@ impl Compiler {
                     let _ = self.jump(loop_pc);
                     let end_pc = self.here()?;
                     self.patch(done, end_pc)?;
-                    let try_at = self.close_region_start();
+                    if let Some(chain) = pending_hole_chain.take() {
+                        self.patch(chain, end_pc)?;
+                    }
+                    // The rest loop always ends exhausted — no close.
                     self.bind_assign_target(&rest, arr)?;
-                    self.close_region_end(try_at, iter)?;
                 }
-                self.emit(Op::IterClose { iter });
                 Ok(())
             }
+
             Expr::Object(props) => {
                 self.emit(Op::RequireCoercible { src });
                 let mut excluded = Vec::new();
@@ -3290,14 +3328,37 @@ impl Compiler {
             Binding::Array { elements, rest } => {
                 let iter = self.reg()?;
                 self.emit(Op::GetIterator { dst: iter, src });
-                for element in elements {
+                // IteratorClose fires exactly when the pattern completes
+                // without observing `done: true` (ECMA-262 §14.3.3.1: close
+                // unless the record is exhausted).  The control flow encodes the spec's
+                // [[done]] bit precisely: once a step observes exhaustion,
+                // control chains directly into the hole path of every later
+                // element — no further `next` calls happen, and no close is
+                // emitted on those paths.  The only non-exhausted completion
+                // is the final element's live path, which closes after its
+                // binding work.  Hole-path binding work is not close-guarded:
+                // errors there propagate while [[done]] is already true.
+                let n = elements.len();
+                // The rest array is created up front: creating it runs no
+                // user code, and hoisting it lets an exhausted hole path skip
+                // the rest loop entirely — stepping an exhausted iterator
+                // again would be observable through extra `next` calls.
+                let rest_arr = if rest.is_some() {
+                    let arr = self.reg()?;
+                    self.emit(Op::Array { dst: arr });
+                    Some(arr)
+                } else {
+                    None
+                };
+                let mut pending_hole_chain: Option<usize> = None;
+                for (idx, element) in elements.iter().enumerate() {
+                    let last = idx + 1 == n;
                     let value = self.reg()?;
                     let done = self.emit(Op::IterStep {
                         dst: value,
                         iter,
                         done_pc: 0,
                     });
-                    let use_value = self.here()?;
                     if let Some(element) = element {
                         let try_at = self.close_region_start();
                         let value = self.apply_default(
@@ -3308,33 +3369,46 @@ impl Compiler {
                         self.bind(&element.binding, value, dest)?;
                         self.close_region_end(try_at, iter)?;
                     }
+                    if last && rest.is_none() {
+                        self.emit(Op::IterClose { iter });
+                    }
                     let next = self.jump(0);
                     let hole_pc = self.here()?;
                     self.patch(done, hole_pc)?;
+                    if let Some(chain) = pending_hole_chain.take() {
+                        self.patch(chain, hole_pc)?;
+                    }
                     if let Some(element) = element {
                         // An exhausted iterator still initializes the element
                         // binding — to the default when present, otherwise to
                         // undefined (ECMA-262 §14.3.3.1: if [[done]] is true
                         // the value is undefined, then BindingInitialization
-                        // runs unconditionally).
+                        // runs unconditionally).  No close region here: the
+                        // iterator is already exhausted, so errors propagate
+                        // without closing.
                         let undef = self.reg()?;
                         self.emit(Op::LoadUndef { dst: undef });
-                        let try_at = self.close_region_start();
                         let value = self.apply_default(
                             element.default.as_ref(),
                             undef,
                             Self::binding_hint(&element.binding),
                         )?;
                         self.bind(&element.binding, value, dest)?;
-                        self.close_region_end(try_at, iter)?;
+                    }
+                    if !last || rest.is_some() {
+                        pending_hole_chain = Some(self.jump(0));
                     }
                     let join = self.here()?;
                     self.patch(next, join)?;
-                    let _ = use_value;
+                }
+                if n == 0 && rest.is_none() {
+                    // The empty pattern performs no steps, so the iterator is
+                    // never exhausted and the close is unconditional
+                    // (ECMA-262 §14.3.3.1).
+                    self.emit(Op::IterClose { iter });
                 }
                 if let Some(rest) = rest {
-                    let arr = self.reg()?;
-                    self.emit(Op::Array { dst: arr });
+                    let arr = rest_arr.ok_or_else(|| err("missing rest array"))?;
                     let loop_pc = self.here()?;
                     let value = self.reg()?;
                     let done = self.emit(Op::IterStep {
@@ -3346,11 +3420,16 @@ impl Compiler {
                     let _ = self.jump(loop_pc);
                     let end_pc = self.here()?;
                     self.patch(done, end_pc)?;
-                    let try_at = self.close_region_start();
+                    if let Some(chain) = pending_hole_chain.take() {
+                        // An already-exhausted iterator skips the rest loop;
+                        // the pre-created array is empty, exactly as if the
+                        // loop had run zero iterations.
+                        self.patch(chain, end_pc)?;
+                    }
+                    // The rest loop always ends exhausted, so binding errors
+                    // after it propagate without a close.
                     self.bind(rest, arr, dest)?;
-                    self.close_region_end(try_at, iter)?;
                 }
-                self.emit(Op::IterClose { iter });
                 Ok(())
             }
             Binding::Object { props, rest } => {

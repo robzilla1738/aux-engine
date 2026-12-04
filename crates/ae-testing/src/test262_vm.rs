@@ -545,7 +545,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "regexp-duplicate-named-groups" => {
             Some("duplicate named capture groups are not implemented by ae-regex")
         }
-        "regexp-match-indices" => Some("RegExp match indices are absent from ae-js-vm"),
         "regexp-modifiers" => Some("the requested RegExp syntax is not implemented by ae-regex"),
         "SharedArrayBuffer" => Some("SharedArrayBuffer is absent from ae-js-vm"),
         "Temporal" | "canonical-tz" => Some("Temporal/time-zone support is absent from ae-js-vm"),

@@ -346,6 +346,7 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
         || id == N_RE_G_UNICODE
         || id == N_RE_G_UNICODESETS
         || id == N_RE_G_DOTALL
+        || id == N_RE_G_HASINDICES
         || id == N_RE_SYM_MATCH
         || id == N_RE_SYM_SEARCH
         || id == N_STR_MATCH
@@ -533,6 +534,7 @@ pub(crate) const N_RE_G_STICKY: u32 = 462;
 pub(crate) const N_RE_G_UNICODE: u32 = 463;
 pub(crate) const N_RE_G_UNICODESETS: u32 = 464;
 pub(crate) const N_RE_G_DOTALL: u32 = 465;
+pub(crate) const N_RE_G_HASINDICES: u32 = 526;
 pub(crate) const N_RE_SYM_MATCH: u32 = 466;
 pub(crate) const N_RE_SYM_SEARCH: u32 = 467;
 pub(crate) const N_STR_MATCH: u32 = 468;
@@ -909,6 +911,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("unicode", N_RE_G_UNICODE),
         ("unicodeSets", N_RE_G_UNICODESETS),
         ("dotAll", N_RE_G_DOTALL),
+        ("hasIndices", N_RE_G_HASINDICES),
     ] {
         def_accessor(scope, regexp_proto, key, id, function_proto)?;
     }
@@ -2624,6 +2627,7 @@ pub(crate) fn call<'gc>(
         N_RE_G_UNICODE => vm.regexp_flag_getter(this, 'u'),
         N_RE_G_UNICODESETS => vm.regexp_flag_getter(this, 'v'),
         N_RE_G_DOTALL => vm.regexp_flag_getter(this, 's'),
+        N_RE_G_HASINDICES => vm.regexp_flag_getter(this, 'd'),
         N_RE_SYM_MATCH => vm.regexp_sym_match(this, arg(0)),
         N_RE_SYM_SEARCH => vm.regexp_sym_search(this, arg(0)),
         N_RE_SYM_REPLACE => vm.regexp_sym_replace(this, arg(0), arg(1)),
@@ -6671,9 +6675,10 @@ fn regexp_exec_builtin<'gc>(
     text: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let text = vm.to_string(text)?;
+    let has_indices = vm.regexp_flags(this)?.contains('d');
     match vm.regexp_test(this, &text)? {
         None => Ok(Val::null()),
-        Some(found) => vm.regexp_result(&text, &found),
+        Some(found) => vm.regexp_result_flagged(&text, &found, has_indices),
     }
 }
 

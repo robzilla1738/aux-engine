@@ -6625,9 +6625,10 @@ impl<'gc> Interp<'gc> {
         if self.kind(cell)? != KIND_REGEXP {
             return Err(self.type_error("RegExpExec requires a RegExp receiver"));
         }
+        let has_indices = self.regexp_parts(rx)?.1.contains('d');
         match self.regexp_test(rx, text)? {
             None => Ok(Val::null()),
-            Some(found) => self.regexp_result(text, &found),
+            Some(found) => self.regexp_result_flagged(text, &found, has_indices),
         }
     }
 
@@ -7308,10 +7309,16 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(flags.contains(letter)))
     }
 
-    pub(crate) fn regexp_result(
+    /// `regexp_result` with the `/d` indices shape: the result carries an
+    /// `indices` array whose slots mirror the capture positions as
+    /// two-element arrays — undefined for non-participating captures — plus a
+    /// null-prototype `groups` lookup when the pattern declares names
+    /// (ECMA-262 §22.2.7.1 step 36, §22.1.3.2).
+    pub(crate) fn regexp_result_flagged(
         &mut self,
         text: &str,
         found: &ReMatch,
+        has_indices: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let units = utf16_units(text);
         let array = self.new_array()?;
@@ -7350,6 +7357,48 @@ impl<'gc> Interp<'gc> {
             groups_obj
         };
         self.create_data_str(array, "groups", groups_val)?;
+        if has_indices {
+            let indices = self.new_array()?;
+            for (offset, span) in found.spans.iter().enumerate() {
+                let slot = match span {
+                    Some((start, end)) => {
+                        let pair = self.new_array()?;
+                        let s32 = u32::try_from(*start).unwrap_or(u32::MAX);
+                        let e32 = u32::try_from(*end).unwrap_or(u32::MAX);
+                        self.create_data_index(pair, 0, Val::number(f64::from(s32)))?;
+                        self.create_data_index(pair, 1, Val::number(f64::from(e32)))?;
+                        pair
+                    }
+                    None => Val::undef(),
+                };
+                let index = u32::try_from(offset).unwrap_or(u32::MAX);
+                self.create_data_index(indices, index, slot)?;
+            }
+            let index_groups = if found.names.is_empty() {
+                Val::undef()
+            } else {
+                let groups_obj = self.new_object()?;
+                self.set_prototype(groups_obj, Val::null(), true)?;
+                for (index, name) in &found.names {
+                    let capture = usize::from(*index);
+                    let value = match found.spans.get(capture).and_then(|span| span.as_ref()) {
+                        Some((start, end)) => {
+                            let pair = self.new_array()?;
+                            let s32 = u32::try_from(*start).unwrap_or(u32::MAX);
+                            let e32 = u32::try_from(*end).unwrap_or(u32::MAX);
+                            self.create_data_index(pair, 0, Val::number(f64::from(s32)))?;
+                            self.create_data_index(pair, 1, Val::number(f64::from(e32)))?;
+                            pair
+                        }
+                        None => Val::undef(),
+                    };
+                    self.create_data_str(groups_obj, name, value)?;
+                }
+                groups_obj
+            };
+            self.create_data_str(indices, "groups", index_groups)?;
+            self.create_data_str(array, "indices", indices)?;
+        }
         Ok(array)
     }
 
@@ -10107,6 +10156,7 @@ fn to_rematch(item: &ae_regex::Match, compiled: &RegExp) -> ReMatch {
         end: item.end,
         groups,
         names,
+        spans: item.group_spans.clone(),
     }
 }
 

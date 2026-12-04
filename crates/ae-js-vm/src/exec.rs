@@ -910,6 +910,9 @@ pub(crate) struct ReMatch {
     /// Named captures as (1-based group index, canonical name) pairs in
     /// capture-opening order — empty when the pattern declares no names.
     pub names: Vec<(u16, String)>,
+    /// Capture spans parallel to `groups` but INCLUDING group 0 at slot 0 —
+    /// the `/d` result shape reads start/end positions directly.
+    pub spans: Vec<Option<(usize, usize)>>,
 }
 
 pub(crate) enum Hint {

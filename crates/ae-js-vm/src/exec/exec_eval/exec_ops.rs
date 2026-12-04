@@ -2176,14 +2176,30 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn rest_object(
         &mut self,
         src: Val<'gc>,
-        names: &str,
+        keys: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let obj = self.new_object()?;
-        let skip: Vec<String> = names
-            .split('\0')
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect();
+        // The exclusion array holds the keys exactly as they were evaluated
+        // during destructuring; each converts to a property key the same way
+        // the original property access did, so computed keys — strings,
+        // numbers, and symbols alike — exclude precisely (ECMA-262 §13.15.5.1).
+        let mut skip = Vec::new();
+        if self.is_object(keys)? {
+            let len_raw = self.get_str(keys, "length")?;
+            let len_num = self.to_number(len_raw)?;
+            let len = if len_num.is_nan() || len_num <= 0.0 {
+                0u32
+            } else {
+                len_num.floor() as u32
+            };
+            for index in 0..len {
+                let element = self.get_str(keys, &index.to_string())?;
+                if self.is_undefined(element) {
+                    continue;
+                }
+                skip.push(self.to_property_key(element)?);
+            }
+        }
         self.copy_data(src, obj, &skip)?;
         Ok(obj)
     }
@@ -6467,12 +6483,7 @@ impl<'gc> Interp<'gc> {
         Ok(false)
     }
 
-    fn copy_data(
-        &mut self,
-        src: Val<'gc>,
-        dst: Val<'gc>,
-        skip: &[String],
-    ) -> Result<(), Fail<'gc>> {
+    fn copy_data(&mut self, src: Val<'gc>, dst: Val<'gc>, skip: &[PKey]) -> Result<(), Fail<'gc>> {
         if self.is_nullish(src) {
             return Ok(());
         }
@@ -6482,9 +6493,12 @@ impl<'gc> Interp<'gc> {
             self.to_object(src)?
         };
         for key in self.own_property_keys(src)? {
-            if let PKey::Str(text) = &key
-                && skip.iter().any(|name| name == text)
-            {
+            if skip.iter().any(|skip_key| match (skip_key, &key) {
+                (PKey::Index(a), PKey::Index(b)) => a == b,
+                (PKey::Str(a), PKey::Str(b)) => a == b,
+                (PKey::Sym(a), PKey::Sym(b)) => a == b,
+                _ => false,
+            }) {
                 continue;
             }
             if !self

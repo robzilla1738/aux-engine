@@ -2907,11 +2907,14 @@ impl Compiler {
                     match prop {
                         ObjProp::Spread(inner) => rest = Some(inner.clone()),
                         ObjProp::Value { key, value, .. } => {
-                            if let Some(name) = key_string(key) {
-                                excluded.push(name);
-                            }
                             let (target, default) = split_assign_default(value);
                             let key = self.compile_key(key)?;
+                            // The exclusion list carries the evaluated key
+                            // itself, so computed properties exclude their
+                            // runtime value exactly (ECMA-262 §13.15.5.1 —
+                            // the rest object copies every own enumerable key
+                            // not already destructured).
+                            excluded.push(key);
                             let rval = self.reg()?;
                             self.emit(Op::GetProp {
                                 dst: rval,
@@ -2927,9 +2930,16 @@ impl Compiler {
                     }
                 }
                 if let Some(rest) = rest {
-                    let names = self.intern_string(&excluded.join("\0"))?;
+                    let keys = self.reg()?;
+                    self.emit(Op::Array { dst: keys });
+                    for key in &excluded {
+                        self.emit(Op::ArrayElem {
+                            arr: keys,
+                            src: *key,
+                        });
+                    }
                     let dst = self.reg()?;
-                    self.emit(Op::RestObj { dst, src, names });
+                    self.emit(Op::RestObj { dst, src, keys });
                     self.bind_assign_target(&rest, dst)?;
                 }
                 Ok(())
@@ -3061,10 +3071,10 @@ impl Compiler {
                 self.emit(Op::RequireCoercible { src });
                 let mut excluded = Vec::new();
                 for prop in props {
-                    if let Some(name) = key_string(&prop.key) {
-                        excluded.push(name);
-                    }
                     let key = self.compile_key(&prop.key)?;
+                    // Exclusion tracks the evaluated key itself; computed keys
+                    // exclude their runtime value exactly.
+                    excluded.push(key);
                     let value = self.reg()?;
                     self.emit(Op::GetProp {
                         dst: value,
@@ -3079,9 +3089,16 @@ impl Compiler {
                     self.bind(&prop.binding, value, dest)?;
                 }
                 if let Some(rest) = rest {
-                    let names = self.intern_string(&excluded.join("\0"))?;
+                    let keys = self.reg()?;
+                    self.emit(Op::Array { dst: keys });
+                    for key in &excluded {
+                        self.emit(Op::ArrayElem {
+                            arr: keys,
+                            src: *key,
+                        });
+                    }
                     let dst = self.reg()?;
-                    self.emit(Op::RestObj { dst, src, names });
+                    self.emit(Op::RestObj { dst, src, keys });
                     self.bind(rest, dst, dest)?;
                 }
                 Ok(())
@@ -3189,15 +3206,6 @@ fn expr_hint(expr: &Expr) -> Option<&str> {
     match peel(expr) {
         Expr::Ident(name) => Some(name.as_str()),
         _ => None,
-    }
-}
-
-fn key_string(key: &PropKey) -> Option<String> {
-    match key {
-        PropKey::Ident(name) | PropKey::String(name) => Some(name.clone()),
-        PropKey::Number(value) => Some(value.to_string()),
-        PropKey::Computed(_) => None,
-        PropKey::Private(name) => Some(name.clone()),
     }
 }
 

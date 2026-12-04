@@ -573,14 +573,16 @@ pub enum Op {
         /// Flags constant.
         flags: u32,
     },
-    /// Object-rest destructuring. `names` is a `\0`-separated exclusion list.
+    /// Object-rest destructuring. `keys` is a register holding an array of
+    /// the already-evaluated exclusion keys, so computed properties exclude
+    /// their runtime key values exactly.
     RestObj {
         /// Destination register.
         dst: u32,
         /// Source register.
         src: u32,
-        /// Constant-pool string of excluded keys.
-        names: u32,
+        /// Register holding the exclusion-key array.
+        keys: u32,
     },
     /// `debugger`. The host records it and continues.
     Debugger,
@@ -988,7 +990,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
             pattern,
             flags,
         } => words.extend([58, dst, pattern, flags]),
-        Op::RestObj { dst, src, names } => words.extend([59, dst, src, names]),
+        Op::RestObj { dst, src, keys } => words.extend([59, dst, src, keys]),
         Op::Debugger => words.push(60),
         Op::Await { dst, src } => push3(words, 61, dst, src),
         Op::Yield { dst, src, delegate } => words.extend([62, dst, src, delegate]),
@@ -1263,7 +1265,7 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         59 => Op::RestObj {
             dst: take(words, i)?,
             src: take(words, i)?,
-            names: take(words, i)?,
+            keys: take(words, i)?,
         },
         60 => Op::Debugger,
         61 => Op::Await {
@@ -1338,7 +1340,6 @@ fn rebase_op(op: &mut Op, const_base: u32, func_base: u32) -> Result<(), DecodeE
             *pattern = add(*pattern, const_base, "constant")?;
             *flags = add(*flags, const_base, "constant")?;
         }
-        Op::RestObj { names, .. } => *names = add(*names, const_base, "constant")?,
         _ => {}
     }
     Ok(())

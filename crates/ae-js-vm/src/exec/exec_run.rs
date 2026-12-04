@@ -884,10 +884,10 @@ impl<'gc> Interp<'gc> {
                 let value = self.new_regexp(&pattern, &flags)?;
                 self.write_reg(dst, value)
             }
-            Op::RestObj { dst, src, names } => {
+            Op::RestObj { dst, src, keys } => {
                 let src = self.read_reg(src)?;
-                let names = self.const_str(names)?;
-                let value = self.rest_object(src, &names)?;
+                let keys = self.read_reg(keys)?;
+                let value = self.rest_object(src, keys)?;
                 self.write_reg(dst, value)
             }
             Op::Debugger => {

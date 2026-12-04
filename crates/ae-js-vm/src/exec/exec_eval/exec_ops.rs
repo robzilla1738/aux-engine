@@ -436,74 +436,23 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
         value: Val<'gc>,
     ) -> Result<bool, Fail<'gc>> {
-        let Some(cell) = obj.cell else {
-            return Ok(false);
-        };
-        let kind = self.kind(cell)?;
-        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
-            && let PKey::Index(index) = key
-        {
-            let current = self.own_property(obj, key)?;
-            if current
-                .as_ref()
-                .is_some_and(|descriptor| !descriptor.configurable)
-            {
-                return Ok(false);
-            }
-            if current.is_none() && !self.flags(cell)?.1 {
-                return Ok(false);
-            }
-            // Canonicalize array-index data in the element table. Removing a
-            // configurable shadowing prop first prevents a later delete from
-            // incorrectly revealing a stale duplicate element entry.
-            if let Some(view) = self.prop_at(cell, key)? {
-                self.remove_prop(cell, view.index)?;
-            }
-            self.write_element(cell, *index, value)?;
-            self.set_array_length_min(cell, index.saturating_add(1))?;
-            return Ok(true);
-        }
-
-        let current = self.own_property(obj, key)?;
-        if current
-            .as_ref()
-            .is_some_and(|descriptor| !descriptor.configurable)
-        {
-            return Ok(false);
-        }
-        if let Some(view) = self.prop_at(cell, key)? {
-            self.scope
-                .mutate_cell(cell, |object, token| {
-                    let Some(prop) = object.props.get_mut(view.index) else {
-                        return;
-                    };
-                    prop.accessor = false;
-                    prop.writable = true;
-                    prop.enumerable = true;
-                    prop.configurable = true;
-                    prop.getter = token.field_option(None);
-                    prop.setter = token.field_option(None);
-                    write_slot(token, &mut prop.value, value);
-                })
-                .map_err(fail_gc)?;
-            return Ok(true);
-        }
-        if current.is_none() && !self.flags(cell)?.1 {
-            return Ok(false);
-        }
-        if current.is_some() {
-            // Most configurable virtual own descriptors are shadowed correctly
-            // by a real prop because `prop_at` is consulted before them. The
-            // legacy arguments-length descriptor is the exception in this
-            // object model; arguments exotic objects are not yet materialized,
-            // so treat that unsupported representation as an engine invariant
-            // failure instead of silently inventing a second length property.
-            if kind == KIND_ARGUMENTS && is_length(key) {
-                return Err(host("CreateDataProperty on arguments length"));
-            }
-        }
-        self.push_data(cell, key, value, true, true, true)?;
-        Ok(true)
+        // `CreateDataProperty` (ECMA-262 §10.1.6.2 variant): defined directly
+        // as `O.[[DefineOwnProperty]]` with a full data descriptor, so the
+        // write routes through the same trap-aware internal method as every
+        // other definition — proxy handlers observe it exactly once, and
+        // typed-array, storage, and array exotic behavior all apply.
+        self.define_own_property(
+            obj,
+            key,
+            PropertyDesc {
+                value: Some(value),
+                writable: Some(true),
+                enumerable: Some(true),
+                configurable: Some(true),
+                getter: None,
+                setter: None,
+            },
+        )
     }
 
     /// Sparse-scan fast path for array iteration methods (ECMA-262 §23.1.3).
@@ -7953,21 +7902,6 @@ impl<'gc> Interp<'gc> {
                 prop.enumerable = enumerable;
                 prop.configurable = configurable;
                 cell.props.push(prop);
-            })
-            .map_err(fail_gc)?;
-        Ok(())
-    }
-
-    fn write_element(
-        &mut self,
-        obj: Gc<'gc, JsCell>,
-        index: u32,
-        value: Val<'gc>,
-    ) -> Result<(), Fail<'gc>> {
-        self.scope
-            .mutate_cell(obj, |cell, token| {
-                let element = cell.elements.entry(index).or_default();
-                write_slot(token, &mut element.slot, value);
             })
             .map_err(fail_gc)?;
         Ok(())

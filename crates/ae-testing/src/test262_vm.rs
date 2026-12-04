@@ -547,8 +547,8 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
 
         "json-parse-with-source" => Some("JSON parse source text access is absent from ae-js-vm"),
         "Math.sumPrecise" => Some("Math.sumPrecise is absent from ae-js-vm"),
-        "regexp-duplicate-named-groups" | "regexp-named-groups" => {
-            Some("named capture groups are not implemented by ae-regex")
+        "regexp-duplicate-named-groups" => {
+            Some("duplicate named capture groups are not implemented by ae-regex")
         }
         "regexp-match-indices" => Some("RegExp match indices are absent from ae-js-vm"),
         "regexp-modifiers" => Some("the requested RegExp syntax is not implemented by ae-regex"),

@@ -907,6 +907,9 @@ pub(crate) struct ReMatch {
     pub start: usize,
     pub end: usize,
     pub groups: Vec<Option<String>>,
+    /// Named captures as (1-based group index, canonical name) pairs in
+    /// capture-opening order — empty when the pattern declares no names.
+    pub names: Vec<(u16, String)>,
 }
 
 pub(crate) enum Hint {

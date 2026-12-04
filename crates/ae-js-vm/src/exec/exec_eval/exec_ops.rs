@@ -6456,7 +6456,7 @@ impl<'gc> Interp<'gc> {
             .map_err(|err| host(err.to_string()))?
         {
             Some(item) => {
-                let matched = to_rematch(&item);
+                let matched = to_rematch(&item, &compiled);
                 if flag.global || flag.sticky {
                     let end = u32::try_from(item.end).unwrap_or(u32::MAX);
                     self.set_last_index(re, f64::from(end))?;
@@ -6486,7 +6486,7 @@ impl<'gc> Interp<'gc> {
         let found = compiled
             .exec_units(units, from, false)
             .map_err(|err| host(err.to_string()))?;
-        Ok(found.as_ref().map(to_rematch))
+        Ok(found.as_ref().map(|item| to_rematch(item, &compiled)))
     }
 
     pub(crate) fn regexp_source(&mut self, re: Val<'gc>) -> Result<(String, String), Fail<'gc>> {
@@ -6629,6 +6629,7 @@ impl<'gc> Interp<'gc> {
         position: usize,
         groups: &[Option<String>],
         replace_string: &str,
+        named: Option<Val<'gc>>,
     ) -> Result<String, Fail<'gc>> {
         let units = utf16_units(whole);
         let matched_units = utf16_units(matched);
@@ -6659,6 +6660,26 @@ impl<'gc> Interp<'gc> {
                     let tail = position.saturating_add(matched_units.len());
                     out.push_str(&slice_units(&units, tail, units.len()));
                     index += 2;
+                }
+                Some('<') if named.is_some() => {
+                    // `$<name>` — scan to the closing `>`; a missing close or
+                    // an unknown capture name leaves the text literal per
+                    // ECMA-262 §22.1.3.17 GetSubstitution step 11.
+                    let mut close = index + 2;
+                    while close < chars.len() && chars[close] != '>' {
+                        close += 1;
+                    }
+                    if close < chars.len() {
+                        let name: String = chars[index + 2..close].iter().collect();
+                        let value = self.get_str(named.unwrap_or(Val::undef()), &name)?;
+                        if !self.is_undefined(value) {
+                            out.push_str(&self.to_string(value)?);
+                        }
+                        index = close + 1;
+                    } else {
+                        out.push('$');
+                        index += 1;
+                    }
                 }
                 Some(ch) if ch.is_ascii_digit() => {
                     let mut n = u32::from(ch) - u32::from('0');
@@ -6768,16 +6789,30 @@ impl<'gc> Interp<'gc> {
                     capture_vals.push(cap);
                 }
             }
+            let named_val = self.get_str(item, "groups")?;
+            let has_named = !self.is_undefined(named_val);
             let matched_units = utf16_units(&matched);
             let replacement = if functional {
                 let mut args = vec![self.new_string(&matched)?];
                 args.extend(capture_vals.iter().copied());
                 args.push(Val::number(position as f64));
                 args.push(self.new_string(&text)?);
+                // ECMA-262 §22.2.6.10 step 16: when the match carries named
+                // captures the groups object is the replacer's final argument.
+                if has_named {
+                    args.push(named_val);
+                }
                 let called = self.call_value(replace, Val::undef(), &args, CallMode::Call)?;
                 self.to_string(called)?
             } else {
-                self.get_substitution(&matched, &text, position, &capture_texts, &replace_string)?
+                self.get_substitution(
+                    &matched,
+                    &text,
+                    position,
+                    &capture_texts,
+                    &replace_string,
+                    if has_named { Some(named_val) } else { None },
+                )?
             };
             if position >= next_position {
                 accumulated.push_str(&slice_units(&units, next_position, position));
@@ -7212,6 +7247,26 @@ impl<'gc> Interp<'gc> {
         self.create_data_str(array, "index", Val::number(f64::from(start)))?;
         let input = self.new_string(text)?;
         self.create_data_str(array, "input", input)?;
+        // ECMA-262 §22.2.7.1 step 33-35: the `groups` property is always a
+        // data property of the result — undefined for nameless patterns, else
+        // a null-prototype object mapping each capture name to its matched
+        // text or undefined.
+        let groups_val = if found.names.is_empty() {
+            Val::undef()
+        } else {
+            let groups_obj = self.new_object()?;
+            self.set_prototype(groups_obj, Val::null(), true)?;
+            for (index, name) in &found.names {
+                let slot = usize::from(index.saturating_sub(1));
+                let value = match found.groups.get(slot).and_then(|g| g.as_ref()) {
+                    Some(text) => self.new_string(text)?,
+                    None => Val::undef(),
+                };
+                self.create_data_str(groups_obj, name, value)?;
+            }
+            groups_obj
+        };
+        self.create_data_str(array, "groups", groups_val)?;
         Ok(array)
     }
 
@@ -9523,17 +9578,23 @@ fn cursor_from(last: f64, len: usize) -> usize {
     value::u32_as_usize(value::to_uint32(last)).min(len.saturating_add(1))
 }
 
-fn to_rematch(item: &ae_regex::Match) -> ReMatch {
+fn to_rematch(item: &ae_regex::Match, compiled: &RegExp) -> ReMatch {
     let groups = item
         .groups
         .iter()
         .skip(1)
         .map(|group| group.as_ref().map(|units| String::from_utf16_lossy(units)))
         .collect();
+    let names = compiled
+        .named_groups()
+        .iter()
+        .map(|capture| (capture.index, capture.name.clone()))
+        .collect();
     ReMatch {
         start: item.start,
         end: item.end,
         groups,
+        names,
     }
 }
 

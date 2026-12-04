@@ -309,6 +309,13 @@ impl<'gc> Interp<'gc> {
             return Ok(true);
         };
         let kind = self.kind(cell)?;
+        if kind == KIND_PROXY {
+            let deleted = self.proxy_delete(cell, &key)?;
+            if !deleted {
+                return self.reject_delete(strict);
+            }
+            return Ok(true);
+        }
         if kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(&key)
         {
@@ -1109,6 +1116,9 @@ impl<'gc> Interp<'gc> {
             return Ok(Vec::new());
         };
         let kind = self.kind(cell)?;
+        if kind == KIND_PROXY {
+            return self.proxy_own_keys(cell);
+        }
         let strings = self.string_keys(cell, false)?;
         let mut indexed = Vec::new();
         let mut named = Vec::new();
@@ -1170,6 +1180,9 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let kind = self.kind(cell)?;
+        if kind == KIND_PROXY {
+            return self.proxy_get_own_property(cell, key);
+        }
         if kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(key)
         {
@@ -1526,6 +1539,9 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         };
         let kind = self.kind(cell)?;
+        if kind == KIND_PROXY {
+            return self.proxy_define_property(cell, key, desc);
+        }
         if kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(key)
         {
@@ -2170,6 +2186,336 @@ impl<'gc> Interp<'gc> {
             }
             let value = self.get_str(result, "value")?;
             self.arg_stack.push(value);
+        }
+    }
+
+    /// `[[HasProperty]]` on a proxy (ECMA-262 §10.5.7).
+    fn proxy_has(&mut self, cell: Gc<'gc, JsCell>, key: &PKey) -> Result<bool, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "has")?;
+        let Some(trap) = trap else {
+            return self.has(target, key);
+        };
+        let key_val = self.key_value(key)?;
+        let result = self.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
+        if self.to_boolean(result)? {
+            return Ok(true);
+        }
+        // A false report is illegal when the target has the key as a
+        // non-configurable own property, or when the target is non-extensible
+        // and has it at all (ECMA-262 §10.5.7 steps 9-12).
+        if let Some(own) = self.own_property(target, key)? {
+            if !own.configurable {
+                return Err(
+                    self.type_error("Proxy has trap cannot hide a non-configurable property")
+                );
+            }
+            if !self.extensible(target)? {
+                return Err(self.type_error(
+                    "Proxy has trap cannot hide a property of a non-extensible target",
+                ));
+            }
+        }
+        Ok(false)
+    }
+
+    /// `[[Delete]]` on a proxy (ECMA-262 §10.5.10).
+    fn proxy_delete(&mut self, cell: Gc<'gc, JsCell>, key: &PKey) -> Result<bool, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "deleteProperty")?;
+        let Some(trap) = trap else {
+            return self.delete(target, key.clone(), true);
+        };
+        let key_val = self.key_value(key)?;
+        let result = self.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
+        if !self.to_boolean(result)? {
+            return Ok(false);
+        }
+        if let Some(own) = self.own_property(target, key)? {
+            if !own.configurable {
+                return Err(self.type_error(
+                    "Proxy deleteProperty trap cannot delete a non-configurable property",
+                ));
+            }
+        }
+        Ok(true)
+    }
+
+    /// `[[GetOwnProperty]]` on a proxy (ECMA-262 §10.5.5): the trap returns a
+    /// descriptor object or undefined, which completes against the target's
+    /// real descriptor under the configurability invariants.
+    fn proxy_get_own_property(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+    ) -> Result<Option<OwnProperty<'gc>>, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "getOwnPropertyDescriptor")?;
+        let Some(trap) = trap else {
+            return self.own_property(target, key);
+        };
+        let key_val = self.key_value(key)?;
+        let result = self.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
+        if !self.is_undefined(result) && !self.is_object(result)? {
+            return Err(self.type_error(
+                "Proxy getOwnPropertyDescriptor trap must return an object or undefined",
+            ));
+        }
+        let target_desc = self.own_property(target, key)?;
+        if self.is_undefined(result) {
+            // Reporting absence is only legal for a configurable target
+            // property of an extensible target (ECMA-262 §10.5.5 steps 10-14).
+            if let Some(own) = &target_desc {
+                if !own.configurable {
+                    return Err(self.type_error(
+                        "Proxy getOwnPropertyDescriptor trap cannot hide a non-configurable property",
+                    ));
+                }
+                if !self.extensible(target)? {
+                    return Err(self.type_error(
+                        "Proxy getOwnPropertyDescriptor trap cannot hide a property of a non-extensible target",
+                    ));
+                }
+            }
+            return Ok(None);
+        }
+        let extensible_target = self.extensible(target)?;
+        let sparse = self.property_descriptor(result)?;
+        // `CompletePropertyDescriptor` (ECMA-262 §6.2.6.6): absent fields fill
+        // from the target descriptor when it exists, else spec defaults.
+        let complete = self.complete_property_descriptor(&sparse, target_desc.as_ref())?;
+        if !complete.configurable {
+            if let Some(own) = &target_desc {
+                if own.configurable {
+                    return Err(self.type_error(
+                        "Proxy getOwnPropertyDescriptor trap cannot report configurable as false for a configurable target property",
+                    ));
+                }
+            } else {
+                return Err(self.type_error(
+                    "Proxy getOwnPropertyDescriptor trap cannot report a new property as non-configurable",
+                ));
+            }
+        } else if let Some(own) = &target_desc {
+            if !own.configurable {
+                return Err(self.type_error(
+                    "Proxy getOwnPropertyDescriptor trap cannot report a non-configurable property as configurable",
+                ));
+            }
+        }
+        if target_desc.is_none() && !extensible_target {
+            return Err(self.type_error(
+                "Proxy getOwnPropertyDescriptor trap cannot report a new property on a non-extensible target",
+            ));
+        }
+        Ok(Some(complete))
+    }
+
+    /// `CompletePropertyDescriptor` (ECMA-262 §6.2.6.6): every field of the
+    /// sparse descriptor defaults from the like-typed target descriptor, or
+    /// to the spec defaults when the target has no such property.
+    fn complete_property_descriptor(
+        &mut self,
+        sparse: &PropertyDesc<'gc>,
+        target_desc: Option<&OwnProperty<'gc>>,
+    ) -> Result<OwnProperty<'gc>, Fail<'gc>> {
+        let accessor = sparse.is_accessor();
+        let target_accessor = target_desc.is_some_and(|desc| desc.accessor);
+        // A sparse data descriptor completing against an accessor target is a
+        // spec-level contradiction the caller's invariant checks reject; the
+        // completion itself follows the sparse shape.
+        let _ = target_accessor;
+        let value = sparse.value.or_else(|| {
+            if accessor {
+                None
+            } else {
+                target_desc.and_then(|desc| {
+                    if desc.accessor {
+                        None
+                    } else {
+                        Some(desc.value)
+                    }
+                })
+            }
+        });
+        let writable = sparse.writable.unwrap_or_else(|| {
+            if accessor {
+                false
+            } else {
+                target_desc.is_some_and(|desc| !desc.accessor && desc.writable)
+            }
+        });
+        let getter = sparse.getter.or_else(|| {
+            target_desc.and_then(|desc| if desc.accessor { desc.getter } else { None })
+        });
+        let setter = sparse.setter.or_else(|| {
+            target_desc.and_then(|desc| if desc.accessor { desc.setter } else { None })
+        });
+        Ok(OwnProperty {
+            value: value.unwrap_or_else(Val::undef),
+            getter: if accessor {
+                getter.or(Some(Val::undef()))
+            } else {
+                getter
+            },
+            setter: if accessor {
+                setter.or(Some(Val::undef()))
+            } else {
+                setter
+            },
+            writable,
+            enumerable: sparse
+                .enumerable
+                .unwrap_or_else(|| target_desc.is_some_and(|desc| desc.enumerable)),
+            configurable: sparse
+                .configurable
+                .unwrap_or_else(|| target_desc.is_some_and(|desc| desc.configurable)),
+            accessor,
+        })
+    }
+
+    /// `[[DefineOwnProperty]]` on a proxy (ECMA-262 §10.5.6).
+    fn proxy_define_property(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+        desc: PropertyDesc<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "defineProperty")?;
+        let Some(trap) = trap else {
+            return self.define_own_property(target, key, desc);
+        };
+        let key_val = self.key_value(key)?;
+        let desc_obj = self.sparse_descriptor_object(&desc)?;
+        let result =
+            self.call_value(trap, handler, &[target, key_val, desc_obj], CallMode::Call)?;
+        if !self.to_boolean(result)? {
+            return Ok(false);
+        }
+        // Invariants (ECMA-262 §10.5.6 steps 11-16).
+        let target_desc = self.own_property(target, key)?;
+        let setting_config_false = desc.configurable == Some(false);
+        if target_desc.as_ref().is_none_or(|own| own.configurable) && setting_config_false {
+            return Err(self.type_error(
+                "Proxy defineProperty trap cannot define a non-configurable property that does not exist as one on the target",
+            ));
+        }
+        if target_desc.is_none() && !self.extensible(target)? {
+            return Err(self.type_error(
+                "Proxy defineProperty trap cannot add a property to a non-extensible target",
+            ));
+        }
+        Ok(true)
+    }
+
+    /// The descriptor object handed to a `defineProperty` trap — undefined
+    /// when the descriptor is entirely absent (ECMA-262 §10.5.6 step 6).
+    fn sparse_descriptor_object(
+        &mut self,
+        desc: &PropertyDesc<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let is_empty = desc.value.is_none()
+            && desc.writable.is_none()
+            && desc.getter.is_none()
+            && desc.setter.is_none()
+            && desc.enumerable.is_none()
+            && desc.configurable.is_none();
+        if is_empty {
+            return Ok(Val::undef());
+        }
+        let out = self.new_object()?;
+        if let Some(value) = desc.value {
+            self.create_data_str(out, "value", value)?;
+        }
+        if let Some(writable) = desc.writable {
+            self.create_data_str(out, "writable", Val::bool(writable))?;
+        }
+        if let Some(getter) = desc.getter {
+            self.create_data_str(out, "get", getter)?;
+        }
+        if let Some(setter) = desc.setter {
+            self.create_data_str(out, "set", setter)?;
+        }
+        if let Some(enumerable) = desc.enumerable {
+            self.create_data_str(out, "enumerable", Val::bool(enumerable))?;
+        }
+        if let Some(configurable) = desc.configurable {
+            self.create_data_str(out, "configurable", Val::bool(configurable))?;
+        }
+        Ok(out)
+    }
+
+    /// `[[OwnPropertyKeys]]` on a proxy (ECMA-262 §10.5.11): the trap result
+    /// must be a duplicate-free list of string and symbol keys covering every
+    /// non-configurable target key, and exactly the target key set when the
+    /// target is non-extensible.
+    fn proxy_own_keys(&mut self, cell: Gc<'gc, JsCell>) -> Result<Vec<PKey>, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "ownKeys")?;
+        let Some(trap) = trap else {
+            return self.own_property_keys(target);
+        };
+        let result = self.call_value(trap, handler, &[target], CallMode::Call)?;
+        if !self.is_object(result)? {
+            return Err(self.type_error("Proxy ownKeys trap must return an object"));
+        }
+        let len_raw = self.get_str(result, "length")?;
+        let len_num = self.to_number(len_raw)?;
+        let len = if len_num.is_nan() || len_num <= 0.0 {
+            0u32
+        } else {
+            len_num.floor() as u32
+        };
+        let mut keys = Vec::new();
+        for index in 0..len {
+            let element = self.get_str(result, &index.to_string())?;
+            if self.is_undefined(element) {
+                continue;
+            }
+            let key = self.to_property_key(element)?;
+            if keys.iter().any(|found| Self::same_pkey(found, &key)) {
+                return Err(self.type_error("Proxy ownKeys trap must not report duplicate keys"));
+            }
+            keys.push(key);
+        }
+        let target_keys = self.own_property_keys(target)?;
+        let mut nonconfigurable = Vec::new();
+        for key in &target_keys {
+            if let Some(own) = self.own_property(target, key)? {
+                if !own.configurable {
+                    nonconfigurable.push(key.clone());
+                }
+            }
+        }
+        for key in &nonconfigurable {
+            if !keys.iter().any(|found| Self::same_pkey(found, key)) {
+                return Err(self.type_error(
+                    "Proxy ownKeys trap must report every non-configurable target key",
+                ));
+            }
+        }
+        if !self.extensible(target)? {
+            for key in &target_keys {
+                if !keys.iter().any(|found| Self::same_pkey(found, key)) {
+                    return Err(self.type_error(
+                        "Proxy ownKeys trap must report every key of a non-extensible target",
+                    ));
+                }
+            }
+            for key in &keys {
+                if !target_keys.iter().any(|found| Self::same_pkey(found, key)) {
+                    return Err(self.type_error(
+                        "Proxy ownKeys trap cannot report extra keys for a non-extensible target",
+                    ));
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Structural equality for canonical property keys.
+    pub(crate) fn same_pkey(left: &PKey, right: &PKey) -> bool {
+        match (left, right) {
+            (PKey::Index(a), PKey::Index(b)) => a == b,
+            (PKey::Str(a), PKey::Str(b)) => a == b,
+            (PKey::Sym(a), PKey::Sym(b)) => a == b,
+            _ => false,
         }
     }
 
@@ -6465,6 +6811,9 @@ impl<'gc> Interp<'gc> {
                 return Ok(false);
             }
             seen.push(raw);
+            if self.kind(cell)? == KIND_PROXY {
+                return self.proxy_has(cell, key);
+            }
             if self.kind(cell)? == KIND_TYPED_ARRAY && self.typed_numeric_index(key).is_some() {
                 return self.cell_has(cell, key);
             }

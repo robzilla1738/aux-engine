@@ -341,6 +341,10 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
         || id == N_RE_G_UNICODE
         || id == N_RE_G_UNICODESETS
         || id == N_RE_G_DOTALL
+        || id == N_RE_SYM_MATCH
+        || id == N_RE_SYM_SEARCH
+        || id == N_STR_MATCH
+        || id == N_STR_SEARCH
         || id == N_262_DETACH
 }
 
@@ -519,6 +523,10 @@ pub(crate) const N_RE_G_STICKY: u32 = 462;
 pub(crate) const N_RE_G_UNICODE: u32 = 463;
 pub(crate) const N_RE_G_UNICODESETS: u32 = 464;
 pub(crate) const N_RE_G_DOTALL: u32 = 465;
+pub(crate) const N_RE_SYM_MATCH: u32 = 466;
+pub(crate) const N_RE_SYM_SEARCH: u32 = 467;
+pub(crate) const N_STR_MATCH: u32 = 468;
+pub(crate) const N_STR_SEARCH: u32 = 469;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -847,6 +855,13 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("dotAll", N_RE_G_DOTALL),
     ] {
         def_accessor(scope, regexp_proto, key, id, function_proto)?;
+    }
+    for (sym, name, id) in [
+        (SYM_MATCH, "[Symbol.match]", N_RE_SYM_MATCH),
+        (SYM_SEARCH, "[Symbol.search]", N_RE_SYM_SEARCH),
+    ] {
+        let f = make_fn(scope, name, 1, id, function_proto, false)?;
+        def_sym(scope, regexp_proto, sym, f)?;
     }
     let regexp_ctor = ctor(scope, "RegExp", 2, N_REGEXP, function_proto, regexp_proto)?;
     let regexp_escape = make_fn(scope, "escape", 1, N_REGEXP_ESCAPE, function_proto, false)?;
@@ -1325,6 +1340,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             Method {
                 name: "at",
                 id: N_STR_AT,
+                length: 1,
+            },
+            Method {
+                name: "match",
+                id: N_STR_MATCH,
+                length: 1,
+            },
+            Method {
+                name: "search",
+                id: N_STR_SEARCH,
                 length: 1,
             },
             Method {
@@ -2473,6 +2498,10 @@ pub(crate) fn call<'gc>(
         N_RE_G_UNICODE => vm.regexp_flag_getter(this, 'u'),
         N_RE_G_UNICODESETS => vm.regexp_flag_getter(this, 'v'),
         N_RE_G_DOTALL => vm.regexp_flag_getter(this, 's'),
+        N_RE_SYM_MATCH => vm.regexp_sym_match(this, arg(0)),
+        N_RE_SYM_SEARCH => vm.regexp_sym_search(this, arg(0)),
+        N_STR_MATCH => vm.string_proto_match(this, arg(0)),
+        N_STR_SEARCH => vm.string_proto_search(this, arg(0)),
         N_SYMBOL => symbol_ctor(vm, arg(0), construct),
         N_BIGINT => bigint_ctor_fn(vm, arg(0), construct),
         N_BIGINT_VALUE_OF => vm.bigint_of(this),

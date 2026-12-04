@@ -6495,6 +6495,189 @@ impl<'gc> Interp<'gc> {
         Ok(self.regexp_parts(re)?.1)
     }
 
+    /// `RegExpCreate` as the string consumers use it (ECMA-262 §22.2.5.1
+    /// steps 2-5 shape): a regexp argument is recompiled from its own source
+    /// and flags; anything else stringifies into a fresh unflagged pattern.
+    pub(crate) fn regexp_create_from(&mut self, pattern: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_regexp(pattern)? {
+            let (source, flags) = self.regexp_source(pattern)?;
+            return self.new_regexp(&source, &flags);
+        }
+        let source = if self.is_undefined(pattern) {
+            String::new()
+        } else {
+            self.to_string(pattern)?
+        };
+        self.new_regexp(&source, "")
+    }
+
+    /// `RegExpExec` (ECMA-262 §22.2.7.1): the overridable dispatch point for
+    /// every regexp consumer — a callable own or inherited `exec` decides,
+    /// otherwise the builtin runs after the brand check.
+    pub(crate) fn regexp_exec_abstract(
+        &mut self,
+        rx: Val<'gc>,
+        text: &str,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let exec = self.get_str(rx, "exec")?;
+        if self.is_callable(exec)? {
+            let text_val = self.new_string(text)?;
+            let result = self.call_value(exec, rx, &[text_val], CallMode::Call)?;
+            if result.cell.is_none() && !self.is_null(result) {
+                return Err(self.type_error("RegExp exec must return an object or null"));
+            }
+            return Ok(result);
+        }
+        let Some(cell) = rx.cell else {
+            return Err(self.type_error("RegExpExec requires a RegExp receiver"));
+        };
+        if self.kind(cell)? != KIND_REGEXP {
+            return Err(self.type_error("RegExpExec requires a RegExp receiver"));
+        }
+        match self.regexp_test(rx, text)? {
+            None => Ok(Val::null()),
+            Some(found) => self.regexp_result(text, &found),
+        }
+    }
+
+    /// `RegExp.prototype [Symbol.match]` (ECMA-262 §22.2.6.8): non-global
+    /// regexps answer a single exec result; global regexps iterate lastIndex,
+    /// advancing past empty matches, and collect the matched substrings.
+    pub(crate) fn regexp_sym_match(
+        &mut self,
+        this: Val<'gc>,
+        string: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? {
+            return Err(self.type_error("Symbol.match requires an object receiver"));
+        }
+        let text = self.to_string(string)?;
+        let flags_val = self.get_str(this, "flags")?;
+        let flags = self.to_string(flags_val)?;
+        if !flags.contains('g') {
+            return self.regexp_exec_abstract(this, &text);
+        }
+        let zero = Val::number(0.0);
+        self.set_str(this, "lastIndex", zero, false)?;
+        let result_array = self.new_array()?;
+        let units_len = utf16_units(&text).len();
+        let mut count = 0u32;
+        let mut iterations = 0u64;
+        loop {
+            iterations += 1;
+            if iterations > 1_000_000 {
+                return Err(self.type_error("match iteration limit"));
+            }
+            let item = self.regexp_exec_abstract(this, &text)?;
+            if item.cell.is_none() {
+                return if count == 0 {
+                    Ok(Val::null())
+                } else {
+                    Ok(result_array)
+                };
+            }
+            let matched = self.get_str(item, "0")?;
+            self.create_data_index(result_array, count, matched)?;
+            let matched_text = self.to_string(matched)?;
+            if matched_text.is_empty() {
+                let last = self.get_str(this, "lastIndex")?;
+                let last_num = self.to_number(last)?;
+                let next = (last_num + 1.0).min(f64::from(u32::MAX));
+                self.set_str(this, "lastIndex", Val::number(next), false)?;
+                if next as usize > units_len + 1 {
+                    return if count == 0 {
+                        Ok(Val::null())
+                    } else {
+                        Ok(result_array)
+                    };
+                }
+            }
+            count += 1;
+        }
+    }
+
+    /// `RegExp.prototype [Symbol.search]` (ECMA-262 §22.2.6.9): runs one exec
+    /// from the start while preserving the caller-visible lastIndex exactly.
+    pub(crate) fn regexp_sym_search(
+        &mut self,
+        this: Val<'gc>,
+        string: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? {
+            return Err(self.type_error("Symbol.search requires an object receiver"));
+        }
+        let text = self.to_string(string)?;
+        let previous = self.get_str(this, "lastIndex")?;
+        let zero = Val::number(0.0);
+        let same_zero = self.same_value(previous, zero)?;
+        if !same_zero {
+            self.set_str(this, "lastIndex", zero, false)?;
+        }
+        let result = self.regexp_exec_abstract(this, &text)?;
+        self.set_str(this, "lastIndex", previous, false)?;
+        if result.cell.is_none() {
+            return Ok(Val::number(-1.0));
+        }
+        self.get_str(result, "index")
+    }
+
+    /// `String.prototype.match` (ECMA-262 §22.1.3.12): delegates to the
+    /// regexp's `Symbol.match` method, constructing a RegExp from the pattern
+    /// when the argument is a plain string.
+    pub(crate) fn string_proto_match(
+        &mut self,
+        this: Val<'gc>,
+        regexp: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(this) {
+            return Err(self.type_error("String.prototype.match requires a coercible receiver"));
+        }
+        if !self.is_undefined(regexp) && !self.is_null(regexp) {
+            let sym_key = PKey::Sym(crate::native::SYM_MATCH);
+            let method = self.get(regexp, sym_key, regexp)?;
+            if !self.is_undefined(method) && !self.is_null(method) {
+                if !self.is_callable(method)? {
+                    return Err(self.type_error("Symbol.match is not a function"));
+                }
+                return self.call_value(method, regexp, &[this], CallMode::Call);
+            }
+        }
+        let text = self.to_string(this)?;
+        let pattern = self.regexp_create_from(regexp)?;
+        let sym_key = PKey::Sym(crate::native::SYM_MATCH);
+        let method = self.get(pattern, sym_key, pattern)?;
+        let text_val = self.new_string(&text)?;
+        self.call_value(method, pattern, &[text_val], CallMode::Call)
+    }
+
+    /// `String.prototype.search` (ECMA-262 §22.1.3.17): same delegation shape
+    /// through the regexp's `Symbol.search` method.
+    pub(crate) fn string_proto_search(
+        &mut self,
+        this: Val<'gc>,
+        regexp: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(this) {
+            return Err(self.type_error("String.prototype.search requires a coercible receiver"));
+        }
+        if !self.is_undefined(regexp) && !self.is_null(regexp) {
+            let sym_key = PKey::Sym(crate::native::SYM_SEARCH);
+            let method = self.get(regexp, sym_key, regexp)?;
+            if !self.is_undefined(method) && !self.is_null(method) {
+                if !self.is_callable(method)? {
+                    return Err(self.type_error("Symbol.search is not a function"));
+                }
+                return self.call_value(method, regexp, &[this], CallMode::Call);
+            }
+        }
+        let text = self.to_string(this)?;
+        let pattern = self.regexp_create_from(regexp)?;
+        let sym_key = PKey::Sym(crate::native::SYM_SEARCH);
+        let method = self.get(pattern, sym_key, pattern)?;
+        let text_val = self.new_string(&text)?;
+        self.call_value(method, pattern, &[text_val], CallMode::Call)
+    }
+
     /// `RegExp.prototype.flags` (ECMA-262 §22.2.6.4): deliberately generic —
     /// reads the flag properties off the receiver in spec order so subclasses
     /// and proxies observe overrides. `unicodeSets` only joins the string when

@@ -586,7 +586,10 @@ impl<'a> Lexer<'a> {
             legacy = NumericLegacy::None;
         }
         let mut saw_fraction_or_exponent = false;
-        if self.peek() == Some('.') && self.peek_at(1).is_none_or(|c| c != '.') {
+        // ECMA-262 §12.8.3 — maximal munch: the fraction dot always belongs
+        // to the literal, so `255..toString` lexes `255.` then `.` member
+        // access; fraction digits after the dot are optional per the grammar.
+        if self.peek() == Some('.') {
             saw_fraction_or_exponent = true;
             self.bump();
             text.push('.');

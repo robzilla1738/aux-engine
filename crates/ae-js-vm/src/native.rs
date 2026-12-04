@@ -1629,7 +1629,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             Method {
                 name: "toString",
                 id: N_NUM_TO_STRING,
-                length: 0,
+                length: 1,
             },
             Method {
                 name: "valueOf",
@@ -3953,7 +3953,9 @@ fn number_to_string_impl<'gc>(
     // Spec: ECMA-262 §21.1.3.6. The receiver is the Number primitive or
     // wrapper value; only the radix argument is converted.
     let number = vm.number_of(this)?;
-    let radix = if missing_radix {
+    let radix = if missing_radix || vm.is_undefined(radix_value) {
+        // Spec: ECMA-262 §21.1.3.6 step 3 — radix undefined means decimal,
+        // whether the argument was omitted or passed explicitly.
         10
     } else {
         let converted = vm.to_integer(radix_value)?;

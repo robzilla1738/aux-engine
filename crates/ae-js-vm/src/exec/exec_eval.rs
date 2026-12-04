@@ -14,7 +14,8 @@ use ae_regex::RegExp;
 use crate::bigint::BigInt;
 use crate::cell::{
     JsCell, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FUNCTION, KIND_MAP, KIND_NUMBER,
-    KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_SYMBOL, KIND_WEAKMAP, KIND_WEAKSET,
+    KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_SYMBOL, KIND_WEAKMAP,
+    KIND_WEAKSET,
 };
 use crate::native::SYM_TO_PRIMITIVE;
 use crate::value::{
@@ -321,7 +322,15 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = val.cell else {
             return Ok(false);
         };
-        Ok(self.kind(cell)? == KIND_FUNCTION)
+        let kind = self.kind(cell)?;
+        if kind == KIND_PROXY {
+            // The proxy's `strict` field caches target callability at
+            // construction time (ECMA-262 §10.5.13 — a proxy of a callable
+            // target is itself callable); revocation clears it.
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            return Ok(object.strict && !object.iter_done);
+        }
+        Ok(kind == KIND_FUNCTION)
     }
 
     pub(crate) fn is_array(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {

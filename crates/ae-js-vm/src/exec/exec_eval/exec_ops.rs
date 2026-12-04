@@ -1422,6 +1422,9 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(Val::null());
         };
+        if self.kind(cell)? == KIND_PROXY {
+            return self.proxy_get_prototype(cell);
+        }
         Ok(match self.proto_of(cell)? {
             Some(proto) => Val::from_cell(proto),
             None => Val::null(),
@@ -1460,6 +1463,9 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(false);
         };
+        if self.kind(cell)? == KIND_PROXY {
+            return self.proxy_set_prototype(cell, proto);
+        }
         let (_, extensible) = self.flags(cell)?;
         let next = proto.cell;
         let current = self.proto_of(cell)?;
@@ -2073,6 +2079,9 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(false);
         };
+        if self.kind(cell)? == KIND_PROXY {
+            return self.proxy_prevent_extensions(cell);
+        }
         // Web IDL §3.9.5: [[PreventExtensions]] on a legacy platform object
         // returns false, so the object remains extensible.
         if self.kind(cell)? == KIND_WEB_STORAGE {
@@ -2091,6 +2100,9 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(false);
         };
+        if self.kind(cell)? == KIND_PROXY {
+            return self.proxy_is_extensible(cell);
+        }
         Ok(self.flags(cell)?.1)
     }
 
@@ -2187,6 +2199,138 @@ impl<'gc> Interp<'gc> {
             let value = self.get_str(result, "value")?;
             self.arg_stack.push(value);
         }
+    }
+
+    /// `[[Call]]` on a proxy (ECMA-262 §10.5.13).
+    fn proxy_apply(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        this: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "apply")?;
+        let Some(trap) = trap else {
+            return self.call_value(target, this, args, CallMode::Call);
+        };
+        let arr = self.new_array()?;
+        for (index, arg) in args.iter().enumerate() {
+            let idx = u32::try_from(index).map_err(|_| host("argument count overflow"))?;
+            self.create_data_index(arr, idx, *arg)?;
+        }
+        self.call_value(trap, handler, &[target, this, arr], CallMode::Call)
+    }
+
+    /// `[[Construct]]` on a proxy (ECMA-262 §10.5.14): the trap receives the
+    /// argument list as an array plus the live new.target, and its result is
+    /// required to be an object.
+    fn proxy_construct(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        args: &[Val<'gc>],
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "construct")?;
+        if trap.is_none() && !self.is_constructor(target)? {
+            return Err(self.type_error("Value is not a constructor"));
+        }
+        let arr = self.new_array()?;
+        for (index, arg) in args.iter().enumerate() {
+            let idx = u32::try_from(index).map_err(|_| host("argument count overflow"))?;
+            self.create_data_index(arr, idx, *arg)?;
+        }
+        let Some(trap) = trap else {
+            return self.construct_with_new_target(target, copied(args), new_target);
+        };
+        let result = self.call_value(trap, handler, &[target, arr, new_target], CallMode::Call)?;
+        if !self.is_object(result)? {
+            return Err(self.type_error("Proxy construct trap must return an object"));
+        }
+        Ok(result)
+    }
+
+    /// `[[GetPrototypeOf]]` on a proxy (ECMA-262 §10.5.1): a non-extensible
+    /// target pins the reported prototype to the target's own.
+    fn proxy_get_prototype(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "getPrototypeOf")?;
+        let Some(trap) = trap else {
+            return self.get_prototype(target);
+        };
+        let result = self.call_value(trap, handler, &[target], CallMode::Call)?;
+        if !self.is_null(result) && !self.is_object(result)? {
+            return Err(self.type_error("Proxy getPrototypeOf trap must return an object or null"));
+        }
+        if !self.extensible(target)? {
+            let target_proto = self.get_prototype(target)?;
+            let same = self.same_value(result, target_proto)?;
+            if !same {
+                return Err(self.type_error(
+                    "Proxy getPrototypeOf trap must report the target prototype for a non-extensible target",
+                ));
+            }
+        }
+        Ok(result)
+    }
+
+    /// `[[SetPrototypeOf]]` on a proxy (ECMA-262 §10.5.2).
+    fn proxy_set_prototype(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        proto: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "setPrototypeOf")?;
+        let Some(trap) = trap else {
+            return self.set_prototype_status(target, proto);
+        };
+        let result = self.call_value(trap, handler, &[target, proto], CallMode::Call)?;
+        if !self.to_boolean(result)? {
+            return Ok(false);
+        }
+        if !self.extensible(target)? {
+            let target_proto = self.get_prototype(target)?;
+            let same = self.same_value(proto, target_proto)?;
+            if !same {
+                return Err(self.type_error(
+                    "Proxy setPrototypeOf trap cannot change the prototype of a non-extensible target",
+                ));
+            }
+        }
+        Ok(true)
+    }
+
+    /// `[[IsExtensible]]` on a proxy (ECMA-262 §10.5.3): the report must agree
+    /// with the target exactly.
+    fn proxy_is_extensible(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "isExtensible")?;
+        let Some(trap) = trap else {
+            return self.extensible(target);
+        };
+        let result = self.call_value(trap, handler, &[target], CallMode::Call)?;
+        let report = self.to_boolean(result)?;
+        if report != self.extensible(target)? {
+            return Err(self.type_error(
+                "Proxy isExtensible trap must report the same extensibility as the target",
+            ));
+        }
+        Ok(report)
+    }
+
+    /// `[[PreventExtensions]]` on a proxy (ECMA-262 §10.5.4): a success report
+    /// is only legal once the target is genuinely non-extensible.
+    fn proxy_prevent_extensions(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "preventExtensions")?;
+        let Some(trap) = trap else {
+            return self.prevent_extensions(target);
+        };
+        let result = self.call_value(trap, handler, &[target], CallMode::Call)?;
+        if !self.to_boolean(result)? {
+            return Ok(false);
+        }
+        if self.extensible(target)? {
+            return Err(self.type_error(
+                "Proxy preventExtensions trap cannot succeed while the target is extensible",
+            ));
+        }
+        Ok(true)
     }
 
     /// `[[HasProperty]]` on a proxy (ECMA-262 §10.5.7).
@@ -7560,6 +7704,17 @@ impl<'gc> Interp<'gc> {
         dst: u32,
         direct_eval: bool,
     ) -> Result<Invoke<'gc>, Fail<'gc>> {
+        if let Some(cell) = callee.cell
+            && self.kind(cell)? == KIND_PROXY
+        {
+            let result = if construct {
+                self.proxy_construct(cell, &args, new_target)?
+            } else {
+                self.proxy_apply(cell, this, &args)?
+            };
+            self.store_result(dst, result)?;
+            return Ok(Invoke::Done(result));
+        }
         if !self.is_callable(callee)? {
             return Err(self.type_error("Value is not a function"));
         }

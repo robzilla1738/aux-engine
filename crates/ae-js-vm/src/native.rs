@@ -455,6 +455,8 @@ pub(crate) const N_ITER_INCLUDES: u32 = 399;
 pub(crate) const N_ITER_JOIN: u32 = 400;
 pub(crate) const N_ITER_CHUNKS: u32 = 401;
 pub(crate) const N_ITER_WINDOWS: u32 = 402;
+pub(crate) const N_ITER_WRAP_NEXT: u32 = 826;
+pub(crate) const N_ITER_WRAP_RETURN: u32 = 827;
 pub(crate) const N_STR_ANCHOR: u32 = 386;
 pub(crate) const N_STR_BIG: u32 = 387;
 pub(crate) const N_STR_BLINK: u32 = 388;
@@ -3450,6 +3452,8 @@ pub(crate) fn call<'gc>(
         N_ITER_FIND => vm.iter_consume(this, arg(0), 4),
         N_ITER_TOARRAY => vm.iter_to_array(this),
         N_ITER_HELPER_NEXT => vm.iter_helper_next(this),
+        N_ITER_WRAP_NEXT => vm.iter_wrap_next(this),
+        N_ITER_WRAP_RETURN => vm.iter_wrap_return(this),
         N_AGEN_NEXT => vm.agen_enqueue(this, arg(0), 0, !args.is_empty()),
         N_AGEN_RETURN => vm.agen_enqueue(this, arg(0), 2, !args.is_empty()),
         N_AGEN_THROW => vm.agen_enqueue(this, arg(0), 1, !args.is_empty()),
@@ -9896,7 +9900,7 @@ fn install_iterator_intrinsics<'gc>(
     let from = make_fn(scope, "from", 1, N_ITERATOR_FROM, function_proto, false)?;
     let concat = make_fn(scope, "concat", 0, N_ITERATOR_CONCAT, function_proto, false)?;
     def_gc(scope, ctor, "concat", concat, true, false, true)?;
-    let zip = make_fn(scope, "zip", 2, N_ITERATOR_ZIP, function_proto, false)?;
+    let zip = make_fn(scope, "zip", 1, N_ITERATOR_ZIP, function_proto, false)?;
     def_gc(scope, ctor, "zip", zip, true, false, true)?;
     let zip_keyed = make_fn(
         scope,

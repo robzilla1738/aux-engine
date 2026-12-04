@@ -3869,6 +3869,12 @@ impl<'gc> Interp<'gc> {
         iterables: Val<'gc>,
         options: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        // The iterables input validates before the options bag is read at
+        // all, and non-object inputs are a TypeError (iterator-zip proposal —
+        // GetIteratorFlattenable inputs are objects only, never primitives).
+        if !self.is_object(iterables)? {
+            return Err(self.type_error("Iterator.zip input is not iterable"));
+        }
         let mut mode = "shortest".to_owned();
         let mut padding = Val::undef();
         if !self.is_undefined(options) {
@@ -4944,6 +4950,12 @@ impl<'gc> Interp<'gc> {
             }
             if n == f64::INFINITY {
                 skip_infinite = true;
+            } else if n > 9007199254740991.0 {
+                // Integral skips beyond the safe-integer range are a
+                // RangeError — positive infinity itself remains valid as a
+                // skip-everything count (iterator-includes proposal).
+                let _ = self.iter_close(this);
+                return Err(self.range_error("includes skipped count is too large"));
             } else {
                 skip = n as u64;
             }
@@ -4953,8 +4965,16 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Iterator next is not a function"));
         }
         if skip_infinite {
-            self.iter_close(this)?;
-            return Ok(Val::bool(false));
+            // An infinite skip consumes the iterator to exhaustion; running
+            // off the end is ordinary completion — no close — and the scan
+            // trivially finds nothing.
+            loop {
+                let result = self.call_value(next, this, &[], CallMode::Call)?;
+                let (done, _) = self.iterator_result_pair(result)?;
+                if done {
+                    return Ok(Val::bool(false));
+                }
+            }
         }
         // Skip phase: elements pulled while counting down are not scanned —
         // and per spec the skip does not close on completion of the skip.
@@ -5163,18 +5183,168 @@ impl<'gc> Interp<'gc> {
     /// `Iterator.from` (§27.1.3.2): iterators pass through wrapped only when
     /// the object already yields a callable `next`; otherwise a fresh
     /// iterator is acquired through @@iterator.
+    /// Resolves the genuine %IteratorPrototype% root — distinct from
+    /// `self.iter_proto`, which is the array-iterator proto chaining to the
+    /// root. The root is already a named GC root from bootstrap, so this is a
+    /// lookup, not plumbing.
+    fn iterator_root_proto(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self
+            .scope
+            .handle_from_named_root::<JsCell>("iterator.proto")
+            .map_err(fail_gc)?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// `%WrapForValidIteratorPrototype%` — created lazily and cached under a
+    /// user-inaccessible key on %Iterator.prototype%, which keeps the object
+    /// rooted without touching the realm-plumbing chain. The proto chains to
+    /// %Iterator.prototype% and carries the forwarding `next`/`return`.
+    fn wrap_iter_proto(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        const KEY: &str = "\u{200c}wrap-for-valid-iterator";
+        let iter_proto = self.iterator_root_proto()?;
+        let existing = self.get_str(iter_proto, KEY)?;
+        if self.is_object(existing)? {
+            return Ok(existing);
+        }
+        let proto = self.new_object()?;
+        self.set_prototype(proto, iter_proto, true)?;
+        let function_proto = self.function_proto;
+        let mut make_forwarder = |name: &str, id: u32| -> Result<Val<'gc>, Fail<'gc>> {
+            let f = self.alloc_with(|token| {
+                let mut cell = JsCell::blank(KIND_FUNCTION);
+                cell.proto = token.field(function_proto);
+                cell.native_id = id;
+                name.clone_into(&mut cell.name);
+                cell
+            })?;
+            Ok(Val::from_cell(f))
+        };
+        let next_fn = make_forwarder("next", crate::native::N_ITER_WRAP_NEXT)?;
+        let ret_fn = make_forwarder("return", crate::native::N_ITER_WRAP_RETURN)?;
+        self.create_data_str(proto, "next", next_fn)?;
+        self.create_data_str(proto, "return", ret_fn)?;
+        self.define_own_property(
+            iter_proto,
+            &PKey::Str(KEY.to_owned()),
+            PropertyDesc {
+                value: Some(proto),
+                writable: Some(false),
+                enumerable: Some(false),
+                configurable: Some(false),
+                getter: None,
+                setter: None,
+            },
+        )?;
+        Ok(proto)
+    }
+
+    /// `%WrapForValidIteratorPrototype%.next` — forwards to the captured
+    /// `next` with the original iterator as the receiver (§27.1.2.x).
+    pub(crate) fn iter_wrap_next(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("wrap next on incompatible receiver"));
+        };
+        let state_cell = self
+            .scope
+            .read_field(cell, |c| &c.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("wrap missing its state"))?;
+        let state = Val::from_cell(state_cell);
+        let iterator = self.read_index(state, 0)?;
+        let next = self.read_index(state, 1)?;
+        let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+        if !self.is_object(result)? {
+            return Err(self.type_error("Iterator result is not an object"));
+        }
+        Ok(result)
+    }
+
+    /// `%WrapForValidIteratorPrototype%.return` — reads the underlying
+    /// `return` fresh; absent methods complete trivially (§27.1.2.x).
+    pub(crate) fn iter_wrap_return(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("wrap return on incompatible receiver"));
+        };
+        let state_cell = self
+            .scope
+            .read_field(cell, |c| &c.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("wrap missing its state"))?;
+        let state = Val::from_cell(state_cell);
+        let iterator = self.read_index(state, 0)?;
+        let ret = self.get_str(iterator, "return")?;
+        if self.is_nullish(ret) {
+            return self.iter_result(Val::undef(), true);
+        }
+        if !self.is_callable(ret)? {
+            return Err(self.type_error("Iterator return is not a function"));
+        }
+        let result = self.call_value(ret, iterator, &[], CallMode::Call)?;
+        if !self.is_object(result)? {
+            return Err(self.type_error("Iterator return result is not an object"));
+        }
+        Ok(result)
+    }
+
+    /// `Iterator.from` — GetIteratorFlattenable (§27.1.2.x): @@iterator wins
+    /// when present and non-nullish; otherwise the object itself must carry a
+    /// callable `next`, captured exactly once here. Iterators already
+    /// inheriting %Iterator.prototype% pass through unwrapped; everything
+    /// else is wrapped so the helper methods become reachable.
     pub(crate) fn iterator_from(&mut self, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         if obj.cell.is_none() {
             return Err(self.type_error("Iterator.from requires an object"));
         }
-        let next = self.get_str(obj, "next")?;
-        if self.is_callable(next)? {
-            // Already iterator-shaped: per spec it is wrapped so prototype
-            // methods are reachable — simplified to identity when the object
-            // already inherits the helper methods through the chain.
-            return Ok(obj);
+        let iter_method = self.get(obj, PKey::Sym(SYM_ITERATOR), obj)?;
+        let (iterator, next) = if self.is_nullish(iter_method) {
+            let next = self.get_str(obj, "next")?;
+            if !self.is_callable(next)? {
+                return Err(self.type_error("Iterator.from object is not iterable"));
+            }
+            (obj, next)
+        } else {
+            if !self.is_callable(iter_method)? {
+                return Err(self.type_error("Iterator.from object is not iterable"));
+            }
+            let iter = self.call_value(iter_method, obj, &[], CallMode::Call)?;
+            if !self.is_object(iter)? {
+                return Err(self.type_error("Iterator result is not an object"));
+            }
+            let next = self.get_str(iter, "next")?;
+            if !self.is_callable(next)? {
+                return Err(self.type_error("Iterator next is not a function"));
+            }
+            (iter, next)
+        };
+        // OrdinaryHasInstance(%Iterator%): walk the chain for the shared root.
+        let root = self.iterator_root_proto()?;
+        let mut cursor = self.get_prototype(iterator)?;
+        for _ in 0..64 {
+            if cursor.cell.is_none() {
+                break;
+            }
+            if self.same_value(cursor, root)? {
+                return Ok(iterator);
+            }
+            cursor = self.get_prototype(cursor)?;
         }
-        self.get_iterator(obj)
+        let proto = self.wrap_iter_proto()?;
+        let state = self.new_array()?;
+        self.array_push_val(state, iterator)?;
+        self.array_push_val(state, next)?;
+        let Some(state_cell) = state.cell else {
+            return Err(self.type_error("wrap state is not an object"));
+        };
+        let Some(proto_cell) = proto.cell else {
+            return Err(self.type_error("wrap proto is not an object"));
+        };
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ORDINARY);
+            cell.proto = token.field(proto_cell);
+            cell.target = token.field(state_cell);
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
     }
 
     /// The abstract %Iterator% constructor: constructing with the constructor

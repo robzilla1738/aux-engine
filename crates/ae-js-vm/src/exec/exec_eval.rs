@@ -324,11 +324,13 @@ impl<'gc> Interp<'gc> {
         };
         let kind = self.kind(cell)?;
         if kind == KIND_PROXY {
-            // The proxy's `strict` field caches target callability at
-            // construction time (ECMA-262 §10.5.13 — a proxy of a callable
-            // target is itself callable); revocation clears it.
+            // The proxy exotic object is created with or without [[Call]]
+            // based on the target at creation time (ECMA-262 §10.5), and
+            // revocation clears the target/handler links without removing the
+            // internal methods — a revoked function proxy is still typeof
+            // function even though every invocation of it throws.
             let object = self.scope.get(cell).map_err(fail_gc)?;
-            return Ok(object.strict && !object.iter_done);
+            return Ok(object.strict);
         }
         Ok(kind == KIND_FUNCTION)
     }

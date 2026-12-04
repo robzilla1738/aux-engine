@@ -2000,6 +2000,13 @@ impl Compiler {
                 self.load_string(&resolved)
             }
             Expr::Regex { pattern, flags } => {
+                // ECMA-262 §22.2.1: the regular expression grammar is validated
+                // when the enclosing script or module is parsed — the literal
+                // is a SyntaxError at compile time, not a lazy failure at its
+                // first execution.
+                if let Err(regex_err) = ae_regex::RegExp::compile(pattern, flags) {
+                    return Err(err(format!("invalid regular expression: {regex_err}")));
+                }
                 let pattern = self.intern_string(pattern)?;
                 let flags = self.intern_string(flags)?;
                 let dst = self.reg()?;

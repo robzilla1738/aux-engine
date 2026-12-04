@@ -50,6 +50,7 @@ name = "ae-js-bytecode"
 version = "0.1.0"
 dependencies = [
  "ae-js-syntax",
+ "ae-regex",
 ]
 
 [[package]]

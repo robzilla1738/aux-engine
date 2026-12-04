@@ -158,8 +158,6 @@ struct Compiler {
     /// element compiles to (ECMA-262 §15.7.1 — private names are lexically
     /// scoped to the class body).
     private_scopes: Vec<Vec<(String, String)>>,
-    /// Monotonic counter making every compiled private key globally unique.
-    private_counter: u32,
 }
 
 impl Compiler {
@@ -288,8 +286,13 @@ impl Compiler {
     }
 
     fn private_key(&mut self, name: &str) -> String {
-        self.private_counter += 1;
-        format!("\u{0}#{name}#{}", self.private_counter)
+        // ECMA-262 §9.2: every evaluation of a class definition creates fresh
+        // private names, so the compiled key must be unique across
+        // compilations — an instance counter would collide when separate
+        // `eval` compilations introduce the same textual private name.
+        static PRIVATE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = PRIVATE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("\u{0}#{name}#{id}")
     }
 
     fn enter(&mut self) {

@@ -2755,6 +2755,16 @@ impl<'gc> Interp<'gc> {
             self.restore_env(info.env_len)?;
             return self.jump(info.finally_pc);
         }
+        // The unwind exits every try region recorded above the target depth:
+        // their activations can never resume, so their records retire here —
+        // otherwise the stale env_len positions corrupt later unwinds and
+        // scope exits once the environment stack drops below them.
+        {
+            let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+            while frame.tries.last().is_some_and(|rec| rec.env_len > target) {
+                frame.tries.pop();
+            }
+        }
         self.restore_env(target)?;
         self.jump(pc)
     }

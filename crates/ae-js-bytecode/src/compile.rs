@@ -1429,6 +1429,39 @@ impl Compiler {
         // ECMA-262 §15.7.1 static semantics: neither field initializers nor
         // computed element names may contain `arguments` — the initializer
         // scope chain has no arguments object to resolve it against.
+        // ECMA-262 §15.7.1: private names are unique within a class body —
+        // the sole exception is one getter paired with one setter of the
+        // same static-ness.
+        {
+            let mut private_uses: Vec<(&str, bool, MethodKind)> = Vec::new();
+            for element in &class.elements {
+                let (key, kind, is_static) = match element {
+                    ClassElement::Method {
+                        key,
+                        kind,
+                        is_static,
+                        ..
+                    } => (key, *kind, *is_static),
+                    ClassElement::Field { key, is_static, .. } => {
+                        (key, MethodKind::Method, *is_static)
+                    }
+                    ClassElement::StaticBlock { .. } => continue,
+                };
+                if let PropKey::Private(name) = key {
+                    let conflicts = private_uses.iter().any(|(n, st, k)| {
+                        *n == name.as_str()
+                            && (*st != is_static
+                                || *k == MethodKind::Method
+                                || kind == MethodKind::Method
+                                || *k == kind)
+                    });
+                    if conflicts {
+                        return Err(err("duplicate private name in class body"));
+                    }
+                    private_uses.push((name.as_str(), is_static, kind));
+                }
+            }
+        }
         for element in &class.elements {
             // ECMA-262 §15.7.1: `arguments` is forbidden in field initializers
             // and static blocks — both evaluate in a scope with no arguments

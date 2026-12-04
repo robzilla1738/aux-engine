@@ -6682,24 +6682,38 @@ impl<'gc> Interp<'gc> {
                     }
                 }
                 Some(ch) if ch.is_ascii_digit() => {
-                    let mut n = u32::from(ch) - u32::from('0');
-                    index += 2;
-                    if let Some(second) = chars.get(index).copied().filter(char::is_ascii_digit) {
-                        let two = n * 10 + (u32::from(second) - u32::from('0'));
-                        if usize::try_from(two).unwrap_or(0) <= groups.len() {
-                            n = two;
-                            index += 1;
-                        }
-                    }
-                    if n > 0 {
+                    // ECMA-262 §22.1.3.17.1 GetSubstitution: the scan takes a
+                    // second digit when present and the two-digit number —
+                    // leading zero included — wins when it names a real
+                    // capture (`$01` is capture 1). Otherwise the one-digit
+                    // form applies, and when neither names a capture the
+                    // scanned characters are literal output. Capture 0 never
+                    // exists, which makes `$0` and `$00` literal.
+                    let first = u32::from(ch) - u32::from('0');
+                    let second = chars.get(index + 2).copied().filter(char::is_ascii_digit);
+                    let two = second.map(|digit| first * 10 + (u32::from(digit) - u32::from('0')));
+                    let count = u32::try_from(groups.len()).unwrap_or(u32::MAX);
+                    if let Some(nn) = two.filter(|nn| *nn >= 1 && *nn <= count) {
                         if let Some(Some(text)) =
-                            usize::try_from(n - 1).ok().and_then(|i| groups.get(i))
+                            usize::try_from(nn - 1).ok().and_then(|i| groups.get(i))
                         {
                             out.push_str(text);
                         }
+                        index += 3;
+                    } else if first >= 1 && first <= count {
+                        if let Some(Some(text)) =
+                            usize::try_from(first - 1).ok().and_then(|i| groups.get(i))
+                        {
+                            out.push_str(text);
+                        }
+                        index += 2;
                     } else {
                         out.push('$');
-                        out.push('0');
+                        out.push_str(&first.to_string());
+                        if let Some(digit) = second {
+                            out.push(digit);
+                        }
+                        index += if second.is_some() { 3 } else { 2 };
                     }
                 }
                 _ => {

@@ -7138,60 +7138,11 @@ fn replacement<'gc>(
         return vm.to_string(called);
     }
     let raw = vm.to_string(replace)?;
-    Ok(substitute(&raw, matched, groups))
-}
-
-fn substitute(raw: &str, matched: &str, groups: &[Option<String>]) -> String {
-    let mut out = String::new();
-    let chars: Vec<char> = raw.chars().collect();
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] != '$' {
-            out.push(chars[index]);
-            index += 1;
-            continue;
-        }
-        let next = chars.get(index + 1).copied();
-        match next {
-            Some('$') => {
-                out.push('$');
-                index += 2;
-            }
-            Some('&') => {
-                out.push_str(matched);
-                index += 2;
-            }
-            Some('`' | '\'') => {
-                index += 2;
-            }
-            Some(ch) if ch.is_ascii_digit() => {
-                let mut n = u32::from(ch) - u32::from('0');
-                index += 2;
-                if let Some(second) = chars.get(index).copied().filter(char::is_ascii_digit) {
-                    let two = n * 10 + (u32::from(second) - u32::from('0'));
-                    if usize::try_from(two).unwrap_or(0) <= groups.len() {
-                        n = two;
-                        index += 1;
-                    }
-                }
-                if n > 0 {
-                    if let Some(Some(text)) =
-                        usize::try_from(n - 1).ok().and_then(|i| groups.get(i))
-                    {
-                        out.push_str(text);
-                    }
-                } else {
-                    out.push('$');
-                    out.push('0');
-                }
-            }
-            _ => {
-                out.push('$');
-                index += 1;
-            }
-        }
-    }
-    out
+    // The string-pattern paths carry no captures, so the substitution is
+    // always nameless — the shared GetSubstitution implementation applies
+    // the same capture-index, literal-scanning, and `$'`/`` $` `` semantics
+    // the regexp paths use.
+    vm.get_substitution(matched, whole, pos, groups, &raw, None)
 }
 
 fn split_regexp<'gc>(

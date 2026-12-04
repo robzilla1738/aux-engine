@@ -442,6 +442,18 @@ impl Parser {
                 self.eat();
                 return Ok(ClassAtom::Shorthand(s));
             }
+            // Annex B.1.4: classes have no backreferences, so a leading octal
+            // digit is always a legacy octal escape in non-unicode patterns —
+            // up to three digits with the first-digit width rules — rather
+            // than literal digits (which would also corrupt range endpoints).
+            if !self.flags.unicode_mode()
+                && self
+                    .peek()
+                    .and_then(char::from_u32)
+                    .is_some_and(|d| ('0'..='7').contains(&d))
+            {
+                return Ok(ClassAtom::Char(self.octal_escape()?));
+            }
             let ch = self.escape_char()?;
             return Ok(ClassAtom::Char(ch));
         }
@@ -1112,6 +1124,28 @@ impl Parser {
     /// `\\u` + trail surrogate forms one code point. `\\b` is the backspace
     /// character inside classes (it is an assertion outside them, handled
     /// before this point).
+    /// Annex B.1.4 `LegacyOctalEscapeSequence`: the first digit width
+    /// controls how many further octal digits join — `0`-`3` take up to two
+    /// more, `4`-`7` up to one — keeping every value within `0377`.
+    fn octal_escape(&mut self) -> Result<u32, RegexError> {
+        let Some(first) = self.eat().and_then(char::from_u32) else {
+            return Err(self.err("trailing backslash"));
+        };
+        let mut value = first.to_digit(8).unwrap_or(0);
+        let width = if first <= '3' { 2 } else { 1 };
+        for _ in 0..width {
+            let Some(digit) = self.peek().and_then(char::from_u32) else {
+                break;
+            };
+            let Some(d) = digit.to_digit(8) else {
+                break;
+            };
+            self.eat();
+            value = value * 8 + d;
+        }
+        Ok(value)
+    }
+
     fn escape_char(&mut self) -> Result<u32, RegexError> {
         let Some(cp) = self.eat() else {
             return Err(self.err("trailing backslash"));

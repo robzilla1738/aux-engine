@@ -498,6 +498,9 @@ pub(crate) const N_REFLECT_OWN_KEYS: u32 = 265;
 pub(crate) const N_REFLECT_PREVENT_EXTENSIONS: u32 = 266;
 pub(crate) const N_REFLECT_SET: u32 = 267;
 pub(crate) const N_REFLECT_SET_PROTO: u32 = 268;
+pub(crate) const N_PROXY: u32 = 454;
+pub(crate) const N_PROXY_REVOCABLE: u32 = 455;
+pub(crate) const N_PROXY_REVOKE: u32 = 456;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -2164,6 +2167,28 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         true,
     )?;
 
+    // %Proxy% (ECMA-262 §28.2.1) — a constructor with no prototype object:
+    // proxy instances derive every behavior from their target through the
+    // trap machinery rather than inheriting from a shared prototype.
+    let proxy_ctor_cell = make_fn(scope, "Proxy", 2, N_PROXY, function_proto, true)?;
+    let proxy_revocable_fn = make_fn(
+        scope,
+        "revocable",
+        2,
+        N_PROXY_REVOCABLE,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        proxy_ctor_cell,
+        "revocable",
+        proxy_revocable_fn,
+        true,
+        false,
+        true,
+    )?;
+
     let global = ordinary(scope)?;
     set_proto(scope, global, object_proto)?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
@@ -2197,6 +2222,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Math", math),
         ("JSON", json),
         ("Reflect", reflect),
+        ("Proxy", proxy_ctor_cell),
     ];
     for (name, cell) in globals {
         def_gc(scope, global, name, *cell, true, false, true)?;
@@ -2348,6 +2374,32 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     })
 }
 
+/// `new Proxy(target, handler)` (ECMA-262 §28.2.1.1): both arguments must be
+/// objects, and the constructor is invalid without `new`. The proxy cell
+/// captures both references; revocation severs them in place.
+fn proxy_ctor<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    handler: Val<'gc>,
+    construct: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if !construct {
+        return Err(vm.type_error("Proxy constructor requires 'new'"));
+    }
+    vm.new_proxy(target, handler)
+}
+
+/// `Proxy.revocable(target, handler)` (ECMA-262 §28.2.2.1): creates a proxy
+/// paired with a revoke closure that severs the target/handler link when
+/// called. The closure carries the proxy in its `target` edge.
+fn proxy_revocable<'gc>(
+    vm: &mut Interp<'gc>,
+    target: Val<'gc>,
+    handler: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    vm.proxy_revocable_impl(target, handler)
+}
+
 pub(crate) fn call<'gc>(
     vm: &mut Interp<'gc>,
     id: u32,
@@ -2389,6 +2441,9 @@ pub(crate) fn call<'gc>(
         N_BIGINT_TO_LOCALE_STRING => bigint_to_string(vm, this, Val::undef()),
         N_BIGINT_AS_INT_N => bigint_as_n(vm, arg(0), arg(1), true),
         N_BIGINT_AS_UINT_N => bigint_as_n(vm, arg(0), arg(1), false),
+        N_PROXY => proxy_ctor(vm, arg(0), arg(1), construct),
+        N_PROXY_REVOCABLE => proxy_revocable(vm, arg(0), arg(1)),
+        N_PROXY_REVOKE => vm.proxy_revoke(callee),
         N_MAP => map_ctor(vm, arg(0), construct, new_target),
         N_MAP_SET => vm.map_set(this, arg(0), arg(1)),
         N_MAP_GET_OR_INSERT => vm.map_get_or_insert(this, arg(0), arg(1), false),

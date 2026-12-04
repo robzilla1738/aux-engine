@@ -22,9 +22,9 @@ use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_ARR_ENTRY, ITER_ARR_KEY, ITER_MAP_KEY,
     ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY, JsCell,
     KIND_ARGUMENTS, KIND_ARRAY, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ENV, KIND_ERROR,
-    KIND_FUNCTION, KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_REGEXP, KIND_SET, KIND_STRING,
-    KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE, Key, MapEntry,
-    Prop, Slot,
+    KIND_FUNCTION, KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET,
+    KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE,
+    Key, MapEntry, Prop, Slot,
 };
 use crate::native::{
     self, N_BOUND, SYM_ASYNC_ITERATOR, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
@@ -2171,6 +2171,253 @@ impl<'gc> Interp<'gc> {
             let value = self.get_str(result, "value")?;
             self.arg_stack.push(value);
         }
+    }
+
+    /// Data-property portion of an own-property descriptor: the value and
+    /// writable flag when the descriptor is a data descriptor.
+    fn own_data_value(
+        &mut self,
+        own: &OwnProperty<'gc>,
+    ) -> Result<Option<(Val<'gc>, bool)>, Fail<'gc>> {
+        if own.accessor {
+            return Ok(None);
+        }
+        Ok(Some((own.value, own.writable)))
+    }
+
+    /// True when the accessor descriptor's getter is absent or undefined.
+    fn own_getter_undefined(&mut self, own: &OwnProperty<'gc>) -> Result<bool, Fail<'gc>> {
+        Ok(match own.getter {
+            Some(getter) => self.is_undefined(getter),
+            None => true,
+        })
+    }
+
+    /// True when the accessor descriptor's setter is absent or undefined.
+    fn own_setter_undefined(&mut self, own: &OwnProperty<'gc>) -> Result<bool, Fail<'gc>> {
+        Ok(match own.setter {
+            Some(setter) => self.is_undefined(setter),
+            None => true,
+        })
+    }
+
+    /// `[[Get]]` on a proxy (ECMA-262 §9.5.8): fire the handler's `get` trap,
+    /// forwarding to the target untouched when the trap is absent. The result
+    /// is constrained by the target's non-configurable, non-writable own data
+    /// properties and its non-configurable getter-less accessors.
+    fn proxy_get(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+        receiver: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "get")?;
+        let Some(trap) = trap else {
+            return self.get(target, key.clone(), receiver);
+        };
+        let key_val = self.key_value(key)?;
+        let result =
+            self.call_value(trap, handler, &[target, key_val, receiver], CallMode::Call)?;
+        // Invariants (ECMA-262 §9.5.8 steps 10-13): a non-configurable,
+        // non-writable data property must report the target's exact value, and
+        // a non-configurable accessor with an undefined getter must report
+        // undefined.
+        if let Some(own) = self.own_property(target, key)? {
+            if !own.configurable {
+                if let Some((own_value, writable)) = self.own_data_value(&own)? {
+                    if !writable {
+                        let same = self.same_value(result, own_value)?;
+                        if !same {
+                            return Err(self.type_error(
+                                "Proxy get trap must report the exact value of a non-configurable, non-writable property",
+                            ));
+                        }
+                    }
+                } else if self.own_getter_undefined(&own)? && !self.is_undefined(result) {
+                    return Err(self.type_error(
+                        "Proxy get trap must report undefined for a non-configurable accessor without a getter",
+                    ));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// `[[Set]]` on a proxy (ECMA-262 §9.5.9): the boolean trap result decides
+    /// the write; invariants pin non-configurable data values and setter-less
+    /// accessors.
+    fn proxy_set(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        key: &PKey,
+        value: Val<'gc>,
+        receiver: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let (target, handler, trap) = self.proxy_trap(cell, "set")?;
+        let Some(trap) = trap else {
+            return self.set_property_status(target, key.clone(), value, receiver);
+        };
+        let key_val = self.key_value(key)?;
+        let accepted = self.call_value(
+            trap,
+            handler,
+            &[target, key_val, value, receiver],
+            CallMode::Call,
+        )?;
+        if !self.to_boolean(accepted)? {
+            return Ok(false);
+        }
+        if let Some(own) = self.own_property(target, key)? {
+            if !own.configurable {
+                if let Some((own_value, writable)) = self.own_data_value(&own)? {
+                    if !writable {
+                        let same = self.same_value(value, own_value)?;
+                        if !same {
+                            return Err(self.type_error(
+                                "Proxy set trap cannot change a non-configurable, non-writable property",
+                            ));
+                        }
+                    }
+                } else if self.own_setter_undefined(&own)? {
+                    return Err(self.type_error(
+                        "Proxy set trap cannot set a non-configurable accessor without a setter",
+                    ));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// `Proxy` revocation state and target/handler extraction (ECMA-262
+    /// §28.2.1.1). A revoked proxy has both references cleared, so every
+    /// internal-method dispatch through this helper throws the spec TypeError.
+    pub(crate) fn proxy_parts(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<(Val<'gc>, Val<'gc>), Fail<'gc>> {
+        let target = self
+            .scope
+            .read_field(cell, |c| &c.target)
+            .map_err(fail_gc)?;
+        let handler = self
+            .scope
+            .read_field(cell, |c| &c.parent)
+            .map_err(fail_gc)?;
+        match (target, handler) {
+            (Some(target), Some(handler)) => Ok((Val::from_cell(target), Val::from_cell(handler))),
+            _ => Err(self.type_error("Cannot perform operation on a revoked Proxy")),
+        }
+    }
+
+    /// Looks up a trap method on the proxy handler (ECMA-262 §28.2.1.1 step 5 —
+    /// `GetMethod`). `Ok(None)` means the trap is absent and the operation
+    /// forwards to the target untouched.
+    pub(crate) fn proxy_trap(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        name: &str,
+    ) -> Result<(Val<'gc>, Val<'gc>, Option<Val<'gc>>), Fail<'gc>> {
+        let (target, handler) = self.proxy_parts(cell)?;
+        let trap = self.get_str(handler, name)?;
+        if self.is_undefined(trap) || self.is_nullish(trap) {
+            return Ok((target, handler, None));
+        }
+        if !self.is_callable(trap)? {
+            return Err(self.type_error("Proxy trap is not a function"));
+        }
+        Ok((target, handler, Some(trap)))
+    }
+
+    /// `new Proxy(target, handler)` allocation (ECMA-262 §28.2.1.1).
+    pub(crate) fn new_proxy(
+        &mut self,
+        target: Val<'gc>,
+        handler: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(target)? {
+            return Err(self.type_error("Proxy target must be an object"));
+        }
+        if !self.is_object(handler)? {
+            return Err(self.type_error("Proxy handler must be an object"));
+        }
+        // The proxy is callable exactly when its target is, and constructable
+        // exactly when its target is a constructor (ECMA-262 §28.2.1.1 — the
+        // internal slots copy the target's behavior classes).
+        let callable = self.is_callable(target)?;
+        let constructable = self.is_constructor(target)?;
+        let target_cell = target.cell.ok_or_else(|| host("object without a cell"))?;
+        let handler_cell = handler.cell.ok_or_else(|| host("object without a cell"))?;
+        let object_proto = self.object_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_PROXY);
+            cell.proto = token.field(object_proto);
+            cell.target = token.field(target_cell);
+            cell.parent = token.field(handler_cell);
+            cell.constructable = constructable;
+            cell.strict = callable;
+            cell
+        })?;
+        Ok(Val::from_cell(cell))
+    }
+
+    /// `Proxy.revocable` (ECMA-262 §28.2.2.1).
+    pub(crate) fn proxy_revocable_impl(
+        &mut self,
+        target: Val<'gc>,
+        handler: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(target)? {
+            return Err(self.type_error("Proxy target must be an object"));
+        }
+        if !self.is_object(handler)? {
+            return Err(self.type_error("Proxy handler must be an object"));
+        }
+        let proxy = self.new_proxy(target, handler)?;
+        let proxy_cell = proxy.cell.ok_or_else(|| host("proxy without a cell"))?;
+        let function_proto = self.function_proto;
+        let revoke = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_FUNCTION);
+            cell.proto = token.field(function_proto);
+            cell.native_id = crate::native::N_PROXY_REVOKE;
+            cell.target = token.field(proxy_cell);
+            cell
+        })?;
+        let result = self.new_object()?;
+        self.create_data_property_or_throw(result, &PKey::Str("proxy".to_owned()), proxy)?;
+        self.create_data_property_or_throw(
+            result,
+            &PKey::Str("revoke".to_owned()),
+            Val::from_cell(revoke),
+        )?;
+        Ok(result)
+    }
+
+    /// The revoke closure body (ECMA-262 §28.2.2.1.1): severs the proxy in
+    /// place so later operations throw, and repeat calls are harmless no-ops.
+    pub(crate) fn proxy_revoke(&mut self, callee: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(callee_cell) = callee.cell else {
+            return Ok(Val::undef());
+        };
+        let proxy = self
+            .scope
+            .read_field(callee_cell, |c| &c.target)
+            .map_err(fail_gc)?;
+        if let Some(proxy) = proxy {
+            self.scope
+                .mutate_cell(proxy, |object, token| {
+                    object.target = token.field_option(None);
+                    object.parent = token.field_option(None);
+                    object.iter_done = true;
+                })
+                .map_err(fail_gc)?;
+            // Drop the closure's own reference as well — revocation is final.
+            self.scope
+                .mutate_cell(callee_cell, |object, token| {
+                    object.target = token.field_option(None);
+                })
+                .map_err(fail_gc)?;
+        }
+        Ok(Val::undef())
     }
 
     pub(crate) fn rest_object(
@@ -5980,6 +6227,11 @@ impl<'gc> Interp<'gc> {
         receiver: Val<'gc>,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let kind = self.kind(cell)?;
+        if kind == KIND_PROXY {
+            // A proxy never falls through to its own prototype chain — the
+            // trap result, or the forwarded target lookup, is final.
+            return Ok(Some(self.proxy_get(cell, key, receiver)?));
+        }
         if kind == KIND_WEB_STORAGE
             && let Some(value) = self.storage_lookup(cell, key)?
         {
@@ -6089,6 +6341,9 @@ impl<'gc> Interp<'gc> {
             }
             seen.push(raw);
             let kind = self.kind(cell)?;
+            if kind == KIND_PROXY {
+                return self.proxy_set(cell, key, value, receiver);
+            }
             if kind == KIND_WEB_STORAGE
                 && receiver.cell.is_some_and(|receiver_cell| {
                     receiver_cell.compressed().raw() == cell.compressed().raw()

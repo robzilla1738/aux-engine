@@ -101,6 +101,10 @@ pub(crate) const KIND_DATE: u8 = 29;
 /// before the first `next` the initial call inputs live in `func_id`, `env`,
 /// `captured_this`/`captured_target`, and `entries` (the argument list).
 pub(crate) const KIND_GENERATOR: u8 = 30;
+/// Proxy exotic object (ECMA-262 §28.2). `target` is the wrapped target object,
+/// `parent` is the handler object, and `iter_done` is the revoked flag: once
+/// revoked both references are cleared and every internal method throws.
+pub(crate) const KIND_PROXY: u8 = 31;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

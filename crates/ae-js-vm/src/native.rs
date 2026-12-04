@@ -332,6 +332,15 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
     (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
         || (N_TA_KEYS..=N_TA_WITH).contains(&id)
         || id == N_TA_ABSTRACT
+        || id == N_RE_G_FLAGS
+        || id == N_RE_G_SOURCE
+        || id == N_RE_G_GLOBAL
+        || id == N_RE_G_IGNORECASE
+        || id == N_RE_G_MULTILINE
+        || id == N_RE_G_STICKY
+        || id == N_RE_G_UNICODE
+        || id == N_RE_G_UNICODESETS
+        || id == N_RE_G_DOTALL
         || id == N_262_DETACH
 }
 
@@ -501,6 +510,15 @@ pub(crate) const N_REFLECT_SET_PROTO: u32 = 268;
 pub(crate) const N_PROXY: u32 = 454;
 pub(crate) const N_PROXY_REVOCABLE: u32 = 455;
 pub(crate) const N_PROXY_REVOKE: u32 = 456;
+pub(crate) const N_RE_G_FLAGS: u32 = 457;
+pub(crate) const N_RE_G_SOURCE: u32 = 458;
+pub(crate) const N_RE_G_GLOBAL: u32 = 459;
+pub(crate) const N_RE_G_IGNORECASE: u32 = 460;
+pub(crate) const N_RE_G_MULTILINE: u32 = 461;
+pub(crate) const N_RE_G_STICKY: u32 = 462;
+pub(crate) const N_RE_G_UNICODE: u32 = 463;
+pub(crate) const N_RE_G_UNICODESETS: u32 = 464;
+pub(crate) const N_RE_G_DOTALL: u32 = 465;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -817,6 +835,19 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         function_proto,
         aggregate_error_proto,
     )?;
+    for (key, id) in [
+        ("flags", N_RE_G_FLAGS),
+        ("source", N_RE_G_SOURCE),
+        ("global", N_RE_G_GLOBAL),
+        ("ignoreCase", N_RE_G_IGNORECASE),
+        ("multiline", N_RE_G_MULTILINE),
+        ("sticky", N_RE_G_STICKY),
+        ("unicode", N_RE_G_UNICODE),
+        ("unicodeSets", N_RE_G_UNICODESETS),
+        ("dotAll", N_RE_G_DOTALL),
+    ] {
+        def_accessor(scope, regexp_proto, key, id, function_proto)?;
+    }
     let regexp_ctor = ctor(scope, "RegExp", 2, N_REGEXP, function_proto, regexp_proto)?;
     let regexp_escape = make_fn(scope, "escape", 1, N_REGEXP_ESCAPE, function_proto, false)?;
     def_gc(
@@ -2433,6 +2464,15 @@ pub(crate) fn call<'gc>(
         N_EVAL_ERROR => error_ctor(vm, vm.eval_error_proto, "EvalError", arg(0), arg(1)),
         N_URI_ERROR => error_ctor(vm, vm.uri_error_proto, "URIError", arg(0), arg(1)),
         N_REGEXP => regexp_ctor(vm, arg(0), arg(1)),
+        N_RE_G_FLAGS => vm.regexp_flags_getter(this),
+        N_RE_G_SOURCE => vm.regexp_source_getter(this),
+        N_RE_G_GLOBAL => vm.regexp_flag_getter(this, 'g'),
+        N_RE_G_IGNORECASE => vm.regexp_flag_getter(this, 'i'),
+        N_RE_G_MULTILINE => vm.regexp_flag_getter(this, 'm'),
+        N_RE_G_STICKY => vm.regexp_flag_getter(this, 'y'),
+        N_RE_G_UNICODE => vm.regexp_flag_getter(this, 'u'),
+        N_RE_G_UNICODESETS => vm.regexp_flag_getter(this, 'v'),
+        N_RE_G_DOTALL => vm.regexp_flag_getter(this, 's'),
         N_SYMBOL => symbol_ctor(vm, arg(0), construct),
         N_BIGINT => bigint_ctor_fn(vm, arg(0), construct),
         N_BIGINT_VALUE_OF => vm.bigint_of(this),

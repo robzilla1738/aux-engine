@@ -327,9 +327,7 @@ impl<'gc> Interp<'gc> {
         if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(&key) {
             return self.reject_delete(strict);
         }
-        if kind == KIND_REGEXP
-            && (is_named(&key, "source") || is_named(&key, "flags") || is_named(&key, "lastIndex"))
-        {
+        if kind == KIND_REGEXP && is_named(&key, "lastIndex") {
             return self.reject_delete(strict);
         }
         if kind == KIND_STRING {
@@ -1223,24 +1221,8 @@ impl<'gc> Interp<'gc> {
                     accessor: false,
                 }));
             }
-            if is_named(key, "source") || is_named(key, "flags") {
-                let object = self.scope.get(cell).map_err(fail_gc)?;
-                let text = if is_named(key, "source") {
-                    object.text.clone()
-                } else {
-                    object.flags.clone()
-                };
-                return Ok(Some(OwnProperty {
-                    value: self.new_string(&text)?,
-                    getter: None,
-                    setter: None,
-                    writable: false,
-                    enumerable: false,
-                    configurable: false,
-                    accessor: false,
-                }));
-            }
         }
+
         if kind == KIND_STRING {
             let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
             if is_length(key) {
@@ -1752,9 +1734,6 @@ impl<'gc> Interp<'gc> {
             if is_length(key) || index_char(&text, key).is_some() {
                 return Ok(());
             }
-        }
-        if kind == KIND_REGEXP && (is_named(key, "source") || is_named(key, "flags")) {
-            return Ok(());
         }
         if kind == KIND_REGEXP && is_named(key, "lastIndex") && !accessor {
             let number = self.to_number(value)?;
@@ -6516,6 +6495,83 @@ impl<'gc> Interp<'gc> {
         Ok(self.regexp_parts(re)?.1)
     }
 
+    /// `RegExp.prototype.flags` (ECMA-262 §22.2.6.4): deliberately generic —
+    /// reads the flag properties off the receiver in spec order so subclasses
+    /// and proxies observe overrides. `unicodeSets` only joins the string when
+    /// `unicode` is absent, matching the mutually-exclusive flag grammar.
+    pub(crate) fn regexp_flags_getter(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? {
+            return Err(self.type_error("RegExp.prototype.flags requires an object receiver"));
+        }
+        let mut sorted = String::new();
+        // Reads happen in exactly the result-string order (ECMA-262 §22.2.6.4
+        // steps 3-11) so getters and proxies observe the spec sequence.
+        let mut unicode = false;
+        for (name, letter) in [
+            ("hasIndices", 'd'),
+            ("global", 'g'),
+            ("ignoreCase", 'i'),
+            ("multiline", 'm'),
+            ("dotAll", 's'),
+        ] {
+            let flag_val = self.get_str(this, name)?;
+            if self.to_boolean(flag_val)? {
+                sorted.push(letter);
+            }
+        }
+        let unicode_val = self.get_str(this, "unicode")?;
+        if self.to_boolean(unicode_val)? {
+            unicode = true;
+            sorted.push('u');
+        }
+        let usets_val = self.get_str(this, "unicodeSets")?;
+        if !unicode && self.to_boolean(usets_val)? {
+            sorted.push('v');
+        }
+        let sticky_val = self.get_str(this, "sticky")?;
+        if self.to_boolean(sticky_val)? {
+            sorted.push('y');
+        }
+        self.new_string(&sorted)
+    }
+
+    /// `RegExp.prototype.source` (ECMA-262 §22.2.6.13): brand-checks the
+    /// regexp internal slots, with the legacy `RegExp.prototype` itself
+    /// reporting `(?:)`.
+    pub(crate) fn regexp_source_getter(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("RegExp.prototype.source requires a RegExp receiver"));
+        };
+        if self.kind(cell)? != KIND_REGEXP {
+            return Err(self.type_error("RegExp.prototype.source requires a RegExp receiver"));
+        }
+        let text = self.regexp_parts(this)?.0;
+        let shown = if text.is_empty() {
+            "(?:)".to_owned()
+        } else {
+            text
+        };
+        self.new_string(&shown)
+    }
+
+    /// Shared boolean flag accessors (ECMA-262 §22.2.6.5-12): each brand-checks
+    /// the regexp internal slots and reports the letter's presence in the
+    /// stored flags.
+    pub(crate) fn regexp_flag_getter(
+        &mut self,
+        this: Val<'gc>,
+        letter: char,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("RegExp flag accessor requires a RegExp receiver"));
+        };
+        if self.kind(cell)? != KIND_REGEXP {
+            return Err(self.type_error("RegExp flag accessor requires a RegExp receiver"));
+        }
+        let flags = self.regexp_parts(this)?.1;
+        Ok(Val::bool(flags.contains(letter)))
+    }
+
     pub(crate) fn regexp_result(
         &mut self,
         text: &str,
@@ -6879,14 +6935,6 @@ impl<'gc> Interp<'gc> {
                     self.scope.get(cell).map_err(fail_gc)?.number,
                 )));
             }
-            if is_named(key, "source") {
-                let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
-                return Ok(Some(self.new_string(&text)?));
-            }
-            if is_named(key, "flags") {
-                let text = self.scope.get(cell).map_err(fail_gc)?.flags.clone();
-                return Ok(Some(self.new_string(&text)?));
-            }
         }
         if kind == KIND_STRING {
             let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
@@ -7131,9 +7179,7 @@ impl<'gc> Interp<'gc> {
         if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
             return Ok(true);
         }
-        if kind == KIND_REGEXP
-            && (is_named(key, "lastIndex") || is_named(key, "source") || is_named(key, "flags"))
-        {
+        if kind == KIND_REGEXP && is_named(key, "lastIndex") {
             return Ok(true);
         }
         if kind == KIND_STRING {

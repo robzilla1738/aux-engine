@@ -3462,7 +3462,13 @@ fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), Com
             // The sloppy plain-function hoist puts the same name in both
             // lists legitimately; every other lexical/var overlap is an error.
             let self_hoist = plain_fns.iter().any(|found| found == name);
-            if !self_hoist {
+            // Annex-B sloppy mode never errors a var-hoisted name against an
+            // inherited binding: catch parameters and function parameters
+            // share the variable environment with hoisted block functions
+            // (ECMA-262 §B.3.2/§B.3.4 apply the collision rule only to true
+            // lexical declarations of the same scope).
+            let inherited_sloppy = !strict && inherited.iter().any(|outer| outer == name);
+            if !self_hoist && !inherited_sloppy {
                 return Err(err(format!(
                     "identifier '{name}' has already been declared"
                 )));

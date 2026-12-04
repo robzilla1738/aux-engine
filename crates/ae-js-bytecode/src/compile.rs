@@ -2609,6 +2609,7 @@ impl Compiler {
         }
         let dst = self.reg()?;
         self.emit(Op::Object { dst });
+        let mut proto_seen = false;
         for prop in props {
             match prop {
                 ObjProp::Spread(expr) => {
@@ -2620,6 +2621,10 @@ impl Compiler {
                     value,
                     shorthand,
                 } if is_proto_init(key, *shorthand) => {
+                    if proto_seen {
+                        return Err(err("duplicate __proto__ property in object literal"));
+                    }
+                    proto_seen = true;
                     let proto = self.compile_expr(value)?;
                     self.emit(Op::SetProto { obj: dst, proto });
                 }

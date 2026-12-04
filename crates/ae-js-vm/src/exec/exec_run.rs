@@ -696,7 +696,13 @@ impl<'gc> Interp<'gc> {
             Op::SetProto { obj, proto } => {
                 let obj = self.read_reg(obj)?;
                 let proto = self.read_reg(proto)?;
-                self.set_prototype(obj, proto, self.frame_strict())
+                // ECMA-262 §13.3.2.5 — the object-literal `__proto__` form is
+                // inert unless the value is an object or null; primitives do
+                // not throw, they simply leave the default prototype in place.
+                if proto.cell.is_some() && self.is_object(proto)? || self.is_null(proto) {
+                    self.set_prototype(obj, proto, self.frame_strict())?;
+                }
+                Ok(())
             }
             Op::GetProp { dst, obj, key } => {
                 let obj = self.read_reg(obj)?;

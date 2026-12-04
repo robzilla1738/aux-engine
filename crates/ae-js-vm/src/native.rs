@@ -2015,6 +2015,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let math = ordinary(scope)?;
     let math_tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        cell.extensible = false;
         "Math".clone_into(&mut cell.text);
         cell.proto = token.field(string_proto);
         cell
@@ -2346,6 +2347,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     set_proto(scope, json, object_proto)?;
     let json_tag = scope.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        cell.extensible = false;
         "JSON".clone_into(&mut cell.text);
         cell.proto = token.field(string_proto);
         cell

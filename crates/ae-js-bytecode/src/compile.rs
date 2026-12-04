@@ -1636,8 +1636,37 @@ impl Compiler {
             func: ctor,
             home: proto,
         });
+        // ECMA-262 §15.7.10 step 10: every computed element key evaluates
+        // once, in source order, during class definition — before any static
+        // initializer runs and before construction touches instance field
+        // initializers. Each key value is stored in a hidden lexical temp
+        // that the initializer closures capture; `compile_key` resolves the
+        // hoisted temp instead of re-evaluating the expression.
+        let mut key_temps: Vec<Option<String>> = Vec::with_capacity(elements.len());
+        let mut temp_index = 0usize;
+        for element in &elements {
+            let key = match element {
+                ClassElement::Method { key, .. } | ClassElement::Field { key, .. } => key,
+                ClassElement::StaticBlock { .. } => {
+                    key_temps.push(None);
+                    continue;
+                }
+            };
+            if let PropKey::Computed(expr) = key {
+                let value = self.compile_expr(expr)?;
+                let temp = format!("\u{200c}ck{temp_index}");
+                temp_index += 1;
+                self.declare(&temp, DECL_LET)?;
+                self.init_name(&temp, value)?;
+                key_temps.push(Some(temp));
+            } else {
+                key_temps.push(None);
+            }
+        }
         let mut field_inits = Vec::new();
+        let mut element_temps = key_temps.into_iter();
         for element in elements {
+            let key_temp = element_temps.next().flatten();
             match element {
                 ClassElement::Method {
                     key,
@@ -1648,7 +1677,7 @@ impl Compiler {
                     let home = if *is_static { ctor } else { proto };
                     let method = self.compile_method(func, *kind)?;
                     self.emit(Op::SetHome { func: method, home });
-                    let key = self.compile_key(key)?;
+                    let key = self.compile_key_hoisted(key, key_temp.as_deref())?;
                     match kind {
                         MethodKind::Getter => {
                             self.emit(Op::DefGetter {
@@ -1681,7 +1710,8 @@ impl Compiler {
                     init,
                     is_static,
                 } => {
-                    let init_idx = self.compile_field_fn(key, init.as_ref())?;
+                    let init_idx =
+                        self.compile_field_fn(key, init.as_ref(), key_temp.as_deref())?;
                     if *is_static {
                         self.emit(Op::ArgMark);
                         let call = self.reg()?;
@@ -1761,6 +1791,7 @@ impl Compiler {
         &mut self,
         key: &PropKey,
         init: Option<&Expr>,
+        hoisted: Option<&str>,
     ) -> Result<usize, CompileError> {
         let idx = self.push_func(FuncMeta {
             name: None,
@@ -1802,7 +1833,7 @@ impl Compiler {
         };
         let this_reg = self.reg()?;
         self.emit(Op::LoadThis { dst: this_reg });
-        let key_reg = self.compile_key(key)?;
+        let key_reg = self.compile_key_hoisted(key, hoisted)?;
         // ECMA-262 §15.7.5/§10.1: private fields install with define
         // semantics (writable, non-enumerable, configurable) — a SetProp
         // would trip the brand check because the element does not exist yet.
@@ -2717,6 +2748,17 @@ impl Compiler {
     }
 
     fn compile_key(&mut self, key: &PropKey) -> Result<u32, CompileError> {
+        self.compile_key_hoisted(key, None)
+    }
+
+    /// Compiles a property key; `hoisted` names a hidden lexical temp already
+    /// holding the key value for computed class-element keys, which evaluate
+    /// once at class-definition time (ECMA-262 §15.7.10 step 10).
+    fn compile_key_hoisted(
+        &mut self,
+        key: &PropKey,
+        hoisted: Option<&str>,
+    ) -> Result<u32, CompileError> {
         match key {
             PropKey::Ident(name) | PropKey::String(name) => self.load_string(name),
             PropKey::Number(value) => {
@@ -2725,7 +2767,16 @@ impl Compiler {
                 self.emit(Op::LoadConst { dst, idx });
                 Ok(dst)
             }
-            PropKey::Computed(expr) => self.compile_expr(expr),
+            PropKey::Computed(expr) => {
+                if let Some(temp) = hoisted {
+                    let name_id = self.intern_string(temp)?;
+                    let dst = self.reg()?;
+                    self.emit(Op::GetName { dst, name: name_id });
+                    Ok(dst)
+                } else {
+                    self.compile_expr(expr)
+                }
+            }
             PropKey::Private(name) => {
                 let resolved = self.resolve_private(name).unwrap_or_else(|| name.clone());
                 self.load_string(&resolved)

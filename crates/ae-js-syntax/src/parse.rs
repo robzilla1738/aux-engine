@@ -1667,7 +1667,6 @@ impl<'a> Parser<'a> {
         // spelling makes the accessor shape a syntax error (ECMA-262 §5.1.5).
         let getset_exact = (self.cur_is("get") && self.cur_is_exact("get"))
             || (self.cur_is("set") && self.cur_is_exact("set"));
-        let getset_ident = self.cur_is("get") || self.cur_is("set");
         let (key, method_name) = self.parse_prop_key(depth)?;
         if self.cur.kind == Tok::LParen {
             let func = self.parse_method_body(depth + 1, method_name, false, false)?;
@@ -1679,13 +1678,11 @@ impl<'a> Parser<'a> {
         }
         if let PropKey::Ident(name) = &key {
             if (name == "get" || name == "set")
+                && getset_exact
                 && self.cur.kind != Tok::Colon
                 && self.cur.kind != Tok::Comma
                 && self.cur.kind != Tok::RBrace
             {
-                if getset_ident && !getset_exact {
-                    return Err(self.err("accessor keyword must not contain escape sequences"));
-                }
                 let kind = if name == "get" {
                     MethodKind::Getter
                 } else {
@@ -2259,15 +2256,14 @@ impl<'a> Parser<'a> {
                 Tok::LParen | Tok::Eq | Tok::Semi | Tok::RBrace | Tok::Comma
             ) {
                 self.rewind(mark);
-            } else {
-                // The `get`/`set` class-element keywords are terminals and
-                // must be spelled exactly; escapes make the accessor shape a
-                // syntax error (ECMA-262 §5.1.5).
-                if !exact {
-                    return Err(self.err("accessor keyword must not contain escape sequences"));
-                }
+            } else if exact {
                 let (key, name) = self.parse_prop_key(depth)?;
                 return Ok((key, name, which, false, false));
+            } else {
+                // An escaped `get`/`set` is never the accessor terminal — it
+                // is an ordinary identifier key, so `get x() {}` fails
+                // to parse naturally while `get` alone is a valid field.
+                self.rewind(mark);
             }
         }
         let (key, name) = self.parse_prop_key(depth)?;

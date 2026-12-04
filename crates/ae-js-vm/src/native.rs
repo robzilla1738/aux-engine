@@ -3158,6 +3158,9 @@ pub(crate) fn call<'gc>(
         N_ARR_ENTRIES => make_iterator_entries(vm, this),
         N_ITER_NEXT => iter_next(vm, this),
         N_STR_CHAR_AT => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
             let text = vm.string_of(this)?;
             let piece = char_at(&text, arg(0), vm)?;
             vm.new_string(&piece)
@@ -3177,16 +3180,25 @@ pub(crate) fn call<'gc>(
         N_STR_SUB => create_html(vm, this, arg(0), "sub", None),
         N_STR_SUP => create_html(vm, this, arg(0), "sup", None),
         N_STR_SLICE => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
             let text = vm.string_of(this)?;
             let piece = str_slice(&text, arg(0), arg(1), true, vm)?;
             vm.new_string(&piece)
         }
         N_STR_SUBSTRING => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
             let text = vm.string_of(this)?;
             let piece = str_substring(&text, arg(0), arg(1), vm)?;
             vm.new_string(&piece)
         }
         N_STR_SUBSTR => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
             let text = vm.string_of(this)?;
             let piece = str_substr(&text, arg(0), arg(1), args.len() >= 2, vm)?;
             vm.new_string(&piece)
@@ -3215,18 +3227,30 @@ pub(crate) fn call<'gc>(
             vm.new_string(&text)
         }
         N_STR_TRIM => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
             let text = vm.string_of(this)?;
             vm.new_string(trim_es(&text))
         }
         N_STR_TRIM_START => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
             let text = vm.string_of(this)?;
             vm.new_string(text.trim_start_matches(is_es_space))
         }
         N_STR_TRIM_END => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
             let text = vm.string_of(this)?;
             vm.new_string(text.trim_end_matches(is_es_space))
         }
         N_STR_AT => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
             // Spec: ECMA-262 §22.1.3.1. Negative indices count back from the
             // UTF-16 length; out-of-range positions yield undefined.
             let units = utf16(&vm.string_of(this)?);
@@ -3251,6 +3275,9 @@ pub(crate) fn call<'gc>(
         N_STR_STARTS => str_edge(vm, this, arg(0), arg(1), true),
         N_STR_ENDS => str_edge(vm, this, arg(0), arg(1), false),
         N_STR_TO_STRING | N_STR_VALUE_OF => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
             let text = vm.string_of(this)?;
             vm.new_string(&text)
         }
@@ -6691,6 +6718,9 @@ fn char_code_at<'gc>(
     this: Val<'gc>,
     index: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype method called on null or undefined"));
+    }
     let units = utf16(&vm.string_of(this)?);
     let n = vm.to_integer(index)?;
     if n < 0.0 {
@@ -6867,6 +6897,9 @@ fn str_index<'gc>(
     from: Val<'gc>,
     _includes: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype method called on null or undefined"));
+    }
     let hay = utf16(&vm.string_of(this)?);
     let needle = utf16(&vm.to_string(search)?);
     let start = if vm.is_undefined(from) {
@@ -6886,6 +6919,9 @@ fn str_includes<'gc>(
     search: Val<'gc>,
     from: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype method called on null or undefined"));
+    }
     if vm.is_regexp_spec(search)? {
         return Err(vm.type_error(
             "First argument to String.prototype.includes must not be a regular expression",
@@ -6902,6 +6938,9 @@ fn str_split<'gc>(
     limit: Val<'gc>,
     has_limit: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype method called on null or undefined"));
+    }
     // ECMA-262 §22.1.3.21 step 3: object separators carrying a callable
     // `Symbol.split` decide the operation; the limit argument passes through
     // in the exact spec position, even when undefined.
@@ -6967,6 +7006,9 @@ fn str_replace<'gc>(
     search: Val<'gc>,
     replace: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype method called on null or undefined"));
+    }
     // ECMA-262 §22.1.3.14 step 3: an object search value carrying a callable
     // `Symbol.replace` decides the whole operation — the string fast path
     // below only runs for patterns without the well-known method.
@@ -7006,6 +7048,9 @@ fn str_replace_all<'gc>(
     search: Val<'gc>,
     replace: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype method called on null or undefined"));
+    }
     let text = vm.string_of(this)?;
     if vm.is_regexp_spec(search)? {
         let (_, flags) = vm.regexp_source(search)?;
@@ -7065,6 +7110,9 @@ fn str_edge<'gc>(
     from: Val<'gc>,
     start: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype method called on null or undefined"));
+    }
     if vm.is_regexp_spec(search)? {
         return Err(vm.type_error("First argument must not be a regular expression"));
     }

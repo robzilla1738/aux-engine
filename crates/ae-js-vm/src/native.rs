@@ -281,6 +281,8 @@ pub(crate) const N_NUM_IS_SAFE_INTEGER: u32 = 211;
 pub(crate) const N_NUM_PARSE_FLOAT: u32 = 212;
 pub(crate) const N_NUM_PARSE_INT: u32 = 213;
 pub(crate) const N_NUM_TO_FIXED: u32 = 214;
+pub(crate) const N_NUM_TO_EXPONENTIAL: u32 = 803;
+pub(crate) const N_NUM_TO_PRECISION: u32 = 804;
 // Promise combinator ids continue after the object, Symbol, and Promise-species
 // ids already installed on main; native ids are stable across heap snapshots.
 pub(crate) const N_AGGREGATE_ERROR: u32 = 227;
@@ -1574,6 +1576,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             Method {
                 name: "toFixed",
                 id: N_NUM_TO_FIXED,
+                length: 1,
+            },
+            Method {
+                name: "toExponential",
+                id: N_NUM_TO_EXPONENTIAL,
+                length: 1,
+            },
+            Method {
+                name: "toPrecision",
+                id: N_NUM_TO_PRECISION,
                 length: 1,
             },
         ],
@@ -3165,6 +3177,8 @@ pub(crate) fn call<'gc>(
         N_NUM_TO_STRING => number_to_string_impl(vm, this, arg(0), args.is_empty()),
         N_NUM_VALUE_OF => Ok(Val::number(vm.number_of(this)?)),
         N_NUM_TO_FIXED => number_to_fixed(vm, this, arg(0)),
+        N_NUM_TO_EXPONENTIAL => number_to_exponential(vm, this, arg(0)),
+        N_NUM_TO_PRECISION => number_to_precision(vm, this, arg(0)),
         N_BOOL_TO_STRING | N_BOOL_VALUE_OF => Ok(Val::bool(vm.bool_of(this)?)),
         N_RE_TEST => regexp_test(vm, this, arg(0)),
         N_RE_COMPILE => vm.regexp_compile_method(this, arg(0), arg(1)),
@@ -3691,6 +3705,106 @@ fn number_to_fixed<'gc>(
         fixed
     } else {
         format!("{number:.digits$}")
+    };
+    vm.new_string(&text)
+}
+
+/// Exponential formatting per ECMA-262 §21.1.3.2/§21.1.3.5: Rust supplies the
+/// correctly rounded significand; the exponent gains its mandatory sign.
+fn exponential_text(number: f64, digits: usize) -> String {
+    let raw = format!("{number:.digits$e}");
+    let Some(pos) = raw.find('e') else {
+        return raw;
+    };
+    let (mantissa, exponent) = raw.split_at(pos);
+    let exponent = &exponent[1..];
+    if exponent.starts_with('-') {
+        format!("{mantissa}e{exponent}")
+    } else {
+        format!("{mantissa}e+{exponent}")
+    }
+}
+
+fn number_to_exponential<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    digits_value: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let number = vm.number_of(this)?;
+    if number.is_nan() {
+        return vm.new_string("NaN");
+    }
+    if !number.is_finite() {
+        return vm.new_string(if number.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        });
+    }
+    if vm.is_undefined(digits_value) {
+        // No digit count: as many fraction digits as the exact value needs.
+        let mut digits = 0usize;
+        let mut text = exponential_text(number, digits);
+        while digits < 100 && text.parse::<f64>().unwrap_or(f64::NAN) != number {
+            digits += 1;
+            text = exponential_text(number, digits);
+        }
+        return vm.new_string(&text);
+    }
+    let digits = vm.to_integer(digits_value)?;
+    if !(0.0..=100.0).contains(&digits) {
+        return Err(vm.range_error("toExponential digits argument must be between 0 and 100"));
+    }
+    let digits = usize::try_from(digits as u64).map_err(|_| host("digit conversion"))?;
+    vm.new_string(&exponential_text(number, digits))
+}
+
+fn number_to_precision<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    precision_value: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let number = vm.number_of(this)?;
+    if vm.is_undefined(precision_value) {
+        return vm.new_string(&value::display_number(number));
+    }
+    if number.is_nan() {
+        return vm.new_string("NaN");
+    }
+    if !number.is_finite() {
+        return vm.new_string(if number.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        });
+    }
+    let precision = vm.to_integer(precision_value)?;
+    if !(1.0..=100.0).contains(&precision) {
+        return Err(vm.range_error("toPrecision argument must be between 1 and 100"));
+    }
+    let precision = usize::try_from(precision as u64).map_err(|_| host("precision conversion"))?;
+    // ECMA-262 §21.1.3.5: decimal notation while the decimal exponent sits in
+    // [-6, precision), exponential otherwise.
+    let exp = if number == 0.0 {
+        0i32
+    } else {
+        number.abs().log10().floor() as i32
+    };
+    let text = if exp < -6 || exp >= precision as i32 {
+        exponential_text(number, precision.saturating_sub(1))
+    } else {
+        let fraction = (precision as i32 - 1 - exp).max(0) as usize;
+        let mut fixed = format!("{number:.fraction$}");
+        if fraction == 0 && precision > 1 && fixed.len() < precision {
+            // Significant trailing zeros pad to the precision.
+            if !fixed.contains('.') {
+                fixed.push('.');
+            }
+            while fixed.replace('-', "").len() < precision + 1 {
+                fixed.push('0');
+            }
+        }
+        fixed
     };
     vm.new_string(&text)
 }

@@ -345,6 +345,7 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
         || id == N_RE_SYM_SEARCH
         || id == N_STR_MATCH
         || id == N_STR_SEARCH
+        || id == N_RE_SYM_REPLACE
         || id == N_262_DETACH
 }
 
@@ -527,6 +528,7 @@ pub(crate) const N_RE_SYM_MATCH: u32 = 466;
 pub(crate) const N_RE_SYM_SEARCH: u32 = 467;
 pub(crate) const N_STR_MATCH: u32 = 468;
 pub(crate) const N_STR_SEARCH: u32 = 469;
+pub(crate) const N_RE_SYM_REPLACE: u32 = 470;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -859,6 +861,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     for (sym, name, id) in [
         (SYM_MATCH, "[Symbol.match]", N_RE_SYM_MATCH),
         (SYM_SEARCH, "[Symbol.search]", N_RE_SYM_SEARCH),
+        (SYM_REPLACE, "[Symbol.replace]", N_RE_SYM_REPLACE),
     ] {
         let f = make_fn(scope, name, 1, id, function_proto, false)?;
         def_sym(scope, regexp_proto, sym, f)?;
@@ -2500,6 +2503,7 @@ pub(crate) fn call<'gc>(
         N_RE_G_DOTALL => vm.regexp_flag_getter(this, 's'),
         N_RE_SYM_MATCH => vm.regexp_sym_match(this, arg(0)),
         N_RE_SYM_SEARCH => vm.regexp_sym_search(this, arg(0)),
+        N_RE_SYM_REPLACE => vm.regexp_sym_replace(this, arg(0), arg(1)),
         N_STR_MATCH => vm.string_proto_match(this, arg(0)),
         N_STR_SEARCH => vm.string_proto_search(this, arg(0)),
         N_SYMBOL => symbol_ctor(vm, arg(0), construct),
@@ -6376,6 +6380,19 @@ fn str_replace<'gc>(
     search: Val<'gc>,
     replace: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    // ECMA-262 §22.1.3.14 step 3: an object search value carrying a callable
+    // `Symbol.replace` decides the whole operation — the string fast path
+    // below only runs for patterns without the well-known method.
+    if vm.is_object(search)? {
+        let sym_key = crate::exec::PKey::Sym(SYM_REPLACE);
+        let method = vm.get(search, sym_key, search)?;
+        if !vm.is_undefined(method) && !vm.is_null(method) {
+            if !vm.is_callable(method)? {
+                return Err(vm.type_error("Symbol.replace is not a function"));
+            }
+            return vm.call_value(method, search, &[this, replace], CallMode::Call);
+        }
+    }
     let text = vm.string_of(this)?;
     if vm.is_regexp(search)? {
         return replace_regexp(vm, &text, search, replace);

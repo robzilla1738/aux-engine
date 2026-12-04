@@ -6596,6 +6596,179 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `GetSubstitution` (ECMA-262 §22.1.3.13.1) for the string-replacement
+    /// path: expands every `$` pattern — `$$`, `$&`, prefix/suffix, and
+    /// numeric captures with the two-digit lookahead rule. Named-capture
+    /// expansion is absent because the regex engine has no named groups yet.
+    pub(crate) fn get_substitution(
+        &mut self,
+        matched: &str,
+        whole: &str,
+        position: usize,
+        groups: &[Option<String>],
+        replace_string: &str,
+    ) -> Result<String, Fail<'gc>> {
+        let units = utf16_units(whole);
+        let matched_units = utf16_units(matched);
+        let mut out = String::new();
+        let chars: Vec<char> = replace_string.chars().collect();
+        let mut index = 0;
+        while index < chars.len() {
+            if chars[index] != '$' {
+                out.push(chars[index]);
+                index += 1;
+                continue;
+            }
+            let next = chars.get(index + 1).copied();
+            match next {
+                Some('$') => {
+                    out.push('$');
+                    index += 2;
+                }
+                Some('&') => {
+                    out.push_str(matched);
+                    index += 2;
+                }
+                Some('`') => {
+                    out.push_str(&slice_units(&units, 0, position));
+                    index += 2;
+                }
+                Some('\'') => {
+                    let tail = position.saturating_add(matched_units.len());
+                    out.push_str(&slice_units(&units, tail, units.len()));
+                    index += 2;
+                }
+                Some(ch) if ch.is_ascii_digit() => {
+                    let mut n = u32::from(ch) - u32::from('0');
+                    index += 2;
+                    if let Some(second) = chars.get(index).copied().filter(char::is_ascii_digit) {
+                        let two = n * 10 + (u32::from(second) - u32::from('0'));
+                        if usize::try_from(two).unwrap_or(0) <= groups.len() {
+                            n = two;
+                            index += 1;
+                        }
+                    }
+                    if n > 0 {
+                        if let Some(Some(text)) =
+                            usize::try_from(n - 1).ok().and_then(|i| groups.get(i))
+                        {
+                            out.push_str(text);
+                        }
+                    } else {
+                        out.push('$');
+                        out.push('0');
+                    }
+                }
+                _ => {
+                    out.push('$');
+                    index += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `RegExp.prototype [Symbol.replace]` (ECMA-262 §22.2.6.10): collects
+    /// every match through the overridable RegExpExec first — observing
+    /// lastIndex advancement for empty global matches — then composes the
+    /// output with function or substitution-string replacements, reading
+    /// captures back off the result objects.
+    pub(crate) fn regexp_sym_replace(
+        &mut self,
+        this: Val<'gc>,
+        string: Val<'gc>,
+        replace: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? {
+            return Err(self.type_error("Symbol.replace requires an object receiver"));
+        }
+        let text = self.to_string(string)?;
+        let units = utf16_units(&text);
+        let length_s = units.len();
+        let functional = self.is_callable(replace)?;
+        let replace_string = if functional {
+            String::new()
+        } else {
+            self.to_string(replace)?
+        };
+        let flags_val = self.get_str(this, "flags")?;
+        let flags = self.to_string(flags_val)?;
+        let global = flags.contains('g');
+        if global {
+            self.set_str(this, "lastIndex", Val::number(0.0), false)?;
+        }
+        let mut results = Vec::new();
+        let mut iterations = 0u64;
+        loop {
+            iterations += 1;
+            if iterations > 1_000_000 {
+                return Err(self.type_error("replace iteration limit"));
+            }
+            let item = self.regexp_exec_abstract(this, &text)?;
+            if item.cell.is_none() {
+                break;
+            }
+            results.push(item);
+            if !global {
+                break;
+            }
+            let matched = self.get_str(item, "0")?;
+            if self.to_string(matched)?.is_empty() {
+                let last = self.get_str(this, "lastIndex")?;
+                let last_num = self.to_number(last)?;
+                self.set_str(this, "lastIndex", Val::number(last_num + 1.0), false)?;
+                if last_num as usize > length_s {
+                    break;
+                }
+            }
+        }
+        let mut accumulated = String::new();
+        let mut next_position = 0usize;
+        for item in results {
+            let len_val = self.get_str(item, "length")?;
+            let result_len = self.to_number(len_val)?.max(1.0);
+            let captures = result_len as usize - 1;
+            let matched_val = self.get_str(item, "0")?;
+            let matched = self.to_string(matched_val)?;
+            let position_val = self.get_str(item, "index")?;
+            let position_raw = self.to_number(position_val)?;
+            let position = position_raw.max(0.0).min(length_s as f64) as usize;
+            let mut capture_vals = Vec::new();
+            let mut capture_texts: Vec<Option<String>> = Vec::new();
+            for index in 1..=captures {
+                let cap = self.get_str(item, &index.to_string())?;
+                if self.is_undefined(cap) {
+                    capture_vals.push(cap);
+                    capture_texts.push(None);
+                } else {
+                    let text = self.to_string(cap)?;
+                    capture_texts.push(Some(text));
+                    capture_vals.push(cap);
+                }
+            }
+            let matched_units = utf16_units(&matched);
+            let replacement = if functional {
+                let mut args = vec![self.new_string(&matched)?];
+                args.extend(capture_vals.iter().copied());
+                args.push(Val::number(position as f64));
+                args.push(self.new_string(&text)?);
+                let called = self.call_value(replace, Val::undef(), &args, CallMode::Call)?;
+                self.to_string(called)?
+            } else {
+                self.get_substitution(&matched, &text, position, &capture_texts, &replace_string)?
+            };
+            if position >= next_position {
+                accumulated.push_str(&slice_units(&units, next_position, position));
+                accumulated.push_str(&replacement);
+                next_position = position.saturating_add(matched_units.len());
+            }
+        }
+        if next_position < length_s {
+            accumulated.push_str(&slice_units(&units, next_position, length_s));
+        }
+        self.new_string(&accumulated)
+    }
+
     /// `RegExp.prototype [Symbol.search]` (ECMA-262 §22.2.6.9): runs one exec
     /// from the start while preserving the caller-visible lastIndex exactly.
     pub(crate) fn regexp_sym_search(

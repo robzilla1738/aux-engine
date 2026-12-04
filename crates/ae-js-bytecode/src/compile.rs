@@ -1271,9 +1271,13 @@ impl Compiler {
                     right: test,
                 });
                 jumps.push((case_index, self.jump_if(cmp, WHEN_TRUTHY)));
-            } else {
-                default_jump = Some(self.jump(0));
             }
+        }
+        // ECMA-262 §14.11.2: every case expression is compared before the
+        // default clause fires, regardless of where default appears in source
+        // order. The default jump therefore emits only after all comparisons.
+        if cases.iter().any(|case| case.test.is_none()) {
+            default_jump = Some(self.jump(0));
         }
         let fallthrough_end = self.jump(0);
         let mut body_starts = Vec::new();

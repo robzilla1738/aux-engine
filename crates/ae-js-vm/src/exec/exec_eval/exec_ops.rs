@@ -4241,11 +4241,10 @@ impl<'gc> Interp<'gc> {
             let _ = self.iter_close(this);
             return Err(self.type_error("Iterator helper callback is not a function"));
         }
-        let next = self.get_str(this, "next")?;
-        if !self.is_callable(next)? {
-            return Err(self.type_error("Iterator next is not a function"));
-        }
-        self.make_iter_helper(kind, this, next, callback, 0.0)
+        // The underlying `next` is read lazily — on the helper's first step —
+        // never at wrapper creation (§27.1.4: GetIteratorDirect runs inside
+        // the closure, not in the method).
+        self.make_iter_helper(kind, this, Val::undef(), callback, 0.0)
     }
 
     /// `take`/`drop` entries: the limit is a non-negative integer coerced
@@ -4278,11 +4277,7 @@ impl<'gc> Interp<'gc> {
             return Err(self.range_error("Iterator helper limit must be a non-negative integer"));
         }
         let n = truncated;
-        let next = self.get_str(this, "next")?;
-        if !self.is_callable(next)? {
-            return Err(self.type_error("Iterator next is not a function"));
-        }
-        self.make_iter_helper(kind, this, next, Val::undef(), n)
+        self.make_iter_helper(kind, this, Val::undef(), Val::undef(), n)
     }
 
     fn iter_helper_state(
@@ -4404,6 +4399,23 @@ impl<'gc> Interp<'gc> {
 
     fn iter_helper_next_inner(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         let (iterator, next, callback, state_len, kind, state) = self.iter_helper_state(cell)?;
+        // Lazy `next` resolution: helper constructors never read the
+        // underlying `next` — the first step does, caching it into the
+        // state exactly as GetIteratorDirect captures it once (§27.1.4).
+        // zip (kind 9) tracks per-input pairs instead of a single next.
+        // Only the single-iterator helpers (map/filter/take/drop/flatMap/
+        // chunks/windows — kinds 1 through 7) resolve lazily; concat (8) and
+        // zip (9) manage their own iterator state.
+        let next = if !(1..=7).contains(&kind) || !self.is_undefined(next) {
+            next
+        } else {
+            let read = self.get_str(iterator, "next")?;
+            if !self.is_callable(read)? {
+                return Err(self.type_error("Iterator next is not a function"));
+            }
+            self.write_index(state, 1, read)?;
+            read
+        };
         match kind {
             9 => {
                 // zip: pull one element from every input per step.
@@ -4826,12 +4838,15 @@ impl<'gc> Interp<'gc> {
         if this.cell.is_none() {
             return Err(self.type_error("Iterator consumer on incompatible receiver"));
         }
+        // The callback validates before `next` is ever read; validation
+        // failure closes the underlying iterator (§27.1.4.x effect order).
+        if !self.is_callable(callback)? {
+            let _ = self.iter_close(this);
+            return Err(self.type_error("Iterator consumer callback is not a function"));
+        }
         let next = self.get_str(this, "next")?;
         if !self.is_callable(next)? {
             return Err(self.type_error("Iterator next is not a function"));
-        }
-        if !self.is_callable(callback)? {
-            return Err(self.type_error("Iterator consumer callback is not a function"));
         }
         let mut counter = 0.0f64;
         loop {
@@ -4951,10 +4966,8 @@ impl<'gc> Interp<'gc> {
         if this.cell.is_none() {
             return Err(self.type_error("Iterator join on incompatible receiver"));
         }
-        let next = self.get_str(this, "next")?;
-        if !self.is_callable(next)? {
-            return Err(self.type_error("Iterator next is not a function"));
-        }
+        // The separator coerces before `next` is read; coercion failure
+        // closes the underlying iterator (§27.1.4.x effect order).
         let sep = if self.is_undefined(separator) {
             ",".to_owned()
         } else {
@@ -4966,6 +4979,10 @@ impl<'gc> Interp<'gc> {
                 }
             }
         };
+        let next = self.get_str(this, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
         let mut out = String::new();
         let mut first = true;
         loop {
@@ -5014,7 +5031,7 @@ impl<'gc> Interp<'gc> {
             let _ = self.iter_close(this);
             return Err(self.type_error("chunk size must be a number"));
         };
-        if n.is_nan() || n.is_infinite() || n < 1.0 || n.floor() != n {
+        if n.is_nan() || n.is_infinite() || n < 1.0 || n.floor() != n || n >= 4294967296.0 {
             let _ = self.iter_close(this);
             return Err(self.range_error("chunk size must be a positive integer"));
         }
@@ -5034,11 +5051,7 @@ impl<'gc> Interp<'gc> {
                 let _ = self.iter_close(this);
                 return Err(self.range_error("undersized must be 'only-full' or 'allow-partial'"));
             }
-            let next = self.get_str(this, "next")?;
-            if !self.is_callable(next)? {
-                return Err(self.type_error("Iterator next is not a function"));
-            }
-            let helper = self.make_iter_helper(kind, this, next, Val::undef(), n)?;
+            let helper = self.make_iter_helper(kind, this, Val::undef(), Val::undef(), n)?;
             // State slots: 3 = buffer array, 4 = partial-mode flag.
             let Some(cell) = helper.cell else {
                 return Err(self.type_error("helper is not an object"));
@@ -5051,11 +5064,7 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(helper);
         }
-        let next = self.get_str(this, "next")?;
-        if !self.is_callable(next)? {
-            return Err(self.type_error("Iterator next is not a function"));
-        }
-        self.make_iter_helper(kind, this, next, Val::undef(), n)
+        self.make_iter_helper(kind, this, Val::undef(), Val::undef(), n)
     }
 
     /// `Iterator.prototype.toArray` (§27.1.4.11).
@@ -5088,12 +5097,13 @@ impl<'gc> Interp<'gc> {
         if this.cell.is_none() {
             return Err(self.type_error("Iterator.prototype.reduce on incompatible receiver"));
         }
+        if !self.is_callable(callback)? {
+            let _ = self.iter_close(this);
+            return Err(self.type_error("Iterator reduce callback is not a function"));
+        }
         let next = self.get_str(this, "next")?;
         if !self.is_callable(next)? {
             return Err(self.type_error("Iterator next is not a function"));
-        }
-        if !self.is_callable(callback)? {
-            return Err(self.type_error("Iterator reduce callback is not a function"));
         }
         let mut counter = 0.0f64;
         let mut acc;

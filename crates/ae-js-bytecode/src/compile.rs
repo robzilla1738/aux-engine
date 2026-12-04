@@ -3547,6 +3547,16 @@ fn collect_vars_stmt(
             if let Some(catch) = handler {
                 let mut catch_inner = blocked.to_vec();
                 catch_inner.extend(scope_lexicals(&catch.body, strict));
+                // A destructuring catch parameter suppresses the annex-B hoist
+                // for the names it binds — unlike a simple parameter, which
+                // keeps the var binding for the §B.3.4 copy semantics.
+                if let Some(param) = &catch.param {
+                    if !matches!(param, ae_js_syntax::Binding::Ident(_)) {
+                        let mut names = Vec::new();
+                        bound_names(param, &mut names);
+                        catch_inner.extend(names);
+                    }
+                }
                 collect_vars_blocked(&catch.body, out, strict, &catch_inner);
             }
             if let Some(fin) = finalizer {

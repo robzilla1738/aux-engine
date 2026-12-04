@@ -1445,16 +1445,6 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 0,
             },
             Method {
-                name: "trimStart",
-                id: N_STR_TRIM_START,
-                length: 0,
-            },
-            Method {
-                name: "trimEnd",
-                id: N_STR_TRIM_END,
-                length: 0,
-            },
-            Method {
                 name: "at",
                 id: N_STR_AT,
                 length: 1,
@@ -1525,6 +1515,45 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
     )?;
     def_sym(scope, string_proto, SYM_ITERATOR, string_iter)?;
+    // Annex B.2.3.3: `trimLeft`/`trimRight` are the *same function objects* as
+    // `trimStart`/`trimEnd`, so both names install from one creation each.
+    let trim_start = make_fn(
+        scope,
+        "trimStart",
+        0,
+        N_STR_TRIM_START,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        string_proto,
+        "trimStart",
+        trim_start,
+        true,
+        false,
+        true,
+    )?;
+    def_gc(
+        scope,
+        string_proto,
+        "trimLeft",
+        trim_start,
+        true,
+        false,
+        true,
+    )?;
+    let trim_end = make_fn(scope, "trimEnd", 0, N_STR_TRIM_END, function_proto, false)?;
+    def_gc(scope, string_proto, "trimEnd", trim_end, true, false, true)?;
+    def_gc(
+        scope,
+        string_proto,
+        "trimRight",
+        trim_end,
+        true,
+        false,
+        true,
+    )?;
     install(
         scope,
         number_proto,

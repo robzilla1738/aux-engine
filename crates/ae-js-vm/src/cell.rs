@@ -303,6 +303,8 @@ pub(crate) struct JsCell {
     pub iter_done: bool,
     /// A function's initial virtual `name` own property has been deleted.
     pub fn_name_deleted: bool,
+    /// `JSON.rawJSON` brand — the object serializes as its raw JSON text.
+    pub raw_json: bool,
     /// Native function id. Zero is a bytecode function.
     pub native_id: u32,
     /// Bytecode function index.
@@ -383,6 +385,7 @@ impl JsCell {
             with_obj: false,
             iter_done: false,
             fn_name_deleted: false,
+            raw_json: false,
             native_id: 0,
             func_id: 0,
             primitive_id: 0,

@@ -6452,6 +6452,29 @@ impl<'gc> Interp<'gc> {
         self.is_regexp(val)
     }
 
+    /// Sets the `JSON.rawJSON` brand on the object cell.
+    pub(crate) fn mutate_raw_json_brand(
+        &mut self,
+        val: Val<'gc>,
+        on: bool,
+    ) -> Result<(), Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(());
+        };
+        self.scope
+            .mutate_cell(cell, |object, _| object.raw_json = on)
+            .map_err(fail_gc)
+    }
+
+    /// `JSON.isRawJSON`'s brand test.
+    pub(crate) fn has_raw_json_brand(&mut self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(false);
+        };
+        let object = self.scope.get(cell).map_err(fail_gc)?;
+        Ok(object.raw_json)
+    }
+
     pub(crate) fn regexp_compile_method(
         &mut self,
         this: Val<'gc>,
@@ -10103,6 +10126,16 @@ impl<'gc> Interp<'gc> {
         if let Some(func) = replacer {
             let key_val = self.new_string(key)?;
             value = self.call_value(func, holder, &[key_val, value], CallMode::Call)?;
+        }
+        // Raw-JSON objects serialize as their verbatim text, before any of the
+        // ordinary object handling below (proposal-json-parse-with-source).
+        if self.has_raw_json_brand(value)? {
+            let raw = self.get_str(value, "rawJSON")?;
+            if let Some(cell) = raw.cell {
+                if self.kind(cell)? == KIND_STRING {
+                    return Ok(Some(self.string_text(raw)?));
+                }
+            }
         }
         if let Some(cell) = value.cell {
             let kind = self.kind(cell)?;

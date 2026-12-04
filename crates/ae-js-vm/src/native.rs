@@ -465,6 +465,8 @@ pub(crate) const N_STR_STRIKE: u32 = 396;
 pub(crate) const N_STR_SUB: u32 = 397;
 pub(crate) const N_STR_SUP: u32 = 398;
 pub(crate) const N_JSON_STRINGIFY: u32 = 93;
+pub(crate) const N_JSON_RAW_JSON: u32 = 801;
+pub(crate) const N_JSON_IS_RAW_JSON: u32 = 802;
 pub(crate) const N_ERR_TO_STRING: u32 = 94;
 pub(crate) const N_SYM_FOR: u32 = 95;
 pub(crate) const N_SYM_KEY_FOR: u32 = 96;
@@ -2333,6 +2335,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 id: N_JSON_STRINGIFY,
                 length: 3,
             },
+            Method {
+                name: "rawJSON",
+                id: N_JSON_RAW_JSON,
+                length: 1,
+            },
+            Method {
+                name: "isRawJSON",
+                id: N_JSON_IS_RAW_JSON,
+                length: 1,
+            },
         ],
     )?;
 
@@ -3139,6 +3151,8 @@ pub(crate) fn call<'gc>(
         N_MATH_HYPOT => math_hypot(vm, args),
         N_JSON_PARSE => json_parse(vm, arg(0), arg(1)),
         N_JSON_STRINGIFY => json_stringify(vm, arg(0), arg(1), arg(2)),
+        N_JSON_RAW_JSON => json_raw_json(vm, arg(0)),
+        N_JSON_IS_RAW_JSON => json_is_raw_json(vm, arg(0)),
         N_ERR_TO_STRING => error_to_string(vm, this),
         N_SYM_FOR => symbol_for(vm, arg(0)),
         N_SYM_KEY_FOR => symbol_key_for(vm, arg(0)),
@@ -7420,6 +7434,38 @@ fn replace_regexp<'gc>(
 struct Json<'a> {
     text: &'a str,
     index: usize,
+}
+
+/// `JSON.rawJSON` (proposal-json-parse-with-source): the input converts
+/// through `ToString` — symbols therefore throw `TypeError` — and the text
+/// must be nonempty, free of edge whitespace, and parse as a complete JSON
+/// document. The result is a null-prototype object branded so `stringify`
+/// emits the raw text verbatim.
+fn json_raw_json<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let text = vm.to_string(value)?;
+    let bytes = text.as_bytes();
+    if bytes.is_empty()
+        || matches!(bytes[0], b' ' | b'\t' | b'\n' | b'\r')
+        || matches!(bytes[bytes.len() - 1], b' ' | b'\t' | b'\n' | b'\r')
+    {
+        return Err(vm.syntax_error("raw JSON text is empty or has edge whitespace"));
+    }
+    if parse_json(vm, &text).is_err() {
+        return Err(vm.syntax_error("raw JSON text is not valid JSON"));
+    }
+    let out = vm.new_object()?;
+    vm.set_prototype(out, Val::null(), true)?;
+    let text_val = vm.new_string(&text)?;
+    vm.create_data_property_or_throw(out, &PKey::Str("rawJSON".to_owned()), text_val)?;
+    vm.mutate_raw_json_brand(out, true)?;
+    let _ = vm.set_integrity_level(out, true)?;
+    Ok(out)
+}
+
+/// `JSON.isRawJSON` — the internal brand check.
+fn json_is_raw_json<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    let branded = vm.has_raw_json_brand(value)?;
+    Ok(Val::bool(branded))
 }
 
 fn parse_json<'gc>(vm: &mut Interp<'gc>, text: &str) -> Result<Val<'gc>, Fail<'gc>> {

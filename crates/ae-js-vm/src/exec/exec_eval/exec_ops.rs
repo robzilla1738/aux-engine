@@ -6769,6 +6769,112 @@ impl<'gc> Interp<'gc> {
         self.new_string(&accumulated)
     }
 
+    /// `RegExp.prototype [Symbol.split]` (ECMA-262 §22.2.6.11): splits through
+    /// a species-constructed sticky clone so subclassing and lastIndex never
+    /// leak, inserting captures after every emitted segment.
+    pub(crate) fn regexp_sym_split(
+        &mut self,
+        this: Val<'gc>,
+        string: Val<'gc>,
+        limit: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? {
+            return Err(self.type_error("Symbol.split requires an object receiver"));
+        }
+        let text = self.to_string(string)?;
+        let units = utf16_units(&text);
+        let size = units.len();
+        // `SpeciesConstructor` (ECMA-262 §22.2.4.2): constructor lookup,
+        // @@species override, falling back to the intrinsic RegExp.
+        let ctor_val = self.get_str(this, "constructor")?;
+        let species = if self.is_undefined(ctor_val) {
+            self.get_str(self.global_val(), "RegExp")?
+        } else {
+            if !self.is_object(ctor_val)? {
+                return Err(self.type_error("RegExp constructor is not an object"));
+            }
+            let sym_key = PKey::Sym(crate::native::SYM_SPECIES);
+            let sp = self.get(ctor_val, sym_key, ctor_val)?;
+            if self.is_undefined(sp) || self.is_null(sp) {
+                self.get_str(self.global_val(), "RegExp")?
+            } else {
+                sp
+            }
+        };
+        let flags_val = self.get_str(this, "flags")?;
+        let flags = self.to_string(flags_val)?;
+        let new_flags = if flags.contains('y') {
+            flags.clone()
+        } else {
+            format!("{flags}y")
+        };
+        let flags_arg = self.new_string(&new_flags)?;
+        let splitter = self.construct(species, vec![this, flags_arg])?;
+        let out = self.new_array()?;
+        let cap = if self.is_undefined(limit) {
+            u32::MAX
+        } else {
+            let num = self.to_number(limit)?;
+            value::to_uint32(num)
+        };
+        if cap == 0 {
+            return Ok(out);
+        }
+        let mut length_a = 0u32;
+        if size == 0 {
+            let z = self.regexp_exec_abstract(splitter, &text)?;
+            if z.cell.is_none() {
+                let whole = self.new_string(&text)?;
+                self.create_data_index(out, 0, whole)?;
+            }
+            return Ok(out);
+        }
+        let mut p = 0usize;
+        let mut q = 0usize;
+        let mut iterations = 0u64;
+        while q < size {
+            iterations += 1;
+            if iterations > 4_000_000 {
+                return Err(self.type_error("split iteration limit"));
+            }
+            self.set_str(splitter, "lastIndex", Val::number(q as f64), false)?;
+            let z = self.regexp_exec_abstract(splitter, &text)?;
+            if z.cell.is_none() {
+                q += 1;
+                continue;
+            }
+            let last = self.get_str(splitter, "lastIndex")?;
+            let end = self.to_number(last)?.min(size as f64) as usize;
+            if end == p {
+                q += 1;
+                continue;
+            }
+            let segment = slice_units(&units, u32::try_from(p).unwrap_or(0) as usize, q);
+            let seg_val = self.new_string(&segment)?;
+            self.create_data_index(out, length_a, seg_val)?;
+            length_a += 1;
+            if length_a == cap {
+                return Ok(out);
+            }
+            p = end;
+            let len_val = self.get_str(z, "length")?;
+            let capture_count = (self.to_number(len_val)?.max(1.0) as usize).saturating_sub(1);
+            for index in 1..=capture_count {
+                let cap_val = self.get_str(z, &index.to_string())?;
+                self.create_data_index(out, length_a, cap_val)?;
+                length_a += 1;
+                if length_a == cap {
+                    return Ok(out);
+                }
+            }
+            q = p;
+        }
+        let tail = slice_units(&units, p, size);
+        let tail_val = self.new_string(&tail)?;
+        self.create_data_index(out, length_a, tail_val)?;
+        Ok(out)
+    }
+
     /// `RegExp.prototype [Symbol.search]` (ECMA-262 §22.2.6.9): runs one exec
     /// from the start while preserving the caller-visible lastIndex exactly.
     pub(crate) fn regexp_sym_search(

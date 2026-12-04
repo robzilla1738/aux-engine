@@ -346,6 +346,7 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
         || id == N_STR_MATCH
         || id == N_STR_SEARCH
         || id == N_RE_SYM_REPLACE
+        || id == N_RE_SYM_SPLIT
         || id == N_262_DETACH
 }
 
@@ -529,6 +530,7 @@ pub(crate) const N_RE_SYM_SEARCH: u32 = 467;
 pub(crate) const N_STR_MATCH: u32 = 468;
 pub(crate) const N_STR_SEARCH: u32 = 469;
 pub(crate) const N_RE_SYM_REPLACE: u32 = 470;
+pub(crate) const N_RE_SYM_SPLIT: u32 = 471;
 
 pub(crate) const BIGINT_PROTO_ROOT: &str = "bigint.proto";
 pub(crate) const SYMBOL_PROTO_ROOT: &str = "symbol.proto";
@@ -862,6 +864,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         (SYM_MATCH, "[Symbol.match]", N_RE_SYM_MATCH),
         (SYM_SEARCH, "[Symbol.search]", N_RE_SYM_SEARCH),
         (SYM_REPLACE, "[Symbol.replace]", N_RE_SYM_REPLACE),
+        (SYM_SPLIT, "[Symbol.split]", N_RE_SYM_SPLIT),
     ] {
         let f = make_fn(scope, name, 1, id, function_proto, false)?;
         def_sym(scope, regexp_proto, sym, f)?;
@@ -2504,6 +2507,7 @@ pub(crate) fn call<'gc>(
         N_RE_SYM_MATCH => vm.regexp_sym_match(this, arg(0)),
         N_RE_SYM_SEARCH => vm.regexp_sym_search(this, arg(0)),
         N_RE_SYM_REPLACE => vm.regexp_sym_replace(this, arg(0), arg(1)),
+        N_RE_SYM_SPLIT => vm.regexp_sym_split(this, arg(0), arg(1)),
         N_STR_MATCH => vm.string_proto_match(this, arg(0)),
         N_STR_SEARCH => vm.string_proto_search(this, arg(0)),
         N_SYMBOL => symbol_ctor(vm, arg(0), construct),
@@ -3170,8 +3174,15 @@ fn regexp_ctor<'gc>(
     pattern: Val<'gc>,
     flags: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    if vm.is_regexp(pattern)? && vm.is_undefined(flags) {
-        let (source, flag) = vm.regexp_source(pattern)?;
+    // ECMA-262 §22.2.4.1: a regexp pattern donates its source in every case;
+    // the flags come from the argument when given, else from the pattern.
+    if vm.is_regexp(pattern)? {
+        let (source, pattern_flags) = vm.regexp_source(pattern)?;
+        let flag = if vm.is_undefined(flags) {
+            pattern_flags
+        } else {
+            vm.to_string(flags)?
+        };
         return vm.new_regexp(&source, &flag);
     }
     let source = if vm.is_undefined(pattern) {
@@ -6329,6 +6340,20 @@ fn str_split<'gc>(
     limit: Val<'gc>,
     has_limit: bool,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    // ECMA-262 §22.1.3.21 step 3: object separators carrying a callable
+    // `Symbol.split` decide the operation; the limit argument passes through
+    // in the exact spec position, even when undefined.
+    if vm.is_object(sep)? {
+        let sym_key = crate::exec::PKey::Sym(SYM_SPLIT);
+        let method = vm.get(sep, sym_key, sep)?;
+        if !vm.is_undefined(method) && !vm.is_null(method) {
+            if !vm.is_callable(method)? {
+                return Err(vm.type_error("Symbol.split is not a function"));
+            }
+            let limit_arg = if has_limit { limit } else { Val::undef() };
+            return vm.call_value(method, sep, &[this, limit_arg], CallMode::Call);
+        }
+    }
     let text = vm.string_of(this)?;
     let cap = if has_limit && !vm.is_undefined(limit) {
         value::to_uint32(vm.to_number(limit)?)

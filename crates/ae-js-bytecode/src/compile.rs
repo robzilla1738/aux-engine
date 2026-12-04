@@ -1774,8 +1774,19 @@ impl Compiler {
         self.completing = false;
         self.allows_super = true;
         self.enter();
+        // ECMA-262 §15.7.10 — ClassFieldDefinitionEvaluation applies
+        // SetFunctionName when the initializer is an anonymous function
+        // definition, so literal keys infer into the function's `name`.
+        let hint = match key {
+            PropKey::Ident(name) | PropKey::String(name) => Some(name.as_str()),
+            _ => None,
+        };
         let value = if let Some(init) = init {
-            self.compile_expr(init)?
+            if let Some(hint) = hint {
+                self.compile_expr_infer(init, hint)?
+            } else {
+                self.compile_expr(init)?
+            }
         } else {
             let dst = self.reg()?;
             self.emit(Op::LoadUndef { dst });

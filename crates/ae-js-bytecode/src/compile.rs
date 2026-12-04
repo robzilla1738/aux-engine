@@ -3338,6 +3338,26 @@ fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), Com
     for stmt in stmts {
         lexical_names(stmt, strict, &mut lexicals);
     }
+    // Annex-B collision rules (ECMA-262 §B.3.2/§B.3.3): plain sloppy block
+    // functions are var-hoisted rather than lexical, but a collision between
+    // one of them and a true lexical declaration of the same name — including
+    // generator and async function declarations, which are lexical in every
+    // mode — is still an early error. Plain-function/plain-function duplicate
+    // pairs remain legal in sloppy mode.
+    let mut plain_fns = Vec::new();
+    for stmt in stmts {
+        if let Stmt::Function {
+            func,
+            annex_b: true,
+        } = stmt
+        {
+            if !strict && !func.is_generator && !func.is_async {
+                if let Some(name) = &func.name {
+                    plain_fns.push(name.clone());
+                }
+            }
+        }
+    }
     let mut dup: Vec<&str> = Vec::new();
     for (name, _) in &lexicals {
         if dup.iter().any(|found| *found == name) {
@@ -3347,13 +3367,29 @@ fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), Com
         }
         dup.push(name.as_str());
     }
+    for (name, _) in &lexicals {
+        if plain_fns.iter().any(|found| found == name) {
+            return Err(err(format!(
+                "identifier '{name}' has already been declared"
+            )));
+        }
+    }
+    // Plain block functions colliding with one another stay legal in sloppy
+    // mode, but a plain function duplicated against a generator or async
+    // function errors through the lexical path above — generators and async
+    // functions are lexicals in every mode.
     let mut vars = Vec::new();
     collect_vars(stmts, &mut vars, strict);
     for (name, _) in &lexicals {
         if vars.iter().any(|found| found == name) {
-            return Err(err(format!(
-                "identifier '{name}' has already been declared"
-            )));
+            // The sloppy plain-function hoist puts the same name in both
+            // lists legitimately; every other lexical/var overlap is an error.
+            let self_hoist = plain_fns.iter().any(|found| found == name);
+            if !self_hoist {
+                return Err(err(format!(
+                    "identifier '{name}' has already been declared"
+                )));
+            }
         }
     }
     for stmt in stmts {

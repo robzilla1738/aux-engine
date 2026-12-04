@@ -660,7 +660,11 @@ impl<'a> Parser<'a> {
                 && !self.at_kw(Kw::Case)
                 && !self.at_kw(Kw::Default)
             {
-                body.push(self.parse_stmt(depth + 1, false)?);
+                // Case-block function declarations are block-level for annex-B
+                // purposes — the CaseBlock is a single lexical scope whose
+                // collisions validate as early errors (ECMA-262 §14.11.2).
+                let annex = matches!(self.cur.kind, Tok::Kw(Kw::Function));
+                body.push(self.parse_stmt(depth + 1, annex)?);
             }
             cases.push(SwitchCase { test, body });
         }

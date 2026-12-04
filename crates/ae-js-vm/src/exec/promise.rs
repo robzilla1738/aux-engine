@@ -2431,6 +2431,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         argument: Val<'gc>,
         mode: u8,
+        has_argument: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(gen_obj) = this.cell else {
             return Err(self.type_error("Async generator method on incompatible receiver"));
@@ -2444,6 +2445,7 @@ impl<'gc> Interp<'gc> {
         let request = self.new_object()?;
         self.create_data_str(request, "mode", Val::number(f64::from(mode)))?;
         self.create_data_str(request, "value", argument)?;
+        self.create_data_str(request, "hasArg", Val::bool(has_argument))?;
         self.create_data_str(request, "promise", promise)?;
         self.create_data_str(request, "resolve", resolving.resolve)?;
         self.create_data_str(request, "reject", resolving.reject)?;
@@ -2480,6 +2482,8 @@ impl<'gc> Interp<'gc> {
         let mode_bits = self.get_str(head, "mode")?;
         let mode = self.to_number(mode_bits)? as u8;
         let value = self.get_str(head, "value")?;
+        let has_bits = self.get_str(head, "hasArg")?;
+        let has_argument = self.to_boolean(has_bits)?;
         self.scope
             .mutate_cell(gen_obj, |cell, _| cell.iter_done = true)
             .map_err(fail_gc)?;
@@ -2488,7 +2492,7 @@ impl<'gc> Interp<'gc> {
             self.agen_settle(gen_obj, Ok((Val::undef(), true)))?;
             Ok(())
         } else {
-            self.generator_drive(gen_obj, value, mode, depth)
+            self.generator_drive(gen_obj, value, mode, depth, has_argument)
         };
         if let Err(fail) = outcome {
             if matches!(fail, Fail::Throw(_)) {
@@ -2576,6 +2580,7 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         argument: Val<'gc>,
         mode: u8,
+        has_argument: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(gen_obj) = this.cell else {
             return Err(self.type_error("Generator method called on an incompatible receiver"));
@@ -2601,7 +2606,7 @@ impl<'gc> Interp<'gc> {
             .mutate_cell(gen_obj, |cell, _| cell.iter_done = true)
             .map_err(fail_gc)?;
         let depth = self.frames.len();
-        let outcome = self.generator_drive(gen_obj, argument, mode, depth);
+        let outcome = self.generator_drive(gen_obj, argument, mode, depth, has_argument);
         match outcome {
             Ok(()) => {
                 let (new_state, delivered) = {
@@ -3237,6 +3242,7 @@ impl<'gc> Interp<'gc> {
         argument: Val<'gc>,
         mode: u8,
         depth: usize,
+        has_argument: bool,
     ) -> Result<(), Fail<'gc>> {
         let (iterator, next) = {
             let cell = self.scope.get(gen_obj).map_err(fail_gc)?;
@@ -3253,8 +3259,13 @@ impl<'gc> Interp<'gc> {
             // every outcome routes through promise resolution and the drive
             // returns unsettled — the continuation settles the queue head
             // when the inner promise resolves (ECMA-262 §27.6.3.6).
+            let argv = if has_argument {
+                std::slice::from_ref(&argument)
+            } else {
+                &[]
+            };
             let outcome = match mode {
-                0 => self.call_value(next, iterator, &[argument], CallMode::Call),
+                0 => self.call_value(next, iterator, argv, CallMode::Call),
                 1 => {
                     let throw_method = self.get_str(iterator, "throw")?;
                     if self.is_callable(throw_method)? {
@@ -3277,8 +3288,17 @@ impl<'gc> Interp<'gc> {
         }
         match mode {
             0 => {
-                // Forward the sent value to the inner `next`.
-                match self.call_value(next, iterator, &[argument], CallMode::Call) {
+                // Forward the sent value to the inner `next`, preserving the
+                // resumption arity: a `next()` with no arguments forwards no
+                // arguments rather than an explicit undefined (ECMA-262
+                // §27.5.1.2 — the delegated call mirrors the receiver's own
+                // argument list).
+                let argv = if has_argument {
+                    std::slice::from_ref(&argument)
+                } else {
+                    &[]
+                };
+                match self.call_value(next, iterator, argv, CallMode::Call) {
                     Ok(result) => self.delegate_result(gen_obj, result, depth),
                     Err(Fail::Throw(error)) => self.delegate_inject(gen_obj, error, depth),
                     Err(fail) => Err(fail),
@@ -3475,11 +3495,18 @@ impl<'gc> Interp<'gc> {
         argument: Val<'gc>,
         mode: u8,
         depth: usize,
+        has_argument: bool,
     ) -> Result<(), Fail<'gc>> {
         {
             let delegating = self.scope.get(gen_obj).map_err(fail_gc)?.strict;
             if delegating {
-                return self.generator_drive_delegated(gen_obj, argument, mode, depth);
+                return self.generator_drive_delegated(
+                    gen_obj,
+                    argument,
+                    mode,
+                    depth,
+                    has_argument,
+                );
             }
             // Suspended: restore the captured continuation.
             let continuation = self

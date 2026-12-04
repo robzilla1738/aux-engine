@@ -2694,6 +2694,17 @@ impl<'gc> Interp<'gc> {
             if self.is_undefined(element) {
                 continue;
             }
+            // `CreateListFromArrayLike` with a string/symbol element type
+            // (ECMA-262 §10.5.11 step 8): only genuine strings and symbols are
+            // legal keys — numbers, objects, and everything else throw rather
+            // than converting through ToPropertyKey.
+            let is_string = self.primitive_string(element)?.is_some();
+            let is_symbol = self.symbol_id(element).is_some();
+            if !is_string && !is_symbol {
+                return Err(
+                    self.type_error("Proxy ownKeys trap must return only strings and symbols")
+                );
+            }
             let key = self.to_property_key(element)?;
             if keys.iter().any(|found| Self::same_pkey(found, &key)) {
                 return Err(self.type_error("Proxy ownKeys trap must not report duplicate keys"));

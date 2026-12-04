@@ -4315,8 +4315,18 @@ impl<'gc> Interp<'gc> {
     /// Mark a helper as exhausted — subsequent return() calls are no-ops
     /// rather than forwarding to the underlying iterator (§27.1.3.3 note:
     /// once the helper generator has completed, return forwarding stops).
-    fn iter_mark_exhausted(&mut self, state: Val<'gc>) {
-        let _ = self.write_index(state, 6, Val::number(1.0));
+    /// The completion bit lives on the helper cell itself: state-array
+    /// slots are observable through no user-visible path, but the cell
+    /// representation is exact and infallible.
+    fn iter_mark_exhausted_cell(&mut self, cell: Gc<'gc, JsCell>) {
+        let _ = self
+            .scope
+            .mutate_cell(cell, |object, _| object.iter_done = true);
+    }
+
+    /// Reads the helper completion bit from its cell.
+    fn iter_helper_completed(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_done)
     }
 
     /// Numeric-index write used by helper state arrays.
@@ -4362,11 +4372,11 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Iterator helper return on incompatible receiver"));
         };
         let (iterator, _, _, _, _, state) = self.iter_helper_state(cell)?;
-        let exhausted = self.read_index(state, 6)?;
-        if !self.is_undefined(exhausted) {
+        let _ = state;
+        if self.iter_helper_completed(cell)? {
             return self.iter_result(Val::undef(), true);
         }
-        self.iter_mark_exhausted(state);
+        self.iter_mark_exhausted_cell(cell);
         let ret = self.get_str(iterator, "return")?;
         if !self.is_callable(ret)? {
             return self.iter_result(Val::undef(), true);
@@ -4387,6 +4397,13 @@ impl<'gc> Interp<'gc> {
         // TypeError (GeneratorValidate step 6). Slot 5 of the state array is
         // the executing flag, reset on every exit path.
         let state_probe = self.iter_helper_state(cell)?;
+        // A completed helper — exhausted normally or completed abruptly —
+        // yields done without stepping the underlying iterator again, and
+        // its return is no longer forwarded (§27.1.3.2: the closure is a
+        // generator body, so completion is terminal).
+        if self.iter_helper_completed(cell)? {
+            return self.iter_result(Val::undef(), true);
+        }
         let executing = self.read_index(state_probe.5, 5)?;
         if !self.is_undefined(executing) {
             return Err(self.type_error("Iterator helper is already running"));
@@ -4394,6 +4411,12 @@ impl<'gc> Interp<'gc> {
         self.write_index(state_probe.5, 5, Val::number(1.0))?;
         let result = self.iter_helper_next_inner(cell);
         let _ = self.write_index(state_probe.5, 5, Val::undef());
+        if result.is_err() {
+            // An abrupt completion of the helper body completes the
+            // generator: later steps complete trivially and later returns
+            // are not forwarded.
+            self.iter_mark_exhausted_cell(cell);
+        }
         result
     }
 
@@ -4429,7 +4452,7 @@ impl<'gc> Interp<'gc> {
                 let mode = self.string_of(mode_val)?;
                 let count = self.length_of(pairs)? as u32;
                 if count == 0 {
-                    self.iter_mark_exhausted(state);
+                    self.iter_mark_exhausted_cell(cell);
                     return self.iter_result(Val::undef(), true);
                 }
                 let mut values = Vec::new();
@@ -4459,7 +4482,7 @@ impl<'gc> Interp<'gc> {
                 let all_done = dones.iter().all(|done| *done);
                 if mode == "strict" {
                     if all_done {
-                        self.iter_mark_exhausted(state);
+                        self.iter_mark_exhausted_cell(cell);
                         return self.iter_result(Val::undef(), true);
                     }
                     if any_done {
@@ -4474,7 +4497,7 @@ impl<'gc> Interp<'gc> {
                     }
                 } else if mode == "longest" {
                     if all_done {
-                        self.iter_mark_exhausted(state);
+                        self.iter_mark_exhausted_cell(cell);
                         return self.iter_result(Val::undef(), true);
                     }
                     // Substitute padding for exhausted positions, iterating
@@ -4524,7 +4547,7 @@ impl<'gc> Interp<'gc> {
                         let iter = self.get_index(pair, 0)?;
                         let _ = self.iter_close(iter);
                     }
-                    self.iter_mark_exhausted(state);
+                    self.iter_mark_exhausted_cell(cell);
                     return self.iter_result(Val::undef(), true);
                 }
                 let keys_arr = self.read_index(state, 11)?;
@@ -4555,7 +4578,7 @@ impl<'gc> Interp<'gc> {
                     if self.is_undefined(cur_next) {
                         let count = self.length_of(items)? as u32;
                         if idx >= count {
-                            self.iter_mark_exhausted(state);
+                            self.iter_mark_exhausted_cell(cell);
                             return self.iter_result(Val::undef(), true);
                         }
                         let pair = self.get_index(items, idx)?;
@@ -4604,7 +4627,7 @@ impl<'gc> Interp<'gc> {
                     let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                     let (done, value) = self.iterator_result_pair(result)?;
                     if done {
-                        self.iter_mark_exhausted(state);
+                        self.iter_mark_exhausted_cell(cell);
                         if self.length_of(arr)? > 0.0 {
                             return self.iter_result(arr, false);
                         }
@@ -4660,7 +4683,7 @@ impl<'gc> Interp<'gc> {
                             self.write_index(state, 8, Val::number(1.0))?;
                             return self.iter_result(out, false);
                         }
-                        self.iter_mark_exhausted(state);
+                        self.iter_mark_exhausted_cell(cell);
                         return self.iter_result(Val::undef(), true);
                     }
                     self.array_push_val(buffer, value)?;
@@ -4671,7 +4694,7 @@ impl<'gc> Interp<'gc> {
                 let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                 let (done, value) = self.iterator_result_pair(result)?;
                 if done {
-                    self.iter_mark_exhausted(state);
+                    self.iter_mark_exhausted_cell(cell);
                     return self.iter_result(Val::undef(), true);
                 }
                 let counter = self.num_val(state_len);
@@ -4697,7 +4720,7 @@ impl<'gc> Interp<'gc> {
                     let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                     let (done, value) = self.iterator_result_pair(result)?;
                     if done {
-                        self.iter_mark_exhausted(state);
+                        self.iter_mark_exhausted_cell(cell);
                         return self.iter_result(Val::undef(), true);
                     }
                     let cval = self.num_val(counter);
@@ -4727,7 +4750,7 @@ impl<'gc> Interp<'gc> {
                     // return method throws, the error propagates but the
                     // helper stays closed — subsequent next calls complete
                     // normally instead of re-closing (§27.1.4.4).
-                    self.iter_mark_exhausted(state);
+                    self.iter_mark_exhausted_cell(cell);
                     self.iter_close(iterator)?;
                     return self.iter_result(Val::undef(), true);
                 }
@@ -4735,7 +4758,7 @@ impl<'gc> Interp<'gc> {
                 let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                 let (done, value) = self.iterator_result_pair(result)?;
                 if done {
-                    self.iter_mark_exhausted(state);
+                    self.iter_mark_exhausted_cell(cell);
                     return self.iter_result(Val::undef(), true);
                 }
                 self.iter_result(value, false)
@@ -4765,7 +4788,7 @@ impl<'gc> Interp<'gc> {
                     let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                     let (done, value) = self.iterator_result_pair(result)?;
                     if done {
-                        self.iter_mark_exhausted(state);
+                        self.iter_mark_exhausted_cell(cell);
                         return self.iter_result(Val::undef(), true);
                     }
                     let cval = self.num_val(counter);
@@ -4806,7 +4829,7 @@ impl<'gc> Interp<'gc> {
                     let (done, _) = self.iterator_result_pair(result)?;
                     if done {
                         self.iter_helper_write_len(cell, 0.0)?;
-                        self.iter_mark_exhausted(state);
+                        self.iter_mark_exhausted_cell(cell);
                         return self.iter_result(Val::undef(), true);
                     }
                     remaining -= 1.0;
@@ -4815,7 +4838,7 @@ impl<'gc> Interp<'gc> {
                 let result = self.call_value(next, iterator, &[], CallMode::Call)?;
                 let (done, value) = self.iterator_result_pair(result)?;
                 if done {
-                    self.iter_mark_exhausted(state);
+                    self.iter_mark_exhausted_cell(cell);
                     return self.iter_result(Val::undef(), true);
                 }
                 self.iter_result(value, false)

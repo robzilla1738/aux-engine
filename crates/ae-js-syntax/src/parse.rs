@@ -1662,6 +1662,12 @@ impl<'a> Parser<'a> {
         // are identifier references, where escaped reserved words are invalid
         // (ECMA-262 §12.1.1). Flag it so the shorthand fallback rejects.
         let escaped_key = matches!(self.cur.kind, Tok::EscapedKw(_));
+        // `get`/`set` are contextual terminals: capture whether the key token
+        // is spelled exactly before parse_prop_key consumes it — an escaped
+        // spelling makes the accessor shape a syntax error (ECMA-262 §5.1.5).
+        let getset_exact = (self.cur_is("get") && self.cur_is_exact("get"))
+            || (self.cur_is("set") && self.cur_is_exact("set"));
+        let getset_ident = self.cur_is("get") || self.cur_is("set");
         let (key, method_name) = self.parse_prop_key(depth)?;
         if self.cur.kind == Tok::LParen {
             let func = self.parse_method_body(depth + 1, method_name, false, false)?;
@@ -1677,6 +1683,9 @@ impl<'a> Parser<'a> {
                 && self.cur.kind != Tok::Comma
                 && self.cur.kind != Tok::RBrace
             {
+                if getset_ident && !getset_exact {
+                    return Err(self.err("accessor keyword must not contain escape sequences"));
+                }
                 let kind = if name == "get" {
                     MethodKind::Getter
                 } else {
@@ -2236,6 +2245,8 @@ impl<'a> Parser<'a> {
             self.rewind(mark);
         }
         if self.cur_is("get") || self.cur_is("set") {
+            let exact = (self.cur_is("get") && self.cur_is_exact("get"))
+                || (self.cur_is("set") && self.cur_is_exact("set"));
             let mark = self.mark();
             let which = if self.cur_is("get") {
                 MethodKind::Getter
@@ -2249,6 +2260,12 @@ impl<'a> Parser<'a> {
             ) {
                 self.rewind(mark);
             } else {
+                // The `get`/`set` class-element keywords are terminals and
+                // must be spelled exactly; escapes make the accessor shape a
+                // syntax error (ECMA-262 §5.1.5).
+                if !exact {
+                    return Err(self.err("accessor keyword must not contain escape sequences"));
+                }
                 let (key, name) = self.parse_prop_key(depth)?;
                 return Ok((key, name, which, false, false));
             }

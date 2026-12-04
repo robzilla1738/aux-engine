@@ -2853,18 +2853,29 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    /// Spec: ECMA-262 §23.2.4.3. `@@species` is absent, so the receiver's constructor is used.
+    /// Spec: ECMA-262 §23.2.4.3 (`TypedArraySpeciesCreate`).
     fn species_create(
         &mut self,
         exemplar: Val<'gc>,
         kind: u32,
         args: Vec<Val<'gc>>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: ECMA-262 §23.2.4.3 (`TypedArraySpeciesCreate`). The constructor
+        // property is read first; when it is an object its `@@species` value
+        // overrides, with nullish species falling back to the type intrinsic.
         let found = self.get_str(exemplar, "constructor")?;
         let ctor = if self.is_undefined(found) {
             self.intrinsic_ctor(kind)?
         } else {
-            found
+            if !self.is_object(found)? {
+                return Err(self.type_error("TypedArray constructor is not an object"));
+            }
+            let sp = self.get(found, PKey::Sym(crate::native::SYM_SPECIES), found)?;
+            if self.is_undefined(sp) || self.is_null(sp) {
+                self.intrinsic_ctor(kind)?
+            } else {
+                sp
+            }
         };
         self.typed_array_create(ctor, args, Some(kind))
     }

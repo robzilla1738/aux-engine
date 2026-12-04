@@ -2608,6 +2608,34 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     for (element, ctor) in crate::buffer::ELEMENTS.iter().zip(buffers.typed_ctors) {
         def_gc(scope, global, element.name, ctor, true, false, true)?;
     }
+    // Spec: ECMA-262 §19.2.4.2 et al. — each of these constructors owns a
+    // configurable `get [Symbol.species]` accessor returning its receiver. The
+    // shared getter native is receiver-generic, so one implementation serves
+    // every constructor.
+    for species_ctor in [
+        array_ctor,
+        regexp_ctor,
+        map_ctor,
+        set_ctor,
+        buffers.array_buffer_ctor,
+        buffers.shared_array_buffer_ctor,
+    ] {
+        let species_getter = make_fn(
+            scope,
+            "get [Symbol.species]",
+            0,
+            N_PROMISE_SPECIES,
+            function_proto,
+            false,
+        )?;
+        def_accessor_pair_key(
+            scope,
+            species_ctor,
+            Key::Sym(SYM_SPECIES),
+            Some(species_getter),
+            None,
+        )?;
+    }
     for method in [
         Method {
             name: "parseInt",
@@ -4735,7 +4763,7 @@ fn array_map<'gc>(
     }
     let this = vm.to_object(this)?;
     let len = array_len(vm, this)?;
-    let out = vm.new_array()?;
+    let out = vm.array_species_create(this, 0)?;
     let mut index = 0u32;
     while index < len {
         if let Some(jumped) = vm.sparse_jump(this, index, len)? {
@@ -4771,7 +4799,7 @@ fn array_filter<'gc>(
     }
     let this = vm.to_object(this)?;
     let len = array_len(vm, this)?;
-    let out = vm.new_array()?;
+    let out = vm.array_species_create(this, 0)?;
     let mut next = 0u32;
     let mut index = 0u32;
     while index < len {
@@ -4885,7 +4913,7 @@ fn array_slice<'gc>(
         len
     };
     let to = to.max(from);
-    let out = vm.new_array()?;
+    let out = vm.array_species_create(this, 0)?;
     let mut next = 0u32;
     let mut index = from;
     while index < to {
@@ -5477,7 +5505,7 @@ fn array_splice<'gc>(
             ((n - 2) as u32, dc)
         }
     };
-    let removed = vm.new_array()?;
+    let removed = vm.array_species_create(this, 0)?;
     // Hole positions copy nothing, so the extraction scan walks present keys
     // exactly rather than every position in the deleted range.
     let extract_lo = u64::from(actual_start);
@@ -8569,6 +8597,23 @@ fn install_typed_kinds<'gc>(
     let of_fn = make_fn(scope, "of", 0, N_TA_OF, function_proto, false)?;
     def_gc(scope, abstract_ctor, "from", from, true, false, true)?;
     def_gc(scope, abstract_ctor, "of", of_fn, true, false, true)?;
+    {
+        let species_getter = make_fn(
+            scope,
+            "get [Symbol.species]",
+            0,
+            N_PROMISE_SPECIES,
+            function_proto,
+            false,
+        )?;
+        def_accessor_pair_key(
+            scope,
+            abstract_ctor,
+            Key::Sym(SYM_SPECIES),
+            Some(species_getter),
+            None,
+        )?;
+    }
     def_num(
         scope,
         abstract_ctor,

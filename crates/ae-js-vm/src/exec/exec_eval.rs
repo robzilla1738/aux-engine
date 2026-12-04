@@ -883,6 +883,34 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
+    /// Spec: ECMA-262 §10.4.2.3 (`ArraySpeciesCreate`). Methods returning new
+    /// arrays consult the receiver's constructor `@@species`; anything but an
+    /// array receiver, or a nullish species, falls back to `ArrayCreate`.
+    pub(crate) fn array_species_create(
+        &mut self,
+        exemplar: Val<'gc>,
+        len: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let is_arr = self.is_array(exemplar)?;
+        if !is_arr {
+            return self.new_array();
+        }
+        let ctor = self.get_str(exemplar, "constructor")?;
+        if self.is_undefined(ctor) {
+            return self.new_array();
+        }
+        if self.is_object(ctor)? {
+            let sp = self.get(ctor, PKey::Sym(crate::native::SYM_SPECIES), ctor)?;
+            // Null species normalizes to undefined per step 4.b, and undefined
+            // means the default `ArrayCreate` — the branches therefore merge.
+            if self.is_nullish(sp) {
+                return self.new_array();
+            }
+            return self.construct(sp, vec![Val::number(f64::from(len))]);
+        }
+        self.new_array()
+    }
+
     /// Empty Map exotic object (ECMA-262 §24.1.1).
     pub(crate) fn new_map(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
         let proto = self.map_proto;

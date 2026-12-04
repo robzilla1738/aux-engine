@@ -324,7 +324,15 @@ impl Compiler {
         self.skip_fn.clear();
         if kind != ScopeKind::Block {
             let mut vars = Vec::new();
-            collect_vars(stmts, &mut vars, strict);
+            // The scope's own lexical declarations intervene between nested
+            // block functions and the variable environment exactly as they do
+            // in block validation — their suppression belongs in collection.
+            let mut own_lexicals = Vec::new();
+            for stmt in stmts {
+                lexical_names(stmt, strict, &mut own_lexicals);
+            }
+            let own_names: Vec<String> = own_lexicals.into_iter().map(|(name, _)| name).collect();
+            collect_vars_blocked(stmts, &mut vars, strict, &own_names);
             let mut seen = Vec::new();
             for name in vars {
                 if seen.iter().any(|found| found == &name) {
@@ -761,7 +769,10 @@ impl Compiler {
         }
         let mut body_vars = Vec::new();
         let strict = self.functions[self.current].strict;
-        collect_vars_stmt(body, &mut body_vars, strict, true);
+        // Loop-header lexicals suppress the annex-B hoist of same-named block
+        // functions in the body rather than erroring against them (ECMA-262
+        // §B.3.2); only genuine vars of the body still collide.
+        collect_vars_stmt(body, &mut body_vars, strict, true, &loop_names);
         for name in &loop_names {
             if body_vars.iter().any(|found| found == name) {
                 return Err(err(format!(
@@ -3311,10 +3322,26 @@ fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<(String, bool)>) {
     }
 }
 
-fn collect_vars(stmts: &[Stmt], out: &mut Vec<String>, strict: bool) {
+/// Var collection with the annex-B suppression list (ECMA-262 §B.3.2): a
+/// sloppy block or statement-position function only var-hoists when no
+/// intervening block, loop, or switch scope lexically declares its name —
+/// the suppressed names never reach the variable environment at all. Genuine
+/// `var` declarations hoist regardless; the suppression applies only to the
+/// function hoists. Catch parameters do not suppress — their interleaving is
+/// the separate §B.3.4 mechanism.
+fn collect_vars_blocked(stmts: &[Stmt], out: &mut Vec<String>, strict: bool, blocked: &[String]) {
     for stmt in stmts {
-        collect_vars_stmt(stmt, out, strict, false);
+        collect_vars_stmt(stmt, out, strict, false, blocked);
     }
+}
+
+/// The lexical names a nested scope introduces for suppression purposes.
+fn scope_lexicals(stmts: &[Stmt], strict: bool) -> Vec<String> {
+    let mut pairs = Vec::new();
+    for stmt in stmts {
+        lexical_names(stmt, strict, &mut pairs);
+    }
+    pairs.into_iter().map(|(name, _)| name).collect()
 }
 
 fn push_fn_var(
@@ -3341,7 +3368,13 @@ fn push_fn_var(
     }
 }
 
-fn collect_vars_stmt(stmt: &Stmt, out: &mut Vec<String>, strict: bool, in_statement: bool) {
+fn collect_vars_stmt(
+    stmt: &Stmt,
+    out: &mut Vec<String>,
+    strict: bool,
+    in_statement: bool,
+    blocked: &[String],
+) {
     match stmt {
         Stmt::Var {
             kind: VarKind::Var,
@@ -3352,50 +3385,78 @@ fn collect_vars_stmt(stmt: &Stmt, out: &mut Vec<String>, strict: bool, in_statem
             }
         }
         Stmt::Function { func, annex_b } => {
-            push_fn_var(func, *annex_b, strict, in_statement, out);
+            let suppressed = func
+                .name
+                .as_ref()
+                .is_some_and(|name| blocked.iter().any(|found| found == name));
+            if !suppressed {
+                push_fn_var(func, *annex_b, strict, in_statement, out);
+            }
         }
-        Stmt::Block(body) => collect_vars(body, out, strict),
+        Stmt::Block(body) => {
+            let mut inner = blocked.to_vec();
+            inner.extend(scope_lexicals(body, strict));
+            collect_vars_blocked(body, out, strict, &inner);
+        }
         Stmt::If {
             consequent,
             alternate,
             ..
         } => {
-            collect_vars_stmt(consequent, out, strict, true);
+            collect_vars_stmt(consequent, out, strict, true, blocked);
             if let Some(alt) = alternate {
-                collect_vars_stmt(alt, out, strict, true);
+                collect_vars_stmt(alt, out, strict, true, blocked);
             }
         }
         Stmt::While { body, .. }
         | Stmt::Do { body, .. }
         | Stmt::Label { body, .. }
         | Stmt::With { body, .. } => {
-            collect_vars_stmt(body, out, strict, true);
+            collect_vars_stmt(body, out, strict, true, blocked);
         }
         Stmt::For { init, body, .. } => {
-            if let Some(ForInit::Decl {
-                kind: VarKind::Var,
-                decls,
-            }) = init
-            {
-                for decl in decls {
-                    bound_names(&decl.binding, out);
+            let mut inner = blocked.to_vec();
+            if let Some(ForInit::Decl { kind, decls }) = init {
+                if matches!(kind, VarKind::Var) {
+                    for decl in decls {
+                        bound_names(&decl.binding, out);
+                    }
+                } else {
+                    // Loop-header lexicals suppress annex-B hoists anywhere in
+                    // the body exactly as a wrapping block's lexicals would.
+                    for decl in decls {
+                        let mut names = Vec::new();
+                        bound_names(&decl.binding, &mut names);
+                        inner.extend(names);
+                    }
                 }
             }
-            collect_vars_stmt(body, out, strict, true);
+            collect_vars_stmt(body, out, strict, true, &inner);
         }
         Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
-            if let ForLeft::Decl {
-                kind: VarKind::Var,
-                binding,
-            } = left
-            {
-                bound_names(binding, out);
+            let mut inner = blocked.to_vec();
+            if let ForLeft::Decl { kind, binding } = left {
+                if matches!(kind, VarKind::Var) {
+                    bound_names(binding, out);
+                } else {
+                    let mut names = Vec::new();
+                    bound_names(binding, &mut names);
+                    inner.extend(names);
+                }
             }
-            collect_vars_stmt(body, out, strict, true);
+            collect_vars_stmt(body, out, strict, true, &inner);
         }
         Stmt::Switch { cases, .. } => {
+            // The switch body is one shared block scope across every case:
+            // its lexicals suppress hoists in all cases alike.
+            let mut flat = Vec::new();
             for case in cases {
-                collect_vars(&case.body, out, strict);
+                flat.extend(case.body.iter().cloned());
+            }
+            let mut inner = blocked.to_vec();
+            inner.extend(scope_lexicals(&flat, strict));
+            for case in cases {
+                collect_vars_blocked(&case.body, out, strict, &inner);
             }
         }
         Stmt::Try {
@@ -3403,12 +3464,18 @@ fn collect_vars_stmt(stmt: &Stmt, out: &mut Vec<String>, strict: bool, in_statem
             handler,
             finalizer,
         } => {
-            collect_vars(block, out, strict);
+            let mut try_inner = blocked.to_vec();
+            try_inner.extend(scope_lexicals(block, strict));
+            collect_vars_blocked(block, out, strict, &try_inner);
             if let Some(catch) = handler {
-                collect_vars(&catch.body, out, strict);
+                let mut catch_inner = blocked.to_vec();
+                catch_inner.extend(scope_lexicals(&catch.body, strict));
+                collect_vars_blocked(&catch.body, out, strict, &catch_inner);
             }
             if let Some(fin) = finalizer {
-                collect_vars(fin, out, strict);
+                let mut fin_inner = blocked.to_vec();
+                fin_inner.extend(scope_lexicals(fin, strict));
+                collect_vars_blocked(fin, out, strict, &fin_inner);
             }
         }
         _ => {}
@@ -3470,7 +3537,11 @@ fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), Com
     // function errors through the lexical path above — generators and async
     // functions are lexicals in every mode.
     let mut vars = Vec::new();
-    collect_vars(stmts, &mut vars, strict);
+    // This scope's own lexicals intervene between nested block functions and
+    // the variable environment, so their hoists are suppressed rather than
+    // colliding (ECMA-262 §B.3.2) — seed the collection with them.
+    let own_lexical_names: Vec<String> = lexicals.iter().map(|(name, _)| name.clone()).collect();
+    collect_vars_blocked(stmts, &mut vars, strict, &own_lexical_names);
     for (name, _) in &lexicals {
         if vars.iter().any(|found| found == name) {
             // The sloppy plain-function hoist puts the same name in both

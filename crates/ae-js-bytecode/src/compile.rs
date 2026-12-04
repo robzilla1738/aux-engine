@@ -2400,6 +2400,27 @@ impl Compiler {
     }
 
     fn compile_object(&mut self, props: &[ObjProp]) -> Result<u32, CompileError> {
+        // ECMA-262 §13.15.5.1: the cover-grammar shorthand-with-default form
+        // `{a = init}` is only valid when reinterpreted as a destructuring
+        // pattern — in a genuine object literal it is an early error.
+        for prop in props {
+            if let ObjProp::Value {
+                value,
+                shorthand: true,
+                ..
+            } = prop
+            {
+                if matches!(
+                    peel(value),
+                    Expr::Assign {
+                        op: ae_js_syntax::AssignOp::Assign,
+                        ..
+                    }
+                ) {
+                    return Err(err("invalid shorthand property initializer"));
+                }
+            }
+        }
         let dst = self.reg()?;
         self.emit(Op::Object { dst });
         for prop in props {

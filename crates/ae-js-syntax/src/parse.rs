@@ -1688,6 +1688,24 @@ impl<'a> Parser<'a> {
             if escaped_key {
                 return Err(self.err("escaped reserved word is not a valid shorthand property"));
             }
+            // Cover grammar (ECMA-262 §13.15.5): `{a = init}` is not valid in
+            // an object literal but IS the destructuring shorthand with a
+            // default. Parse it as an assignment-shaped value; the compiler
+            // rejects it in genuine literal positions and splits it when the
+            // object is reinterpreted as an assignment pattern.
+            if self.cur.kind == Tok::Eq {
+                self.advance()?;
+                let right = self.parse_assign(depth + 1, true)?;
+                return Ok(ObjProp::Value {
+                    key: PropKey::Ident(name.clone()),
+                    value: Expr::Assign {
+                        left: Box::new(Expr::Ident(name.clone())),
+                        op: AssignOp::Assign,
+                        right: Box::new(right),
+                    },
+                    shorthand: true,
+                });
+            }
             return Ok(ObjProp::Value {
                 key: PropKey::Ident(name.clone()),
                 value: Expr::Ident(name),

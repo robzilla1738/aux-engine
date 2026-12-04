@@ -1869,6 +1869,10 @@ impl Compiler {
             Expr::Function(func) => self.compile_func_expr(func, Role::Function, Some(hint)),
             Expr::Arrow(func) => self.compile_func(func, Role::Arrow, Some(hint)),
             Expr::Class(class) => self.compile_class(class, Some(hint)),
+            // ECMA-262 §8.5.2 IsAnonymousFunctionDefinition: parentheses are
+            // transparent — `(function(){})` still infers, `(0, function(){})`
+            // does not because the comma expression is not a function.
+            Expr::Paren(inner) => self.compile_expr_infer(inner, hint),
             _ => self.compile_expr(expr),
         }
     }

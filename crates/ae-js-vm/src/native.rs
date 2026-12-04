@@ -82,6 +82,7 @@ pub(crate) const N_TA_ABSTRACT: u32 = 384;
 pub(crate) const N_262_DETACH: u32 = 385;
 pub(crate) const N_262_CREATE_REALM: u32 = 520;
 pub(crate) const N_262_REALM_EVAL: u32 = 521;
+pub(crate) const N_262_EVAL_SCRIPT: u32 = 545;
 pub(crate) const N_THROW_TYPE_ERROR: u32 = 525;
 pub(crate) const N_ERR_STACK_GET: u32 = 522;
 pub(crate) const N_ERR_STACK_SET: u32 = 523;
@@ -2396,6 +2397,26 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         true,
     )?;
+    // test262 host contract: `evalScript` evaluates source as a classic
+    // script in the current realm — the indirect-eval semantics already
+    // implement exactly that instantiation path.
+    let eval_script = make_fn(
+        scope,
+        "evalScript",
+        1,
+        N_262_EVAL_SCRIPT,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        host_262,
+        "evalScript",
+        eval_script,
+        true,
+        false,
+        true,
+    )?;
 
     // test262 host contract: the [[IsHTMLDDA]] object emulates `document.all`
     // for the annex-B emulation tests — an ordinary object in every respect
@@ -2811,6 +2832,7 @@ pub(crate) fn call<'gc>(
         N_REFLECT_SET_PROTO => reflect_set_prototype(vm, arg(0), arg(1)),
         N_262_CREATE_REALM => vm.realm_create(),
         N_262_REALM_EVAL => vm.realm_eval(this, arg(0)),
+        N_262_EVAL_SCRIPT => vm.eval_script(arg(0)),
         N_ERR_STACK_GET => vm.error_stack_get(this),
         N_ERR_STACK_SET => vm.error_stack_set(this, arg(0)),
         N_OBJ_KEYS => object_keys(vm, arg(0)),

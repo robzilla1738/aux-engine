@@ -3055,12 +3055,20 @@ impl<'gc> Interp<'gc> {
                     self.syntax_error(&format!("Identifier '{name}' has already been declared"))
                 );
             }
-            if self.env_parent_null(env)?
-                && self.own_has(self.global_val(), &PKey::Str(name.to_owned()))?
-            {
-                return Err(
-                    self.syntax_error(&format!("Identifier '{name}' has already been declared"))
-                );
+            if self.env_parent_null(env)? {
+                // A lexical declaration at the root conflicts only with a
+                // *restricted* global property — a non-configurable one — or
+                // with an existing lexical binding; ordinary configurable
+                // var-created properties are shadowed exactly as a fresh
+                // `<script>` shadows them (ECMA-262 §16.1.7 step 8).
+                let key = PKey::Str(name.to_owned());
+                if let Some(view) = self.prop_at(self.global, &key)? {
+                    if !view.configurable {
+                        return Err(self.syntax_error(&format!(
+                            "Identifier '{name}' has already been declared"
+                        )));
+                    }
+                }
             }
             let bind_kind = if kind == DECL_CONST {
                 BIND_CONST
@@ -8913,6 +8921,160 @@ impl<'gc> Interp<'gc> {
         }
         self.run_until(depth)?;
         Ok(self.returned.take().unwrap_or_else(Val::undef))
+    }
+
+    fn eval_script_impl(
+        &mut self,
+        input: Val<'gc>,
+        direct: bool,
+        strict_caller: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        // Spec: ECMA-262 §19.2.1.1 step 2. Objects, including String wrapper
+        // objects, are not source text and are returned unchanged.
+        let Some(source) = self.primitive_string(input)? else {
+            return Ok(input);
+        };
+        let caller_index = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| host("eval without a calling frame"))?;
+        let (
+            caller_var_env,
+            caller_this_owner,
+            caller_in_function,
+            caller_super_property,
+            caller_super_call,
+        ) = {
+            let frame = self
+                .frames
+                .get(caller_index)
+                .ok_or_else(|| host("eval without a calling frame"))?;
+            (
+                frame.var_env,
+                frame.this_owner.unwrap_or(caller_index),
+                frame.in_function,
+                frame.super_property,
+                frame.super_call,
+            )
+        };
+        let inherited_strict = direct && strict_caller;
+        let script = parse_script_with_strict(&source, inherited_strict)
+            .map_err(|err| self.syntax_error(&err.to_string()))?;
+        let strict_eval = script.strict;
+        let in_function = direct && caller_in_function;
+        // Spec: ECMA-262 §19.2.1.1 step 11.5. `new.target` is valid in eval
+        // code only when the direct caller is inside a function. The scan does
+        // not enter ordinary nested functions, which have their own binding.
+        if !in_function && ast_contains_new_target(&script.body) {
+            return Err(self.syntax_error("new.target is not valid in this eval code"));
+        }
+        let allow_super_property = direct && caller_super_property;
+        let allow_super_call = direct && caller_super_call;
+        let compiled = compile_script_with_super(&script, allow_super_property, allow_super_call)
+            .map_err(|err| self.syntax_error(&err.to_string()))?;
+        let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;
+
+        // Spec: ECMA-262 §19.2.1.1 steps 16–18. Both direct and indirect eval
+        // receive a fresh lexical environment. Only non-strict direct eval uses
+        // the caller's VariableEnvironment for `var` bindings; strict eval uses
+        // the fresh lexical environment as its VariableEnvironment.
+        let parent = if direct {
+            self.envs.last().copied().or(Some(self.lexical))
+        } else {
+            Some(self.lexical)
+        };
+        let _ = parent;
+        // evalScript evaluates as a classic script — lexical declarations
+        // instantiate in the shared global lexical environment, not a
+        // per-eval one, and `var` always reaches the global object.
+        let lex_env = self.lexical;
+        let var_env = if direct {
+            caller_var_env
+        } else {
+            VariableEnv::Global
+        };
+        let _ = strict_eval;
+
+        let (
+            this,
+            this_uninit,
+            new_target,
+            callee,
+            captured_env,
+            this_owner,
+            super_property,
+            super_call,
+        ) = if direct {
+            let owner = self
+                .frames
+                .get(caller_this_owner)
+                .ok_or_else(|| host("missing eval this owner"))?;
+            let caller = self
+                .frames
+                .get(caller_index)
+                .ok_or_else(|| host("eval without a calling frame"))?;
+            (
+                Val {
+                    bits: owner.this_bits,
+                    cell: owner.this_cell,
+                },
+                owner.this_uninit,
+                owner.new_target,
+                caller.callee,
+                caller.captured_env,
+                Some(caller_this_owner),
+                caller_super_property,
+                caller_super_call,
+            )
+        } else {
+            (
+                self.global_val(),
+                false,
+                Val::undef(),
+                Val::undef(),
+                None,
+                None,
+                false,
+                false,
+            )
+        };
+        let depth = self.frames.len();
+        self.push_frame(
+            main,
+            this,
+            this_uninit,
+            new_target,
+            Vec::new(),
+            captured_env,
+            false,
+            NO_DST,
+            callee,
+        )?;
+        self.envs.push(lex_env);
+        {
+            let frame = self
+                .frames
+                .last_mut()
+                .ok_or_else(|| host("no eval frame"))?;
+            frame.first_env_done = true;
+            frame.var_env = var_env;
+            frame.eval_frame = true;
+            frame.this_owner = this_owner;
+            frame.in_function = in_function;
+            frame.super_property = super_property;
+            frame.super_call = super_call;
+            frame.strict = strict_eval;
+        }
+        self.run_until(depth)?;
+        Ok(self.returned.take().unwrap_or_else(Val::undef))
+    }
+
+    /// test262 `$262.evalScript`: classic-script evaluation in the current
+    /// realm — global-object var instantiation plus shared-lexical-env
+    /// lexical declarations, exactly like a concatenated `<script>`.
+    pub(crate) fn eval_script(&mut self, input: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        self.eval_script_impl(input, false, false)
     }
 
     fn alloc_env(

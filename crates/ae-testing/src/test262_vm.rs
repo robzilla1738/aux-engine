@@ -510,9 +510,6 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
     if feature.starts_with("Intl.") || feature == "intl-normative-optional" {
         return Some("ECMA-402 Intl is absent from ae-js-vm");
     }
-    if feature.starts_with("Atomics") {
-        return Some("Atomics is absent from ae-js-vm");
-    }
     if feature.starts_with("source-phase-imports")
         || feature.starts_with("import-")
         || feature.starts_with("export-")
@@ -546,7 +543,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
             Some("duplicate named capture groups are not implemented by ae-regex")
         }
         "regexp-modifiers" => Some("the requested RegExp syntax is not implemented by ae-regex"),
-        "SharedArrayBuffer" => Some("SharedArrayBuffer is absent from ae-js-vm"),
         "Temporal" | "canonical-tz" => Some("Temporal/time-zone support is absent from ae-js-vm"),
         _ => None,
     }
@@ -559,11 +555,9 @@ fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
 
 fn unsupported_global(name: &str) -> Option<&'static str> {
     match name {
-        "Atomics" => Some("Atomics"),
         "FinalizationRegistry" => Some("FinalizationRegistry"),
         "Intl" => Some("Intl"),
         "ShadowRealm" => Some("ShadowRealm"),
-        "SharedArrayBuffer" => Some("SharedArrayBuffer"),
         "Temporal" => Some("Temporal"),
         "WeakRef" => Some("WeakRef"),
         _ => None,

@@ -12,11 +12,12 @@ use ae_gc::{ExternalHandle, ExternalTypeTag, Gc};
 
 use crate::bigint::BigInt;
 use crate::buffer::{
-    self, EL_BIGINT64, element_is_bigint, element_name, element_size, is_auto_length,
+    self, EL_BIGINT64, EL_FLOAT32, EL_FLOAT64, EL_INT32, EL_UINT8_CLAMPED, element_is_bigint,
+    element_name, element_size, is_auto_length,
 };
 use crate::cell::{
     ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ITER,
-    KIND_TYPED_ARRAY,
+    KIND_SHARED_ARRAY_BUFFER, KIND_TYPED_ARRAY,
 };
 use crate::native::{self, SYM_ITERATOR};
 
@@ -47,6 +48,34 @@ struct ViewSlots<'gc> {
     kind: u32,
 }
 
+/// Read-modify-write operations of the `Atomics` namespace.
+enum AtomicOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Exchange,
+}
+
+/// Low-bits mask for a byte width, avoiding the 64-bit shift overflow.
+fn mask_for_width(width: usize) -> u64 {
+    if width >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (width * 8)) - 1
+    }
+}
+
+/// Truncate a BigInt to its low 64 bits, the BigInt64/BigUint64 storage shape.
+fn bigint_u64_bits(bigint: &BigInt) -> u64 {
+    bigint
+        .as_uint_n(64)
+        .ok()
+        .and_then(|wrapped| wrapped.to_u64())
+        .unwrap_or(0)
+}
+
 enum Raw {
     Number(f64),
     Big(BigInt),
@@ -68,6 +97,33 @@ impl<'gc> Interp<'gc> {
                 self.array_buffer_ctor(arg(0), arg(1), args.len() >= 2, new_target, construct)
             }
             native::N_ARRAY_BUFFER_IS_VIEW => Ok(Val::bool(self.is_buffer_view(arg(0))?)),
+            native::N_SAB_CTOR => {
+                self.shared_buffer_ctor(arg(0), arg(1), args.len() >= 2, new_target, construct)
+            }
+            native::N_SAB_BYTE_LENGTH => self.sab_byte_length(this),
+            native::N_SAB_SLICE => self.sab_slice(this, arg(0), arg(1), args.len() >= 2),
+            native::N_SAB_GROW => self.sab_grow(this, arg(0)),
+            native::N_ATOMICS_PAUSE => self.atomics_pause(),
+            native::N_ATOMICS_LOAD => self.atomics_load(arg(0), arg(1)),
+            native::N_ATOMICS_STORE => self.atomics_store(arg(0), arg(1), arg(2)),
+            native::N_ATOMICS_ADD => self.atomics_rmw(arg(0), arg(1), arg(2), AtomicOp::Add),
+            native::N_ATOMICS_SUB => self.atomics_rmw(arg(0), arg(1), arg(2), AtomicOp::Sub),
+            native::N_ATOMICS_AND => self.atomics_rmw(arg(0), arg(1), arg(2), AtomicOp::And),
+            native::N_ATOMICS_OR => self.atomics_rmw(arg(0), arg(1), arg(2), AtomicOp::Or),
+            native::N_ATOMICS_XOR => self.atomics_rmw(arg(0), arg(1), arg(2), AtomicOp::Xor),
+            native::N_ATOMICS_EXCHANGE => {
+                self.atomics_rmw(arg(0), arg(1), arg(2), AtomicOp::Exchange)
+            }
+            native::N_ATOMICS_COMPARE_EXCHANGE => {
+                self.atomics_compare_exchange(arg(0), arg(1), arg(2), arg(3))
+            }
+            native::N_ATOMICS_IS_LOCK_FREE => self.atomics_is_lock_free(arg(0)),
+            native::N_ATOMICS_WAIT => {
+                self.atomics_wait(arg(0), arg(1), arg(2), arg(3), args.len() >= 4)
+            }
+            native::N_ATOMICS_NOTIFY => {
+                self.atomics_notify(arg(0), arg(1), arg(2), args.len() >= 3)
+            }
             native::N_AB_BYTE_LENGTH => self.ab_byte_length(this),
             native::N_AB_MAX_BYTE_LENGTH => self.ab_max_byte_length(this),
             native::N_AB_RESIZABLE => self.ab_resizable(this),
@@ -301,7 +357,10 @@ impl<'gc> Interp<'gc> {
             if self.cell_kind(first)? == Some(KIND_TYPED_ARRAY) {
                 return self.typed_from_typed(kind, first, new_target);
             }
-            if self.cell_kind(first)? == Some(KIND_ARRAY_BUFFER) {
+            if matches!(
+                self.cell_kind(first)?,
+                Some(KIND_ARRAY_BUFFER | KIND_SHARED_ARRAY_BUFFER)
+            ) {
                 return self.typed_from_buffer(kind, first, args, new_target);
             }
             let method = self.get(first, PKey::Sym(SYM_ITERATOR), first)?;
@@ -326,7 +385,11 @@ impl<'gc> Interp<'gc> {
         if !construct {
             return Err(self.type_error("DataView must be called with new"));
         }
-        let Some(buf) = self.kind_cell(buffer, KIND_ARRAY_BUFFER)? else {
+        let buf = match self.kind_cell(buffer, KIND_ARRAY_BUFFER)? {
+            Some(buf) => Some(buf),
+            None => self.kind_cell(buffer, KIND_SHARED_ARRAY_BUFFER)?,
+        };
+        let Some(buf) = buf else {
             return Err(self.type_error("DataView expects an ArrayBuffer"));
         };
         let byte_offset = if argc >= 2 && !self.is_undefined(offset) {
@@ -2188,6 +2251,390 @@ impl<'gc> Interp<'gc> {
         let bytes = self.read_span(src_info.handle, src.offset, nbytes)?;
         let dest_info = self.buf_of(dest.buffer)?;
         self.write_span(dest_info.handle, dest.offset + dest_index * width, &bytes)
+    }
+
+    /// Allocate a fixed-length shared buffer. Shared blocks never detach and
+    /// never resize, so `strict` stays false and the maximum tracks the length.
+    fn alloc_shared_buffer(
+        &mut self,
+        len: u64,
+        max: Option<u64>,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let bytes = match bytes {
+            Some(bytes) => bytes,
+            None => {
+                let size = usize::try_from(len)
+                    .map_err(|_| self.range_error("Invalid shared buffer length"))?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(size)
+                    .map_err(|_| self.range_error("Shared array buffer allocation failed"))?;
+                bytes.resize(size, 0);
+                bytes
+            }
+        };
+        let handle = self
+            .scope
+            .insert_external(ExternalTypeTag::BACKING_STORE, bytes)
+            .map_err(fail_gc)?;
+        let proto = self.shared_array_buffer_proto;
+        let len_n = len as f64;
+        let max_n = max.unwrap_or(len) as f64;
+        let growable = max.is_some();
+        let cell = match self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_SHARED_ARRAY_BUFFER);
+            cell.proto = token.field(proto);
+            cell.primitive_id = handle.raw();
+            cell.strict = growable;
+            cell.number = max_n;
+            cell.length = len_n;
+            cell
+        }) {
+            Ok(cell) => cell,
+            Err(fail) => {
+                let _ = self
+                    .scope
+                    .remove_external::<Vec<u8>>(handle, ExternalTypeTag::BACKING_STORE);
+                return Err(fail);
+            }
+        };
+        self.scope.finalization_register(
+            self.buffer_registry,
+            cell.erase(),
+            u64::from(handle.raw()),
+            None,
+            Some(u64::from(handle.raw())),
+        );
+        Ok(cell)
+    }
+
+    /// Spec: ECMA-262 §25.2.3.1 — fixed length only; there is no options bag.
+    /// Spec: ECMA-262 §25.2.3.1 — shared memory may be growable through the
+    /// `maxByteLength` option but never shrinkable or detachable.
+    fn shared_buffer_ctor(
+        &mut self,
+        length: Val<'gc>,
+        options: Val<'gc>,
+        has_options: bool,
+        new_target: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("SharedArrayBuffer must be called with new"));
+        }
+        let byte_len = if self.is_undefined(length) {
+            0
+        } else {
+            self.to_index(length)?
+        };
+        let mut max = None;
+        if has_options && !self.is_undefined(options) {
+            if !self.is_object(options)? {
+                return Err(self.type_error("SharedArrayBuffer options must be an object"));
+            }
+            let raw = self.get_str(options, "maxByteLength")?;
+            if !self.is_undefined(raw) {
+                let limit = self.to_index(raw)?;
+                if limit < byte_len {
+                    return Err(self.range_error("maxByteLength is less than byteLength"));
+                }
+                max = Some(limit);
+            }
+        }
+        let cell = self.alloc_shared_buffer(byte_len, max, None)?;
+        native::apply_new_target(self, Val::from_cell(cell), new_target)
+    }
+
+    fn shared_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        self.kind_cell(this, KIND_SHARED_ARRAY_BUFFER)?
+            .ok_or_else(|| self.type_error("SharedArrayBuffer receiver expected"))
+    }
+
+    fn sab_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.shared_cell(this)?;
+        let info = self.buf_of(cell)?;
+        Ok(Val::number(info.len as f64))
+    }
+
+    /// Spec: ECMA-262 §25.2.5.3 — the copy is itself a shared buffer.
+    fn sab_slice(
+        &mut self,
+        this: Val<'gc>,
+        start: Val<'gc>,
+        end: Val<'gc>,
+        has_end: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.shared_cell(this)?;
+        let info = self.buf_of(cell)?;
+        let from = clamp_byte(info.len, self.to_integer(start)?);
+        let final_at = if has_end {
+            clamp_byte(info.len, self.to_integer(end)?)
+        } else {
+            info.len
+        };
+        let count = final_at.saturating_sub(from);
+        let bytes = self.read_span(info.handle, from, count)?;
+        let fresh = self.alloc_shared_buffer(count, None, Some(bytes))?;
+        Ok(Val::from_cell(fresh))
+    }
+
+    /// Spec: ECMA-262 §25.2.5.4 — growing extends the backing store in place
+    /// up to the construction-time maximum; shared memory never moves.
+    fn sab_grow(&mut self, this: Val<'gc>, new_len: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.shared_cell(this)?;
+        let (growable, max_n) = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            (object.strict, object.number)
+        };
+        if !growable {
+            return Err(self.type_error("SharedArrayBuffer is not growable"));
+        }
+        let len = self.to_index(new_len)?;
+        let info = self.buf_of(cell)?;
+        if len as f64 > max_n {
+            return Err(self.range_error("SharedArrayBuffer grow exceeds maxByteLength"));
+        }
+        if len < info.len {
+            return Err(self.range_error("SharedArrayBuffer grow shrinks the buffer"));
+        }
+        self.resize_store(info.handle, len)?;
+        self.scope
+            .mutate_cell(cell, |c, _| c.length = len as f64)
+            .map_err(fail_gc)?;
+        Ok(Val::undef())
+    }
+
+    /// Spec: ECMA-262 §25.4.10 — a no-op hint in a single-threaded host.
+    fn atomics_pause(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        Ok(Val::undef())
+    }
+
+    /// Spec: ECMA-262 §25.4.4.2/§25.4.4.3 — the receiver must be an integer
+    /// typed array and the index a valid element position.
+    fn atomic_view(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+    ) -> Result<(View<'gc>, u64), Fail<'gc>> {
+        self.atomic_view_waitable(typed_array, index, false)
+    }
+
+    /// Spec: ECMA-262 §25.4.3.1/§25.4.3.2 — element-kind validation precedes
+    /// index conversion, and `wait`/`notify` further restrict the kinds to
+    /// the waitable pair before any user code can run.
+    fn atomic_view_waitable(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+        waitable: bool,
+    ) -> Result<(View<'gc>, u64), Fail<'gc>> {
+        let Some(cell) = self.kind_cell(typed_array, KIND_TYPED_ARRAY)? else {
+            return Err(self.type_error("Atomics operations expect a typed array"));
+        };
+        let kind = self.cell_u32(cell)?;
+        if matches!(kind, EL_FLOAT32 | EL_FLOAT64 | EL_UINT8_CLAMPED) {
+            return Err(self.type_error("Atomics operations require an integer typed array"));
+        }
+        if waitable && !matches!(kind, EL_INT32 | EL_BIGINT64) {
+            return Err(self.type_error("Atomics.wait requires an Int32Array or BigInt64Array"));
+        }
+        let view = self.typed_view(cell)?;
+        self.require_attached(view.buffer)?;
+        // Spec: ECMA-262 §25.4.3.1 — the length snapshot precedes index
+        // coercion, so a grow inside valueOf cannot rescue the access.
+        let len = self.exposed_count(&view)?;
+        let position = self.to_index(index)?;
+        if position >= len {
+            return Err(self.range_error("Atomics index is out of bounds"));
+        }
+        Ok((view, position))
+    }
+
+    fn atomic_bits_read(&mut self, view: &View<'gc>, index: u64) -> Result<u64, Fail<'gc>> {
+        let info = self.buf_of(view.buffer)?;
+        let width = element_size(view.kind);
+        let at = view.offset + index * width as u64;
+        let bytes = self.read_span(info.handle, at, width as u64)?;
+        Ok(buffer::unpack_uint(&bytes, true))
+    }
+
+    fn atomic_bits_write(
+        &mut self,
+        view: &View<'gc>,
+        index: u64,
+        bits: u64,
+    ) -> Result<(), Fail<'gc>> {
+        let info = self.buf_of(view.buffer)?;
+        let width = element_size(view.kind);
+        let at = view.offset + index * width as u64;
+        let packed = buffer::pack_uint(width, bits, true);
+        self.write_span(info.handle, at, &packed[..width])
+    }
+
+    /// Convert an operand to element-width bits, honoring the content type.
+    fn atomic_operand_bits(
+        &mut self,
+        kind: u32,
+        value: Val<'gc>,
+    ) -> Result<(u64, Val<'gc>), Fail<'gc>> {
+        if element_is_bigint(kind) {
+            let bigint = self.to_bigint(value)?;
+            let bits = bigint_u64_bits(&bigint);
+            let shown = self.new_bigint(bigint);
+            Ok((bits, shown))
+        } else {
+            let number = self.to_number(value)?;
+            Ok((buffer::bits_from_number(kind, number), Val::number(number)))
+        }
+    }
+
+    fn atomic_bits_value(&mut self, kind: u32, bits: u64) -> Result<Val<'gc>, Fail<'gc>> {
+        if element_is_bigint(kind) {
+            let bigint = if kind == EL_BIGINT64 {
+                BigInt::from_i64(bits as i64)
+            } else {
+                BigInt::from_u64(bits)
+            };
+            Ok(self.new_bigint(bigint))
+        } else {
+            Ok(Val::number(buffer::number_from_bits(kind, bits)))
+        }
+    }
+
+    /// Spec: ECMA-262 §25.4.5.
+    fn atomics_load(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (view, position) = self.atomic_view(typed_array, index)?;
+        let bits = self.atomic_bits_read(&view, position)?;
+        self.atomic_bits_value(view.kind, bits)
+    }
+
+    /// Spec: ECMA-262 §25.4.9 — the result is the converted input, not the
+    /// width-truncated element value.
+    fn atomics_store(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (view, position) = self.atomic_view(typed_array, index)?;
+        let (bits, shown) = self.atomic_operand_bits(view.kind, value)?;
+        self.atomic_bits_write(&view, position, bits)?;
+        Ok(shown)
+    }
+
+    /// Spec: ECMA-262 §25.4.3/§25.4.6 — read-modify-write answers the prior
+    /// element value; arithmetic wraps at the element width because only the
+    /// low bytes are ever written back.
+    fn atomics_rmw(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+        value: Val<'gc>,
+        op: AtomicOp,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (view, position) = self.atomic_view(typed_array, index)?;
+        let (operand, _) = self.atomic_operand_bits(view.kind, value)?;
+        let prior = self.atomic_bits_read(&view, position)?;
+        let next = match op {
+            AtomicOp::Add => prior.wrapping_add(operand),
+            AtomicOp::Sub => prior.wrapping_sub(operand),
+            AtomicOp::And => prior & operand,
+            AtomicOp::Or => prior | operand,
+            AtomicOp::Xor => prior ^ operand,
+            AtomicOp::Exchange => operand,
+        };
+        self.atomic_bits_write(&view, position, next)?;
+        self.atomic_bits_value(view.kind, prior)
+    }
+
+    /// Spec: ECMA-262 §25.4.7 — replacement happens only on bitwise equality
+    /// of the width-truncated operands.
+    fn atomics_compare_exchange(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+        expected: Val<'gc>,
+        replacement: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (view, position) = self.atomic_view(typed_array, index)?;
+        let width = element_size(view.kind);
+        let mask = mask_for_width(width);
+        let (expect_bits, _) = self.atomic_operand_bits(view.kind, expected)?;
+        let (replace_bits, _) = self.atomic_operand_bits(view.kind, replacement)?;
+        let prior = self.atomic_bits_read(&view, position)?;
+        if prior & mask == expect_bits & mask {
+            self.atomic_bits_write(&view, position, replace_bits)?;
+        }
+        self.atomic_bits_value(view.kind, prior)
+    }
+
+    /// Spec: ECMA-262 §25.4.4 — single-threaded execution is lock-free at
+    /// every supported integer width.
+    fn atomics_is_lock_free(&mut self, size: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let number = self.to_integer(size)?;
+        Ok(Val::bool(matches!(number, 1.0 | 2.0 | 4.0 | 8.0)))
+    }
+
+    /// Spec: ECMA-262 §25.4.11 — a single-threaded agent can never be woken,
+    /// so a matching wait is `timed-out` rather than a deadlock. Validation
+    /// and the `not-equal` fast path follow the specification exactly.
+    fn atomics_wait(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+        value: Val<'gc>,
+        timeout: Val<'gc>,
+        has_timeout: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (view, position) = self.atomic_view_waitable(typed_array, index, true)?;
+        let shared = self.cell_kind(Val::from_cell(view.buffer))? == Some(KIND_SHARED_ARRAY_BUFFER);
+        if !shared {
+            return Err(self.type_error("Atomics.wait requires a shared buffer"));
+        }
+        let (expect_bits, _) = self.atomic_operand_bits(view.kind, value)?;
+        let width = element_size(view.kind);
+        let mask = mask_for_width(width);
+        let _ms = if has_timeout {
+            self.to_number(timeout)?
+        } else {
+            f64::INFINITY
+        };
+        let prior = self.atomic_bits_read(&view, position)?;
+        let word = if prior & mask == expect_bits & mask {
+            "timed-out"
+        } else {
+            "not-equal"
+        };
+        self.new_string(word)
+    }
+
+    /// Spec: ECMA-262 §25.4.12 — with no waiter queue there is nothing to wake;
+    /// validation still applies and the count of awoken agents is zero.
+    /// Spec: ECMA-262 §25.4.14 — non-shared memory has no waiter queue, so
+    /// notification validates and then reports zero rather than throwing.
+    fn atomics_notify(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+        count: Val<'gc>,
+        has_count: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (view, position) = self.atomic_view_waitable(typed_array, index, true)?;
+        let _ = position;
+        let _ = view;
+        if has_count && !self.is_undefined(count) {
+            let n = self.to_integer(count)?;
+            if n < 0.0 {
+                // A negative count clamps to zero rather than throwing; the
+                // waiter queue is empty either way in this implementation.
+            }
+        }
+        Ok(Val::number(0.0))
     }
 
     fn read_span(

@@ -338,6 +338,7 @@ pub(crate) const WEB_STORAGE_SESSION_ROOT: &str = "web.storage.session";
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
     (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
+        || (N_SAB_CTOR..=N_ATOMICS_PAUSE).contains(&id)
         || (N_TA_KEYS..=N_TA_WITH).contains(&id)
         || id == N_TA_ABSTRACT
         || id == N_RE_G_FLAGS
@@ -469,6 +470,41 @@ pub(crate) const N_STR_SUP: u32 = 398;
 pub(crate) const N_JSON_STRINGIFY: u32 = 93;
 pub(crate) const N_JSON_RAW_JSON: u32 = 801;
 pub(crate) const N_JSON_IS_RAW_JSON: u32 = 802;
+
+/// `SharedArrayBuffer` constructor.
+pub(crate) const N_SAB_CTOR: u32 = 805;
+/// `SharedArrayBuffer.prototype.byteLength` accessor.
+pub(crate) const N_SAB_BYTE_LENGTH: u32 = 806;
+/// `SharedArrayBuffer.prototype.slice`.
+pub(crate) const N_SAB_SLICE: u32 = 807;
+/// `Atomics.load`.
+pub(crate) const N_ATOMICS_LOAD: u32 = 808;
+/// `Atomics.store`.
+pub(crate) const N_ATOMICS_STORE: u32 = 809;
+/// `Atomics.add`.
+pub(crate) const N_ATOMICS_ADD: u32 = 810;
+/// `Atomics.sub`.
+pub(crate) const N_ATOMICS_SUB: u32 = 811;
+/// `Atomics.and`.
+pub(crate) const N_ATOMICS_AND: u32 = 812;
+/// `Atomics.or`.
+pub(crate) const N_ATOMICS_OR: u32 = 813;
+/// `Atomics.xor`.
+pub(crate) const N_ATOMICS_XOR: u32 = 814;
+/// `Atomics.exchange`.
+pub(crate) const N_ATOMICS_EXCHANGE: u32 = 815;
+/// `Atomics.compareExchange`.
+pub(crate) const N_ATOMICS_COMPARE_EXCHANGE: u32 = 816;
+/// `Atomics.isLockFree`.
+pub(crate) const N_ATOMICS_IS_LOCK_FREE: u32 = 817;
+/// `Atomics.wait`.
+pub(crate) const N_ATOMICS_WAIT: u32 = 818;
+/// `Atomics.notify`.
+pub(crate) const N_ATOMICS_NOTIFY: u32 = 819;
+/// `SharedArrayBuffer.prototype.grow`.
+pub(crate) const N_SAB_GROW: u32 = 820;
+/// `Atomics.pause`.
+pub(crate) const N_ATOMICS_PAUSE: u32 = 821;
 pub(crate) const N_ERR_TO_STRING: u32 = 94;
 pub(crate) const N_SYM_FOR: u32 = 95;
 pub(crate) const N_SYM_KEY_FOR: u32 = 96;
@@ -611,6 +647,7 @@ pub(crate) struct Boot {
     pub weak_map_proto: Root<JsCell>,
     pub weak_set_proto: Root<JsCell>,
     pub array_buffer_proto: Root<JsCell>,
+    pub shared_array_buffer_proto: Root<JsCell>,
     pub data_view_proto: Root<JsCell>,
     pub promise_proto: Root<JsCell>,
     pub date_proto: Root<JsCell>,
@@ -2529,6 +2566,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("WeakMap", weak_map_ctor),
         ("WeakSet", weak_set_ctor),
         ("ArrayBuffer", buffers.array_buffer_ctor),
+        ("SharedArrayBuffer", buffers.shared_array_buffer_ctor),
+        ("Atomics", buffers.atomics),
         ("DataView", buffers.data_view_ctor),
         ("Promise", promise_ctor),
         ("Date", date_ctor),
@@ -2676,6 +2715,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         weak_map_proto: scope.root(weak_map_proto)?,
         weak_set_proto: scope.root(weak_set_proto)?,
         array_buffer_proto: scope.root(buffers.array_buffer_proto)?,
+        shared_array_buffer_proto: scope.root(buffers.shared_array_buffer_proto)?,
         data_view_proto: scope.root(buffers.data_view_proto)?,
         promise_proto: scope.root(promise_proto)?,
         date_proto: scope.root(date_proto)?,
@@ -7859,6 +7899,9 @@ impl Json<'_> {
 
 struct BufferInstall<'gc> {
     array_buffer_proto: Gc<'gc, JsCell>,
+    shared_array_buffer_proto: Gc<'gc, JsCell>,
+    shared_array_buffer_ctor: Gc<'gc, JsCell>,
+    atomics: Gc<'gc, JsCell>,
     array_buffer_ctor: Gc<'gc, JsCell>,
     data_view_proto: Gc<'gc, JsCell>,
     data_view_ctor: Gc<'gc, JsCell>,
@@ -8216,8 +8259,135 @@ fn install_buffers<'gc>(
     )?;
     def_brand(scope, data_view_proto, string_proto, "DataView")?;
 
+    // SharedArrayBuffer (ECMA-262 §25.2): fixed-length shared blocks with
+    // their own prototype chain — detach and transfer do not apply.
+    let shared_array_buffer_proto = ordinary(scope)?;
+    set_proto(scope, shared_array_buffer_proto, object_proto)?;
+    let shared_array_buffer_ctor = ctor(
+        scope,
+        "SharedArrayBuffer",
+        1,
+        N_SAB_CTOR,
+        function_proto,
+        shared_array_buffer_proto,
+    )?;
+    def_accessor(
+        scope,
+        shared_array_buffer_proto,
+        "byteLength",
+        N_SAB_BYTE_LENGTH,
+        function_proto,
+    )?;
+    install(
+        scope,
+        shared_array_buffer_proto,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "slice",
+                id: N_SAB_SLICE,
+                length: 2,
+            },
+            Method {
+                name: "grow",
+                id: N_SAB_GROW,
+                length: 1,
+            },
+        ],
+    )?;
+    def_brand(
+        scope,
+        shared_array_buffer_proto,
+        string_proto,
+        "SharedArrayBuffer",
+    )?;
+
+    // Atomics (ECMA-262 §25.4): a plain namespace object like Math.
+    let atomics = ordinary(scope)?;
+    set_proto(scope, atomics, object_proto)?;
+    install(
+        scope,
+        atomics,
+        object_proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "load",
+                id: N_ATOMICS_LOAD,
+                length: 2,
+            },
+            Method {
+                name: "store",
+                id: N_ATOMICS_STORE,
+                length: 3,
+            },
+            Method {
+                name: "add",
+                id: N_ATOMICS_ADD,
+                length: 3,
+            },
+            Method {
+                name: "sub",
+                id: N_ATOMICS_SUB,
+                length: 3,
+            },
+            Method {
+                name: "and",
+                id: N_ATOMICS_AND,
+                length: 3,
+            },
+            Method {
+                name: "or",
+                id: N_ATOMICS_OR,
+                length: 3,
+            },
+            Method {
+                name: "xor",
+                id: N_ATOMICS_XOR,
+                length: 3,
+            },
+            Method {
+                name: "exchange",
+                id: N_ATOMICS_EXCHANGE,
+                length: 3,
+            },
+            Method {
+                name: "compareExchange",
+                id: N_ATOMICS_COMPARE_EXCHANGE,
+                length: 4,
+            },
+            Method {
+                name: "isLockFree",
+                id: N_ATOMICS_IS_LOCK_FREE,
+                length: 1,
+            },
+            Method {
+                name: "wait",
+                id: N_ATOMICS_WAIT,
+                length: 4,
+            },
+            Method {
+                name: "notify",
+                id: N_ATOMICS_NOTIFY,
+                length: 3,
+            },
+            Method {
+                name: "pause",
+                id: N_ATOMICS_PAUSE,
+                length: 0,
+            },
+        ],
+    )?;
+    def_brand(scope, atomics, string_proto, "Atomics")?;
+
     Ok(BufferInstall {
         array_buffer_proto,
+        shared_array_buffer_proto,
+        shared_array_buffer_ctor,
+        atomics,
         array_buffer_ctor,
         data_view_proto,
         data_view_ctor,

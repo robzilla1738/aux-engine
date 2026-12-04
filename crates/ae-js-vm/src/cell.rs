@@ -110,6 +110,10 @@ pub(crate) const KIND_PROXY: u8 = 31;
 /// typeof reports `undefined`, loose equality treats it as nullish, and
 /// boolean conversion answers false.
 pub(crate) const KIND_HTMLDDA: u8 = 32;
+/// `SharedArrayBuffer` (ECMA-262 §25.2): a fixed-length, non-detachable data
+/// block. Shares the backing-store layout of [`KIND_ARRAY_BUFFER`] but brands
+/// separately so detach/transfer paths reject it.
+pub(crate) const KIND_SHARED_ARRAY_BUFFER: u8 = 33;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

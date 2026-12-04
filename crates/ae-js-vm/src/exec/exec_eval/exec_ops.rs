@@ -7175,6 +7175,14 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("RegExp flag accessor requires a RegExp receiver"));
         };
+        // ECMA-262 §22.2.6.5 step 3: a receiver that *is* %RegExp.prototype%
+        // reads as undefined rather than throwing — every other brand failure
+        // is a TypeError. The check precedes the internal-slot test because
+        // the prototype object carries no matcher slots in the spec object
+        // model.
+        if cell == self.regexp_proto {
+            return Ok(Val::undef());
+        }
         if self.kind(cell)? != KIND_REGEXP {
             return Err(self.type_error("RegExp flag accessor requires a RegExp receiver"));
         }

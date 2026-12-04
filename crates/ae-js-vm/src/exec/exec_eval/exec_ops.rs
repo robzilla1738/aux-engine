@@ -6632,7 +6632,7 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(this) {
             return Err(self.type_error("String.prototype.match requires a coercible receiver"));
         }
-        if !self.is_undefined(regexp) && !self.is_null(regexp) {
+        if self.is_object(regexp)? {
             let sym_key = PKey::Sym(crate::native::SYM_MATCH);
             let method = self.get(regexp, sym_key, regexp)?;
             if !self.is_undefined(method) && !self.is_null(method) {
@@ -6660,7 +6660,7 @@ impl<'gc> Interp<'gc> {
         if self.is_nullish(this) {
             return Err(self.type_error("String.prototype.search requires a coercible receiver"));
         }
-        if !self.is_undefined(regexp) && !self.is_null(regexp) {
+        if self.is_object(regexp)? {
             let sym_key = PKey::Sym(crate::native::SYM_SEARCH);
             let method = self.get(regexp, sym_key, regexp)?;
             if !self.is_undefined(method) && !self.is_null(method) {

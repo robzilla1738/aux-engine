@@ -2382,6 +2382,14 @@ impl<'gc> Interp<'gc> {
                     "Proxy deleteProperty trap cannot delete a non-configurable property",
                 ));
             }
+            // ECMA-262 §10.5.10 step 15: a property that still exists on the
+            // target cannot be reported as deleted once the target is
+            // non-extensible — the trap may itself have sealed it mid-call.
+            if !self.extensible(target)? {
+                return Err(self.type_error(
+                    "Proxy deleteProperty trap cannot delete a property of a non-extensible target",
+                ));
+            }
         }
         Ok(true)
     }
@@ -2428,29 +2436,46 @@ impl<'gc> Interp<'gc> {
         // `CompletePropertyDescriptor` (ECMA-262 §6.2.6.6): absent fields fill
         // from the target descriptor when it exists, else spec defaults.
         let complete = self.complete_property_descriptor(&sparse, target_desc.as_ref())?;
-        if !complete.configurable {
-            if let Some(own) = &target_desc {
-                if own.configurable {
-                    return Err(self.type_error(
-                        "Proxy getOwnPropertyDescriptor trap cannot report configurable as false for a configurable target property",
-                    ));
-                }
-            } else {
-                return Err(self.type_error(
-                    "Proxy getOwnPropertyDescriptor trap cannot report a new property as non-configurable",
-                ));
-            }
-        } else if let Some(own) = &target_desc {
-            if !own.configurable {
-                return Err(self.type_error(
-                    "Proxy getOwnPropertyDescriptor trap cannot report a non-configurable property as configurable",
-                ));
-            }
-        }
-        if target_desc.is_none() && !extensible_target {
+        // ECMA-262 §10.5.5 steps 15-18: the completed report must be
+        // compatible with the target's real descriptor, a non-configurable
+        // report requires a matching non-configurable target property, and a
+        // non-writable report on one requires the target to already be
+        // non-writable.
+        let complete_sparse = PropertyDesc {
+            value: Some(complete.value),
+            writable: Some(complete.writable),
+            enumerable: Some(complete.enumerable),
+            configurable: Some(complete.configurable),
+            getter: complete.getter,
+            setter: complete.setter,
+        };
+        let valid = self.compatible_property_descriptor(
+            extensible_target,
+            &complete_sparse,
+            target_desc.as_ref(),
+        )?;
+        if !valid {
             return Err(self.type_error(
-                "Proxy getOwnPropertyDescriptor trap cannot report a new property on a non-extensible target",
+                "Proxy getOwnPropertyDescriptor trap report is incompatible with the target descriptor",
             ));
+        }
+        if !complete.configurable {
+            let target_ok = target_desc.as_ref().is_some_and(|own| !own.configurable);
+            if !target_ok {
+                return Err(self.type_error(
+                    "Proxy getOwnPropertyDescriptor trap cannot report a property as non-configurable unless the target's is",
+                ));
+            }
+            if !complete.accessor
+                && !complete.writable
+                && let Some(own) = &target_desc
+                && !own.accessor
+                && own.writable
+            {
+                return Err(self.type_error(
+                    "Proxy getOwnPropertyDescriptor trap cannot report a non-configurable writable property as non-writable",
+                ));
+            }
         }
         Ok(Some(complete))
     }
@@ -2554,7 +2579,7 @@ impl<'gc> Interp<'gc> {
                 }
             }
             Some(own) => {
-                if !self.compatible_property_descriptor(extensible_target, &desc, own)? {
+                if !self.compatible_property_descriptor(extensible_target, &desc, Some(own))? {
                     return Err(self.type_error(
                         "Proxy defineProperty trap report is incompatible with the target descriptor",
                     ));
@@ -2585,9 +2610,14 @@ impl<'gc> Interp<'gc> {
         &mut self,
         extensible: bool,
         desc: &PropertyDesc<'gc>,
-        current: &OwnProperty<'gc>,
+        current: Option<&OwnProperty<'gc>>,
     ) -> Result<bool, Fail<'gc>> {
-        let _ = extensible;
+        // `IsCompatiblePropertyDescriptor` (ECMA-262 §10.1.6.3): with no
+        // current descriptor the answer is exactly the extensibility of the
+        // object; otherwise ValidateAndApply's rejection matrix applies.
+        let Some(current) = current else {
+            return Ok(extensible);
+        };
         if !desc.has_any() {
             return Ok(true);
         }
@@ -2960,8 +2990,24 @@ impl<'gc> Interp<'gc> {
             cell.proto = token.field(function_proto);
             cell.native_id = crate::native::N_PROXY_REVOKE;
             cell.target = token.field(proxy_cell);
+            cell.length = 0.0;
             cell
         })?;
+        // The revocation function carries the standard built-in function
+        // metadata (ECMA-262 §28.2.2.1): `length` 0 as a real non-writable
+        // property, with `name` synthesised empty from the cell field.
+        self.define_own_property(
+            Val::from_cell(revoke),
+            &PKey::Str("length".to_owned()),
+            PropertyDesc {
+                value: Some(Val::number(0.0)),
+                writable: Some(false),
+                enumerable: Some(false),
+                configurable: Some(true),
+                getter: None,
+                setter: None,
+            },
+        )?;
         let result = self.new_object()?;
         self.create_data_property_or_throw(result, &PKey::Str("proxy".to_owned()), proxy)?;
         self.create_data_property_or_throw(

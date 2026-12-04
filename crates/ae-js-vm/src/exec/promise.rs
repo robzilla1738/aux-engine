@@ -1534,6 +1534,9 @@ impl<'gc> Interp<'gc> {
             .alloc_with(|token| {
                 let mut cell = JsCell::blank(crate::cell::KIND_ERROR);
                 cell.proto = token.field(proto);
+                // The error-data brand, matching `make_error`: the inherited
+                // `stack` accessor answers a string only for branded instances.
+                cell.iter_done = true;
                 "AggregateError".clone_into(&mut cell.name);
                 cell
             })

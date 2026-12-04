@@ -8214,21 +8214,36 @@ impl<'gc> Interp<'gc> {
         let key = PKey::Str("stack".to_owned());
         if let Some(own) = self.own_property(this, &key)? {
             if own.accessor {
-                if let Some(setter) = own.setter {
-                    // Assigning through the prototype itself resolves the own
-                    // accessor to this very setter — invoking it would never
-                    // terminate, and the spec's SetterThatIgnoresPrototypeProperties
-                    // surfaces that shape as a TypeError instead.
-                    if let Some(setter_cell) = setter.cell {
-                        let native = self.scope.get(setter_cell).map_err(fail_gc)?.native_id;
-                        if native == crate::native::N_ERR_STACK_SET {
-                            return Err(self.type_error("Cannot set stack on the prototype itself"));
-                        }
-                    }
-                    self.call_value(setter, this, &[value], CallMode::Call)?;
-                    return Ok(Val::undef());
+                // SetterThatIgnoresPrototypeProperties step 5: an own accessor
+                // takes the [[Set]] path — for a proxy receiver that is the
+                // proxy's own `set` trap; for an ordinary receiver the own
+                // setter function. On %Error.prototype% itself the own
+                // accessor is this very setter, so the recursive [[Set]] is
+                // specified to surface as a TypeError instead.
+                if own.setter.is_none() {
+                    return Err(self.type_error("Cannot set stack with a getter-only accessor"));
                 }
-                return Err(self.type_error("Cannot set stack with a getter-only accessor"));
+                // The recursion guard applies only to ordinary receivers: a
+                // proxy's [[Set]] is its handler trap rather than the accessor
+                // invocation, so only an ordinary object whose own setter is
+                // this native — %Error.prototype% in any realm — re-enters
+                // without terminating.
+                let is_proxy = this
+                    .cell
+                    .map(|cell| self.kind(cell).map(|kind| kind == KIND_PROXY))
+                    .transpose()?
+                    .unwrap_or(false);
+                if !is_proxy
+                    && let Some(setter) = own.setter
+                    && let Some(setter_cell) = setter.cell
+                {
+                    let native = self.scope.get(setter_cell).map_err(fail_gc)?.native_id;
+                    if native == crate::native::N_ERR_STACK_SET {
+                        return Err(self.type_error("Cannot set stack on the prototype itself"));
+                    }
+                }
+                self.set(this, key.clone(), value, this, true)?;
+                return Ok(Val::undef());
             }
             if !own.writable {
                 return Err(self.type_error("Cannot assign to non-writable stack"));

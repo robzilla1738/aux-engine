@@ -418,11 +418,28 @@ impl<'a> Parser<'a> {
         matches!(self.cur.kind, Tok::LBrace | Tok::LBrack) || self.ident_text().is_some()
     }
 
+    /// Whether the current position opens a function declaration — plain
+    /// `function` or `async function` without a newline — for annex-B
+    /// block-level marking (ECMA-262 §B.3.3).
+    fn at_function_decl(&mut self) -> Result<bool, SyntaxError> {
+        if matches!(self.cur.kind, Tok::Kw(Kw::Function)) {
+            return Ok(true);
+        }
+        if !self.cur_is_exact("async") {
+            return Ok(false);
+        }
+        let mark = self.mark();
+        self.advance()?;
+        let is_fn = self.at_kw(Kw::Function) && !self.cur.newline_before;
+        self.rewind(mark);
+        Ok(is_fn)
+    }
+
     fn parse_block(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.expect(Tok::LBrace, "'{'")?;
         let mut body = Vec::new();
         while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
-            let annex = matches!(self.cur.kind, Tok::Kw(Kw::Function));
+            let annex = self.at_function_decl()?;
             body.push(self.parse_stmt(depth + 1, annex)?);
         }
         self.expect(Tok::RBrace, "'}'")?;
@@ -663,7 +680,7 @@ impl<'a> Parser<'a> {
                 // Case-block function declarations are block-level for annex-B
                 // purposes — the CaseBlock is a single lexical scope whose
                 // collisions validate as early errors (ECMA-262 §14.11.2).
-                let annex = matches!(self.cur.kind, Tok::Kw(Kw::Function));
+                let annex = self.at_function_decl()?;
                 body.push(self.parse_stmt(depth + 1, annex)?);
             }
             cases.push(SwitchCase { test, body });

@@ -1292,17 +1292,21 @@ impl Compiler {
             }
         }
         let pushed_private = !scope.is_empty();
-        if pushed_private {
-            self.private_scopes.push(scope);
-        }
         if let Some(name) = &class.name {
             self.declare(name, DECL_CONST)?;
         }
+        // The heritage expression evaluates in the OUTER private environment:
+        // the class's own private names enter scope only for the body
+        // (ECMA-262 §15.7.1 — the private scope boundary is the class body,
+        // not the heritage clause).
         let super_reg = if let Some(super_class) = &class.super_class {
             Some(self.compile_expr(super_class)?)
         } else {
             None
         };
+        if pushed_private {
+            self.private_scopes.push(scope);
+        }
         let derived = super_reg.is_some();
         let mut ctor_func = None;
         let mut elements = Vec::new();

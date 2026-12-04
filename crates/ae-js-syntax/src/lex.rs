@@ -1168,11 +1168,24 @@ fn numeric_separators_valid(span: &str) -> bool {
             c.is_ascii_digit()
         }
     };
+    // Leading-zero integer sections are nonoctal decimal literals, which the
+    // separator grammar excludes entirely (ECMA-262 §12.9.3).
+    let int_len = chars
+        .iter()
+        .position(|c| matches!(c, '.' | 'e' | 'E' | 'n'))
+        .unwrap_or(chars.len());
+    let leading_zero_int = !prefixed
+        && int_len > 1
+        && chars.first() == Some(&'0')
+        && chars[1..int_len].iter().any(|c| c.is_ascii_digit());
     for (index, ch) in chars.iter().enumerate() {
         if *ch != '_' {
             continue;
         }
         if index == 0 || index + 1 >= chars.len() {
+            return false;
+        }
+        if leading_zero_int && index < int_len {
             return false;
         }
         if !digit_ok(chars[index - 1]) || !digit_ok(chars[index + 1]) {

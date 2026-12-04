@@ -505,6 +505,10 @@ pub(crate) const N_ATOMICS_NOTIFY: u32 = 819;
 pub(crate) const N_SAB_GROW: u32 = 820;
 /// `Atomics.pause`.
 pub(crate) const N_ATOMICS_PAUSE: u32 = 821;
+/// `String.prototype.concat`.
+pub(crate) const N_STR_CONCAT: u32 = 822;
+/// `String.prototype.lastIndexOf`.
+pub(crate) const N_STR_LAST_INDEX_OF: u32 = 823;
 pub(crate) const N_ERR_TO_STRING: u32 = 94;
 pub(crate) const N_SYM_FOR: u32 = 95;
 pub(crate) const N_SYM_KEY_FOR: u32 = 96;
@@ -1456,6 +1460,16 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             Method {
                 name: "indexOf",
                 id: N_STR_INDEX_OF,
+                length: 1,
+            },
+            Method {
+                name: "concat",
+                id: N_STR_CONCAT,
+                length: 1,
+            },
+            Method {
+                name: "lastIndexOf",
+                id: N_STR_LAST_INDEX_OF,
                 length: 1,
             },
             Method {
@@ -3166,6 +3180,8 @@ pub(crate) fn call<'gc>(
             vm.new_string(&piece)
         }
         N_STR_INDEX_OF => str_index(vm, this, arg(0), arg(1), false),
+        N_STR_CONCAT => str_concat(vm, this, args),
+        N_STR_LAST_INDEX_OF => str_last_index(vm, this, arg(0), arg(1)),
         N_STR_INCLUDES => str_includes(vm, this, arg(0), arg(1)),
         N_STR_SPLIT => str_split(vm, this, arg(0), arg(1), args.len() >= 2),
         N_STR_LOWER => {
@@ -6763,6 +6779,63 @@ fn str_substr<'gc>(
     let end = (f64::from(from) + size).min(f64::from(len));
     let end = if end < 0.0 { 0 } else { end as u32 };
     Ok(slice_units(&units, from, end))
+}
+
+/// Spec: ECMA-262 §22.1.3.5 — the receiver is coercible-checked and each
+/// argument stringifies in order before concatenation.
+fn str_concat<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    args: &[Val<'gc>],
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype.concat called on null or undefined"));
+    }
+    let mut text = vm.string_of(this)?;
+    for item in args {
+        let part = vm.to_string(*item)?;
+        text.push_str(&part);
+    }
+    vm.new_string(&text)
+}
+
+/// Spec: ECMA-262 §22.1.3.10 — search proceeds backwards from the clamped
+/// position; a missing or non-finite position starts at the end.
+fn str_last_index<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+    search: Val<'gc>,
+    from: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if vm.is_nullish(this) {
+        return Err(vm.type_error("String.prototype.lastIndexOf called on null or undefined"));
+    }
+    let hay = utf16(&vm.string_of(this)?);
+    let needle = utf16(&vm.to_string(search)?);
+    let len = hay.len();
+    let pos = if vm.is_undefined(from) {
+        f64::INFINITY
+    } else {
+        vm.to_number(from)?
+    };
+    let start = if pos.is_nan() || pos == f64::INFINITY {
+        len
+    } else {
+        let clamped = pos.max(0.0).min(len as f64) as usize;
+        clamped.min(len)
+    };
+    if needle.len() > len {
+        return Ok(Val::number(-1.0));
+    }
+    let limit = start.min(len - needle.len());
+    let mut at = limit + 1;
+    while at > 0 {
+        at -= 1;
+        if hay[at..].starts_with(&needle[..]) {
+            return Ok(Val::number(at as f64));
+        }
+    }
+    Ok(Val::number(-1.0))
 }
 
 fn str_index<'gc>(

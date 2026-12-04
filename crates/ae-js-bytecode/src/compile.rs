@@ -3402,6 +3402,11 @@ fn collect_vars_stmt(stmt: &Stmt, out: &mut Vec<String>, strict: bool, in_statem
 }
 
 fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), CompileError> {
+    // Names inherited from the enclosing parameter or catch binding are not
+    // LexicallyDeclaredNames of this scope: annex-B sloppy block functions —
+    // which are not lexical declarations at all — may share their names
+    // (ECMA-262 §B.3.2 lifts the collision rule that strict mode applies).
+    let inherited: Vec<String> = extra.to_vec();
     let mut lexicals: Vec<(String, bool)> =
         extra.iter().map(|name| (name.clone(), false)).collect();
     for stmt in stmts {
@@ -3437,6 +3442,9 @@ fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), Com
         dup.push(name.as_str());
     }
     for (name, _) in &lexicals {
+        if inherited.iter().any(|outer| outer == name) {
+            continue;
+        }
         if plain_fns.iter().any(|found| found == name) {
             return Err(err(format!(
                 "identifier '{name}' has already been declared"

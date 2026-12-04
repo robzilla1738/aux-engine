@@ -1082,7 +1082,7 @@ pub(crate) struct Interp<'gc> {
     promise_ctor: Gc<'gc, JsCell>,
     pub(crate) date_proto: Gc<'gc, JsCell>,
     aggregate_error_proto: Gc<'gc, JsCell>,
-    typed_protos: [Gc<'gc, JsCell>; 11],
+    typed_protos: [Gc<'gc, JsCell>; 12],
     buffer_registry: ae_gc::FinalizationRegistryId,
     pub(crate) error_proto: Gc<'gc, JsCell>,
     pub(crate) type_error_proto: Gc<'gc, JsCell>,

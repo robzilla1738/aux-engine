@@ -28,6 +28,8 @@ pub(crate) const EL_FLOAT64: u32 = 8;
 pub(crate) const EL_BIGINT64: u32 = 9;
 /// `BigUint64Array`.
 pub(crate) const EL_BIGUINT64: u32 = 10;
+/// `Float16Array`.
+pub(crate) const EL_FLOAT16: u32 = 11;
 
 /// One concrete typed-array constructor.
 pub(crate) struct ElementKind {
@@ -44,7 +46,7 @@ pub(crate) struct ElementKind {
 }
 
 /// The eleven element types, in `kind` order.
-pub(crate) const ELEMENTS: [ElementKind; 11] = [
+pub(crate) const ELEMENTS: [ElementKind; 12] = [
     ElementKind {
         kind: EL_INT8,
         name: "Int8Array",
@@ -122,6 +124,13 @@ pub(crate) const ELEMENTS: [ElementKind; 11] = [
         bigint: true,
         proto_root: "biguint64.array.proto",
     },
+    ElementKind {
+        kind: EL_FLOAT16,
+        name: "Float16Array",
+        size: 2,
+        bigint: false,
+        proto_root: "float16.array.proto",
+    },
 ];
 
 /// `[[ArrayLength]]` or `[[ByteLength]]` of `auto` (a resizable view with no fixed length).
@@ -150,6 +159,103 @@ pub(crate) fn to_uint8_clamp(value: f64) -> u8 {
     }
 }
 
+/// IEEE 754 half-precision bits of a Number, rounded to nearest even.
+///
+/// Spec: ECMA-262 §21.1.2.18 (`Math.f16round`) — the conversion is exact for
+/// infinities and NaN (payload pinned), rounds overflow to infinity, and
+/// underflows through the subnormal range with correct tie breaking.
+#[must_use]
+pub(crate) fn f16_bits(value: f64) -> u16 {
+    if value.is_nan() {
+        return 0x7e00;
+    }
+    let sign = u16::try_from(value.to_bits() >> 63).unwrap_or(0) << 15;
+    let abs = value.abs();
+    if abs == f64::INFINITY {
+        return sign | 0x7c00;
+    }
+    if abs == 0.0 {
+        return sign;
+    }
+    let exponent = (abs.to_bits() >> 52) & 0x7ff;
+    let mantissa = abs.to_bits() & 0xf_ffff_ffff_ffff;
+    // unbiased f64 exponent rebased onto the f16 bias of 15
+    let half_exp = i64::from(u32::try_from(exponent).unwrap_or(0)) - 1023 + 15;
+    if half_exp >= 31 {
+        // overflow — magnitudes at or beyond the midpoint round up to infinity
+        return sign | 0x7c00;
+    }
+    if half_exp >= 1 {
+        // normal half — keep the top ten mantissa bits with round-to-nearest-even
+        let mut mant = mantissa >> 42;
+        let round_bit = (mantissa >> 41) & 1;
+        let sticky = mantissa & ((1u64 << 41) - 1);
+        if round_bit == 1 && (sticky != 0 || mant & 1 == 1) {
+            mant += 1;
+        }
+        let mut exp_field = u64::try_from(half_exp).unwrap_or(0);
+        if mant >> 10 != 0 {
+            mant = 0;
+            exp_field += 1;
+            if exp_field >= 31 {
+                return sign | 0x7c00;
+            }
+        }
+        let bits = (exp_field << 10) | (mant & 0x3ff);
+        return sign | u16::try_from(bits).unwrap_or(0);
+    }
+    // subnormal half or zero — the mantissa is right-shifted into position
+    let shift = u64::try_from(1 - half_exp).unwrap_or(0);
+    let full = mantissa | (1u64 << 52);
+    let total_shift = 42 + shift;
+    if total_shift > 64 {
+        return sign;
+    }
+    if total_shift == 64 {
+        // entirely below half of the smallest subnormal — still nonzero only on ties upward
+        return sign;
+    }
+    let mut mant = full >> total_shift;
+    let round_bit = if total_shift > 0 {
+        (full >> (total_shift - 1)) & 1
+    } else {
+        0
+    };
+    let sticky_mask = if total_shift > 1 {
+        (1u64 << (total_shift - 1)) - 1
+    } else {
+        0
+    };
+    let sticky = full & sticky_mask;
+    if round_bit == 1 && (sticky != 0 || mant & 1 == 1) {
+        mant += 1;
+    }
+    sign | u16::try_from(mant & 0x3ff | if mant >> 10 != 0 { 0x400 } else { 0 }).unwrap_or(0)
+}
+
+/// Number value of IEEE 754 half-precision bits. Exact in both directions.
+#[must_use]
+pub(crate) fn f16_value(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = u32::from(bits >> 10) & 0x1f;
+    let mantissa = u32::from(bits) & 0x3ff;
+    if exponent == 0x1f {
+        return if mantissa == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        };
+    }
+    if exponent == 0 {
+        if mantissa == 0 {
+            return sign * 0.0;
+        }
+        return sign * f64::from(mantissa) * f64::powi(2.0, -24);
+    }
+    sign * (1.0 + f64::from(mantissa) / 1024.0)
+        * f64::powi(2.0, i32::try_from(exponent).unwrap_or(0) - 15)
+}
+
 /// Little-endian integer bits of a Number written into `kind`.
 #[must_use]
 pub(crate) fn bits_from_number(kind: u32, value: f64) -> u64 {
@@ -162,6 +268,7 @@ pub(crate) fn bits_from_number(kind: u32, value: f64) -> u64 {
         EL_INT32 => u64::from(value::to_int32(value) as u32),
         EL_UINT32 => u64::from(value::to_uint32(value)),
         EL_FLOAT32 => u64::from((value as f32).to_bits()),
+        EL_FLOAT16 => u64::from(f16_bits(value)),
         _ => value.to_bits(),
     }
 }
@@ -177,6 +284,7 @@ pub(crate) fn number_from_bits(kind: u32, bits: u64) -> f64 {
         EL_INT32 => f64::from(bits as u32 as i32),
         EL_UINT32 => f64::from(bits as u32),
         EL_FLOAT32 => f64::from(f32::from_bits(bits as u32)),
+        EL_FLOAT16 => f16_value(bits as u16),
         _ => f64::from_bits(bits),
     }
 }

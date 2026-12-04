@@ -511,6 +511,7 @@ pub(crate) const N_STR_CONCAT: u32 = 822;
 /// `String.prototype.lastIndexOf`.
 pub(crate) const N_STR_LAST_INDEX_OF: u32 = 823;
 pub(crate) const N_TA_LOCALE_STR: u32 = 824;
+pub(crate) const N_MATH_F16ROUND: u32 = 825;
 pub(crate) const N_ERR_TO_STRING: u32 = 94;
 pub(crate) const N_SYM_FOR: u32 = 95;
 pub(crate) const N_SYM_KEY_FOR: u32 = 96;
@@ -660,7 +661,7 @@ pub(crate) struct Boot {
     pub promise_ctor: Root<JsCell>,
     pub aggregate_error_proto: Root<JsCell>,
     pub typed_array_proto: Root<JsCell>,
-    pub typed_protos: [Root<JsCell>; 11],
+    pub typed_protos: [Root<JsCell>; 12],
     pub symbol_keys: Root<JsCell>,
 }
 
@@ -2246,6 +2247,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 1,
             },
             Method {
+                name: "f16round",
+                id: N_MATH_F16ROUND,
+                length: 1,
+            },
+            Method {
                 name: "sinh",
                 id: N_MATH_SINH,
                 length: 1,
@@ -3356,6 +3362,9 @@ pub(crate) fn call<'gc>(
             (vm.to_number(arg(0))? as i32).wrapping_mul(vm.to_number(arg(1))? as i32),
         ))),
         N_MATH_FROUND => Ok(Val::number(f64::from(vm.to_number(arg(0))? as f32))),
+        N_MATH_F16ROUND => Ok(Val::number(crate::buffer::f16_value(
+            crate::buffer::f16_bits(vm.to_number(arg(0))?),
+        ))),
         N_MATH_SINH => Ok(Val::number(vm.to_number(arg(0))?.sinh())),
         N_MATH_COSH => Ok(Val::number(vm.to_number(arg(0))?.cosh())),
         N_MATH_TANH => Ok(Val::number(vm.to_number(arg(0))?.tanh())),
@@ -8079,19 +8088,19 @@ struct BufferInstall<'gc> {
     data_view_proto: Gc<'gc, JsCell>,
     data_view_ctor: Gc<'gc, JsCell>,
     typed_array_proto: Gc<'gc, JsCell>,
-    typed_protos: [Gc<'gc, JsCell>; 11],
-    typed_ctors: [Gc<'gc, JsCell>; 11],
+    typed_protos: [Gc<'gc, JsCell>; 12],
+    typed_ctors: [Gc<'gc, JsCell>; 12],
 }
 
 struct TypedKindTables<'gc> {
-    protos: [Gc<'gc, JsCell>; 11],
-    ctors: [Gc<'gc, JsCell>; 11],
+    protos: [Gc<'gc, JsCell>; 12],
+    ctors: [Gc<'gc, JsCell>; 12],
 }
 
 fn rooted_typed_protos<'gc>(
     scope: &mut GcScope<'gc>,
-    protos: [Gc<'gc, JsCell>; 11],
-) -> Result<[Root<JsCell>; 11], GcError> {
+    protos: [Gc<'gc, JsCell>; 12],
+) -> Result<[Root<JsCell>; 12], GcError> {
     Ok([
         scope.root(protos[0])?,
         scope.root(protos[1])?,
@@ -8104,6 +8113,7 @@ fn rooted_typed_protos<'gc>(
         scope.root(protos[8])?,
         scope.root(protos[9])?,
         scope.root(protos[10])?,
+        scope.root(protos[11])?,
     ])
 }
 
@@ -8581,8 +8591,8 @@ fn install_typed_kinds<'gc>(
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<TypedKindTables<'gc>, GcError> {
-    let mut protos: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
-    let mut ctors: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
+    let mut protos: [Option<Gc<'gc, JsCell>>; 12] = std::array::from_fn(|_| None);
+    let mut ctors: [Option<Gc<'gc, JsCell>>; 12] = std::array::from_fn(|_| None);
     // Spec: ECMA-262 §23.2.5 — %TypedArray% is the shared abstract constructor:
     // the concrete constructors inherit from it, it carries the static from/of
     // and its `prototype` is the shared %TypedArray%.prototype. Constructing it
@@ -8696,6 +8706,7 @@ fn install_data_view_ops<'gc>(
         ("Uint16", crate::buffer::EL_UINT16),
         ("Int32", crate::buffer::EL_INT32),
         ("Uint32", crate::buffer::EL_UINT32),
+        ("Float16", crate::buffer::EL_FLOAT16),
         ("Float32", crate::buffer::EL_FLOAT32),
         ("Float64", crate::buffer::EL_FLOAT64),
         ("BigInt64", crate::buffer::EL_BIGINT64),

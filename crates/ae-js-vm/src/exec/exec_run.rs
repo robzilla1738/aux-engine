@@ -303,7 +303,7 @@ impl<'gc> Interp<'gc> {
         let aggregate_error_proto = scope
             .handle_from_named_root::<JsCell>("aggregate.error.proto")
             .map_err(host_gc)?;
-        let mut typed_slots: [Option<Gc<'gc, JsCell>>; 11] = std::array::from_fn(|_| None);
+        let mut typed_slots: [Option<Gc<'gc, JsCell>>; 12] = std::array::from_fn(|_| None);
         for element in crate::buffer::ELEMENTS {
             let proto = scope
                 .handle_from_named_root::<JsCell>(element.proto_root)
@@ -320,7 +320,7 @@ impl<'gc> Interp<'gc> {
             .ok_or_else(|| {
                 VmError::Host("typed prototype root missing after install".to_owned())
             })?;
-        let typed_protos = <[_; 11]>::try_from(typed_protos)
+        let typed_protos = <[_; 12]>::try_from(typed_protos)
             .map_err(|_| VmError::Host("typed prototype root missing after install".to_owned()))?;
         Ok(Self {
             scope,

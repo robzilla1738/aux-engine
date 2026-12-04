@@ -2223,6 +2223,9 @@ fn assign_op(tok: &Tok) -> Option<AssignOp> {
         Tok::AmpEq => AssignOp::BitAnd,
         Tok::PipeEq => AssignOp::BitOr,
         Tok::CaretEq => AssignOp::BitXor,
+        Tok::AndAndEq => AssignOp::LogicalAnd,
+        Tok::OrOrEq => AssignOp::LogicalOr,
+        Tok::QqEq => AssignOp::LogicalNullish,
         _ => return None,
     })
 }

@@ -2560,8 +2560,35 @@ impl Compiler {
             self.assign_to(peel(left), value)?;
             return Ok(value);
         }
+        // Logical assignment (ECMA-262 §13.15.2): the target reference is
+        // evaluated exactly once, and the right-hand side runs only when the
+        // current value fails the operator's short-circuit condition.
+        let when = match op {
+            AssignOp::LogicalOr => Some(WHEN_TRUTHY),
+            AssignOp::LogicalAnd => Some(WHEN_FALSY),
+            AssignOp::LogicalNullish => Some(WHEN_NOT_NULLISH),
+            _ => None,
+        };
         let place = self.place(peel(left))?;
         let current = self.read_place(&place)?;
+        if let Some(when) = when {
+            let skip = self.jump_if(current, when);
+            // Named evaluation applies to logical assignment exactly as it
+            // does to plain assignment: an anonymous function or class on the
+            // right infers its name from a bare-identifier target.
+            let rhs = match peel(left) {
+                Expr::Ident(name) => self.compile_expr_infer(right, name)?,
+                _ => self.compile_expr(right)?,
+            };
+            self.write_place(&place, rhs)?;
+            self.emit(Op::Move {
+                dst: current,
+                src: rhs,
+            });
+            let pc = self.here()?;
+            self.patch(skip, pc)?;
+            return Ok(current);
+        }
         let rhs = self.compile_expr(right)?;
         let dst = self.reg()?;
         self.emit(Op::Bin {
@@ -3022,6 +3049,9 @@ fn bin_code(op: BinOp) -> u8 {
 fn assign_bin(op: AssignOp) -> Result<u8, CompileError> {
     Ok(match op {
         AssignOp::Assign => return Err(err("plain assignment is not a binary operator")),
+        AssignOp::LogicalAnd | AssignOp::LogicalOr | AssignOp::LogicalNullish => {
+            return Err(err("logical assignment is not a binary operator"));
+        }
         AssignOp::Add => BIN_ADD,
         AssignOp::Sub => BIN_SUB,
         AssignOp::Mul => BIN_MUL,

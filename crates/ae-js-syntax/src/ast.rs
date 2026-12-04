@@ -444,6 +444,12 @@ pub enum AssignOp {
     BitOr,
     /// `^=`
     BitXor,
+    /// `&&=`
+    LogicalAnd,
+    /// `||=`
+    LogicalOr,
+    /// `??=`
+    LogicalNullish,
 }
 
 /// Object literal property.

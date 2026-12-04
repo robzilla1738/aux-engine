@@ -142,6 +142,12 @@ pub(crate) enum Tok {
     ShlEq,
     ShrEq,
     UShrEq,
+    /// `&&=`
+    AndAndEq,
+    /// `||=`
+    OrOrEq,
+    /// `??=`
+    QqEq,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -223,7 +229,11 @@ impl<'a> Lexer<'a> {
                     }
                     Ok(Tok::QDot)
                 } else if self.eat('?') {
-                    Ok(Tok::Qq)
+                    if self.eat('=') {
+                        Ok(Tok::QqEq)
+                    } else {
+                        Ok(Tok::Qq)
+                    }
                 } else {
                     Ok(Tok::Question)
                 }
@@ -268,7 +278,11 @@ impl<'a> Lexer<'a> {
             '&' => {
                 self.bump();
                 if self.eat('&') {
-                    Ok(Tok::AndAnd)
+                    if self.eat('=') {
+                        Ok(Tok::AndAndEq)
+                    } else {
+                        Ok(Tok::AndAnd)
+                    }
                 } else if self.eat('=') {
                     Ok(Tok::AmpEq)
                 } else {
@@ -278,7 +292,11 @@ impl<'a> Lexer<'a> {
             '|' => {
                 self.bump();
                 if self.eat('|') {
-                    Ok(Tok::OrOr)
+                    if self.eat('=') {
+                        Ok(Tok::OrOrEq)
+                    } else {
+                        Ok(Tok::OrOr)
+                    }
                 } else if self.eat('=') {
                     Ok(Tok::PipeEq)
                 } else {

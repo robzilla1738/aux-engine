@@ -471,6 +471,22 @@ impl<'a> Lexer<'a> {
 
     fn read_number(&mut self) -> Result<Tok, SyntaxError> {
         let start = self.i;
+        let result = self.read_number_inner();
+        if result.is_ok() {
+            // Spec: ECMA-262 §12.8.3 — a numeric separator is legal only
+            // between two digits of the literal's radix section. The lexer
+            // otherwise treats underscores as transparent digit noise, so
+            // placement validation happens over the raw span.
+            let span = self.src.get(start..self.i).unwrap_or("");
+            if span.contains('_') && !numeric_separators_valid(span) {
+                return Err(self.error("numeric separator is not allowed here"));
+            }
+        }
+        result
+    }
+
+    fn read_number_inner(&mut self) -> Result<Tok, SyntaxError> {
+        let start = self.i;
         if self.eat('0') {
             if let Some(mark) = self.peek() {
                 if matches!(mark, 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
@@ -1117,6 +1133,53 @@ fn parse_hex_cp(digits: &str) -> Option<u32> {
         return None;
     }
     Some(value)
+}
+
+/// Validate numeric-separator placement for a consumed literal span: every
+/// underscore must sit between two digits valid in the literal's radix, and
+/// legacy octal literals reject separators outright (ECMA-262 §12.8.3).
+fn numeric_separators_valid(span: &str) -> bool {
+    let chars: Vec<char> = span.chars().collect();
+    let radix: u32 = if chars.len() >= 2 && chars[0] == '0' {
+        match chars[1] {
+            'x' | 'X' => 16,
+            'b' | 'B' => 2,
+            'o' | 'O' => 8,
+            _ => 10,
+        }
+    } else {
+        10
+    };
+    let prefixed = radix != 10;
+    // Legacy octal: leading zero, decimal radix, no fraction/exponent marker.
+    let legacy_octal = !prefixed
+        && chars.len() > 1
+        && chars[0] == '0'
+        && chars[1].is_ascii_digit()
+        && !chars.iter().any(|c| matches!(c, '.' | 'e' | 'E'))
+        && !chars.iter().any(|c| matches!(c, '8' | '9'));
+    if legacy_octal {
+        return false;
+    }
+    let digit_ok = |c: char| -> bool {
+        if prefixed {
+            c.is_digit(radix)
+        } else {
+            c.is_ascii_digit()
+        }
+    };
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch != '_' {
+            continue;
+        }
+        if index == 0 || index + 1 >= chars.len() {
+            return false;
+        }
+        if !digit_ok(chars[index - 1]) || !digit_ok(chars[index + 1]) {
+            return false;
+        }
+    }
+    true
 }
 
 fn radix_of(mark: char) -> bool {

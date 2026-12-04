@@ -1426,6 +1426,27 @@ impl Compiler {
     }
 
     fn compile_class(&mut self, class: &Class, hint: Option<&str>) -> Result<u32, CompileError> {
+        // ECMA-262 §15.7.1 static semantics: neither field initializers nor
+        // computed element names may contain `arguments` — the initializer
+        // scope chain has no arguments object to resolve it against.
+        for element in &class.elements {
+            // ECMA-262 §15.7.1: `arguments` is forbidden in field initializers
+            // and static blocks — both evaluate in a scope with no arguments
+            // object. Computed keys are unaffected: they evaluate in the
+            // ordinary outer scope, where arguments may exist.
+            let bad = match element {
+                ClassElement::Method { .. } => false,
+                ClassElement::Field { init, .. } => {
+                    init.as_ref().is_some_and(expr_contains_arguments)
+                }
+                ClassElement::StaticBlock { body } => body.iter().any(stmt_contains_arguments),
+            };
+            if bad {
+                return Err(err(
+                    "'arguments' is not allowed in class field initializers or static blocks",
+                ));
+            }
+        }
         self.enter();
         // ECMA-262 §15.7.1: private names are lexically scoped to the class
         // body. Allocate the unguessable compile-time keys up front so every
@@ -3748,4 +3769,215 @@ struct Snap {
     allows_super_call: bool,
     skip_len: usize,
     pending_receiver: Option<u32>,
+}
+
+/// `ContainsArguments` (ECMA-262 §15.7.1 static semantics): class field
+/// initializers and computed field names may not reference `arguments`.
+/// The scan descends into arrows — they have no arguments object of their
+/// own — but stops at non-arrow function boundaries, where `arguments`
+/// binds to the function's own object.
+fn expr_contains_arguments(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(name) => name == "arguments",
+        Expr::PrivateName(_)
+        | Expr::This
+        | Expr::Super
+        | Expr::NewTarget
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::BigInt(_)
+        | Expr::String { .. }
+        | Expr::Regex { .. } => false,
+        Expr::Array(items) => items.iter().flatten().any(expr_contains_arguments),
+        Expr::Object(props) => props.iter().any(|prop| match prop {
+            ObjProp::Value { key, value, .. } => {
+                key_contains_arguments(key) || expr_contains_arguments(value)
+            }
+            ObjProp::Method { key, .. } => key_contains_arguments(key),
+            ObjProp::Spread(inner) => expr_contains_arguments(inner),
+        }),
+        Expr::Paren(inner) | Expr::Await(inner) | Expr::Spread(inner) => {
+            expr_contains_arguments(inner)
+        }
+        // Non-arrow functions create their own `arguments` binding.
+        Expr::Function(_) => false,
+        Expr::Class(class) => class_contains_arguments(class),
+        Expr::Arrow(func) => func_contains_arguments(func),
+        Expr::Yield { value, .. } => value.as_deref().is_some_and(expr_contains_arguments),
+        Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
+            expr_contains_arguments(argument)
+        }
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            expr_contains_arguments(left) || expr_contains_arguments(right)
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_contains_arguments(test)
+                || expr_contains_arguments(consequent)
+                || expr_contains_arguments(alternate)
+        }
+        Expr::Call {
+            callee, arguments, ..
+        }
+        | Expr::New {
+            callee, arguments, ..
+        } => {
+            expr_contains_arguments(callee)
+                || arguments.iter().any(|arg| {
+                    let inner = match arg {
+                        ae_js_syntax::Arg::Expr(inner) | ae_js_syntax::Arg::Spread(inner) => inner,
+                    };
+                    expr_contains_arguments(inner)
+                })
+        }
+        Expr::Member {
+            object,
+            property,
+            computed,
+            ..
+        } => expr_contains_arguments(object) || (*computed && expr_contains_arguments(property)),
+        Expr::Sequence(items) => items.iter().any(expr_contains_arguments),
+        Expr::Template(parts) => parts.iter().any(|part| match part {
+            ae_js_syntax::TemplatePart::Text(_) => false,
+            ae_js_syntax::TemplatePart::Expr(inner) => expr_contains_arguments(inner),
+        }),
+    }
+}
+
+fn key_contains_arguments(key: &PropKey) -> bool {
+    match key {
+        PropKey::Computed(expr) => expr_contains_arguments(expr),
+        _ => false,
+    }
+}
+
+fn func_contains_arguments(func: &Func) -> bool {
+    let params = func
+        .params
+        .iter()
+        .any(|param| param.default.as_ref().is_some_and(expr_contains_arguments));
+    if params {
+        return true;
+    }
+    if let Some(expression) = &func.expression {
+        return expr_contains_arguments(expression);
+    }
+    func.body.iter().any(stmt_contains_arguments)
+}
+
+fn class_contains_arguments(class: &Class) -> bool {
+    if let Some(super_class) = &class.super_class {
+        if expr_contains_arguments(super_class) {
+            return true;
+        }
+    }
+    class.elements.iter().any(|element| match element {
+        ClassElement::Method { key, .. } => key_contains_arguments(key),
+        ClassElement::Field { key, init, .. } => {
+            key_contains_arguments(key) || init.as_ref().is_some_and(expr_contains_arguments)
+        }
+        ClassElement::StaticBlock { body } => body.iter().any(stmt_contains_arguments),
+    })
+}
+
+fn binding_contains_arguments(binding: &Binding) -> bool {
+    match binding {
+        Binding::Ident(_) => false,
+        Binding::Array { elements, rest } => {
+            elements.iter().flatten().any(|element| {
+                element
+                    .default
+                    .as_ref()
+                    .is_some_and(expr_contains_arguments)
+                    || binding_contains_arguments(&element.binding)
+            }) || rest.as_deref().is_some_and(binding_contains_arguments)
+        }
+        Binding::Object { props, rest } => {
+            props.iter().any(|prop| {
+                prop.default.as_ref().is_some_and(expr_contains_arguments)
+                    || binding_contains_arguments(&prop.binding)
+                    || key_contains_arguments(&prop.key)
+            }) || rest.as_deref().is_some_and(binding_contains_arguments)
+        }
+    }
+}
+
+fn stmt_contains_arguments(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Empty | Stmt::Continue(_) | Stmt::Break(_) | Stmt::Debugger => false,
+        Stmt::Block(body) => body.iter().any(stmt_contains_arguments),
+        Stmt::Expr(expr) | Stmt::Throw(expr) => expr_contains_arguments(expr),
+        Stmt::Return(expr) => expr.as_ref().is_some_and(expr_contains_arguments),
+        Stmt::Var { decls, .. } => decls.iter().any(|decl| {
+            decl.init.as_ref().is_some_and(expr_contains_arguments)
+                || binding_contains_arguments(&decl.binding)
+        }),
+        Stmt::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_contains_arguments(test)
+                || stmt_contains_arguments(consequent)
+                || alternate.as_deref().is_some_and(stmt_contains_arguments)
+        }
+        Stmt::While { test, body } | Stmt::Do { test, body } => {
+            expr_contains_arguments(test) || stmt_contains_arguments(body)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            test.as_ref().is_some_and(expr_contains_arguments)
+                || update.as_ref().is_some_and(expr_contains_arguments)
+                || stmt_contains_arguments(body)
+                || match init {
+                    Some(ForInit::Expr(expr)) => expr_contains_arguments(expr),
+                    Some(ForInit::Decl { decls, .. }) => decls.iter().any(|decl| {
+                        decl.init.as_ref().is_some_and(expr_contains_arguments)
+                            || binding_contains_arguments(&decl.binding)
+                    }),
+                    None => false,
+                }
+        }
+        Stmt::ForIn { right, body, .. } | Stmt::ForOf { right, body, .. } => {
+            expr_contains_arguments(right) || stmt_contains_arguments(body)
+        }
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            block.iter().any(stmt_contains_arguments)
+                || handler
+                    .as_ref()
+                    .is_some_and(|catch| catch.body.iter().any(stmt_contains_arguments))
+                || finalizer
+                    .as_ref()
+                    .is_some_and(|finally| finally.iter().any(stmt_contains_arguments))
+        }
+        // Function declarations create their own `arguments` binding.
+        Stmt::Function { .. } => false,
+        Stmt::Class(class) => class_contains_arguments(class),
+        Stmt::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_contains_arguments(discriminant)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(expr_contains_arguments)
+                        || case.body.iter().any(stmt_contains_arguments)
+                })
+        }
+        Stmt::Label { body, .. } => stmt_contains_arguments(body),
+        Stmt::With { object, body } => {
+            expr_contains_arguments(object) || stmt_contains_arguments(body)
+        }
+    }
 }

@@ -80,6 +80,8 @@ pub(crate) const N_ARR_IS_ARRAY: u32 = 57;
 pub(crate) const N_ARR_FROM: u32 = 382;
 pub(crate) const N_TA_ABSTRACT: u32 = 384;
 pub(crate) const N_262_DETACH: u32 = 385;
+pub(crate) const N_262_CREATE_REALM: u32 = 520;
+pub(crate) const N_262_REALM_EVAL: u32 = 521;
 pub(crate) const N_ARR_ITER: u32 = 58;
 pub(crate) const N_ARR_FIND: u32 = 125;
 pub(crate) const N_ARR_FIND_INDEX: u32 = 126;
@@ -2238,6 +2240,26 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         true,
     )?;
+    // test262 host contract: `createRealm` bootstraps a fresh independent
+    // intrinsic set inside the shared heap. Installed during bootstrap so
+    // child realms can themselves create nested realms.
+    let create_realm = make_fn(
+        scope,
+        "createRealm",
+        0,
+        N_262_CREATE_REALM,
+        function_proto,
+        false,
+    )?;
+    def_gc(
+        scope,
+        host_262,
+        "createRealm",
+        create_realm,
+        true,
+        false,
+        true,
+    )?;
 
     // %Proxy% (ECMA-262 §28.2.1) — a constructor with no prototype object:
     // proxy instances derive every behavior from their target through the
@@ -2637,6 +2659,8 @@ pub(crate) fn call<'gc>(
         N_REFLECT_PREVENT_EXTENSIONS => reflect_prevent_extensions(vm, arg(0)),
         N_REFLECT_SET => reflect_set(vm, arg(0), arg(1), arg(2), arg(3), args.len() >= 4),
         N_REFLECT_SET_PROTO => reflect_set_prototype(vm, arg(0), arg(1)),
+        N_262_CREATE_REALM => vm.realm_create(),
+        N_262_REALM_EVAL => vm.realm_eval(this, arg(0)),
         N_OBJ_KEYS => object_keys(vm, arg(0)),
         N_OBJ_GROUP_BY => vm.group_by(arg(0), arg(1), false),
         N_MAP_GROUP_BY => vm.group_by(arg(0), arg(1), true),

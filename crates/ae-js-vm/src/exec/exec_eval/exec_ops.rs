@@ -8204,6 +8204,260 @@ impl<'gc> Interp<'gc> {
         Ok(function)
     }
 
+    /// `$262.createRealm` (test262 host contract): bootstraps a fresh,
+    /// independent intrinsic set inside the shared heap. The slots array
+    /// holding every intrinsic in canonical order lives in the realm object's
+    /// hidden `target` field, keeping the whole graph alive exactly as long
+    /// as the realm object — no named roots or side tables involved.
+    pub(crate) fn realm_create(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let boot =
+            crate::native::bootstrap(&mut self.scope).map_err(|err| host(err.to_string()))?;
+        let roots: Vec<&ae_gc::Root<JsCell>> = vec![
+            &boot.global,
+            &boot.lexical,
+            &boot.object_proto,
+            &boot.function_proto,
+            &boot.async_function_proto,
+            &boot.generator_proto,
+            &boot.iterator_helper_proto,
+            &boot.generator_function_proto,
+            &boot.generator_function_ctor,
+            &boot.iterator_proto,
+            &boot.async_generator_proto,
+            &boot.async_generator_function_proto,
+            &boot.async_generator_function_ctor,
+            &boot.async_function_ctor,
+            &boot.array_proto,
+            &boot.string_proto,
+            &boot.number_proto,
+            &boot.boolean_proto,
+            &boot.symbol_proto,
+            &boot.bigint_proto,
+            &boot.error_proto,
+            &boot.type_error_proto,
+            &boot.reference_error_proto,
+            &boot.syntax_error_proto,
+            &boot.range_error_proto,
+            &boot.eval_error_proto,
+            &boot.uri_error_proto,
+            &boot.regexp_proto,
+            &boot.iter_proto,
+            &boot.map_proto,
+            &boot.set_proto,
+            &boot.weak_map_proto,
+            &boot.weak_set_proto,
+            &boot.array_buffer_proto,
+            &boot.data_view_proto,
+            &boot.promise_proto,
+            &boot.date_proto,
+            &boot.promise_ctor,
+            &boot.aggregate_error_proto,
+            &boot.typed_array_proto,
+        ];
+        let mut handles: Vec<Gc<'gc, JsCell>> = Vec::new();
+        for root in roots {
+            handles.push(
+                self.scope
+                    .handle_from_root::<JsCell>(root)
+                    .map_err(fail_gc)?,
+            );
+        }
+        for typed in &boot.typed_protos {
+            handles.push(
+                self.scope
+                    .handle_from_root::<JsCell>(typed)
+                    .map_err(fail_gc)?,
+            );
+        }
+        let global_val = Val::from_cell(handles[0]);
+        let slots = self.new_array()?;
+        for (index, handle) in handles.iter().enumerate() {
+            let slot = u32::try_from(index).unwrap_or(u32::MAX);
+            self.create_data_index(slots, slot, Val::from_cell(*handle))?;
+        }
+        let slots_cell = slots
+            .cell
+            .ok_or_else(|| host("slots array without a cell"))?;
+        let object_proto = self.object_proto;
+        let realm_cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ORDINARY);
+            cell.proto = token.field(object_proto);
+            cell.target = token.field(slots_cell);
+            cell
+        })?;
+        let realm_obj = Val::from_cell(realm_cell);
+        self.create_data_str(realm_obj, "global", global_val)?;
+        let function_proto = self.function_proto;
+        let eval_fn = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_FUNCTION);
+            cell.proto = token.field(function_proto);
+            cell.native_id = crate::native::N_262_REALM_EVAL;
+            cell.length = 1.0;
+            cell
+        })?;
+        self.define_own_property(
+            Val::from_cell(eval_fn),
+            &PKey::Str("length".to_owned()),
+            PropertyDesc {
+                value: Some(Val::number(1.0)),
+                writable: Some(false),
+                enumerable: Some(false),
+                configurable: Some(true),
+                getter: None,
+                setter: None,
+            },
+        )?;
+        self.create_data_str(realm_obj, "eval", Val::from_cell(eval_fn))?;
+        Ok(realm_obj)
+    }
+
+    /// `$262.createRealm().eval` (test262 host contract): evaluates source in
+    /// the child realm by swapping the interpreter's intrinsic fields to the
+    /// child set for the duration of an indirect eval. Objects cross freely
+    /// because both realms share the heap; intrinsics resolve per-realm
+    /// because every prototype lookup reads the swapped fields.
+    pub(crate) fn realm_eval(
+        &mut self,
+        this: Val<'gc>,
+        input: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(this_cell) = this.cell else {
+            return Err(self.type_error("realm eval requires a realm object receiver"));
+        };
+        let slots = self
+            .scope
+            .read_field(this_cell, |c| &c.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| self.type_error("realm eval requires a realm object receiver"))?;
+        let slots_val = Val::from_cell(slots);
+        let mut loaded: Vec<Gc<'gc, JsCell>> = Vec::new();
+        for index in 0..51u32 {
+            let value = self.get_str(slots_val, &index.to_string())?;
+            let Some(cell) = value.cell else {
+                return Err(host("child realm slots array is incomplete"));
+            };
+            loaded.push(cell);
+        }
+        // Save the outer intrinsic set, install the child set. Canonical slot
+        // order matches the construction in `realm_create`.
+        let saved = (
+            self.global,
+            self.lexical,
+            self.object_proto,
+            self.function_proto,
+            self.async_function_proto,
+            self.generator_proto,
+            self.iterator_helper_proto,
+            self.generator_function_proto,
+            self.async_generator_proto,
+            self.async_generator_function_proto,
+            self.array_proto,
+            self.string_proto,
+            self.number_proto,
+            self.boolean_proto,
+            self.symbol_proto,
+            self.bigint_proto,
+            self.error_proto,
+            self.type_error_proto,
+            self.reference_error_proto,
+            self.syntax_error_proto,
+            self.range_error_proto,
+            self.eval_error_proto,
+            self.uri_error_proto,
+            self.regexp_proto,
+            self.iter_proto,
+            self.map_proto,
+            self.set_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
+            self.array_buffer_proto,
+            self.data_view_proto,
+            self.promise_proto,
+            self.date_proto,
+            self.promise_ctor,
+            self.aggregate_error_proto,
+            self.typed_protos,
+        );
+        self.global = loaded[0];
+        self.lexical = loaded[1];
+        self.object_proto = loaded[2];
+        self.function_proto = loaded[3];
+        self.async_function_proto = loaded[4];
+        self.generator_proto = loaded[5];
+        self.iterator_helper_proto = loaded[6];
+        self.generator_function_proto = loaded[7];
+        self.async_generator_proto = loaded[10];
+        self.async_generator_function_proto = loaded[11];
+        self.array_proto = loaded[14];
+        self.string_proto = loaded[15];
+        self.number_proto = loaded[16];
+        self.boolean_proto = loaded[17];
+        self.symbol_proto = loaded[18];
+        self.bigint_proto = loaded[19];
+        self.error_proto = loaded[20];
+        self.type_error_proto = loaded[21];
+        self.reference_error_proto = loaded[22];
+        self.syntax_error_proto = loaded[23];
+        self.range_error_proto = loaded[24];
+        self.eval_error_proto = loaded[25];
+        self.uri_error_proto = loaded[26];
+        self.regexp_proto = loaded[27];
+        self.iter_proto = loaded[28];
+        self.map_proto = loaded[29];
+        self.set_proto = loaded[30];
+        self.weak_map_proto = loaded[31];
+        self.weak_set_proto = loaded[32];
+        self.array_buffer_proto = loaded[33];
+        self.data_view_proto = loaded[34];
+        self.promise_proto = loaded[35];
+        self.date_proto = loaded[36];
+        self.promise_ctor = loaded[37];
+        self.aggregate_error_proto = loaded[38];
+        for (index, typed) in loaded[40..51].iter().enumerate() {
+            if let Some(slot) = self.typed_protos.get_mut(index) {
+                *slot = *typed;
+            }
+        }
+        let result = self.perform_eval(input, false, false);
+        self.global = saved.0;
+        self.lexical = saved.1;
+        self.object_proto = saved.2;
+        self.function_proto = saved.3;
+        self.async_function_proto = saved.4;
+        self.generator_proto = saved.5;
+        self.iterator_helper_proto = saved.6;
+        self.generator_function_proto = saved.7;
+        self.async_generator_proto = saved.8;
+        self.async_generator_function_proto = saved.9;
+        self.array_proto = saved.10;
+        self.string_proto = saved.11;
+        self.number_proto = saved.12;
+        self.boolean_proto = saved.13;
+        self.symbol_proto = saved.14;
+        self.bigint_proto = saved.15;
+        self.error_proto = saved.16;
+        self.type_error_proto = saved.17;
+        self.reference_error_proto = saved.18;
+        self.syntax_error_proto = saved.19;
+        self.range_error_proto = saved.20;
+        self.eval_error_proto = saved.21;
+        self.uri_error_proto = saved.22;
+        self.regexp_proto = saved.23;
+        self.iter_proto = saved.24;
+        self.map_proto = saved.25;
+        self.set_proto = saved.26;
+        self.weak_map_proto = saved.27;
+        self.weak_set_proto = saved.28;
+        self.array_buffer_proto = saved.29;
+        self.data_view_proto = saved.30;
+        self.promise_proto = saved.31;
+        self.date_proto = saved.32;
+        self.promise_ctor = saved.33;
+        self.aggregate_error_proto = saved.34;
+        self.typed_protos = saved.35;
+        result
+    }
+
     /// `PerformEval` (ECMA-262 §19.2.1.1).
     ///
     /// Implemented semantics: non-string input is returned unchanged; indirect eval

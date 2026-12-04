@@ -528,9 +528,7 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
             "async iteration, top-level await, and keyed await combinators are absent from ae-js-vm",
         ),
         "caller" => Some("legacy Function caller/arguments properties are absent from ae-js-vm"),
-        "cross-realm" | "ShadowRealm" => {
-            Some("the Test262 createRealm host capability and ShadowRealm are unavailable")
-        }
+        "ShadowRealm" => Some("ShadowRealm is unavailable"),
         "decorators" => Some("decorators are not implemented by ae-js-syntax"),
         "dynamic-import" | "import.meta" | "json-modules" | "arbitrary-module-namespace-names" => {
             Some("module evaluation is absent from ae-js-vm")
@@ -565,7 +563,6 @@ fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
 
 fn unsupported_global(name: &str) -> Option<&'static str> {
     match name {
-        "$262" => Some("$262"),
         "Atomics" => Some("Atomics"),
         "FinalizationRegistry" => Some("FinalizationRegistry"),
         "Intl" => Some("Intl"),

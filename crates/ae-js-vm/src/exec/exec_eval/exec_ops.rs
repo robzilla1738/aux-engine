@@ -2366,7 +2366,10 @@ impl<'gc> Interp<'gc> {
     fn proxy_delete(&mut self, cell: Gc<'gc, JsCell>, key: &PKey) -> Result<bool, Fail<'gc>> {
         let (target, handler, trap) = self.proxy_trap(cell, "deleteProperty")?;
         let Some(trap) = trap else {
-            return self.delete(target, key.clone(), true);
+            // The forward is the target's own Boolean `[[Delete]]` (ECMA-262
+            // §10.5.10 step 6) — strictness belongs to the outermost syntactic
+            // delete, not to the internal forwarding chain.
+            return self.delete(target, key.clone(), false);
         };
         let key_val = self.key_value(key)?;
         let result = self.call_value(trap, handler, &[target, key_val], CallMode::Call)?;
@@ -2533,18 +2536,97 @@ impl<'gc> Interp<'gc> {
         if !self.to_boolean(result)? {
             return Ok(false);
         }
-        // Invariants (ECMA-262 §10.5.6 steps 11-16).
+        // Invariants (ECMA-262 §10.5.6 steps 12-18, exact ordering).
         let target_desc = self.own_property(target, key)?;
+        let extensible_target = self.extensible(target)?;
         let setting_config_false = desc.configurable == Some(false);
-        if target_desc.as_ref().is_none_or(|own| own.configurable) && setting_config_false {
-            return Err(self.type_error(
-                "Proxy defineProperty trap cannot define a non-configurable property that does not exist as one on the target",
-            ));
+        match &target_desc {
+            None => {
+                if !extensible_target {
+                    return Err(self.type_error(
+                        "Proxy defineProperty trap cannot add a property to a non-extensible target",
+                    ));
+                }
+                if setting_config_false {
+                    return Err(self.type_error(
+                        "Proxy defineProperty trap cannot define a new non-configurable property",
+                    ));
+                }
+            }
+            Some(own) => {
+                if !self.compatible_property_descriptor(extensible_target, &desc, own)? {
+                    return Err(self.type_error(
+                        "Proxy defineProperty trap report is incompatible with the target descriptor",
+                    ));
+                }
+                if setting_config_false && own.configurable {
+                    return Err(self.type_error(
+                        "Proxy defineProperty trap cannot define a non-configurable property that exists as configurable on the target",
+                    ));
+                }
+                if !own.accessor
+                    && !own.configurable
+                    && own.writable
+                    && desc.writable == Some(false)
+                {
+                    return Err(self.type_error(
+                        "Proxy defineProperty trap cannot report a non-configurable writable property as non-writable",
+                    ));
+                }
+            }
         }
-        if target_desc.is_none() && !self.extensible(target)? {
-            return Err(self.type_error(
-                "Proxy defineProperty trap cannot add a property to a non-extensible target",
-            ));
+        Ok(true)
+    }
+
+    /// `IsCompatiblePropertyDescriptor` (ECMA-262 §10.1.6.3) as a pure
+    /// validation — the compatibility rules of ValidateAndApplyPropertyDescriptor
+    /// without the write, for the proxy invariant check.
+    fn compatible_property_descriptor(
+        &mut self,
+        extensible: bool,
+        desc: &PropertyDesc<'gc>,
+        current: &OwnProperty<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let _ = extensible;
+        if !desc.has_any() {
+            return Ok(true);
+        }
+        if !current.configurable {
+            if desc.configurable == Some(true) {
+                return Ok(false);
+            }
+            if desc
+                .enumerable
+                .is_some_and(|enumerable| enumerable != current.enumerable)
+            {
+                return Ok(false);
+            }
+            if !desc.is_generic() && desc.is_accessor() != current.accessor {
+                return Ok(false);
+            }
+            if current.accessor {
+                let current_getter = current.getter.unwrap_or_else(Val::undef);
+                let current_setter = current.setter.unwrap_or_else(Val::undef);
+                if let Some(getter) = desc.getter
+                    && !self.same_value(getter, current_getter)?
+                {
+                    return Ok(false);
+                }
+                if let Some(setter) = desc.setter
+                    && !self.same_value(setter, current_setter)?
+                {
+                    return Ok(false);
+                }
+            } else if !current.writable {
+                if desc.writable == Some(true) {
+                    return Ok(false);
+                }
+                if let Some(value) = desc.value
+                    && !self.same_value(value, current.value)?
+                {
+                    return Ok(false);
+                }
+            }
         }
         Ok(true)
     }

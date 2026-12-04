@@ -547,7 +547,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
 
         "json-parse-with-source" => Some("JSON parse source text access is absent from ae-js-vm"),
         "Math.sumPrecise" => Some("Math.sumPrecise is absent from ae-js-vm"),
-        "Proxy" | "proxy-missing-checks" => Some("Proxy is absent from ae-js-vm"),
         "regexp-duplicate-named-groups" | "regexp-named-groups" => {
             Some("named capture groups are not implemented by ae-regex")
         }
@@ -573,7 +572,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
         "Atomics" => Some("Atomics"),
         "FinalizationRegistry" => Some("FinalizationRegistry"),
         "Intl" => Some("Intl"),
-        "Proxy" => Some("Proxy"),
         "ShadowRealm" => Some("ShadowRealm"),
         "SharedArrayBuffer" => Some("SharedArrayBuffer"),
         "Temporal" => Some("Temporal"),

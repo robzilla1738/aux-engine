@@ -278,7 +278,22 @@ impl<'gc> Interp<'gc> {
             WebStorageHostError::Storage(message) => ("UnknownError".to_owned(), message),
         };
         match self.make_error(self.error_proto, &name, &message) {
-            Ok(value) => Fail::Throw(value),
+            Ok(value) => {
+                // Web storage errors carry DOMException-flavored names that
+                // the Error prototype chain cannot supply, so the name
+                // installs as an own property here.
+                if let (Some(cell), Ok(text)) = (value.cell, self.new_string(&name)) {
+                    let _ = self.def_val(
+                        cell,
+                        &crate::exec::PKey::Str("name".to_owned()),
+                        text,
+                        true,
+                        false,
+                        true,
+                    );
+                }
+                Fail::Throw(value)
+            }
             Err(fail) => fail,
         }
     }

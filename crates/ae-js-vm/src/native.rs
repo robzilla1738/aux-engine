@@ -2721,22 +2721,58 @@ pub(crate) fn call<'gc>(
         N_OBJECT => object_ctor(vm, arg(0), construct, new_target),
         N_FUNCTION => vm.create_dynamic_function(args, false, false, callee, new_target, construct),
         N_ARRAY => array_ctor(vm, args, construct, new_target),
-        N_STRING => string_ctor(vm, arg(0), args.is_empty(), construct),
-        N_NUMBER => number_ctor(vm, arg(0), args.is_empty(), construct),
-        N_BOOLEAN => bool_ctor(vm, arg(0), construct),
-        N_ERROR => error_ctor(vm, vm.error_proto, "Error", arg(0), arg(1)),
-        N_TYPE_ERROR => error_ctor(vm, vm.type_error_proto, "TypeError", arg(0), arg(1)),
+        N_STRING => string_ctor(vm, arg(0), args.is_empty(), construct, new_target),
+        N_NUMBER => number_ctor(vm, arg(0), args.is_empty(), construct, new_target),
+        N_BOOLEAN => bool_ctor(vm, arg(0), construct, new_target),
+        N_ERROR => error_ctor(vm, vm.error_proto, "Error", arg(0), arg(1), new_target),
+        N_TYPE_ERROR => error_ctor(
+            vm,
+            vm.type_error_proto,
+            "TypeError",
+            arg(0),
+            arg(1),
+            new_target,
+        ),
         N_REF_ERROR => error_ctor(
             vm,
             vm.reference_error_proto,
             "ReferenceError",
             arg(0),
             arg(1),
+            new_target,
         ),
-        N_SYNTAX_ERROR => error_ctor(vm, vm.syntax_error_proto, "SyntaxError", arg(0), arg(1)),
-        N_RANGE_ERROR => error_ctor(vm, vm.range_error_proto, "RangeError", arg(0), arg(1)),
-        N_EVAL_ERROR => error_ctor(vm, vm.eval_error_proto, "EvalError", arg(0), arg(1)),
-        N_URI_ERROR => error_ctor(vm, vm.uri_error_proto, "URIError", arg(0), arg(1)),
+        N_SYNTAX_ERROR => error_ctor(
+            vm,
+            vm.syntax_error_proto,
+            "SyntaxError",
+            arg(0),
+            arg(1),
+            new_target,
+        ),
+        N_RANGE_ERROR => error_ctor(
+            vm,
+            vm.range_error_proto,
+            "RangeError",
+            arg(0),
+            arg(1),
+            new_target,
+        ),
+        N_EVAL_ERROR => error_ctor(
+            vm,
+            vm.eval_error_proto,
+            "EvalError",
+            arg(0),
+            arg(1),
+            new_target,
+        ),
+        N_URI_ERROR => error_ctor(
+            vm,
+            vm.uri_error_proto,
+            "URIError",
+            arg(0),
+            arg(1),
+            new_target,
+        ),
         N_REGEXP => regexp_ctor(vm, arg(0), arg(1)),
         N_RE_G_FLAGS => vm.regexp_flags_getter(this),
         N_RE_G_SOURCE => vm.regexp_source_getter(this),
@@ -3352,6 +3388,7 @@ fn string_ctor<'gc>(
     value: Val<'gc>,
     missing: bool,
     construct: bool,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     // Spec: ECMA-262 §22.1.1.1. Only the `String` conversion function may
     // stringify a primitive Symbol; implicit `ToString` still throws.
@@ -3363,7 +3400,8 @@ fn string_ctor<'gc>(
         vm.to_string(value)?
     };
     if construct {
-        vm.new_string_box(&text)
+        let obj = vm.new_string_box(&text)?;
+        apply_new_target(vm, obj, new_target)
     } else {
         vm.new_string(&text)
     }
@@ -3374,6 +3412,7 @@ fn number_ctor<'gc>(
     value: Val<'gc>,
     missing: bool,
     construct: bool,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     // Spec: ECMA-262 §21.1.1. Absence is +0, while an explicit `undefined`
     // argument converts through ToNumber to NaN. `BigInt` converts through its
@@ -3386,7 +3425,8 @@ fn number_ctor<'gc>(
         vm.to_number(value)?
     };
     if construct {
-        vm.new_number_box(n)
+        let obj = vm.new_number_box(n)?;
+        apply_new_target(vm, obj, new_target)
     } else {
         Ok(Val::number(n))
     }
@@ -3396,10 +3436,12 @@ fn bool_ctor<'gc>(
     vm: &mut Interp<'gc>,
     value: Val<'gc>,
     construct: bool,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let bit = vm.to_boolean(value)?;
     if construct {
-        vm.new_bool_box(bit)
+        let obj = vm.new_bool_box(bit)?;
+        apply_new_target(vm, obj, new_target)
     } else {
         Ok(Val::bool(bit))
     }
@@ -3411,6 +3453,7 @@ fn error_ctor<'gc>(
     name: &str,
     message: Val<'gc>,
     options: Val<'gc>,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let text = if vm.is_undefined(message) {
         String::new()
@@ -3418,10 +3461,16 @@ fn error_ctor<'gc>(
         vm.to_string(message)?
     };
     let err = vm.make_error(proto, name, &text)?;
+    if vm.is_undefined(message) {
+        // ECMA-262 §20.5.1.1: the own `message` property exists only when
+        // construction received a message argument — otherwise the instance
+        // inherits the prototype's.
+        vm.delete(err, PKey::Str("message".to_owned()), false)?;
+    }
     // error-cause: an object options argument contributes a non-enumerable
     // own `cause` property when it carries one (ECMA-262 §20.5.1.1).
     vm.install_error_cause(err, options)?;
-    Ok(err)
+    apply_new_target(vm, err, new_target)
 }
 
 fn regexp_ctor<'gc>(

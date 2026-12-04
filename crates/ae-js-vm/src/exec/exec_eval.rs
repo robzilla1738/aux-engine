@@ -150,16 +150,11 @@ impl<'gc> Interp<'gc> {
             message.clone_into(&mut cell.text);
             cell
         })?;
-        let name_val = self.new_string(name)?;
+        // ECMA-262 §20.5.1.1: only `message` is an own property of a fresh
+        // error instance, and only when construction saw a message argument
+        // — `name` always inherits through the prototype chain. The internal
+        // constructors passing through here always have a message.
         let message_val = self.new_string(message)?;
-        self.def_val(
-            err,
-            &PKey::Str("name".to_owned()),
-            name_val,
-            true,
-            false,
-            true,
-        )?;
         self.def_val(
             err,
             &PKey::Str("message".to_owned()),

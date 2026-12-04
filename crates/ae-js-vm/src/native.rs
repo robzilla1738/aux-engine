@@ -6702,11 +6702,13 @@ fn json_stringify<'gc>(
     replacer: Val<'gc>,
     space: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    if !vm.is_undefined(replacer) {
-        return Err(vm.type_error("JSON.stringify replacer is not supported"));
-    }
     let gap = json_gap(vm, space)?;
-    match vm.json_stringify(value, &gap)? {
+    let replacer = if vm.is_undefined(replacer) || vm.is_null(replacer) {
+        Val::undef()
+    } else {
+        replacer
+    };
+    match vm.json_stringify_full(value, &gap, replacer)? {
         Some(text) => vm.new_string(&text),
         None => Ok(Val::undef()),
     }

@@ -7279,13 +7279,53 @@ impl<'gc> Interp<'gc> {
         Ok(array)
     }
 
-    pub(crate) fn json_stringify(
+    /// `JSON.stringify` with the replacer argument resolved
+    /// (ECMA-262 §25.5.2): a callable replacer transforms each property value
+    /// through the holder; an array replacer restricts object serialization
+    /// to the listed keys after string conversion and deduplication. The
+    /// top-level value serializes through a fresh wrapper object under the
+    /// empty key so the replacer observes it exactly like nested properties.
+    pub(crate) fn json_stringify_full(
         &mut self,
         value: Val<'gc>,
         gap: &str,
+        replacer: Val<'gc>,
     ) -> Result<Option<String>, Fail<'gc>> {
+        let func = if self.is_callable(replacer)? {
+            Some(replacer)
+        } else {
+            None
+        };
+        let mut list: Option<Vec<String>> = None;
+        if func.is_none() && self.is_array(replacer)? {
+            let len = value::to_uint32(self.length_of(replacer)?);
+            let mut keys: Vec<String> = Vec::new();
+            for index in 0..len {
+                let item = self.get_index(replacer, index)?;
+                // String and number entries — primitive or boxed — contribute
+                // their string conversion; everything else is skipped
+                // (ECMA-262 §25.5.2 step 4.c).
+                let convertible = self.primitive_string(item)?.is_some()
+                    || self.as_number(item).is_some()
+                    || (self.is_object(item)?
+                        && matches!(
+                            self.kind(item.cell.ok_or_else(|| host("replacer entry missing"))?)?,
+                            k if k == crate::cell::KIND_STRING || k == crate::cell::KIND_NUMBER
+                        ));
+                if !convertible {
+                    continue;
+                }
+                let key = self.to_string(item)?;
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            list = Some(keys);
+        }
+        let holder = self.new_object()?;
+        self.create_data_property(holder, &PKey::Str(String::new()), value)?;
         let mut seen = Vec::new();
-        self.json_str(value, "", gap, 0, &mut seen)
+        self.json_str_inner(value, "", holder, func, list.as_deref(), gap, 0, &mut seen)
     }
 
     pub(crate) fn bind_function(
@@ -9636,10 +9676,14 @@ impl<'gc> Interp<'gc> {
         Ok(out)
     }
 
-    fn json_str(
+    #[allow(clippy::too_many_arguments)]
+    fn json_str_inner(
         &mut self,
         mut value: Val<'gc>,
         key: &str,
+        holder: Val<'gc>,
+        replacer: Option<Val<'gc>>,
+        filter: Option<&[String]>,
         gap: &str,
         depth: usize,
         seen: &mut Vec<u32>,
@@ -9652,6 +9696,10 @@ impl<'gc> Interp<'gc> {
                 value = self.call_value(to_json, value, &[key], CallMode::Call)?;
             }
         }
+        if let Some(func) = replacer {
+            let key_val = self.new_string(key)?;
+            value = self.call_value(func, holder, &[key_val, value], CallMode::Call)?;
+        }
         if let Some(cell) = value.cell {
             let kind = self.kind(cell)?;
             let derived = self.flags(cell)?.0;
@@ -9660,14 +9708,32 @@ impl<'gc> Interp<'gc> {
             }
             if kind == crate::cell::KIND_NUMBER && derived {
                 let number = self.number_of(value)?;
-                return self.json_str(Val::number(number), key, gap, depth, seen);
+                return self.json_str_inner(
+                    Val::number(number),
+                    key,
+                    holder,
+                    replacer,
+                    filter,
+                    gap,
+                    depth,
+                    seen,
+                );
             }
             if kind == crate::cell::KIND_BIGINT {
                 return Err(self.type_error("Do not know how to serialize a BigInt"));
             }
             if kind == crate::cell::KIND_BOOL && derived {
                 let bit = self.bool_of(value)?;
-                return self.json_str(Val::bool(bit), key, gap, depth, seen);
+                return self.json_str_inner(
+                    Val::bool(bit),
+                    key,
+                    holder,
+                    replacer,
+                    filter,
+                    gap,
+                    depth,
+                    seen,
+                );
             }
         }
         if self.is_callable(value)? || self.is_undefined(value) || self.symbol_id(value).is_some() {
@@ -9708,9 +9774,9 @@ impl<'gc> Interp<'gc> {
         }
         seen.push(raw);
         let result = if self.is_array(value)? {
-            self.json_array(value, gap, depth, seen)
+            self.json_array(value, replacer, filter, gap, depth, seen)
         } else {
-            self.json_object(value, gap, depth, seen)
+            self.json_object(value, replacer, filter, gap, depth, seen)
         };
         seen.pop();
         result.map(Some)
@@ -9719,6 +9785,8 @@ impl<'gc> Interp<'gc> {
     fn json_array(
         &mut self,
         value: Val<'gc>,
+        replacer: Option<Val<'gc>>,
+        filter: Option<&[String]>,
         gap: &str,
         depth: usize,
         seen: &mut Vec<u32>,
@@ -9731,7 +9799,16 @@ impl<'gc> Interp<'gc> {
         for index in 0..len {
             let item = self.get_index(value, index)?;
             let text = self
-                .json_str(item, &index.to_string(), gap, depth + 1, seen)?
+                .json_str_inner(
+                    item,
+                    &index.to_string(),
+                    value,
+                    replacer,
+                    filter,
+                    gap,
+                    depth + 1,
+                    seen,
+                )?
                 .unwrap_or_else(|| "null".to_owned());
             parts.push(text);
         }
@@ -9741,15 +9818,25 @@ impl<'gc> Interp<'gc> {
     fn json_object(
         &mut self,
         value: Val<'gc>,
+        replacer: Option<Val<'gc>>,
+        filter: Option<&[String]>,
         gap: &str,
         depth: usize,
         seen: &mut Vec<u32>,
     ) -> Result<String, Fail<'gc>> {
-        let keys = self.own_keys(value, true)?;
+        // An array replacer restricts serialization to its own key list in
+        // list order (ECMA-262 §25.5.2 step 4.b.ii); otherwise every
+        // enumerable own string key serializes in the object's own order.
+        let keys = match filter {
+            Some(list) => list.to_vec(),
+            None => self.own_keys(value, true)?,
+        };
         let mut parts = Vec::new();
         for key in keys {
             let item = self.get_str(value, &key)?;
-            let Some(text) = self.json_str(item, &key, gap, depth + 1, seen)? else {
+            let Some(text) =
+                self.json_str_inner(item, &key, value, replacer, filter, gap, depth + 1, seen)?
+            else {
                 continue;
             };
             parts.push(format!(

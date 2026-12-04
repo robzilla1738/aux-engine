@@ -264,6 +264,15 @@ pub enum Op {
         /// Source register.
         src: u32,
     },
+    /// Annex-B block-function copy: write the nearest *var* binding of the
+    /// name, skipping intervening declarative bindings — a no-op when no var
+    /// binding exists because the hoist was suppressed (ECMA-262 §B.3.2).
+    SetVarName {
+        /// Constant-pool string.
+        name: u32,
+        /// Source register.
+        src: u32,
+    },
     /// `typeof` on an identifier, including an unresolvable one.
     TypeofName {
         /// Destination register.
@@ -920,6 +929,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::Move { dst, src } => push3(words, 12, dst, src),
         Op::GetName { dst, name } => push3(words, 13, dst, name),
         Op::SetName { name, src } => push3(words, 14, name, src),
+        Op::SetVarName { name, src } => push3(words, 68, name, src),
         Op::TypeofName { dst, name } => push3(words, 15, dst, name),
         Op::DeleteName { dst, name } => push3(words, 16, dst, name),
         Op::Declare { name, kind } => push3(words, 17, name, u32::from(kind)),
@@ -1072,6 +1082,10 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             name: take(words, i)?,
         },
         14 => Op::SetName {
+            name: take(words, i)?,
+            src: take(words, i)?,
+        },
+        68 => Op::SetVarName {
             name: take(words, i)?,
             src: take(words, i)?,
         },
@@ -1334,6 +1348,7 @@ fn rebase_op(op: &mut Op, const_base: u32, func_base: u32) -> Result<(), DecodeE
         | Op::TypeofName { name, .. }
         | Op::DeleteName { name, .. }
         | Op::Declare { name, .. }
+        | Op::SetVarName { name, .. }
         | Op::InitName { name, .. } => *name = add(*name, const_base, "constant")?,
         Op::Closure { func, .. } => *func = add(*func, func_base, "function")?,
         Op::RegExp { pattern, flags, .. } => {

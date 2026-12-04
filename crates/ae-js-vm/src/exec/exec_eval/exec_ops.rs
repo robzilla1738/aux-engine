@@ -3137,6 +3137,45 @@ impl<'gc> Interp<'gc> {
         )
     }
 
+    /// The annex-B block-function copy targets the variable environment
+    /// directly (ECMA-262 §B.3.2): the walk skips every intervening lexical
+    /// binding — catch parameters in particular — and writes the first
+    /// `BIND_VAR` binding of the name, falling back to the global object's
+    /// own property. A missing binding means the hoist was suppressed and the
+    /// copy is a no-op rather than an assignment.
+    pub(crate) fn set_var_name(&mut self, name: &str, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let mut current = self.envs.last().copied();
+        let mut seen = Vec::new();
+        while let Some(env) = current {
+            let raw = env.compressed().raw();
+            if seen.contains(&raw) {
+                break;
+            }
+            seen.push(raw);
+            if let Some(index) = self.find_binding(env, name)? {
+                let kind = self
+                    .scope
+                    .get(env)
+                    .map_err(fail_gc)?
+                    .bindings
+                    .get(index)
+                    .map(|binding| binding.kind)
+                    .unwrap_or(BIND_LET);
+                if kind == BIND_VAR {
+                    return self.write_binding(env, index, value, true);
+                }
+            }
+            current = self.env_snap(env)?.parent;
+        }
+        let global = self.global;
+        let key = PKey::Str(name.to_owned());
+        if self.prop_at(global, &key)?.is_some() {
+            let global_val = Val::from_cell(global);
+            self.set(global_val, key.clone(), value, global_val, false)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_name(&mut self, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
         match self.lookup(name)? {
             Some(Found::Binding { env, index }) => self.read_binding(env, index, true),

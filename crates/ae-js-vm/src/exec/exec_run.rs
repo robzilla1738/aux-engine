@@ -634,6 +634,11 @@ impl<'gc> Interp<'gc> {
                 let value = self.read_reg(src)?;
                 self.set_name(&name, value)
             }
+            Op::SetVarName { name, src } => {
+                let name = self.const_str(name)?;
+                let value = self.read_reg(src)?;
+                self.set_var_name(&name, value)
+            }
             Op::TypeofName { dst, name } => {
                 let name = self.const_str(name)?;
                 let text = self.typeof_name(&name)?;

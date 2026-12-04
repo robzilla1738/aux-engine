@@ -151,6 +151,10 @@ struct Compiler {
     allows_super_call: bool,
     /// Function names already initialized for the active body.
     skip_fn: Vec<String>,
+    /// Sloppy annex-B block functions instantiated at block entry — their
+    /// statements emit only the var-copy rather than re-creating the closure
+    /// (ECMA-262 §B.3.2).
+    copy_fn: Vec<String>,
     /// Receiver of the member access that produced the current callee.
     pending_receiver: Option<u32>,
     /// Lexical private-name scopes: innermost class bodies last. Each entry
@@ -321,7 +325,9 @@ impl Compiler {
         let strict = self.functions[self.current].strict;
         check_scope(stmts, &[], strict)?;
         let saved_skip = self.skip_fn.clone();
+        let saved_copy = self.copy_fn.clone();
         self.skip_fn.clear();
+        self.copy_fn.clear();
         if kind != ScopeKind::Block {
             let mut vars = Vec::new();
             // The scope's own lexical declarations intervene between nested
@@ -366,6 +372,7 @@ impl Compiler {
             self.compile_stmt(stmt)?;
         }
         self.skip_fn = saved_skip;
+        self.copy_fn = saved_copy;
         Ok(())
     }
 
@@ -394,6 +401,36 @@ impl Compiler {
                         let value = self.compile_func(func, Role::Function, None)?;
                         self.init_name(name, value)?;
                         self.skip_fn.push(name.clone());
+                    }
+                }
+            }
+        }
+        // Sloppy plain block functions are block-scoped bindings instantiated
+        // at entry exactly like their strict counterparts (ECMA-262 §B.3.2 —
+        // BlockDeclarationInstantiation); the annex-B var hoist is the
+        // additional piece, copied across when the declaration itself
+        // evaluates. Duplicates share one binding, last wins.
+        if !strict {
+            let mut declared: Vec<String> = Vec::new();
+            for stmt in stmts {
+                if let Stmt::Function {
+                    func,
+                    annex_b: true,
+                } = stmt
+                {
+                    if func.is_generator || func.is_async {
+                        continue;
+                    }
+                    if let Some(name) = &func.name {
+                        if !declared.iter().any(|found| found == name) {
+                            declared.push(name.clone());
+                            self.declare(name, DECL_LET)?;
+                        }
+                        let value = self.compile_func(func, Role::Function, None)?;
+                        self.init_name(name, value)?;
+                        if !self.copy_fn.iter().any(|found| found == name) {
+                            self.copy_fn.push(name.clone());
+                        }
                     }
                 }
             }
@@ -479,6 +516,21 @@ impl Compiler {
                 let Some(name) = &func.name else {
                     return Err(err("function declaration requires a name"));
                 };
+                if self.copy_fn.iter().any(|found| found == name) {
+                    // The closure already lives in the block-local binding —
+                    // the statement's evaluation copies the binding's current
+                    // value across to the variable environment (§B.3.2); when
+                    // the hoist was suppressed no var binding exists and the
+                    // copy is a no-op.
+                    let src = self.reg()?;
+                    let name_id = self.name_id(name)?;
+                    self.emit(Op::GetName {
+                        dst: src,
+                        name: name_id,
+                    });
+                    self.emit(Op::SetVarName { name: name_id, src });
+                    return Ok(());
+                }
                 if self.skip_fn.iter().any(|found| found == name) {
                     return Ok(());
                 }
@@ -550,6 +602,25 @@ impl Compiler {
         Ok(())
     }
 
+    /// If-clause statement positions holding a bare sloppy function compile
+    /// as if the function were the sole item of a synthetic block — the
+    /// synthetic scope carries its block-local binding while the annex-B
+    /// hoist plus copy still apply (ECMA-262 §B.3.3).
+    fn compile_if_body(&mut self, stmt: &Stmt) -> Result<(), CompileError> {
+        let sloppy = !self.functions[self.current].strict;
+        if sloppy {
+            if let Stmt::Function { func, .. } = stmt {
+                if !func.is_generator && !func.is_async && func.name.is_some() {
+                    self.enter();
+                    self.compile_scope(std::slice::from_ref(stmt), ScopeKind::Block)?;
+                    self.leave();
+                    return Ok(());
+                }
+            }
+        }
+        self.compile_stmt(stmt)
+    }
+
     fn compile_if(
         &mut self,
         test: &Expr,
@@ -564,12 +635,12 @@ impl Compiler {
         }
         let test = self.compile_expr(test)?;
         let else_jump = self.jump_if(test, WHEN_FALSY);
-        self.compile_stmt(consequent)?;
+        self.compile_if_body(consequent)?;
         if let Some(alt) = alternate {
             let end_jump = self.jump(0);
             let else_pc = self.here()?;
             self.patch(else_jump, else_pc)?;
-            self.compile_stmt(alt)?;
+            self.compile_if_body(alt)?;
             let end_pc = self.here()?;
             self.patch(end_jump, end_pc)?;
         } else {
@@ -1222,7 +1293,13 @@ impl Compiler {
                 self.emit(Op::LoadException { dst: exc });
                 self.bind(param, exc, Dest::Let)?;
             }
+            // The catch body's block is its own declarative environment
+            // nested inside the parameter scope (ECMA-262 §14.15.3) — sharing
+            // one environment would conflate block-level bindings with the
+            // parameter binding of the same name.
+            self.enter();
             self.compile_scope(&catch.body, ScopeKind::Block)?;
+            self.leave();
             self.leave();
             // The catch-completion path re-enters the ordinary try lifecycle:
             // TryEnd pops the activation's record — or routes into the finally

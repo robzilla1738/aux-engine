@@ -7329,8 +7329,11 @@ fn parse_json<'gc>(vm: &mut Interp<'gc>, text: &str) -> Result<Val<'gc>, Fail<'g
 
 impl Json<'_> {
     fn skip(&mut self) {
+        // JSON whitespace is exactly space, tab, line feed, and carriage
+        // return (RFC 8259 §2) — the broader Unicode class must not skip
+        // form feeds or non-breaking spaces into acceptance.
         while let Some(ch) = self.peek() {
-            if ch.is_whitespace() {
+            if matches!(ch, ' ' | '\t' | '\n' | '\r') {
                 self.bump();
             } else {
                 break;

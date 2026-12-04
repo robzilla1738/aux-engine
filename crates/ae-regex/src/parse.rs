@@ -1025,7 +1025,16 @@ impl Parser {
         if self.peek() == Some(u32::from('k'))
             && self.units.get(self.i.saturating_add(1)).copied() == Some(u32::from('<'))
         {
-            return self.named_backref();
+            // ECMA-262 B.1.4 — in non-unicode mode `\k<name>` is a named
+            // reference only when the pattern actually declares that group;
+            // otherwise the whole form degrades to literal characters.
+            // The reference production exists in non-unicode mode only when
+            // the pattern declares at least one named group; an undeclared
+            // name in such a pattern is an early error, while the whole form
+            // degrades to literal characters when no named groups exist at all.
+            if self.flags.unicode_mode() || !self.name_indices.is_empty() {
+                return self.named_backref();
+            }
         }
         if self.peek() == Some(u32::from('u')) || self.peek() == Some(u32::from('x')) {
             let ch = self.escape_char()?;

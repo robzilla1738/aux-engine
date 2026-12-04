@@ -589,7 +589,6 @@ mod tests {
             r"(?<\u0061",
             r"(?<\u{110000}>a)",
             r"(?<\uD800>a)",
-            r"\k<a>",
             r"(?<a>x)\k<b>",
             r"(?<a>x)(?<a>y)",
             r"(?<\u0061>x)(?<a>y)",
@@ -600,9 +599,13 @@ mod tests {
                 "pattern unexpectedly compiled: {pattern}"
             );
         }
+        // ECMA-262 B.1.4 — a bare `\k<name>` form is literal text, not an
+        // error, when the pattern declares no named groups at all.
+        assert!(RegExp::compile(r"\k<a>", "").is_ok());
+        assert!(RegExp::compile(r"(?<a>x)\k<b>", "").is_err());
         let duplicate = error_from(RegExp::compile(r"(?<a>x)(?<a>y)", ""), "compile")?;
         assert!(duplicate.message.contains("duplicate capture group name"));
-        let unknown = error_from(RegExp::compile(r"\k<a>", ""), "compile")?;
+        let unknown = error_from(RegExp::compile(r"(?<a>x)\k<b>", ""), "compile")?;
         assert!(unknown.message.contains("unknown capture group name"));
         Ok(())
     }

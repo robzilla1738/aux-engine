@@ -664,8 +664,42 @@ impl<'a> Parser<'a> {
         if is_await && !of {
             return Err(self.err("'for await' requires 'of', not 'in'"));
         }
-        let right = self.parse_expression(depth + 1, true)?;
+        // Spec: ECMA-262 §14.7.5 — the for-of right side is an
+        // AssignmentExpression, so a top-level comma sequence is an early
+        // error; for-in takes a full Expression instead. A bare `async`
+        // identifier is never a valid for-of assignment target (the `async of`
+        // lookahead would be ambiguous with `for async (`).
+        if of {
+            // The prohibition is on the exact token sequence `async of` —
+            // parenthesized `(async)` is an ordinary assignment target.
+            if let ForLeft::Expr(expr) = &left {
+                if matches!(expr, Expr::Ident(name) if name == "async") {
+                    return Err(self.err("'async' is not a valid for-of assignment target"));
+                }
+            }
+        }
+        let right = if of {
+            self.parse_assign(depth + 1, true)?
+        } else {
+            self.parse_expression(depth + 1, true)?
+        };
         self.expect(Tok::RParen, "')'")?;
+        // Spec: ECMA-262 §14.7.5 static semantics — a lexical declaration in
+        // the head may not bind the same name twice (var duplicates are fine).
+        if let ForLeft::Decl { kind, binding } = &left {
+            if !matches!(kind, VarKind::Var) {
+                let mut names = Vec::new();
+                collect_binding_idents(binding, &mut names);
+                let mut seen = std::collections::HashSet::new();
+                for name in &names {
+                    if !seen.insert(name) {
+                        return Err(self.err(format!(
+                            "duplicate binding '{name}' in for head declaration"
+                        )));
+                    }
+                }
+            }
+        }
         let body = Box::new(self.parse_body_stmt(depth)?);
         if of {
             Ok(Stmt::ForOf {
@@ -2944,6 +2978,28 @@ fn reject_duplicate_or_strict_params(
 /// Implements the early error that function formal parameter names are disjoint
 /// from the body's directly lexically declared names (ECMA-262 §14.1.2,
 /// applied to async functions by §14.6 and arrows by §14.2).
+fn collect_binding_idents<'a>(binding: &'a Binding, out: &mut Vec<&'a String>) {
+    match binding {
+        Binding::Ident(name) => out.push(name),
+        Binding::Array { elements, rest } => {
+            for element in elements.iter().flatten() {
+                collect_binding_idents(&element.binding, out);
+            }
+            if let Some(rest) = rest {
+                collect_binding_idents(rest, out);
+            }
+        }
+        Binding::Object { props, rest } => {
+            for prop in props {
+                collect_binding_idents(&prop.binding, out);
+            }
+            if let Some(rest) = rest {
+                collect_binding_idents(rest, out);
+            }
+        }
+    }
+}
+
 fn reject_formals_body_duplicates(
     params: &[BindingElement],
     rest: Option<&Binding>,

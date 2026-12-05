@@ -3283,6 +3283,17 @@ impl Compiler {
                 self.write_place(&place, src)
             }
             Expr::Array(items) => {
+                // Spec: ECMA-262 §13.15.5.3 (`ArrayAssignmentPattern`) — the
+                // rest element must be the final element of the pattern;
+                // anything after it is an early error when the array
+                // expression reparses as an assignment pattern.
+                for (position, item) in items.iter().enumerate() {
+                    if matches!(item, Some(Expr::Spread(_))) && position + 1 != items.len() {
+                        return Err(err(
+                            "rest element must be the final element of a destructuring pattern",
+                        ));
+                    }
+                }
                 let iter = self.reg()?;
                 self.emit(Op::GetIterator { dst: iter, src });
                 let mut rest = None;
@@ -3409,6 +3420,15 @@ impl Compiler {
             }
 
             Expr::Object(props) => {
+                // Spec: ECMA-262 §13.15.5.1 (`ObjectAssignmentPattern`) — the
+                // rest property must be the final property of the pattern.
+                for (position, prop) in props.iter().enumerate() {
+                    if matches!(prop, ObjProp::Spread(_)) && position + 1 != props.len() {
+                        return Err(err(
+                            "rest property must be the final property of a destructuring pattern",
+                        ));
+                    }
+                }
                 self.emit(Op::RequireCoercible { src });
                 let mut excluded = Vec::new();
                 let mut rest = None;

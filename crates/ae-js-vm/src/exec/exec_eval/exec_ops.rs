@@ -3777,10 +3777,14 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn for_in(&mut self, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        if self.is_nullish(obj) {
-            return Err(self.type_error("Cannot convert undefined or null to object"));
-        }
-        let keys = self.collect_for_in(obj)?;
+        // Spec: ECMA-262 §14.6.5 (`ForIn/OfHeadEvaluation`) — a null or
+        // undefined source completes the loop without iterating rather than
+        // throwing; the enumerator is simply empty.
+        let keys = if self.is_nullish(obj) {
+            Vec::new()
+        } else {
+            self.collect_for_in(obj)?
+        };
         let proto = self.iter_proto;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);

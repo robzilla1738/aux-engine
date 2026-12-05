@@ -3956,6 +3956,7 @@ impl<'gc> Interp<'gc> {
     /// and installed with CreateDataPropertyOrThrow semantics.
     pub(crate) fn array_from(
         &mut self,
+        c: Val<'gc>,
         items: Val<'gc>,
         mapfn: Val<'gc>,
         this_arg: Val<'gc>,
@@ -3966,11 +3967,17 @@ impl<'gc> Interp<'gc> {
         }
         let iter_method = self.get(items, PKey::Sym(SYM_ITERATOR), items)?;
         let has_iter = !self.is_nullish(iter_method);
-        let out = self.new_array()?;
         if has_iter {
             if !self.is_callable(iter_method)? {
                 return Err(self.type_error("Array.from target is not iterable"));
             }
+            // ECMA-262 §22.1.2.1 step 5.a: a constructor receiver builds the
+            // result through `Construct(C)` before iteration begins.
+            let out = if self.is_constructor(c)? {
+                self.construct(c, Vec::new())?
+            } else {
+                self.new_array()?
+            };
             let iter = self.call_value(iter_method, items, &[], CallMode::Call)?;
             if !self.is_object(iter)? {
                 return Err(self.type_error("Array.from iterator is not an object"));
@@ -4012,6 +4019,13 @@ impl<'gc> Interp<'gc> {
             0.0
         } else {
             len_num.floor().min(9007199254740991.0)
+        };
+        // ECMA-262 §22.1.2.1 step 6.c: a constructor receiver builds the
+        // result through `Construct(C, «len»)` once the length is known.
+        let out = if self.is_constructor(c)? {
+            self.construct(c, vec![Val::number(len)])?
+        } else {
+            self.new_array()?
         };
         let mut k: u32 = 0;
         while f64::from(k) < len {

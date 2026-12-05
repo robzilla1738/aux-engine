@@ -3279,7 +3279,7 @@ pub(crate) fn call<'gc>(
         N_WEAKSET_DELETE => vm.weak_set_delete(this, arg(0)),
         N_WEAKSET_HAS => vm.weak_set_has(this, arg(0)),
         N_ARR_IS_ARRAY => Ok(Val::bool(vm.is_array(arg(0))?)),
-        N_ARR_FROM => vm.array_from(arg(0), arg(1), arg(2)),
+        N_ARR_FROM => vm.array_from(this, arg(0), arg(1), arg(2)),
         N_ARR_ITER => make_iterator(vm, this),
         N_ARR_KEYS => make_iterator_keys(vm, this),
         N_ARR_ENTRIES => make_iterator_entries(vm, this),

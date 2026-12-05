@@ -3677,11 +3677,15 @@ pub(crate) fn call<'gc>(
         N_MATH_CBRT => Ok(Val::number(vm.to_number(arg(0))?.cbrt())),
         N_MATH_SIGN => Ok(Val::number(math_sign(vm.to_number(arg(0))?))),
         N_MATH_TRUNC => Ok(Val::number(vm.to_number(arg(0))?.trunc())),
+        // ECMA-262 §21.3.2.10/§21.3.2.19: both go through the modulo-2^32
+        // conversions — Rust's `as` saturates instead, mangling negatives,
+        // infinities, and out-of-range inputs.
         N_MATH_CLZ32 => Ok(Val::number(f64::from(
-            (vm.to_number(arg(0))? as u32).leading_zeros(),
+            crate::value::to_uint32(vm.to_number(arg(0))?).leading_zeros(),
         ))),
         N_MATH_IMUL => Ok(Val::number(f64::from(
-            (vm.to_number(arg(0))? as i32).wrapping_mul(vm.to_number(arg(1))? as i32),
+            crate::value::to_int32(vm.to_number(arg(0))?)
+                .wrapping_mul(crate::value::to_int32(vm.to_number(arg(1))?)),
         ))),
         N_MATH_FROUND => Ok(Val::number(f64::from(vm.to_number(arg(0))? as f32))),
         N_MATH_F16ROUND => Ok(Val::number(crate::buffer::f16_value(

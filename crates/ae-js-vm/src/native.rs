@@ -5151,7 +5151,7 @@ fn array_flat<'gc>(
         let number = vm.to_integer(depth)?;
         if number < 0.0 { 0.0 } else { number }
     };
-    let out = vm.new_array()?;
+    let out = vm.array_species_create(this, 0)?;
     flatten_into(vm, out, this, len, depth, None, Val::undef())?;
     Ok(out)
 }
@@ -5168,7 +5168,7 @@ fn array_flat_map<'gc>(
     if !vm.is_callable(mapper)? {
         return Err(vm.type_error("Array.prototype.flatMap callback is not a function"));
     }
-    let out = vm.new_array()?;
+    let out = vm.array_species_create(this, 0)?;
     flatten_into(vm, out, this, len, 1.0, Some(mapper), this_arg)?;
     Ok(out)
 }
@@ -5265,7 +5265,10 @@ fn flatten_into<'gc>(
         vm.create_data_index(out, target, element)?;
         target = next;
     }
-    vm.set_length(out, f64::from(target))
+    // Flattened indices are contiguous from zero, so an array result tracks
+    // its own length through the index-definition exotic behavior — and a
+    // non-array species result must never gain a length property at all.
+    Ok(())
 }
 
 /// `Array.prototype.at` (ECMA-262 §23.1.3.1). A negative index counts from the end.

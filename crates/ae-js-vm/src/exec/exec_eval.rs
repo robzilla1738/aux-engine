@@ -340,12 +340,22 @@ impl<'gc> Interp<'gc> {
         Ok(kind == KIND_FUNCTION)
     }
 
-    pub(crate) fn is_array(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+    pub(crate) fn is_array(&mut self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        // ECMA-262 §7.3.4 IsArray: a proxy answers with the array-ness of its
+        // target — transitively — and a revoked proxy is a TypeError, never
+        // a silent false.
         let Some(cell) = val.cell else {
             return Ok(false);
         };
         let kind = self.kind(cell)?;
-        Ok(kind == KIND_ARRAY)
+        if kind == KIND_ARRAY {
+            return Ok(true);
+        }
+        if kind == KIND_PROXY {
+            let (target, _) = self.proxy_parts(cell)?;
+            return self.is_array(target);
+        }
+        Ok(false)
     }
 
     pub(crate) fn is_regexp(&self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
@@ -901,19 +911,25 @@ impl<'gc> Interp<'gc> {
             return self.new_array();
         }
         let ctor = self.get_str(exemplar, "constructor")?;
-        // ECMA-262 §10.4.2.3 step 7: any object constructor value invites
+        // ECMA-262 §10.4.2.3 step 4: any object constructor value invites
         // the @@species read — even a non-constructor — and only the
         // resolution's own constructor check may reject it downstream.
         if self.is_object(ctor)? {
             let sp = self.get(ctor, PKey::Sym(crate::native::SYM_SPECIES), ctor)?;
-            // Null species normalizes to undefined per step 7.b, and undefined
+            // Null species normalizes to undefined per step 4.b, and undefined
             // means the default `ArrayCreate` — the branches therefore merge.
             if self.is_nullish(sp) {
                 return self.new_array();
             }
             return self.construct(sp, vec![Val::number(f64::from(len))]);
         }
-        self.new_array()
+        // Steps 5-6: undefined falls back to the default array, while any
+        // other non-object constructor value is a TypeError — a null or
+        // primitive constructor never silently degrades to ArrayCreate.
+        if self.is_undefined(ctor) {
+            return self.new_array();
+        }
+        Err(self.type_error("Array species constructor is neither an object nor undefined"))
     }
 
     /// Empty Map exotic object (ECMA-262 §24.1.1).

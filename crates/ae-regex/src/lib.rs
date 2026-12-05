@@ -115,6 +115,22 @@ impl std::error::Error for RegexError {}
 
 /// Flag set from ECMA-262 §22.2.3.1, plus the `d` (`hasIndices`) flag which does not
 /// change the match span this engine reports.
+/// Extracts the inline-modifiable `i`/`m`/`s` bits of a pattern's flags
+/// (regexp-modifiers proposal — only those three may be scoped inline).
+pub(crate) fn initial_mods(flags: Flags) -> u8 {
+    u8::from(flags.ignore_case) | u8::from(flags.multiline) << 1 | u8::from(flags.dot_all) << 2
+}
+
+/// Rebuilds a flag set with inline-scoped `i`/`m`/`s` bits applied; every
+/// non-modifiable flag passes through unchanged.
+pub(crate) fn flags_with_mods(flags: Flags, mods: u8) -> Flags {
+    let mut out = flags;
+    out.ignore_case = mods & 1 != 0;
+    out.multiline = mods & 2 != 0;
+    out.dot_all = mods & 4 != 0;
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flags {
     /// `g`

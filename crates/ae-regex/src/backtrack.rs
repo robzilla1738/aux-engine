@@ -10,15 +10,17 @@
 
 use crate::ast::{Anchor, Class, Kind, Node};
 use crate::text::{self, anchor_matches, class_matches, prev_atom, read_atom};
-use crate::{Flags, Match, RegexError};
+use crate::{Flags, Match, RegexError, flags_with_mods, initial_mods};
 
 #[derive(Debug, Clone)]
 enum Ins {
-    Char(u32),
-    Dot,
-    Class(Class),
-    Anchor(Anchor),
-    BackRef(u16),
+    /// Literal unit; the u8 is the effective `i`/`m`/`s` bitmask at this
+    /// instruction — regexp modifiers scope those flags per-instruction.
+    Char(u32, u8),
+    Dot(u8),
+    Class(Class, u8),
+    Anchor(Anchor, u8),
+    BackRef(u16, u8),
     Split {
         prefer: u32,
         alt: u32,
@@ -89,6 +91,10 @@ pub(crate) struct BacktrackProgram {
 struct Compiler {
     code: Vec<Ins>,
     flags: Flags,
+    /// Effective inline `i`/`m`/`s` bits at the emission point (bit 0
+    /// ignoreCase, bit 1 multiline, bit 2 dotAll) — adjusted by `(?ims:…)`
+    /// modifier groups, which scope flags per-instruction.
+    mods: u8,
     backward: bool,
     swap_caps: bool,
     counters: usize,
@@ -99,6 +105,7 @@ impl BacktrackProgram {
         let mut compiler = Compiler {
             code: Vec::new(),
             flags,
+            mods: initial_mods(flags),
             backward: false,
             swap_caps: false,
             counters: 0,
@@ -188,7 +195,13 @@ impl BacktrackProgram {
                     }
                     thread.pc = thread.pc.saturating_add(1);
                 }
-                Ins::Char(cp) => match eat_char(input, thread.ip, cp, self.flags, backward) {
+                Ins::Char(cp, mods) => match eat_char(
+                    input,
+                    thread.ip,
+                    cp,
+                    flags_with_mods(self.flags, mods),
+                    backward,
+                ) {
                     Some(ip) => {
                         thread.ip = ip;
                         thread.pc = thread.pc.saturating_add(1);
@@ -200,7 +213,12 @@ impl BacktrackProgram {
                         }
                     }
                 },
-                Ins::Dot => match eat_dot(input, thread.ip, self.flags, backward) {
+                Ins::Dot(mods) => match eat_dot(
+                    input,
+                    thread.ip,
+                    flags_with_mods(self.flags, mods),
+                    backward,
+                ) {
                     Some(ip) => {
                         thread.ip = ip;
                         thread.pc = thread.pc.saturating_add(1);
@@ -212,8 +230,14 @@ impl BacktrackProgram {
                         }
                     }
                 },
-                Ins::Class(class) => {
-                    match eat_class(input, thread.ip, &class, self.flags, backward) {
+                Ins::Class(class, mods) => {
+                    match eat_class(
+                        input,
+                        thread.ip,
+                        &class,
+                        flags_with_mods(self.flags, mods),
+                        backward,
+                    ) {
                         Some(ip) => {
                             thread.ip = ip;
                             thread.pc = thread.pc.saturating_add(1);
@@ -226,8 +250,8 @@ impl BacktrackProgram {
                         }
                     }
                 }
-                Ins::Anchor(kind) => {
-                    if anchor_matches(kind, input, thread.ip, self.flags) {
+                Ins::Anchor(kind, mods) => {
+                    if anchor_matches(kind, input, thread.ip, flags_with_mods(self.flags, mods)) {
                         thread.pc = thread.pc.saturating_add(1);
                     } else if let Some(next) = stack.pop() {
                         thread = next;
@@ -235,9 +259,15 @@ impl BacktrackProgram {
                         return Ok(None);
                     }
                 }
-                Ins::BackRef(group) => {
-                    match eat_backref(input, thread.ip, group, &thread.saves, self.flags, backward)
-                    {
+                Ins::BackRef(group, mods) => {
+                    match eat_backref(
+                        input,
+                        thread.ip,
+                        group,
+                        &thread.saves,
+                        flags_with_mods(self.flags, mods),
+                        backward,
+                    ) {
                         Some(ip) => {
                             thread.ip = ip;
                             thread.pc = thread.pc.saturating_add(1);
@@ -560,6 +590,7 @@ fn nullable(node: &Node) -> bool {
         Kind::Concat(parts) => parts.iter().all(nullable),
         Kind::Alt(parts) => parts.is_empty() || parts.iter().any(nullable),
         Kind::Capture { body, .. } => nullable(body),
+        Kind::Modifier { body, .. } => nullable(body),
         Kind::Repeat { min, body, max, .. } => *min == 0 || nullable(body) || max == &Some(0),
     }
 }
@@ -585,26 +616,40 @@ impl Compiler {
         match &node.kind {
             Kind::Empty => Ok(()),
             Kind::Char(cp) => {
+                let mods = self.mods;
                 for unit in expand_units(*cp, self.flags.unicode_mode(), self.backward) {
-                    self.emit(Ins::Char(unit))?;
+                    self.emit(Ins::Char(unit, mods))?;
                 }
                 Ok(())
             }
             Kind::Dot => {
-                self.emit(Ins::Dot)?;
+                let mods = self.mods;
+                self.emit(Ins::Dot(mods))?;
                 Ok(())
             }
             Kind::Class(class) => {
-                self.emit(Ins::Class(class.clone()))?;
+                let mods = self.mods;
+                self.emit(Ins::Class(class.clone(), mods))?;
                 Ok(())
             }
             Kind::Anchor(kind) => {
-                self.emit(Ins::Anchor(*kind))?;
+                let mods = self.mods;
+                self.emit(Ins::Anchor(*kind, mods))?;
                 Ok(())
             }
             Kind::BackRef(group) => {
-                self.emit(Ins::BackRef(*group))?;
+                let mods = self.mods;
+                self.emit(Ins::BackRef(*group, mods))?;
                 Ok(())
+            }
+            Kind::Modifier { set, clear, body } => {
+                // The modifier scopes over the body only — save/restore the
+                // effective bitmask around the recursive emission.
+                let saved = self.mods;
+                self.mods = (self.mods | set) & !clear;
+                let out = self.node(body);
+                self.mods = saved;
+                out
             }
             Kind::Concat(parts) => {
                 for part in parts {

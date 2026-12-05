@@ -62,6 +62,18 @@ pub enum Kind {
         /// Assertion body.
         body: Box<Node>,
     },
+    /// `(?flags:...)` / `(?flags-flags:...)` regexp modifiers — the body is
+    /// compiled with the flag adjustments applied over the enclosing flags.
+    /// Bits: 1 = ignoreCase, 2 = multiline, 4 = dotAll (the only flags the
+    /// regexp-modifiers proposal allows inline).
+    Modifier {
+        /// Flags switched on inside the group.
+        set: u8,
+        /// Flags switched off inside the group.
+        clear: u8,
+        /// Group body.
+        body: Box<Node>,
+    },
 }
 
 /// A character class, possibly negated, possibly containing shorthands.

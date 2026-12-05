@@ -211,7 +211,111 @@ impl Parser {
         }))
     }
 
+    /// Lookahead scan for regexp-modifier flag lists at the current position
+    /// (just after `(?`). Returns `(set, clear)` bitmasks — bit 0 ignoreCase,
+    /// bit 1 multiline, bit 2 dotAll — and consumes the flags only when the
+    /// scan ends at the `:` of a well-formed modifier group. Anything else
+    /// leaves the cursor untouched so the ordinary group arms (and their
+    /// errors) apply.
+    fn scan_modifier_flags(&mut self) -> Option<(u8, u8)> {
+        let start = self.i;
+        let bits = |cp: u32| -> Option<u8> {
+            match char::from_u32(cp)? {
+                'i' => Some(1),
+                'm' => Some(2),
+                's' => Some(4),
+                _ => None,
+            }
+        };
+        let mut set = 0u8;
+        let mut clear = 0u8;
+        let mut dash_seen = false;
+        let mut scan = start;
+        loop {
+            let cp = *self.units.get(scan)?;
+            if cp == u32::from(':') {
+                break;
+            }
+            if cp == u32::from('-') && !dash_seen {
+                dash_seen = true;
+                scan += 1;
+                continue;
+            }
+            let bit = bits(cp)?;
+            scan += 1;
+            if dash_seen {
+                clear |= bit;
+            } else {
+                set |= bit;
+            }
+        }
+        // Well-formedness: at least one flag overall, no overlap between the
+        // sides, and the `-` may not dangle without cleared flags. Malformed
+        // shapes fall through to the generic unsupported-group error.
+        if set == 0 && clear == 0 {
+            return None;
+        }
+        if set & clear != 0 {
+            return None;
+        }
+
+        // Duplicate flags on one side are a syntax error per the proposal,
+        // but detecting them needs the pre-merge scan — the bitmask merge
+        // above collapses them, so scan once more strictly.
+        let mut seen_set = 0u8;
+        let mut seen_clear = 0u8;
+        let mut in_clear = false;
+        let mut pos = start;
+        while pos < scan {
+            let cp = self.units[pos];
+            if cp == u32::from('-') {
+                in_clear = true;
+                pos += 1;
+                continue;
+            }
+            let bit = bits(cp)?;
+            if in_clear {
+                if seen_clear & bit != 0 {
+                    return None;
+                }
+                seen_clear |= bit;
+            } else {
+                if seen_set & bit != 0 {
+                    return None;
+                }
+                seen_set |= bit;
+            }
+            pos += 1;
+        }
+        self.i = scan;
+        Some((set, clear))
+    }
+
     fn ext_group(&mut self) -> Result<Node, RegexError> {
+        // `(?flags:...)` / `(?flags-flags:...)` — regexp modifiers. Only
+        // `i`, `m`, `s` may appear, each at most once per side; a flag may
+        // not appear on both sides. `(?:` is handled by the ordinary
+        // non-capturing arm below, so a modifier group always carries at
+        // least one set or cleared flag before its colon.
+        if let Some((set, clear)) = self.scan_modifier_flags() {
+            self.expect(':')?;
+            // The fold-image of a class inside the group is built with the
+            // modified flags — scope the parser's own flag set over the body
+            // so range expansion and char canonicalization see them.
+            let saved = self.flags;
+            self.flags.ignore_case = (self.flags.ignore_case || set & 1 != 0) && clear & 1 == 0;
+            self.flags.multiline = (self.flags.multiline || set & 2 != 0) && clear & 2 == 0;
+            self.flags.dot_all = (self.flags.dot_all || set & 4 != 0) && clear & 4 == 0;
+            let body = self.disjunction();
+            self.flags = saved;
+            let body = body?;
+            self.expect(')')?;
+            return Ok(self.node(Kind::Modifier {
+                set,
+                clear,
+                body: Box::new(body),
+            }));
+        }
         let sig = self.eat();
         match sig.map(|c| char::from_u32(c).unwrap_or('\u{FFFD}')) {
             Some(':') => {

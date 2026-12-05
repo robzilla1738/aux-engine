@@ -17,7 +17,7 @@ use std::collections::HashSet;
 
 use crate::ast::{Anchor, Class, Kind, Node};
 use crate::text::{self, anchor_matches, class_matches, prev_atom, read_atom};
-use crate::{Flags, Match, RegexError};
+use crate::{Flags, Match, RegexError, flags_with_mods, initial_mods};
 
 /// Copies of a quantifier body the NFA is willing to unroll. Wider bodies
 /// decline to the backtracker, which counts repetitions without cloning states.
@@ -38,6 +38,9 @@ enum State {
     Consume {
         pred: Pred,
         next: u32,
+        /// Effective inline `i`/`m`/`s` bits at this state — regexp modifiers
+        /// scope those flags per-instruction.
+        mods: u8,
     },
     Save {
         slot: u16,
@@ -46,6 +49,7 @@ enum State {
     Anchor {
         kind: Anchor,
         next: u32,
+        mods: u8,
     },
     Look {
         ahead: bool,
@@ -69,6 +73,9 @@ struct Frag {
 struct Compiler {
     states: Vec<State>,
     flags: Flags,
+    /// Effective inline `i`/`m`/`s` bits at the emission point — adjusted
+    /// by `(?ims:…)` modifier groups.
+    mods: u8,
     backward: bool,
     swap_caps: bool,
 }
@@ -87,6 +94,7 @@ impl Nfa {
         let mut compiler = Compiler {
             states: Vec::new(),
             flags,
+            mods: initial_mods(flags),
             backward: false,
             swap_caps: false,
         };
@@ -217,10 +225,16 @@ impl Nfa {
                         entered: false,
                     });
                 }
-                State::Consume { pred, next } => {
+                State::Consume { pred, next, mods } => {
                     if edge == 0 {
                         bump_edge(&mut stack);
-                        if let Some(new_ip) = advance(input, at, &pred, self.flags, backward) {
+                        if let Some(new_ip) = advance(
+                            input,
+                            at,
+                            &pred,
+                            flags_with_mods(self.flags, mods),
+                            backward,
+                        ) {
                             stack.push(Frame {
                                 state: next,
                                 ip: new_ip,
@@ -251,10 +265,10 @@ impl Nfa {
                         mark_failed(&mut stack, &mut active, failed);
                     }
                 }
-                State::Anchor { kind, next } => {
+                State::Anchor { kind, next, mods } => {
                     if edge == 0 {
                         bump_edge(&mut stack);
-                        if anchor_matches(kind, input, at, self.flags) {
+                        if anchor_matches(kind, input, at, flags_with_mods(self.flags, mods)) {
                             stack.push(Frame {
                                 state: next,
                                 ip: at,
@@ -454,11 +468,19 @@ impl Compiler {
                 let state = self.add(State::Anchor {
                     kind: *kind,
                     next: u32::MAX,
+                    mods: self.mods,
                 });
                 Some(Frag {
                     start: state,
                     outs: vec![Out::Next(state)],
                 })
+            }
+            Kind::Modifier { set, clear, body } => {
+                let saved = self.mods;
+                self.mods = (self.mods | set) & !clear;
+                let out = self.node(body);
+                self.mods = saved;
+                out
             }
             Kind::BackRef(_) => None,
             Kind::Concat(parts) => {
@@ -654,6 +676,7 @@ impl Compiler {
     fn consume(&mut self, pred: Pred) -> Frag {
         let state = self.add(State::Consume {
             pred,
+            mods: self.mods,
             next: u32::MAX,
         });
         Frag {

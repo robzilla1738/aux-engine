@@ -9603,7 +9603,17 @@ fn install_date<'gc>(
         function_proto,
         false,
     )?;
-    def_sym(scope, proto, SYM_TO_PRIMITIVE, top)?;
+    // ECMA-262 §19.4.3.4: unlike the writable symbol-keyed methods, the
+    // Symbol prototype's @@toPrimitive is non-writable.
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_PRIMITIVE),
+        top,
+        false,
+        false,
+        true,
+    )?;
     Ok((proto, date_ctor))
 }
 
@@ -10058,7 +10068,17 @@ fn install_symbol_prototype<'gc>(
         function_proto,
         false,
     )?;
-    def_sym(scope, proto, SYM_TO_PRIMITIVE, to_primitive)?;
+    // ECMA-262 §19.4.3.4: the Symbol prototype's @@toPrimitive is
+    // non-writable, unlike the writable symbol-keyed methods def_sym serves.
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_PRIMITIVE),
+        to_primitive,
+        false,
+        false,
+        true,
+    )?;
     def_brand(scope, proto, string_proto, "Symbol")?;
     Ok(proto)
 }

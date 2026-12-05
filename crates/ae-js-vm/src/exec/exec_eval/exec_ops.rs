@@ -4483,7 +4483,7 @@ impl<'gc> Interp<'gc> {
         loop {
             let result = self.call_value(next, iter, &[], CallMode::Call)?;
             if !self.is_object(result)? {
-                self.iter_close(iter)?;
+                // IteratorStep's own TypeError — the spec closes nothing here.
                 return Err(self.type_error("Iterator result is not an object"));
             }
             let (done, entry) = self.iterator_result_pair(result)?;
@@ -4491,25 +4491,24 @@ impl<'gc> Interp<'gc> {
                 break;
             }
             if !self.is_object(entry)? {
-                self.iter_close(iter)?;
-                return Err(self.type_error("Iterator entry is not an object"));
+                let fail = self.type_error("Iterator entry is not an object");
+                return Err(self.close_on_fail(iter, fail));
             }
             let key = match self.get_str(entry, "0") {
                 Ok(key) => key,
-                Err(fail) => {
-                    let _ = self.iter_close(iter);
-                    return Err(fail);
-                }
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
             };
             let value = match self.get_str(entry, "1") {
                 Ok(value) => value,
-                Err(fail) => {
-                    let _ = self.iter_close(iter);
-                    return Err(fail);
-                }
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
             };
-            let key = self.to_property_key(key)?;
-            self.create_data_property_or_throw(obj, &key, value)?;
+            let key = match self.to_property_key(key) {
+                Ok(key) => key,
+                Err(fail) => return Err(self.close_on_fail(iter, fail)),
+            };
+            if let Err(fail) = self.create_data_property_or_throw(obj, &key, value) {
+                return Err(self.close_on_fail(iter, fail));
+            }
         }
         Ok(obj)
     }

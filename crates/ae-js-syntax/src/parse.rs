@@ -3036,12 +3036,28 @@ fn reject_duplicate_or_strict_params(
     params: &[BindingElement],
     rest: Option<&Binding>,
 ) -> Result<(), SyntaxError> {
-    let mut names = Vec::new();
+    // Reached only when the function is strict-directive or carries
+    // non-simple formals — exactly the configurations where duplicates are
+    // early errors (ECMA-262 §14.1.2). Strict formals additionally forbid
+    // binding `eval` or `arguments` (§14.1.1), which sloppy simple formals
+    // may still use.
+    let mut names: Vec<String> = Vec::new();
     for param in params {
         collect_binding(&param.binding, &mut names)?;
     }
     if let Some(rest) = rest {
         collect_binding(rest, &mut names)?;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for name in &names {
+        if seen.iter().any(|found| *found == name) {
+            return Err(SyntaxError {
+                message: format!("duplicate formal parameter '{name}'"),
+                line: 0,
+                column: 0,
+            });
+        }
+        seen.push(name.as_str());
     }
     Ok(())
 }

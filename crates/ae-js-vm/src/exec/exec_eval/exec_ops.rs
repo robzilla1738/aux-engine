@@ -5777,8 +5777,22 @@ impl<'gc> Interp<'gc> {
                 self.finish_iter(cell)?;
                 return self.iter_result(Val::undef(), true);
             };
-            self.bump_iter(cell)?;
-            let text = String::from_utf16_lossy(&[unit]);
+            // String iteration yields code points, not code units: a lead
+            // surrogate followed by a trail surrogate forms one iteration
+            // value and consumes both units (ECMA-262 §22.1.5.1 — the same
+            // stepping `%StringIteratorPrototype%.next` performs).
+            let pair = units.get(value::u32_as_usize(index) + 1).copied();
+            let width = if (0xD800..=0xDBFF).contains(&unit)
+                && pair.is_some_and(|trail| (0xDC00..=0xDFFF).contains(&trail))
+            {
+                2
+            } else {
+                1
+            };
+            for _ in 0..width {
+                self.bump_iter(cell)?;
+            }
+            let text = String::from_utf16_lossy(&units[value::u32_as_usize(index)..][..width]);
             let value = self.new_string(&text)?;
             return self.iter_result(value, false);
         }

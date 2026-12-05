@@ -1701,7 +1701,13 @@ impl Compiler {
     fn bind_for_left(&mut self, left: &ForLeft, src: u32) -> Result<(), CompileError> {
         match left {
             ForLeft::Decl { kind, binding } => {
-                if matches!(kind, VarKind::Let | VarKind::Const) {
+                // Using bindings declare per iteration exactly as let/const
+                // do — the fresh-binding closure capture semantics are the
+                // same even though acquisition itself is immutable.
+                if matches!(
+                    kind,
+                    VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+                ) {
                     self.declare_binding(binding, *kind)?;
                 }
                 self.bind(binding, src, dest_kind(*kind))

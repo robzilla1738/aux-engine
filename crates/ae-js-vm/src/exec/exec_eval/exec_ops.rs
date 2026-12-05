@@ -5640,9 +5640,15 @@ impl<'gc> Interp<'gc> {
         // ECMA-262 §7.4.9 IteratorClose invokes `return` on every call —
         // there is no close latch in the spec. Engine-internal exhaustion
         // state gates only implicit iteration, never explicit closes.
+        // GetMethod semantics (ECMA-262 §7.4.6 with §7.3.9): a nullish
+        // return member means no close method at all, while a non-callable
+        // non-nullish one is a TypeError — never a silent skip.
         let ret = self.get_str(iter, "return")?;
-        if !self.is_callable(ret)? {
+        if self.is_nullish(ret) {
             return Ok(());
+        }
+        if !self.is_callable(ret)? {
+            return Err(self.type_error("iterator return method is not callable"));
         }
         self.mark_closed(iter)?;
         let result = self.call_value(ret, iter, &[], CallMode::Call)?;

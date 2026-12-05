@@ -9348,6 +9348,12 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Vec<String>, Fail<'gc>> {
         let kind = self.kind(cell)?;
         let mut keys = Vec::new();
+        // RegExp `lastIndex` is an own data property created at construction,
+        // so it heads the chronological string-key order even though the
+        // value rides the cell's number slot (ECMA-262 §22.2.3.1).
+        if kind == KIND_REGEXP {
+            keys.push("lastIndex".to_owned());
+        }
         if kind == KIND_TYPED_ARRAY {
             let count = self.typed_array_key_count(cell)?;
             for index in 0..count {

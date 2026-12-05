@@ -673,6 +673,7 @@ pub(crate) struct Boot {
     pub date_proto: Root<JsCell>,
     pub promise_ctor: Root<JsCell>,
     pub error_ctor: Root<JsCell>,
+    pub object_ctor: Root<JsCell>,
     pub aggregate_error_proto: Root<JsCell>,
     pub suppressed_error_proto: Root<JsCell>,
     pub typed_array_proto: Root<JsCell>,
@@ -2915,6 +2916,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         date_proto: scope.root(date_proto)?,
         promise_ctor: scope.root(promise_ctor)?,
         error_ctor: scope.root(error_ctor)?,
+        object_ctor: scope.root(object_ctor)?,
         aggregate_error_proto: scope.root(aggregate_error_proto)?,
         suppressed_error_proto: scope.root(suppressed_error_proto)?,
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
@@ -3647,9 +3649,15 @@ fn object_ctor<'gc>(
     construct: bool,
     new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    // Spec: ECMA-262 §20.1.1.1. Both `Object(value)` and `new Object(value)`
-    // return `ToObject(value)` for every non-nullish input; only nullish or
-    // absent input creates a fresh ordinary object.
+    // Spec: ECMA-262 §20.1.1.1. Construction through a divergent NewTarget —
+    // a subclass or Reflect.construct receiver — takes step 1's
+    // OrdinaryCreateFromConstructor path and the value argument is ignored
+    // entirely; only direct `new Object` and plain calls consult it, and
+    // those return `ToObject(value)` for every non-nullish input.
+    if construct && vm.is_object(new_target)? && !vm.is_object_ctor(new_target)? {
+        let obj = vm.new_object()?;
+        return apply_new_target(vm, obj, new_target);
+    }
     if !vm.is_nullish(value) {
         return vm.to_object(value);
     }

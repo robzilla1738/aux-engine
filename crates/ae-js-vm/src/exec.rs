@@ -571,6 +571,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("promise.proto", &boot.promise_proto),
         ("promise.ctor", &boot.promise_ctor),
         ("error.ctor", &boot.error_ctor),
+        ("object.ctor", &boot.object_ctor),
         ("date.proto", &boot.date_proto),
         ("aggregate.error.proto", &boot.aggregate_error_proto),
         ("typed.array.proto", &boot.typed_array_proto),

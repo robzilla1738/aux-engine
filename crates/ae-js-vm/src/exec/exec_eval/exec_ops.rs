@@ -5614,6 +5614,19 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
+    /// True when `value` is the realm's own Object constructor — the spec's
+    /// "NewTarget is the active function" test for `new Object` dispatch.
+    pub(crate) fn is_object_ctor(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let cell = self
+            .scope
+            .handle_from_named_root::<JsCell>("object.ctor")
+            .map_err(fail_gc)?;
+        Ok(value
+            .cell
+            .map(|target| target.compressed().raw() == cell.compressed().raw())
+            .unwrap_or(false))
+    }
+
     /// Lazily built per-kind iterator prototype (e.g. %MapIteratorPrototype%):
     /// an ordinary object chaining to the iterator root with only a
     /// @@toStringTag of its own, cached on the root so the identity is

@@ -636,7 +636,7 @@ mod tests {
         // Spec: ECMA-262 §24.1.1–§24.1.3 (Map constructor, prototype methods, size, @@toStringTag).
         for source in [
             "typeof Map === 'function'",
-            "Map.length === 1",
+            "Map.length === 0",
             "new Map().size === 0",
             "new Map(null).size === 0",
             "new Map(undefined).size === 0",
@@ -791,7 +791,7 @@ mod tests {
         // Spec: ECMA-262 §24.2.1–§24.2.3.
         for source in [
             "typeof Set === 'function'",
-            "Set.length === 1",
+            "Set.length === 0",
             "new Set().size === 0",
             "new Set(null).size === 0",
             "new Set(undefined).size === 0",

@@ -9564,7 +9564,7 @@ fn install_set<'gc>(
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
-    let ctor = ctor(scope, "Set", 1, N_SET, function_proto, proto)?;
+    let ctor = ctor(scope, "Set", 0, N_SET, function_proto, proto)?;
     install(
         scope,
         proto,
@@ -9668,7 +9668,7 @@ fn install_map<'gc>(
     string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
-    let ctor = ctor(scope, "Map", 1, N_MAP, function_proto, proto)?;
+    let ctor = ctor(scope, "Map", 0, N_MAP, function_proto, proto)?;
     install(
         scope,
         proto,

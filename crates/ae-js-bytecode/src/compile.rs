@@ -4185,6 +4185,21 @@ fn bound_names(binding: &Binding, out: &mut Vec<String>) {
 }
 
 fn reject_bare_lexical(stmt: &Stmt, strict: bool, loop_body: bool) -> Result<(), CompileError> {
+    // ECMA-262 §14.6.1/§14.7.1.1: IsLabelledFunction is an early error in
+    // every single-statement body position regardless of language mode —
+    // the sloppy if-clause allowance covers only bare declarations, never
+    // label-wrapped ones.
+    let mut peeled = stmt;
+    let mut labelled = false;
+    while let Stmt::Label { body, .. } = peeled {
+        labelled = true;
+        peeled = body;
+    }
+    if labelled && matches!(peeled, Stmt::Function { .. }) {
+        return Err(err(
+            "labelled function declaration is not allowed in a single-statement context",
+        ));
+    }
     match stmt {
         Stmt::Var {
             kind: VarKind::Let | VarKind::Const,

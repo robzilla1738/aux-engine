@@ -1913,25 +1913,36 @@ impl<'gc> Interp<'gc> {
         func: Val<'gc>,
         getter: bool,
     ) -> Result<(), Fail<'gc>> {
-        let Some(cell) = obj.cell else {
+        if obj.cell.is_none() {
             return Err(self.type_error("Cannot define a property on a primitive"));
-        };
-        if self.kind(cell)? == KIND_TYPED_ARRAY && self.typed_numeric_index(key).is_some() {
-            return Err(self.type_error("Cannot define an accessor on a typed array index"));
         }
-        if let Some(view) = self.prop_at(cell, key)? {
-            if !view.configurable {
-                return Err(self.type_error("Cannot redefine property"));
-            }
-        } else if !self.flags(cell)?.1 {
-            return Err(self.type_error("Cannot add property to a non-extensible object"));
-        }
+        // ECMA-262 §B.2.2.1-2: the legacy accessors define through
+        // DefinePropertyOrThrow, so proxy traps observe the defineProperty
+        // call and [[DefineOwnProperty]] validation applies wholesale —
+        // non-extensible receivers, non-configurable collisions, and typed
+        // array indices all reject through the shared path. Legacy accessors
+        // are enumerable and configurable by specification.
         let (getter_func, setter_func) = if getter {
             (Some(func), None)
         } else {
             (None, Some(func))
         };
-        self.def_accessor(obj, key, getter_func, setter_func, true)
+        let defined = self.define_own_property(
+            obj,
+            key,
+            crate::exec::PropertyDesc {
+                value: None,
+                writable: None,
+                getter: getter_func,
+                setter: setter_func,
+                enumerable: Some(true),
+                configurable: Some(true),
+            },
+        )?;
+        if !defined {
+            return Err(self.type_error("Cannot define accessor on the receiver"));
+        }
+        Ok(())
     }
 
     /// `SetIntegrityLevel` (ECMA-262 §10.1.4.4 fragment): prevent extensions,

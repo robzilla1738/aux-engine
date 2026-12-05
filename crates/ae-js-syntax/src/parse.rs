@@ -494,7 +494,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_stmt(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
-        if self.cur_is("using") {
+        if self.cur_is_exact("using") {
             let mark = self.mark();
             self.advance()?;
             if self.ident_text().is_some() {
@@ -617,7 +617,7 @@ impl<'a> Parser<'a> {
             };
             self.advance()?;
             let binding = self.parse_binding(depth + 1, kind != VarKind::Var)?;
-            if self.at_kw(Kw::In) || self.cur_is("of") {
+            if self.at_kw(Kw::In) || self.cur_is_exact("of") {
                 return self.finish_for_each(depth, ForLeft::Decl { kind, binding }, is_await);
             }
             let init_expr = if self.bump_if(Tok::Eq)? {
@@ -625,7 +625,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            if self.at_kw(Kw::In) || self.cur_is("of") {
+            if self.at_kw(Kw::In) || self.cur_is_exact("of") {
                 if init_expr.is_some() {
                     return Err(self.err("for-in/of declaration cannot have an initializer"));
                 }
@@ -642,7 +642,7 @@ impl<'a> Parser<'a> {
             return self.finish_c_for(depth, Some(ForInit::Decl { kind, decls }));
         }
         let expr = self.parse_expression(depth + 1, false)?;
-        if self.at_kw(Kw::In) || self.cur_is("of") {
+        if self.at_kw(Kw::In) || self.cur_is_exact("of") {
             return self.finish_for_each(depth, ForLeft::Expr(expr), is_await);
         }
         self.expect(Tok::Semi, "';'")?;
@@ -655,7 +655,7 @@ impl<'a> Parser<'a> {
         left: ForLeft,
         is_await: bool,
     ) -> Result<Stmt, SyntaxError> {
-        let of = self.cur_is("of");
+        let of = self.cur_is_exact("of");
         if of {
             self.advance()?;
         } else if !self.eat_kw(Kw::In)? {
@@ -1152,7 +1152,7 @@ impl<'a> Parser<'a> {
         self.depth(depth)?;
         self.advance()?;
         if self.bump_if(Tok::Dot)? {
-            if self.cur_is("target") {
+            if self.cur_is_exact("target") {
                 self.advance()?;
                 return Ok(Expr::NewTarget);
             }
@@ -2389,11 +2389,11 @@ impl<'a> Parser<'a> {
             }
             self.rewind(mark);
         }
-        if self.cur_is("get") || self.cur_is("set") {
+        if self.cur_is_exact("get") || self.cur_is_exact("set") {
             let exact = (self.cur_is("get") && self.cur_is_exact("get"))
                 || (self.cur_is("set") && self.cur_is_exact("set"));
             let mark = self.mark();
-            let which = if self.cur_is("get") {
+            let which = if self.cur_is_exact("get") {
                 MethodKind::Getter
             } else {
                 MethodKind::Setter

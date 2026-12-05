@@ -4460,8 +4460,14 @@ fn set_proto_builtin<'gc>(
     obj: Val<'gc>,
     proto: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    // Spec: ECMA-262 §20.1.2.23 — null and undefined receivers throw through
+    // RequireObjectCoercible, but every other primitive passes straight
+    // through unchanged; only objects reach [[SetPrototypeOf]].
+    if vm.is_nullish(obj) {
+        return Err(vm.type_error("Object.setPrototypeOf called on null or undefined"));
+    }
     if !vm.is_object(obj)? {
-        return Err(vm.type_error("Object.setPrototypeOf called on non-object"));
+        return Ok(obj);
     }
     vm.set_prototype(obj, proto, true)?;
     Ok(obj)

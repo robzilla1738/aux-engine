@@ -179,6 +179,7 @@ struct Parser<'a> {
     /// is a reserved identifier there even though await expressions are not
     /// valid either (ECMA-262 §15.7.14 early errors).
     in_static_block: bool,
+    active_labels: Vec<String>,
     /// Set while parsing a single-statement body (`if`/`for`/`while`/`with`
     /// bodies and labels): lexical declarations are not statements, so `let`
     /// there is an identifier in sloppy mode — `for (;;) let\n{}` parses as
@@ -201,6 +202,7 @@ impl<'a> Parser<'a> {
             in_async: false,
             in_generator: false,
             in_static_block: false,
+            active_labels: Vec::new(),
             no_lexical_decl: false,
             no_fn_decl: false,
         })
@@ -537,8 +539,18 @@ impl<'a> Parser<'a> {
 
     fn parse_label(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         let name = self.take_name(false, false)?;
+        // ECMA-262 §14.13.1: a label may not duplicate any label enclosing
+        // it within the same function — the restriction is lexical, so
+        // intervening blocks and loops do not lift it, though function
+        // boundaries reset the active set entirely.
+        if self.active_labels.contains(&name) {
+            return Err(self.err(format!("duplicate label '{name}'")));
+        }
         self.expect(Tok::Colon, "':'")?;
-        let body = self.parse_body_stmt(depth)?;
+        self.active_labels.push(name.clone());
+        let body = self.parse_body_stmt(depth);
+        self.active_labels.pop();
+        let body = body?;
         Ok(Stmt::Label {
             name,
             body: Box::new(body),
@@ -989,6 +1001,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_return(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        // ECMA-262 §15.7.14: a class static block is not a function body for
+        // `return` — the statement may not cross the block boundary even when
+        // the class itself sits inside a function. Nested functions clear
+        // the flag on entry, so their own returns parse unaffected.
+        if self.in_static_block {
+            return Err(self.err("'return' is not allowed in a class static block"));
+        }
         self.advance()?;
         let argument = if self.cur.newline_before
             || matches!(self.cur.kind, Tok::Semi | Tok::RBrace | Tok::Eof)
@@ -1878,6 +1897,7 @@ impl<'a> Parser<'a> {
         self.in_async = is_async;
         let outer_static = self.in_static_block;
         self.in_static_block = false;
+        let outer_labels_arrow = std::mem::take(&mut self.active_labels);
         let parsed = (|| {
             if self.cur.kind == Tok::LBrace {
                 self.advance()?;
@@ -1892,6 +1912,7 @@ impl<'a> Parser<'a> {
         })();
         self.in_static_block = outer_static;
         self.in_async = outer_async;
+        self.active_labels = outer_labels_arrow;
         let (mut body, expression, strict) = parsed?;
         if strict && params_are_non_simple(&params, rest.as_deref()) {
             return Err(
@@ -2301,6 +2322,7 @@ impl<'a> Parser<'a> {
         self.in_async = false;
         let outer_generator_params = self.in_generator;
         self.in_generator = false;
+        let outer_labels = std::mem::take(&mut self.active_labels);
         self.expect(Tok::LParen, "'('")?;
         let params_result = self.parse_params(depth + 1);
         self.in_generator = outer_generator_params;
@@ -2322,6 +2344,7 @@ impl<'a> Parser<'a> {
         self.in_async = outer_async;
         self.in_generator = outer_generator;
         self.in_static_block = outer_static_fn;
+        self.active_labels = outer_labels;
         let mut body = body_result?;
         self.expect(Tok::RBrace, "'}'")?;
         let directive = has_use_strict(&body);

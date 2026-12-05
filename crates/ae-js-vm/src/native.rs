@@ -7212,18 +7212,31 @@ fn str_replace_all<'gc>(
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let text = vm.string_of(this)?;
+    // ECMA-262 §22.1.3.14 steps 2-3 ordering: every observable step on the
+    // search value — IsRegExp, the flags read and validation, the @@replace
+    // lookup — precedes the very first conversion of the receiver or the
+    // replacement, so a poisoned toString never fires when the flags check
+    // throws. The flags themselves pass RequireObjectCoercible before
+    // ToString: null or undefined reject as TypeError rather than
+    // stringifying into "null"/"undefined".
+    // Only objects carry an observable protocol: primitive search values
+    // skip IsRegExp, the flags read, and the @@replace lookup entirely, so
+    // a Symbol.replace getter planted on a primitive prototype never fires.
     if vm.is_object(search)? {
         if vm.is_regexp_spec(search)? {
-            let (_, flags) = vm.regexp_source(search)?;
+            let flags_val = vm.get_str(search, "flags")?;
+            if vm.is_nullish(flags_val) {
+                return Err(vm.type_error("replaceAll requires a global regular expression"));
+            }
+            let flags = vm.to_string(flags_val)?;
             if !flags.contains('g') {
                 return Err(vm.type_error("replaceAll requires a global regular expression"));
             }
         }
-        // ECMA-262 §22.1.3.14 step 3.c-d: the @@replace method decides —
-        // inherited or own — and only its absence falls through to the
-        // string-search path, where the search value stringifies. An own
-        // undefined shadow therefore disables the regexp protocol entirely.
+        // Step 2.c-d: the @@replace method decides — inherited or own — and
+        // only its absence falls through to the string-search path, where
+        // the search value stringifies. An own undefined shadow therefore
+        // disables the regexp protocol entirely.
         let sym = crate::exec::PKey::Sym(SYM_REPLACE);
         let replacer = vm.get(search, sym, search)?;
         if !vm.is_undefined(replacer) && !vm.is_null(replacer) {
@@ -7233,6 +7246,7 @@ fn str_replace_all<'gc>(
             return vm.call_value(replacer, search, &[this, replace], CallMode::Call);
         }
     }
+    let text = vm.string_of(this)?;
     let needle = vm.to_string(search)?;
     // ECMA-262 §22.1.3.14 step 6: a non-callable replacement converts to a
     // string exactly once, before any match is found — repeating the

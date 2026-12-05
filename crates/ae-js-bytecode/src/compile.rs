@@ -1520,6 +1520,29 @@ impl Compiler {
     }
 
     fn compile_label(&mut self, name: &str, body: &Stmt) -> Result<(), CompileError> {
+        // ECMA-262 §14.13.1: a LabelledItem is only ever a Statement or —
+        // in sloppy mode, per Annex B.3.2 — a plain function declaration.
+        // Generators, async functions, classes, and lexical declarations
+        // are early errors in every mode.
+        let mut probe = body;
+        while let Stmt::Label { body: inner, .. } = probe {
+            probe = inner;
+        }
+        match probe {
+            Stmt::Function { func, .. } if func.is_generator || func.is_async => {
+                return Err(err(
+                    "labelled function declarations must be plain functions",
+                ));
+            }
+            Stmt::Class(_)
+            | Stmt::Var {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            } => {
+                return Err(err("lexical declarations cannot appear as labelled items"));
+            }
+            _ => {}
+        }
         let mut labels = vec![name.to_owned()];
         let mut current = body;
         while let Stmt::Label { name, body } = current {

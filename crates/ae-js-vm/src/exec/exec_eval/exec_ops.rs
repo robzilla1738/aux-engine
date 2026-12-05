@@ -1005,6 +1005,16 @@ impl<'gc> Interp<'gc> {
         if let Some(cell) = obj.cell {
             let kind = self.kind(cell)?;
             if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+                // OrdinarySetWithOwnDescriptor (ECMA-262 §10.1.9.2 step 3.a):
+                // a [[Set]] against a non-writable length fails immediately —
+                // before the define-path validation that would accept a
+                // same-value write as a no-op.
+                if kind == KIND_ARRAY {
+                    let writable = self.scope.get(cell).map_err(fail_gc)?.length_writable;
+                    if !writable {
+                        return Err(self.type_error("Cannot assign to read-only array length"));
+                    }
+                }
                 if self.define_own_property(
                     obj,
                     &PKey::Str("length".to_owned()),

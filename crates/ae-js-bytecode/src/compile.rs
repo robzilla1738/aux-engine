@@ -3958,6 +3958,26 @@ impl Compiler {
                 }
                 _ => None,
             };
+            // ECMA-262 §13.15.2 step 1–2: the member reference — object,
+            // key expression, and the ToPropertyKey conversion — completes
+            // before the right-hand side evaluates, so a throwing key or a
+            // mutating getter cannot observe the value mid-computation.
+            let member_memo = match peel(left) {
+                Expr::Member {
+                    object,
+                    property,
+                    optional,
+                    ..
+                } if !*optional && !matches!(peel(object), Expr::Super) => {
+                    // The key expression evaluates with the reference but
+                    // its ToPropertyKey conversion defers into the write —
+                    // after the right-hand side (ECMA-262 §13.3.4/§13.15.2).
+                    let obj = self.compile_expr(object)?;
+                    let key = self.compile_expr(property)?;
+                    Some((obj, key))
+                }
+                _ => None,
+            };
             let value = match peel(left) {
                 Expr::Ident(name) => self.compile_expr_infer(right, name)?,
                 _ => self.compile_expr(right)?,
@@ -3967,6 +3987,12 @@ impl Compiler {
                 self.emit(Op::SetNameRef {
                     name: name_id,
                     ref_obj: base,
+                    src: value,
+                });
+            } else if let Some((obj, key)) = member_memo {
+                self.emit(Op::SetProp {
+                    obj,
+                    key,
                     src: value,
                 });
             } else {

@@ -1058,19 +1058,14 @@ impl<'gc> Interp<'gc> {
         let own_keys = self.own_property_keys(promises)?;
         let mut index = 0.0_f64;
         for key in &own_keys {
-            // Only string keys participate — symbols are outside the keyed
-            // combinator contract.
-            let PKey::Str(name) = key else {
-                continue;
-            };
             let Some(desc) = self.own_property(promises, key)? else {
                 continue;
             };
             if !desc.enumerable {
                 continue;
             }
-            let key_string = self.new_string(name)?;
-            self.create_data_push(keys_array, key_string)?;
+            let key_value = self.key_value(key)?;
+            self.create_data_push(keys_array, key_value)?;
             let value = self.get(promises, key.clone(), promises)?;
             let values = self.combinator_values(state)?;
             self.create_data_push(values, Val::undef())?;

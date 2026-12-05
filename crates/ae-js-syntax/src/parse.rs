@@ -1880,6 +1880,12 @@ impl<'a> Parser<'a> {
         if strict {
             propagate_strict(&mut body);
             enforce_strict_list(&body)?;
+            for param in &params {
+                enforce_strict_binding(&param.binding)?;
+            }
+            if let Some(rest) = rest.as_deref() {
+                enforce_strict_binding(rest)?;
+            }
         }
         // Arrow formal parameters are UniqueFormalParameters even when the body
         // is non-strict and every parameter is simple (ECMA-262 §14.2.1).
@@ -2266,6 +2272,19 @@ impl<'a> Parser<'a> {
         let strict = strict_inherit || directive;
         if strict {
             enforce_strict_list(&body)?;
+            // ECMA-262 §14.1.2 static semantics: a strict function may not
+            // be named nor bind a parameter named `eval` or `arguments` —
+            // along with the strict-reserved names already enforced for
+            // every other binding position.
+            if let Some(name) = &name {
+                reject_strict_binding_name(name)?;
+            }
+            for param in &params {
+                enforce_strict_binding(&param.binding)?;
+            }
+            if let Some(rest) = rest.as_deref() {
+                enforce_strict_binding(rest)?;
+            }
             reject_duplicate_or_strict_params(&params, rest.as_deref())?;
         } else if params_are_non_simple(&params, rest.as_deref()) {
             reject_duplicate_or_strict_params(&params, rest.as_deref())?;

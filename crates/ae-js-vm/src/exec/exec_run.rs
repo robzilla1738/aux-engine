@@ -799,10 +799,31 @@ impl<'gc> Interp<'gc> {
                 // lacks is a brand-check failure — TypeError, not undefined.
                 // Compiled private keys are unguessable NUL-prefixed strings,
                 // so legitimate public access never reaches this branch.
-                if private && self.is_undefined(value) && !self.has(obj, &key)? {
-                    return Err(self.type_error(
-                        "cannot read private member from an object whose class did not declare it",
-                    ));
+                if private && self.is_undefined(value) {
+                    if !self.has(obj, &key)? {
+                        return Err(self.type_error(
+                            "cannot read private member from an object whose class did not declare it",
+                        ));
+                    }
+                    // PrivateGet step 6.b: an accessor whose getter is absent
+                    // throws where an ordinary read yields undefined. Data
+                    // properties holding undefined read back fine, so the
+                    // chain walk must distinguish the descriptor shapes.
+                    let mut current = obj.cell;
+                    let mut depth = 0u32;
+                    while let Some(cell) = current {
+                        depth += 1;
+                        if depth > 1000 {
+                            break;
+                        }
+                        if let Some(view) = self.prop_at(cell, &key)? {
+                            if view.accessor && view.getter == 0 {
+                                return Err(self.type_error("private accessor has no getter"));
+                            }
+                            break;
+                        }
+                        current = self.proto_of(cell)?;
+                    }
                 }
                 self.write_reg(dst, value)
             }
@@ -817,10 +838,31 @@ impl<'gc> Interp<'gc> {
                 let private =
                     matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text));
                 let value = self.get(obj, key.clone(), obj)?;
-                if private && self.is_undefined(value) && !self.has(obj, &key)? {
-                    return Err(self.type_error(
-                        "cannot read private member from an object whose class did not declare it",
-                    ));
+                if private && self.is_undefined(value) {
+                    if !self.has(obj, &key)? {
+                        return Err(self.type_error(
+                            "cannot read private member from an object whose class did not declare it",
+                        ));
+                    }
+                    // PrivateGet step 6.b: an accessor whose getter is absent
+                    // throws where an ordinary read yields undefined. Data
+                    // properties holding undefined read back fine, so the
+                    // chain walk must distinguish the descriptor shapes.
+                    let mut current = obj.cell;
+                    let mut depth = 0u32;
+                    while let Some(cell) = current {
+                        depth += 1;
+                        if depth > 1000 {
+                            break;
+                        }
+                        if let Some(view) = self.prop_at(cell, &key)? {
+                            if view.accessor && view.getter == 0 {
+                                return Err(self.type_error("private accessor has no getter"));
+                            }
+                            break;
+                        }
+                        current = self.proto_of(cell)?;
+                    }
                 }
                 self.write_reg(dst, value)
             }

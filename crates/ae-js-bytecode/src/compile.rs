@@ -1725,10 +1725,21 @@ impl Compiler {
             };
             if let PropKey::Computed(expr) = key {
                 let value = self.compile_expr(expr)?;
+                // ECMA-262 §15.7.10 step 10 / §13.3.5.1: ClassElementName
+                // evaluation includes the ToPropertyKey conversion, so a
+                // non-callable Symbol.toPrimitive or a throwing conversion
+                // errors at class definition time — before any initializer
+                // or static element runs, even if the class never
+                // instantiates.
+                let converted = self.reg()?;
+                self.emit(Op::ToPropKey {
+                    dst: converted,
+                    src: value,
+                });
                 let temp = format!("\u{200c}ck{temp_index}");
                 temp_index += 1;
                 self.declare(&temp, DECL_LET)?;
-                self.init_name(&temp, value)?;
+                self.init_name(&temp, converted)?;
                 key_temps.push(Some(temp));
             } else {
                 key_temps.push(None);

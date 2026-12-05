@@ -675,8 +675,11 @@ mod tests {
     #[test]
     fn anchors_case_and_lookaround() -> Result<(), RegexError> {
         assert_eq!(matched("^a", "m", "b\na")?.as_deref(), Some("a"));
-        assert_eq!(matched("a$", "", "a\n")?.as_deref(), Some("a"));
-        assert_eq!(matched("a$", "", "a\n\n")?, None);
+        // ECMA-262 §22.2.2.3: without `m`, `$` is strict end-of-input — no
+        // before-final-newline relaxation (unlike Python or Ruby).
+        assert_eq!(matched("a$", "", "a\n")?, None);
+        assert_eq!(matched("a$", "", "a")?.as_deref(), Some("a"));
+        assert_eq!(matched("a$", "m", "a\n")?.as_deref(), Some("a"));
         assert_eq!(matched("A+", "i", "abA")?.as_deref(), Some("a"));
         assert_eq!(matched("(?=a)a", "", "a")?.as_deref(), Some("a"));
         assert_eq!(matched("(?!a)b", "", "b")?.as_deref(), Some("b"));

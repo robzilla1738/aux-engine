@@ -178,6 +178,25 @@ impl ClassSet {
         set
     }
 
+    /// A negated resolved Unicode property — the complement is taken before
+    /// case folding, never after. ECMA-262 §22.2.2.7.2: `\\P` negates the
+    /// raw property CharSet and the result is then passed through
+    /// MaybeSimpleCaseFolding, so `\\P{Lu}` with `i` still contains lowercase
+    /// letters (they were never uppercase to begin with).
+    pub(crate) fn property_negated(prop: &crate::props::PropertySet, flags: Flags) -> Self {
+        let mut set = Self {
+            ranges: complement_ranges(&{
+                let mut raw = prop.ranges.clone();
+                normalize_ranges(&mut raw);
+                raw
+            }),
+            strings: Vec::new(),
+        };
+        normalize_ranges(&mut set.ranges);
+        set.maybe_fold(flags);
+        set
+    }
+
     pub(crate) fn add_char(&mut self, cp: u32) {
         self.ranges.push((cp, cp));
         normalize_ranges(&mut self.ranges);
@@ -262,7 +281,10 @@ impl ClassSet {
     /// code points whose simple folding differs from themselves. Fixed points
     /// map to themselves, so this is exactly the direct image.
     fn maybe_fold(&mut self, flags: Flags) {
-        if !(flags.unicode_sets && flags.ignore_case) {
+        // ECMA-262 §22.2.2.7.2: MaybeSimpleCaseFolding applies under either
+        // unicode mode (u or v, per HasEitherUnicodeFlag) — property
+        // escapes cannot even parse without one — not under v alone.
+        if !(flags.unicode_mode() && flags.ignore_case) {
             return;
         }
         let nonfixed = nonfixed_fold_points();

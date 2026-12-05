@@ -231,14 +231,10 @@ pub(crate) fn anchor_matches(
                         .copied()
                         .is_some_and(|unit| is_line_terminator(u32::from(unit)))
             } else {
-                // §22.2.2.3: without `m`, `$` matches the end or the position
-                // before one trailing LineTerminator, not before two.
+                // ECMA-262 §22.2.2.3: without `m`, `$` matches only the very
+                // end of the input — there is no before-final-newline
+                // relaxation in ECMAScript (unlike Python or Ruby).
                 ip == input.len()
-                    || (ip.saturating_add(1) == input.len()
-                        && input
-                            .get(ip)
-                            .copied()
-                            .is_some_and(|unit| is_line_terminator(u32::from(unit))))
             }
         }
         crate::ast::Anchor::WordBoundary => word_boundary(input, ip, flags),

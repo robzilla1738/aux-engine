@@ -1002,13 +1002,13 @@ impl Parser {
         self.expect('{')?;
         let expression = self.property_expression()?;
         self.expect('}')?;
-        let set = ClassSet::property(&expression, self.flags);
         if cp == u32::from('P') {
             if expression.is_string_property {
                 return Err(self.err("\\P may not name a property of strings"));
             }
-            return Ok((set.complement(), false));
+            return Ok((ClassSet::property_negated(&expression, self.flags), false));
         }
+        let set = ClassSet::property(&expression, self.flags);
         Ok((set, expression.is_string_property))
     }
 

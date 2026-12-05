@@ -2265,9 +2265,10 @@ impl<'a> Parser<'a> {
         // The static-block await reservation does not cross the function
         // boundary — parameters included, since they belong to the
         // function's own scope (ECMA-262 §15.7.14 early errors are
-        // non-recursive into function bodies).
+        // non-recursive into function bodies). A function *declaration's*
+        // own name still binds in the enclosing scope though, so the flag
+        // only clears after it has been read.
         let outer_static_fn = self.in_static_block;
-        self.in_static_block = false;
         let name = if method {
             None
         } else if expression {
@@ -2293,6 +2294,7 @@ impl<'a> Parser<'a> {
         } else {
             Some(self.take_name(strict_inherit, false)?)
         };
+        self.in_static_block = false;
         self.in_async = false;
         let outer_generator_params = self.in_generator;
         self.in_generator = false;

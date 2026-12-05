@@ -4254,16 +4254,70 @@ fn number_to_fixed<'gc>(
 /// Exponential formatting per ECMA-262 §21.1.3.2/§21.1.3.5: Rust supplies the
 /// correctly rounded significand; the exponent gains its mandatory sign.
 fn exponential_text(number: f64, digits: usize) -> String {
-    let raw = format!("{number:.digits$e}");
-    let Some(pos) = raw.find('e') else {
-        return raw;
+    // ECMA-262 picks the larger digit sequence on exact ties — round half
+    // away from zero — where Rust's formatter rounds half to even. The exact
+    // decimal expansion of a double is finite, so one extra digit beyond the
+    // rounding position decides the direction exactly; no tie detection is
+    // needed because ties and above-halves round the same way.
+    // Precision past the longest possible exact expansion (767 significant
+    // digits for a double) means the formatter never rounds at all — every
+    // digit is the true expansion, zero-padded after its end.
+    let wide = format!("{:.*e}", digits + 770, number);
+    let Some(pos) = wide.find('e') else {
+        return wide;
     };
-    let (mantissa, exponent) = raw.split_at(pos);
+    let (mantissa, exponent) = wide.split_at(pos);
     let exponent = &exponent[1..];
-    if exponent.starts_with('-') {
-        format!("{mantissa}e{exponent}")
+    let negative = mantissa.starts_with('-');
+    let mantissa_digits: String = mantissa.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    // Significant positions are digits + 1 for the result plus the extra
+    // rounding digit — the count is exact because leading zeros never occur
+    // in exponent notation.
+    let keep = digits + 1;
+    let mut sig: Vec<u8> = mantissa_digits.bytes().take(keep).collect();
+    while sig.len() < keep {
+        sig.push(b'0');
+    }
+    let round_digit = mantissa_digits
+        .as_bytes()
+        .get(keep)
+        .copied()
+        .unwrap_or(b'0');
+    let mut exp_adjust = 0i64;
+    if round_digit >= b'5' {
+        let mut idx = sig.len();
+        loop {
+            if idx == 0 {
+                sig.insert(0, b'1');
+                sig.pop();
+                exp_adjust = 1;
+                break;
+            }
+            idx -= 1;
+            if sig[idx] == b'9' {
+                sig[idx] = b'0';
+            } else {
+                sig[idx] += 1;
+                break;
+            }
+        }
+    }
+    let mut rounded = String::new();
+    if negative {
+        rounded.push('-');
+    }
+    rounded.push(sig[0] as char);
+    if digits > 0 {
+        rounded.push('.');
+        for ch in &sig[1..] {
+            rounded.push(*ch as char);
+        }
+    }
+    let exp_value: i64 = exponent.parse().unwrap_or(0) + exp_adjust;
+    if exp_value < 0 {
+        format!("{rounded}e{exp_value}")
     } else {
-        format!("{mantissa}e+{exponent}")
+        format!("{rounded}e+{exp_value}")
     }
 }
 

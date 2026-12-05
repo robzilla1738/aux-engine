@@ -301,6 +301,21 @@ pub enum Op {
         /// Source register.
         src: u32,
     },
+    /// Read a member property through a fresh reference, memoizing the
+    /// converted key into `ck` for a subsequent write. The null/undefined
+    /// base check fires before key conversion, matching GetValue's ordering
+    /// (ECMA-262 §6.2.5.4) — a throwing `toString` on the key must not
+    /// observe a null base as a conversion error.
+    GetPropMemo {
+        /// Destination register.
+        dst: u32,
+        /// Base object register.
+        obj: u32,
+        /// Raw key register (unevaluated conversion).
+        key: u32,
+        /// Converted-key output register shared with the write.
+        ck: u32,
+    },
     /// Convert a value to a property key once, memoizing the conversion of
     /// a computed member key so a compound assignment's read and write share
     /// it (ECMA-262 §6.2.5.4/5 — `[[ReferencedName]]` conversion happens at
@@ -988,6 +1003,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::GetNameRef { dst, name, ref_obj } => words.extend([70, dst, name, ref_obj]),
         Op::SetNameRef { name, ref_obj, src } => words.extend([71, name, ref_obj, src]),
         Op::ToPropKey { dst, src } => push3(words, 72, dst, src),
+        Op::GetPropMemo { dst, obj, key, ck } => words.extend([73, dst, obj, key, ck]),
         Op::TypeofName { dst, name } => push3(words, 15, dst, name),
         Op::DeleteName { dst, name } => push3(words, 16, dst, name),
         Op::Declare { name, kind } => push3(words, 17, name, u32::from(kind)),
@@ -1160,6 +1176,12 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         72 => Op::ToPropKey {
             dst: take(words, i)?,
             src: take(words, i)?,
+        },
+        73 => Op::GetPropMemo {
+            dst: take(words, i)?,
+            obj: take(words, i)?,
+            key: take(words, i)?,
+            ck: take(words, i)?,
         },
         69 => Op::ResolveNameRef {
             dst: take(words, i)?,

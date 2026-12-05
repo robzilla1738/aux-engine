@@ -1243,6 +1243,7 @@ pub(crate) fn allows_regexp(kind: &Tok) -> bool {
     !matches!(
         kind,
         Tok::Ident(_)
+            | Tok::PrivateIdent(_)
             | Tok::Number { .. }
             | Tok::BigInt(_)
             | Tok::String { .. }

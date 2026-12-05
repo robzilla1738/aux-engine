@@ -732,6 +732,13 @@ impl<'gc> Interp<'gc> {
             }
             Op::GetProp { dst, obj, key } => {
                 let obj = self.read_reg(obj)?;
+                // The base null-check precedes key conversion, matching
+                // GetValue's ordering — a throwing `toString` on the key must
+                // not reach user code when the base already forces a
+                // TypeError (ECMA-262 §6.2.5.4).
+                if self.is_nullish(obj) {
+                    return Err(self.type_error("Cannot read properties of null or undefined"));
+                }
                 let key = self.val_key(self.read_reg(key)?)?;
                 let private =
                     matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text));
@@ -747,8 +754,29 @@ impl<'gc> Interp<'gc> {
                 }
                 self.write_reg(dst, value)
             }
+            Op::GetPropMemo { dst, obj, key, ck } => {
+                let obj = self.read_reg(obj)?;
+                if self.is_nullish(obj) {
+                    return Err(self.type_error("Cannot read properties of null or undefined"));
+                }
+                let converted = self.prop_key_val(self.read_reg(key)?)?;
+                self.write_reg(ck, converted)?;
+                let key = self.val_key(converted)?;
+                let private =
+                    matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text));
+                let value = self.get(obj, key.clone(), obj)?;
+                if private && self.is_undefined(value) && !self.has(obj, &key)? {
+                    return Err(self.type_error(
+                        "cannot read private member from an object whose class did not declare it",
+                    ));
+                }
+                self.write_reg(dst, value)
+            }
             Op::SetProp { obj, key, src } => {
                 let obj = self.read_reg(obj)?;
+                if self.is_nullish(obj) {
+                    return Err(self.type_error("Cannot set properties of null or undefined"));
+                }
                 let key = self.val_key(self.read_reg(key)?)?;
                 let value = self.read_reg(src)?;
                 // Writes to a private element the receiver lacks throw —

@@ -3096,15 +3096,12 @@ impl Compiler {
                 Ok(dst)
             }
             Place::Prop { object, key, ck } => {
-                self.emit(Op::ToPropKey {
-                    dst: *ck,
-                    src: *key,
-                });
                 let dst = self.reg()?;
-                self.emit(Op::GetProp {
+                self.emit(Op::GetPropMemo {
                     dst,
                     obj: *object,
-                    key: *ck,
+                    key: *key,
+                    ck: *ck,
                 });
                 Ok(dst)
             }

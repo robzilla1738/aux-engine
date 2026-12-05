@@ -78,6 +78,7 @@ pub(crate) const N_ARR_INCLUDES: u32 = 55;
 pub(crate) const N_ARR_CONCAT: u32 = 56;
 pub(crate) const N_ARR_IS_ARRAY: u32 = 57;
 pub(crate) const N_ARR_FROM: u32 = 382;
+pub(crate) const N_ARR_OF: u32 = 832;
 pub(crate) const N_TA_ABSTRACT: u32 = 384;
 pub(crate) const N_262_DETACH: u32 = 385;
 pub(crate) const N_262_CREATE_REALM: u32 = 520;
@@ -2194,6 +2195,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let from = make_fn(scope, "from", 1, N_ARR_FROM, function_proto, false)?;
     def_gc(scope, array_ctor, "from", from, true, false, true)?;
+    let of = make_fn(scope, "of", 0, N_ARR_OF, function_proto, false)?;
+    def_gc(scope, array_ctor, "of", of, true, false, true)?;
     let from_code_point = make_fn(
         scope,
         "fromCodePoint",
@@ -3491,6 +3494,7 @@ pub(crate) fn call<'gc>(
         N_WEAKSET_HAS => vm.weak_set_has(this, arg(0)),
         N_ARR_IS_ARRAY => Ok(Val::bool(vm.is_array(arg(0))?)),
         N_ARR_FROM => vm.array_from(this, arg(0), arg(1), arg(2)),
+        N_ARR_OF => vm.array_of(this, args),
         N_ARR_ITER => make_iterator(vm, this),
         N_ARR_KEYS => make_iterator_keys(vm, this),
         N_ARR_ENTRIES => make_iterator_entries(vm, this),

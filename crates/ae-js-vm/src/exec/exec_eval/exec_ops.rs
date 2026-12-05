@@ -4224,6 +4224,28 @@ impl<'gc> Interp<'gc> {
     /// Iterables are consumed through @@iterator; everything else is read as
     /// an array-like through its length. Each element is optionally mapped
     /// and installed with CreateDataPropertyOrThrow semantics.
+    /// ECMA-262 §23.1.2.3 `Array.of`: a constructor receiver builds the
+    /// result through `Construct(C, [len])`; indices install as data
+    /// properties and the length lands as a final set.
+    pub(crate) fn array_of(
+        &mut self,
+        c: Val<'gc>,
+        args: &[Val<'gc>],
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let len = args.len() as u32;
+        let out = if self.is_constructor(c)? {
+            let len_val = Val::number(f64::from(len));
+            self.construct(c, vec![len_val])?
+        } else {
+            self.new_array()?
+        };
+        for (index, value) in args.iter().enumerate() {
+            self.create_data_property(out, &PKey::Index(index as u32), *value)?;
+        }
+        let len_val = Val::number(f64::from(len));
+        self.set(out, PKey::Str("length".to_owned()), len_val, out, true)?;
+        Ok(out)
+    }
     pub(crate) fn array_from(
         &mut self,
         c: Val<'gc>,

@@ -7041,12 +7041,20 @@ fn str_index<'gc>(
     }
     let hay = utf16(&vm.string_of(this)?);
     let needle = utf16(&vm.to_string(search)?);
+    // ECMA-262 §22.1.3.9-10: the position is ToIntegerOrInfinity clamped
+    // into 0..len — Infinity must saturate at the string end, not wrap
+    // through the modular ToUint32 arithmetic that would read it as zero.
     let start = if vm.is_undefined(from) {
-        0
+        0usize
     } else {
-        value::to_uint32(vm.to_integer(from)?.max(0.0))
+        let pos = vm.to_integer(from)?.max(0.0);
+        if pos >= hay.len() as f64 {
+            hay.len()
+        } else {
+            pos as usize
+        }
     };
-    let found = find_units(&hay, &needle, value::u32_as_usize(start));
+    let found = find_units(&hay, &needle, start);
     Ok(Val::number(found.map_or(-1.0, |index| {
         f64::from(u32::try_from(index).unwrap_or(u32::MAX))
     })))
@@ -7205,14 +7213,38 @@ fn str_replace_all<'gc>(
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
     let text = vm.string_of(this)?;
-    if vm.is_regexp_spec(search)? {
-        let (_, flags) = vm.regexp_source(search)?;
-        if !flags.contains('g') {
-            return Err(vm.type_error("replaceAll requires a global regular expression"));
+    if vm.is_object(search)? {
+        if vm.is_regexp_spec(search)? {
+            let (_, flags) = vm.regexp_source(search)?;
+            if !flags.contains('g') {
+                return Err(vm.type_error("replaceAll requires a global regular expression"));
+            }
         }
-        return replace_regexp_all(vm, &text, search, replace);
+        // ECMA-262 §22.1.3.14 step 3.c-d: the @@replace method decides —
+        // inherited or own — and only its absence falls through to the
+        // string-search path, where the search value stringifies. An own
+        // undefined shadow therefore disables the regexp protocol entirely.
+        let sym = crate::exec::PKey::Sym(SYM_REPLACE);
+        let replacer = vm.get(search, sym, search)?;
+        if !vm.is_undefined(replacer) && !vm.is_null(replacer) {
+            if !vm.is_callable(replacer)? {
+                return Err(vm.type_error("Symbol.replace is not a function"));
+            }
+            return vm.call_value(replacer, search, &[this, replace], CallMode::Call);
+        }
     }
     let needle = vm.to_string(search)?;
+    // ECMA-262 §22.1.3.14 step 6: a non-callable replacement converts to a
+    // string exactly once, before any match is found — repeating the
+    // conversion per match would re-fire user toString observably.
+    let replace = if vm.is_callable(replace)? {
+        replace
+    } else {
+        {
+            let converted = vm.to_string(replace)?;
+            vm.new_string(&converted)?
+        }
+    };
     let units = utf16(&text);
     let needle_units = utf16(&needle);
     let mut out = String::new();
@@ -7257,19 +7289,6 @@ fn str_replace_all<'gc>(
         u32::try_from(units.len()).unwrap_or(u32::MAX),
     ));
     vm.new_string(&out)
-}
-
-/// Global-regex variant: every match advances through the pattern with the
-/// same substitution expansion as `replace`.
-fn replace_regexp_all<'gc>(
-    vm: &mut Interp<'gc>,
-    text: &str,
-    search: Val<'gc>,
-    replace: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    // The engine's regex path already iterates global matches for replace —
-    // delegate so both entry points share the substitution machinery.
-    replace_regexp(vm, text, search, replace)
 }
 
 /// Spec: ECMA-262 §22.1.3.16 — String.prototype.repeat. Negative and

@@ -10,7 +10,7 @@ use crate::bigint::BigInt;
 use crate::cell::{
     ITER_MAP_ENTRY, ITER_MAP_KEY, ITER_MAP_VALUE, ITER_SET_ENTRY, ITER_SET_VALUE, JsCell,
     KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_NUMBER,
-    KIND_REGEXP, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
+    KIND_ORDINARY, KIND_REGEXP, KIND_STRING, KIND_WEB_STORAGE, Key, Prop,
 };
 use crate::date;
 use crate::exec::{CallMode, CombinatorKind, Fail, Hint, Interp, PKey, Val, host};
@@ -1446,6 +1446,39 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // the same function object — arguments objects borrow it as their own
     // iterator, so identity is observable across every surface.
     def_sym(scope, array_proto, SYM_ITERATOR, array_iter)?;
+    // ECMA-262 §23.1.3.1: the @@unscopables record is a null-prototype object
+    // whose true-valued entries hide the named methods in `with` blocks.
+    let unscopables = blank(scope, KIND_ORDINARY)?;
+    for key in [
+        "at",
+        "copyWithin",
+        "entries",
+        "fill",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "flat",
+        "flatMap",
+        "includes",
+        "keys",
+        "toReversed",
+        "toSorted",
+        "toSpliced",
+        "values",
+        "with",
+    ] {
+        def_num(
+            scope,
+            unscopables,
+            key,
+            value::bool_bits(true),
+            true,
+            true,
+            true,
+        )?;
+    }
+    def_sym(scope, array_proto, SYM_UNSCOPABLES, unscopables)?;
     install(
         scope,
         string_proto,

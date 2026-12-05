@@ -1513,7 +1513,9 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         let key = PKey::Str("cause".to_owned());
-        if !self.own_has(options, &key)? {
+        // ECMA-262 §20.5.8.1 step 1 is HasProperty — the full prototype walk
+        // with every proxy trap — never an own-property test.
+        if !self.has(options, &key)? {
             return Ok(());
         }
         let cause = self.get_str(options, "cause")?;

@@ -1119,6 +1119,7 @@ impl<'gc> Interp<'gc> {
             is_generator: func.is_generator,
             field_inits: func.field_inits.clone(),
             no_arguments: func.no_arguments,
+            mapped_params: func.mapped_params.clone(),
         })
     }
 

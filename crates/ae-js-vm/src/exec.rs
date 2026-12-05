@@ -1057,6 +1057,7 @@ struct Meta {
     is_generator: bool,
     field_inits: Vec<u32>,
     no_arguments: bool,
+    mapped_params: Vec<String>,
 }
 
 /// One ECMA-262 promise job queued for the realm microtask checkpoint.

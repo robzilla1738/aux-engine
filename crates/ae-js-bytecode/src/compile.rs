@@ -272,6 +272,7 @@ impl Compiler {
             field_inits: Vec::new(),
             no_arguments: meta.no_arguments,
             private_names,
+            mapped_params: Vec::new(),
         });
         self.functions.len() - 1
     }
@@ -3040,6 +3041,35 @@ impl Compiler {
             || func.params.iter().any(|param| {
                 param.default.is_some() || !matches!(param.binding, Binding::Ident(_))
             });
+        // ECMA-262 §10.4.4.6: the mapped arguments object exists only for a
+        // sloppy function with a simple parameter list. Positions shadowed by
+        // a later duplicate stay unmapped — only the final occurrence links.
+        if !non_simple && !func.strict {
+            let names: Vec<&str> = func
+                .params
+                .iter()
+                .filter_map(|param| match &param.binding {
+                    Binding::Ident(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if names.len() == func.params.len() {
+                let mapped: Vec<String> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        if names[index + 1..].contains(name) {
+                            String::new()
+                        } else {
+                            (*name).to_owned()
+                        }
+                    })
+                    .collect();
+                if let Some(byte) = self.functions.get_mut(self.current) {
+                    byte.mapped_params = mapped;
+                }
+            }
+        }
         if non_simple {
             let mut names = Vec::new();
             for param in &func.params {

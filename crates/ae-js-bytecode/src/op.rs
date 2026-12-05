@@ -58,6 +58,11 @@ pub struct ByteFunc {
     /// can reference the same private elements (ECMA-262 §19.2.1.1 —
     /// the eval's private environment is the caller's).
     pub private_names: Vec<(String, String)>,
+    /// Sloppy simple-parameter positional names for the mapped arguments
+    /// object: empty when the arguments object is unmapped, with an empty
+    /// string at positions shadowed by a later duplicate (ECMA-262
+    /// §10.4.4.6.1 — only the final occurrence of a name is mapped).
+    pub mapped_params: Vec<String>,
 }
 
 /// Compiled script and the functions it closes over.
@@ -851,6 +856,10 @@ impl Program {
                 write_str(&mut out, textual);
                 write_str(&mut out, compiled);
             }
+            write_u32(&mut out, u32_len(func.mapped_params.len()));
+            for name in &func.mapped_params {
+                write_str(&mut out, name);
+            }
             write_u32(&mut out, u32_len(func.field_inits.len()));
             for id in &func.field_inits {
                 write_u32(&mut out, *id);
@@ -916,6 +925,11 @@ impl Program {
                 let compiled = read_str(bytes, &mut i)?;
                 private_names.push((textual, compiled));
             }
+            let mapped_len = read_u32(bytes, &mut i)?;
+            let mut mapped_params = Vec::new();
+            for _ in 0..mapped_len {
+                mapped_params.push(read_str(bytes, &mut i)?);
+            }
             let init_len = read_u32(bytes, &mut i)?;
             let mut field_inits = Vec::new();
             for _ in 0..init_len {
@@ -942,6 +956,7 @@ impl Program {
                 field_inits,
                 no_arguments,
                 private_names,
+                mapped_params,
             });
         }
         if i != bytes.len() {

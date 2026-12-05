@@ -143,6 +143,14 @@ impl<'gc> Interp<'gc> {
             let boxed = self.to_object(obj)?;
             return self.get(boxed, key, receiver);
         }
+        // ECMA-262 §10.4.4.3 — arguments exotic `[[Get]]`: a linked index
+        // answers straight from the formal binding ahead of the ordinary
+        // walk, regardless of the receiver.
+        if let Some(index) = Self::key_index(&key) {
+            if let Some((env, pos)) = self.mapped_link(obj, index)? {
+                return self.read_binding(env, pos, false);
+            }
+        }
         let Some(cell) = obj.cell else {
             return Ok(Val::undef());
         };
@@ -299,12 +307,93 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    /// Canonical integer index for the parameter-map machinery: numeric
+    /// string keys arrive as [`PKey::Index`] through `parse_key`, but direct
+    /// string construction can carry them spelled out.
+    fn key_index(key: &PKey) -> Option<u32> {
+        match key {
+            PKey::Index(index) => Some(*index),
+            PKey::Str(text) => {
+                if text.is_empty() || text.len() > 10 {
+                    return None;
+                }
+                let parsed: u32 = text.parse().ok()?;
+                if parsed.to_string() == *text {
+                    Some(parsed)
+                } else {
+                    None
+                }
+            }
+            PKey::Sym(_) => None,
+        }
+    }
+    /// Resolves the parameter-map link of an arguments exotic object: the
+    /// environment cell and binding position backing `index`, when linked.
+    /// ECMA-262 §10.4.4 — the link exists while the positional name rides
+    /// the cell's key list with the parameter environment as its target.
+    fn mapped_link(
+        &mut self,
+        obj: Val<'gc>,
+        index: u32,
+    ) -> Result<Option<(Gc<'gc, JsCell>, usize)>, Fail<'gc>> {
+        let Some(cell) = obj.cell else {
+            return Ok(None);
+        };
+        if self.kind(cell)? != KIND_ARGUMENTS {
+            return Ok(None);
+        }
+        let Some(env) = self
+            .scope
+            .read_field(cell, |object| &object.target)
+            .map_err(fail_gc)?
+        else {
+            return Ok(None);
+        };
+        let name = {
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            object.keys.get(index as usize).cloned().unwrap_or_default()
+        };
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let Some(pos) = self.find_binding(env, &name)? else {
+            return Ok(None);
+        };
+        Ok(Some((env, pos)))
+    }
+    /// Severs the parameter-map link at `index` — the spec's `map.[[Delete]]`.
+    fn mapped_unlink(&mut self, obj: Val<'gc>, index: u32) {
+        let Some(cell) = obj.cell else {
+            return;
+        };
+        let _ = self.scope.mutate_cell(cell, |object, _| {
+            if let Some(slot) = object.keys.get_mut(index as usize) {
+                slot.clear();
+            }
+        });
+    }
+    /// ECMA-262 §10.4.4.5 — arguments exotic `[[Delete]]`: the ordinary
+    /// removal, then the map entry when the link still exists.
     pub(crate) fn delete(
         &mut self,
         obj: Val<'gc>,
         key: PKey,
         strict: bool,
     ) -> Result<bool, Fail<'gc>> {
+        let link = Self::key_index(&key);
+        let linked = match link {
+            Some(index) => self.mapped_link(obj, index)?.is_some(),
+            None => false,
+        };
+        let result = self.delete_inner(obj, key, strict)?;
+        if result && linked {
+            if let Some(index) = link {
+                self.mapped_unlink(obj, index);
+            }
+        }
+        Ok(result)
+    }
+    fn delete_inner(&mut self, obj: Val<'gc>, key: PKey, strict: bool) -> Result<bool, Fail<'gc>> {
         if self.is_nullish(obj) {
             return Err(self.type_error("Cannot delete properties of null or undefined"));
         }
@@ -1131,7 +1220,22 @@ impl<'gc> Interp<'gc> {
     /// Typed-array integer indices are enumerable, writable, and
     /// non-configurable. String indices are enumerable while `length` is not;
     /// both are non-writable and non-configurable.
+    /// ECMA-262 §10.4.4.1 — arguments exotic `[[GetOwnProperty]]`: while the
+    /// index is linked the descriptor's value comes live from the binding.
     pub(crate) fn own_property(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+    ) -> Result<Option<OwnProperty<'gc>>, Fail<'gc>> {
+        let mut found = self.own_property_inner(obj, key)?;
+        if let (Some(prop), Some(index)) = (found.as_mut(), Self::key_index(key)) {
+            if let Some((env, pos)) = self.mapped_link(obj, index)? {
+                prop.value = self.read_binding(env, pos, false)?;
+            }
+        }
+        Ok(found)
+    }
+    fn own_property_inner(
         &mut self,
         obj: Val<'gc>,
         key: &PKey,
@@ -1488,7 +1592,50 @@ impl<'gc> Interp<'gc> {
     /// than throwing for an incompatible descriptor.
     ///
     /// Spec: ECMA-262 §10.1.6, §10.4.2.1, and §10.4.5.4.
+    /// ECMA-262 §10.4.4.2 — arguments exotic `[[DefineOwnProperty]]`: a bare
+    /// writable:false redefinition snapshots the live binding value into the
+    /// property first; a successful define then writes through to the binding
+    /// or severs the link for accessor shapes and writability loss.
     pub(crate) fn define_own_property(
+        &mut self,
+        obj: Val<'gc>,
+        key: &PKey,
+        desc: PropertyDesc<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        let index = Self::key_index(key);
+        let link = match index {
+            Some(at) => self.mapped_link(obj, at)?,
+            None => None,
+        };
+        let is_accessor = desc.getter.is_some() || desc.setter.is_some();
+        let is_data = desc.value.is_some() || desc.writable.is_some();
+        let desc_value = desc.value;
+        let write_false = desc.writable == Some(false);
+        let mut adjusted = desc;
+        if link.is_some() && is_data && adjusted.value.is_none() && write_false {
+            if let Some((env, pos)) = link {
+                adjusted.value = Some(self.read_binding(env, pos, false)?);
+            }
+        }
+        let allowed = self.define_own_property_inner(obj, key, adjusted)?;
+        if !allowed {
+            return Ok(false);
+        }
+        if let (Some((env, pos)), Some(at)) = (link, index) {
+            if is_accessor {
+                self.mapped_unlink(obj, at);
+            } else {
+                if let Some(value) = desc_value {
+                    self.write_binding(env, pos, value, false)?;
+                }
+                if write_false {
+                    self.mapped_unlink(obj, at);
+                }
+            }
+        }
+        Ok(true)
+    }
+    fn define_own_property_inner(
         &mut self,
         obj: Val<'gc>,
         key: &PKey,
@@ -3504,9 +3651,32 @@ impl<'gc> Interp<'gc> {
         let args = self.frame_args()?;
         let count = args.len();
         let proto = self.object_proto;
-        let cell = self.alloc_with(|token| {
+        // ECMA-262 §10.4.4.6 CreateMappedArgumentsObject: a sloppy simple
+        // parameter list links the leading indices to the formal bindings of
+        // the active parameter environment. The environment is the innermost
+        // one at entry — the op runs before any body scope opens — and the
+        // positional names ride the cell's key list, empty where a duplicate
+        // shadow leaves the index unmapped.
+        let mut mapped = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            self.meta(frame.func)?.mapped_params.clone()
+        };
+        // CreateMappedArgumentsObject links only the indices backed by an
+        // actual argument — positions at or beyond the argument count never
+        // enter the map even when a formal exists there (ECMA-262 §10.4.4.7).
+        mapped.truncate(count);
+        let param_env = if mapped.is_empty() {
+            None
+        } else {
+            self.envs.last().copied()
+        };
+        let cell = self.alloc_with(move |token| {
             let mut cell = JsCell::blank(KIND_ARGUMENTS);
             cell.proto = token.field(proto);
+            if let Some(env) = param_env {
+                cell.target = token.field(env);
+                cell.keys = mapped;
+            }
             cell
         })?;
         let obj = Val::from_cell(cell);
@@ -8845,6 +9015,19 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
         receiver: Val<'gc>,
     ) -> Result<bool, Fail<'gc>> {
+        // ECMA-262 §10.4.4.4 — arguments exotic `[[Set]]`: while the index is
+        // linked and the receiver is the arguments object itself the write
+        // reaches the formal binding first; the ordinary write below keeps
+        // the backing property in step.
+        if let Some(index) = Self::key_index(key) {
+            let receiver_cell = receiver.cell;
+            if receiver_cell == Some(start) {
+                let obj = Val::from_cell(start);
+                if let Some((env, pos)) = self.mapped_link(obj, index)? {
+                    self.write_binding(env, pos, value, false)?;
+                }
+            }
+        }
         let mut current = Some(start);
         let mut seen = Vec::new();
         while let Some(cell) = current {

@@ -272,13 +272,10 @@ impl<'gc> Interp<'gc> {
         let stored = stored_key(key);
         self.scope
             .mutate_cell(cell, |object, token| {
-                if let Some(pos) = object
+                let existing = object
                     .props
                     .iter()
-                    .position(|prop| prop_matches(&prop.key, key))
-                {
-                    object.props.remove(pos);
-                }
+                    .position(|prop| prop_matches(&prop.key, key));
                 let mut prop = Prop::data(stored, value::undef());
                 prop.accessor = true;
                 prop.writable = false;
@@ -291,7 +288,15 @@ impl<'gc> Interp<'gc> {
                 if let Some(setter) = setter {
                     prop.setter = token.field_option(setter.cell);
                 }
-                object.props.push(prop);
+                // ECMA-262 §10.1.6.3 / §6.2.6: redefining an existing property
+                // — a static accessor overwriting the constructor's own
+                // `name` in particular — keeps its key order slot; only
+                // genuinely new properties append.
+                if let Some(pos) = existing {
+                    object.props[pos] = prop;
+                } else {
+                    object.props.push(prop);
+                }
             })
             .map_err(fail_gc)?;
         Ok(())

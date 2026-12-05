@@ -1752,6 +1752,21 @@ impl<'a> Parser<'a> {
                     );
                 }
                 self.advance()?;
+                // A keyword-spelled sloppy identifier introduces a
+                // single-parameter arrow exactly as an ordinary identifier
+                // does (`yield => 1` is valid sloppy code outside generators).
+                if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+                    self.advance()?;
+                    return self.parse_arrow(
+                        depth + 1,
+                        vec![BindingElement {
+                            binding: Binding::Ident(name),
+                            default: None,
+                        }],
+                        None,
+                        false,
+                    );
+                }
                 Ok(Expr::Ident(name))
             }
             _ => Err(self.err("expected expression")),
@@ -2029,6 +2044,11 @@ impl<'a> Parser<'a> {
         // are identifier references, where escaped reserved words are invalid
         // (ECMA-262 §12.1.1). Flag it so the shorthand fallback rejects.
         let escaped_key = matches!(self.cur.kind, Tok::EscapedKw(_));
+        // A hard-reserved keyword is never an IdentifierReference, in either
+        // mode — it can still key a property (`{ default: 1 }`) but never
+        // stand as shorthand (`{ default }`).
+        let hard_reserved_key =
+            matches!(self.cur.kind, Tok::Kw(kw) if sloppy_keyword_name(kw).is_none());
         // `get`/`set` are contextual terminals: capture whether the key token
         // is spelled exactly before parse_prop_key consumes it — an escaped
         // spelling makes the accessor shape a syntax error (ECMA-262 §5.1.5).
@@ -2083,6 +2103,9 @@ impl<'a> Parser<'a> {
         if let PropKey::Ident(name) = key {
             if escaped_key {
                 return Err(self.err("escaped reserved word is not a valid shorthand property"));
+            }
+            if hard_reserved_key {
+                return Err(self.err(format!("'{name}' is not a valid shorthand property")));
             }
             // Shorthand properties are identifier references — the same
             // await/yield reservations apply as in expression position
@@ -2451,10 +2474,50 @@ impl<'a> Parser<'a> {
                         self.expect(Tok::Colon, "':'")?;
                         (key, None)
                     } else {
-                        let name = self.take_name(false, lexical)?;
+                        // ECMA-262 §14.3.3 — the KEY half of a pattern
+                        // property is a PropertyName, where reserved words
+                        // are fine (`{ default: d }`); only the shorthand
+                        // form doubles as a binding identifier and must
+                        // satisfy the binding-name rules (`{ default }` is
+                        // a syntax error).
+                        let key_text = match &self.cur.kind {
+                            Tok::Ident(name) => Some(name.clone()),
+                            Tok::Kw(kw) => keyword_token_name(*kw).map(str::to_owned),
+                            Tok::EscapedKw(name) => Some(name.clone()),
+                            _ => None,
+                        };
+                        let Some(name) = key_text else {
+                            return Err(self.err("expected identifier"));
+                        };
+                        // An escape-written reserved word is never a valid
+                        // binding, even escape-spelled (ECMA-262 §12.1.1);
+                        // the soft future-reserved names stay valid in
+                        // sloppy mode exactly as ident_text treats them.
+                        let hard_reserved = matches!(self.cur.kind, Tok::Kw(kw) if sloppy_keyword_name(kw).is_none())
+                            || matches!(&self.cur.kind, Tok::EscapedKw(name)
+                                if !matches!(name.as_str(), "let" | "yield" | "static"
+                                    | "implements" | "interface" | "package" | "private"
+                                    | "protected" | "public"));
+                        self.advance()?;
                         if self.bump_if(Tok::Colon)? {
                             (PropKey::Ident(name), None)
                         } else {
+                            if hard_reserved {
+                                return Err(self.err(format!("'{name}' is reserved")));
+                            }
+                            if lexical && name == "let" {
+                                return Err(self.err("'let' is not a valid lexical binding name"));
+                            }
+                            if (self.in_async || self.in_static_block) && name == "await" {
+                                return Err(self.err(
+                                    "'await' is not a valid binding name in an async function",
+                                ));
+                            }
+                            if self.in_generator && name == "yield" {
+                                return Err(
+                                    self.err("'yield' is not a valid binding name in a generator")
+                                );
+                            }
                             (PropKey::Ident(name.clone()), Some(name))
                         }
                     };

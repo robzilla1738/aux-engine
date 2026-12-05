@@ -3666,8 +3666,11 @@ impl Compiler {
                     value,
                     shorthand,
                 } => {
-                    let src = self.compile_expr(value)?;
+                    // ECMA-262 §13.2.5.5 PropertyDefinitionEvaluation: the
+                    // computed key converts through ToPropertyKey before the
+                    // value expression evaluates.
                     let key = self.compile_key(key)?;
+                    let src = self.compile_expr(value)?;
                     // Object-literal data properties use define semantics, and
                     // anonymous function values infer the property key as their
                     // name — but only in `key: value` form, never shorthand
@@ -3746,7 +3749,14 @@ impl Compiler {
                     self.emit(Op::GetName { dst, name: name_id });
                     Ok(dst)
                 } else {
-                    self.compile_expr(expr)
+                    // ECMA-262 §13.2.5.5: ClassElementName and object-literal
+                    // keys convert through ToPropertyKey as part of their own
+                    // evaluation — user-observable conversion order precedes
+                    // the value expressions that follow.
+                    let value = self.compile_expr(expr)?;
+                    let dst = self.reg()?;
+                    self.emit(Op::ToPropKey { dst, src: value });
+                    Ok(dst)
                 }
             }
             PropKey::Private(name) => {

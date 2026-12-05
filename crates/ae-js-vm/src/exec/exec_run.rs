@@ -612,6 +612,10 @@ impl<'gc> Interp<'gc> {
                 let value = self.args_rest(skip)?;
                 self.write_reg(dst, value)
             }
+            Op::MakeArguments { dst } => {
+                let value = self.make_arguments()?;
+                self.write_reg(dst, value)
+            }
             Op::LoadException { dst } => {
                 let value = self.exception.unwrap_or_else(Val::undef);
                 self.write_reg(dst, value)

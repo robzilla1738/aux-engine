@@ -339,9 +339,10 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(true);
         }
-        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(&key) {
+        if kind == KIND_ARRAY && is_length(&key) {
             return self.reject_delete(strict);
         }
+        // Arguments length is configurable — deletion is an ordinary removal.
         if kind == KIND_REGEXP && is_named(&key, "lastIndex") {
             return self.reject_delete(strict);
         }
@@ -3475,6 +3476,70 @@ impl<'gc> Interp<'gc> {
             }
         }
         Ok(array)
+    }
+
+    /// The `arguments` object for the calling frame (ECMA-262 §10.4.4).
+    /// Unmapped shape: an ordinary-prototyped object whose indices are full
+    /// data properties and whose length is a plain writable non-enumerable
+    /// configurable data property — none of the array exotic length coupling
+    /// applies, so index writes never move length.
+    pub(crate) fn make_arguments(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let args = self.frame_args()?;
+        let count = args.len();
+        let proto = self.object_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_ARGUMENTS);
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        let obj = Val::from_cell(cell);
+        for (index, arg) in args.iter().enumerate() {
+            self.create_data_index(obj, index as u32, *arg)?;
+        }
+        let mut length = PropertyDesc::data_value(Val::number(count as f64));
+        length.writable = Some(true);
+        length.enumerable = Some(false);
+        length.configurable = Some(true);
+        self.define_own_property(obj, &PKey::Str("length".to_owned()), length)?;
+        // §10.4.4.6 step 12 / §10.4.4.4 step 16: the shared values iterator.
+        let values = self.get_str(self.array_proto_val(), "values")?;
+        let mut iter_desc = PropertyDesc::data_value(values);
+        iter_desc.writable = Some(true);
+        iter_desc.enumerable = Some(false);
+        iter_desc.configurable = Some(true);
+        self.define_own_property(obj, &PKey::Sym(crate::native::SYM_ITERATOR), iter_desc)?;
+        // Sloppy arguments carry the callee as a non-enumerable data
+        // property; strict mode gets the throwing accessor pair instead —
+        // the same %ThrowTypeError% intrinsic backing Function.prototype's
+        // restricted properties, recovered through its caller descriptor.
+        let (callee, strict) = {
+            let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
+            (frame.callee, self.meta(frame.func)?.strict)
+        };
+        if strict {
+            let fproto = Val::from_cell(self.function_proto);
+            if let Some(desc) = self.own_property(fproto, &PKey::Str("caller".to_owned()))? {
+                if let (Some(get), Some(set)) = (desc.getter, desc.setter) {
+                    let mut callee_desc = PropertyDesc::empty();
+                    callee_desc.getter = Some(get);
+                    callee_desc.setter = Some(set);
+                    callee_desc.enumerable = Some(false);
+                    callee_desc.configurable = Some(false);
+                    self.define_own_property(obj, &PKey::Str("callee".to_owned()), callee_desc)?;
+                }
+            }
+        } else {
+            let mut callee_desc = PropertyDesc::data_value(callee);
+            callee_desc.writable = Some(true);
+            callee_desc.enumerable = Some(false);
+            callee_desc.configurable = Some(true);
+            self.define_own_property(obj, &PKey::Str("callee".to_owned()), callee_desc)?;
+        }
+        Ok(obj)
+    }
+
+    fn array_proto_val(&self) -> Val<'gc> {
+        Val::from_cell(self.array_proto)
     }
 
     pub(crate) fn op_call(

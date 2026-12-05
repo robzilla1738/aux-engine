@@ -1341,11 +1341,6 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 2,
             },
             Method {
-                name: "values",
-                id: N_ARR_ITER,
-                length: 0,
-            },
-            Method {
                 name: "keys",
                 id: N_ARR_KEYS,
                 length: 0,
@@ -1388,6 +1383,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ],
     )?;
     let array_iter = make_fn(scope, "values", 0, N_ARR_ITER, function_proto, false)?;
+    def_gc(scope, array_proto, "values", array_iter, true, false, true)?;
+    // ECMA-262 §23.1.3.34: the values method and the @@iterator property are
+    // the same function object — arguments objects borrow it as their own
+    // iterator, so identity is observable across every surface.
     def_sym(scope, array_proto, SYM_ITERATOR, array_iter)?;
     install(
         scope,

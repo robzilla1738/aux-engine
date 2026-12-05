@@ -244,6 +244,11 @@ pub enum Op {
         /// Number of fixed formals to skip.
         skip: u32,
     },
+    /// The `arguments` object for the current frame.
+    MakeArguments {
+        /// Destination register.
+        dst: u32,
+    },
     /// Pending `catch` exception.
     LoadException {
         /// Destination register.
@@ -1101,6 +1106,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::LoadNewTarget { dst } => push3(words, 6, dst, 0),
         Op::LoadArg { dst, index } => push3(words, 7, dst, index),
         Op::ArgsRest { dst, skip } => push3(words, 8, dst, skip),
+        Op::MakeArguments { dst } => push3(words, 83, dst, 0),
         Op::LoadException { dst } => push3(words, 9, dst, 0),
         Op::LoadCompletion { dst } => push3(words, 10, dst, 0),
         Op::SetCompletion { src } => push3(words, 11, src, 0),
@@ -1264,6 +1270,11 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             dst: take(words, i)?,
             skip: take(words, i)?,
         },
+        83 => {
+            let dst = take(words, i)?;
+            let _pad = take(words, i)?;
+            Op::MakeArguments { dst }
+        }
         9 => {
             let dst = take(words, i)?;
             let _pad = take(words, i)?;

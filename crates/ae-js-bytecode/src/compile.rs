@@ -2965,7 +2965,7 @@ impl Compiler {
                 // before any formal initializes, so parameter defaults read
                 // it exactly as body code does.
                 let args = self.reg()?;
-                self.emit(Op::ArgsRest { dst: args, skip: 0 });
+                self.emit(Op::MakeArguments { dst: args });
                 self.declare("arguments", DECL_VAR)?;
                 self.init_name("arguments", args)?;
             }

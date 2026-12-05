@@ -4195,6 +4195,20 @@ impl Compiler {
                         Some(other) => {
                             seen += 1;
                             let (target, default) = split_assign_default(other);
+                            // Member-reference targets evaluate ahead of the
+                            // element fetch — a computed key throwing before
+                            // the first step still closes the never-started
+                            // iterator, since the record is not yet exhausted
+                            // (ECMA-262 §13.15.5.3 with §7.4.6).
+                            let pre_place =
+                                if matches!(peel(target), Expr::Member { .. } | Expr::Super) {
+                                    let (pre_try, pre_flag) = self.close_region_start()?;
+                                    let place = self.place(target)?;
+                                    self.close_region_end(pre_try, pre_flag, iter)?;
+                                    Some(place)
+                                } else {
+                                    None
+                                };
                             let value = self.reg()?;
                             let done = self.emit(Op::IterStep {
                                 dst: value,
@@ -4205,7 +4219,11 @@ impl Compiler {
                             let (try_at, close_flag) = self.close_region_start()?;
                             let live_value =
                                 self.apply_default(default, value, expr_hint(target))?;
-                            self.bind_assign_target(target, live_value)?;
+                            if let Some(place) = pre_place.clone() {
+                                self.write_place(&place, live_value)?;
+                            } else {
+                                self.bind_assign_target(target, live_value)?;
+                            }
                             self.close_region_end(try_at, close_flag, iter)?;
                             if last && rest.is_none() {
                                 self.emit(Op::IterClose { iter });
@@ -4224,7 +4242,11 @@ impl Compiler {
                             self.emit(Op::LoadUndef { dst: undef });
                             let hole_value =
                                 self.apply_default(default, undef, expr_hint(target))?;
-                            self.bind_assign_target(target, hole_value)?;
+                            if let Some(place) = pre_place {
+                                self.write_place(&place, hole_value)?;
+                            } else {
+                                self.bind_assign_target(target, hole_value)?;
+                            }
                             if !last || rest.is_some() {
                                 pending_hole_chain = Some(self.jump(0));
                             }
@@ -4539,6 +4561,7 @@ impl Compiler {
     }
 }
 
+#[derive(Clone)]
 enum Place {
     /// `(name, memoized object base)` — the base register is produced by
     /// `ResolveNameRef` when the place is created, so a compound or logical

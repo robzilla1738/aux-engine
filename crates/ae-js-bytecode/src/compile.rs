@@ -1191,6 +1191,11 @@ impl Compiler {
             dst: iter,
             src: iterable,
         });
+        // Wrap scope and flag live outside the loop cycle — see compile_for_of
+        // for the close architecture this mirrors.
+        let pre_depth = self.env_depth;
+        self.enter();
+        let body_done = self.reg()?;
         let loop_pc = self.here()?;
         // result = await iter.next()
         let next_method = self.reg()?;
@@ -1233,28 +1238,68 @@ impl Compiler {
             obj: resolved,
             key: key_value,
         });
-        let lexical = matches!(
-            left,
-            ForLeft::Decl {
-                kind: VarKind::Let | VarKind::Const,
-                ..
-            }
-        );
-        let outer = self.env_depth;
-        if lexical {
-            self.enter();
-        }
+        // The close architecture mirrors compile_for_of exactly. Async
+        // iteration adds no new completion shapes: the await machinery sits
+        // in the unguarded step sequence, so protocol errors bypass the
+        // close while body completions route through the per-iteration
+        // region.
+        let inner_depth = self.env_depth;
+        self.enter();
+        let try_at = self.emit(Op::Try {
+            catch_pc: u32::MAX,
+            finally_pc: u32::MAX,
+            end_pc: 0,
+        });
+        self.emit(Op::LoadBool {
+            dst: body_done,
+            value: false,
+        });
         self.bind_for_left(left, value)?;
-        self.push_loop(labels, outer, outer, true, Some(iter));
+        self.push_loop_close(
+            labels,
+            pre_depth,
+            inner_depth,
+            true,
+            Some(iter),
+            true,
+            Some(body_done),
+        );
         self.compile_stmt(body)?;
-        if lexical {
-            self.leave();
-        }
+        self.emit(Op::LoadBool {
+            dst: body_done,
+            value: true,
+        });
+        self.emit(Op::TryEnd);
+        let after_try = self.here()?;
+        self.leave();
         let _ = self.jump(loop_pc);
+        let finally_pc = self.here()?;
+        let skip_close = self.jump_if(body_done, WHEN_TRUTHY);
+        self.emit(Op::IterClose { iter });
+        let after_close = self.here()?;
+        self.patch(skip_close, after_close)?;
+        self.emit(Op::FinallyEnd);
         let close_pc = self.here()?;
         self.patch(skip_body, close_pc)?;
-        let end_pc = self.here()?;
-        self.finish_loop(loop_pc, end_pc)
+        {
+            let op = self.functions[self.current]
+                .ops
+                .get_mut(try_at)
+                .ok_or_else(|| err("missing try"))?;
+            if let Op::Try {
+                catch_pc,
+                finally_pc: finally_slot,
+                end_pc: end_slot,
+            } = op
+            {
+                *catch_pc = u32::MAX;
+                *finally_slot = finally_pc;
+                *end_slot = after_try;
+            }
+        }
+        self.leave();
+        let after_leave = self.here()?;
+        self.finish_loop(loop_pc, after_leave)
     }
 
     fn bind_for_left(&mut self, left: &ForLeft, src: u32) -> Result<(), CompileError> {

@@ -8597,7 +8597,17 @@ impl<'gc> Interp<'gc> {
         let this_bits = bound_this.bits;
         let this_cell = bound_this.cell;
         let target_cell = target.cell.ok_or_else(|| host("callable without a cell"))?;
-        let cell = self.alloc_with(|token| {
+        // ECMA-262 §20.2.3.1 step 2 / §7.3.24: a bound function exotic
+        // object's realm is the target function's realm, so the capture
+        // transfers rather than re-reading the running one.
+        let target_realm = match target.cell {
+            Some(cell) => self
+                .scope
+                .read_field(cell, |object| &object.realm)
+                .map_err(fail_gc)?,
+            None => None,
+        };
+        let cell = self.alloc_with(move |token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
             cell.proto = token.field(proto);
             cell.native_id = N_BOUND;
@@ -8607,6 +8617,7 @@ impl<'gc> Interp<'gc> {
             cell.target = token.field(target_cell);
             cell.captured_this_imm = this_bits;
             cell.captured_this = token.field_option(this_cell);
+            cell.realm = token.field_option(target_realm);
             cell
         })?;
         let owned = copied(partial);

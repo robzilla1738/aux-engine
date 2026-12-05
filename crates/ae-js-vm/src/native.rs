@@ -3304,7 +3304,7 @@ pub(crate) fn call<'gc>(
         N_ARR_SPLICE => array_splice(vm, this, args),
         N_ARR_SORT => array_sort(vm, this, arg(0)),
         N_ARR_WITH => array_with(vm, this, arg(0), arg(1)),
-        N_DATE_CTOR => date_ctor(vm, args, construct),
+        N_DATE_CTOR => date_ctor(vm, args, construct, new_target),
         N_DATE_NOW => Ok(Val::number(date_now_ms())),
         N_DATE_UTC => date_utc_static(vm, args),
         N_DATE_PARSE => date_parse_static(vm, arg(0)),
@@ -6362,6 +6362,7 @@ fn date_ctor<'gc>(
     vm: &mut Interp<'gc>,
     args: &[Val<'gc>],
     construct: bool,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     if !construct {
         let now = date::time_clip(date_now_ms());
@@ -6401,7 +6402,7 @@ fn date_ctor<'gc>(
             date::time_clip(date::local_to_utc(date::make_date(day, within)))
         }
     };
-    date_new(vm, time)
+    date_new(vm, time, new_target)
 }
 
 fn date_coerce_single<'gc>(vm: &mut Interp<'gc>, v: Val<'gc>) -> Result<f64, Fail<'gc>> {
@@ -6413,7 +6414,11 @@ fn date_coerce_single<'gc>(vm: &mut Interp<'gc>, v: Val<'gc>) -> Result<f64, Fai
     Ok(date::time_clip(n))
 }
 
-fn date_new<'gc>(vm: &mut Interp<'gc>, time: f64) -> Result<Val<'gc>, Fail<'gc>> {
+fn date_new<'gc>(
+    vm: &mut Interp<'gc>,
+    time: f64,
+    new_target: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     let proto_val = vm.date_proto;
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(KIND_DATE);
@@ -6421,7 +6426,19 @@ fn date_new<'gc>(vm: &mut Interp<'gc>, time: f64) -> Result<Val<'gc>, Fail<'gc>>
         cell.number = time;
         cell
     })?;
-    Ok(Val::from_cell(cell))
+    let date = Val::from_cell(cell);
+    // OrdinaryCreateFromConstructor (ECMA-262 §21.4.2.1 step 4a): the
+    // constructor's own prototype property wins, and a missing one resolves
+    // the Date intrinsic in the constructor's realm.
+    if vm.is_object(new_target)? {
+        let proto = vm.get_str(new_target, "prototype")?;
+        if vm.is_object(proto)? {
+            vm.set_prototype(date, proto, true)?;
+        } else if let Some(realm_proto) = vm.ctor_realm_proto_named(new_target, "Date")? {
+            vm.set_prototype(date, Val::from_cell(realm_proto), true)?;
+        }
+    }
+    Ok(date)
 }
 
 /// `Date.UTC` (ECMA-262 §21.4.3.4): components interpreted as UTC civil time.

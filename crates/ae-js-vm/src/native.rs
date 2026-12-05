@@ -1860,10 +1860,30 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     def_str(
         scope,
+        type_error_proto,
+        string_proto,
+        "message",
+        "",
+        true,
+        false,
+        true,
+    )?;
+    def_str(
+        scope,
         reference_error_proto,
         string_proto,
         "name",
         "ReferenceError",
+        true,
+        false,
+        true,
+    )?;
+    def_str(
+        scope,
+        reference_error_proto,
+        string_proto,
+        "message",
+        "",
         true,
         false,
         true,
@@ -1880,10 +1900,30 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     def_str(
         scope,
+        syntax_error_proto,
+        string_proto,
+        "message",
+        "",
+        true,
+        false,
+        true,
+    )?;
+    def_str(
+        scope,
         range_error_proto,
         string_proto,
         "name",
         "RangeError",
+        true,
+        false,
+        true,
+    )?;
+    def_str(
+        scope,
+        range_error_proto,
+        string_proto,
+        "message",
+        "",
         true,
         false,
         true,
@@ -1900,10 +1940,30 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     def_str(
         scope,
+        eval_error_proto,
+        string_proto,
+        "message",
+        "",
+        true,
+        false,
+        true,
+    )?;
+    def_str(
+        scope,
         uri_error_proto,
         string_proto,
         "name",
         "URIError",
+        true,
+        false,
+        true,
+    )?;
+    def_str(
+        scope,
+        uri_error_proto,
+        string_proto,
+        "message",
+        "",
         true,
         false,
         true,

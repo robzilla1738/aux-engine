@@ -1963,6 +1963,18 @@ impl<'a> Parser<'a> {
         Ok(Expr::Object(props))
     }
 
+    fn parse_obj_lit_key(&mut self, depth: u32) -> Result<(PropKey, Option<String>), SyntaxError> {
+        let (key, name) = self.parse_prop_key(depth)?;
+        // Spec: ECMA-262 §14.3.1 static semantics — PrivateBoundNames of an
+        // object-literal property definition must be empty: private element
+        // names only exist within class bodies, so any `#name` key here is an
+        // early syntax error.
+        if matches!(key, PropKey::Private(_)) {
+            return Err(self.err("private names are not valid property names in object literals"));
+        }
+        Ok((key, name))
+    }
+
     fn parse_obj_prop(&mut self, depth: u32) -> Result<ObjProp, SyntaxError> {
         if self.cur_is_exact("async") {
             let mark = self.mark();
@@ -1977,7 +1989,7 @@ impl<'a> Parser<'a> {
                 // before its key, exactly as the class-element grammar does.
                 if self.cur.kind == Tok::Star {
                     self.advance()?;
-                    let (gen_key, gen_name) = self.parse_prop_key(depth)?;
+                    let (gen_key, gen_name) = self.parse_obj_lit_key(depth)?;
                     if self.cur.kind == Tok::LParen {
                         let func = self.parse_method_body(depth + 1, gen_name, true, true)?;
                         return Ok(ObjProp::Method {
@@ -1988,7 +2000,7 @@ impl<'a> Parser<'a> {
                     }
                     return Err(self.err("async generator method must be a method"));
                 }
-                let (async_key, async_name) = self.parse_prop_key(depth)?;
+                let (async_key, async_name) = self.parse_obj_lit_key(depth)?;
                 if self.cur.kind == Tok::LParen {
                     let func = self.parse_method_body(depth + 1, async_name, true, false)?;
                     return Ok(ObjProp::Method {
@@ -2002,7 +2014,7 @@ impl<'a> Parser<'a> {
         }
         if self.cur.kind == Tok::Star {
             self.advance()?;
-            let (gen_key, gen_name) = self.parse_prop_key(depth)?;
+            let (gen_key, gen_name) = self.parse_obj_lit_key(depth)?;
             if self.cur.kind == Tok::LParen {
                 let func = self.parse_method_body(depth + 1, gen_name, false, true)?;
                 return Ok(ObjProp::Method {
@@ -2022,7 +2034,7 @@ impl<'a> Parser<'a> {
         // spelling makes the accessor shape a syntax error (ECMA-262 §5.1.5).
         let getset_exact = (self.cur_is("get") && self.cur_is_exact("get"))
             || (self.cur_is("set") && self.cur_is_exact("set"));
-        let (key, method_name) = self.parse_prop_key(depth)?;
+        let (key, method_name) = self.parse_obj_lit_key(depth)?;
         if self.cur.kind == Tok::LParen {
             let func = self.parse_method_body(depth + 1, method_name, false, false)?;
             return Ok(ObjProp::Method {
@@ -2043,7 +2055,7 @@ impl<'a> Parser<'a> {
                 } else {
                     MethodKind::Setter
                 };
-                let (real_key, method_name) = self.parse_prop_key(depth)?;
+                let (real_key, method_name) = self.parse_obj_lit_key(depth)?;
                 let func = self.parse_method_body(depth + 1, method_name, false, false)?;
                 // ECMA-262 §14.3.8/§14.3.9 early errors: getters take no
                 // formal parameters (even defaulted) and setters exactly one.
@@ -2237,7 +2249,21 @@ impl<'a> Parser<'a> {
             None
         } else if expression {
             if self.ident_text().is_some() && self.cur.kind != Tok::LParen {
-                Some(self.take_name(strict_inherit, false)?)
+                // Spec: ECMA-262 §14.1/§14.4/§14.7 — a function expression's
+                // binding identifier takes the [Yield]/[Await] parameters of
+                // the expression's own production, never the enclosing
+                // context's: BindingIdentifier[~Yield, ~Await] for plain
+                // expressions but [+Yield] for generator expressions and
+                // [+Await] for async ones, since the name binds inside the
+                // expression's own scope.
+                let outer_gen_name = self.in_generator;
+                let outer_async_name = self.in_async;
+                self.in_generator = is_generator;
+                self.in_async = is_async;
+                let taken = self.take_name(strict_inherit, false);
+                self.in_generator = outer_gen_name;
+                self.in_async = outer_async_name;
+                Some(taken?)
             } else {
                 None
             }
@@ -2292,7 +2318,10 @@ impl<'a> Parser<'a> {
                 enforce_strict_binding(rest)?;
             }
             reject_duplicate_or_strict_params(&params, rest.as_deref())?;
-        } else if params_are_non_simple(&params, rest.as_deref()) {
+        } else if method || params_are_non_simple(&params, rest.as_deref()) {
+            // ECMA-262 §14.3.1: method definitions use UniqueFormalParameters,
+            // so duplicate formals are early errors even in sloppy mode —
+            // unlike plain function declarations and expressions.
             reject_duplicate_or_strict_params(&params, rest.as_deref())?;
         }
         reject_formals_body_duplicates(&params, rest.as_deref(), &body)?;
@@ -2316,10 +2345,11 @@ impl<'a> Parser<'a> {
         is_async: bool,
         is_generator: bool,
     ) -> Result<Func, SyntaxError> {
-        let mut func = self.parse_function(depth, true, true, true, is_async, is_generator)?;
+        let mut func = self.parse_function(depth, true, false, true, is_async, is_generator)?;
         func.name = name;
-        // ECMA-262 §15.7.1 / §14.3: every method definition is strict mode code.
-        func.strict = true;
+        // Object-literal methods inherit the surrounding strictness like any
+        // function — only class bodies impose strict mode, and that arrives
+        // through propagate_strict_class rather than here.
         Ok(func)
     }
 

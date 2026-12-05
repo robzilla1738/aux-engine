@@ -2876,9 +2876,7 @@ impl Compiler {
         let idx = self.push_func(FuncMeta {
             name: inferred,
             length,
-            strict: func.strict
-                || inherited_strict
-                || matches!(role, Role::Method | Role::Constructor { .. }),
+            strict: func.strict || inherited_strict,
             arrow,
             is_async: func.is_async,
             is_generator: func.is_generator,
@@ -3570,6 +3568,18 @@ fn peel(expr: &Expr) -> &Expr {
     current
 }
 
+/// Implements IsAnonymousFunctionDefinition (ECMA-262 §8.5.2): true when the
+/// expression syntactically IS a function, arrow, or class definition —
+/// parentheses are transparent, but any other operator (including the comma
+/// sequence) breaks the definition form even when it evaluates to a function.
+fn is_anon_fn_def(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(_) | Expr::Arrow(_) | Expr::Class(_) => true,
+        Expr::Paren(inner) => is_anon_fn_def(inner),
+        _ => false,
+    }
+}
+
 impl Compiler {
     fn snapshot(&self) -> Snap {
         Snap {
@@ -3674,8 +3684,16 @@ impl Compiler {
                     // Object-literal data properties use define semantics, and
                     // anonymous function values infer the property key as their
                     // name — but only in `key: value` form, never shorthand
-                    // (ECMA-262 §13.3.5.5); bit 8 of attrs enables inference.
-                    let attrs = if *shorthand { 7 } else { 15 };
+                    // (ECMA-262 §13.3.5.5). The inference decision is syntactic
+                    // (IsAnonymousFunctionDefinition): bit 8 of attrs enables
+                    // the runtime key application only when the value
+                    // expression IS an anonymous definition — `(0, function(){})`
+                    // must not infer even though it evaluates to a function.
+                    let attrs = if !*shorthand && is_anon_fn_def(value) {
+                        15
+                    } else {
+                        7
+                    };
                     self.emit(Op::DefMethod {
                         obj: dst,
                         key,

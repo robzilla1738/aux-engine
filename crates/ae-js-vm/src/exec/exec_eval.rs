@@ -680,7 +680,10 @@ impl<'gc> Interp<'gc> {
             return Ok(val);
         }
         let exotic = self.get(val, PKey::Sym(SYM_TO_PRIMITIVE), val)?;
-        if !self.is_undefined(exotic) {
+        // ECMA-262 §7.1.1 GetMethod: null and undefined both mean "absent"
+        // and fall through to ordinary conversion — only a present
+        // non-callable value is a TypeError.
+        if !self.is_nullish(exotic) {
             if !self.is_callable(exotic)? {
                 return Err(self.type_error("@@toPrimitive is not a function"));
             }

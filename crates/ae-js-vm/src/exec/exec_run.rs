@@ -1153,10 +1153,16 @@ impl<'gc> Interp<'gc> {
                 scratch,
             } => {
                 let method = self.read_reg(method)?;
-                if self.is_nullish(method) {
-                    return Ok(());
-                }
                 let value = self.read_reg(value)?;
+                // ECMA-262 §7.4.6 Dispose step 3: an async disposal awaits its
+                // result unconditionally — even when the method is undefined
+                // because the resource was nullish, since CreateDisposableResource
+                // still records those for the async hint. The observable is
+                // microtask timing, so the skip must itself suspend.
+                if self.is_nullish(method) {
+                    self.write_reg(scratch, Val::undef())?;
+                    return self.op_await(scratch, scratch);
+                }
                 // The await suspension is the dispatch's final act — the frame
                 // capture happens after the call completes, so resumption
                 // re-enters at the next op exactly as a compiled call/await

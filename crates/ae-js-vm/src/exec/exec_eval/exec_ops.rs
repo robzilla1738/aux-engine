@@ -1263,7 +1263,7 @@ impl<'gc> Interp<'gc> {
                 accessor: false,
             }));
         }
-        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+        if kind == KIND_ARRAY && is_length(key) {
             let object = self.scope.get(cell).map_err(fail_gc)?;
             return Ok(Some(OwnProperty {
                 value: Val::number(object.length),
@@ -1832,7 +1832,7 @@ impl<'gc> Interp<'gc> {
         setter: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
         let kind = self.kind(cell)?;
-        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+        if kind == KIND_ARRAY && is_length(key) {
             let Some(number) = self.as_number(value) else {
                 return Err(host("array length is not numeric"));
             };
@@ -8933,7 +8933,7 @@ impl<'gc> Interp<'gc> {
         {
             return Ok(Some(self.typed_array_get(cell, index)?));
         }
-        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+        if kind == KIND_ARRAY && is_length(key) {
             return Ok(Some(Val::number(
                 self.scope.get(cell).map_err(fail_gc)?.length,
             )));
@@ -9198,7 +9198,7 @@ impl<'gc> Interp<'gc> {
         {
             return self.typed_array_has_index(cell, index);
         }
-        if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS) && is_length(key) {
+        if kind == KIND_ARRAY && is_length(key) {
             return Ok(true);
         }
         if kind == KIND_REGEXP && is_named(key, "lastIndex") {

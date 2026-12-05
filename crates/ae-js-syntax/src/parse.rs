@@ -823,6 +823,21 @@ impl<'a> Parser<'a> {
             self.expect(Tok::Semi, "';'")?;
             return self.finish_c_for(depth, Some(ForInit::Decl { kind, decls }));
         }
+        // The synchronous production's `async of` lookahead exclusion is a
+        // token-level rule: only the literally spelled `async` triggers it,
+        // since an escape-spelled `\u0061sync` never matches a lookahead
+        // (ECMA-262 §14.7.5 with §12.1.1). The for-await form commits to its
+        // loop kind before the target parses, so its lookahead excludes only
+        // `let` and the question never arises there.
+        if !is_await && self.cur_is_exact("async") {
+            let mark = self.mark();
+            self.advance()?;
+            let of_follows = self.cur_is_exact("of");
+            self.rewind(mark);
+            if of_follows {
+                return Err(self.err("'async' is not a valid for-of assignment target"));
+            }
+        }
         let expr = self.parse_expression(depth + 1, false)?;
         if self.at_kw(Kw::In) || self.cur_is_exact("of") {
             return self.finish_for_each(depth, ForLeft::Expr(expr), is_await);
@@ -851,19 +866,7 @@ impl<'a> Parser<'a> {
         // error; for-in takes a full Expression instead. A bare `async`
         // identifier is never a valid for-of assignment target (the `async of`
         // lookahead would be ambiguous with `for async (`).
-        // The prohibition is on the exact token sequence `async of` in the
-        // synchronous production alone — the for-await grammar commits to the
-        // loop form before the target parses, so its own lookahead excludes
-        // only `let` and `async` stays an ordinary identifier there
-        // (ECMA-262 §14.7.5 — the `async of` lookahead belongs to the
-        // non-await production). Parenthesized `(async)` is always ordinary.
-        if of && !is_await {
-            if let ForLeft::Expr(expr) = &left {
-                if matches!(expr, Expr::Ident(name) if name == "async") {
-                    return Err(self.err("'async' is not a valid for-of assignment target"));
-                }
-            }
-        }
+
         let right = if of {
             self.parse_assign(depth + 1, true)?
         } else {

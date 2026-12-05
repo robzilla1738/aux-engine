@@ -7782,7 +7782,7 @@ impl<'gc> Interp<'gc> {
         holder: Val<'gc>,
         key: &str,
         reviver: Val<'gc>,
-        spans: &std::collections::HashMap<(u32, String), String>,
+        spans: &std::collections::HashMap<(u32, String), (String, u64)>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let value = self.get_str(holder, key)?;
         if self.is_object(value)? {
@@ -7818,13 +7818,21 @@ impl<'gc> Interp<'gc> {
         let context = self.new_object()?;
         if !self.is_object(value)? {
             if let Some(cell) = holder.cell {
-                if let Some(source) = spans.get(&(cell.compressed().raw(), key.to_owned())) {
-                    let source_val = self.new_string(source)?;
-                    self.create_data_property_or_throw(
-                        context,
-                        &PKey::Str("source".to_owned()),
-                        source_val,
-                    )?;
+                // The source slice belongs to the value exactly as parsed —
+                // a reviver that already replaced the slot with a different
+                // primitive breaks the association, so the bit identity of the
+                // current value must match the parse-time original.
+                if let Some((source, original_bits)) =
+                    spans.get(&(cell.compressed().raw(), key.to_owned()))
+                {
+                    if *original_bits == value.raw_bits() {
+                        let source_val = self.new_string(source)?;
+                        self.create_data_property_or_throw(
+                            context,
+                            &PKey::Str("source".to_owned()),
+                            source_val,
+                        )?;
+                    }
                 }
             }
         }

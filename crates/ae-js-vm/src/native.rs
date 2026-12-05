@@ -8117,7 +8117,7 @@ fn json_parse<'gc>(
         if let Some(cell) = holder.cell() {
             spans.insert(
                 (cell.compressed().raw(), String::new()),
-                text[start..end].to_owned(),
+                (text[start..end].to_owned(), parsed.raw_bits()),
             );
         }
         return vm.json_internalize(holder, "", reviver, &spans);
@@ -8885,7 +8885,7 @@ fn json_is_raw_json<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Val<'g
 /// The side table reviver contexts read their `source` property from: keyed
 /// by the holder cell identity plus the member key exactly as the internalize
 /// walk names them, carrying the verbatim source slice of each parsed child.
-type JsonSpans = std::collections::HashMap<(u32, String), String>;
+type JsonSpans = std::collections::HashMap<(u32, String), (String, u64)>;
 fn parse_json<'gc>(
     vm: &mut Interp<'gc>,
     text: &str,
@@ -8975,7 +8975,7 @@ impl Json<'_> {
             if let Some(cell) = array.cell() {
                 self.spans.insert(
                     (cell.compressed().raw(), index.to_string()),
-                    self.text[start..end].to_owned(),
+                    (self.text[start..end].to_owned(), value.raw_bits()),
                 );
             }
             vm.create_data_index(array, index, value)?;
@@ -9010,7 +9010,7 @@ impl Json<'_> {
             if let Some(cell) = obj.cell() {
                 self.spans.insert(
                     (cell.compressed().raw(), key.clone()),
-                    self.text[start..end].to_owned(),
+                    (self.text[start..end].to_owned(), value.raw_bits()),
                 );
             }
             vm.create_data_str(obj, &key, value)?;

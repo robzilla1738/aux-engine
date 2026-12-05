@@ -752,6 +752,11 @@ impl<'gc> Val<'gc> {
     pub(crate) fn cell(self) -> Option<Gc<'gc, JsCell>> {
         self.cell
     }
+    /// The raw immediate bits — the identity primitive values compare by when
+    /// associating parse-time metadata with a possibly-replaced slot.
+    pub(crate) fn raw_bits(self) -> u64 {
+        self.bits
+    }
     pub(crate) fn undef() -> Self {
         Self {
             bits: value::undef(),

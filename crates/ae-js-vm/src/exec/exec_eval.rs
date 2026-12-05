@@ -562,11 +562,13 @@ impl<'gc> Interp<'gc> {
             return Ok(0);
         }
         let integer = self.to_integer(val)?;
-        if integer < 0.0 {
+        // Spec: ECMA-262 §7.1.20 ToIndex — the valid range is 0 to 2^53 − 1;
+        // infinities and anything at or above 2^53 are RangeErrors, never
+        // clamps.
+        if integer < 0.0 || integer >= 9_007_199_254_740_992.0 {
             return Err(self.range_error("Index is out of range"));
         }
-        let clamped = integer.min(9_007_199_254_740_991.0);
-        Ok(BigInt::from_number(clamped)
+        Ok(BigInt::from_number(integer)
             .and_then(|value| value.to_u64())
             .unwrap_or(0))
     }

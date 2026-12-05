@@ -175,6 +175,12 @@ struct Parser<'a> {
     cur: Token,
     in_async: bool,
     in_generator: bool,
+    /// Set while parsing a single-statement body (`if`/`for`/`while`/`with`
+    /// bodies and labels): lexical declarations are not statements, so `let`
+    /// there is an identifier in sloppy mode — `for (;;) let\n{}` parses as
+    /// the identifier `let`, an ASI boundary, and a block (ECMA-262 §14.3.1
+    /// note 1 — the lookahead restriction covers only `let [`).
+    no_lexical_decl: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -186,6 +192,7 @@ impl<'a> Parser<'a> {
             cur,
             in_async: false,
             in_generator: false,
+            no_lexical_decl: false,
         })
     }
 
@@ -305,9 +312,23 @@ impl<'a> Parser<'a> {
             Tok::Kw(Kw::Var) => self.parse_var(depth, VarKind::Var),
             Tok::Kw(Kw::Const) => self.parse_var(depth, VarKind::Const),
             Tok::Kw(Kw::Let) => {
-                if self.let_is_decl()? {
+                if !self.no_lexical_decl && self.let_is_decl()? {
                     self.parse_var(depth, VarKind::Let)
                 } else {
+                    // `let [` is in the ExpressionStatement lookahead
+                    // restriction with no LineTerminator caveat (ECMA-262
+                    // §13.5.1) — in a single-statement body, where no lexical
+                    // declaration is possible either, there is no valid parse
+                    // at all.
+                    if self.no_lexical_decl {
+                        let mark = self.mark();
+                        self.advance()?;
+                        let brack = self.cur.kind == Tok::LBrack;
+                        self.rewind(mark);
+                        if brack {
+                            return Err(self.err("'let [' is not a valid statement start"));
+                        }
+                    }
                     self.parse_expr_stmt(depth)
                 }
             }
@@ -436,6 +457,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        let saved_no_decl = self.no_lexical_decl;
+        self.no_lexical_decl = false;
+        let result = self.parse_block_inner(depth);
+        self.no_lexical_decl = saved_no_decl;
+        result
+    }
+
+    fn parse_block_inner(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.expect(Tok::LBrace, "'{'")?;
         let mut body = Vec::new();
         while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
@@ -449,7 +478,7 @@ impl<'a> Parser<'a> {
     fn parse_label(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         let name = self.take_name(false, false)?;
         self.expect(Tok::Colon, "':'")?;
-        let body = self.parse_stmt(depth + 1, false)?;
+        let body = self.parse_body_stmt(depth)?;
         Ok(Stmt::Label {
             name,
             body: Box::new(body),
@@ -505,14 +534,24 @@ impl<'a> Parser<'a> {
         Ok(decls)
     }
 
+    /// Parses a single-statement body where lexical declarations cannot
+    /// appear — control-flow bodies and labelled statements.
+    fn parse_body_stmt(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
+        let saved = self.no_lexical_decl;
+        self.no_lexical_decl = true;
+        let result = self.parse_stmt(depth + 1, false);
+        self.no_lexical_decl = saved;
+        result
+    }
+
     fn parse_if(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.advance()?;
         self.expect(Tok::LParen, "'('")?;
         let test = self.parse_expression(depth + 1, true)?;
         self.expect(Tok::RParen, "')'")?;
-        let consequent = Box::new(self.parse_stmt(depth + 1, false)?);
+        let consequent = Box::new(self.parse_body_stmt(depth)?);
         let alternate = if self.eat_kw(Kw::Else)? {
-            Some(Box::new(self.parse_stmt(depth + 1, false)?))
+            Some(Box::new(self.parse_body_stmt(depth)?))
         } else {
             None
         };
@@ -528,13 +567,13 @@ impl<'a> Parser<'a> {
         self.expect(Tok::LParen, "'('")?;
         let test = self.parse_expression(depth + 1, true)?;
         self.expect(Tok::RParen, "')'")?;
-        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        let body = Box::new(self.parse_body_stmt(depth)?);
         Ok(Stmt::While { test, body })
     }
 
     fn parse_do(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.advance()?;
-        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        let body = Box::new(self.parse_body_stmt(depth)?);
         if !self.eat_kw(Kw::While)? {
             return Err(self.err("expected 'while'"));
         }
@@ -619,7 +658,7 @@ impl<'a> Parser<'a> {
         }
         let right = self.parse_expression(depth + 1, true)?;
         self.expect(Tok::RParen, "')'")?;
-        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        let body = Box::new(self.parse_body_stmt(depth)?);
         if of {
             Ok(Stmt::ForOf {
                 left,
@@ -645,7 +684,7 @@ impl<'a> Parser<'a> {
             Some(self.parse_expression(depth + 1, true)?)
         };
         self.expect(Tok::RParen, "')'")?;
-        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        let body = Box::new(self.parse_body_stmt(depth)?);
         Ok(Stmt::For {
             init,
             test,
@@ -773,7 +812,7 @@ impl<'a> Parser<'a> {
         self.expect(Tok::LParen, "'('")?;
         let object = self.parse_expression(depth + 1, true)?;
         self.expect(Tok::RParen, "')'")?;
-        let body = Box::new(self.parse_stmt(depth + 1, false)?);
+        let body = Box::new(self.parse_body_stmt(depth)?);
         Ok(Stmt::With { object, body })
     }
 

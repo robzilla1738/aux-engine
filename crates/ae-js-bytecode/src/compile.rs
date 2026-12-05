@@ -1588,6 +1588,18 @@ impl Compiler {
             return Err(err("'try' requires 'catch' or 'finally'"));
         }
         self.reset_completion()?;
+        // ECMA-262 §14.15.2 step sequencing: when the finally clause
+        // completes normally the statement's completion is the try (or
+        // catch) completion — the finally's own normal value is discarded.
+        // The capture register preserves the pre-finally completion across
+        // the region, and the restore inside the finally tail runs on every
+        // entry kind; abrupt entries are unaffected because their pending
+        // completion supersedes the register at frame resolution.
+        let saved = if finalizer.is_some() {
+            Some(self.reg()?)
+        } else {
+            None
+        };
         let try_at = self.emit(Op::Try {
             catch_pc: u32::MAX,
             finally_pc: u32::MAX,
@@ -1596,6 +1608,9 @@ impl Compiler {
         self.enter();
         self.compile_scope(block, ScopeKind::Block)?;
         self.leave();
+        if let Some(saved) = saved {
+            self.emit(Op::LoadCompletion { dst: saved });
+        }
         self.emit(Op::TryEnd);
         let catch_pc = if let Some(catch) = handler {
             let pc = self.here()?;
@@ -1614,6 +1629,9 @@ impl Compiler {
             self.compile_scope(&catch.body, ScopeKind::Block)?;
             self.leave();
             self.leave();
+            if let Some(saved) = saved {
+                self.emit(Op::LoadCompletion { dst: saved });
+            }
             // The catch-completion path re-enters the ordinary try lifecycle:
             // TryEnd pops the activation's record — or routes into the finally
             // region when one exists — so the frame's try-record stack stays
@@ -1633,6 +1651,9 @@ impl Compiler {
             self.enter();
             self.compile_scope(finalizer, ScopeKind::Block)?;
             self.leave();
+            if let Some(saved) = saved {
+                self.emit(Op::SetCompletion { src: saved });
+            }
             self.emit(Op::FinallyEnd);
         }
         let end_pc = self.here()?;

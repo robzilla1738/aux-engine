@@ -2872,10 +2872,17 @@ impl Compiler {
         // binding identifier as their name (ECMA-262 §9.2.11 SetFunctionName);
         // each evaluation instantiates a fresh closure, so compile-time
         // metadata is observationally exact.
-        let inferred = func
-            .name
-            .clone()
-            .or_else(|| hint.map(std::borrow::ToOwned::to_owned));
+        let inferred = if matches!(role, Role::Constructor { .. }) {
+            // ECMA-262 §15.7.1 step 15.d: the class constructor is never
+            // exposed under its method name — SetFunctionName applies the
+            // class binding identifier unconditionally, so the hint takes
+            // precedence over the syntactic `constructor` spelling.
+            hint.map(std::borrow::ToOwned::to_owned)
+        } else {
+            func.name
+                .clone()
+                .or_else(|| hint.map(std::borrow::ToOwned::to_owned))
+        };
         // ECMA-262 §15.7.1 — the arguments-less context of field initializers
         // propagates lexically into nested arrows but stops at ordinary
         // functions, which bind an arguments object of their own.

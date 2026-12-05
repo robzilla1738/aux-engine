@@ -11613,20 +11613,18 @@ impl<'gc> Interp<'gc> {
             let kind = self.kind(cell)?;
             let derived = self.flags(cell)?.0;
             if kind == KIND_STRING && derived {
-                return Ok(Some(json_escape(&self.string_text(value)?)));
+                // SerializeJSONProperty step 4: the boxed primitive converts
+                // through the observable ToString — an overridden valueOf or
+                // toString decides the result, not the internal slot.
+                let text = self.to_string(value)?;
+                let converted = self.new_string(&text)?;
+                return self
+                    .json_str_inner(converted, key, holder, replacer, filter, gap, depth, seen);
             }
             if kind == crate::cell::KIND_NUMBER && derived {
-                let number = self.number_of(value)?;
-                return self.json_str_inner(
-                    Val::number(number),
-                    key,
-                    holder,
-                    replacer,
-                    filter,
-                    gap,
-                    depth,
-                    seen,
-                );
+                let converted = Val::number(self.to_number(value)?);
+                return self
+                    .json_str_inner(converted, key, holder, replacer, filter, gap, depth, seen);
             }
             if kind == crate::cell::KIND_BIGINT {
                 return Err(self.type_error("Do not know how to serialize a BigInt"));

@@ -3624,7 +3624,13 @@ pub(crate) fn call<'gc>(
         N_NUM_TO_FIXED => number_to_fixed(vm, this, arg(0)),
         N_NUM_TO_EXPONENTIAL => number_to_exponential(vm, this, arg(0)),
         N_NUM_TO_PRECISION => number_to_precision(vm, this, arg(0)),
-        N_BOOL_TO_STRING | N_BOOL_VALUE_OF => Ok(Val::bool(vm.bool_of(this)?)),
+        N_BOOL_TO_STRING => {
+            // ECMA-262 §20.3.3.2: toString returns the string form, unlike
+            // valueOf which returns the boolean primitive itself.
+            let bit = vm.bool_of(this)?;
+            vm.new_string(if bit { "true" } else { "false" })
+        }
+        N_BOOL_VALUE_OF => Ok(Val::bool(vm.bool_of(this)?)),
         N_RE_TEST => regexp_test(vm, this, arg(0)),
         N_RE_COMPILE => vm.regexp_compile_method(this, arg(0), arg(1)),
         N_THROW_TYPE_ERROR => Err(vm.type_error("'caller' and 'arguments' are restricted")),

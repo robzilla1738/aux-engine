@@ -2909,17 +2909,20 @@ impl Compiler {
                 self.init_name(&name, this_fn)?;
             }
         }
-        self.bind_params(func)?;
         if !arrow {
             let shadowed = func.params.iter().any(|param| is_arguments(&param.binding))
                 || func.rest.as_deref().is_some_and(is_arguments);
             if !shadowed {
+                // ECMA-262 §9.2.12 ordering: the arguments object exists
+                // before any formal initializes, so parameter defaults read
+                // it exactly as body code does.
                 let args = self.reg()?;
                 self.emit(Op::ArgsRest { dst: args, skip: 0 });
                 self.declare("arguments", DECL_VAR)?;
                 self.init_name("arguments", args)?;
             }
         }
+        self.bind_params(func)?;
         if func.is_generator {
             // Spec: ECMA-262 §27.3.1.1 — parameter binding initialization and
             // declaration instantiation complete eagerly at call time; the

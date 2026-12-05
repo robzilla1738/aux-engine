@@ -3509,6 +3509,29 @@ impl<'gc> Interp<'gc> {
         self.invoke(callee, this, copied(args), Val::undef(), false)
     }
 
+    /// Resolves the frame that actually provides `this` for the given frame:
+    /// arrows forward to their invoking frame, and nested arrows chain, so
+    /// the walk continues until it reaches a frame that does not forward
+    /// (ECMA-262 §9.2.1.2 — the this-environment of the lexical enclosure).
+    pub(crate) fn this_owner_index(&self, start: usize) -> usize {
+        let mut owner_index = self
+            .frames
+            .get(start)
+            .and_then(|frame| frame.this_owner)
+            .unwrap_or(start);
+        for _ in 0..self.frames.len() {
+            match self
+                .frames
+                .get(owner_index)
+                .and_then(|frame| frame.this_owner)
+            {
+                Some(next) if next != owner_index => owner_index = next,
+                _ => break,
+            }
+        }
+        owner_index
+    }
+
     pub(crate) fn super_call(&mut self, dst: u32) -> Result<(), Fail<'gc>> {
         let (callee, new_target, uninit, func, env) = {
             let caller_index = self
@@ -3516,11 +3539,7 @@ impl<'gc> Interp<'gc> {
                 .len()
                 .checked_sub(1)
                 .ok_or_else(|| host("no frame"))?;
-            let owner_index = self
-                .frames
-                .get(caller_index)
-                .and_then(|frame| frame.this_owner)
-                .unwrap_or(caller_index);
+            let owner_index = self.this_owner_index(caller_index);
             let frame = self
                 .frames
                 .get(caller_index)
@@ -3529,17 +3548,20 @@ impl<'gc> Interp<'gc> {
                 .frames
                 .get(owner_index)
                 .ok_or_else(|| host("missing this owner frame"))?;
+            // ECMA-262 §9.2.1.2 GetSuperConstructor: the active function is
+            // the one whose environment provides `this` — for an arrow that
+            // is the enclosing constructor, never the arrow itself — so the
+            // callee, the field-initialiser metadata, and the captured
+            // environment all come from the this-owner frame.
+            let _ = frame;
             (
-                frame.callee,
+                owner.callee,
                 owner.new_target,
                 owner.this_uninit,
-                frame.func,
-                frame.captured_env,
+                owner.func,
+                owner.captured_env,
             )
         };
-        if !uninit {
-            return Err(self.reference_error("Super constructor may only be called once"));
-        }
         let Some(ctor) = callee.cell else {
             return Err(self.type_error("super() called outside a class constructor"));
         };
@@ -3547,6 +3569,9 @@ impl<'gc> Interp<'gc> {
             .proto_of(ctor)?
             .ok_or_else(|| self.type_error("Super constructor is null"))?;
         let args = self.take_args()?;
+        // ECMA-262 §13.3.7.1 — the construction happens FIRST; the error for
+        // an already-initialized binding comes from BindThisValue afterwards,
+        // so a repeated super() call observably runs the superclass again.
         let result = self.invoke(
             Val::from_cell(super_ctor),
             Val::undef(),
@@ -3554,6 +3579,9 @@ impl<'gc> Interp<'gc> {
             new_target,
             true,
         )?;
+        if !uninit {
+            return Err(self.reference_error("Super constructor may only be called once"));
+        }
         if !self.is_object(result)? {
             return Err(self.reference_error("super() did not initialize this"));
         }
@@ -3592,11 +3620,7 @@ impl<'gc> Interp<'gc> {
                 .len()
                 .checked_sub(1)
                 .ok_or_else(|| host("no frame"))?;
-            let owner_index = self
-                .frames
-                .get(caller_index)
-                .and_then(|frame| frame.this_owner)
-                .unwrap_or(caller_index);
+            let owner_index = self.this_owner_index(caller_index);
             let frame = self
                 .frames
                 .get(owner_index)
@@ -3614,11 +3638,7 @@ impl<'gc> Interp<'gc> {
         // home binding so `super` resolves identically inside and outside the
         // arrow. The capture is transitive because nested arrows copy it again.
         let arrow_home = if meta.arrow {
-            let owner_index = self
-                .frames
-                .last()
-                .and_then(|frame| frame.this_owner)
-                .unwrap_or_else(|| self.frames.len().saturating_sub(1));
+            let owner_index = self.this_owner_index(self.frames.len().saturating_sub(1));
             self.frames
                 .get(owner_index)
                 .and_then(|frame| frame.callee.cell)
@@ -10085,6 +10105,28 @@ impl<'gc> Interp<'gc> {
             dst,
             callee,
         )?;
+        if snap.arrow {
+            // ECMA-262 §9.2.1.2 — an arrow never provides `this`; this-and-
+            // super resolution must reach the frame that does provide it.
+            // That frame is the nearest constructor on the dynamic chain —
+            // necessarily live for the pre-super window because a pre-super
+            // arrow cannot outlive its constructor, and present for the
+            // synchronous invocation shapes the lexical nest implies —
+            // however many plain-function or arrow frames the invocation
+            // passed through. When no constructor is executing the arrow is
+            // self-contained: escaping arrows stay immune to call-site
+            // rebinding exactly as ECMA-262 §14.2.17 requires.
+            let owner_index = (0..self.frames.len().saturating_sub(1))
+                .rev()
+                .find(|&index| {
+                    self.frames
+                        .get(index)
+                        .is_some_and(|frame| frame.constructing)
+                });
+            if let (Some(owner), Some(frame)) = (owner_index, self.frames.last_mut()) {
+                frame.this_owner = Some(owner);
+            }
+        }
         Ok(Invoke::Pushed)
     }
 
@@ -10397,11 +10439,7 @@ impl<'gc> Interp<'gc> {
             .len()
             .checked_sub(1)
             .ok_or_else(|| host("no frame"))?;
-        let owner_index = self
-            .frames
-            .get(caller_index)
-            .and_then(|frame| frame.this_owner)
-            .unwrap_or(caller_index);
+        let owner_index = self.this_owner_index(caller_index);
         let frame = self
             .frames
             .get_mut(owner_index)

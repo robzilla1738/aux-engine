@@ -1155,11 +1155,7 @@ impl<'gc> Interp<'gc> {
             .len()
             .checked_sub(1)
             .ok_or_else(|| host("no frame"))?;
-        let owner_index = self
-            .frames
-            .get(caller_index)
-            .and_then(|frame| frame.this_owner)
-            .unwrap_or(caller_index);
+        let owner_index = self.this_owner_index(caller_index);
         let frame = self
             .frames
             .get(owner_index)

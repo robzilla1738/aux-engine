@@ -1531,6 +1531,31 @@ impl Compiler {
         let pre_depth = self.env_depth;
         self.enter();
         let body_done = self.reg()?;
+        // The using-head disposal integration mirrors compile_for_of —
+        // acquisition per iteration inside the region, disposal ahead of the
+        // close gate in its finally.
+        let using_head = matches!(
+            left,
+            ForLeft::Decl {
+                kind: VarKind::Using | VarKind::AwaitUsing,
+                ..
+            }
+        );
+        let using_async = matches!(
+            left,
+            ForLeft::Decl {
+                kind: VarKind::AwaitUsing,
+                ..
+            }
+        );
+        let using_regs = if using_head {
+            let method = self.reg()?;
+            let value_reg = self.reg()?;
+            let scratch = self.reg()?;
+            Some((method, value_reg, scratch))
+        } else {
+            None
+        };
         let loop_pc = self.here()?;
         // result = await iter.next()
         let next_method = self.reg()?;
@@ -1590,6 +1615,24 @@ impl Compiler {
             value: false,
         });
         self.bind_for_left(left, value)?;
+        if let Some((method_reg, value_reg, _)) = using_regs {
+            self.emit(Op::LoadUndef { dst: method_reg });
+            if using_async {
+                self.emit(Op::UsingAcquireAsync {
+                    dst: method_reg,
+                    src: value,
+                });
+            } else {
+                self.emit(Op::UsingAcquire {
+                    dst: method_reg,
+                    src: value,
+                });
+            }
+            self.emit(Op::Move {
+                dst: value_reg,
+                src: value,
+            });
+        }
         self.push_loop_close(
             labels,
             pre_depth,
@@ -1609,6 +1652,20 @@ impl Compiler {
         self.leave();
         let _ = self.jump(loop_pc);
         let finally_pc = self.here()?;
+        if let Some((method_reg, value_reg, scratch)) = using_regs {
+            if using_async {
+                self.emit(Op::DisposeAsync {
+                    method: method_reg,
+                    value: value_reg,
+                    scratch,
+                });
+            } else {
+                self.emit(Op::Dispose {
+                    method: method_reg,
+                    value: value_reg,
+                });
+            }
+        }
         let skip_close = self.jump_if(body_done, WHEN_TRUTHY);
         self.emit(Op::IterClose { iter });
         let after_close = self.here()?;

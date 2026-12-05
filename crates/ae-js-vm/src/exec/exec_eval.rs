@@ -934,7 +934,27 @@ impl<'gc> Interp<'gc> {
         if !is_arr {
             return self.new_array();
         }
-        let ctor = self.get_str(exemplar, "constructor")?;
+        let mut ctor = self.get_str(exemplar, "constructor")?;
+        // ECMA-262 §10.4.2.3 step 6: a constructor from a different realm
+        // that IS that realm's %Array% intrinsic resets to undefined before
+        // the @@species read — the species getter never observes it.
+        if self.is_constructor(ctor)?
+            && let Some(ctor_cell) = ctor.cell
+        {
+            let ctor_global = self
+                .scope
+                .read_field(ctor_cell, |c| &c.realm)
+                .ok()
+                .flatten();
+            if let Some(ctor_global) = ctor_global
+                && ctor_global != self.global
+            {
+                let realm_array = self.get_str(Val::from_cell(ctor_global), "Array")?;
+                if realm_array.cell == Some(ctor_cell) {
+                    ctor = Val::undef();
+                }
+            }
+        }
         // ECMA-262 §10.4.2.3 step 4: any object constructor value invites
         // the @@species read — even a non-constructor — and only the
         // resolution's own constructor check may reject it downstream.

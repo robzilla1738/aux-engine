@@ -4475,13 +4475,20 @@ impl<'gc> Interp<'gc> {
             return self.iter_result(Val::undef(), true);
         }
         let ret = self.get_str(iterator, "return")?;
-        if !self.is_callable(ret)? {
+        if self.is_nullish(ret) {
             return self.iter_result(Val::undef(), true);
+        }
+        if !self.is_callable(ret)? {
+            // A present-but-non-callable return is a TypeError — distinct
+            // from an absent one, which simply skips forwarding.
+            return Err(self.type_error("Iterator return is not a function"));
         }
         let inner = self.call_value(ret, iterator, &[], CallMode::Call)?;
         if !self.is_object(inner)? {
             return Err(self.type_error("Iterator return result is not an object"));
         }
+        // The helper forwards the inner result object itself — a fresh
+        // object is never created around it.
         Ok(inner)
     }
 

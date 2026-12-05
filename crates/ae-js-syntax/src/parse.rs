@@ -1690,6 +1690,14 @@ impl<'a> Parser<'a> {
                 };
                 let (real_key, method_name) = self.parse_prop_key(depth)?;
                 let func = self.parse_method_body(depth + 1, method_name, false, false)?;
+                // ECMA-262 §14.3.8/§14.3.9 early errors: getters take no
+                // formal parameters (even defaulted) and setters exactly one.
+                if kind == MethodKind::Getter && !func.params.is_empty() {
+                    return Err(self.err("getter must not have any formal parameters"));
+                }
+                if kind == MethodKind::Setter && func.params.len() != 1 {
+                    return Err(self.err("setter must have exactly one formal parameter"));
+                }
                 return Ok(ObjProp::Method {
                     key: real_key,
                     func,
@@ -2180,6 +2188,14 @@ impl<'a> Parser<'a> {
             // by a computed-key element.
             let is_getset = matches!(kind, MethodKind::Getter | MethodKind::Setter);
             if !is_getset && self.cur.kind != Tok::LParen {
+                // ECMA-262 §15.7.1 early error: a field (instance or static)
+                // literally named `constructor` is invalid.
+                if matches!(
+                    &key,
+                    PropKey::Ident(text) | PropKey::String(text) if text == "constructor"
+                ) {
+                    return Err(self.err("class fields may not be named 'constructor'"));
+                }
                 let init = if self.bump_if(Tok::Eq)? {
                     Some(self.parse_assign(depth + 1, true)?)
                 } else {
@@ -2202,6 +2218,14 @@ impl<'a> Parser<'a> {
             } else {
                 let func =
                     self.parse_method_body(depth + 1, name_hint, method_async, method_generator)?;
+                // ECMA-262 §14.3.8/§14.3.9 early errors: getters take no
+                // formal parameters (even defaulted) and setters exactly one.
+                if kind == MethodKind::Getter && !func.params.is_empty() {
+                    return Err(self.err("getter must not have any formal parameters"));
+                }
+                if kind == MethodKind::Setter && func.params.len() != 1 {
+                    return Err(self.err("setter must have exactly one formal parameter"));
+                }
                 elements.push(ClassElement::Method {
                     key,
                     func,

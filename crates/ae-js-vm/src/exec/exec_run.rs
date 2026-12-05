@@ -107,17 +107,27 @@ pub(crate) fn numeric_text(text: &str) -> f64 {
     } else {
         (1.0, text)
     };
+    // ECMA-262 §7.1.4.1.1 StrNumericLiteral: the radix-prefixed forms carry
+    // no sign in the grammar — a leading +/- makes the whole text non-numeric
+    // rather than a negative hex/binary/octal number.
+    let signed = text.len() != rest.len();
     if rest.len() >= 2 {
         let bytes = rest.as_bytes();
         let prefix = (bytes[0], bytes[1]);
-        if prefix == (b'0', b'x') || prefix == (b'0', b'X') {
-            return sign * parse_radix(&rest[2..], 16);
-        }
-        if prefix == (b'0', b'b') || prefix == (b'0', b'B') {
-            return sign * parse_radix(&rest[2..], 2);
-        }
-        if prefix == (b'0', b'o') || prefix == (b'0', b'O') {
-            return sign * parse_radix(&rest[2..], 8);
+        let is_radix = matches!(
+            prefix,
+            (b'0', b'x') | (b'0', b'X') | (b'0', b'b') | (b'0', b'B') | (b'0', b'o') | (b'0', b'O')
+        );
+        if is_radix {
+            if signed {
+                return f64::NAN;
+            }
+            let radix = match prefix.1 {
+                b'x' | b'X' => 16,
+                b'b' | b'B' => 2,
+                _ => 8,
+            };
+            return parse_radix(&rest[2..], radix);
         }
     }
     if !rest.chars().any(|ch| ch.is_ascii_digit()) {

@@ -8028,17 +8028,23 @@ fn math_sign(n: f64) -> f64 {
 /// NaN siblings; otherwise NaN propagates. Scaling by the maximum magnitude
 /// avoids overflow in the intermediate squares.
 fn math_hypot<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+    // ECMA-262 §21.3.2.17 step 2: every argument coerces before any result
+    // is computed — an infinite or NaN input never skips later valueOf side
+    // effects.
     let mut values = Vec::with_capacity(args.len());
     let mut has_nan = false;
+    let mut has_infinity = false;
     for arg in args {
         let n = vm.to_number(*arg)?;
         if n.is_infinite() {
-            return Ok(Val::number(f64::INFINITY));
-        }
-        if n.is_nan() {
+            has_infinity = true;
+        } else if n.is_nan() {
             has_nan = true;
         }
         values.push(n.abs());
+    }
+    if has_infinity {
+        return Ok(Val::number(f64::INFINITY));
     }
     if has_nan {
         return Ok(Val::number(f64::NAN));

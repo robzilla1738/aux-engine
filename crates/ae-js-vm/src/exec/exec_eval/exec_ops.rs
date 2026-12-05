@@ -6318,8 +6318,9 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Map set is not a function"));
         }
         let iter = self.get_iterator(iterable)?;
+        let iter_next = self.iter_next_method(iter)?;
         loop {
-            let step = self.map_iter_value(iter);
+            let step = self.iter_step_with(iter, iter_next);
             let next_item = match step {
                 Ok(None) => return Ok(map),
                 Ok(Some(value)) => value,
@@ -6343,11 +6344,14 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    fn map_iter_value(&mut self, iter: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
-        let next = self.get_str(iter, "next")?;
-        if !self.is_callable(next)? {
-            return Err(self.type_error("Iterator next is not a function"));
-        }
+    /// One iteration step with the next method already captured — the spec's
+    /// iterator record reads `next` a single time at acquisition, so loops
+    /// must not re-read it (and re-trigger its getter) on every step.
+    fn iter_step_with(
+        &mut self,
+        iter: Val<'gc>,
+        next: Val<'gc>,
+    ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let result = self.call_value(next, iter, &[], CallMode::Call)?;
         if !self.is_object(result)? {
             return Err(self.type_error("Iterator result is not an object"));
@@ -6358,6 +6362,14 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         }
         Ok(Some(self.get_str(result, "value")?))
+    }
+    /// Capture the iterator's next method once, as GetIteratorFromMethod does.
+    fn iter_next_method(&mut self, iter: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let next = self.get_str(iter, "next")?;
+        if !self.is_callable(next)? {
+            return Err(self.type_error("Iterator next is not a function"));
+        }
+        Ok(next)
     }
 
     fn close_on_fail(&mut self, iter: Val<'gc>, fail: Fail<'gc>) -> Fail<'gc> {
@@ -6507,11 +6519,14 @@ impl<'gc> Interp<'gc> {
     /// number, is truncated with `ToIntegerOrInfinity`, and negatives are a `RangeError`.
     fn set_record(&mut self, other: Val<'gc>) -> Result<(f64, Val<'gc>, Val<'gc>), Fail<'gc>> {
         let size_val = self.get_str(other, "size")?;
-        let Some(raw) = value::as_f64(size_val.bits) else {
+        // ECMA-262 GetSetRecord: the size passes through ToNumber — so
+        // valueOf-bearing objects coerce and BigInts throw — and only a NaN
+        // outcome or a negative truncation is an error of the record's own.
+        let raw = self.to_number(size_val)?;
+        if raw.is_nan() {
             return Err(self.type_error("Set-like object size must be a number"));
-        };
-        let truncated = raw.trunc();
-        let size = if truncated.is_nan() { 0.0 } else { truncated };
+        }
+        let size = raw.trunc();
         if size < 0.0 {
             return Err(self.range_error("Set-like object size must not be negative"));
         }
@@ -6668,8 +6683,9 @@ impl<'gc> Interp<'gc> {
         }
         // Branch consuming the set-like's keys iterator.
         let iter = self.set_keys_iter(other, keys_fn)?;
+        let iter_next = self.iter_next_method(iter)?;
         loop {
-            let step = self.map_iter_value(iter);
+            let step = self.iter_step_with(iter, iter_next);
             let next_value = match step {
                 Ok(None) => break,
                 Ok(Some(value)) => value,
@@ -6773,8 +6789,9 @@ impl<'gc> Interp<'gc> {
         }
         // Consume the keys iterator.
         let iter = self.set_keys_iter(other, keys_fn)?;
+        let iter_next = self.iter_next_method(iter)?;
         loop {
-            let step = self.map_iter_value(iter);
+            let step = self.iter_step_with(iter, iter_next);
             let next_value = match step {
                 Ok(None) => break,
                 Ok(Some(value)) => value,
@@ -6849,8 +6866,9 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Set add is not a function"));
         }
         let iter = self.get_iterator(iterable)?;
+        let iter_next = self.iter_next_method(iter)?;
         loop {
-            let next = match self.map_iter_value(iter) {
+            let next = match self.iter_step_with(iter, iter_next) {
                 Ok(None) => return Ok(set),
                 Ok(Some(value)) => value,
                 Err(fail) => return Err(self.close_on_fail(iter, fail)),

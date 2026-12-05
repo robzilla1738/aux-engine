@@ -732,6 +732,11 @@ impl Compiler {
                 if self.functions[self.current].strict {
                     return Err(err("'with' is not allowed in strict mode"));
                 }
+                // §14.11 step 10: a with body that completes with the empty
+                // value still yields `undefined`, so the completion register
+                // resets before entry exactly as it does for the other
+                // composite statements.
+                self.reset_completion()?;
                 let obj = self.compile_expr(object)?;
                 self.emit(Op::EnterWith { obj });
                 self.env_depth += 1;

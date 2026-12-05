@@ -5981,8 +5981,11 @@ fn array_splice<'gc>(
         0 => (0u32, 0u32),
         1 => (0, len - actual_start),
         n => {
-            let dc =
-                clamp_index(len - actual_start, vm.to_integer(arg(1))?).min(len - actual_start);
+            // ECMA-262 §23.1.3.30 step 14: deleteCount clamps into
+            // [0, len - start] — negatives floor at zero rather than
+            // indexing relative to the end the way start positions do.
+            let raw_dc = vm.to_integer(arg(1))?.max(0.0);
+            let dc = clamp_index(len - actual_start, raw_dc).min(len - actual_start);
             ((n - 2) as u32, dc)
         }
     };

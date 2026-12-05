@@ -10310,13 +10310,22 @@ impl<'gc> Interp<'gc> {
                 frame.generator,
             )
         };
+        // ECMA-262 §9.2.2 step 13: constructor-completion validation happens
+        // in the [[Construct]] trampoline after the function body has fully
+        // unwound, so neither error is catchable by the constructor's own
+        // try/catch. The failure is deferred past the frame pop below.
+        let mut ctor_error: Option<&'static str> = None;
+        let mut ctor_reference = false;
         let result = if constructing {
             if self.is_object(value)? {
                 value
-            } else if derived && this_uninit {
-                return Err(self.reference_error(
-                    "Must call super constructor in derived class before returning",
-                ));
+            } else if derived {
+                if !self.is_undefined(value) {
+                    ctor_error = Some("derived constructors may only return object or undefined");
+                } else if this_uninit {
+                    ctor_reference = true;
+                }
+                this
             } else {
                 this
             }
@@ -10357,6 +10366,13 @@ impl<'gc> Interp<'gc> {
         }
         self.envs.truncate(entry);
         self.frames.pop();
+        if ctor_reference {
+            return Err(self
+                .reference_error("Must call super constructor in derived class before returning"));
+        }
+        if let Some(message) = ctor_error {
+            return Err(self.type_error(message));
+        }
         self.store_result(dst, result)
     }
 

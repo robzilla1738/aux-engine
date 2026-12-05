@@ -399,7 +399,14 @@ impl<'gc> Interp<'gc> {
         let type_of = self
             .type_name(value)
             .map_err(|fail| self.fail_to_vm(fail))?;
-        let text = self.display(value).map_err(|fail| self.fail_to_vm(fail))?;
+        // The completion display is host-facing reporting, not script
+        // semantics: a null-prototype object or a throwing @@toPrimitive must
+        // not turn a successful script into a failure. Degrade to a tagged
+        // placeholder when the conversion itself throws.
+        let text = match self.display(value) {
+            Ok(text) => text,
+            Err(_) => format!("[unprintable {type_of}]"),
+        };
         Ok(EvalOutcome {
             value: text,
             type_of,

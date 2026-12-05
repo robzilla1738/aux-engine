@@ -10001,6 +10001,25 @@ impl<'gc> Interp<'gc> {
         Ok(self.func_snap(value)?.constructable)
     }
 
+    /// Class heritage validation (ECMA-262 §15.7.14 steps 5-8): the
+    /// non-null extends value must be a constructor, and the value of its
+    /// `prototype` property must be an object or null. Returns the
+    /// prototype parent.
+    pub(crate) fn class_heritage_proto(
+        &mut self,
+        super_val: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_constructor(super_val)? {
+            return Err(self.type_error("class heritage is not a constructor"));
+        }
+        let proto = self.get_str(super_val, "prototype")?;
+        let is_object = self.is_object(proto)?;
+        if !is_object && !self.is_null(proto) {
+            return Err(self.type_error("class heritage prototype is not an object or null"));
+        }
+        Ok(proto)
+    }
+
     fn invoke(
         &mut self,
         callee: Val<'gc>,

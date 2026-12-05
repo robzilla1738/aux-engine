@@ -1598,12 +1598,13 @@ impl Compiler {
                 right: null_reg,
             });
             let null_jump = self.jump_if(is_null, WHEN_TRUTHY);
-            let key = self.load_string("prototype")?;
+            // Non-null heritage must be a constructor whose `prototype` is
+            // an object or null — the op performs the spec's validation
+            // ordering, including the user-visible Get (ECMA-262 §15.7.14).
             let super_proto = self.reg()?;
-            self.emit(Op::GetProp {
+            self.emit(Op::ClassHeritage {
                 dst: super_proto,
-                obj: super_reg,
-                key,
+                super_reg,
             });
             self.emit(Op::SetProto {
                 obj: proto,

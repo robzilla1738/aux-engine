@@ -295,6 +295,16 @@ pub enum Op {
         /// Number of template segments.
         count: u32,
     },
+    /// Validate a class heritage value and extract the prototype parent
+    /// (ECMA-262 §15.7.14 steps 5-8): non-constructors and non-object,
+    /// non-null `prototype` values are TypeErrors. `extends null` is
+    /// handled by the compile-time branch around this op.
+    ClassHeritage {
+        /// Destination register for the prototype parent.
+        dst: u32,
+        /// Heritage value register.
+        super_reg: u32,
+    },
     /// register is non-null, plain `GetName` resolution otherwise.
     GetNameRef {
         /// Destination register.
@@ -1014,6 +1024,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::ResolveNameRef { dst, name } => push3(words, 69, dst, name),
         Op::GetNameRef { dst, name, ref_obj } => words.extend([70, dst, name, ref_obj]),
         Op::TemplateObject { dst, base, count } => words.extend([74, dst, base, count]),
+        Op::ClassHeritage { dst, super_reg } => words.extend([75, dst, super_reg]),
         Op::SetNameRef { name, ref_obj, src } => words.extend([71, name, ref_obj, src]),
         Op::ToPropKey { dst, src } => push3(words, 72, dst, src),
         Op::GetPropMemo { dst, obj, key, ck } => words.extend([73, dst, obj, key, ck]),
@@ -1195,6 +1206,15 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             obj: take(words, i)?,
             key: take(words, i)?,
             ck: take(words, i)?,
+        },
+        74 => Op::TemplateObject {
+            dst: take(words, i)?,
+            base: take(words, i)?,
+            count: take(words, i)?,
+        },
+        75 => Op::ClassHeritage {
+            dst: take(words, i)?,
+            super_reg: take(words, i)?,
         },
         69 => Op::ResolveNameRef {
             dst: take(words, i)?,

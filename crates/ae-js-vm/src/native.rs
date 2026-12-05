@@ -1045,7 +1045,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         true,
     )?;
-    let symbol_ctor = make_fn(scope, "Symbol", 0, N_SYMBOL, function_proto, false)?;
+    // IsConstructor(Symbol) is true even though its construct algorithm
+    // always throws — class heritage validation depends on the distinction
+    // (ECMA-262 §20.4.1.1, §15.7.14).
+    let symbol_ctor = make_fn(scope, "Symbol", 0, N_SYMBOL, function_proto, true)?;
     let bigint_ctor = make_bigint_ctor(scope, function_proto)?;
     let bigint_proto = install_bigint_prototype(
         scope,

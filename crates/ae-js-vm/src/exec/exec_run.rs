@@ -990,6 +990,11 @@ impl<'gc> Interp<'gc> {
                 self.write_reg(dst, iter)
             }
             Op::ForInNext { dst, iter, done_pc } => self.for_in_next(dst, iter, done_pc),
+            Op::ClassHeritage { dst, super_reg } => {
+                let super_val = self.read_reg(super_reg)?;
+                let proto = self.class_heritage_proto(super_val)?;
+                self.write_reg(dst, proto)
+            }
             Op::GetIterator { dst, src } => {
                 let src = self.read_reg(src)?;
                 let iter = self.get_iterator(src)?;

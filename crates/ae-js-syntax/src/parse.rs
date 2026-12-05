@@ -1279,6 +1279,12 @@ impl<'a> Parser<'a> {
         self.depth(depth)?;
         let left = self.parse_unary(depth + 1)?;
         if self.cur.kind == Tok::StarStar {
+            // ECMA-262 §13.8.1: the exponentiation grammar admits only an
+            // UpdateExpression on the left — a unary `-x ** 2` / `delete x ** 2`
+            // is an early error rather than a precedence reading.
+            if matches!(left, Expr::Unary { .. }) {
+                return Err(self.err("unary expression is not allowed on the left of '**'"));
+            }
             self.advance()?;
             let right = self.parse_pow(depth + 1, allow_in)?;
             return Ok(Expr::Binary {

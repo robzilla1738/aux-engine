@@ -2531,6 +2531,11 @@ impl Compiler {
                         dst: func,
                         func: id,
                     });
+                    // ECMA-262 §15.7.14: the static block's [[HomeObject]] is
+                    // the class constructor itself — `super.x` inside the
+                    // block reads the heritage chain exactly as static
+                    // methods do.
+                    self.emit(Op::SetHome { func, home: ctor });
                     self.emit(Op::Call {
                         dst: call,
                         callee: func,

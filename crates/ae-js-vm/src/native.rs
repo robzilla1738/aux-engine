@@ -4276,6 +4276,32 @@ fn number_to_exponential<'gc>(
     // ECMA-262 §21.1.3.6: the sign test is `x < 0` — negative zero formats
     // through the positive path, so normalize it away up front.
     let number = if number == 0.0 { 0.0 } else { number };
+    if vm.is_undefined(digits_value) {
+        // No digit count: NaN and infinity short-circuit through the ordinary
+        // string conversion, then the exact-fraction search runs.
+        if number.is_nan() {
+            return vm.new_string("NaN");
+        }
+        if !number.is_finite() {
+            return vm.new_string(if number.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            });
+        }
+        let mut digits = 0usize;
+        let mut text = exponential_text(number, digits);
+        while digits < 100 && text.parse::<f64>().unwrap_or(f64::NAN) != number {
+            digits += 1;
+            text = exponential_text(number, digits);
+        }
+        return vm.new_string(&text);
+    }
+    // ECMA-262 §21.1.3.6 ordering with an argument present: ToInteger first,
+    // range validation next, and only then the NaN/infinity shortcuts.
+    let digits = vm.to_integer(digits_value)?;
+    // NaN short-circuits ahead of the range validation — the conversion is
+    // still observable, but an out-of-range count never throws for NaN.
     if number.is_nan() {
         return vm.new_string("NaN");
     }
@@ -4286,17 +4312,6 @@ fn number_to_exponential<'gc>(
             "Infinity"
         });
     }
-    if vm.is_undefined(digits_value) {
-        // No digit count: as many fraction digits as the exact value needs.
-        let mut digits = 0usize;
-        let mut text = exponential_text(number, digits);
-        while digits < 100 && text.parse::<f64>().unwrap_or(f64::NAN) != number {
-            digits += 1;
-            text = exponential_text(number, digits);
-        }
-        return vm.new_string(&text);
-    }
-    let digits = vm.to_integer(digits_value)?;
     if !(0.0..=100.0).contains(&digits) {
         return Err(vm.range_error("toExponential digits argument must be between 0 and 100"));
     }
@@ -4315,6 +4330,10 @@ fn number_to_precision<'gc>(
     if vm.is_undefined(precision_value) {
         return vm.new_string(&value::display_number(number));
     }
+    // ECMA-262 §21.1.3.5 ordering: the precision converts through
+    // ToIntegerOrInfinity BEFORE the NaN test, the range validation follows
+    // it, and the infinity shortcut comes last — every step observable.
+    let precision = vm.to_integer(precision_value)?;
     if number.is_nan() {
         return vm.new_string("NaN");
     }
@@ -4325,7 +4344,6 @@ fn number_to_precision<'gc>(
             "Infinity"
         });
     }
-    let precision = vm.to_integer(precision_value)?;
     if !(1.0..=100.0).contains(&precision) {
         return Err(vm.range_error("toPrecision argument must be between 1 and 100"));
     }

@@ -7124,15 +7124,29 @@ fn str_replace<'gc>(
         return replace_regexp(vm, &text, search, replace);
     }
     let needle = vm.to_string(search)?;
-    let Some(pos) = text.find(&needle) else {
+    let units = utf16(&text);
+    let needle_units = utf16(&needle);
+    let Some(pos) = find_units(&units, &needle_units, 0) else {
         return vm.new_string(&text);
     };
-    let matched = &text[pos..pos + needle.len()];
-    let replacement = replacement(vm, replace, matched, &[], pos, &text)?;
+    let matched = slice_units(
+        &units,
+        u32::try_from(pos).unwrap_or(u32::MAX),
+        u32::try_from(pos + needle_units.len()).unwrap_or(u32::MAX),
+    );
+    let replacement = replacement(vm, replace, &matched, &[], pos, &text)?;
     let mut out = String::new();
-    out.push_str(&text[..pos]);
+    out.push_str(&slice_units(
+        &units,
+        0,
+        u32::try_from(pos).unwrap_or(u32::MAX),
+    ));
     out.push_str(&replacement);
-    out.push_str(&text[pos + needle.len()..]);
+    out.push_str(&slice_units(
+        &units,
+        u32::try_from(pos + needle_units.len()).unwrap_or(u32::MAX),
+        u32::try_from(units.len()).unwrap_or(u32::MAX),
+    ));
     vm.new_string(&out)
 }
 
@@ -7157,17 +7171,22 @@ fn str_replace_all<'gc>(
         return replace_regexp_all(vm, &text, search, replace);
     }
     let needle = vm.to_string(search)?;
+    let units = utf16(&text);
+    let needle_units = utf16(&needle);
     let mut out = String::new();
     if needle.is_empty() {
         // Empty needle inserts the replacement at every position boundary.
         let mut pos = 0usize;
-        while pos <= text.len() {
+        while pos <= units.len() {
             let replacement = replacement(vm, replace, "", &[], pos, &text)?;
             out.push_str(&replacement);
-            if pos < text.len() {
-                let ch_len = text[pos..].chars().next().map(char::len_utf8).unwrap_or(0);
-                out.push_str(&text[pos..pos + ch_len]);
-                pos += ch_len;
+            if pos < units.len() {
+                out.push_str(&slice_units(
+                    &units,
+                    u32::try_from(pos).unwrap_or(u32::MAX),
+                    u32::try_from(pos + 1).unwrap_or(u32::MAX),
+                ));
+                pos += 1;
             } else {
                 break;
             }
@@ -7175,15 +7194,26 @@ fn str_replace_all<'gc>(
         return vm.new_string(&out);
     }
     let mut cursor = 0usize;
-    while let Some(found) = text[cursor..].find(&needle) {
-        let pos = cursor + found;
-        let matched = &text[pos..pos + needle.len()];
-        let replacement = replacement(vm, replace, matched, &[], pos, &text)?;
-        out.push_str(&text[cursor..pos]);
+    while let Some(pos) = find_units(&units, &needle_units, cursor) {
+        let matched = slice_units(
+            &units,
+            u32::try_from(pos).unwrap_or(u32::MAX),
+            u32::try_from(pos + needle_units.len()).unwrap_or(u32::MAX),
+        );
+        let replacement = replacement(vm, replace, &matched, &[], pos, &text)?;
+        out.push_str(&slice_units(
+            &units,
+            u32::try_from(cursor).unwrap_or(u32::MAX),
+            u32::try_from(pos).unwrap_or(u32::MAX),
+        ));
         out.push_str(&replacement);
-        cursor = pos + needle.len();
+        cursor = pos + needle_units.len();
     }
-    out.push_str(&text[cursor..]);
+    out.push_str(&slice_units(
+        &units,
+        u32::try_from(cursor).unwrap_or(u32::MAX),
+        u32::try_from(units.len()).unwrap_or(u32::MAX),
+    ));
     vm.new_string(&out)
 }
 

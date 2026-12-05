@@ -464,6 +464,8 @@ pub(crate) const N_ITER_WINDOWS: u32 = 402;
 pub(crate) const N_ITER_WRAP_NEXT: u32 = 826;
 pub(crate) const N_ITER_WRAP_RETURN: u32 = 827;
 pub(crate) const N_SUPPRESSED_ERROR: u32 = 828;
+pub(crate) const N_ARR_TO_LOCALE_STRING: u32 = 829;
+pub(crate) const N_NUM_TO_LOCALE_STRING: u32 = 830;
 pub(crate) const N_STR_ANCHOR: u32 = 386;
 pub(crate) const N_STR_BIG: u32 = 387;
 pub(crate) const N_STR_BLINK: u32 = 388;
@@ -1247,6 +1249,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 1,
             },
             Method {
+                name: "toLocaleString",
+                id: N_ARR_TO_LOCALE_STRING,
+                length: 0,
+            },
+            Method {
                 name: "map",
                 id: N_ARR_MAP,
                 length: 1,
@@ -1712,6 +1719,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 name: "toString",
                 id: N_NUM_TO_STRING,
                 length: 1,
+            },
+            Method {
+                name: "toLocaleString",
+                id: N_NUM_TO_LOCALE_STRING,
+                length: 0,
             },
             Method {
                 name: "valueOf",
@@ -3218,6 +3230,8 @@ pub(crate) fn call<'gc>(
         N_ARR_SHIFT => array_shift(vm, this),
         N_ARR_UNSHIFT => array_unshift(vm, this, args),
         N_ARR_JOIN => array_join(vm, this, arg(0)),
+        N_ARR_TO_LOCALE_STRING => array_to_locale_string(vm, this),
+        N_NUM_TO_LOCALE_STRING => number_to_locale_string(vm, this),
         N_ARR_TO_STRING => array_to_string(vm, this),
         N_ARR_MAP => array_map(vm, this, arg(0), arg(1)),
         N_ARR_FILTER => array_filter(vm, this, arg(0), arg(1)),
@@ -4098,6 +4112,42 @@ fn number_to_precision<'gc>(
     vm.new_string(&text)
 }
 
+/// `Array.prototype.toLocaleString` (ECMA-262 §23.1.3.5): every index is
+/// read — holes included — with nullish elements rendering empty and the
+/// rest converting through their own observable `toLocaleString` method.
+fn array_to_locale_string<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = array_len(vm, this)?;
+    let mut out = String::new();
+    let mut index = 0u32;
+    while index < len {
+        if index > 0 {
+            out.push(',');
+        }
+        let element = vm.get_index(this, index)?;
+        if !vm.is_nullish(element) {
+            let func = vm.get_str(element, "toLocaleString")?;
+            if !vm.is_callable(func)? {
+                return Err(vm.type_error("toLocaleString is not callable"));
+            }
+            let rendered = vm.call_value(func, element, &[], CallMode::Call)?;
+            out.push_str(&vm.to_string(rendered)?);
+        }
+        index += 1;
+    }
+    vm.new_string(&out)
+}
+/// `Number.prototype.toLocaleString` (ECMA-262 §21.1.3.4): with no locale
+/// negotiation support the default-locale rendering is the decimal one.
+fn number_to_locale_string<'gc>(
+    vm: &mut Interp<'gc>,
+    this: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    number_to_string_impl(vm, this, Val::undef(), true)
+}
 fn number_to_string_impl<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,

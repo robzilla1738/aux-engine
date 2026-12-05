@@ -8077,6 +8077,11 @@ fn round_half_up(n: f64) -> f64 {
     if (-0.5..0.0).contains(&n) {
         return -0.0;
     }
+    // Above 2^52 the input is already integral and adding 0.5 rounds at the
+    // magnitude's ulp instead of vanishing, so the fold must be skipped.
+    if n.abs() >= 4503599627370496.0 {
+        return n;
+    }
     (n + 0.5).floor()
 }
 

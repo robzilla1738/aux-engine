@@ -884,7 +884,7 @@ mod tests {
             "[10, 20, 30].findIndex(function(v) { return v === 20 }) === 1",
             "[10, 20, 30].findIndex(function() { return false }) === -1",
             "[10, 20, 30].find(function() { return false }) === undefined",
-            "var hole = [1, 2, 3]; delete hole[1]; var walked = []; hole.find(function(v) { walked.push(v); return false }); walked.join(',') === '1,3'",
+            "var hole = [1, 2, 3]; delete hole[1]; var walked = []; hole.find(function(v) { walked.push(v); return false }); walked.join(',') === '1,,3'",
             "hole.at(1) === undefined && hole.at(0) === 1 && hole.at(-1) === 3",
             "[].some(function() { return true }) === false",
             "[].every(function() { return false }) === true",

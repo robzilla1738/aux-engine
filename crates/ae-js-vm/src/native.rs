@@ -5100,15 +5100,22 @@ fn array_scan<'gc>(
             "Array.prototype.{name} callback is not a function"
         )));
     }
+    // `some` and `every` gate each index on HasProperty — holes never reach
+    // the callback. `find` and `findIndex` read every index through Get, so a
+    // hole invokes the callback with undefined at its exact position and no
+    // sparse skipping is observably legal.
+    let gated = matches!(scan, ArrayScan::Some | ArrayScan::Every);
     let mut index = 0u32;
     while index < len {
-        if let Some(jumped) = vm.sparse_jump(this, index, len)? {
-            if jumped >= len {
-                break;
+        if gated {
+            if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+                if jumped >= len {
+                    break;
+                }
+                index = jumped;
             }
-            index = jumped;
         }
-        if vm.has_index(this, index)? {
+        if !gated || vm.has_index(this, index)? {
             let value = vm.get_index(this, index)?;
             let hit = vm.call_value(
                 callback,
@@ -5432,13 +5439,10 @@ fn array_scan_rev<'gc>(
     let mut index = len;
     while index > 0 {
         index -= 1;
-        if let Some(jumped) = vm.sparse_jump_rev(this, index)? {
-            if jumped == u64::MAX {
-                break;
-            }
-            index = jumped;
-        }
-        if vm.has_index64(this, index)? {
+        // `findLast`/`findLastIndex` read every index through Get in reverse —
+        // holes invoke the callback with undefined at their exact position, so
+        // neither sparse skipping nor a HasProperty gate is observably legal.
+        {
             let value = vm.get_index64(this, index)?;
             let hit = vm.call_value(
                 callback,
@@ -6781,17 +6785,23 @@ fn array_includes<'gc>(
         },
     );
     while index < len {
+        // ECMA-262 §23.1.3.13 step 7: every index reads through `Get` — holes
+        // are not skipped, they read as undefined and match an undefined
+        // search element. Sparse scans skip hole spans in bulk, and the span
+        // is a match when undefined is the search value; eligibility screening
+        // guarantees no prototype chain contributes those indices.
         if let Some(jumped) = vm.sparse_jump(this, index, len)? {
+            if jumped > index && vm.is_undefined(search) {
+                return Ok(Val::bool(true));
+            }
             if jumped >= len {
                 break;
             }
             index = jumped;
         }
-        if vm.has_index(this, index)? {
-            let value = vm.get_index(this, index)?;
-            if vm.same_value_zero(value, search)? {
-                return Ok(Val::bool(true));
-            }
+        let value = vm.get_index(this, index)?;
+        if vm.same_value_zero(value, search)? {
+            return Ok(Val::bool(true));
         }
         index = index.saturating_add(1);
     }

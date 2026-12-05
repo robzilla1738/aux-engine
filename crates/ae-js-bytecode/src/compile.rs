@@ -2941,6 +2941,30 @@ impl Compiler {
     }
 
     fn bind_params(&mut self, func: &Func) -> Result<(), CompileError> {
+        // ECMA-262 §9.2.12 FunctionDeclarationInstantiation: a non-simple
+        // parameter list — any default, pattern, or rest — binds in a fresh
+        // parameter environment whose names are lexical and uninitialized
+        // until each element initializes, so a default that reads its own or
+        // a later parameter hits the temporal dead zone. Simple lists keep
+        // var semantics in the shared environment instead.
+        let non_simple = func.rest.is_some()
+            || func.params.iter().any(|param| {
+                param.default.is_some() || !matches!(param.binding, Binding::Ident(_))
+            });
+        if non_simple {
+            let mut names = Vec::new();
+            for param in &func.params {
+                param_binding_names(&param.binding, &mut names);
+            }
+            if let Some(rest) = &func.rest {
+                param_binding_names(rest, &mut names);
+            }
+            names.sort();
+            names.dedup();
+            for name in names {
+                self.declare(&name, DECL_LET)?;
+            }
+        }
         for (index, param) in func.params.iter().enumerate() {
             let src = self.reg()?;
             let arg_index = u32::try_from(index).map_err(|_| err("parameter index overflow"))?;
@@ -2953,12 +2977,13 @@ impl Compiler {
                 src,
                 Self::binding_hint(&param.binding),
             )?;
-            let dest = Dest::Var;
-            if let Binding::Ident(name) = &param.binding {
+            if non_simple {
+                self.bind(&param.binding, src, Dest::Let)?;
+            } else if let Binding::Ident(name) = &param.binding {
                 self.declare(name, DECL_VAR)?;
                 self.init_name(name, src)?;
             } else {
-                self.bind(&param.binding, src, dest)?;
+                self.bind(&param.binding, src, Dest::Var)?;
             }
         }
         if let Some(rest) = &func.rest {
@@ -2966,7 +2991,8 @@ impl Compiler {
             let skip =
                 u32::try_from(func.params.len()).map_err(|_| err("parameter count overflow"))?;
             self.emit(Op::ArgsRest { dst: src, skip });
-            self.bind(rest, src, Dest::Var)?;
+            let dest = if non_simple { Dest::Let } else { Dest::Var };
+            self.bind(rest, src, dest)?;
         }
         Ok(())
     }
@@ -5340,6 +5366,30 @@ fn stmt_contains_arguments(stmt: &Stmt) -> bool {
         Stmt::Label { body, .. } => stmt_contains_arguments(body),
         Stmt::With { object, body } => {
             expr_contains_arguments(object) || stmt_contains_arguments(body)
+        }
+    }
+}
+
+/// Names bound anywhere inside a parameter pattern — the pre-declaration
+/// pass for non-simple parameter environments (ECMA-262 §9.2.12).
+fn param_binding_names(binding: &Binding, out: &mut Vec<String>) {
+    match binding {
+        Binding::Ident(name) => out.push(name.clone()),
+        Binding::Array { elements, rest } => {
+            for element in elements.iter().flatten() {
+                param_binding_names(&element.binding, out);
+            }
+            if let Some(rest) = rest {
+                param_binding_names(rest, out);
+            }
+        }
+        Binding::Object { props, rest } => {
+            for prop in props {
+                param_binding_names(&prop.binding, out);
+            }
+            if let Some(rest) = rest {
+                param_binding_names(rest, out);
+            }
         }
     }
 }

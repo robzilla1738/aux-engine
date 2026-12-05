@@ -3076,11 +3076,18 @@ impl Compiler {
                     }
                     let key = self.compile_expr(property)?;
                     let ck = self.reg()?;
+                    // Write-only paths (destructuring targets) never run
+                    // `read_place`'s conversion — seed the memo register with
+                    // the raw key so the write's own conversion fires exactly
+                    // once in every shape (ECMA-262 §6.2.5.5 PutValue step
+                    // 4.c converts an unconverted `[[ReferencedName]]`).
+                    self.emit(Op::Move { dst: ck, src: key });
                     return Ok(Place::Super { key, ck });
                 }
                 let object = self.compile_expr(object)?;
                 let key = self.compile_expr(property)?;
                 let ck = self.reg()?;
+                self.emit(Op::Move { dst: ck, src: key });
                 Ok(Place::Prop { object, key, ck })
             }
             _ => Err(err("invalid update target")),

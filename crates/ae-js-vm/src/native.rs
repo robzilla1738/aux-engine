@@ -6794,7 +6794,10 @@ fn array_concat<'gc>(
     this: Val<'gc>,
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let out = vm.new_array()?;
+    // ECMA-262 §23.1.3.1 step 1: the result comes from ArraySpeciesCreate —
+    // the constructor and @@species reads are observable, and a subclassed
+    // receiver yields a subclassed result.
+    let out = vm.array_species_create(this, 0)?;
     let mut next = 0u32;
     let mut parts = vec![this];
     parts.extend_from_slice(args);
@@ -6816,6 +6819,10 @@ fn array_concat<'gc>(
             while index < len {
                 if let Some(jumped) = vm.sparse_jump(part, index, len)? {
                     if jumped >= len {
+                        // The trailing holes write nothing yet still span the
+                        // result — the final length depends on every skipped
+                        // position, not only the ones carrying values.
+                        next = next.saturating_add(len.saturating_sub(index));
                         break;
                     }
                     next = next.saturating_add(jumped.saturating_sub(index));
@@ -6833,6 +6840,11 @@ fn array_concat<'gc>(
             next = next.saturating_add(1);
         }
     }
+    // Holes never materialize writes, yet the result length still spans
+    // them: spreading a length-6 source with three trailing holes answers
+    // a length-6 array. Indexed writes alone cannot express that, so the
+    // final position lands on the length explicitly.
+    vm.set_length(out, f64::from(next))?;
     Ok(out)
 }
 

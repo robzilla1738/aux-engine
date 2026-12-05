@@ -901,12 +901,12 @@ impl<'gc> Interp<'gc> {
             return self.new_array();
         }
         let ctor = self.get_str(exemplar, "constructor")?;
-        if self.is_undefined(ctor) {
-            return self.new_array();
-        }
+        // ECMA-262 §10.4.2.3 step 7: any object constructor value invites
+        // the @@species read — even a non-constructor — and only the
+        // resolution's own constructor check may reject it downstream.
         if self.is_object(ctor)? {
             let sp = self.get(ctor, PKey::Sym(crate::native::SYM_SPECIES), ctor)?;
-            // Null species normalizes to undefined per step 4.b, and undefined
+            // Null species normalizes to undefined per step 7.b, and undefined
             // means the default `ArrayCreate` — the branches therefore merge.
             if self.is_nullish(sp) {
                 return self.new_array();

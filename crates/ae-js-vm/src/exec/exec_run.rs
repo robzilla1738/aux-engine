@@ -783,14 +783,19 @@ impl<'gc> Interp<'gc> {
                 // assignment never creates private fields (ECMA-262 §15.7.1).
                 // Field installation uses define semantics, so this branch
                 // only sees genuine assignments.
-                if matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text))
-                    && !self.has(obj, &key)?
-                {
+                let private =
+                    matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text));
+                if private && !self.has(obj, &key)? {
                     return Err(self.type_error(
                         "cannot write private member to an object whose class did not declare it",
                     ));
                 }
-                self.set(obj, key, value, obj, self.frame_strict())
+                // ECMA-262 §15.7.1 PrivateSet: writes to a private method or a
+                // setter-less private accessor throw unconditionally — unlike
+                // ordinary sloppy-mode writes there is no silent failure, so
+                // the write runs with strict failure semantics regardless of
+                // the containing code's strictness.
+                self.set(obj, key, value, obj, self.frame_strict() || private)
             }
             Op::DelProp { dst, obj, key } => {
                 let obj = self.read_reg(obj)?;

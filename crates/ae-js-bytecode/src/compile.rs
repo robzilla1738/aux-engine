@@ -1675,6 +1675,10 @@ impl Compiler {
                     let home = if *is_static { ctor } else { proto };
                     let method = self.compile_method(func, *kind)?;
                     self.emit(Op::SetHome { func: method, home });
+                    // Private methods are immutable bindings (ECMA-262 §15.7.1
+                    // PrivateSet step 4): install them non-writable so the
+                    // write path can detect assignment attempts exactly.
+                    let private_method = matches!(key, PropKey::Private(_));
                     let key = self.compile_key_hoisted(key, key_temp.as_deref())?;
                     match kind {
                         MethodKind::Getter => {
@@ -1698,7 +1702,7 @@ impl Compiler {
                                 obj: home,
                                 key,
                                 src: method,
-                                attrs: 0b1101,
+                                attrs: if private_method { 0b1100 } else { 0b1101 },
                             });
                         }
                     }

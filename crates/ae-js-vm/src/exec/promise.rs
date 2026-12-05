@@ -21,8 +21,8 @@ use super::{
 };
 use crate::cell::{
     Element, JsCell, KIND_ASYNC_CONTINUATION, KIND_ENV, KIND_FUNCTION, KIND_GENERATOR,
-    KIND_PROMISE, KIND_PROMISE_CAPABILITY, KIND_PROMISE_COMBINATOR, KIND_PROMISE_ELEMENT,
-    KIND_PROMISE_RESOLVING, PromiseReaction, Slot,
+    KIND_ORDINARY, KIND_PROMISE, KIND_PROMISE_CAPABILITY, KIND_PROMISE_COMBINATOR,
+    KIND_PROMISE_ELEMENT, KIND_PROMISE_RESOLVING, PromiseReaction, Slot,
 };
 use crate::native::{
     N_AGEN_YIELD_FULFILL, N_AGEN_YIELD_REJECT, N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT,
@@ -988,6 +988,124 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `Promise.allKeyed` / `Promise.allSettledKeyed` entry — the keyed
+    /// combinators mirror the iterable ones except the input is an object
+    /// whose own enumerable properties supply the elements. A non-object
+    /// argument rejects through the capability rather than throwing
+    /// synchronously.
+    pub(crate) fn promise_combinator_keyed(
+        &mut self,
+        constructor: Val<'gc>,
+        promises: Val<'gc>,
+        kind: CombinatorKind,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if construct {
+            return Err(self.type_error("Promise combinator statics are not constructors"));
+        }
+        let capability = self.new_promise_capability(constructor)?;
+        let promise_resolve = match self.get_promise_resolve(constructor) {
+            Ok(resolve) => resolve,
+            Err(Fail::Throw(reason)) => {
+                return self.reject_capability_with(capability, reason);
+            }
+            Err(fail @ Fail::Host(_)) => return Err(fail),
+        };
+        if !self.is_object(promises)? {
+            let proto = self.type_error_proto;
+            let error = self.make_error(
+                proto,
+                "TypeError",
+                "Promise combinator argument is not an object",
+            )?;
+            return self.reject_capability_with(capability, error);
+        }
+        let result =
+            self.perform_promise_keyed(capability, constructor, promise_resolve, promises, kind);
+        match result {
+            Ok(promise) => Ok(promise),
+            Err(Fail::Throw(reason)) => self.reject_capability_with(capability, reason),
+            Err(fail @ Fail::Host(_)) => Err(fail),
+        }
+    }
+    /// `PerformPromiseAllKeyed` — the own-key snapshot comes first, then each
+    /// key is filtered through `[[GetOwnProperty]]` for enumerability before
+    /// its value read. Elements write into the shared values array at their
+    /// key-order index exactly like the iterable combinators; the keyed shape
+    /// only appears when the count reaches zero and the null-prototype result
+    /// object is built from the parallel keys and values lists. The state
+    /// cell carries the keys array in `home` and marks the keyed shape in
+    /// `strict`.
+    fn perform_promise_keyed(
+        &mut self,
+        capability: Gc<'gc, JsCell>,
+        constructor: Val<'gc>,
+        promise_resolve: Val<'gc>,
+        promises: Val<'gc>,
+        kind: CombinatorKind,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let state = self.new_combinator_state(capability)?;
+        let keys_array = self.new_array()?;
+        let keys_cell = keys_array
+            .cell
+            .ok_or_else(|| host("keyed combinator keys array without a cell"))?;
+        self.scope
+            .mutate_cell(state, |cell, token| {
+                cell.strict = true;
+                cell.home = token.field(keys_cell);
+            })
+            .map_err(fail_gc)?;
+        let own_keys = self.own_property_keys(promises)?;
+        let mut index = 0.0_f64;
+        for key in &own_keys {
+            // Only string keys participate — symbols are outside the keyed
+            // combinator contract.
+            let PKey::Str(name) = key else {
+                continue;
+            };
+            let Some(desc) = self.own_property(promises, key)? else {
+                continue;
+            };
+            if !desc.enumerable {
+                continue;
+            }
+            let key_string = self.new_string(name)?;
+            self.create_data_push(keys_array, key_string)?;
+            let value = self.get(promises, key.clone(), promises)?;
+            let values = self.combinator_values(state)?;
+            self.create_data_push(values, Val::undef())?;
+            let next_promise =
+                self.call_value(promise_resolve, constructor, &[value], CallMode::Call)?;
+            let on_fulfilled = match kind {
+                CombinatorKind::All => {
+                    self.make_element_function(state, index, N_PROMISE_ALL_ELEMENT)?
+                }
+                CombinatorKind::AllSettled => {
+                    self.make_element_function(state, index, N_PROMISE_SETTLED_FULFILL_ELEMENT)?
+                }
+                _ => return Err(host("unsupported keyed combinator kind")),
+            };
+            let on_rejected = match kind {
+                CombinatorKind::All => {
+                    let (_, _, reject) = self.capability_parts(capability)?;
+                    reject
+                }
+                CombinatorKind::AllSettled => self.make_element_function_sharing(
+                    state,
+                    index,
+                    N_PROMISE_SETTLED_REJECT_ELEMENT,
+                    on_fulfilled,
+                )?,
+                _ => return Err(host("unsupported keyed combinator kind")),
+            };
+            index += 1.0;
+            self.bump_combinator_count(state, 1.0)?;
+            self.invoke_method(next_promise, "then", &[on_fulfilled, on_rejected])?;
+        }
+        self.count_down_and_maybe_resolve(state)?;
+        let (promise, _, _) = self.capability_parts(capability)?;
+        Ok(promise)
+    }
     /// `GetPromiseResolve` (ECMA-262 §27.2.4.1.1).
     fn get_promise_resolve(&mut self, constructor: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let resolve = self.get_str(constructor, "resolve")?;
@@ -1239,9 +1357,38 @@ impl<'gc> Interp<'gc> {
             return Ok(());
         }
         let values = self.combinator_values(state)?;
+        // `CreateKeyedPromiseCombinatorResultObject`: keyed combinators resolve
+        // with a null-prototype object whose properties appear in key order —
+        // settlement order never disturbs it.
+        let keyed = self.scope.get(state).map_err(fail_gc)?.strict;
+        let resolved = if keyed {
+            let keys = self
+                .scope
+                .read_field(state, |cell| &cell.home)
+                .map_err(fail_gc)?
+                .ok_or_else(|| host("keyed combinator state missing its keys array"))?;
+            let keys = Val::from_cell(keys);
+            let len = value::to_uint32(self.length_of(keys)?.max(0.0));
+            let out_cell = self
+                .scope
+                .alloc_with(|_token| JsCell::blank(KIND_ORDINARY))
+                .map_err(fail_gc)?;
+            let out = Val::from_cell(out_cell);
+            let mut index = 0u32;
+            while index < len {
+                let key = self.get_index(keys, index)?;
+                let value = self.get_index(values, index)?;
+                let pkey = self.val_key(key)?;
+                self.create_data_property_or_throw(out, &pkey, value)?;
+                index = index.saturating_add(1);
+            }
+            out
+        } else {
+            values
+        };
         let capability = self.combinator_capability(state)?;
         let (_, resolve, _) = self.capability_parts(capability)?;
-        self.call_value(resolve, Val::undef(), &[values], CallMode::Call)?;
+        self.call_value(resolve, Val::undef(), &[resolved], CallMode::Call)?;
         Ok(())
     }
 

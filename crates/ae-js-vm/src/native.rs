@@ -296,6 +296,8 @@ pub(crate) const N_NUM_TO_PRECISION: u32 = 804;
 pub(crate) const N_AGGREGATE_ERROR: u32 = 227;
 pub(crate) const N_PROMISE_ALL: u32 = 228;
 pub(crate) const N_PROMISE_ALLSETTLED: u32 = 229;
+pub(crate) const N_PROMISE_ALL_KEYED: u32 = 834;
+pub(crate) const N_PROMISE_ALL_SETTLED_KEYED: u32 = 835;
 pub(crate) const N_PROMISE_ANY: u32 = 230;
 pub(crate) const N_PROMISE_RACE: u32 = 231;
 pub(crate) const N_PROMISE_TRY: u32 = 232;
@@ -3775,6 +3777,12 @@ pub(crate) fn call<'gc>(
             vm.aggregate_error_constructor(callee, arg(0), arg(1), arg(2), new_target, construct)
         }
         N_SUPPRESSED_ERROR => vm.suppressed_error_ctor(arg(0), arg(1), arg(2), new_target),
+        N_PROMISE_ALL_KEYED => {
+            vm.promise_combinator_keyed(this, arg(0), CombinatorKind::All, construct)
+        }
+        N_PROMISE_ALL_SETTLED_KEYED => {
+            vm.promise_combinator_keyed(this, arg(0), CombinatorKind::AllSettled, construct)
+        }
         N_PROMISE_ALL => vm.promise_combinator(this, arg(0), CombinatorKind::All, construct),
         N_PROMISE_ALLSETTLED => {
             vm.promise_combinator(this, arg(0), CombinatorKind::AllSettled, construct)
@@ -10040,6 +10048,8 @@ fn install_promise<'gc>(
     )?;
     for (name, id, length) in [
         ("all", N_PROMISE_ALL, 1),
+        ("allKeyed", N_PROMISE_ALL_KEYED, 1),
+        ("allSettledKeyed", N_PROMISE_ALL_SETTLED_KEYED, 1),
         ("allSettled", N_PROMISE_ALLSETTLED, 1),
         ("any", N_PROMISE_ANY, 1),
         ("race", N_PROMISE_RACE, 1),

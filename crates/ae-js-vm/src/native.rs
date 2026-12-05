@@ -4420,7 +4420,11 @@ fn object_freeze_impl<'gc>(vm: &mut Interp<'gc>, target: Val<'gc>) -> Result<Val
     if !vm.is_object(target)? {
         return Ok(target);
     }
-    let _done = vm.set_integrity_level(target, true)?;
+    // ECMA-262 §20.1.2.8 step 3: a false status — typically a proxy whose
+    // preventExtensions trap answers false — is a TypeError, not silence.
+    if !vm.set_integrity_level(target, true)? {
+        return Err(vm.type_error("Cannot freeze object"));
+    }
     Ok(target)
 }
 
@@ -4437,7 +4441,9 @@ fn object_seal_impl<'gc>(vm: &mut Interp<'gc>, target: Val<'gc>) -> Result<Val<'
     if !vm.is_object(target)? {
         return Ok(target);
     }
-    let _done = vm.set_integrity_level(target, false)?;
+    if !vm.set_integrity_level(target, false)? {
+        return Err(vm.type_error("Cannot seal object"));
+    }
     Ok(target)
 }
 

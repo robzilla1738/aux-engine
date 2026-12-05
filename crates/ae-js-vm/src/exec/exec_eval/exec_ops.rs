@@ -1340,16 +1340,19 @@ impl<'gc> Interp<'gc> {
         key: &PKey,
         getter: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let mut current = obj.cell;
+        // The walk ascends through [[GetPrototypeOf]] at every step rather
+        // than reading raw cell links, so a proxy in the chain answers with
+        // its trap result — including an abrupt completion, which the legacy
+        // lookup methods must propagate (ECMA-262 §B.2.2.4-5 step 4.c).
+        let mut current = obj;
         let mut seen = Vec::new();
-        while let Some(cell) = current {
+        while let Some(cell) = current.cell {
             let raw = cell.compressed().raw();
             if seen.contains(&raw) {
                 break;
             }
             seen.push(raw);
-            let here = Val::from_cell(cell);
-            if let Some(desc) = self.own_property(here, key)? {
+            if let Some(desc) = self.own_property(current, key)? {
                 if !desc.accessor {
                     return Ok(Val::undef());
                 }
@@ -1359,7 +1362,7 @@ impl<'gc> Interp<'gc> {
                     desc.setter.unwrap_or_else(Val::undef)
                 });
             }
-            current = self.proto_of(cell)?;
+            current = self.get_prototype(current)?;
         }
         Ok(Val::undef())
     }

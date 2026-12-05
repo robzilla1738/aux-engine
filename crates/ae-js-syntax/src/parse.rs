@@ -508,9 +508,7 @@ impl<'a> Parser<'a> {
             let mark = self.mark();
             self.advance()?;
             let declares = matches!(self.cur.kind, Tok::Ident(_))
-                && self
-                    .ident_text()
-                    .is_some_and(|text| text != "of" && text != "in");
+                && self.ident_text().is_some_and(|text| text != "in");
             if declares {
                 return self.parse_var(depth, VarKind::Using);
             }
@@ -528,9 +526,7 @@ impl<'a> Parser<'a> {
             }
             let declares = using_next
                 && matches!(self.cur.kind, Tok::Ident(_))
-                && self
-                    .ident_text()
-                    .is_some_and(|text| text != "of" && text != "in");
+                && self.ident_text().is_some_and(|text| text != "in");
             if declares {
                 return self.parse_var(depth, VarKind::AwaitUsing);
             }
@@ -728,9 +724,7 @@ impl<'a> Parser<'a> {
             }
             let declares = using_next
                 && matches!(self.cur.kind, Tok::Ident(_))
-                && self
-                    .ident_text()
-                    .is_some_and(|text| text != "in" && text != "of");
+                && self.ident_text().is_some_and(|text| text != "in");
             if declares {
                 let binding = self.parse_binding(depth + 1, true)?;
                 if self.cur_is_exact("of") {

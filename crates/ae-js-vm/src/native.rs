@@ -2909,6 +2909,18 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         .filter(|(_, prop)| !prop.accessor)
         .map(|(index, _)| index)
         .collect();
+    fn stamp_realm<'gc>(
+        scope: &mut GcScope<'gc>,
+        target: Gc<'gc, JsCell>,
+        global: Gc<'gc, JsCell>,
+    ) -> Result<(), GcError> {
+        if scope.get(target)?.kind == KIND_FUNCTION {
+            scope.mutate_cell(target, |cell, token| {
+                cell.realm = token.field(global);
+            })?;
+        }
+        Ok(())
+    }
     for index in ctor_indices {
         let Some(target) = scope.read_field(global, |cell| &cell.props[index].value.edge)? else {
             continue;
@@ -2916,9 +2928,40 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         if scope.get(target)?.kind != KIND_FUNCTION {
             continue;
         }
-        scope.mutate_cell(target, |cell, token| {
-            cell.realm = token.field(global);
-        })?;
+        stamp_realm(scope, target, global)?;
+        // Prototype methods and statics run in the constructor's realm too:
+        // `other.Function.prototype.apply` raising a TypeError must brand the
+        // other realm's intrinsic. One property level covers the builtin
+        // surface without walking user-installable structure.
+        let mut nested: Vec<Gc<'_, JsCell>> = Vec::new();
+        let proto_slot = scope.get(target)?.props.iter().position(|prop| {
+            matches!(&prop.key, Key::Str(name) if name == "prototype") && !prop.accessor
+        });
+        if let Some(proto_index) = proto_slot {
+            if let Some(proto_obj) =
+                scope.read_field(target, |cell| &cell.props[proto_index].value.edge)?
+            {
+                nested.push(proto_obj);
+            }
+        }
+        nested.push(target);
+        for owner in nested {
+            let member_indices: Vec<usize> = scope
+                .get(owner)?
+                .props
+                .iter()
+                .enumerate()
+                .filter(|(_, prop)| !prop.accessor)
+                .map(|(index, _)| index)
+                .collect();
+            for member_index in member_indices {
+                if let Some(member) =
+                    scope.read_field(owner, |cell| &cell.props[member_index].value.edge)?
+                {
+                    stamp_realm(scope, member, global)?;
+                }
+            }
+        }
     }
 
     Ok(Boot {

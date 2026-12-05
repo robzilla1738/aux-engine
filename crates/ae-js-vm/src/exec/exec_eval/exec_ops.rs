@@ -10526,7 +10526,13 @@ impl<'gc> Interp<'gc> {
                 self.coerce_this(this, true)?
             };
             let nt = if construct { new_target } else { Val::undef() };
-            let result = native::call(
+            // Natives execute in their own realm but run frameless here, so
+            // the callee is tracked explicitly for the duration of the call —
+            // error branding reads the innermost active builtin's capture.
+            if let Some(cell) = callee.cell {
+                self.native_callees.push(cell);
+            }
+            let called = native::call(
                 self,
                 snap.native_id,
                 callee,
@@ -10535,7 +10541,11 @@ impl<'gc> Interp<'gc> {
                 nt,
                 construct,
                 direct_eval,
-            )?;
+            );
+            if callee.cell.is_some() {
+                self.native_callees.pop();
+            }
+            let result = called?;
             self.store_result(dst, result)?;
             return Ok(Invoke::Done(result));
         }

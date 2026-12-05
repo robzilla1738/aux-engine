@@ -1139,6 +1139,10 @@ pub(crate) struct Interp<'gc> {
     envs: Vec<Gc<'gc, JsCell>>,
     arg_stack: Vec<Val<'gc>>,
     marks: Vec<usize>,
+    /// Callee cells of in-flight native calls, innermost last. Natives run
+    /// without bytecode frames, so error branding reads the active builtin's
+    /// realm capture from here (ECMA-262 §9.3.1).
+    pub(crate) native_callees: Vec<Gc<'gc, JsCell>>,
     exception: Option<Val<'gc>>,
     returned: Option<Val<'gc>>,
     throw_floor: usize,

@@ -363,6 +363,7 @@ impl<'gc> Interp<'gc> {
             envs: Vec::new(),
             arg_stack: Vec::new(),
             marks: Vec::new(),
+            native_callees: Vec::new(),
             exception: None,
             returned: None,
             throw_floor: 0,

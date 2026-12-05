@@ -127,10 +127,34 @@ impl<'gc> Interp<'gc> {
     }
 
     fn error_fail(&mut self, proto: Gc<'gc, JsCell>, name: &str, message: &str) -> Fail<'gc> {
+        // Built-in functions execute in their own realm (ECMA-262 §9.3.1 —
+        // the running execution context's Realm is the callee's), so a throw
+        // raised inside a cross-realm builtin brands that realm's error
+        // prototype. The frame callee carries the creation-realm global, and
+        // the intrinsic resolves through its constructor property.
+        let proto = self.error_realm_proto(name).unwrap_or(proto);
         match self.make_error(proto, name, message) {
             Ok(value) => Fail::Throw(value),
             Err(fail) => fail,
         }
+    }
+    fn error_realm_proto(&mut self, name: &str) -> Option<Gc<'gc, JsCell>> {
+        let callee_cell = if let Some(cell) = self.native_callees.last() {
+            *cell
+        } else {
+            self.frames.last()?.callee.cell?
+        };
+        let global = self
+            .scope
+            .read_field(callee_cell, |c| &c.realm)
+            .ok()
+            .flatten()?;
+        if global == self.global {
+            return None;
+        }
+        let ctor = self.get_str(Val::from_cell(global), name).ok()?;
+        let proto = self.get_str(ctor, "prototype").ok()?;
+        proto.cell
     }
 
     pub(crate) fn make_error(

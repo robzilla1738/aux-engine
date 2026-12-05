@@ -3754,6 +3754,10 @@ fn enforce_func_impl(func: &Func, check_name: bool) -> Result<(), SyntaxError> {
         reject_duplicate_or_strict_params(&func.params, func.rest.as_deref())?;
         for param in &func.params {
             enforce_strict_binding(&param.binding)?;
+            if let Some(default) = &param.default {
+                enforce_strict_expr(default)?;
+            }
+            enforce_strict_binding_defaults(&param.binding)?;
         }
         if let Some(rest) = &func.rest {
             enforce_strict_binding(rest)?;
@@ -3764,6 +3768,36 @@ fn enforce_func_impl(func: &Func, check_name: bool) -> Result<(), SyntaxError> {
         }
     }
     Ok(())
+}
+
+fn enforce_strict_binding_defaults(binding: &Binding) -> Result<(), SyntaxError> {
+    match binding {
+        Binding::Ident(_) => Ok(()),
+        Binding::Array { elements, rest } => {
+            for element in elements.iter().flatten() {
+                if let Some(default) = &element.default {
+                    enforce_strict_expr(default)?;
+                }
+                enforce_strict_binding_defaults(&element.binding)?;
+            }
+            if let Some(rest) = rest {
+                enforce_strict_binding_defaults(rest)?;
+            }
+            Ok(())
+        }
+        Binding::Object { props, rest } => {
+            for prop in props {
+                if let Some(default) = &prop.default {
+                    enforce_strict_expr(default)?;
+                }
+                enforce_strict_binding_defaults(&prop.binding)?;
+            }
+            if let Some(rest) = rest {
+                enforce_strict_binding_defaults(rest)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 fn enforce_strict_binding(binding: &Binding) -> Result<(), SyntaxError> {

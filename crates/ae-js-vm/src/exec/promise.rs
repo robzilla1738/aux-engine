@@ -1527,6 +1527,62 @@ impl<'gc> Interp<'gc> {
     /// A blank `AggregateError` instance with the intrinsic prototype. Own
     /// `name` and `message` properties are deliberately absent; both are
     /// inherited from `%AggregateError.prototype%` (ECMA-262 §20.5.7.4).
+    /// `SuppressedError ( error, suppressed, message )` construction
+    /// (ECMA-262 §20.5.8.3.1): an ordinary error-data instance branded
+    /// `SuppressedError` whose own `error` and `suppressed` properties are
+    /// non-enumerable data properties carrying the constructor arguments
+    /// verbatim — no coercion — with `message` present only when given.
+    pub(crate) fn suppressed_error_ctor(
+        &mut self,
+        error: Val<'gc>,
+        suppressed: Val<'gc>,
+        message: Val<'gc>,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let obj = self.make_suppressed_error(error, suppressed)?;
+        let obj = crate::native::apply_new_target(self, obj, new_target)?;
+        if !self.is_undefined(message) {
+            let text = self.to_string(message)?;
+            let message_val = self.new_string(&text)?;
+            self.def_val(
+                obj.cell
+                    .ok_or_else(|| host("suppressed error without a cell"))?,
+                &PKey::Str("message".to_owned()),
+                message_val,
+                true,
+                false,
+                true,
+            )?;
+        }
+        Ok(obj)
+    }
+
+    /// The pairing instance `CreateSuppressedError` assembles internally
+    /// (ECMA-262 §7.4.6): own `error`/`suppressed` data properties,
+    /// non-enumerable, writable and configurable.
+    pub(crate) fn make_suppressed_error(
+        &mut self,
+        error: Val<'gc>,
+        suppressed: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let proto = self.suppressed_error_proto;
+        let cell = self
+            .scope
+            .alloc_with(|token| {
+                let mut cell = JsCell::blank(crate::cell::KIND_ERROR);
+                cell.proto = token.field(proto);
+                cell.iter_done = true;
+                "SuppressedError".clone_into(&mut cell.name);
+                cell
+            })
+            .map_err(fail_gc)?;
+        let obj = Val::from_cell(cell);
+        for (key, value) in [("error", error), ("suppressed", suppressed)] {
+            self.def_val(cell, &PKey::Str(key.to_owned()), value, true, false, true)?;
+        }
+        Ok(obj)
+    }
+
     fn make_aggregate_error_instance(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
         let proto = self.aggregate_error_proto;
         let cell = self

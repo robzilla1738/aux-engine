@@ -463,6 +463,7 @@ pub(crate) const N_ITER_CHUNKS: u32 = 401;
 pub(crate) const N_ITER_WINDOWS: u32 = 402;
 pub(crate) const N_ITER_WRAP_NEXT: u32 = 826;
 pub(crate) const N_ITER_WRAP_RETURN: u32 = 827;
+pub(crate) const N_SUPPRESSED_ERROR: u32 = 828;
 pub(crate) const N_STR_ANCHOR: u32 = 386;
 pub(crate) const N_STR_BIG: u32 = 387;
 pub(crate) const N_STR_BLINK: u32 = 388;
@@ -670,6 +671,7 @@ pub(crate) struct Boot {
     pub date_proto: Root<JsCell>,
     pub promise_ctor: Root<JsCell>,
     pub aggregate_error_proto: Root<JsCell>,
+    pub suppressed_error_proto: Root<JsCell>,
     pub typed_array_proto: Root<JsCell>,
     pub typed_protos: [Root<JsCell>; 12],
     pub symbol_keys: Root<JsCell>,
@@ -690,6 +692,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let eval_error_proto = blank(scope, KIND_ERROR)?;
     let uri_error_proto = blank(scope, KIND_ERROR)?;
     let aggregate_error_proto = blank(scope, KIND_ERROR)?;
+    let suppressed_error_proto = blank(scope, KIND_ERROR)?;
     let regexp_proto = blank(scope, KIND_REGEXP)?;
     let iter_proto = ordinary(scope)?;
 
@@ -713,6 +716,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         eval_error_proto,
         uri_error_proto,
         aggregate_error_proto,
+        suppressed_error_proto,
     ] {
         set_proto(scope, proto, error_proto)?;
     }
@@ -963,6 +967,14 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         N_AGGREGATE_ERROR,
         function_proto,
         aggregate_error_proto,
+    )?;
+    let suppressed_error_ctor = ctor(
+        scope,
+        "SuppressedError",
+        3,
+        N_SUPPRESSED_ERROR,
+        function_proto,
+        suppressed_error_proto,
     )?;
     for (key, id) in [
         ("flags", N_RE_G_FLAGS),
@@ -1860,6 +1872,26 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     def_str(
         scope,
+        suppressed_error_proto,
+        string_proto,
+        "name",
+        "SuppressedError",
+        true,
+        false,
+        true,
+    )?;
+    def_str(
+        scope,
+        suppressed_error_proto,
+        string_proto,
+        "message",
+        "",
+        true,
+        false,
+        true,
+    )?;
+    def_str(
+        scope,
         aggregate_error_proto,
         string_proto,
         "message",
@@ -2647,6 +2679,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("EvalError", eval_error_ctor),
         ("URIError", uri_error_ctor),
         ("AggregateError", aggregate_error_ctor),
+        ("SuppressedError", suppressed_error_ctor),
         ("RegExp", regexp_ctor),
         ("Symbol", symbol_ctor),
         ("BigInt", bigint_ctor),
@@ -2838,6 +2871,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         date_proto: scope.root(date_proto)?,
         promise_ctor: scope.root(promise_ctor)?,
         aggregate_error_proto: scope.root(aggregate_error_proto)?,
+        suppressed_error_proto: scope.root(suppressed_error_proto)?,
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
         typed_protos: rooted_typed_protos(scope, buffers.typed_protos)?,
         symbol_keys: scope.root(symbol_keys)?,
@@ -3459,6 +3493,7 @@ pub(crate) fn call<'gc>(
         N_AGGREGATE_ERROR => {
             vm.aggregate_error_constructor(callee, arg(0), arg(1), arg(2), new_target, construct)
         }
+        N_SUPPRESSED_ERROR => vm.suppressed_error_ctor(arg(0), arg(1), arg(2), new_target),
         N_PROMISE_ALL => vm.promise_combinator(this, arg(0), CombinatorKind::All, construct),
         N_PROMISE_ALLSETTLED => {
             vm.promise_combinator(this, arg(0), CombinatorKind::AllSettled, construct)

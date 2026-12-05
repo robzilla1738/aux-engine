@@ -558,6 +558,7 @@ fn register_roots(heap: &mut GcHeap, boot: &native::Boot) -> Result<(), VmError>
         ("range_error.proto", &boot.range_error_proto),
         ("eval_error.proto", &boot.eval_error_proto),
         ("uri_error.proto", &boot.uri_error_proto),
+        ("suppressed_error.proto", &boot.suppressed_error_proto),
         ("regexp.proto", &boot.regexp_proto),
         ("iter.proto", &boot.iter_proto),
         ("map.proto", &boot.map_proto),
@@ -1117,6 +1118,12 @@ pub(crate) struct Interp<'gc> {
     pub(crate) range_error_proto: Gc<'gc, JsCell>,
     pub(crate) eval_error_proto: Gc<'gc, JsCell>,
     pub(crate) uri_error_proto: Gc<'gc, JsCell>,
+    /// Installed once at boot and deliberately outside the realm-swap slot
+    /// set: the positional realm machinery prices an eleventh canonical
+    /// intrinsic across five coordinated sites, while the only cost of a
+    /// stable main-realm prototype is mis-prototyping a SuppressedError
+    /// constructed inside a child-realm eval.
+    pub(crate) suppressed_error_proto: Gc<'gc, JsCell>,
     regexp_proto: Gc<'gc, JsCell>,
     iter_proto: Gc<'gc, JsCell>,
     frames: Vec<Frame<'gc>>,

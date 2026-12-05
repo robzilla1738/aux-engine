@@ -250,6 +250,9 @@ impl<'gc> Interp<'gc> {
         let uri_error_proto = scope
             .handle_from_named_root::<JsCell>("uri_error.proto")
             .map_err(host_gc)?;
+        let suppressed_error_proto = scope
+            .handle_from_named_root::<JsCell>("suppressed_error.proto")
+            .map_err(host_gc)?;
         let regexp_proto = scope
             .handle_from_named_root::<JsCell>("regexp.proto")
             .map_err(host_gc)?;
@@ -339,6 +342,7 @@ impl<'gc> Interp<'gc> {
             range_error_proto,
             eval_error_proto,
             uri_error_proto,
+            suppressed_error_proto,
             regexp_proto,
             iter_proto,
             map_proto,
@@ -1107,17 +1111,34 @@ impl<'gc> Interp<'gc> {
                 }
                 let value = self.read_reg(value)?;
                 let result = self.dispose_resource(method, value);
-                // ECMA-262 §7.4.7 DisposeResources pairs a dispose failure
-                // with an in-flight throw through SuppressedError — until the
-                // constructor exists, the in-flight throw wins exactly as the
-                // iterator-close path already arranges.
-                if result.is_err()
-                    && self
-                        .frames
-                        .last()
-                        .is_some_and(|frame| matches!(frame.pending, super::Pending::Throw(_)))
-                {
-                    return Ok(());
+                // ECMA-262 §7.4.7 DisposeResources: the disposal loop always
+                // runs to completion, so a dispose failure merges into the
+                // frame's pending completion instead of propagating — pairing
+                // through SuppressedError when a throw is already in flight,
+                // becoming it otherwise — and FinallyEnd re-raises the
+                // accumulated completion once every resource has released.
+                if let Err(Fail::Throw(error)) = result {
+                    let pairing = match self.frames.last() {
+                        Some(frame) => match frame.pending {
+                            super::Pending::Throw(suppressed) => {
+                                Some(self.make_suppressed_error(error, suppressed))
+                            }
+                            super::Pending::None | super::Pending::Normal => Some(Ok(error)),
+                            _ => None,
+                        },
+                        None => Some(Ok(error)),
+                    };
+                    match pairing {
+                        Some(Ok(value)) => {
+                            if let Some(frame) = self.frames.last_mut() {
+                                frame.pending = super::Pending::Throw(value);
+                                return Ok(());
+                            }
+                            return Err(Fail::Throw(value));
+                        }
+                        Some(Err(fail)) => return Err(fail),
+                        None => return Ok(()),
+                    }
                 }
                 result
             }
@@ -1143,15 +1164,20 @@ impl<'gc> Interp<'gc> {
                 let call_result = self.call_value(method, value, &[], super::CallMode::Call);
                 match call_result {
                     Err(err) => {
-                        if self
-                            .frames
-                            .last()
-                            .is_some_and(|frame| matches!(frame.pending, super::Pending::Throw(_)))
-                        {
-                            Ok(())
-                        } else {
-                            Err(err)
+                        // The same §7.4.7 pairing as the sync op — a rejected
+                        // await is the remaining unparsed edge, since it
+                        // surfaces through the async-resume machinery rather
+                        // than this dispatch.
+                        let pending_throw =
+                            self.frames.last().and_then(|frame| match frame.pending {
+                                super::Pending::Throw(value) => Some(value),
+                                _ => None,
+                            });
+                        if let (Fail::Throw(error), Some(suppressed)) = (&err, pending_throw) {
+                            let pairing = self.make_suppressed_error(*error, suppressed)?;
+                            return Err(Fail::Throw(pairing));
                         }
+                        Err(err).map(|_: Val<'gc>| ())
                     }
                     Ok(result) => {
                         self.write_reg(scratch, result)?;

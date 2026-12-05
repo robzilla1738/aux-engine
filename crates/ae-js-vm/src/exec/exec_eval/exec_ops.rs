@@ -9833,7 +9833,11 @@ impl<'gc> Interp<'gc> {
             if snap.with_obj {
                 if let Some(target) = snap.target {
                     let target_val = Val::from_cell(target);
-                    if !self.unscopable(target_val, name)? && self.has(target_val, &key)? {
+                    // Object-environment HasBinding order (ECMA-262 §8.1.1.2.1):
+                    // the property-existence check runs first and a miss ends
+                    // the lookup without ever reading `Symbol.unscopables` —
+                    // only a present binding consults the exclusion list.
+                    if self.has(target_val, &key)? && !self.unscopable(target_val, name)? {
                         return Ok(Some(Found::Object(target_val)));
                     }
                 }

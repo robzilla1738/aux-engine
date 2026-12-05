@@ -140,6 +140,7 @@ pub(crate) const N_STR_PAD_END: u32 = 475;
 pub(crate) const N_STR_REPEAT: u32 = 476;
 pub(crate) const N_STR_CODE_POINT_AT: u32 = 477;
 pub(crate) const N_STR_LOCALE_COMPARE: u32 = 478;
+pub(crate) const N_STR_RAW: u32 = 479;
 pub(crate) const N_GEN_NEXT: u32 = 356;
 pub(crate) const N_GEN_RETURN: u32 = 357;
 pub(crate) const N_GEN_THROW: u32 = 358;
@@ -2053,6 +2054,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         true,
     )?;
+    let str_raw_fn = make_fn(scope, "raw", 1, N_STR_RAW, function_proto, false)?;
+    def_gc(scope, string_ctor, "raw", str_raw_fn, true, false, true)?;
     let sym_for = make_fn(scope, "for", 1, N_SYM_FOR, function_proto, false)?;
     let sym_key = make_fn(scope, "keyFor", 1, N_SYM_KEY_FOR, function_proto, false)?;
     def_gc(scope, symbol_ctor, "for", sym_for, true, false, true)?;
@@ -3355,6 +3358,7 @@ pub(crate) fn call<'gc>(
         N_STR_REPEAT => str_repeat(vm, this, arg(0)),
         N_STR_CODE_POINT_AT => str_code_point_at(vm, this, arg(0)),
         N_STR_LOCALE_COMPARE => str_locale_compare(vm, this, arg(0)),
+        N_STR_RAW => str_raw(vm, args),
         N_STR_PAD_START => str_pad(vm, this, arg(0), arg(1), true),
         N_STR_PAD_END => str_pad(vm, this, arg(0), arg(1), false),
         N_STR_REPLACE => str_replace(vm, this, arg(0), arg(1)),
@@ -7260,6 +7264,39 @@ fn str_code_point_at<'gc>(
 /// ordering is implementation-defined up to consistency; the root-collation
 /// fallback is the code-unit comparison, which satisfies every relational
 /// invariant the tests check.
+// Spec: ECMA-262 §22.1.2.4 (`String.raw`). The cooked template object is only
+// inspected through its `raw` member; segment count comes from the raw array's
+// length, and substitution concatenation is bounded by both the segment count
+// and the actual number of substitution arguments.
+fn str_raw<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, Fail<'gc>> {
+    let template = args.first().copied().unwrap_or_else(Val::undef);
+    let cooked = vm.to_object(template)?;
+    let raw_val = vm.get(cooked, crate::exec::PKey::Str("raw".to_owned()), cooked)?;
+    let raw = vm.to_object(raw_val)?;
+    let len_val = vm.get(raw, crate::exec::PKey::Str("length".to_owned()), raw)?;
+    let segments = vm.to_integer(len_val)?.max(0.0);
+    if segments <= 0.0 {
+        return vm.new_string("");
+    }
+    let mut out = String::new();
+    let mut index = 0u32;
+    loop {
+        let seg_val = vm.get(raw, crate::exec::PKey::Index(index), raw)?;
+        let seg = vm.to_string(seg_val)?;
+        out.push_str(&seg);
+        if u64::from(index) + 1 >= segments as u64 {
+            break;
+        }
+        let sub_index = usize::try_from(index).map_err(|_| host("raw index overflow"))?;
+        if sub_index + 1 < args.len() {
+            let sub = vm.to_string(args[sub_index + 1])?;
+            out.push_str(&sub);
+        }
+        index = index.saturating_add(1);
+    }
+    vm.new_string(&out)
+}
+
 fn str_locale_compare<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,

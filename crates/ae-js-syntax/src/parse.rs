@@ -1221,8 +1221,15 @@ impl<'a> Parser<'a> {
                     prefix: false,
                     argument: Box::new(expr),
                 };
-            } else if matches!(self.cur.kind, Tok::Template { .. }) {
-                return Err(self.err("tagged templates are not implemented"));
+            } else if let Tok::Template { cooked, raw, tail } = self.cur.kind.clone() {
+                // Spec: ECMA-262 §13.3.11 — a template literal directly after a
+                // member or call expression is a tagged-template call. No line
+                // terminator restriction applies.
+                let parts = self.parse_template_parts(depth + 1, cooked, raw, tail)?;
+                expr = Expr::TaggedTemplate {
+                    tag: Box::new(expr),
+                    parts,
+                };
             } else {
                 break;
             }
@@ -1436,7 +1443,9 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(Expr::Regex { pattern, flags })
             }
-            Tok::Template { cooked, tail } => self.parse_template(depth + 1, cooked, tail),
+            Tok::Template { cooked, raw, tail } => {
+                self.parse_template(depth + 1, cooked, raw, tail)
+            }
             Tok::LParen => self.parse_paren(depth + 1, false),
             Tok::LBrack => self.parse_array(depth + 1),
             Tok::LBrace => self.parse_object(depth + 1),
@@ -1846,11 +1855,27 @@ impl<'a> Parser<'a> {
         &mut self,
         depth: u32,
         first: String,
-        mut tail: bool,
+        first_raw: String,
+        tail: bool,
     ) -> Result<Expr, SyntaxError> {
+        Ok(Expr::Template(
+            self.parse_template_parts(depth, first, first_raw, tail)?,
+        ))
+    }
+
+    fn parse_template_parts(
+        &mut self,
+        depth: u32,
+        first: String,
+        first_raw: String,
+        mut tail: bool,
+    ) -> Result<Vec<TemplatePart>, SyntaxError> {
         // `cur` is still the chunk that produced `first`.
         self.advance()?;
-        let mut parts = vec![TemplatePart::Text(first)];
+        let mut parts = vec![TemplatePart::Text {
+            cooked: first,
+            raw: first_raw,
+        }];
         while !tail {
             let expr = self.parse_expression(depth + 1, true)?;
             if self.cur.kind != Tok::RBrace {
@@ -1860,6 +1885,7 @@ impl<'a> Parser<'a> {
             self.cur = self.lex.read(false)?;
             let Tok::Template {
                 cooked,
+                raw,
                 tail: next_tail,
             } = self.cur.kind.clone()
             else {
@@ -1867,10 +1893,10 @@ impl<'a> Parser<'a> {
             };
             self.advance()?;
             parts.push(TemplatePart::Expr(expr));
-            parts.push(TemplatePart::Text(cooked));
+            parts.push(TemplatePart::Text { cooked, raw });
             tail = next_tail;
         }
-        Ok(Expr::Template(parts))
+        Ok(parts)
     }
 
     fn parse_function(
@@ -2481,7 +2507,7 @@ fn expr_has_yield_syntax(expr: &Expr) -> bool {
         Expr::Sequence(items) => items.iter().any(expr_has_yield_syntax),
         Expr::Template(parts) => parts.iter().any(|part| match part {
             TemplatePart::Expr(expr) => expr_has_yield_syntax(expr),
-            TemplatePart::Text(_) => false,
+            TemplatePart::Text { .. } => false,
         }),
         _ => false,
     }
@@ -2559,8 +2585,15 @@ fn expr_has_await_syntax(expr: &Expr) -> bool {
         Expr::Sequence(items) => items.iter().any(expr_has_await_syntax),
         Expr::Template(parts) => parts.iter().any(|part| match part {
             TemplatePart::Expr(expr) => expr_has_await_syntax(expr),
-            TemplatePart::Text(_) => false,
+            TemplatePart::Text { .. } => false,
         }),
+        Expr::TaggedTemplate { tag, parts } => {
+            expr_has_await_syntax(tag)
+                || parts.iter().any(|part| match part {
+                    TemplatePart::Expr(expr) => expr_has_await_syntax(expr),
+                    TemplatePart::Text { .. } => false,
+                })
+        }
         Expr::This
         | Expr::Super
         | Expr::NewTarget
@@ -2849,6 +2882,14 @@ fn propagate_strict_expr(expr: &mut Expr) {
             }
         }
         Expr::Template(parts) => {
+            for part in parts {
+                if let TemplatePart::Expr(inner) = part {
+                    propagate_strict_expr(inner);
+                }
+            }
+        }
+        Expr::TaggedTemplate { tag, parts } => {
+            propagate_strict_expr(tag);
             for part in parts {
                 if let TemplatePart::Expr(inner) = part {
                     propagate_strict_expr(inner);
@@ -3342,6 +3383,15 @@ fn enforce_strict_expr(expr: &Expr) -> Result<(), SyntaxError> {
             Ok(())
         }
         Expr::Template(parts) => {
+            for part in parts {
+                if let TemplatePart::Expr(expr) = part {
+                    enforce_strict_expr(expr)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::TaggedTemplate { tag, parts } => {
+            enforce_strict_expr(tag)?;
             for part in parts {
                 if let TemplatePart::Expr(expr) = part {
                     enforce_strict_expr(expr)?;

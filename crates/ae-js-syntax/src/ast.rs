@@ -489,8 +489,13 @@ pub enum Arg {
 /// Template chunk.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemplatePart {
-    /// Cooked text.
-    Text(String),
+    /// Cooked text, with the verbatim raw chunk alongside for tagged templates.
+    Text {
+        /// Escape-processed value (ECMA-262 §12.8.6 `TV`).
+        cooked: String,
+        /// Unprocessed source text (ECMA-262 §12.8.6 `TRV`).
+        raw: String,
+    },
     /// Interpolation.
     Expr(Expr),
 }
@@ -634,6 +639,14 @@ pub enum Expr {
     Sequence(Vec<Expr>),
     /// Untagged template.
     Template(Vec<TemplatePart>),
+    /// Tagged template. Evaluation is a call whose first argument is the
+    /// per-site frozen template object (ECMA-262 §13.3.11).
+    TaggedTemplate {
+        /// Tag reference; may itself be a call or member chain link.
+        tag: Box<Expr>,
+        /// Cooked/raw text chunks interleaved with substitution expressions.
+        parts: Vec<TemplatePart>,
+    },
     /// Spread. Valid only inside arrays, objects, calls, and binding covers.
     Spread(Box<Expr>),
 }

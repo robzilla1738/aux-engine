@@ -644,6 +644,58 @@ impl<'gc> Interp<'gc> {
                 let value = self.get_name_ref(&name, base)?;
                 self.write_reg(dst, value)
             }
+            Op::TemplateObject { dst, base, count } => {
+                // Spec: ECMA-262 §13.3.8 (`GetTemplateObject`). Both segment
+                // arrays are frozen; `raw` is a non-enumerable, non-writable,
+                // non-configurable own property of the cooked array. The object
+                // is cached per template site: the rebased constant-pool base is
+                // unique per site because eval-compiled functions link into the
+                // same pool with disjoint ranges — which also reproduces the
+                // parse-node keying exactly, since identical source re-evaluated
+                // lands in a fresh range. The cache lives under a user-inaccessible
+                // key on %Object.prototype%, following the wrap-iterator precedent,
+                // which keeps entries rooted per-realm without plumbing.
+                let cache_key = format!("\u{200c}template-object#{base}");
+                let host = Val::from_cell(self.object_proto);
+                let existing = self.get_str(host, &cache_key)?;
+                if self.is_object(existing)? {
+                    self.write_reg(dst, existing)?;
+                    return Ok(());
+                }
+                let mut pairs = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let cooked = self.const_str(base + i)?;
+                    let raw = self.const_str(base + count + i)?;
+                    pairs.push((cooked, raw));
+                }
+                let cooked_arr = self.new_array()?;
+                let raw_arr = self.new_array()?;
+                for (index, (cooked, raw)) in pairs.iter().enumerate() {
+                    let idx =
+                        u32::try_from(index).map_err(|_| self.type_error("template too large"))?;
+                    let cv = self.new_string(cooked)?;
+                    self.create_data_index(cooked_arr, idx, cv)?;
+                    let rv = self.new_string(raw)?;
+                    self.create_data_index(raw_arr, idx, rv)?;
+                }
+                self.set_integrity_level(raw_arr, true)?;
+                let mut desc = crate::exec::PropertyDesc::data_value(raw_arr);
+                desc.writable = Some(false);
+                desc.enumerable = Some(false);
+                desc.configurable = Some(false);
+                self.define_own_property(
+                    cooked_arr,
+                    &crate::exec::PKey::Str("raw".to_owned()),
+                    desc,
+                )?;
+                self.set_integrity_level(cooked_arr, true)?;
+                let mut cache_desc = crate::exec::PropertyDesc::data_value(cooked_arr);
+                cache_desc.writable = Some(true);
+                cache_desc.enumerable = Some(false);
+                cache_desc.configurable = Some(true);
+                self.define_own_property(host, &crate::exec::PKey::Str(cache_key), cache_desc)?;
+                self.write_reg(dst, cooked_arr)
+            }
             Op::SetNameRef { name, ref_obj, src } => {
                 let name = self.const_str(name)?;
                 let base = self.read_reg(ref_obj)?;

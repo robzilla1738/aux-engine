@@ -812,8 +812,14 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
         } => first_capability([unsupported_in_expr(object), unsupported_in_expr(property)]),
         Expr::Sequence(expressions) => unsupported_in_exprs(expressions),
         Expr::Template(parts) => parts.iter().find_map(|part| match part {
-            TemplatePart::Text(_) => None,
+            TemplatePart::Text { .. } => None,
             TemplatePart::Expr(expression) => unsupported_in_expr(expression),
+        }),
+        Expr::TaggedTemplate { tag, parts } => unsupported_in_expr(tag).or_else(|| {
+            parts.iter().find_map(|part| match part {
+                TemplatePart::Text { .. } => None,
+                TemplatePart::Expr(expression) => unsupported_in_expr(expression),
+            })
         }),
     }
 }

@@ -86,6 +86,9 @@ pub(crate) enum Tok {
     },
     Template {
         cooked: String,
+        /// Verbatim source text of the chunk, escape sequences unprocessed
+        /// (ECMA-262 §12.8.6 `TV`/`TRV` distinction — tagged templates expose it).
+        raw: String,
         tail: bool,
     },
     LParen,
@@ -861,14 +864,20 @@ impl<'a> Lexer<'a> {
         offset: usize,
     ) -> Result<Token, SyntaxError> {
         let mut cooked = String::new();
+        let raw_start = self.i;
         loop {
             let Some(ch) = self.bump() else {
                 return Err(self.error("unterminated template"));
             };
             if ch == '`' {
                 self.template = false;
+                let raw = self.src.get(raw_start..self.i - 1).unwrap_or("").to_owned();
                 return Ok(Token {
-                    kind: Tok::Template { cooked, tail: true },
+                    kind: Tok::Template {
+                        cooked,
+                        raw,
+                        tail: true,
+                    },
                     newline_before,
                     offset,
                 });
@@ -878,9 +887,11 @@ impl<'a> Lexer<'a> {
                 // input until the parser reaches the closing brace and resumes
                 // template scanning (ECMA-262 §12.8.6).
                 self.template = false;
+                let raw = self.src.get(raw_start..self.i - 2).unwrap_or("").to_owned();
                 return Ok(Token {
                     kind: Tok::Template {
                         cooked,
+                        raw,
                         tail: false,
                     },
                     newline_before,

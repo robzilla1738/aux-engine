@@ -283,6 +283,18 @@ pub enum Op {
         name: u32,
     },
     /// Read through a memoized reference: the object base when the `ref`
+    /// Build the frozen template object for a tagged-template evaluation
+    /// (ECMA-262 §13.3.8 `GetTemplateObject`). Pool entries at
+    /// `base..base+count` are the cooked strings and `base+count..base+count*2`
+    /// the matching raw strings, appended contiguously by the compiler.
+    TemplateObject {
+        /// Destination register.
+        dst: u32,
+        /// Pool index of the first cooked string.
+        base: u32,
+        /// Number of template segments.
+        count: u32,
+    },
     /// register is non-null, plain `GetName` resolution otherwise.
     GetNameRef {
         /// Destination register.
@@ -1001,6 +1013,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::SetVarName { name, src } => push3(words, 68, name, src),
         Op::ResolveNameRef { dst, name } => push3(words, 69, dst, name),
         Op::GetNameRef { dst, name, ref_obj } => words.extend([70, dst, name, ref_obj]),
+        Op::TemplateObject { dst, base, count } => words.extend([74, dst, base, count]),
         Op::SetNameRef { name, ref_obj, src } => words.extend([71, name, ref_obj, src]),
         Op::ToPropKey { dst, src } => push3(words, 72, dst, src),
         Op::GetPropMemo { dst, obj, key, ck } => words.extend([73, dst, obj, key, ck]),
@@ -1463,6 +1476,7 @@ fn rebase_op(op: &mut Op, const_base: u32, func_base: u32) -> Result<(), DecodeE
         | Op::Declare { name, .. }
         | Op::SetVarName { name, .. }
         | Op::InitName { name, .. } => *name = add(*name, const_base, "constant")?,
+        Op::TemplateObject { base, .. } => *base = add(*base, const_base, "constant")?,
         Op::Closure { func, .. } => *func = add(*func, func_base, "function")?,
         Op::RegExp { pattern, flags, .. } => {
             *pattern = add(*pattern, const_base, "constant")?;

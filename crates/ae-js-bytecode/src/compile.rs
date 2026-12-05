@@ -2317,7 +2317,10 @@ impl Compiler {
             }
             Expr::Template(parts) => self.compile_template(parts),
             Expr::Spread(_) => Err(err("spread is only valid in a call, array, or object")),
-            Expr::Call { .. } | Expr::Member { .. } | Expr::New { .. } => self.compile_chain(expr),
+            Expr::Call { .. }
+            | Expr::Member { .. }
+            | Expr::New { .. }
+            | Expr::TaggedTemplate { .. } => self.compile_chain(expr),
         }
     }
 
@@ -2374,6 +2377,39 @@ impl Compiler {
                         (CALL, result)
                     };
                     self.emit_args(args)?;
+                    let dst = self.reg()?;
+                    self.emit(Op::Call {
+                        dst,
+                        callee: result,
+                        this_reg,
+                        mode,
+                    });
+                    current = dst;
+                    self.emit(Op::Move {
+                        dst: result,
+                        src: dst,
+                    });
+                }
+                Link::Template { parts } => {
+                    // Spec: ECMA-262 §13.3.11. The tag call evaluates with the
+                    // reference's receiver exactly like a plain call; the first
+                    // argument is the frozen template object, followed by the
+                    // substitutions in source order.
+                    eval_reference = false;
+                    let (mode, this_reg) = if let Some(receiver) = self.pending_receiver.take() {
+                        (CALL_METHOD, receiver)
+                    } else {
+                        (CALL, result)
+                    };
+                    let tmpl = self.compile_template_object(parts)?;
+                    self.emit(Op::ArgMark);
+                    self.emit(Op::Arg { src: tmpl });
+                    for part in parts {
+                        if let ae_js_syntax::TemplatePart::Expr(expr) = part {
+                            let src = self.compile_expr(expr)?;
+                            self.emit(Op::Arg { src });
+                        }
+                    }
                     let dst = self.reg()?;
                     self.emit(Op::Call {
                         dst,
@@ -2517,6 +2553,33 @@ impl Compiler {
                         src: dst,
                     });
                 }
+                Link::Template { parts } => {
+                    let (mode, this_reg) = if let Some(receiver) = self.pending_receiver.take() {
+                        (CALL_METHOD, receiver)
+                    } else {
+                        (CALL, result)
+                    };
+                    let tmpl = self.compile_template_object(parts)?;
+                    self.emit(Op::ArgMark);
+                    self.emit(Op::Arg { src: tmpl });
+                    for part in *parts {
+                        if let ae_js_syntax::TemplatePart::Expr(expr) = part {
+                            let src = self.compile_expr(expr)?;
+                            self.emit(Op::Arg { src });
+                        }
+                    }
+                    let dst = self.reg()?;
+                    self.emit(Op::Call {
+                        dst,
+                        callee: result,
+                        this_reg,
+                        mode,
+                    });
+                    self.emit(Op::Move {
+                        dst: result,
+                        src: dst,
+                    });
+                }
             }
         }
         if !saw_prop {
@@ -2590,6 +2653,11 @@ fn explode(expr: &Expr) -> (&Expr, Vec<Link<'_>>) {
                 });
                 base
             }
+            Expr::TaggedTemplate { tag, parts } => {
+                let base = walk(tag, links);
+                links.push(Link::Template { parts });
+                base
+            }
             Expr::Paren(inner) => walk(inner, links),
             other => other,
         }
@@ -2607,6 +2675,9 @@ enum Link<'a> {
     Call {
         args: &'a [ae_js_syntax::Arg],
         optional: bool,
+    },
+    Template {
+        parts: &'a [ae_js_syntax::TemplatePart],
     },
 }
 
@@ -2811,7 +2882,7 @@ impl Compiler {
         let mut acc = self.load_string("")?;
         for part in parts {
             let piece = match part {
-                ae_js_syntax::TemplatePart::Text(text) => self.load_string(text)?,
+                ae_js_syntax::TemplatePart::Text { cooked, .. } => self.load_string(cooked)?,
                 ae_js_syntax::TemplatePart::Expr(expr) => self.compile_expr(expr)?,
             };
             let dst = self.reg()?;
@@ -2824,6 +2895,37 @@ impl Compiler {
             acc = dst;
         }
         Ok(acc)
+    }
+
+    /// Spec: ECMA-262 §13.3.8 (`GetTemplateObject`). Pool layout for the
+    /// emitted op: `count` cooked strings contiguous from `base`, then the
+    /// `count` matching raw strings. Entries append positionally rather than
+    /// interning because the op references them as a range.
+    fn compile_template_object(
+        &mut self,
+        parts: &[ae_js_syntax::TemplatePart],
+    ) -> Result<u32, CompileError> {
+        let texts: Vec<(&str, &str)> = parts
+            .iter()
+            .filter_map(|part| match part {
+                ae_js_syntax::TemplatePart::Text { cooked, raw } => {
+                    Some((cooked.as_str(), raw.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        let count = u32::try_from(texts.len()).map_err(|_| err("template too large"))?;
+        let base =
+            u32::try_from(self.constants.len()).map_err(|_| err("constant pool overflow"))?;
+        for (cooked, _) in &texts {
+            self.constants.push(Constant::String((*cooked).to_owned()));
+        }
+        for (_, raw) in &texts {
+            self.constants.push(Constant::String((*raw).to_owned()));
+        }
+        let dst = self.reg()?;
+        self.emit(Op::TemplateObject { dst, base, count });
+        Ok(dst)
     }
 
     fn compile_unary(&mut self, op: UnaryOp, argument: &Expr) -> Result<u32, CompileError> {
@@ -4139,9 +4241,16 @@ fn expr_contains_arguments(expr: &Expr) -> bool {
         } => expr_contains_arguments(object) || (*computed && expr_contains_arguments(property)),
         Expr::Sequence(items) => items.iter().any(expr_contains_arguments),
         Expr::Template(parts) => parts.iter().any(|part| match part {
-            ae_js_syntax::TemplatePart::Text(_) => false,
+            ae_js_syntax::TemplatePart::Text { .. } => false,
             ae_js_syntax::TemplatePart::Expr(inner) => expr_contains_arguments(inner),
         }),
+        Expr::TaggedTemplate { tag, parts } => {
+            expr_contains_arguments(tag)
+                || parts.iter().any(|part| match part {
+                    ae_js_syntax::TemplatePart::Text { .. } => false,
+                    ae_js_syntax::TemplatePart::Expr(inner) => expr_contains_arguments(inner),
+                })
+        }
     }
 }
 

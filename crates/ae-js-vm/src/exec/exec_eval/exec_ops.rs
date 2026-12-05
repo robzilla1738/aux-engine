@@ -11238,9 +11238,16 @@ fn ast_new_target_expr(expr: &ae_js_syntax::Expr) -> bool {
         } => ast_new_target_expr(object) || ast_new_target_expr(property),
         Expr::Sequence(items) => items.iter().any(ast_new_target_expr),
         Expr::Template(parts) => parts.iter().any(|part| match part {
-            TemplatePart::Text(_) => false,
+            TemplatePart::Text { .. } => false,
             TemplatePart::Expr(expr) => ast_new_target_expr(expr),
         }),
+        Expr::TaggedTemplate { tag, parts } => {
+            ast_new_target_expr(tag)
+                || parts.iter().any(|part| match part {
+                    TemplatePart::Text { .. } => false,
+                    TemplatePart::Expr(expr) => ast_new_target_expr(expr),
+                })
+        }
     }
 }
 

@@ -4262,6 +4262,17 @@ impl Compiler {
                 }
                 if let Some(rest) = rest {
                     let arr = rest_arr.ok_or_else(|| err("missing rest array"))?;
+                    // The rest target's reference evaluates ahead of the rest
+                    // loop exactly as element references do: a throwing key
+                    // closes the iterator while it is still non-exhausted.
+                    let pre_place = if matches!(peel(&rest), Expr::Member { .. } | Expr::Super) {
+                        let (pre_try, pre_flag) = self.close_region_start()?;
+                        let place = self.place(&rest)?;
+                        self.close_region_end(pre_try, pre_flag, iter)?;
+                        Some(place)
+                    } else {
+                        None
+                    };
                     let loop_pc = self.here()?;
                     let value = self.reg()?;
                     let done = self.emit(Op::IterStep {
@@ -4277,7 +4288,11 @@ impl Compiler {
                         self.patch(chain, end_pc)?;
                     }
                     // The rest loop always ends exhausted — no close.
-                    self.bind_assign_target(&rest, arr)?;
+                    if let Some(place) = pre_place {
+                        self.write_place(&place, arr)?;
+                    } else {
+                        self.bind_assign_target(&rest, arr)?;
+                    }
                 }
                 Ok(())
             }

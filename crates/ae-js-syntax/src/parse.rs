@@ -185,6 +185,10 @@ struct Parser<'a> {
     /// the identifier `let`, an ASI boundary, and a block (ECMA-262 §14.3.1
     /// note 1 — the lookahead restriction covers only `let [`).
     no_lexical_decl: bool,
+    /// Set while parsing a `with` body: annex-B function statements extend
+    /// if/iteration bodies only, so the with production rejects every
+    /// function declaration form outright (ECMA-262 §14.11 with §B.3.4).
+    no_fn_decl: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -198,6 +202,7 @@ impl<'a> Parser<'a> {
             in_generator: false,
             in_static_block: false,
             no_lexical_decl: false,
+            no_fn_decl: false,
         })
     }
 
@@ -323,7 +328,12 @@ impl<'a> Parser<'a> {
             }
             Tok::LBrace => self.parse_block(depth + 1),
             Tok::Kw(Kw::Var) => self.parse_var(depth, VarKind::Var),
-            Tok::Kw(Kw::Const) => self.parse_var(depth, VarKind::Const),
+            Tok::Kw(Kw::Const) => {
+                if self.no_lexical_decl {
+                    return Err(self.err("'const' is not a valid single-statement body"));
+                }
+                self.parse_var(depth, VarKind::Const)
+            }
             Tok::Kw(Kw::Let) => {
                 if !self.no_lexical_decl && self.let_is_decl()? {
                     self.parse_var(depth, VarKind::Let)
@@ -346,6 +356,9 @@ impl<'a> Parser<'a> {
                 }
             }
             Tok::Kw(Kw::Function) => {
+                if self.no_fn_decl {
+                    return Err(self.err("function declarations are not valid with bodies"));
+                }
                 self.advance()?;
                 let is_generator = self.cur.kind == Tok::Star;
                 if is_generator {
@@ -359,6 +372,11 @@ impl<'a> Parser<'a> {
                 })
             }
             Tok::Kw(Kw::Class) => {
+                if self.no_lexical_decl {
+                    return Err(
+                        self.err("class declarations are not valid single-statement bodies")
+                    );
+                }
                 self.advance()?;
                 Ok(Stmt::Class(self.parse_class(depth + 1, false)?))
             }
@@ -385,6 +403,18 @@ impl<'a> Parser<'a> {
                 if self.cur_is_exact("async") {
                     let mark = self.mark();
                     self.advance()?;
+                    // Annex-B function statements predate async functions, so
+                    // no single-statement body ever contains one — the with
+                    // production's own bar and the shared lexical bar both
+                    // reject here (ECMA-262 §14.11, §B.3.4 note).
+                    if (self.no_lexical_decl || self.no_fn_decl)
+                        && self.at_kw(Kw::Function)
+                        && !self.cur.newline_before
+                    {
+                        return Err(self.err(
+                            "async function declarations are not valid single-statement bodies",
+                        ));
+                    }
                     if self.at_kw(Kw::Function) && !self.cur.newline_before {
                         self.advance()?;
                         let is_generator = self.cur.kind == Tok::Star;
@@ -1006,7 +1036,11 @@ impl<'a> Parser<'a> {
         self.expect(Tok::LParen, "'('")?;
         let object = self.parse_expression(depth + 1, true)?;
         self.expect(Tok::RParen, "')'")?;
-        let body = Box::new(self.parse_body_stmt(depth)?);
+        let saved_fn = self.no_fn_decl;
+        self.no_fn_decl = true;
+        let body = self.parse_body_stmt(depth);
+        self.no_fn_decl = saved_fn;
+        let body = Box::new(body?);
         Ok(Stmt::With { object, body })
     }
 

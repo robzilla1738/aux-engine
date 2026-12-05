@@ -745,6 +745,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     )?;
     let empty_name = blank(scope, KIND_STRING)?;
     mutate(scope, empty_name, |cell, token| {
+        // Cell-backed primitive strings brand as non-extensible — without
+        // the bit the value reads as a String wrapper object instead of the
+        // empty primitive the specification installs here.
+        cell.extensible = false;
         cell.proto = token.field(string_proto);
     })?;
     def_gc(

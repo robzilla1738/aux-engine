@@ -7794,7 +7794,7 @@ impl<'gc> Interp<'gc> {
                     // Elements write through their canonical index key — the
                     // string form would miss the array element storage.
                     if self.is_undefined(item) {
-                        let _ = self.delete(value, PKey::Index(index), false);
+                        self.delete(value, PKey::Index(index), false)?;
                     } else {
                         self.create_data_property(value, &PKey::Index(index), item)?;
                     }
@@ -7804,7 +7804,7 @@ impl<'gc> Interp<'gc> {
                 for name in keys {
                     let item = self.json_internalize(value, &name, reviver, spans)?;
                     if self.is_undefined(item) {
-                        let _ = self.delete(value, PKey::Str(name), false);
+                        self.delete(value, PKey::Str(name.clone()), false)?;
                     } else {
                         self.create_data_property(value, &PKey::Str(name), item)?;
                     }

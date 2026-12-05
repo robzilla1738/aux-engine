@@ -531,7 +531,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
             Some("weak references/finalization or a host-exposed GC hook are absent")
         }
 
-        "json-parse-with-source" => Some("JSON parse source text access is absent from ae-js-vm"),
         "Math.sumPrecise" => Some("Math.sumPrecise is absent from ae-js-vm"),
         "regexp-duplicate-named-groups" => {
             Some("duplicate named capture groups are not implemented by ae-regex")

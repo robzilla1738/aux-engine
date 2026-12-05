@@ -7782,6 +7782,7 @@ impl<'gc> Interp<'gc> {
         holder: Val<'gc>,
         key: &str,
         reviver: Val<'gc>,
+        spans: &std::collections::HashMap<(u32, String), String>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let value = self.get_str(holder, key)?;
         if self.is_object(value)? {
@@ -7789,7 +7790,7 @@ impl<'gc> Interp<'gc> {
                 let len = value::to_uint32(self.length_of(value)?);
                 for index in 0..len {
                     let name = index.to_string();
-                    let item = self.json_internalize(value, &name, reviver)?;
+                    let item = self.json_internalize(value, &name, reviver, spans)?;
                     // Elements write through their canonical index key — the
                     // string form would miss the array element storage.
                     if self.is_undefined(item) {
@@ -7801,7 +7802,7 @@ impl<'gc> Interp<'gc> {
             } else {
                 let keys = self.own_keys(value, true)?;
                 for name in keys {
-                    let item = self.json_internalize(value, &name, reviver)?;
+                    let item = self.json_internalize(value, &name, reviver, spans)?;
                     if self.is_undefined(item) {
                         let _ = self.delete(value, PKey::Str(name), false);
                     } else {
@@ -7811,7 +7812,23 @@ impl<'gc> Interp<'gc> {
             }
         }
         let key_val = self.new_string(key)?;
-        self.call_value(reviver, holder, &[key_val, value], CallMode::Call)
+        // proposal-json-parse-with-source: the reviver's third argument is a
+        // plain object carrying the verbatim `source` slice for primitive
+        // values and no own properties at all for objects and arrays.
+        let context = self.new_object()?;
+        if !self.is_object(value)? {
+            if let Some(cell) = holder.cell {
+                if let Some(source) = spans.get(&(cell.compressed().raw(), key.to_owned())) {
+                    let source_val = self.new_string(source)?;
+                    self.create_data_property_or_throw(
+                        context,
+                        &PKey::Str("source".to_owned()),
+                        source_val,
+                    )?;
+                }
+            }
+        }
+        self.call_value(reviver, holder, &[key_val, value, context], CallMode::Call)
     }
 
     /// `RegExpExec` (ECMA-262 §22.2.7.1): the overridable dispatch point for

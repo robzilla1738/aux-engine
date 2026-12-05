@@ -8107,13 +8107,20 @@ fn json_parse<'gc>(
     reviver: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let text = vm.to_string(text)?;
-    let parsed = parse_json(vm, &text)?;
+    let (parsed, mut spans, (start, end)) = parse_json(vm, &text)?;
     if vm.is_callable(reviver)? {
         // §25.5.1 step 8-10: the root internalizes through a fresh wrapper
         // object under the empty key, exactly like nested properties.
         let holder = vm.new_object()?;
         vm.create_data_property_or_throw(holder, &PKey::Str(String::new()), parsed)?;
-        return vm.json_internalize(holder, "", reviver);
+        // The root value's source slice keys under the synthetic holder.
+        if let Some(cell) = holder.cell() {
+            spans.insert(
+                (cell.compressed().raw(), String::new()),
+                text[start..end].to_owned(),
+            );
+        }
+        return vm.json_internalize(holder, "", reviver, &spans);
     }
     Ok(parsed)
 }
@@ -8840,6 +8847,7 @@ fn split_regexp<'gc>(
 struct Json<'a> {
     text: &'a str,
     index: usize,
+    spans: JsonSpans,
 }
 
 /// `JSON.rawJSON` (proposal-json-parse-with-source): the input converts
@@ -8874,15 +8882,26 @@ fn json_is_raw_json<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Val<'g
     Ok(Val::bool(branded))
 }
 
-fn parse_json<'gc>(vm: &mut Interp<'gc>, text: &str) -> Result<Val<'gc>, Fail<'gc>> {
-    let mut parser = Json { text, index: 0 };
+/// The side table reviver contexts read their `source` property from: keyed
+/// by the holder cell identity plus the member key exactly as the internalize
+/// walk names them, carrying the verbatim source slice of each parsed child.
+type JsonSpans = std::collections::HashMap<(u32, String), String>;
+fn parse_json<'gc>(
+    vm: &mut Interp<'gc>,
+    text: &str,
+) -> Result<(Val<'gc>, JsonSpans, (usize, usize)), Fail<'gc>> {
+    let mut parser = Json {
+        text,
+        index: 0,
+        spans: std::collections::HashMap::new(),
+    };
     parser.skip();
-    let value = parser.value(vm)?;
+    let (value, start, end) = parser.value(vm)?;
     parser.skip();
     if parser.index != parser.text.len() {
         return Err(vm.syntax_error("JSON parse error"));
     }
-    Ok(value)
+    Ok((value, parser.spans, (start, end)))
 }
 
 impl Json<'_> {
@@ -8906,9 +8925,10 @@ impl Json<'_> {
         self.index += ch.len_utf8();
         Some(ch)
     }
-    fn value<'gc>(&mut self, vm: &mut Interp<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    fn value<'gc>(&mut self, vm: &mut Interp<'gc>) -> Result<(Val<'gc>, usize, usize), Fail<'gc>> {
         self.skip();
-        match self.peek() {
+        let start = self.index;
+        let value = match self.peek() {
             Some('n') => self.literal(vm, "null", Val::null()),
             Some('t') => self.literal(vm, "true", Val::bool(true)),
             Some('f') => self.literal(vm, "false", Val::bool(false)),
@@ -8925,7 +8945,8 @@ impl Json<'_> {
                 Ok(Val::number(self.number().map_err(|m| vm.syntax_error(m))?))
             }
             _ => Err(vm.syntax_error("JSON parse error")),
-        }
+        }?;
+        Ok((value, start, self.index))
     }
     fn literal<'gc>(
         &mut self,
@@ -8950,7 +8971,13 @@ impl Json<'_> {
         }
         let mut index = 0u32;
         loop {
-            let value = self.value(vm)?;
+            let (value, start, end) = self.value(vm)?;
+            if let Some(cell) = array.cell() {
+                self.spans.insert(
+                    (cell.compressed().raw(), index.to_string()),
+                    self.text[start..end].to_owned(),
+                );
+            }
             vm.create_data_index(array, index, value)?;
             index = index.saturating_add(1);
             self.skip();
@@ -8979,7 +9006,13 @@ impl Json<'_> {
             if self.bump() != Some(':') {
                 return Err(vm.syntax_error("JSON parse error"));
             }
-            let value = self.value(vm)?;
+            let (value, start, end) = self.value(vm)?;
+            if let Some(cell) = obj.cell() {
+                self.spans.insert(
+                    (cell.compressed().raw(), key.clone()),
+                    self.text[start..end].to_owned(),
+                );
+            }
             vm.create_data_str(obj, &key, value)?;
             self.skip();
             match self.bump() {

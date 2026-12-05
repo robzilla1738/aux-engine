@@ -746,6 +746,12 @@ pub(crate) struct Val<'gc> {
 }
 
 impl<'gc> Val<'gc> {
+    /// The heap cell behind this value, when it is an object at all — the
+    /// accessor exists for sibling modules outside the `exec` tree, which the
+    /// private field itself is closed to.
+    pub(crate) fn cell(self) -> Option<Gc<'gc, JsCell>> {
+        self.cell
+    }
     pub(crate) fn undef() -> Self {
         Self {
             bits: value::undef(),

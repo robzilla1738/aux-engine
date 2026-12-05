@@ -802,37 +802,29 @@ impl<'gc> Interp<'gc> {
                 let key = self.val_key(self.read_reg(key)?)?;
                 let private =
                     matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text));
-                let value = self.get(obj, key.clone(), obj)?;
-                // ECMA-262 §15.7.1: reading a private element the receiver
-                // lacks is a brand-check failure — TypeError, not undefined.
-                // Compiled private keys are unguessable NUL-prefixed strings,
-                // so legitimate public access never reaches this branch.
-                if private && self.is_undefined(value) {
-                    if !self.has(obj, &key)? {
+                // ECMA-262 §15.7.1 PrivateGet: the element must be installed
+                // on the receiver itself — the brand check is own-property,
+                // so a private member inherited down the class hierarchy
+                // (a static private method reaching a subclass constructor)
+                // is a TypeError exactly as a missing one is.
+                if private {
+                    let own = obj
+                        .cell
+                        .map(|cell| self.prop_at(cell, &key))
+                        .transpose()?
+                        .flatten();
+                    let Some(own) = own else {
                         return Err(self.type_error(
                             "cannot read private member from an object whose class did not declare it",
                         ));
-                    }
-                    // PrivateGet step 6.b: an accessor whose getter is absent
-                    // throws where an ordinary read yields undefined. Data
-                    // properties holding undefined read back fine, so the
-                    // chain walk must distinguish the descriptor shapes.
-                    let mut current = obj.cell;
-                    let mut depth = 0u32;
-                    while let Some(cell) = current {
-                        depth += 1;
-                        if depth > 1000 {
-                            break;
-                        }
-                        if let Some(view) = self.prop_at(cell, &key)? {
-                            if view.accessor && view.getter == 0 {
-                                return Err(self.type_error("private accessor has no getter"));
-                            }
-                            break;
-                        }
-                        current = self.proto_of(cell)?;
+                    };
+                    if own.accessor && own.getter == 0 {
+                        // PrivateGet step 6.b: an accessor whose getter is
+                        // absent throws where an ordinary read is undefined.
+                        return Err(self.type_error("private accessor has no getter"));
                     }
                 }
+                let value = self.get(obj, key.clone(), obj)?;
                 self.write_reg(dst, value)
             }
             Op::GetPropMemo { dst, obj, key, ck } => {
@@ -845,33 +837,29 @@ impl<'gc> Interp<'gc> {
                 let key = self.val_key(converted)?;
                 let private =
                     matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text));
-                let value = self.get(obj, key.clone(), obj)?;
-                if private && self.is_undefined(value) {
-                    if !self.has(obj, &key)? {
+                // ECMA-262 §15.7.1 PrivateGet: the element must be installed
+                // on the receiver itself — the brand check is own-property,
+                // so a private member inherited down the class hierarchy
+                // (a static private method reaching a subclass constructor)
+                // is a TypeError exactly as a missing one is.
+                if private {
+                    let own = obj
+                        .cell
+                        .map(|cell| self.prop_at(cell, &key))
+                        .transpose()?
+                        .flatten();
+                    let Some(own) = own else {
                         return Err(self.type_error(
                             "cannot read private member from an object whose class did not declare it",
                         ));
-                    }
-                    // PrivateGet step 6.b: an accessor whose getter is absent
-                    // throws where an ordinary read yields undefined. Data
-                    // properties holding undefined read back fine, so the
-                    // chain walk must distinguish the descriptor shapes.
-                    let mut current = obj.cell;
-                    let mut depth = 0u32;
-                    while let Some(cell) = current {
-                        depth += 1;
-                        if depth > 1000 {
-                            break;
-                        }
-                        if let Some(view) = self.prop_at(cell, &key)? {
-                            if view.accessor && view.getter == 0 {
-                                return Err(self.type_error("private accessor has no getter"));
-                            }
-                            break;
-                        }
-                        current = self.proto_of(cell)?;
+                    };
+                    if own.accessor && own.getter == 0 {
+                        // PrivateGet step 6.b: an accessor whose getter is
+                        // absent throws where an ordinary read is undefined.
+                        return Err(self.type_error("private accessor has no getter"));
                     }
                 }
+                let value = self.get(obj, key.clone(), obj)?;
                 self.write_reg(dst, value)
             }
             Op::SetProp { obj, key, src } => {

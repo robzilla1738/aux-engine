@@ -2282,11 +2282,14 @@ impl<'a> Parser<'a> {
                 // expression's own scope.
                 let outer_gen_name = self.in_generator;
                 let outer_async_name = self.in_async;
+                let outer_static_name = self.in_static_block;
                 self.in_generator = is_generator;
                 self.in_async = is_async;
+                self.in_static_block = false;
                 let taken = self.take_name(strict_inherit, false);
                 self.in_generator = outer_gen_name;
                 self.in_async = outer_async_name;
+                self.in_static_block = outer_static_name;
                 Some(taken?)
             } else {
                 None

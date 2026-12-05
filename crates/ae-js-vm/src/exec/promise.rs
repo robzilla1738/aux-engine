@@ -2749,9 +2749,10 @@ impl<'gc> Interp<'gc> {
         if !self.is_callable(next)? {
             return Err(self.type_error("Iterator next is not a function"));
         }
-        // Spec note: the first `next` invocation passes no arguments at all;
-        // subsequent sends forward the received value as a single argument.
-        let result = self.call_value(next, iterator, &[], CallMode::Call)?;
+        // The first `next` invocation forwards a single undefined argument —
+        // the outer send value was already discarded when the generator
+        // started, and the delegation enters with `received = undefined`.
+        let result = self.call_value(next, iterator, &[Val::undef()], CallMode::Call)?;
         let mut value = Val::undef();
         if async_gen {
             // Async delegation awaits every inner result — the value is

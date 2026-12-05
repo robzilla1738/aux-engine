@@ -4224,6 +4224,77 @@ impl<'gc> Interp<'gc> {
     /// Iterables are consumed through @@iterator; everything else is read as
     /// an array-like through its length. Each element is optionally mapped
     /// and installed with CreateDataPropertyOrThrow semantics.
+    /// `Math.sumPrecise` (exact-sum proposal): iterate the argument with
+    /// full iterator protocol, convert each element through `ToNumber`, and
+    /// accumulate with exact arithmetic — the result rounds once at the end.
+    /// NaN wins over everything; opposite infinities produce NaN; the zero
+    /// sign is negative only when no input was anything but `-0`.
+    pub(crate) fn math_sum_precise(&mut self, items: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let iter_method = self.get(items, PKey::Sym(SYM_ITERATOR), items)?;
+        if self.is_nullish(iter_method) {
+            return Err(self.type_error("Math.sumPrecise target is not iterable"));
+        }
+        if !self.is_callable(iter_method)? {
+            return Err(self.type_error("Math.sumPrecise target is not iterable"));
+        }
+        let iter = self.call_value(iter_method, items, &[], CallMode::Call)?;
+        if !self.is_object(iter)? {
+            return Err(self.type_error("Math.sumPrecise iterator is not an object"));
+        }
+        let next = self.get_str(iter, "next")?;
+        let mut values: Vec<f64> = Vec::new();
+        let mut has_nan = false;
+        let mut has_pos_inf = false;
+        let mut has_neg_inf = false;
+        let mut any_non_neg_zero = false;
+        loop {
+            let result = self.call_value(next, iter, &[], CallMode::Call)?;
+            if !self.is_object(result)? {
+                return Err(self.type_error("Math.sumPrecise iterator result is not an object"));
+            }
+            let done_raw = self.get_str(result, "done")?;
+            if self.to_boolean(done_raw)? {
+                break;
+            }
+            let element = self.get_str(result, "value")?;
+            let n = self.to_number(element)?;
+            if n.is_nan() {
+                has_nan = true;
+            } else if n == f64::INFINITY {
+                has_pos_inf = true;
+            } else if n == f64::NEG_INFINITY {
+                has_neg_inf = true;
+            } else {
+                if n != 0.0 || !n.is_sign_negative() {
+                    any_non_neg_zero = true;
+                }
+                values.push(n);
+            }
+        }
+        if has_nan || (has_pos_inf && has_neg_inf) {
+            return Ok(Val::number(f64::NAN));
+        }
+        if has_pos_inf {
+            return Ok(Val::number(f64::INFINITY));
+        }
+        if has_neg_inf {
+            return Ok(Val::number(f64::NEG_INFINITY));
+        }
+        let sum = crate::native::exact_sum_f64(&values);
+        // Exact-zero sign: negative only when every input was `-0` (or the
+        // iterable was empty) — any positive-zero or nonzero input makes +0.
+        let sum = if sum == 0.0 && any_non_neg_zero {
+            0.0
+        } else {
+            sum
+        };
+        let sum = if sum == 0.0 && !any_non_neg_zero {
+            -0.0
+        } else {
+            sum
+        };
+        Ok(Val::number(sum))
+    }
     /// ECMA-262 §23.1.2.3 `Array.of`: a constructor receiver builds the
     /// result through `Construct(C, [len])`; indices install as data
     /// properties and the length lands as a final set.

@@ -79,6 +79,7 @@ pub(crate) const N_ARR_CONCAT: u32 = 56;
 pub(crate) const N_ARR_IS_ARRAY: u32 = 57;
 pub(crate) const N_ARR_FROM: u32 = 382;
 pub(crate) const N_ARR_OF: u32 = 832;
+pub(crate) const N_MATH_SUM_PRECISE: u32 = 833;
 pub(crate) const N_TA_ABSTRACT: u32 = 384;
 pub(crate) const N_262_DETACH: u32 = 385;
 pub(crate) const N_262_CREATE_REALM: u32 = 520;
@@ -2451,6 +2452,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 2,
             },
             Method {
+                name: "sumPrecise",
+                id: N_MATH_SUM_PRECISE,
+                length: 1,
+            },
+            Method {
                 name: "sign",
                 id: N_MATH_SIGN,
                 length: 1,
@@ -3658,6 +3664,7 @@ pub(crate) fn call<'gc>(
         N_MATH_ROUND => Ok(Val::number(round_half_up(vm.to_number(arg(0))?))),
         N_MATH_MIN => math_fold(vm, args, f64::INFINITY, f64::min),
         N_MATH_MAX => math_fold(vm, args, f64::NEG_INFINITY, f64::max),
+        N_MATH_SUM_PRECISE => vm.math_sum_precise(arg(0)),
         N_MATH_POW => {
             // ECMA-262 §22.8.3.4 `Number::exponentiate`: a NaN exponent is
             // NaN even when the base is exactly ±1 — IEEE `powf` folds that
@@ -8074,6 +8081,177 @@ fn math_hypot<'gc>(vm: &mut Interp<'gc>, args: &[Val<'gc>]) -> Result<Val<'gc>, 
     Ok(Val::number(max * sum.sqrt()))
 }
 
+/// Exact mathematical summation of finite nonzero-or-zero `f64` values —
+/// the `Math.sumPrecise` core. Each input decomposes into a mantissa and a
+/// bit position inside a sign-magnitude fixed-point accumulator whose quantum
+/// is the smallest subnormal (2^-1074), so the running total is exact at
+/// every step; only the final conversion rounds, once, to nearest-even.
+pub(crate) fn exact_sum_f64(values: &[f64]) -> f64 {
+    const LIMBS: usize = 36; // 2304 bits — positions 0..2303, quantum 2^-1074
+    fn add_at(mag: &mut [u64], idx: usize, v: u64) {
+        if idx >= mag.len() {
+            return;
+        }
+        let (sum, mut carry) = mag[idx].overflowing_add(v);
+        mag[idx] = sum;
+        let mut i = idx + 1;
+        while carry && i < mag.len() {
+            let (next, c) = mag[i].overflowing_add(1);
+            mag[i] = next;
+            carry = c;
+            i += 1;
+        }
+    }
+    fn add_shifted(mag: &mut [u64], m: u64, low_pos: i32) {
+        let limb = (low_pos / 64) as usize;
+        let off = (low_pos % 64) as u32;
+        add_at(mag, limb, m << off);
+        if off != 0 {
+            let hi = m >> (64 - off);
+            if hi != 0 {
+                add_at(mag, limb + 1, hi);
+            }
+        }
+    }
+    fn cmp_mag(a: &[u64], b: &[u64]) -> core::cmp::Ordering {
+        for i in (0..a.len()).rev() {
+            if a[i] != b[i] {
+                return a[i].cmp(&b[i]);
+            }
+        }
+        core::cmp::Ordering::Equal
+    }
+    fn sub_mag(a: &mut [u64], b: &[u64]) {
+        let mut borrow = false;
+        for i in 0..a.len() {
+            let (d1, b1) = a[i].overflowing_sub(b[i]);
+            let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+            a[i] = d2;
+            borrow = b1 || b2;
+        }
+    }
+    let mut pos = [0u64; LIMBS];
+    let mut neg = [0u64; LIMBS];
+    for &v in values {
+        if v == 0.0 {
+            continue;
+        }
+        let bits = v.to_bits();
+        let raw_e = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & 0xf_ffff_ffff_ffff;
+        let (m, low_pos) = if raw_e == 0 {
+            // Subnormal: value is exactly `frac` quanta.
+            (frac, 0i32)
+        } else {
+            // Normal: value = m * 2^(raw_e - 1075), so the mantissa's low bit
+            // sits at quantum position raw_e - 1.
+            ((1u64 << 52) | frac, raw_e - 1)
+        };
+        if (bits >> 63) != 0 {
+            add_shifted(&mut neg, m, low_pos);
+        } else {
+            add_shifted(&mut pos, m, low_pos);
+        }
+    }
+    let (mut mag, sign) = match cmp_mag(&pos, &neg) {
+        core::cmp::Ordering::Greater => {
+            let mut m = pos;
+            sub_mag(&mut m, &neg);
+            (m, false)
+        }
+        core::cmp::Ordering::Less => {
+            let mut m = neg;
+            sub_mag(&mut m, &pos);
+            (m, true)
+        }
+        core::cmp::Ordering::Equal => ([0u64; LIMBS], false),
+    };
+    let _ = &mut mag;
+    // Highest set bit across the magnitude.
+    let mut top: Option<usize> = None;
+    for i in (0..LIMBS).rev() {
+        if mag[i] != 0 {
+            top = Some(i * 64 + (63 - mag[i].leading_zeros() as usize));
+            break;
+        }
+    }
+    let Some(mut h) = top else {
+        // Exact zero — the caller decides the sign; positive here means the
+        // magnitudes cancelled.
+        return if sign { -0.0 } else { 0.0 };
+    };
+    let bit_at = |mag: &[u64], p: usize| -> bool { (mag[p / 64] >> (p % 64)) & 1 == 1 };
+    // Round at ulp position max(h - 52, 0) with round-half-even.
+    let ulp = h.saturating_sub(52);
+    if ulp > 0 {
+        let guard = bit_at(&mag, ulp - 1);
+        let mut sticky = false;
+        for p in 0..ulp.saturating_sub(1) {
+            if bit_at(&mag, p) {
+                sticky = true;
+                break;
+            }
+        }
+        let even_bit = bit_at(&mag, ulp);
+        if guard && (sticky || even_bit) {
+            add_at(&mut mag, ulp / 64, 1u64 << (ulp % 64));
+            // The increment may carry into a new top bit.
+            for i in (0..LIMBS).rev() {
+                if mag[i] != 0 {
+                    h = i * 64 + (63 - mag[i].leading_zeros() as usize);
+                    break;
+                }
+            }
+        }
+    }
+    let exponent = h as i32 - 1074;
+    if exponent > 1023 {
+        return if sign {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let negative = sign;
+    if exponent >= -1022 {
+        // Normal: 53-bit significand with its top bit at position h.
+        let mut sig: u64 = 0;
+        for p in (h.saturating_sub(52)..=h).rev() {
+            sig <<= 1;
+            if bit_at(&mag, p) {
+                sig |= 1;
+            }
+        }
+        // Rounding may have carried the significand to 54 bits — shift down.
+        let (sig, exponent) = if sig >> 53 != 0 {
+            (sig >> 1, exponent + 1)
+        } else {
+            (sig, exponent)
+        };
+        if exponent > 1023 {
+            return if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        let field = ((exponent + 1023) as u64) << 52;
+        let bits = ((u64::from(negative)) << 63) | field | (sig & 0xf_ffff_ffff_ffff);
+        f64::from_bits(bits)
+    } else {
+        // Subnormal range: the accumulator integer IS the exact quantum
+        // count, and the round position never rises above zero here.
+        let mut field: u64 = 0;
+        for p in (0..=h.min(51)).rev() {
+            field <<= 1;
+            if bit_at(&mag, p) {
+                field |= 1;
+            }
+        }
+        let bits = ((u64::from(negative)) << 63) | field;
+        f64::from_bits(bits)
+    }
+}
 fn round_half_up(n: f64) -> f64 {
     if !n.is_finite() {
         return n;

@@ -5232,7 +5232,9 @@ fn array_map<'gc>(
         return Err(vm.type_error("Array.prototype.map callback is not a function"));
     }
 
-    let out = vm.array_species_create(this, 0)?;
+    // ECMA-262 §23.1.3.21 step 3: the species constructor receives the
+    // receiver length.
+    let out = vm.array_species_create(this, len)?;
     let mut index = 0u32;
     while index < len {
         if let Some(jumped) = vm.sparse_jump(this, index, len)? {
@@ -5385,7 +5387,9 @@ fn array_slice<'gc>(
         len
     };
     let to = to.max(from);
-    let out = vm.array_species_create(this, 0)?;
+    // ECMA-262 §23.1.3.26 step 9: the species constructor receives the
+    // copied-element count.
+    let out = vm.array_species_create(this, to - from)?;
     let mut next = 0u32;
     let mut index = from;
     while index < to {
@@ -5992,7 +5996,9 @@ fn array_splice<'gc>(
             ((n - 2) as u32, dc)
         }
     };
-    let removed = vm.array_species_create(this, 0)?;
+    // ECMA-262 §23.1.3.30 step 9: the species constructor receives the
+    // actual delete count, not zero.
+    let removed = vm.array_species_create(this, delete_count)?;
     // Hole positions copy nothing, so the extraction scan walks present keys
     // exactly rather than every position in the deleted range.
     let extract_lo = u64::from(actual_start);

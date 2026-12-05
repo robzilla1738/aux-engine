@@ -3203,6 +3203,64 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `ResolveNameRef` — memoize the object base of an identifier reference
+    /// created once for a compound or logical assignment (ECMA-262 §13.15.2).
+    /// Declarative bindings cannot disappear mid-operation, so only object
+    /// environments — `with` objects and the global object — need capture.
+    pub(crate) fn resolve_name_ref(&mut self, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        match self.lookup(name)? {
+            Some(Found::Object(obj)) => Ok(obj),
+            Some(Found::Binding { .. }) => Ok(Val::null()),
+            None => {
+                let global = self.global_val();
+                let key = parse_key(name);
+                if self.has(global, &key)? {
+                    Ok(global)
+                } else {
+                    Ok(Val::null())
+                }
+            }
+        }
+    }
+
+    /// Read through a memoized reference base: a non-null base is the object
+    /// environment captured at resolution time; null falls back to the exact
+    /// declarative/global `GetName` behavior.
+    pub(crate) fn get_name_ref(
+        &mut self,
+        name: &str,
+        base: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_object(base)? {
+            return self.get_str(base, name);
+        }
+        self.get_name(name)
+    }
+
+    pub(crate) fn set_name_ref(
+        &mut self,
+        name: &str,
+        base: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        if self.is_object(base)? {
+            let strict = self.frame_strict();
+            if strict {
+                // Strict object-environment write through a memoized
+                // reference: when a getter or the right-hand side deleted the
+                // property mid-operation the binding no longer exists, and a
+                // strict write to an unresolvable reference is a
+                // ReferenceError rather than a silent recreation.
+                let key = parse_key(name);
+                if !self.has(base, &key)? {
+                    return Err(self.reference_error(&format!("{name} is not defined")));
+                }
+            }
+            return self.set_str(base, name, value, strict);
+        }
+        self.set_name(name, value)
+    }
+
     pub(crate) fn set_name(&mut self, name: &str, value: Val<'gc>) -> Result<(), Fail<'gc>> {
         match self.lookup(name)? {
             Some(Found::Binding { env, index }) => {

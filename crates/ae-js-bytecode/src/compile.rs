@@ -2001,10 +2001,21 @@ impl Compiler {
         // propagates lexically into nested arrows but stops at ordinary
         // functions, which bind an arguments object of their own.
         let no_arguments = arrow && self.no_arguments;
+        // ECMA-262 §10.2.1 — strictness is inherited: a function nested in
+        // strict code is strict even without its own directive. This matters
+        // most for arrows in sloppy scripts inside strict function bodies,
+        // since arrows never carry a directive of their own unless their
+        // body literally opens with one.
+        let inherited_strict = self
+            .functions
+            .get(self.current)
+            .is_some_and(|parent| parent.strict);
         let idx = self.push_func(FuncMeta {
             name: inferred,
             length,
-            strict: func.strict || matches!(role, Role::Method | Role::Constructor { .. }),
+            strict: func.strict
+                || inherited_strict
+                || matches!(role, Role::Method | Role::Constructor { .. }),
             arrow,
             is_async: func.is_async,
             is_generator: func.is_generator,
@@ -2927,12 +2938,36 @@ impl Compiler {
     ) -> Result<u32, CompileError> {
         if op == AssignOp::Assign {
             // Assignment to a bare identifier reference infers the name of an
-            // anonymous function definition (ECMA-262 §13.15.2).
+            // anonymous function definition (ECMA-262 §13.15.2). The
+            // reference itself is created before the right-hand side is
+            // evaluated (§13.15.2 step 1) — memoize it so a deleting getter
+            // or unscopables mutation on the right cannot re-target the write.
+            let memo = match peel(left) {
+                Expr::Ident(name) => {
+                    let base = self.reg()?;
+                    let name_id = self.name_id(name)?;
+                    self.emit(Op::ResolveNameRef {
+                        dst: base,
+                        name: name_id,
+                    });
+                    Some(base)
+                }
+                _ => None,
+            };
             let value = match peel(left) {
                 Expr::Ident(name) => self.compile_expr_infer(right, name)?,
                 _ => self.compile_expr(right)?,
             };
-            self.assign_to(peel(left), value)?;
+            if let (Expr::Ident(name), Some(base)) = (peel(left), memo) {
+                let name_id = self.name_id(name)?;
+                self.emit(Op::SetNameRef {
+                    name: name_id,
+                    ref_obj: base,
+                    src: value,
+                });
+            } else {
+                self.assign_to(peel(left), value)?;
+            }
             return Ok(value);
         }
         // Logical assignment (ECMA-262 §13.15.2): the target reference is
@@ -3011,7 +3046,15 @@ impl Compiler {
 
     fn place(&mut self, expr: &Expr) -> Result<Place, CompileError> {
         match peel(expr) {
-            Expr::Ident(name) => Ok(Place::Name(name.clone())),
+            Expr::Ident(name) => {
+                let base = self.reg()?;
+                let name_id = self.name_id(name)?;
+                self.emit(Op::ResolveNameRef {
+                    dst: base,
+                    name: name_id,
+                });
+                Ok(Place::Name(name.clone(), base))
+            }
             Expr::Member {
                 object,
                 property,
@@ -3040,10 +3083,14 @@ impl Compiler {
 
     fn read_place(&mut self, place: &Place) -> Result<u32, CompileError> {
         match place {
-            Place::Name(name) => {
+            Place::Name(name, base) => {
                 let dst = self.reg()?;
                 let name = self.name_id(name)?;
-                self.emit(Op::GetName { dst, name });
+                self.emit(Op::GetNameRef {
+                    dst,
+                    name,
+                    ref_obj: *base,
+                });
                 Ok(dst)
             }
             Place::Prop { object, key } => {
@@ -3065,7 +3112,15 @@ impl Compiler {
 
     fn write_place(&mut self, place: &Place, src: u32) -> Result<(), CompileError> {
         match place {
-            Place::Name(name) => self.set_name(name, src),
+            Place::Name(name, base) => {
+                let name_id = self.name_id(name)?;
+                self.emit(Op::SetNameRef {
+                    name: name_id,
+                    ref_obj: *base,
+                    src,
+                });
+                Ok(())
+            }
             Place::Prop { object, key } => {
                 self.emit(Op::SetProp {
                     obj: *object,
@@ -3476,9 +3531,18 @@ impl Compiler {
 }
 
 enum Place {
-    Name(String),
-    Prop { object: u32, key: u32 },
-    Super { key: u32 },
+    /// `(name, memoized object base)` — the base register is produced by
+    /// `ResolveNameRef` when the place is created, so a compound or logical
+    /// assignment reads and writes through one resolution even when a getter
+    /// or the right-hand side deletes the property (ECMA-262 §13.15.2).
+    Name(String, u32),
+    Prop {
+        object: u32,
+        key: u32,
+    },
+    Super {
+        key: u32,
+    },
 }
 
 fn dest_kind(kind: VarKind) -> Dest {

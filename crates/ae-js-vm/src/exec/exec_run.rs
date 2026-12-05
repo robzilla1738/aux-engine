@@ -633,6 +633,23 @@ impl<'gc> Interp<'gc> {
                 let value = self.get_name(&name)?;
                 self.write_reg(dst, value)
             }
+            Op::ResolveNameRef { dst, name } => {
+                let name = self.const_str(name)?;
+                let base = self.resolve_name_ref(&name)?;
+                self.write_reg(dst, base)
+            }
+            Op::GetNameRef { dst, name, ref_obj } => {
+                let name = self.const_str(name)?;
+                let base = self.read_reg(ref_obj)?;
+                let value = self.get_name_ref(&name, base)?;
+                self.write_reg(dst, value)
+            }
+            Op::SetNameRef { name, ref_obj, src } => {
+                let name = self.const_str(name)?;
+                let base = self.read_reg(ref_obj)?;
+                let value = self.read_reg(src)?;
+                self.set_name_ref(&name, base, value)
+            }
             Op::SetName { name, src } => {
                 let name = self.const_str(name)?;
                 let value = self.read_reg(src)?;

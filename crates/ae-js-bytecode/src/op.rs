@@ -268,6 +268,39 @@ pub enum Op {
         /// Source register.
         src: u32,
     },
+    /// Resolve an identifier reference once, memoizing an object-environment
+    /// base (ECMA-262 §13.15.2 — the reference of a compound assignment is
+    /// created exactly once and must survive the property being deleted by a
+    /// getter or the right-hand side). `dst` receives the base object when
+    /// resolution lands on an object environment (with-object or global
+    /// object), and null when it lands on a declarative binding or is
+    /// unresolvable — declarative bindings cannot disappear mid-operation,
+    /// so the name paths remain exact for them.
+    ResolveNameRef {
+        /// Destination register.
+        dst: u32,
+        /// Constant-pool string.
+        name: u32,
+    },
+    /// Read through a memoized reference: the object base when the `ref`
+    /// register is non-null, plain `GetName` resolution otherwise.
+    GetNameRef {
+        /// Destination register.
+        dst: u32,
+        /// Constant-pool string.
+        name: u32,
+        /// Memoized base register from `ResolveNameRef`.
+        ref_obj: u32,
+    },
+    /// Write through a memoized reference, mirroring `GetNameRef`.
+    SetNameRef {
+        /// Constant-pool string.
+        name: u32,
+        /// Memoized base register from `ResolveNameRef`.
+        ref_obj: u32,
+        /// Source register.
+        src: u32,
+    },
     /// Annex-B block-function copy: write the nearest *var* binding of the
     /// name, skipping intervening declarative bindings — a no-op when no var
     /// binding exists because the hoist was suppressed (ECMA-262 §B.3.2).
@@ -941,6 +974,9 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::GetName { dst, name } => push3(words, 13, dst, name),
         Op::SetName { name, src } => push3(words, 14, name, src),
         Op::SetVarName { name, src } => push3(words, 68, name, src),
+        Op::ResolveNameRef { dst, name } => push3(words, 69, dst, name),
+        Op::GetNameRef { dst, name, ref_obj } => words.extend([70, dst, name, ref_obj]),
+        Op::SetNameRef { name, ref_obj, src } => words.extend([71, name, ref_obj, src]),
         Op::TypeofName { dst, name } => push3(words, 15, dst, name),
         Op::DeleteName { dst, name } => push3(words, 16, dst, name),
         Op::Declare { name, kind } => push3(words, 17, name, u32::from(kind)),
@@ -1108,6 +1144,20 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         },
         68 => Op::SetVarName {
             name: take(words, i)?,
+            src: take(words, i)?,
+        },
+        69 => Op::ResolveNameRef {
+            dst: take(words, i)?,
+            name: take(words, i)?,
+        },
+        70 => Op::GetNameRef {
+            dst: take(words, i)?,
+            name: take(words, i)?,
+            ref_obj: take(words, i)?,
+        },
+        71 => Op::SetNameRef {
+            name: take(words, i)?,
+            ref_obj: take(words, i)?,
             src: take(words, i)?,
         },
         15 => Op::TypeofName {
@@ -1368,6 +1418,9 @@ fn rebase_op(op: &mut Op, const_base: u32, func_base: u32) -> Result<(), DecodeE
         Op::LoadConst { idx, .. } => *idx = add(*idx, const_base, "constant")?,
         Op::GetName { name, .. }
         | Op::SetName { name, .. }
+        | Op::ResolveNameRef { name, .. }
+        | Op::GetNameRef { name, .. }
+        | Op::SetNameRef { name, .. }
         | Op::TypeofName { name, .. }
         | Op::DeleteName { name, .. }
         | Op::Declare { name, .. }

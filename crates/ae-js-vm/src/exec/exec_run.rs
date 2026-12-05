@@ -1077,7 +1077,23 @@ impl<'gc> Interp<'gc> {
             }
             Op::IterClose { iter } => {
                 let iter = self.read_reg(iter)?;
-                self.iter_close(iter)
+                // ECMA-262 §7.4.8 step ordering: when the completion already
+                // in flight is a throw, it propagates regardless of what the
+                // close itself does — close errors only supersede non-throw
+                // completions. The pending completion lives on the frame
+                // while the synthetic close region runs, so a close failure
+                // against Pending::Throw is swallowed here rather than
+                // replacing the original exception at FinallyEnd.
+                let result = self.iter_close(iter);
+                if result.is_err()
+                    && self
+                        .frames
+                        .last()
+                        .is_some_and(|frame| matches!(frame.pending, super::Pending::Throw(_)))
+                {
+                    return Ok(());
+                }
+                result
             }
             Op::SuperCall { dst } => self.super_call(dst),
             Op::GetSuper { dst, key } => {

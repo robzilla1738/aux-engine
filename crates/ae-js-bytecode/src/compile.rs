@@ -158,6 +158,13 @@ struct Loop {
     iter: Option<u32>,
     break_depth: u32,
     continue_depth: u32,
+    /// The loop body is wrapped in a synthetic finally region that closes the
+    /// iterator on every abrupt exit, so break compiles must not close inline
+    /// — the unwind through the region performs the close in spec order.
+    fin_close: bool,
+    /// The per-iteration body_done flag register for close-guarded loops.
+    /// Continues preset it so the region completes normally without closing.
+    done_reg: Option<u32>,
 }
 
 struct FuncMeta {
@@ -1063,6 +1070,26 @@ impl Compiler {
             dst: iter,
             src: iterable,
         });
+        // ECMA-262 §14.7.5.6/§7.4.8 — IteratorClose runs on every abrupt
+        // completion of the loop body: throw, return, break — but never when
+        // the iterator exhausts. Routing the whole loop through a synthetic
+        // finally region makes the ordering correct by construction: nested
+        // finally blocks run first, the close follows as the completion
+        // unwinds, and a throwing close supersedes exactly as a user-written
+        // ECMA-262 §14.7.5.6/§7.4.8 — IteratorClose runs exactly when the
+        // loop BODY completes abruptly: throw, return, break, binding
+        // errors. Errors from the iteration machinery itself — next() or
+        // result inspection — bypass the close, so the step happens outside
+        // the guarded region and the body is guarded per iteration. The
+        // body_done flag distinguishes normal completion (iterate on) from
+        // abrupt ones in the finally region, whose interception ordering is
+        // correct by construction for nested finally blocks. The wrap scope
+        // exists purely for depth: the try record's env_len must sit
+        // strictly deeper than the break unwind target, or the strict-
+        // inequality interception scan never routes exits into the close.
+        let pre_depth = self.env_depth;
+        self.enter();
+        let body_done = self.reg()?;
         let loop_pc = self.here()?;
         let value = self.reg()?;
         let done = self.emit(Op::IterStep {
@@ -1070,21 +1097,73 @@ impl Compiler {
             iter,
             done_pc: 0,
         });
-        let outer = self.env_depth;
-        if lexical {
-            self.enter();
-        }
+        let inner_depth = self.env_depth;
+        // Every iteration enters a fresh scope, lexical head or not: the
+        // continue unwind must find the close region strictly deeper than
+        // its target so the interception scan retires the record through
+        // the finally path — with the iteration's flag preset the close
+        // itself stays silent. Uniform depth keeps var- and let-headed
+        // loops on one code path.
+        self.enter();
+        let try_at = self.emit(Op::Try {
+            catch_pc: u32::MAX,
+            finally_pc: u32::MAX,
+            end_pc: 0,
+        });
+        self.emit(Op::LoadBool {
+            dst: body_done,
+            value: false,
+        });
         self.bind_for_left(left, value)?;
-        self.push_loop(labels, outer, outer, true, Some(iter));
+        self.push_loop_close(
+            labels,
+            pre_depth,
+            inner_depth,
+            true,
+            Some(iter),
+            true,
+            Some(body_done),
+        );
         self.compile_stmt(body)?;
-        if lexical {
-            self.leave();
-        }
+        self.emit(Op::LoadBool {
+            dst: body_done,
+            value: true,
+        });
+        self.emit(Op::TryEnd);
+        let after_try = self.here()?;
+        // Normal completion reaches here through the finally region with the
+        // iteration environment still active — the close skips and the
+        // per-iteration scope exits before stepping again. Abrupt exits
+        // unwind past both leaves through the runtime's env restoration.
+        self.leave();
         let _ = self.jump(loop_pc);
-        let close_pc = self.here()?;
-        self.patch(done, close_pc)?;
-        let end_pc = self.here()?;
-        let result = self.finish_loop(loop_pc, end_pc);
+        let finally_pc = self.here()?;
+        let skip_close = self.jump_if(body_done, WHEN_TRUTHY);
+        self.emit(Op::IterClose { iter });
+        let after_close = self.here()?;
+        self.patch(skip_close, after_close)?;
+        self.emit(Op::FinallyEnd);
+        let done_pc = self.here()?;
+        self.patch(done, done_pc)?;
+        {
+            let op = self.functions[self.current]
+                .ops
+                .get_mut(try_at)
+                .ok_or_else(|| err("missing try"))?;
+            if let Op::Try {
+                catch_pc,
+                finally_pc: finally_slot,
+                end_pc: end_slot,
+            } = op
+            {
+                *catch_pc = u32::MAX;
+                *finally_slot = finally_pc;
+                *end_slot = after_try;
+            }
+        }
+        self.leave();
+        let after_leave = self.here()?;
+        let result = self.finish_loop(loop_pc, after_leave);
         if lexical {
             self.leave();
         }
@@ -1212,6 +1291,27 @@ impl Compiler {
         can_continue: bool,
         iter: Option<u32>,
     ) {
+        self.push_loop_close(
+            labels,
+            break_depth,
+            continue_depth,
+            can_continue,
+            iter,
+            false,
+            None,
+        );
+    }
+
+    fn push_loop_close(
+        &mut self,
+        labels: Vec<String>,
+        break_depth: u32,
+        continue_depth: u32,
+        can_continue: bool,
+        iter: Option<u32>,
+        fin_close: bool,
+        done_reg: Option<u32>,
+    ) {
         self.loops.push(Loop {
             labels,
             breaks: Vec::new(),
@@ -1220,6 +1320,8 @@ impl Compiler {
             iter,
             break_depth,
             continue_depth,
+            fin_close,
+            done_reg,
         });
     }
 
@@ -1278,8 +1380,37 @@ impl Compiler {
             frame.break_depth
         };
         let iter = if is_continue { None } else { frame.iter };
-        if let Some(iter) = iter {
+        if let Some(iter) = iter
+            && !frame.fin_close
+        {
             self.emit(Op::IterClose { iter });
+        }
+        // A continue completes the iteration normally even when it exits
+        // inner close-guarded loops abruptly: presetting the target loop's
+        // body_done flag routes its own region through the no-close path,
+        // while inner loops keep their flags false and close exactly as the
+        // spec's abrupt-completion rule requires.
+        if is_continue {
+            let target_done = self
+                .loops
+                .iter()
+                .rev()
+                .find(|frame| {
+                    if !frame.can_continue {
+                        return false;
+                    }
+                    match label {
+                        Some(name) => frame.labels.iter().any(|found| found == name),
+                        None => true,
+                    }
+                })
+                .and_then(|frame| frame.done_reg);
+            if let Some(done_reg) = target_done {
+                self.emit(Op::LoadBool {
+                    dst: done_reg,
+                    value: true,
+                });
+            }
         }
         let index = self.unwind(depth, 0);
         if is_continue {

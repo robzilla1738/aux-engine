@@ -281,6 +281,13 @@ impl Compiler {
     }
 
     fn set_name(&mut self, name: &str, src: u32) -> Result<(), CompileError> {
+        // Spec: ECMA-262 §13.15.1 static semantics — in strict mode every
+        // assignment to an `eval`/`arguments` identifier reference is an
+        // early error, whatever the assignment form (simple, compound,
+        // destructuring, or update).
+        if self.functions[self.current].strict && (name == "eval" || name == "arguments") {
+            return Err(err("cannot assign to 'eval' or 'arguments' in strict mode"));
+        }
         let name = self.name_id(name)?;
         self.emit(Op::SetName { name, src });
         Ok(())

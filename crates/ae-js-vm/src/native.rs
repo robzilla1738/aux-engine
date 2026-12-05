@@ -3512,7 +3512,7 @@ pub(crate) fn call<'gc>(
         N_ARR_TO_REVERSED => array_to_reversed(vm, this),
         N_ARR_TO_SORTED => array_to_sorted(vm, this, arg(0)),
         N_ARR_TO_SPLICED => array_to_spliced(vm, this, args),
-        N_ARR_LAST_INDEX_OF => array_last_index_of(vm, this, arg(0), arg(1)),
+        N_ARR_LAST_INDEX_OF => array_last_index_of(vm, this, args),
         N_ARR_FIND_LAST => array_scan_rev(vm, this, arg(0), arg(1), ArrayScan::Find),
         N_ARR_FIND_LAST_INDEX => array_scan_rev(vm, this, arg(0), arg(1), ArrayScan::FindIndex),
         N_ARR_AT => array_at(vm, this, arg(0)),
@@ -5709,18 +5709,21 @@ fn array_len<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<u32, Fail<'gc>
 fn array_last_index_of<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
-    search: Val<'gc>,
-    from: Val<'gc>,
+    args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    let search = args.first().copied().unwrap_or_else(Val::undef);
     let this = vm.to_object(this)?;
     let len = array_len64(vm, this)?;
     if len == 0 {
         return Ok(Val::number(-1.0));
     }
-    let n = if vm.is_undefined(from) {
+    // ECMA-262 §23.1.3.18 step 5: the fromIndex conversion is keyed on
+    // argument PRESENCE — an explicit undefined still coerces through
+    // ToIntegerOrInfinity into +0 rather than defaulting to len - 1.
+    let n = if args.len() < 2 {
         len as f64 - 1.0
     } else {
-        vm.to_integer(from)?
+        vm.to_integer(args[1])?
     };
     let len_f = len as f64;
     let start = if n == f64::INFINITY || n >= len_f {

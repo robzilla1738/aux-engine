@@ -5609,6 +5609,44 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
+    /// Lazily built per-kind iterator prototype (e.g. %MapIteratorPrototype%):
+    /// an ordinary object chaining to the iterator root with only a
+    /// @@toStringTag of its own, cached on the root so the identity is
+    /// stable across every iterator of the kind.
+    fn kinded_iter_proto(&mut self, cache_key: &str, tag: &str) -> Result<Val<'gc>, Fail<'gc>> {
+        let root = self.iterator_root_proto()?;
+        let existing = self.get_str(root, cache_key)?;
+        if self.is_object(existing)? {
+            return Ok(existing);
+        }
+        let proto = self.new_object()?;
+        self.set_prototype(proto, root, true)?;
+        // The kinded protos carry the same native `next` the unified array
+        // iterator prototype does — dispatch is driven by the iterator cell,
+        // not the prototype identity.
+        let function_proto = self.function_proto;
+        let next_fn = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_FUNCTION);
+            cell.proto = token.field(function_proto);
+            cell.native_id = crate::native::N_ITER_NEXT;
+            "next".clone_into(&mut cell.name);
+            cell
+        })?;
+        self.create_data_str(proto, "next", Val::from_cell(next_fn))?;
+        let tag_val = self.new_string(tag)?;
+        let mut desc = PropertyDesc::data_value(tag_val);
+        desc.writable = Some(false);
+        desc.enumerable = Some(false);
+        desc.configurable = Some(true);
+        self.define_own_property(proto, &PKey::Sym(crate::native::SYM_TO_STRING_TAG), desc)?;
+        let mut cache = PropertyDesc::data_value(proto);
+        cache.writable = Some(false);
+        cache.enumerable = Some(false);
+        cache.configurable = Some(false);
+        self.define_own_property(root, &PKey::Str(cache_key.to_owned()), cache)?;
+        Ok(proto)
+    }
+
     /// `%WrapForValidIteratorPrototype%` — created lazily and cached under a
     /// user-inaccessible key on %Iterator.prototype%, which keeps the object
     /// rooted without touching the realm-plumbing chain. The proto chains to
@@ -5917,7 +5955,15 @@ impl<'gc> Interp<'gc> {
         let Some(target) = obj.cell else {
             return Err(self.type_error("Cannot iterate a primitive"));
         };
-        let proto = self.iter_proto;
+        let proto = if self.kind(target)? == KIND_STRING {
+            let proto_val =
+                self.kinded_iter_proto("\u{200c}string-iterator-proto", "String Iterator")?;
+            proto_val
+                .cell
+                .ok_or_else(|| host("iterator proto is not an object"))?
+        } else {
+            self.iter_proto
+        };
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);
             cell.proto = token.field(proto);
@@ -6243,7 +6289,14 @@ impl<'gc> Interp<'gc> {
         } else {
             self.require_map(this)?
         };
-        let proto = self.iter_proto;
+        let proto = if mode == ITER_SET_VALUE || mode == ITER_SET_ENTRY {
+            self.kinded_iter_proto("\u{200c}set-iterator-proto", "Set Iterator")?
+        } else {
+            self.kinded_iter_proto("\u{200c}map-iterator-proto", "Map Iterator")?
+        };
+        let proto = proto
+            .cell
+            .ok_or_else(|| host("iterator proto is not an object"))?;
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);
             cell.proto = token.field(proto);

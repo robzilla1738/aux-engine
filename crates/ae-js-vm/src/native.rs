@@ -779,6 +779,22 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // other builtin iterator prototype — sits below %IteratorPrototype%, so
     // the helper methods reach every iterator in the system.
     set_proto(scope, iter_proto, iterator_proto)?;
+    let iter_root_tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        cell.extensible = false;
+        "Iterator".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        iterator_proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        iter_root_tag,
+        false,
+        false,
+        true,
+    )?;
     let iterator_intrinsics = install_iterator_intrinsics(
         scope,
         iterator_proto,
@@ -1911,6 +1927,22 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
     )?;
     def_sym(scope, iter_proto, SYM_ITERATOR, iter_self)?;
+    let arr_iter_tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        cell.extensible = false;
+        "Array Iterator".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        iter_proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        arr_iter_tag,
+        false,
+        false,
+        true,
+    )?;
 
     install(
         scope,

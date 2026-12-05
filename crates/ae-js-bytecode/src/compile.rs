@@ -65,12 +65,42 @@ pub fn compile_script_with_super(
     allow_super_call: bool,
     no_arguments: bool,
 ) -> Result<Program, CompileError> {
+    compile_script_eval(
+        script,
+        allow_super_property,
+        allow_super_call,
+        no_arguments,
+        &[],
+    )
+}
+
+/// Compiles eval source with the caller's lexical capabilities. `private_names`
+/// is the flattened chain of private scopes visible in the caller (outermost
+/// first), which direct eval inherits verbatim (ECMA-262 §19.2.1.1 — the
+/// PrivateEnvironment of the eval is the running execution context's).
+pub fn compile_script_eval(
+    script: &Script,
+    allow_super_property: bool,
+    allow_super_call: bool,
+    no_arguments: bool,
+    private_names: &[(String, String)],
+) -> Result<Program, CompileError> {
     let mut compiler = Compiler {
         allows_super: allow_super_property,
         allows_super_call: allow_super_call,
         no_arguments,
         ..Compiler::default()
     };
+    if !private_names.is_empty() {
+        // The chain is captured outermost-first as one flat list; shadowing
+        // requires innermost-first lookup, and resolve_private scans entries
+        // forward within a scope, so seed the scope in reverse order. Names
+        // never repeat within a single class scope, so the intra-scope
+        // reversal is unobservable.
+        compiler
+            .private_scopes
+            .push(private_names.iter().rev().cloned().collect());
+    }
     compiler.push_func(FuncMeta {
         name: None,
         length: 0,

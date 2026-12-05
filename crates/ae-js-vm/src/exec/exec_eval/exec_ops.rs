@@ -49,14 +49,14 @@ enum Numeric {
 
 pub(in crate::exec) struct PropView {
     index: usize,
-    accessor: bool,
+    pub(in crate::exec) accessor: bool,
     pub(in crate::exec) writable: bool,
     enumerable: bool,
     pub(in crate::exec) configurable: bool,
     imm: u64,
     edge: u32,
-    getter: u32,
-    setter: u32,
+    pub(in crate::exec) getter: u32,
+    pub(in crate::exec) setter: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -9388,11 +9388,25 @@ impl<'gc> Interp<'gc> {
             return Err(self
                 .syntax_error("'arguments' is not allowed in class field initializer eval code"));
         }
-        let compiled = compile_script_with_super(
+        // Spec: ECMA-262 §19.2.1.1 step 10 — a direct eval runs with the
+        // running execution context's PrivateEnvironment, so the caller
+        // function's captured private-name chain is visible inside the eval
+        // source. Indirect eval receives the empty private environment.
+        let caller_private: Vec<(String, String)> = if direct {
+            self.frames
+                .get(caller_index)
+                .and_then(|frame| self.program.functions.get(value::u32_as_usize(frame.func)))
+                .map(|func| func.private_names.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let compiled = ae_js_bytecode::compile_script_eval(
             &script,
             allow_super_property,
             allow_super_call,
             caller_no_arguments,
+            &caller_private,
         )
         .map_err(|err| self.syntax_error(&err.to_string()))?;
         let main = link(&mut self.program, compiled).map_err(|err| host(err.to_string()))?;

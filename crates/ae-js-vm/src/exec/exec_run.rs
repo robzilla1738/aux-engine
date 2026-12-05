@@ -883,10 +883,21 @@ impl<'gc> Interp<'gc> {
                 let configurable = attrs & 4 != 0;
                 if let Some(cell) = obj.cell
                     && let Some(view) = self.prop_at(cell, &key)?
-                    && !view.configurable
-                    && (configurable || (writable && !view.writable))
                 {
-                    return Err(self.type_error("Cannot redefine a non-configurable property"));
+                    // ECMA-262 §15.7.10 step 2-3 / §15.7.5 PrivateFieldAdd:
+                    // installing a private method or field when the receiver
+                    // already carries the element is a TypeError — ordinary
+                    // define semantics would silently overwrite. Reachable
+                    // when a constructor override reuses one object across
+                    // two constructions.
+                    if matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text)) {
+                        return Err(
+                            self.type_error("private member is already present on the object")
+                        );
+                    }
+                    if !view.configurable && (configurable || (writable && !view.writable)) {
+                        return Err(self.type_error("Cannot redefine a non-configurable property"));
+                    }
                 }
                 self.def_val(
                     cell,
@@ -963,6 +974,18 @@ impl<'gc> Interp<'gc> {
                 let key = self.val_key(self.read_reg(key)?)?;
                 let src = self.read_reg(src)?;
                 self.set_function_name_runtime(src, &key, "get ")?;
+                // ECMA-262 §15.7.10: re-installing the getter half of a
+                // private accessor — possible only when one object passes
+                // through the same constructor twice — is a TypeError. A
+                // present setter half merges quietly (get/set pairs share
+                // one private element), as does a vacant descriptor.
+                if matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text))
+                    && let Some(cell) = obj.cell
+                    && let Some(view) = self.prop_at(cell, &key)?
+                    && (!view.accessor || view.getter != 0)
+                {
+                    return Err(self.type_error("private member is already present on the object"));
+                }
                 self.def_accessor(obj, &key, Some(src), None, enumerable != 0)
             }
             Op::DefSetter {
@@ -975,6 +998,13 @@ impl<'gc> Interp<'gc> {
                 let key = self.val_key(self.read_reg(key)?)?;
                 let src = self.read_reg(src)?;
                 self.set_function_name_runtime(src, &key, "set ")?;
+                if matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text))
+                    && let Some(cell) = obj.cell
+                    && let Some(view) = self.prop_at(cell, &key)?
+                    && (!view.accessor || view.setter != 0)
+                {
+                    return Err(self.type_error("private member is already present on the object"));
+                }
                 self.def_accessor(obj, &key, None, Some(src), enumerable != 0)
             }
             Op::Try {

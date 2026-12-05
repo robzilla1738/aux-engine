@@ -53,7 +53,8 @@ mod compile;
 mod op;
 
 pub use compile::{
-    CompileError, compile_script, compile_script_with_super, script_contains_arguments,
+    CompileError, compile_script, compile_script_eval, compile_script_with_super,
+    script_contains_arguments,
 };
 pub use op::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,

@@ -3996,18 +3996,30 @@ impl<'gc> Interp<'gc> {
                 if self.to_boolean(done_raw)? {
                     break;
                 }
-                let value = self.get_str(result, "value")?;
-                let mapped = if mapping {
-                    self.call_value(
-                        mapfn,
-                        this_arg,
-                        &[value, Val::number(f64::from(k))],
-                        CallMode::Call,
-                    )?
-                } else {
-                    value
-                };
-                self.create_data_str(out, &k.to_string(), mapped)?;
+                // ECMA-262 §22.1.2.1 step 6.g: an abrupt completion anywhere
+                // between the value read and the element definition closes
+                // the iterator before propagating.
+                let body = (|s: &mut Self| -> Result<(), Fail<'gc>> {
+                    let value = s.get_str(result, "value")?;
+                    let mapped = if mapping {
+                        s.call_value(
+                            mapfn,
+                            this_arg,
+                            &[value, Val::number(f64::from(k))],
+                            CallMode::Call,
+                        )?
+                    } else {
+                        value
+                    };
+                    s.create_data_str(out, &k.to_string(), mapped)?;
+                    Ok(())
+                })(self);
+                if let Err(err) = body {
+                    // The original completion wins over any close failure
+                    // (ECMA-262 §7.4.9 step 4).
+                    let _ = self.iter_close(iter);
+                    return Err(err);
+                }
                 k += 1;
             }
             self.set_length(out, f64::from(k))?;

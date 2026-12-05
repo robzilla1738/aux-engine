@@ -8586,29 +8586,51 @@ fn parse_float_js(text: &str) -> f64 {
             f64::INFINITY
         };
     }
+    let bytes_rest = &text.as_bytes()[end..];
+    let mut cursor = 0usize;
+    let mut mantissa_end = 0usize;
     let mut saw_digit = false;
     let mut saw_dot = false;
-    let mut saw_exp = false;
-    let rest = &text.as_bytes()[end..];
-    for (index, byte) in rest.iter().enumerate() {
+    // Mantissa: digits with at most one dot — the longest valid prefix.
+    while let Some(&byte) = bytes_rest.get(cursor) {
         match byte {
-            b'0'..=b'9' => saw_digit = true,
-            b'.' if !saw_dot && !saw_exp => saw_dot = true,
-            b'e' | b'E' if saw_digit && !saw_exp => {
-                saw_exp = true;
-                let next = rest.get(index + 1);
-                if next == Some(&b'+') || next == Some(&b'-') {
-                    end += 1;
+            b'0'..=b'9' => {
+                saw_digit = true;
+                cursor += 1;
+                mantissa_end = cursor;
+            }
+            b'.' if !saw_dot => {
+                saw_dot = true;
+                cursor += 1;
+                // A trailing dot only counts when digits precede it; either
+                // way the mantissa end stays at the last digit.
+                if saw_digit {
+                    mantissa_end = cursor;
                 }
             }
             _ => break,
         }
-        end += 1;
     }
     if !saw_digit {
         return f64::NAN;
     }
-    text[..end].parse().unwrap_or(f64::NAN)
+    // Exponent: `e`/`E` with an optional sign participates only when at least
+    // one digit follows — otherwise the literal ends at the mantissa.
+    let mut full_end = mantissa_end;
+    if matches!(bytes_rest.get(cursor), Some(b'e' | b'E')) {
+        let mut exp_cursor = cursor + 1;
+        if matches!(bytes_rest.get(exp_cursor), Some(b'+' | b'-')) {
+            exp_cursor += 1;
+        }
+        let digits_start = exp_cursor;
+        while matches!(bytes_rest.get(exp_cursor), Some(b'0'..=b'9')) {
+            exp_cursor += 1;
+        }
+        if exp_cursor > digits_start {
+            full_end = exp_cursor;
+        }
+    }
+    text[..end + full_end].parse().unwrap_or(f64::NAN)
 }
 
 fn escape_js(text: &str) -> String {

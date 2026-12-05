@@ -3406,8 +3406,14 @@ pub(crate) fn call<'gc>(
         N_STR_STARTS => str_edge(vm, this, arg(0), arg(1), true),
         N_STR_ENDS => str_edge(vm, this, arg(0), arg(1), false),
         N_STR_TO_STRING | N_STR_VALUE_OF => {
-            if vm.is_nullish(this) {
-                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            // ECMA-262 §22.1.3.29 thisStringValue: primitive strings pass
+            // through and String objects donate their internal slot, but
+            // every other receiver — numbers, booleans, nullish — rejects
+            // rather than converting.
+            if !vm.cell_kind_is(this, KIND_STRING)? {
+                return Err(
+                    vm.type_error("String.prototype method called on an incompatible receiver")
+                );
             }
             let text = vm.string_of(this)?;
             vm.new_string(&text)
@@ -7176,10 +7182,18 @@ fn str_replace<'gc>(
         }
     }
     let text = vm.string_of(this)?;
-    if vm.is_regexp_spec(search)? {
-        return replace_regexp(vm, &text, search, replace);
-    }
+    // ECMA-262 §22.1.3.17 steps 4-6: the search string and a non-callable
+    // replacement convert before the search runs — a poisoned toString
+    // fires exactly once even when nothing matches. A regexp whose own
+    // @@replace shadows the inherited protocol reaches this path and
+    // stringifies like any other value.
     let needle = vm.to_string(search)?;
+    let replace = if vm.is_callable(replace)? {
+        replace
+    } else {
+        let converted = vm.to_string(replace)?;
+        vm.new_string(&converted)?
+    };
     let units = utf16(&text);
     let needle_units = utf16(&needle);
     let Some(pos) = find_units(&units, &needle_units, 0) else {
@@ -7529,12 +7543,16 @@ fn regexp_exec_builtin<'gc>(
 }
 
 fn regexp_to_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-    let (source, flags) = vm.regexp_source(this)?;
-    let source = if source.is_empty() {
-        "(?:)".to_owned()
-    } else {
-        source
-    };
+    // ECMA-262 §22.2.6.13: both components arrive through the observable
+    // `source` and `flags` properties — the flags getter emits them in
+    // canonical order and user overrides may lie or throw.
+    if !vm.is_object(this)? {
+        return Err(vm.type_error("RegExp.prototype.toString requires an object"));
+    }
+    let source_val = vm.get_str(this, "source")?;
+    let source = vm.to_string(source_val)?;
+    let flags_val = vm.get_str(this, "flags")?;
+    let flags = vm.to_string(flags_val)?;
     vm.new_string(&format!("/{source}/{flags}"))
 }
 
@@ -8136,51 +8154,6 @@ fn split_regexp<'gc>(
         vm.create_data_index(out, index, value)?;
     }
     Ok(out)
-}
-
-fn replace_regexp<'gc>(
-    vm: &mut Interp<'gc>,
-    text: &str,
-    regexp: Val<'gc>,
-    replace: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    let units = utf16(text);
-    let global = vm.regexp_flags(regexp)?.contains('g');
-    let mut out = String::new();
-    let mut last = 0usize;
-    let mut cursor = 0usize;
-    while let Some(found) = vm.regexp_exec_at(regexp, &units, cursor, false)? {
-        out.push_str(&slice_units(
-            &units,
-            u32::try_from(last).unwrap_or(0),
-            u32::try_from(found.start).unwrap_or(0),
-        ));
-        let matched = slice_units(
-            &units,
-            u32::try_from(found.start).unwrap_or(0),
-            u32::try_from(found.end).unwrap_or(0),
-        );
-        let repl = replacement(vm, replace, &matched, &found.groups, found.start, text)?;
-        out.push_str(&repl);
-        last = found.end;
-        if !global {
-            break;
-        }
-        cursor = if found.end == found.start {
-            found.end.saturating_add(1)
-        } else {
-            found.end
-        };
-        if cursor > units.len() {
-            break;
-        }
-    }
-    out.push_str(&slice_units(
-        &units,
-        u32::try_from(last).unwrap_or(0),
-        u32::try_from(units.len()).unwrap_or(0),
-    ));
-    vm.new_string(&out)
 }
 
 struct Json<'a> {

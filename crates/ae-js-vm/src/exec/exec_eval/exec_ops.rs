@@ -4432,6 +4432,9 @@ impl<'gc> Interp<'gc> {
         this: Val<'gc>,
         convert: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(this) {
+            return Err(self.type_error("String.prototype method called on null or undefined"));
+        }
         let text = self.string_of(this)?;
         let units: Vec<u16> = text.encode_utf16().collect();
         let mut well = true;

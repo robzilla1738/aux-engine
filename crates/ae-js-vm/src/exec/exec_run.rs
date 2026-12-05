@@ -484,7 +484,7 @@ impl<'gc> Interp<'gc> {
             if self.arm_throw(value)? {
                 return Ok(());
             }
-            let (entry, dst, async_promise, async_suspended) = self
+            let (entry, dst, async_promise, async_suspended, generator_owner) = self
                 .frames
                 .last()
                 .map(|frame| {
@@ -493,9 +493,26 @@ impl<'gc> Interp<'gc> {
                         frame.return_dst,
                         frame.async_promise,
                         frame.async_suspended,
+                        frame.generator,
                     )
                 })
-                .unwrap_or((0, NO_DST, None, false));
+                .unwrap_or((0, NO_DST, None, false, None));
+            if let Some(generator) = generator_owner {
+                if self.is_async_generator(generator)? {
+                    // An exception crossing an async generator boundary
+                    // completes the machine abruptly and rejects the
+                    // head-of-queue request instead of throwing into the
+                    // resumer — mirroring the normal-completion routing in
+                    // finish_return (ECMA-262 §27.6.3.3 step 8). Synchronous
+                    // generators deliberately keep propagating so the resume
+                    // call itself throws.
+                    self.envs.truncate(entry);
+                    self.frames.pop();
+                    self.exception = None;
+                    self.agen_settle(generator, Err(value))?;
+                    return Ok(());
+                }
+            }
             if let Some(promise) = async_promise {
                 // An exception crossing an async activation boundary rejects
                 // its result promise instead of throwing synchronously into

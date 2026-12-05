@@ -301,6 +301,8 @@ pub(crate) struct JsCell {
     pub constructable: bool,
     /// Derived constructor.
     pub derived: bool,
+    /// Class constructor — never callable without `new` (ECMA-262 §15.7.1).
+    pub class_ctor: bool,
     /// `with` environment.
     pub with_obj: bool,
     /// Iterator exhausted.
@@ -386,6 +388,7 @@ impl JsCell {
             arrow: false,
             constructable: false,
             derived: false,
+            class_ctor: false,
             with_obj: false,
             iter_done: false,
             fn_name_deleted: false,

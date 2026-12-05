@@ -104,6 +104,7 @@ struct FuncSnap<'gc> {
     arrow: bool,
     constructable: bool,
     derived: bool,
+    class_ctor: bool,
     length: f64,
     name: String,
     env: Option<Gc<'gc, JsCell>>,
@@ -3670,6 +3671,7 @@ impl<'gc> Interp<'gc> {
             cell.arrow = arrow;
             cell.constructable = constructable;
             cell.derived = derived;
+            cell.class_ctor = meta.class_ctor;
             cell.captured_this_imm = if this_uninit {
                 value::uninit()
             } else {
@@ -10084,7 +10086,7 @@ impl<'gc> Interp<'gc> {
             }
             return self.launch_construct(callee, snap, args, new_target, dst);
         }
-        if snap.derived {
+        if snap.derived || snap.class_ctor {
             return Err(self.type_error("Class constructor cannot be invoked without 'new'"));
         }
         let (receiver, nt, uninit) = if snap.arrow {
@@ -10387,6 +10389,7 @@ impl<'gc> Interp<'gc> {
             arrow,
             constructable,
             derived,
+            class_ctor,
             length,
             name,
             this_imm,
@@ -10402,6 +10405,7 @@ impl<'gc> Interp<'gc> {
                 object.arrow,
                 object.constructable,
                 object.derived,
+                object.class_ctor,
                 object.length,
                 object.name.clone(),
                 object.captured_this_imm,
@@ -10425,6 +10429,7 @@ impl<'gc> Interp<'gc> {
             arrow,
             constructable,
             derived,
+            class_ctor,
             length,
             name,
             env,

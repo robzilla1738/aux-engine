@@ -1093,6 +1093,7 @@ impl<'gc> Interp<'gc> {
             strict: func.strict,
             arrow: func.arrow,
             derived: func.derived,
+            class_ctor: func.class_ctor,
             construct: func.construct,
             script: func.script,
             is_async: func.is_async,

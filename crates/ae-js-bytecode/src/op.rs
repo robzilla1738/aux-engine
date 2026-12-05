@@ -39,6 +39,9 @@ pub struct ByteFunc {
     pub is_generator: bool,
     /// Derived class constructor (`extends`).
     pub derived: bool,
+    /// Any class constructor — invocation without `new` is a TypeError
+    /// (ECMA-262 §15.7.1 — class constructors are never callable).
+    pub class_ctor: bool,
     /// `[[Construct]]` is present.
     pub construct: bool,
     /// Top-level script. Completion value is returned.
@@ -827,6 +830,7 @@ impl Program {
             out.push(u8::from(func.is_async));
             out.push(u8::from(func.is_generator));
             out.push(u8::from(func.derived));
+            out.push(u8::from(func.class_ctor));
             out.push(u8::from(func.construct));
             out.push(u8::from(func.script));
             out.push(u8::from(func.no_arguments));
@@ -889,6 +893,7 @@ impl Program {
             let is_async = read_u8(bytes, &mut i)? == 1;
             let is_generator = read_u8(bytes, &mut i)? == 1;
             let derived = read_u8(bytes, &mut i)? == 1;
+            let class_ctor = read_u8(bytes, &mut i)? == 1;
             let construct = read_u8(bytes, &mut i)? == 1;
             let script = read_u8(bytes, &mut i)? == 1;
             let no_arguments = read_u8(bytes, &mut i)? == 1;
@@ -919,6 +924,7 @@ impl Program {
                 is_async,
                 is_generator,
                 derived,
+                class_ctor,
                 construct,
                 script,
                 field_inits,

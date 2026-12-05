@@ -1048,6 +1048,7 @@ struct Meta {
     strict: bool,
     arrow: bool,
     derived: bool,
+    class_ctor: bool,
     construct: bool,
     script: bool,
     is_async: bool,

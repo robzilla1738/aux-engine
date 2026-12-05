@@ -1370,14 +1370,18 @@ impl<'gc> Interp<'gc> {
             }));
         }
         if kind == KIND_FUNCTION && is_named(key, "name") && !self.fn_name_deleted(cell)? {
-            let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            let name = object.name.clone();
+            // ECMA-262 §10.2.4: %ThrowTypeError% alone carries a
+            // non-configurable name among virtualized function names.
+            let configurable = object.native_id != crate::native::N_THROW_TYPE_ERROR;
             return Ok(Some(OwnProperty {
                 value: self.new_string(&name)?,
                 getter: None,
                 setter: None,
                 writable: false,
                 enumerable: false,
-                configurable: true,
+                configurable,
                 accessor: false,
             }));
         }

@@ -923,6 +923,18 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // pills on %Function.prototype% — strict and non-strict functions alike
     // inherit the throwing accessors (ECMA-262 §20.2.5).
     let throw_type_error = make_fn(scope, "", 0, N_THROW_TYPE_ERROR, function_proto, false)?;
+    mutate(scope, throw_type_error, |cell, _| {
+        // ECMA-262 §10.2.4: %ThrowTypeError% is frozen at the intrinsic
+        // level — non-extensible with non-configurable length and name.
+        cell.extensible = false;
+        for prop in &mut cell.props {
+            if let Key::Str(text) = &prop.key {
+                if text == "length" || text == "name" {
+                    prop.configurable = false;
+                }
+            }
+        }
+    })?;
     for key in ["caller", "arguments"] {
         def_accessor_pair(
             scope,

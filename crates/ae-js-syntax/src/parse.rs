@@ -2134,12 +2134,19 @@ impl<'a> Parser<'a> {
                     if self.cur.kind == Tok::Spread {
                         self.advance()?;
                         rest = Some(Box::new(self.parse_binding(depth + 1, lexical)?));
-                        let _ = self.bump_if(Tok::Comma)?;
-                        break;
+                        // The rest element is final in the pattern — even a
+                        // bare trailing comma after it is a syntax error,
+                        // matching the array-side rule (ECMA-262 §14.3.3).
+                        // It consumes the closing brace itself, so the pattern
+                        // completes here rather than at the loop's tail.
+                        self.expect(Tok::RBrace, "'}'")?;
+                        return Ok(Binding::Object { props, rest });
                     }
                     let (key, shorthand) = if self.cur.kind == Tok::LBrack
-                        || matches!(self.cur.kind, Tok::String { .. } | Tok::Number { .. })
-                    {
+                        || matches!(
+                            self.cur.kind,
+                            Tok::String { .. } | Tok::Number { .. } | Tok::BigInt(_)
+                        ) {
                         let (key, _) = self.parse_prop_key(depth)?;
                         self.expect(Tok::Colon, "':'")?;
                         (key, None)

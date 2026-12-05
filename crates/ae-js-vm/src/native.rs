@@ -4889,11 +4889,12 @@ fn array_map<'gc>(
     callback: Val<'gc>,
     this_arg: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = array_len(vm, this)?;
     if !vm.is_callable(callback)? {
         return Err(vm.type_error("Array.prototype.map callback is not a function"));
     }
-    let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
+
     let out = vm.array_species_create(this, 0)?;
     let mut index = 0u32;
     while index < len {
@@ -4925,11 +4926,12 @@ fn array_filter<'gc>(
     callback: Val<'gc>,
     this_arg: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = array_len(vm, this)?;
     if !vm.is_callable(callback)? {
         return Err(vm.type_error("Array.prototype.filter callback is not a function"));
     }
-    let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
+
     let out = vm.array_species_create(this, 0)?;
     let mut next = 0u32;
     let mut index = 0u32;
@@ -4964,11 +4966,12 @@ fn array_reduce<'gc>(
     callback: Val<'gc>,
     initial: Option<Val<'gc>>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = array_len(vm, this)?;
     if !vm.is_callable(callback)? {
         return Err(vm.type_error("Array.prototype.reduce callback is not a function"));
     }
-    let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
+
     let mut acc = initial;
     let mut index = 0u32;
     while index < len {
@@ -5001,11 +5004,12 @@ fn array_each<'gc>(
     callback: Val<'gc>,
     this_arg: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = array_len(vm, this)?;
     if !vm.is_callable(callback)? {
         return Err(vm.type_error("Array.prototype.forEach callback is not a function"));
     }
-    let this = vm.to_object(this)?;
-    let len = array_len(vm, this)?;
+
     let mut index = 0u32;
     while index < len {
         if let Some(jumped) = vm.sparse_jump(this, index, len)? {
@@ -5273,11 +5277,12 @@ fn array_reduce_right<'gc>(
     callback: Val<'gc>,
     initial: Option<Val<'gc>>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = array_len64(vm, this)?;
     if !vm.is_callable(callback)? {
         return Err(vm.type_error("Array.prototype.reduceRight callback is not a function"));
     }
-    let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
+
     let mut acc = initial;
     let mut index = len;
     while index > 0 {
@@ -5415,11 +5420,12 @@ fn array_scan_rev<'gc>(
     this_arg: Val<'gc>,
     scan: ArrayScan,
 ) -> Result<Val<'gc>, Fail<'gc>> {
+    let this = vm.to_object(this)?;
+    let len = array_len64(vm, this)?;
     if !vm.is_callable(callback)? {
         return Err(vm.type_error("Array.prototype.findLast callback is not a function"));
     }
-    let this = vm.to_object(this)?;
-    let len = array_len64(vm, this)?;
+
     let mut index = len;
     while index > 0 {
         index -= 1;

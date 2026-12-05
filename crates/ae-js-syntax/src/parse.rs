@@ -2317,7 +2317,7 @@ impl<'a> Parser<'a> {
         self.in_async = outer_async;
         self.in_generator = outer_generator;
         self.in_static_block = outer_static_fn;
-        let body = body_result?;
+        let mut body = body_result?;
         self.expect(Tok::RBrace, "'}'")?;
         let directive = has_use_strict(&body);
         if directive && params_are_non_simple(&params, rest.as_deref()) {
@@ -2326,6 +2326,12 @@ impl<'a> Parser<'a> {
         }
         let strict = strict_inherit || directive;
         if strict {
+            // Strictness is lexical: every nested function inherits it, and
+            // the inherited flag must be ON the nested nodes before the
+            // enforcement walk reads it — otherwise an inner sloppy-looking
+            // body escapes every strict early error (ECMA-262 §10.2.1 —
+            // strict mode code includes all code nested inside it).
+            propagate_strict(&mut body);
             enforce_strict_list(&body)?;
             // ECMA-262 §14.1.2 static semantics: a strict function may not
             // be named nor bind a parameter named `eval` or `arguments` —

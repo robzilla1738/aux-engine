@@ -670,6 +670,7 @@ pub(crate) struct Boot {
     pub promise_proto: Root<JsCell>,
     pub date_proto: Root<JsCell>,
     pub promise_ctor: Root<JsCell>,
+    pub error_ctor: Root<JsCell>,
     pub aggregate_error_proto: Root<JsCell>,
     pub suppressed_error_proto: Root<JsCell>,
     pub typed_array_proto: Root<JsCell>,
@@ -917,7 +918,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         "TypeError",
         1,
         N_TYPE_ERROR,
-        function_proto,
+        error_ctor,
         type_error_proto,
     )?;
     let reference_error_ctor = ctor(
@@ -925,7 +926,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         "ReferenceError",
         1,
         N_REF_ERROR,
-        function_proto,
+        error_ctor,
         reference_error_proto,
     )?;
     let syntax_error_ctor = ctor(
@@ -933,7 +934,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         "SyntaxError",
         1,
         N_SYNTAX_ERROR,
-        function_proto,
+        error_ctor,
         syntax_error_proto,
     )?;
     let range_error_ctor = ctor(
@@ -941,7 +942,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         "RangeError",
         1,
         N_RANGE_ERROR,
-        function_proto,
+        error_ctor,
         range_error_proto,
     )?;
     let eval_error_ctor = ctor(
@@ -949,7 +950,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         "EvalError",
         1,
         N_EVAL_ERROR,
-        function_proto,
+        error_ctor,
         eval_error_proto,
     )?;
     let uri_error_ctor = ctor(
@@ -957,7 +958,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         "URIError",
         1,
         N_URI_ERROR,
-        function_proto,
+        error_ctor,
         uri_error_proto,
     )?;
     let aggregate_error_ctor = ctor(
@@ -965,7 +966,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         "AggregateError",
         2,
         N_AGGREGATE_ERROR,
-        function_proto,
+        error_ctor,
         aggregate_error_proto,
     )?;
     let suppressed_error_ctor = ctor(
@@ -973,7 +974,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         "SuppressedError",
         3,
         N_SUPPRESSED_ERROR,
-        function_proto,
+        error_ctor,
         suppressed_error_proto,
     )?;
     for (key, id) in [
@@ -2870,6 +2871,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         promise_proto: scope.root(promise_proto)?,
         date_proto: scope.root(date_proto)?,
         promise_ctor: scope.root(promise_ctor)?,
+        error_ctor: scope.root(error_ctor)?,
         aggregate_error_proto: scope.root(aggregate_error_proto)?,
         suppressed_error_proto: scope.root(suppressed_error_proto)?,
         typed_array_proto: scope.root(buffers.typed_array_proto)?,
@@ -9983,7 +9985,7 @@ pub(crate) fn restore_aggregate_error_intrinsics(
     let global = scope.handle_from_named_root::<JsCell>("global")?;
     let error_proto = scope.handle_from_named_root::<JsCell>("error.proto")?;
     let string_proto = scope.handle_from_named_root::<JsCell>("string.proto")?;
-    let function_proto = scope.handle_from_named_root::<JsCell>("function.proto")?;
+    let error_ctor = scope.handle_from_named_root::<JsCell>("error.ctor")?;
     let proto = blank(scope, KIND_ERROR)?;
     set_proto(scope, proto, error_proto)?;
     def_str(
@@ -10002,7 +10004,7 @@ pub(crate) fn restore_aggregate_error_intrinsics(
         "AggregateError",
         2,
         N_AGGREGATE_ERROR,
-        function_proto,
+        error_ctor,
         proto,
     )?;
     mutate(scope, global, |cell, token| {

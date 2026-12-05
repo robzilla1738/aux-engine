@@ -1954,33 +1954,32 @@ impl<'gc> Interp<'gc> {
         obj: Val<'gc>,
         frozen: bool,
     ) -> Result<bool, Fail<'gc>> {
+        // ECMA-262 §10.1.4.4: the keys arrive through [[OwnPropertyKeys]] and
+        // each redefinition through [[DefineOwnProperty]] — both internal
+        // methods dispatch through proxy traps, so sealing a proxy reconfigures
+        // its target rather than mutating the proxy shell.
         if !self.prevent_extensions(obj)? {
             return Ok(false);
         }
-        let Some(cell) = obj.cell else {
-            return Ok(false);
-        };
-        self.scope
-            .mutate_cell(cell, |object, _| {
-                for prop in &mut object.props {
-                    prop.configurable = false;
-                    if frozen && !prop.accessor {
-                        prop.writable = false;
-                    }
-                }
-                for element in object.elements.values_mut() {
-                    element.configurable = false;
-                    if frozen {
-                        element.writable = false;
-                    }
-                }
-                if frozen {
-                    // The array `length` data property freezes with the elements
-                    // (ECMA-262 §10.1.4.4 step 8 applied through §10.4.2.1).
-                    object.length_writable = false;
-                }
-            })
-            .map_err(fail_gc)?;
+        let keys = self.own_property_keys(obj)?;
+        for key in keys {
+            // Frozen objects strip writability only from data properties —
+            // applying the field to an accessor would reclassify it as a
+            // data descriptor and convert the property. Seal never carries
+            // the writable bit at all (ECMA-262 §10.1.4.4 step 7.b).
+            let current = self.own_property(obj, &key)?;
+            if frozen && current.is_none() {
+                continue;
+            }
+            let mut desc = crate::exec::PropertyDesc::empty();
+            desc.configurable = Some(false);
+            if frozen && current.is_some_and(|prop| !prop.accessor) {
+                desc.writable = Some(false);
+            }
+            if !self.define_own_property(obj, &key, desc)? {
+                return Err(self.type_error("Cannot define property during integrity-level update"));
+            }
+        }
         Ok(true)
     }
 
@@ -1992,37 +1991,25 @@ impl<'gc> Interp<'gc> {
         obj: Val<'gc>,
         frozen: bool,
     ) -> Result<bool, Fail<'gc>> {
+        // ECMA-262 §10.1.4.5: extensibility, the key list, and every
+        // descriptor read all travel through the object's own internal
+        // methods, so a proxy answers for its target rather than for the
+        // empty shell it presents structurally.
         if !self.is_object(obj)? {
             return Ok(true);
         }
-        let Some(cell) = obj.cell else {
-            return Ok(true);
-        };
-        if self.flags(cell)?.1 {
+        if self.extensible(obj)? {
             return Ok(false);
         }
-        let guard = self.scope.get(cell).map_err(fail_gc)?;
-        for prop in &guard.props {
-            if prop.configurable {
+        let keys = self.own_property_keys(obj)?;
+        for key in keys {
+            let Some(desc) = self.own_property(obj, &key)? else {
+                continue;
+            };
+            if desc.configurable {
                 return Ok(false);
             }
-            if frozen && !prop.accessor && prop.writable {
-                return Ok(false);
-            }
-        }
-        for element in guard.elements.values() {
-            if element.configurable {
-                return Ok(false);
-            }
-            if frozen && element.writable {
-                return Ok(false);
-            }
-        }
-        // The array `length` property is a data property and counts for the
-        // frozen test even though it lives outside both keyspaces.
-        if frozen && self.kind(cell)? == KIND_ARRAY {
-            let length_writable = guard.length_writable;
-            if length_writable {
+            if frozen && !desc.accessor && desc.writable {
                 return Ok(false);
             }
         }

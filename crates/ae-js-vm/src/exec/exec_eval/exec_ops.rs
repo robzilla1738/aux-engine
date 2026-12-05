@@ -4240,7 +4240,7 @@ impl<'gc> Interp<'gc> {
             self.new_array()?
         };
         for (index, value) in args.iter().enumerate() {
-            self.create_data_property(out, &PKey::Index(index as u32), *value)?;
+            self.create_data_property_or_throw(out, &PKey::Index(index as u32), *value)?;
         }
         let len_val = Val::number(f64::from(len));
         self.set(out, PKey::Str("length".to_owned()), len_val, out, true)?;

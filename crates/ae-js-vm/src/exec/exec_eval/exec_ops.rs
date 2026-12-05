@@ -21,10 +21,9 @@ use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_ARR_ENTRY, ITER_ARR_KEY, ITER_MAP_KEY,
     ITER_MAP_VALUE, ITER_RE_MATCHALL, ITER_SET_ENTRY, ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY,
-    JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ENV, KIND_ERROR,
-    KIND_FUNCTION, KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET,
-    KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE,
-    Key, MapEntry, Prop, Slot,
+    JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_MAP,
+    KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX,
+    KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE, Key, MapEntry, Prop, Slot,
 };
 use crate::native::{
     self, N_BOUND, SYM_ASYNC_ITERATOR, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
@@ -2052,13 +2051,31 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn brand(&mut self, obj: Val<'gc>) -> Result<String, Fail<'gc>> {
+        // ECMA-262 §20.1.3.6 ordering: the built-in tag resolves first, and
+        // for a proxy that means unwrapping IsArray against its target — a
+        // revoked proxy throws here, before the @@toStringTag read ever
+        // reaches the handler.
+        let Some(cell) = obj.cell else {
+            return Ok("Object".to_owned());
+        };
+        if self.kind(cell)? == KIND_PROXY {
+            let builtin = if self.is_array(obj)? {
+                "Array"
+            } else if self.is_callable(obj)? {
+                "Function"
+            } else {
+                "Object"
+            };
+            let tag = self.get(obj, PKey::Sym(SYM_TO_STRING_TAG), obj)?;
+            if let Some(text) = self.primitive_string(tag)? {
+                return Ok(text);
+            }
+            return Ok(builtin.to_owned());
+        }
         let tag = self.get(obj, PKey::Sym(SYM_TO_STRING_TAG), obj)?;
         if let Some(text) = self.primitive_string(tag)? {
             return Ok(text);
         }
-        let Some(cell) = obj.cell else {
-            return Ok("Object".to_owned());
-        };
         let kind = self.kind(cell)?;
         if kind == KIND_ERROR {
             let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
@@ -2068,6 +2085,10 @@ impl<'gc> Interp<'gc> {
                 name
             });
         }
+        // ECMA-262 §20.1.3.6: the built-in tag list is closed — everything
+        // beyond these exotic slots, including Map/Set/WeakMap/ArrayBuffer and
+        // the wrapper-less primitives, takes its tag from the prototype's
+        // @@toStringTag or falls back to plain "Object".
         Ok(match kind {
             KIND_ARRAY => "Array",
             KIND_ARGUMENTS => "Arguments",
@@ -2076,14 +2097,6 @@ impl<'gc> Interp<'gc> {
             KIND_REGEXP => "RegExp",
             crate::cell::KIND_NUMBER => "Number",
             crate::cell::KIND_BOOL => "Boolean",
-            crate::cell::KIND_SYMBOL => "Symbol",
-            KIND_MAP => "Map",
-            KIND_SET => "Set",
-            KIND_WEAKMAP => "WeakMap",
-            KIND_WEAKSET => "WeakSet",
-            KIND_ARRAY_BUFFER => "ArrayBuffer",
-            KIND_DATA_VIEW => "DataView",
-            KIND_WEB_STORAGE => "Storage",
             crate::cell::KIND_DATE => "Date",
             _ => "Object",
         }

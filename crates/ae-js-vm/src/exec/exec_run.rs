@@ -1206,6 +1206,12 @@ impl<'gc> Interp<'gc> {
             Op::LeaveEnv => self.leave_env(),
             Op::EnterWith { obj } => {
                 let obj = self.read_reg(obj)?;
+                // The with statement applies ToObject to its expression
+                // (ECMA-262 §14.11.2 step 4): nullish values are a TypeError
+                // at entry rather than a silently ordinary scope.
+                if self.is_nullish(obj) {
+                    return Err(self.type_error("with requires an object"));
+                }
                 self.enter_env(true, obj.cell)
             }
             Op::RegExp {

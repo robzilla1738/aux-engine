@@ -3144,16 +3144,22 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn init_name(&mut self, name: &str, value: Val<'gc>) -> Result<(), Fail<'gc>> {
-        if let Some(Found::Binding { env, index }) = self.lookup(name)? {
-            return self.write_binding(env, index, value, true);
+        // Var initialization is an ordinary PutValue against the resolved
+        // reference (ECMA-262 §13.7.5.9 — InitializeReferencedBinding is
+        // assignment, not environment surgery), so a with-scope object
+        // carrying the name absorbs the write exactly as it would for a
+        // plain assignment.
+        match self.lookup(name)? {
+            Some(Found::Binding { env, index }) => self.write_binding(env, index, value, true),
+            Some(Found::Object(obj)) => self.set_str(obj, name, value, self.frame_strict()),
+            None => self.set(
+                self.global_val(),
+                parse_key(name),
+                value,
+                self.global_val(),
+                false,
+            ),
         }
-        self.set(
-            self.global_val(),
-            parse_key(name),
-            value,
-            self.global_val(),
-            false,
-        )
     }
 
     /// The annex-B block-function copy targets the variable environment

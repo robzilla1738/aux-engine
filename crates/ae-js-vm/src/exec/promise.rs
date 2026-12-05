@@ -3390,8 +3390,17 @@ impl<'gc> Interp<'gc> {
                         Err(fail) => Err(fail),
                     }
                 } else {
+                    // No inner `throw`: close the iterator, then inject a fresh
+                    // TypeError at the suspension point — the original thrown
+                    // value is discarded entirely (YieldDelegate step 5.b.iii).
                     self.iter_close(iterator)?;
-                    self.delegate_inject(gen_obj, argument, depth)
+                    let proto = self.type_error_proto;
+                    let error = self.make_error(
+                        proto,
+                        "TypeError",
+                        "The iterator does not provide a 'throw' method",
+                    )?;
+                    self.delegate_inject(gen_obj, error, depth)
                 }
             }
             _ => {

@@ -114,10 +114,7 @@ pub(crate) fn numeric_text(text: &str) -> f64 {
     if rest.len() >= 2 {
         let bytes = rest.as_bytes();
         let prefix = (bytes[0], bytes[1]);
-        let is_radix = matches!(
-            prefix,
-            (b'0', b'x') | (b'0', b'X') | (b'0', b'b') | (b'0', b'B') | (b'0', b'o') | (b'0', b'O')
-        );
+        let is_radix = matches!(prefix, (b'0', b'x' | b'X' | b'b' | b'B' | b'o' | b'O'));
         if is_radix {
             if signed {
                 return f64::NAN;

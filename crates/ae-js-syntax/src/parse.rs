@@ -442,6 +442,23 @@ impl<'a> Parser<'a> {
                     self.parse_expr_stmt(depth)
                 }
             }
+            // Sloppy contextual keywords and escape-written reserved words
+            // lead ordinary expression statements, and either may name a
+            // label where the plain spelling may (ECMA-262 §12.1.1, §14.13.1).
+            Tok::Kw(kw) if sloppy_keyword_name(kw).is_some() => {
+                if self.follows_colon()? {
+                    self.parse_label(depth)
+                } else {
+                    self.parse_expr_stmt(depth)
+                }
+            }
+            Tok::EscapedKw(ref name) if escaped_kw_ident_valid(name) => {
+                if self.follows_colon()? {
+                    self.parse_label(depth)
+                } else {
+                    self.parse_expr_stmt(depth)
+                }
+            }
             _ => self.parse_expr_stmt(depth),
         }
     }
@@ -829,12 +846,21 @@ impl<'a> Parser<'a> {
         // (ECMA-262 §14.7.5 with §12.1.1). The for-await form commits to its
         // loop kind before the target parses, so its lookahead excludes only
         // `let` and the question never arises there.
+        // `async of =>` is the async-arrow expression instead — the arrow
+        // interpretation owns the token sequence, so the lookahead bar only
+        // fires when `of` is not the arrow parameter (ECMA-262 §14.7.5 note:
+        // the exclusion exists to keep `for (async of` unambiguous, and the
+        // arrow form is already unambiguous the other way).
         if !is_await && self.cur_is_exact("async") {
             let mark = self.mark();
             self.advance()?;
-            let of_follows = self.cur_is_exact("of");
+            let mut barred = self.cur_is_exact("of");
+            if barred {
+                self.advance()?;
+                barred = self.cur.kind != Tok::Arrow;
+            }
             self.rewind(mark);
-            if of_follows {
+            if barred {
                 return Err(self.err("'async' is not a valid for-of assignment target"));
             }
         }
@@ -1676,6 +1702,37 @@ impl<'a> Parser<'a> {
             Tok::LParen => self.parse_paren(depth + 1, false),
             Tok::LBrack => self.parse_array(depth + 1),
             Tok::LBrace => self.parse_object(depth + 1),
+            Tok::EscapedKw(name) if escaped_kw_ident_valid(&name) => {
+                // Escape-written contextual keywords carry the same sloppy
+                // identifier validity as their plain spellings (ECMA-262
+                // §12.1.1 — only true reserved words are barred); inside
+                // generators `yield` is genuinely reserved, so neither
+                // spelling may be a reference there.
+                let owned = name.clone();
+                if self.in_generator && owned == "yield" {
+                    return Err(
+                        self.err("'yield' is not a valid identifier reference in a generator")
+                    );
+                }
+                if (self.in_async || self.in_static_block) && owned == "await" {
+                    return Err(self
+                        .err("'await' is not a valid identifier reference in an async function"));
+                }
+                self.advance()?;
+                if self.cur.kind == Tok::Arrow && !self.cur.newline_before {
+                    self.advance()?;
+                    return self.parse_arrow(
+                        depth + 1,
+                        vec![BindingElement {
+                            binding: Binding::Ident(owned),
+                            default: None,
+                        }],
+                        None,
+                        false,
+                    );
+                }
+                Ok(Expr::Ident(owned))
+            }
             Tok::Kw(kw) if sloppy_keyword_name(kw).is_some() => {
                 let name = sloppy_keyword_name(kw).unwrap_or("").to_owned();
                 // Inside generator and async bodies the keyword forms of
@@ -2532,7 +2589,7 @@ impl<'a> Parser<'a> {
                 false
             };
             let (key, name_hint, kind, method_async, async_generator) =
-                self.parse_class_key(depth)?;
+                self.parse_class_key(depth, is_static)?;
             let method_generator = method_generator || async_generator;
             // ECMA-262 §15.7.1: static elements literally named `prototype`
             // are an early error; computed spellings fail at evaluation when
@@ -2618,6 +2675,7 @@ impl<'a> Parser<'a> {
     fn parse_class_key(
         &mut self,
         depth: u32,
+        is_static: bool,
     ) -> Result<(PropKey, Option<String>, MethodKind, bool, bool), SyntaxError> {
         if self.cur_is_exact("async") {
             let mark = self.mark();
@@ -2636,7 +2694,13 @@ impl<'a> Parser<'a> {
                 }
                 let (key, name) = self.parse_prop_key(depth)?;
                 if self.cur.kind == Tok::LParen {
-                    if matches!(&key, PropKey::Ident(text) | PropKey::String(text) if text == "constructor")
+                    // Only the instance constructor carries the special-method
+                    // early error — a static async method named `constructor`
+                    // is an ordinary static method, exactly as a plain static
+                    // one is (ECMA-262 §15.7.1: the static rules bar HasDirectSuper
+                    // and `prototype` alone).
+                    if !is_static
+                        && matches!(&key, PropKey::Ident(text) | PropKey::String(text) if text == "constructor")
                     {
                         return Err(self.err("an async constructor is not allowed"));
                     }
@@ -2655,9 +2719,14 @@ impl<'a> Parser<'a> {
                 MethodKind::Setter
             };
             self.advance()?;
+            // A star can never open a ClassElementName, so `get`/`set`
+            // directly ahead of one is the element key itself — the field
+            // then terminates by ASI at the newline and the generator
+            // method parses as the following element (ECMA-262 §15.7 —
+            // MethodDefinition's get/set productions require a name).
             if matches!(
                 self.cur.kind,
-                Tok::LParen | Tok::Eq | Tok::Semi | Tok::RBrace | Tok::Comma
+                Tok::LParen | Tok::Eq | Tok::Semi | Tok::RBrace | Tok::Comma | Tok::Star
             ) {
                 self.rewind(mark);
             } else if exact {
@@ -2897,6 +2966,25 @@ fn expr_has_await_syntax(expr: &Expr) -> bool {
         | Expr::String { .. }
         | Expr::Regex { .. } => false,
     }
+}
+
+/// Whether an escape-written reserved word is a valid sloppy-mode
+/// identifier reference — the contextual-keyword set shared by binding,
+/// reference, and label positions (ECMA-262 §12.1.1).
+fn escaped_kw_ident_valid(name: &str) -> bool {
+    matches!(
+        name,
+        "let"
+            | "yield"
+            | "static"
+            | "implements"
+            | "interface"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "await"
+    )
 }
 
 fn sloppy_keyword_name(kw: Kw) -> Option<&'static str> {
@@ -3487,7 +3575,31 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
             }
             Ok(())
         }
-        Stmt::Label { body, .. } => enforce_strict_stmt(body),
+        Stmt::Label { name, body } => {
+            // A label is an Identifier rather than a binding, so the strict
+            // bar covers the strict-reserved words but not `eval`/`arguments`
+            // (ECMA-262 §12.1.1 with §14.13.1 — `yield: x` parses in sloppy
+            // mode and is an early error in strict).
+            if matches!(
+                name.as_str(),
+                "implements"
+                    | "interface"
+                    | "let"
+                    | "package"
+                    | "private"
+                    | "protected"
+                    | "public"
+                    | "static"
+                    | "yield"
+            ) {
+                return Err(SyntaxError {
+                    message: format!("'{name}' is not a valid label in strict mode"),
+                    line: 0,
+                    column: 0,
+                });
+            }
+            enforce_strict_stmt(body)
+        }
         Stmt::With { .. } => Err(SyntaxError {
             message: "'with' is not allowed in strict mode".to_owned(),
             line: 1,

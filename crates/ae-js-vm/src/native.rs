@@ -7998,9 +7998,14 @@ fn math_fold<'gc>(
     seed: f64,
     fold: fn(f64, f64) -> f64,
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    let mut acc = seed;
+    // ECMA-262 §21.3.2.21-22 steps 2-3: every argument coerces before the
+    // fold begins — a NaN anywhere still runs later valueOf side effects.
+    let mut coerced = Vec::with_capacity(args.len());
     for arg in args {
-        let n = vm.to_number(*arg)?;
+        coerced.push(vm.to_number(*arg)?);
+    }
+    let mut acc = seed;
+    for n in coerced {
         if n.is_nan() {
             return Ok(Val::number(f64::NAN));
         }

@@ -1028,10 +1028,24 @@ impl<'gc> Interp<'gc> {
                 // one private element), as does a vacant descriptor.
                 if matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text))
                     && let Some(cell) = obj.cell
-                    && let Some(view) = self.prop_at(cell, &key)?
-                    && (!view.accessor || view.getter != 0)
                 {
-                    return Err(self.type_error("private member is already present on the object"));
+                    // ECMA-262 PrivateFieldAdd/PrivateElementAdd: installing a
+                    // private element on a non-extensible receiver is a
+                    // TypeError ahead of the reinstallation check — the
+                    // element model treats the brand as an own slot the
+                    // frozen object cannot accept.
+                    if self.prop_at(cell, &key)?.is_none() && !self.flags(cell)?.1 {
+                        return Err(
+                            self.type_error("Cannot add private member to a non-extensible object")
+                        );
+                    }
+                    if let Some(view) = self.prop_at(cell, &key)?
+                        && (!view.accessor || view.getter != 0)
+                    {
+                        return Err(
+                            self.type_error("private member is already present on the object")
+                        );
+                    }
                 }
                 self.def_accessor(obj, &key, Some(src), None, enumerable != 0)
             }
@@ -1047,10 +1061,19 @@ impl<'gc> Interp<'gc> {
                 self.set_function_name_runtime(src, &key, "set ")?;
                 if matches!(&key, crate::exec::PKey::Str(text) if compiled_private_key(text))
                     && let Some(cell) = obj.cell
-                    && let Some(view) = self.prop_at(cell, &key)?
-                    && (!view.accessor || view.setter != 0)
                 {
-                    return Err(self.type_error("private member is already present on the object"));
+                    if self.prop_at(cell, &key)?.is_none() && !self.flags(cell)?.1 {
+                        return Err(
+                            self.type_error("Cannot add private member to a non-extensible object")
+                        );
+                    }
+                    if let Some(view) = self.prop_at(cell, &key)?
+                        && (!view.accessor || view.setter != 0)
+                    {
+                        return Err(
+                            self.type_error("private member is already present on the object")
+                        );
+                    }
                 }
                 self.def_accessor(obj, &key, None, Some(src), enumerable != 0)
             }

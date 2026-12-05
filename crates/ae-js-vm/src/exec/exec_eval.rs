@@ -1050,7 +1050,7 @@ impl<'gc> Interp<'gc> {
         Ok(self.scope.get(cell).map_err(fail_gc)?.kind)
     }
 
-    fn flags(&self, cell: Gc<'gc, JsCell>) -> Result<(bool, bool), Fail<'gc>> {
+    pub(in crate::exec) fn flags(&self, cell: Gc<'gc, JsCell>) -> Result<(bool, bool), Fail<'gc>> {
         let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
         Ok((cell_ref.derived, cell_ref.extensible))
     }

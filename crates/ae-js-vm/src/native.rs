@@ -7191,7 +7191,13 @@ fn array_concat<'gc>(
         if spreadable {
             // ECMA-262 §7.1.15 ToLength: negative and NaN lengths clamp to
             // zero — raw ToUint32 would wrap them into huge positives.
-            let len = value::to_uint32(vm.length_of(part)?.max(0.0));
+            let raw_len = vm.length_of(part)?.max(0.0);
+            // §23.1.3.1 step 5.c.iii: the result length may not pass
+            // 2^53 - 1 — check before the u32 iteration truncates the count.
+            if f64::from(next) + raw_len > 9007199254740991.0 {
+                return Err(vm.type_error("Array.prototype.concat result length exceeds the integer limit"));
+            }
+            let len = value::to_uint32(raw_len);
             let mut index = 0u32;
             while index < len {
                 if let Some(jumped) = vm.sparse_jump(part, index, len)? {

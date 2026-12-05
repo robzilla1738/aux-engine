@@ -794,7 +794,39 @@ impl<'a> Lexer<'a> {
             let cp = parse_hex_cp(digits).ok_or_else(|| self.error("invalid unicode escape"))?;
             return char::from_u32(cp).ok_or_else(|| self.error("invalid unicode escape"));
         }
-        self.hex_char(4)
+        // ECMA-262 §11.8.4.1: a well-formed surrogate pair written as two
+        // `\uXXXX` escapes denotes its astral scalar — the engine's UTF-8
+        // string representation cannot carry a lone surrogate, but a paired
+        // sequence combines into the scalar it always meant.
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let Some(h) = self.bump().filter(|c| c.is_ascii_hexdigit()) else {
+                return Err(self.error("invalid hex escape"));
+            };
+            value = (value << 4) | hex_val(h);
+        }
+        if (0xD800..0xDC00).contains(&value)
+            && self.peek() == Some('\\')
+            && self.peek_at(1) == Some('u')
+        {
+            let mut low = 0u32;
+            let mut paired = true;
+            for k in 2..6 {
+                let Some(h) = self.peek_at(k).filter(|c| c.is_ascii_hexdigit()) else {
+                    paired = false;
+                    break;
+                };
+                low = (low << 4) | hex_val(h);
+            }
+            if paired && (0xDC00..0xE000).contains(&low) {
+                for _ in 0..6 {
+                    self.bump();
+                }
+                let cp = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
+                return char::from_u32(cp).ok_or_else(|| self.error("invalid hex escape"));
+            }
+        }
+        char::from_u32(value).ok_or_else(|| self.error("invalid hex escape"))
     }
 
     fn octal_escape(&mut self, first: char) -> Result<char, SyntaxError> {

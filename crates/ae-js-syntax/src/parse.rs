@@ -851,9 +851,13 @@ impl<'a> Parser<'a> {
         // error; for-in takes a full Expression instead. A bare `async`
         // identifier is never a valid for-of assignment target (the `async of`
         // lookahead would be ambiguous with `for async (`).
-        if of {
-            // The prohibition is on the exact token sequence `async of` —
-            // parenthesized `(async)` is an ordinary assignment target.
+        // The prohibition is on the exact token sequence `async of` in the
+        // synchronous production alone — the for-await grammar commits to the
+        // loop form before the target parses, so its own lookahead excludes
+        // only `let` and `async` stays an ordinary identifier there
+        // (ECMA-262 §14.7.5 — the `async of` lookahead belongs to the
+        // non-await production). Parenthesized `(async)` is always ordinary.
+        if of && !is_await {
             if let ForLeft::Expr(expr) = &left {
                 if matches!(expr, Expr::Ident(name) if name == "async") {
                     return Err(self.err("'async' is not a valid for-of assignment target"));

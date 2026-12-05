@@ -3996,7 +3996,10 @@ impl Compiler {
                     src: value,
                 });
             } else {
-                self.assign_to(peel(left), value)?;
+                // Pass the unpeeled target: parenthesized object and array
+                // literals are not valid destructuring targets, and the
+                // distinction is only visible before peeling.
+                self.assign_to(left, value)?;
             }
             return Ok(value);
         }
@@ -4068,7 +4071,14 @@ impl Compiler {
                 self.emit(Op::SetProp { obj, key, src });
                 Ok(())
             }
-            Expr::Array(_) | Expr::Object(_) => self.bind_expr(left, src),
+            Expr::Array(_) | Expr::Object(_)
+                if matches!(left, Expr::Array(_) | Expr::Object(_)) =>
+            {
+                // Destructuring targets must be bare literals: a parenthesized
+                // object or array literal is not a valid assignment target,
+                // even though parenthesized identifiers and members are.
+                self.bind_expr(left, src)
+            }
             Expr::Super => Err(err("cannot assign to 'super'")),
             _ => Err(err("invalid assignment target")),
         }

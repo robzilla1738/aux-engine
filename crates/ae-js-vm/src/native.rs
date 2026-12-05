@@ -4278,6 +4278,9 @@ fn number_to_exponential<'gc>(
     digits_value: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let number = vm.number_of(this)?;
+    // ECMA-262 §21.1.3.6: the sign test is `x < 0` — negative zero formats
+    // through the positive path, so normalize it away up front.
+    let number = if number == 0.0 { 0.0 } else { number };
     if number.is_nan() {
         return vm.new_string("NaN");
     }
@@ -4312,6 +4315,8 @@ fn number_to_precision<'gc>(
     precision_value: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let number = vm.number_of(this)?;
+    // Negative zero formats through the positive path — see toExponential.
+    let number = if number == 0.0 { 0.0 } else { number };
     if vm.is_undefined(precision_value) {
         return vm.new_string(&value::display_number(number));
     }

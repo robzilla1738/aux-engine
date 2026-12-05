@@ -3667,6 +3667,11 @@ pub(crate) fn call<'gc>(
             if exponent.is_nan() {
                 return Ok(Val::number(f64::NAN));
             }
+            // |base| exactly 1 with an infinite exponent is NaN per the
+            // specification where IEEE `powf` folds the case to 1.
+            if exponent.is_infinite() && base.abs() == 1.0 {
+                return Ok(Val::number(f64::NAN));
+            }
             Ok(Val::number(base.powf(exponent)))
         }
         N_MATH_SQRT => Ok(Val::number(vm.to_number(arg(0))?.sqrt())),

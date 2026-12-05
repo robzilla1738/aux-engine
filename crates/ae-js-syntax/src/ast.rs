@@ -22,6 +22,11 @@ pub enum VarKind {
     Let,
     /// Block-scoped `const`.
     Const,
+    /// Block-scoped `using` — explicit resource management, disposed at
+    /// scope exit (ECMA-262 §14.3.3).
+    Using,
+    /// Block-scoped `await using` — asynchronously disposed at scope exit.
+    AwaitUsing,
 }
 
 /// Binding pattern. Destructuring covers identifiers, arrays, objects, rest, and defaults.

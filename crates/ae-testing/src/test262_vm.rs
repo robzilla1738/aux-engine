@@ -529,9 +529,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "dynamic-import" | "import.meta" | "json-modules" | "arbitrary-module-namespace-names" => {
             Some("module evaluation is absent from ae-js-vm")
         }
-        "explicit-resource-management" => {
-            Some("explicit resource management is not implemented by ae-js-syntax")
-        }
         "FinalizationRegistry" | "WeakRef" | "host-gc-required" => {
             Some("weak references/finalization or a host-exposed GC hook are absent")
         }

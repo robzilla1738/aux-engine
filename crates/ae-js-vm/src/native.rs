@@ -620,6 +620,8 @@ pub(crate) const SYM_REPLACE: u32 = 10;
 pub(crate) const SYM_SEARCH: u32 = 11;
 pub(crate) const SYM_SPLIT: u32 = 12;
 pub(crate) const SYM_ASYNC_ITERATOR: u32 = 13;
+pub(crate) const SYM_DISPOSE: u32 = 14;
+pub(crate) const SYM_ASYNC_DISPOSE: u32 = 15;
 
 struct Method {
     name: &'static str,
@@ -2117,6 +2119,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("search", SYM_SEARCH),
         ("split", SYM_SPLIT),
         ("asyncIterator", SYM_ASYNC_ITERATOR),
+        ("dispose", SYM_DISPOSE),
+        ("asyncDispose", SYM_ASYNC_DISPOSE),
     ] {
         def_num(
             scope,

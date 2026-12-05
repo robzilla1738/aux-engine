@@ -5652,6 +5652,38 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    /// ECMA-262 §7.4.4 GetDisposeMethod at `using` acquisition: nullish
+    /// resources capture undefined and skip every later step; objects capture
+    /// their @@dispose member — missing or non-callable members and
+    /// non-object resources are acquisition-time TypeErrors.
+    pub(crate) fn using_acquire(&mut self, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(value) {
+            return Ok(Val::undef());
+        }
+        if !self.is_object(value)? {
+            return Err(self.type_error("using requires an object or nullish resource"));
+        }
+        let method = self.get(value, PKey::Sym(crate::native::SYM_DISPOSE), value)?;
+        if self.is_nullish(method) {
+            return Err(self.type_error("object is not disposable"));
+        }
+        if !self.is_callable(method)? {
+            return Err(self.type_error("dispose member is not callable"));
+        }
+        Ok(method)
+    }
+
+    /// ECMA-262 §7.4.6 Dispose: call the captured method with the resource as
+    /// its receiver; the undefined-method nullish case never reaches here.
+    pub(crate) fn dispose_resource(
+        &mut self,
+        method: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        self.call_value(method, value, &[], CallMode::Call)?;
+        Ok(())
+    }
+
     pub(crate) fn make_iterator(&mut self, obj: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         self.make_iterator_mode(obj, 0)
     }

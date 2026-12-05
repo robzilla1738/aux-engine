@@ -499,11 +499,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_stmt(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
-        if self.cur_is_exact("using") {
+        // `using` declarations are contextual (ECMA-262 §14.3.3): the keyword
+        // is only a declaration introducer when a binding identifier follows
+        // it directly — `using = x`, `using.x`, and `using(x)` stay ordinary
+        // expressions, and single-statement bodies reject the declaration
+        // form exactly as they reject `let`.
+        if self.cur_is_exact("using") && !self.no_lexical_decl {
             let mark = self.mark();
             self.advance()?;
-            if self.ident_text().is_some() {
-                return Err(self.err("explicit resource management is not implemented"));
+            let declares = matches!(self.cur.kind, Tok::Ident(_))
+                && self
+                    .ident_text()
+                    .is_some_and(|text| text != "of" && text != "in");
+            if declares {
+                return self.parse_var(depth, VarKind::Using);
             }
             self.rewind(mark);
         }
@@ -513,6 +522,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_var(&mut self, depth: u32, kind: VarKind) -> Result<Stmt, SyntaxError> {
+        if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+            // The using binding list is identifier-only (ECMA-262 §14.3.3)
+            // and the keyword has already been consumed by the detection
+            // site, so parse the list directly.
+            let decls = self.parse_decl_list(depth + 1, kind, true)?;
+            for decl in &decls {
+                if !matches!(decl.binding, Binding::Ident(_)) {
+                    return Err(self.err("using declarations only bind simple identifiers"));
+                }
+            }
+            self.semi()?;
+            return Ok(Stmt::Var { kind, decls });
+        }
         self.advance()?;
         let decls = self.parse_decl_list(depth + 1, kind, true)?;
         self.semi()?;
@@ -536,6 +558,9 @@ impl<'a> Parser<'a> {
                 }
                 if matches!(kind, VarKind::Const) {
                     return Err(self.err("const declaration requires an initializer"));
+                }
+                if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                    return Err(self.err("using declaration requires an initializer"));
                 }
                 None
             };

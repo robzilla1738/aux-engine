@@ -1095,6 +1095,32 @@ impl<'gc> Interp<'gc> {
                 }
                 result
             }
+            Op::UsingAcquire { dst, src } => {
+                let value = self.read_reg(src)?;
+                let method = self.using_acquire(value)?;
+                self.write_reg(dst, method)
+            }
+            Op::Dispose { method, value } => {
+                let method = self.read_reg(method)?;
+                if self.is_nullish(method) {
+                    return Ok(());
+                }
+                let value = self.read_reg(value)?;
+                let result = self.dispose_resource(method, value);
+                // ECMA-262 §7.4.7 DisposeResources pairs a dispose failure
+                // with an in-flight throw through SuppressedError — until the
+                // constructor exists, the in-flight throw wins exactly as the
+                // iterator-close path already arranges.
+                if result.is_err()
+                    && self
+                        .frames
+                        .last()
+                        .is_some_and(|frame| matches!(frame.pending, super::Pending::Throw(_)))
+                {
+                    return Ok(());
+                }
+                result
+            }
             Op::SuperCall { dst } => self.super_call(dst),
             Op::GetSuper { dst, key } => {
                 let key = self.val_key(self.read_reg(key)?)?;

@@ -631,6 +631,27 @@ pub enum Op {
         /// Iterator-record register.
         iter: u32,
     },
+    /// Validates a `using` resource at acquisition and captures its dispose
+    /// method (ECMA-262 §7.4.4 GetDisposeMethod): nullish values capture
+    /// undefined, objects capture their @@dispose member — a missing or
+    /// non-callable member throws TypeError immediately, as does any
+    /// non-object non-nullish resource.
+    UsingAcquire {
+        /// Captured method destination register.
+        dst: u32,
+        /// Resource value register.
+        src: u32,
+    },
+    /// Runs a captured dispose method against its resource at scope exit
+    /// (ECMA-262 §7.4.6 Dispose): an undefined method register — the nullish
+    /// resource case — is a no-op; otherwise the method is called with the
+    /// resource as its `this` value and no arguments.
+    Dispose {
+        /// Captured method register.
+        method: u32,
+        /// Resource value register.
+        value: u32,
+    },
     /// `RequireObjectCoercible` (ECMA-262 §7.2.1): throw a TypeError when the
     /// register holds `null` or `undefined`; otherwise a no-op. Emitted at the
     /// head of object binding patterns — even empty ones coerce.
@@ -1123,6 +1144,8 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::GetIterator { dst, src } => push3(words, 49, dst, src),
         Op::IterStep { dst, iter, done_pc } => words.extend([50, dst, iter, done_pc]),
         Op::IterClose { iter } => push3(words, 51, iter, 0),
+        Op::UsingAcquire { dst, src } => push3(words, 77, dst, src),
+        Op::Dispose { method, value } => push3(words, 78, method, value),
         Op::RequireCoercible { src } => push3(words, 66, src, 0),
         Op::GetAsyncIterator { dst, src } => push3(words, 67, dst, src),
         Op::SuperCall { dst } => push3(words, 52, dst, 0),
@@ -1487,6 +1510,14 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         67 => Op::GetAsyncIterator {
             dst: take(words, i)?,
             src: take(words, i)?,
+        },
+        77 => Op::UsingAcquire {
+            dst: take(words, i)?,
+            src: take(words, i)?,
+        },
+        78 => Op::Dispose {
+            method: take(words, i)?,
+            value: take(words, i)?,
         },
         _ => {
             return Err(DecodeError {

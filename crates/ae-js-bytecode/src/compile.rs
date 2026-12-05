@@ -204,6 +204,19 @@ struct Compiler {
     /// element compiles to (ECMA-262 §15.7.1 — private names are lexically
     /// scoped to the class body).
     private_scopes: Vec<Vec<(String, String)>>,
+    /// Open `using` scopes, innermost last. Each frame tracks the acquisition
+    /// counter register plus the ordered (name, captured-method register)
+    /// pairs the scope disposes in reverse at exit (ECMA-262 §7.4.7).
+    using_frames: Vec<UsingFrame>,
+}
+
+struct UsingFrame {
+    /// One (method, value) register pair per using declarator, pre-allocated
+    /// in declaration order and initialized undefined at scope entry. The
+    /// undefined method doubles as the not-yet-acquired witness, so skipped
+    /// declarations dispose as no-ops without any counter or TDZ hazard.
+    entries: Vec<(u32, u32)>,
+    cursor: usize,
 }
 
 impl Compiler {
@@ -428,8 +441,73 @@ impl Compiler {
             }
         }
         self.declare_lexicals(stmts, strict)?;
-        for stmt in stmts {
-            self.compile_stmt(stmt)?;
+        // ECMA-262 §8.2.2/§14.3.3: a scope carrying using declarations runs
+        // its disposal sequence on every exit — normal fall-through exactly
+        // as abrupt unwind — so the statement list compiles inside a
+        // synthetic try/finally whose finally emits the reverse-order
+        // Dispose calls. Register pairs pre-allocate before the region:
+        // declarations bypassed by control flow leave their method undefined,
+        // which the dispose op reads as the no-op witness.
+        let using_count: usize = stmts
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::Var {
+                    kind: VarKind::Using | VarKind::AwaitUsing,
+                    decls,
+                } => Some(decls.len()),
+                _ => None,
+            })
+            .sum();
+        if using_count == 0 {
+            for stmt in stmts {
+                self.compile_stmt(stmt)?;
+            }
+        } else {
+            let mut entries = Vec::new();
+            for _ in 0..using_count {
+                let method = self.reg()?;
+                let value = self.reg()?;
+                self.emit(Op::LoadUndef { dst: method });
+                self.emit(Op::LoadUndef { dst: value });
+                entries.push((method, value));
+            }
+            self.using_frames.push(UsingFrame { entries, cursor: 0 });
+            let try_at = self.emit(Op::Try {
+                catch_pc: u32::MAX,
+                finally_pc: u32::MAX,
+                end_pc: 0,
+            });
+            for stmt in stmts {
+                self.compile_stmt(stmt)?;
+            }
+            self.emit(Op::TryEnd);
+            let frame = self
+                .using_frames
+                .pop()
+                .ok_or_else(|| err("using frame missing"))?;
+            let finally_pc = self.here()?;
+            for (method, value) in frame.entries.iter().rev() {
+                self.emit(Op::Dispose {
+                    method: *method,
+                    value: *value,
+                });
+            }
+            self.emit(Op::FinallyEnd);
+            let end_pc = self.here()?;
+            let op = self.functions[self.current]
+                .ops
+                .get_mut(try_at)
+                .ok_or_else(|| err("missing try"))?;
+            if let Op::Try {
+                catch_pc,
+                finally_pc: finally_slot,
+                end_pc: end_slot,
+            } = op
+            {
+                *catch_pc = u32::MAX;
+                *finally_slot = finally_pc;
+                *end_slot = end_pc;
+            }
         }
         self.skip_fn = saved_skip;
         self.copy_fn = saved_copy;
@@ -629,13 +707,42 @@ impl Compiler {
             let dest = match kind {
                 VarKind::Var => Dest::Var,
                 VarKind::Let => Dest::Let,
-                VarKind::Const => Dest::Const,
+                VarKind::Const | VarKind::Using | VarKind::AwaitUsing => Dest::Const,
             };
             if let Some(init) = &decl.init {
                 let value = match Self::binding_hint(&decl.binding) {
                     Some(hint) => self.compile_expr_infer(init, hint)?,
                     None => self.compile_expr(init)?,
                 };
+                if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                    // ECMA-262 §14.3.3.1: the resource validates and captures
+                    // its dispose method before the binding initializes, so a
+                    // non-disposable acquisition throws while the name is
+                    // still uninitialized. The value copies into the scope's
+                    // pre-allocated pair — the disposal sequence never reads
+                    // the binding itself, sidestepping TDZ entirely.
+                    let (method_reg, value_reg) = {
+                        let frame = self
+                            .using_frames
+                            .last_mut()
+                            .ok_or_else(|| err("using declaration outside a disposal scope"))?;
+                        let pair = frame
+                            .entries
+                            .get(frame.cursor)
+                            .copied()
+                            .ok_or_else(|| err("using declarator without a disposal slot"))?;
+                        frame.cursor += 1;
+                        pair
+                    };
+                    self.emit(Op::UsingAcquire {
+                        dst: method_reg,
+                        src: value,
+                    });
+                    self.emit(Op::Move {
+                        dst: value_reg,
+                        src: value,
+                    });
+                }
                 self.bind(&decl.binding, value, dest)?;
             } else if kind != VarKind::Var {
                 // LexicalBinding without an initializer is initialized to
@@ -770,7 +877,7 @@ impl Compiler {
         let lexical = matches!(
             init,
             Some(ForInit::Decl {
-                kind: VarKind::Let | VarKind::Const,
+                kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
                 ..
             })
         );
@@ -987,7 +1094,7 @@ impl Compiler {
     /// hoist rather than erroring, exactly as the classic-for path handles.
     fn reject_head_var_collisions(&self, left: &ForLeft, body: &Stmt) -> Result<(), CompileError> {
         if let ForLeft::Decl {
-            kind: VarKind::Let | VarKind::Const,
+            kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
             binding,
         } = left
         {
@@ -1020,7 +1127,7 @@ impl Compiler {
         let lexical = matches!(
             left,
             ForLeft::Decl {
-                kind: VarKind::Let | VarKind::Const,
+                kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
                 ..
             }
         );
@@ -1078,7 +1185,7 @@ impl Compiler {
         let lexical = matches!(
             left,
             ForLeft::Decl {
-                kind: VarKind::Let | VarKind::Const,
+                kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
                 ..
             }
         );
@@ -1349,6 +1456,7 @@ impl Compiler {
         bound_names(binding, &mut names);
         let decl = match kind {
             VarKind::Var => DECL_VAR,
+            VarKind::Using | VarKind::AwaitUsing => DECL_CONST,
             VarKind::Let => DECL_LET,
             VarKind::Const => DECL_CONST,
         };
@@ -1536,7 +1644,7 @@ impl Compiler {
             }
             Stmt::Class(_)
             | Stmt::Var {
-                kind: VarKind::Let | VarKind::Const,
+                kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
                 ..
             } => {
                 return Err(err("lexical declarations cannot appear as labelled items"));
@@ -4175,7 +4283,9 @@ fn dest_kind(kind: VarKind) -> Dest {
     match kind {
         VarKind::Var => Dest::Var,
         VarKind::Let => Dest::Let,
-        VarKind::Const => Dest::Const,
+        // using bindings are immutable exactly as const bindings are
+        // (ECMA-262 §14.3.3 — the disposal protocol never reassigns them).
+        VarKind::Const | VarKind::Using | VarKind::AwaitUsing => Dest::Const,
     }
 }
 
@@ -4307,7 +4417,7 @@ fn reject_bare_lexical(stmt: &Stmt, strict: bool, loop_body: bool) -> Result<(),
     }
     match stmt {
         Stmt::Var {
-            kind: VarKind::Let | VarKind::Const,
+            kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
             ..
         }
         | Stmt::Class(_) => Err(err(
@@ -4333,13 +4443,15 @@ fn reject_bare_lexical(stmt: &Stmt, strict: bool, loop_body: bool) -> Result<(),
 fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<(String, bool)>) {
     match stmt {
         Stmt::Var {
-            kind: kind @ (VarKind::Let | VarKind::Const),
+            kind:
+                kind @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
             decls,
         } => {
             // `const` bindings are immutable for the binding's whole lifetime,
             // including the dead zone — hoisting must preserve the kind or the
-            // immutability is lost (ECMA-262 §14.3.1, §9.1.1.1).
-            let immutable = matches!(kind, VarKind::Const);
+            // immutability is lost (ECMA-262 §14.3.1, §9.1.1.1). using
+            // bindings share that immutability exactly (§14.3.3).
+            let immutable = matches!(kind, VarKind::Const | VarKind::Using | VarKind::AwaitUsing);
             for decl in decls {
                 let mut names = Vec::new();
                 bound_names(&decl.binding, &mut names);

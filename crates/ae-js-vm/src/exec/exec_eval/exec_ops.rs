@@ -1421,6 +1421,12 @@ impl<'gc> Interp<'gc> {
         if same_opt(current, next) {
             return Ok(true);
         }
+        // ECMA-262 §9.4.7: the Object prototype object is an immutable
+        // prototype exotic object — its [[SetPrototypeOf]] answers true only
+        // for the value it already holds, never for a chain mutation.
+        if cell.compressed().raw() == self.object_proto.compressed().raw() {
+            return Ok(false);
+        }
         if !extensible {
             return Ok(false);
         }

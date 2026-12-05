@@ -1689,6 +1689,37 @@ impl Compiler {
         }
         let strict = self.functions[self.current].strict;
         check_scope(&flat, &[], strict)?;
+        // ECMA-262 §14.11.1: the annex-B relaxation that lifts sloppy block
+        // functions out of the lexical set applies to Blocks, never to the
+        // CaseBlock — so a case-level plain function stays lexical for the
+        // collision rule and errors against same-named vars. The collector's
+        // suppression keeps the function's own legacy hoist from counting as
+        // that var; only genuine var declarations collide.
+        let mut fn_top = Vec::new();
+        for stmt in &flat {
+            if let Stmt::Function {
+                func,
+                annex_b: true,
+            } = stmt
+            {
+                if !strict && !func.is_generator && !func.is_async {
+                    if let Some(name) = &func.name {
+                        fn_top.push(name.clone());
+                    }
+                }
+            }
+        }
+        for name in &fn_top {
+            let mut vars = Vec::new();
+            for stmt in &flat {
+                collect_vars_stmt(stmt, &mut vars, strict, true, &fn_top);
+            }
+            if vars.iter().any(|found| found == name) {
+                return Err(err(format!(
+                    "identifier '{name}' has already been declared"
+                )));
+            }
+        }
         self.declare_lexicals(&flat, strict)?;
         // Keep the switch's own lexical environment; the trailing LeaveEnv at
         // the end of the switch closes it after any nested case scopes unwind.

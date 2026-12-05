@@ -5391,10 +5391,11 @@ impl<'gc> Interp<'gc> {
         }
         let iter_method = self.get(obj, PKey::Sym(SYM_ITERATOR), obj)?;
         let (iterator, next) = if self.is_nullish(iter_method) {
+            // GetIteratorFlattenable reads `next` exactly once here but does
+            // not require it to be callable — an object without @@iterator is
+            // accepted as-is, and a missing or non-callable next only fails
+            // when the wrapper is actually stepped.
             let next = self.get_str(obj, "next")?;
-            if !self.is_callable(next)? {
-                return Err(self.type_error("Iterator.from object is not iterable"));
-            }
             (obj, next)
         } else {
             if !self.is_callable(iter_method)? {

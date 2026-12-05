@@ -981,6 +981,32 @@ impl Compiler {
         self.finish_breaks(self.here()?)
     }
 
+    /// ECMA-262 §14.7.5.4/§14.7.5.6 early errors: a lexical loop head's
+    /// bound names must not collide with the body's var-declared names.
+    /// Genuine vars only — same-named block functions suppress their annex-B
+    /// hoist rather than erroring, exactly as the classic-for path handles.
+    fn reject_head_var_collisions(&self, left: &ForLeft, body: &Stmt) -> Result<(), CompileError> {
+        if let ForLeft::Decl {
+            kind: VarKind::Let | VarKind::Const,
+            binding,
+        } = left
+        {
+            let mut head_names = Vec::new();
+            bound_names(binding, &mut head_names);
+            let mut body_vars = Vec::new();
+            let strict = self.functions[self.current].strict;
+            collect_vars_stmt(body, &mut body_vars, strict, true, &head_names);
+            for name in &head_names {
+                if body_vars.iter().any(|found| found == name) {
+                    return Err(err(format!(
+                        "identifier '{name}' has already been declared"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compile_for_in(
         &mut self,
         left: &ForLeft,
@@ -989,6 +1015,7 @@ impl Compiler {
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
         reject_bare_lexical(body, self.functions[self.current].strict, true)?;
+        self.reject_head_var_collisions(left, body)?;
         self.reset_completion()?;
         let lexical = matches!(
             left,
@@ -1043,6 +1070,7 @@ impl Compiler {
         is_await: bool,
     ) -> Result<(), CompileError> {
         reject_bare_lexical(body, self.functions[self.current].strict, true)?;
+        self.reject_head_var_collisions(left, body)?;
         self.reset_completion()?;
         if is_await {
             return self.compile_for_await_of(left, right, body, labels);
@@ -1184,6 +1212,8 @@ impl Compiler {
         body: &Stmt,
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
+        reject_bare_lexical(body, self.functions[self.current].strict, true)?;
+        self.reject_head_var_collisions(left, body)?;
         self.reset_completion()?;
         let iterable = self.compile_expr(right)?;
         let iter = self.reg()?;

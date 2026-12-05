@@ -912,9 +912,9 @@ impl<'gc> Interp<'gc> {
                 attrs,
             } => {
                 let obj = self.read_reg(obj)?;
-                let Some(cell) = obj.cell else {
+                if obj.cell.is_none() {
                     return Err(self.type_error("method target is not an object"));
-                };
+                }
                 let key = self.val_key(self.read_reg(key)?)?;
                 let value = self.read_reg(src)?;
                 if attrs & 8 != 0 {
@@ -929,11 +929,10 @@ impl<'gc> Interp<'gc> {
                 // writable or configurable, which is exactly the shape of a
                 // method definition colliding with the constructor's own
                 // `prototype` (ECMA-262 §10.1.6.3).
-                let writable = attrs & 1 != 0;
-                let configurable = attrs & 4 != 0;
                 if let Some(cell) = obj.cell
                     && let Some(view) = self.prop_at(cell, &key)?
                 {
+                    let _ = view;
                     // ECMA-262 §15.7.10 step 2-3 / §15.7.5 PrivateFieldAdd:
                     // installing a private method or field when the receiver
                     // already carries the element is a TypeError — ordinary
@@ -945,18 +944,28 @@ impl<'gc> Interp<'gc> {
                             self.type_error("private member is already present on the object")
                         );
                     }
-                    if !view.configurable && (configurable || (writable && !view.writable)) {
-                        return Err(self.type_error("Cannot redefine a non-configurable property"));
-                    }
                 }
-                self.def_val(
-                    cell,
+                // DefineMethodProperty and CreateDataPropertyOrThrow share
+                // [[DefineOwnProperty]] validation (ECMA-262 §10.1.6.3):
+                // frozen receivers reject, non-configurable collisions reject,
+                // and proxies observe the defineProperty trap — the raw
+                // internal define bypassed all three.
+                let defined = self.define_own_property(
+                    obj,
                     &key,
-                    value,
-                    attrs & 1 != 0,
-                    attrs & 2 != 0,
-                    attrs & 4 != 0,
-                )
+                    crate::exec::PropertyDesc {
+                        value: Some(value),
+                        writable: Some(attrs & 1 != 0),
+                        getter: None,
+                        setter: None,
+                        enumerable: Some(attrs & 2 != 0),
+                        configurable: Some(attrs & 4 != 0),
+                    },
+                )?;
+                if !defined {
+                    return Err(self.type_error("Cannot define property on the receiver"));
+                }
+                Ok(())
             }
             Op::ArrayElem { arr, src } => {
                 let arr = self.read_reg(arr)?;

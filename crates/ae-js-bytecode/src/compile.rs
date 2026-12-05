@@ -2673,8 +2673,16 @@ impl Compiler {
         // ECMA-262 §15.7.10 — ClassFieldDefinitionEvaluation applies
         // SetFunctionName when the initializer is an anonymous function
         // definition, so literal keys infer into the function's `name`.
+        // Private keys infer with the `#` spelling — the same string the
+        // parser hands to private methods (ECMA-262 §15.7.10 step 7 —
+        // SetFunctionName receives the PrivateIdentifier's own text).
+        let private_hint;
         let hint = match key {
             PropKey::Ident(name) | PropKey::String(name) => Some(name.as_str()),
+            PropKey::Private(name) => {
+                private_hint = format!("#{name}");
+                Some(private_hint.as_str())
+            }
             _ => None,
         };
         let value = if let Some(init) = init {
@@ -2702,10 +2710,15 @@ impl Compiler {
                 attrs: 0b101,
             });
         } else {
-            self.emit(Op::SetProp {
+            // ECMA-262 §15.7.10 — field installation is DefineOwnProperty
+            // (CreateDataPropertyOrThrow), never Set: an inherited setter on
+            // the superclass prototype chain must not intercept it, and the
+            // property lands writable+enumerable+configurable.
+            self.emit(Op::DefMethod {
                 obj: this_reg,
                 key: key_reg,
                 src: value,
+                attrs: 0b111,
             });
         }
         let ret = self.reg()?;

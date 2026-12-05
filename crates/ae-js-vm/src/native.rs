@@ -3658,9 +3658,17 @@ pub(crate) fn call<'gc>(
         N_MATH_ROUND => Ok(Val::number(round_half_up(vm.to_number(arg(0))?))),
         N_MATH_MIN => math_fold(vm, args, f64::INFINITY, f64::min),
         N_MATH_MAX => math_fold(vm, args, f64::NEG_INFINITY, f64::max),
-        N_MATH_POW => Ok(Val::number(
-            vm.to_number(arg(0))?.powf(vm.to_number(arg(1))?),
-        )),
+        N_MATH_POW => {
+            // ECMA-262 §22.8.3.4 `Number::exponentiate`: a NaN exponent is
+            // NaN even when the base is exactly ±1 — IEEE `powf` folds that
+            // case to 1.
+            let base = vm.to_number(arg(0))?;
+            let exponent = vm.to_number(arg(1))?;
+            if exponent.is_nan() {
+                return Ok(Val::number(f64::NAN));
+            }
+            Ok(Val::number(base.powf(exponent)))
+        }
         N_MATH_SQRT => Ok(Val::number(vm.to_number(arg(0))?.sqrt())),
         N_MATH_RANDOM => Ok(Val::number(vm.random())),
         N_MATH_SIN => Ok(Val::number(vm.to_number(arg(0))?.sin())),

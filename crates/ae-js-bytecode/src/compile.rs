@@ -4398,6 +4398,24 @@ impl Compiler {
                             // the rest object copies every own enumerable key
                             // not already destructured).
                             excluded.push(key);
+                            // ECMA-262 §13.15.5.5 KeyedDestructuringAssignment-
+                            // Evaluation: a member target's reference — object
+                            // and key expressions — evaluates before the source
+                            // property reads, while the key conversion still
+                            // defers into the write itself.
+                            let target_memo = match peel(target) {
+                                Expr::Member {
+                                    object,
+                                    property,
+                                    optional,
+                                    ..
+                                } if !*optional && !matches!(peel(object), Expr::Super) => {
+                                    let obj = self.compile_expr(object)?;
+                                    let mkey = self.compile_expr(property)?;
+                                    Some((obj, mkey))
+                                }
+                                _ => None,
+                            };
                             let rval = self.reg()?;
                             self.emit(Op::GetProp {
                                 dst: rval,
@@ -4405,7 +4423,15 @@ impl Compiler {
                                 key,
                             });
                             let rval = self.apply_default(default, rval, expr_hint(target))?;
-                            self.bind_assign_target(target, rval)?;
+                            if let Some((obj, mkey)) = target_memo {
+                                self.emit(Op::SetProp {
+                                    obj,
+                                    key: mkey,
+                                    src: rval,
+                                });
+                            } else {
+                                self.bind_assign_target(target, rval)?;
+                            }
                         }
                         ObjProp::Method { .. } => {
                             return Err(err("method is not an assignment pattern"));

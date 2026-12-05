@@ -652,6 +652,25 @@ pub enum Op {
         /// Resource value register.
         value: u32,
     },
+    /// `UsingAcquire` with the async hint (ECMA-262 §7.4.4): captures
+    /// @@asyncDispose, falling back to @@dispose when it is absent.
+    UsingAcquireAsync {
+        /// Captured method destination register.
+        dst: u32,
+        /// Resource value register.
+        src: u32,
+    },
+    /// `Dispose` for `await using` (ECMA-262 §7.4.6 with the async hint):
+    /// calls the captured method and awaits its result before the disposal
+    /// sequence continues.
+    DisposeAsync {
+        /// Captured method register.
+        method: u32,
+        /// Resource value register.
+        value: u32,
+        /// Scratch register pair base for the call result and await resume.
+        scratch: u32,
+    },
     /// `RequireObjectCoercible` (ECMA-262 §7.2.1): throw a TypeError when the
     /// register holds `null` or `undefined`; otherwise a no-op. Emitted at the
     /// head of object binding patterns — even empty ones coerce.
@@ -1146,6 +1165,12 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::IterClose { iter } => push3(words, 51, iter, 0),
         Op::UsingAcquire { dst, src } => push3(words, 77, dst, src),
         Op::Dispose { method, value } => push3(words, 78, method, value),
+        Op::UsingAcquireAsync { dst, src } => push3(words, 79, dst, src),
+        Op::DisposeAsync {
+            method,
+            value,
+            scratch,
+        } => words.extend([80, method, value, scratch]),
         Op::RequireCoercible { src } => push3(words, 66, src, 0),
         Op::GetAsyncIterator { dst, src } => push3(words, 67, dst, src),
         Op::SuperCall { dst } => push3(words, 52, dst, 0),
@@ -1518,6 +1543,15 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         78 => Op::Dispose {
             method: take(words, i)?,
             value: take(words, i)?,
+        },
+        79 => Op::UsingAcquireAsync {
+            dst: take(words, i)?,
+            src: take(words, i)?,
+        },
+        80 => Op::DisposeAsync {
+            method: take(words, i)?,
+            value: take(words, i)?,
+            scratch: take(words, i)?,
         },
         _ => {
             return Err(DecodeError {

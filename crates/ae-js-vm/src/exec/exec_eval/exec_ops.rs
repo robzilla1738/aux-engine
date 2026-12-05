@@ -5673,6 +5673,30 @@ impl<'gc> Interp<'gc> {
         Ok(method)
     }
 
+    /// GetDisposeMethod with the async hint (ECMA-262 §7.4.4): @@asyncDispose
+    /// wins when present, with @@dispose as the specified fallback.
+    pub(crate) fn using_acquire_async(&mut self, value: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if self.is_nullish(value) {
+            return Ok(Val::undef());
+        }
+        if !self.is_object(value)? {
+            return Err(self.type_error("await using requires an object or nullish resource"));
+        }
+        let method = self.get(value, PKey::Sym(crate::native::SYM_ASYNC_DISPOSE), value)?;
+        let method = if self.is_nullish(method) {
+            self.get(value, PKey::Sym(crate::native::SYM_DISPOSE), value)?
+        } else {
+            method
+        };
+        if self.is_nullish(method) {
+            return Err(self.type_error("object is not disposable"));
+        }
+        if !self.is_callable(method)? {
+            return Err(self.type_error("dispose member is not callable"));
+        }
+        Ok(method)
+    }
+
     /// ECMA-262 §7.4.6 Dispose: call the captured method with the resource as
     /// its receiver; the undefined-method nullish case never reaches here.
     pub(crate) fn dispose_resource(

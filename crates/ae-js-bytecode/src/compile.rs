@@ -85,6 +85,22 @@ pub fn compile_script_eval(
     no_arguments: bool,
     private_names: &[(String, String)],
 ) -> Result<Program, CompileError> {
+    // ECMA-262 §14.3.3 early error: using declarations require an enclosing
+    // Block, loop, or function body — the bare Script statement list is not
+    // a valid container, whether reached directly or through eval.
+    for stmt in &script.body {
+        if matches!(
+            stmt,
+            Stmt::Var {
+                kind: VarKind::Using | VarKind::AwaitUsing,
+                ..
+            }
+        ) {
+            return Err(err(
+                "using declarations are not allowed at the top level of a script",
+            ));
+        }
+    }
     let mut compiler = Compiler {
         allows_super: allow_super_property,
         allows_super_call: allow_super_call,
@@ -211,12 +227,20 @@ struct Compiler {
 }
 
 struct UsingFrame {
-    /// One (method, value) register pair per using declarator, pre-allocated
-    /// in declaration order and initialized undefined at scope entry. The
-    /// undefined method doubles as the not-yet-acquired witness, so skipped
-    /// declarations dispose as no-ops without any counter or TDZ hazard.
-    entries: Vec<(u32, u32)>,
+    /// One entry per using declarator, pre-allocated in declaration order
+    /// and initialized undefined at scope entry. The undefined method doubles
+    /// as the not-yet-acquired witness, so skipped declarations dispose as
+    /// no-ops without any counter or TDZ hazard. `await using` entries carry
+    /// their await scratch register and disposal kind.
+    entries: Vec<UsingEntry>,
     cursor: usize,
+}
+
+struct UsingEntry {
+    method: u32,
+    value: u32,
+    scratch: u32,
+    is_async: bool,
 }
 
 impl Compiler {
@@ -448,28 +472,36 @@ impl Compiler {
         // Dispose calls. Register pairs pre-allocate before the region:
         // declarations bypassed by control flow leave their method undefined,
         // which the dispose op reads as the no-op witness.
-        let using_count: usize = stmts
-            .iter()
-            .filter_map(|stmt| match stmt {
-                Stmt::Var {
-                    kind: VarKind::Using | VarKind::AwaitUsing,
-                    decls,
-                } => Some(decls.len()),
-                _ => None,
-            })
-            .sum();
+        let mut using_kinds: Vec<bool> = Vec::new();
+        for stmt in stmts {
+            if let Stmt::Var { kind, decls } = stmt {
+                if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                    let is_async = matches!(kind, VarKind::AwaitUsing);
+                    for _ in decls {
+                        using_kinds.push(is_async);
+                    }
+                }
+            }
+        }
+        let using_count = using_kinds.len();
         if using_count == 0 {
             for stmt in stmts {
                 self.compile_stmt(stmt)?;
             }
         } else {
             let mut entries = Vec::new();
-            for _ in 0..using_count {
+            for is_async in using_kinds {
                 let method = self.reg()?;
                 let value = self.reg()?;
+                let scratch = self.reg()?;
                 self.emit(Op::LoadUndef { dst: method });
                 self.emit(Op::LoadUndef { dst: value });
-                entries.push((method, value));
+                entries.push(UsingEntry {
+                    method,
+                    value,
+                    scratch,
+                    is_async,
+                });
             }
             self.using_frames.push(UsingFrame { entries, cursor: 0 });
             let try_at = self.emit(Op::Try {
@@ -486,11 +518,19 @@ impl Compiler {
                 .pop()
                 .ok_or_else(|| err("using frame missing"))?;
             let finally_pc = self.here()?;
-            for (method, value) in frame.entries.iter().rev() {
-                self.emit(Op::Dispose {
-                    method: *method,
-                    value: *value,
-                });
+            for entry in frame.entries.iter().rev() {
+                if entry.is_async {
+                    self.emit(Op::DisposeAsync {
+                        method: entry.method,
+                        value: entry.value,
+                        scratch: entry.scratch,
+                    });
+                } else {
+                    self.emit(Op::Dispose {
+                        method: entry.method,
+                        value: entry.value,
+                    });
+                }
             }
             self.emit(Op::FinallyEnd);
             let end_pc = self.here()?;
@@ -726,18 +766,25 @@ impl Compiler {
                             .using_frames
                             .last_mut()
                             .ok_or_else(|| err("using declaration outside a disposal scope"))?;
-                        let pair = frame
+                        let entry = frame
                             .entries
                             .get(frame.cursor)
-                            .copied()
                             .ok_or_else(|| err("using declarator without a disposal slot"))?;
+                        let pair = (entry.method, entry.value);
                         frame.cursor += 1;
                         pair
                     };
-                    self.emit(Op::UsingAcquire {
-                        dst: method_reg,
-                        src: value,
-                    });
+                    if matches!(kind, VarKind::AwaitUsing) {
+                        self.emit(Op::UsingAcquireAsync {
+                            dst: method_reg,
+                            src: value,
+                        });
+                    } else {
+                        self.emit(Op::UsingAcquire {
+                            dst: method_reg,
+                            src: value,
+                        });
+                    }
                     self.emit(Op::Move {
                         dst: value_reg,
                         src: value,
@@ -4443,8 +4490,7 @@ fn reject_bare_lexical(stmt: &Stmt, strict: bool, loop_body: bool) -> Result<(),
 fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<(String, bool)>) {
     match stmt {
         Stmt::Var {
-            kind:
-                kind @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
+            kind: kind @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
             decls,
         } => {
             // `const` bindings are immutable for the binding's whole lifetime,

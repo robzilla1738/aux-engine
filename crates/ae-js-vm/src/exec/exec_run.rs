@@ -1121,6 +1121,44 @@ impl<'gc> Interp<'gc> {
                 }
                 result
             }
+            Op::UsingAcquireAsync { dst, src } => {
+                let value = self.read_reg(src)?;
+                let method = self.using_acquire_async(value)?;
+                self.write_reg(dst, method)
+            }
+            Op::DisposeAsync {
+                method,
+                value,
+                scratch,
+            } => {
+                let method = self.read_reg(method)?;
+                if self.is_nullish(method) {
+                    return Ok(());
+                }
+                let value = self.read_reg(value)?;
+                // The await suspension is the dispatch's final act — the frame
+                // capture happens after the call completes, so resumption
+                // re-enters at the next op exactly as a compiled call/await
+                // pair would arrange.
+                let call_result = self.call_value(method, value, &[], super::CallMode::Call);
+                match call_result {
+                    Err(err) => {
+                        if self
+                            .frames
+                            .last()
+                            .is_some_and(|frame| matches!(frame.pending, super::Pending::Throw(_)))
+                        {
+                            Ok(())
+                        } else {
+                            Err(err)
+                        }
+                    }
+                    Ok(result) => {
+                        self.write_reg(scratch, result)?;
+                        self.op_await(scratch, scratch)
+                    }
+                }
+            }
             Op::SuperCall { dst } => self.super_call(dst),
             Op::GetSuper { dst, key } => {
                 let key = self.val_key(self.read_reg(key)?)?;

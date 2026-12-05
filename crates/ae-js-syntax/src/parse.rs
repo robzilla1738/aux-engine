@@ -516,6 +516,26 @@ impl<'a> Parser<'a> {
             }
             self.rewind(mark);
         }
+        // `await using` declares in async contexts only (ECMA-262 §14.3.3) —
+        // outside them the tokens stay an ordinary await expression over the
+        // `using` identifier.
+        if self.cur_is_exact("await") && self.in_async && !self.no_lexical_decl {
+            let mark = self.mark();
+            self.advance()?;
+            let using_next = self.cur_is_exact("using");
+            if using_next {
+                self.advance()?;
+            }
+            let declares = using_next
+                && matches!(self.cur.kind, Tok::Ident(_))
+                && self
+                    .ident_text()
+                    .is_some_and(|text| text != "of" && text != "in");
+            if declares {
+                return self.parse_var(depth, VarKind::AwaitUsing);
+            }
+            self.rewind(mark);
+        }
         let expr = self.parse_expression(depth + 1, true)?;
         self.semi()?;
         Ok(Stmt::Expr(expr))

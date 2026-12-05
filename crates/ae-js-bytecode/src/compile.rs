@@ -15,8 +15,8 @@ use crate::op::{
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_EVAL,
     CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_FNNAME, DECL_GLOBAL, DECL_LET, DECL_VAR, Op,
-    Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF,
-    WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_TRUTHY,
+    Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_STR, UN_TYPEOF, UN_VOID,
+    WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_TRUTHY,
 };
 
 /// The script cannot be lowered. The message names the construct.
@@ -3910,7 +3910,19 @@ impl Compiler {
         for part in parts {
             let piece = match part {
                 ae_js_syntax::TemplatePart::Text { cooked, .. } => self.load_string(cooked)?,
-                ae_js_syntax::TemplatePart::Expr(expr) => self.compile_expr(expr)?,
+                ae_js_syntax::TemplatePart::Expr(expr) => {
+                    // Substitution values convert through string-hint
+                    // `ToString` before joining — plain `+` concat would use
+                    // default hint and misorder primitive-returning valueOf.
+                    let raw = self.compile_expr(expr)?;
+                    let dst = self.reg()?;
+                    self.emit(Op::Un {
+                        dst,
+                        op: UN_STR,
+                        src: raw,
+                    });
+                    dst
+                }
             };
             let dst = self.reg()?;
             self.emit(Op::Bin {

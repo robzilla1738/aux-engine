@@ -154,6 +154,9 @@ pub const UN_BITNOT: u8 = 4;
 pub const UN_TYPEOF: u8 = 5;
 /// `void`
 pub const UN_VOID: u8 = 6;
+/// String-hint `ToString` conversion — template interpolation semantics,
+/// distinct from default-hint concatenation (ECMA-262 §13.3.8.1 step 7).
+pub const UN_STR: u8 = 9;
 /// Increment by one in the operand's numeric type (`ToNumeric`, ECMA-262 §13.4).
 /// Lowering `++` to binary `+ 1` would stringify strings and reject `BigInt`s.
 pub const UN_INC: u8 = 7;

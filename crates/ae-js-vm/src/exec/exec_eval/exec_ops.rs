@@ -13,7 +13,7 @@ use ae_js_bytecode::{
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, CALL_EVAL, CALL_METHOD,
     CALL_NEW, DECL_CONST, DECL_FNNAME, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_DEC, UN_INC,
-    UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, compile_script_with_super,
+    UN_MINUS, UN_NOT, UN_PLUS, UN_STR, UN_TYPEOF, UN_VOID, compile_script_with_super,
 };
 use ae_regex::RegExp;
 
@@ -8893,6 +8893,12 @@ impl<'gc> Interp<'gc> {
         match op {
             // Spec: ECMA-262 §13.5.4 unary `+` is `ToNumber`, which throws on
             // a `BigInt`; unary `-` and `~` go through `ToNumeric` (§13.5.5–6).
+            // Template interpolation converts through string-hint `ToString`
+            // (ECMA-262 §13.3.8.1) — not the default-hint concatenation path.
+            UN_STR => {
+                let text = self.to_string(value)?;
+                self.new_string(&text)
+            }
             UN_PLUS => Ok(Val::number(self.to_number(value)?)),
             UN_MINUS => match self.to_numeric(value)? {
                 Numeric::BigInt(bigint) => Ok(self.new_bigint(bigint.neg())),

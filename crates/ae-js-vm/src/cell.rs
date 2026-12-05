@@ -323,6 +323,9 @@ pub(crate) struct JsCell {
     pub length: f64,
     /// Writable attribute of an array length property. Other kinds keep the default.
     pub length_writable: bool,
+    /// RegExp `lastIndex` writability — the property is virtualized in
+    /// `number`, so its attribute mutations need a dedicated bit.
+    pub regexp_li_writable: bool,
     /// Boxed number, or `RegExp` `lastIndex`.
     pub number: f64,
     /// Function name, error name, or binding name cache.
@@ -402,6 +405,7 @@ impl JsCell {
             iter_index: 0,
             length: 0.0,
             length_writable: true,
+            regexp_li_writable: true,
             number: 0.0,
             name: String::new(),
             text: String::new(),
@@ -609,6 +613,7 @@ impl SnapshotCodec for JsCell {
         // attribute are the newest optional tails.
         out.push(u8::from(self.fn_name_deleted));
         out.push(u8::from(self.length_writable));
+        out.push(u8::from(self.regexp_li_writable));
         push_u32(&mut out, self.realm.raw().raw());
         Ok(out)
     }
@@ -749,6 +754,7 @@ impl SnapshotCodec for JsCell {
         }
         if version >= 2 && cur.i < cur.bytes.len() {
             cell.length_writable = cur.u8()? == 1;
+            cell.regexp_li_writable = cur.u8()? == 1;
             if cur.i < cur.bytes.len() {
                 cell.realm = edges.field(CompressedPtr::from_raw(cur.u32()?));
             }

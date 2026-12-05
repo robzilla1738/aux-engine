@@ -1287,11 +1287,12 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_REGEXP {
             if is_named(key, "lastIndex") {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
                 return Ok(Some(OwnProperty {
-                    value: Val::number(self.scope.get(cell).map_err(fail_gc)?.number),
+                    value: Val::number(object.number),
                     getter: None,
                     setter: None,
-                    writable: true,
+                    writable: object.regexp_li_writable,
                     enumerable: false,
                     configurable: false,
                     accessor: false,
@@ -1869,6 +1870,13 @@ impl<'gc> Interp<'gc> {
         }
         if kind == KIND_REGEXP && is_named(key, "lastIndex") && !accessor {
             let number = self.to_number(value)?;
+            // Attribute mutations ride along: freeze and defineProperty can
+            // strip writability — validation upstream has already merged the
+            // descriptor against the current attributes, so the bit arriving
+            // here is the correct end state.
+            self.scope
+                .mutate_cell(cell, |object, _| object.regexp_li_writable = writable)
+                .map_err(fail_gc)?;
             self.scope
                 .mutate_cell(cell, |object, _| object.number = number)
                 .map_err(fail_gc)?;

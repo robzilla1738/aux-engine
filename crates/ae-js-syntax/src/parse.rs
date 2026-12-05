@@ -2070,7 +2070,10 @@ impl<'a> Parser<'a> {
                 if self.cur.kind == Tok::Spread {
                     self.advance()?;
                     rest = Some(Box::new(self.parse_binding(depth + 1, lexical)?));
-                    let _ = self.bump_if(Tok::Comma)?;
+                    // Spec: ECMA-262 §14.3.3 — a BindingRestElement is always
+                    // final in the pattern; even a bare trailing comma after
+                    // it is a syntax error (unlike array literals, where the
+                    // spread element may carry one).
                     self.expect(Tok::RBrack, "']'")?;
                     break;
                 }

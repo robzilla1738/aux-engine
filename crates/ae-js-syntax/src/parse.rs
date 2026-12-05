@@ -262,6 +262,14 @@ impl<'a> Parser<'a> {
         match &self.cur.kind {
             Tok::Ident(name) => Some(name.clone()),
             Tok::Kw(kw) => sloppy_keyword_name(*kw).map(str::to_owned),
+            // An escape-written keyword is never the keyword itself
+            // (ECMA-262 §12.1.1); as an identifier it is valid exactly where
+            // the plain future-reserved word is valid in sloppy mode.
+            Tok::EscapedKw(name) => match name.as_str() {
+                "let" | "yield" | "static" | "implements" | "interface" | "package" | "private"
+                | "protected" | "public" => Some(name.clone()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -273,7 +281,7 @@ impl<'a> Parser<'a> {
         if matches!(self.cur.kind, Tok::Kw(kw) if sloppy_keyword_name(kw).is_none()) {
             return Err(self.err(format!("'{name}' is reserved")));
         }
-        if matches!(self.cur.kind, Tok::Kw(_)) && strict {
+        if matches!(self.cur.kind, Tok::Kw(_) | Tok::EscapedKw(_)) && strict {
             return Err(self.err(format!("'{name}' is reserved in strict mode")));
         }
         if lexical && name == "let" {

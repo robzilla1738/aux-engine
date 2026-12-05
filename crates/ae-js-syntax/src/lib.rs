@@ -210,8 +210,11 @@ mod escprobe {
         assert!(!ok("var bre\\u0061k = 1;"));
         assert!(!ok("bre\\u0061k = 1;"));
         assert!(!ok("var x = { bre\\u0061k } = { break: 1 };"));
-        // Escaped contextual keywords are likewise invalid as identifiers.
-        assert!(!ok("var yi\\u0065ld = 1;"));
+        // Escape-written future-reserved and contextual words are valid sloppy
+        // identifiers — exactly where the plain spellings are (V8 agrees).
+        assert!(ok("var yi\\u0065ld = 1;"));
+        assert!(ok("var impl\\u0065ments = 1;"));
+        assert!(ok("var l\\u0065t = 1;"));
         // But they are valid IdentifierName property keys and member names.
         assert!(ok("var o = { bre\\u0061k: 1 };"));
         assert!(ok("var o = {}; o.bre\\u0061k = 1;"));

@@ -2229,12 +2229,13 @@ impl<'gc> Interp<'gc> {
         }
         let kind = self.kind(cell)?;
         if kind == KIND_ERROR {
-            let name = self.scope.get(cell).map_err(fail_gc)?.name.clone();
-            return Ok(if name.is_empty() {
-                "Error".to_owned()
-            } else {
-                name
-            });
+            // ECMA-262 §20.1.3.6 step 12: the Error tag applies only to
+            // objects carrying the [[ErrorData]] slot — error *prototype*
+            // objects lack it and fall through to plain "Object", and every
+            // error instance tags uniformly as "Error" regardless of subtype.
+            if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+                return Ok("Error".to_owned());
+            }
         }
         // ECMA-262 §20.1.3.6: the built-in tag list is closed — everything
         // beyond these exotic slots, including Map/Set/WeakMap/ArrayBuffer and

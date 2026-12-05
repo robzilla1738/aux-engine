@@ -2801,7 +2801,12 @@ impl Compiler {
             self.emit(Op::ArgMark);
             let rest = self.reg()?;
             self.emit(Op::ArgsRest { dst: rest, skip: 0 });
-            self.emit(Op::SpreadArg { src: rest });
+            // ECMA-262 §10.2.3 — the default constructor forwards its
+            // argument list to super directly; spreading through the
+            // iteration protocol would expose a user-visible
+            // Array.prototype[Symbol.iterator] the specification never
+            // consults.
+            self.emit(Op::SpreadDirect { src: rest });
             let dst = self.reg()?;
             self.emit(Op::SuperCall { dst });
         }

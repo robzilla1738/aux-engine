@@ -964,6 +964,21 @@ impl<'gc> Interp<'gc> {
                 let arr = self.read_reg(arr)?;
                 self.array_hole(arr)
             }
+            Op::SpreadDirect { src } => {
+                // ECMA-262 §10.2.3 step 4: the default derived constructor
+                // forwards the argument list itself, not the iterable —
+                // user-overridden array iterators must not fire. The rest
+                // array is compiler-fresh with dense own elements, so a
+                // direct indexed copy is observationally exact.
+                let arr = self.read_reg(src)?;
+                let len_val = self.get_str(arr, "length")?;
+                let len = self.to_number(len_val)? as u32;
+                for index in 0..len {
+                    let value = self.get_index(arr, index)?;
+                    self.arg_stack.push(value);
+                }
+                Ok(())
+            }
             Op::SpreadArr { arr, src } => {
                 let arr = self.read_reg(arr)?;
                 let src = self.read_reg(src)?;

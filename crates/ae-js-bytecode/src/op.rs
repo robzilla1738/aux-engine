@@ -527,6 +527,13 @@ pub enum Op {
         /// Iterable register.
         src: u32,
     },
+    /// Forward an array's indexed elements without iteration — the default
+    /// derived constructor's argument forwarding uses the argument list
+    /// directly rather than the spread protocol (ECMA-262 §10.2.3 step 4).
+    SpreadDirect {
+        /// Array register.
+        src: u32,
+    },
     /// Mark the argument-list base so nested calls can nest.
     ArgMark,
     /// Call or construct. Arguments sit above the matching [`Op::ArgMark`].
@@ -1137,6 +1144,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::SpreadObj { obj, src } => push3(words, 33, obj, src),
         Op::Arg { src } => push3(words, 34, src, 0),
         Op::SpreadArg { src } => push3(words, 35, src, 0),
+        Op::SpreadDirect { src } => push3(words, 82, src, 0),
         Op::ArgMark => words.push(36),
         Op::Call {
             dst,
@@ -1423,6 +1431,11 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             let src = take(words, i)?;
             let _pad = take(words, i)?;
             Op::SpreadArg { src }
+        }
+        82 => {
+            let src = take(words, i)?;
+            let _pad = take(words, i)?;
+            Op::SpreadDirect { src }
         }
         36 => Op::ArgMark,
         37 => Op::Call {

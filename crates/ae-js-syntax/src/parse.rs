@@ -654,6 +654,96 @@ impl<'a> Parser<'a> {
         if self.bump_if(Tok::Semi)? {
             return self.finish_c_for(depth, None);
         }
+        // `for (using …)` and `for (await using …)` head declarations are
+        // contextual exactly as their statement forms are — the keyword only
+        // introduces a declaration when a binding identifier directly follows
+        // (ECMA-262 §14.7.5). `await using` requires the async loop form's
+        // context but parses in any async function since the plain `for`
+        // head accepts it as well.
+        if self.cur_is_exact("using") {
+            let mark = self.mark();
+            self.advance()?;
+            // `for (using of …)` is never a declaration — the lookahead
+            // exclusion keeps the identifier-expression reading of the
+            // member-access loop shape (ECMA-262 §14.7.5 lookahead).
+            let declares = matches!(self.cur.kind, Tok::Ident(_))
+                && self
+                    .ident_text()
+                    .is_some_and(|text| text != "in" && text != "of");
+            if declares {
+                let binding = self.parse_binding(depth + 1, true)?;
+                if self.cur_is_exact("of") {
+                    return self.finish_for_each(
+                        depth,
+                        ForLeft::Decl {
+                            kind: VarKind::Using,
+                            binding,
+                        },
+                        is_await,
+                    );
+                }
+                let init_expr = if self.bump_if(Tok::Eq)? {
+                    Some(self.parse_assign(depth + 1, false)?)
+                } else {
+                    None
+                };
+                self.expect(Tok::Semi, "';'")?;
+                return self.finish_c_for(
+                    depth,
+                    Some(ForInit::Decl {
+                        kind: VarKind::Using,
+                        decls: vec![VarDecl {
+                            binding,
+                            init: init_expr,
+                        }],
+                    }),
+                );
+            }
+            self.rewind(mark);
+        }
+        if self.cur_is_exact("await") && self.in_async {
+            let mark = self.mark();
+            self.advance()?;
+            let using_next = self.cur_is_exact("using");
+            if using_next {
+                self.advance()?;
+            }
+            let declares = using_next
+                && matches!(self.cur.kind, Tok::Ident(_))
+                && self
+                    .ident_text()
+                    .is_some_and(|text| text != "in" && text != "of");
+            if declares {
+                let binding = self.parse_binding(depth + 1, true)?;
+                if self.cur_is_exact("of") {
+                    return self.finish_for_each(
+                        depth,
+                        ForLeft::Decl {
+                            kind: VarKind::AwaitUsing,
+                            binding,
+                        },
+                        is_await,
+                    );
+                }
+                let init_expr = if self.bump_if(Tok::Eq)? {
+                    Some(self.parse_assign(depth + 1, false)?)
+                } else {
+                    None
+                };
+                self.expect(Tok::Semi, "';'")?;
+                return self.finish_c_for(
+                    depth,
+                    Some(ForInit::Decl {
+                        kind: VarKind::AwaitUsing,
+                        decls: vec![VarDecl {
+                            binding,
+                            init: init_expr,
+                        }],
+                    }),
+                );
+            }
+            self.rewind(mark);
+        }
         if self.at_kw(Kw::Var)
             || self.at_kw(Kw::Const)
             || (self.at_kw(Kw::Let) && self.let_is_decl()?)

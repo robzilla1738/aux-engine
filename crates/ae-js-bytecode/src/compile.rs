@@ -943,10 +943,101 @@ impl Compiler {
             else {
                 return Err(err("missing for lexical initializer"));
             };
+            if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                return self.compile_for_using(*kind, decls, test, update, body, labels);
+            }
             self.compile_for_lexical(*kind, decls, test, update, body, labels)
         } else {
             self.compile_for_plain(test, update, body, labels)
         }
+    }
+
+    /// C-style `for (using x = …;;)`: the resource acquires once in the
+    /// loop's own scope and disposes when the loop completes — exhaustion,
+    /// break, return, or throw — so the loop compiles inside a try/finally
+    /// whose depth padding comes from the scope the binding lives in
+    /// (ECMA-262 §14.7.4.1 with §14.3.3).
+    fn compile_for_using(
+        &mut self,
+        kind: VarKind,
+        decls: &[VarDecl],
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        self.enter();
+        let is_async = matches!(kind, VarKind::AwaitUsing);
+        let mut entries = Vec::new();
+        for decl in decls {
+            let value = if let Some(init) = &decl.init {
+                self.compile_expr(init)?
+            } else {
+                return Err(err("using declaration requires an initializer"));
+            };
+            let method = self.reg()?;
+            let value_reg = self.reg()?;
+            let scratch = self.reg()?;
+            self.emit(Op::LoadUndef { dst: method });
+            if is_async {
+                self.emit(Op::UsingAcquireAsync {
+                    dst: method,
+                    src: value,
+                });
+            } else {
+                self.emit(Op::UsingAcquire {
+                    dst: method,
+                    src: value,
+                });
+            }
+            self.emit(Op::Move {
+                dst: value_reg,
+                src: value,
+            });
+            self.declare_binding(&decl.binding, VarKind::Const)?;
+            self.bind(&decl.binding, value, Dest::Const)?;
+            entries.push((method, value_reg, scratch));
+        }
+        let try_at = self.emit(Op::Try {
+            catch_pc: u32::MAX,
+            finally_pc: u32::MAX,
+            end_pc: 0,
+        });
+        self.compile_for_plain(test, update, body, labels)?;
+        self.emit(Op::TryEnd);
+        let finally_pc = self.here()?;
+        for (method, value_reg, scratch) in entries.iter().rev() {
+            if is_async {
+                self.emit(Op::DisposeAsync {
+                    method: *method,
+                    value: *value_reg,
+                    scratch: *scratch,
+                });
+            } else {
+                self.emit(Op::Dispose {
+                    method: *method,
+                    value: *value_reg,
+                });
+            }
+        }
+        self.emit(Op::FinallyEnd);
+        let end_pc = self.here()?;
+        let op = self.functions[self.current]
+            .ops
+            .get_mut(try_at)
+            .ok_or_else(|| err("missing try"))?;
+        if let Op::Try {
+            catch_pc,
+            finally_pc: finally_slot,
+            end_pc: end_slot,
+        } = op
+        {
+            *catch_pc = u32::MAX;
+            *finally_slot = finally_pc;
+            *end_slot = end_pc;
+        }
+        self.leave();
+        Ok(())
     }
 
     fn compile_for_plain(
@@ -1272,6 +1363,34 @@ impl Compiler {
         let pre_depth = self.env_depth;
         self.enter();
         let body_done = self.reg()?;
+        // A using head binds one resource per iteration; its disposal hooks
+        // the same per-iteration finally region as the iterator close, so
+        // normal iterations dispose exactly as abrupt ones do. The register
+        // triple is shared across iterations and reset at region entry — an
+        // acquisition failure leaves it undefined rather than double-disposing
+        // the previous iteration's resource.
+        let using_head = matches!(
+            left,
+            ForLeft::Decl {
+                kind: VarKind::Using | VarKind::AwaitUsing,
+                ..
+            }
+        );
+        let using_async = matches!(
+            left,
+            ForLeft::Decl {
+                kind: VarKind::AwaitUsing,
+                ..
+            }
+        );
+        let using_regs = if using_head {
+            let method = self.reg()?;
+            let value_reg = self.reg()?;
+            let scratch = self.reg()?;
+            Some((method, value_reg, scratch))
+        } else {
+            None
+        };
         let loop_pc = self.here()?;
         let value = self.reg()?;
         let done = self.emit(Op::IterStep {
@@ -1297,6 +1416,24 @@ impl Compiler {
             value: false,
         });
         self.bind_for_left(left, value)?;
+        if let Some((method_reg, value_reg, _)) = using_regs {
+            self.emit(Op::LoadUndef { dst: method_reg });
+            if using_async {
+                self.emit(Op::UsingAcquireAsync {
+                    dst: method_reg,
+                    src: value,
+                });
+            } else {
+                self.emit(Op::UsingAcquire {
+                    dst: method_reg,
+                    src: value,
+                });
+            }
+            self.emit(Op::Move {
+                dst: value_reg,
+                src: value,
+            });
+        }
         self.push_loop_close(
             labels,
             pre_depth,
@@ -1320,6 +1457,20 @@ impl Compiler {
         self.leave();
         let _ = self.jump(loop_pc);
         let finally_pc = self.here()?;
+        if let Some((method_reg, value_reg, scratch)) = using_regs {
+            if using_async {
+                self.emit(Op::DisposeAsync {
+                    method: method_reg,
+                    value: value_reg,
+                    scratch,
+                });
+            } else {
+                self.emit(Op::Dispose {
+                    method: method_reg,
+                    value: value_reg,
+                });
+            }
+        }
         let skip_close = self.jump_if(body_done, WHEN_TRUTHY);
         self.emit(Op::IterClose { iter });
         let after_close = self.here()?;

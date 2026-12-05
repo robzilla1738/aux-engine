@@ -2521,7 +2521,17 @@ impl<'a> Parser<'a> {
             Some(self.take_name(true, true)?)
         };
         let super_class = if self.eat_kw(Kw::Extends)? {
-            Some(Box::new(self.parse_lhs(depth + 1)?))
+            let heritage = self.parse_lhs(depth + 1)?;
+            // Heritage grammar is a LeftHandSideExpression, which never
+            // derives an arrow — the parenthesized-erase forms stay valid
+            // because Paren nodes preserve the covering (ECMA-262 §15.7.1 —
+            // `extends () => {}` does not parse, `extends (x => x)` does not
+            // either since the parens only group expressions, and arrow is
+            // not an expression the LHS grammar produces at all).
+            if matches!(heritage, Expr::Arrow(_)) {
+                return Err(self.err("class heritage must be a left-hand-side expression"));
+            }
+            Some(Box::new(heritage))
         } else {
             None
         };
@@ -2535,7 +2545,12 @@ impl<'a> Parser<'a> {
             let is_static = if self.at_kw(Kw::Static) {
                 let mark = self.mark();
                 self.advance()?;
+                // `=` joins the terminator set: a bare field literally
+                // named `static` initializes like any other property key
+                // (ECMA-262 §15.7 — the static modifier only applies ahead
+                // of a method or block, never a field declarator).
                 if self.cur.kind == Tok::LParen
+                    || self.cur.kind == Tok::Eq
                     || self.cur.kind == Tok::Semi
                     || self.cur.kind == Tok::RBrace
                 {

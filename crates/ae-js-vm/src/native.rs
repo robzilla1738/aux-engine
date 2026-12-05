@@ -7195,7 +7195,9 @@ fn array_concat<'gc>(
             // §23.1.3.1 step 5.c.iii: the result length may not pass
             // 2^53 - 1 — check before the u32 iteration truncates the count.
             if f64::from(next) + raw_len > 9007199254740991.0 {
-                return Err(vm.type_error("Array.prototype.concat result length exceeds the integer limit"));
+                return Err(
+                    vm.type_error("Array.prototype.concat result length exceeds the integer limit")
+                );
             }
             let len = value::to_uint32(raw_len);
             let mut index = 0u32;

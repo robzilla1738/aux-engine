@@ -803,13 +803,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         false,
         true,
     )?;
-    let iterator_intrinsics = install_iterator_intrinsics(
-        scope,
-        iterator_proto,
-        function_proto,
-        function_ctor,
-        string_proto,
-    )?;
+    let iterator_intrinsics =
+        install_iterator_intrinsics(scope, iterator_proto, function_proto, string_proto)?;
     let async_gen = install_async_generator_intrinsics(
         scope,
         function_proto,
@@ -10377,7 +10372,6 @@ fn install_iterator_intrinsics<'gc>(
     scope: &mut GcScope<'gc>,
     iterator_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
-    function_ctor: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
 ) -> Result<IteratorIntrinsics<'gc>, GcError> {
     // Helper methods on the shared root — every iterator inherits them.
@@ -10435,7 +10429,7 @@ fn install_iterator_intrinsics<'gc>(
 
     // %Iterator% — abstract constructor (§27.1.2.1): calling or constructing
     // with new.target === %Iterator% throws; subclassing is the use case.
-    let ctor = make_fn(scope, "Iterator", 0, N_ITERATOR_CTOR, function_ctor, true)?;
+    let ctor = make_fn(scope, "Iterator", 0, N_ITERATOR_CTOR, function_proto, true)?;
     def_gc(
         scope,
         ctor,

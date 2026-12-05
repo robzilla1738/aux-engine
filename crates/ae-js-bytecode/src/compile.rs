@@ -171,6 +171,15 @@ struct Compiler {
 
 impl Compiler {
     fn push_func(&mut self, meta: FuncMeta) -> usize {
+        // The private scope chain visible at the definition point is exactly
+        // what direct eval inside the function inherits — capture it
+        // flattened, outermost first, before the body pushes nested scopes.
+        let private_names: Vec<(String, String)> = self
+            .private_scopes
+            .iter()
+            .flatten()
+            .map(|(n, k)| (n.clone(), k.clone()))
+            .collect();
         self.functions.push(ByteFunc {
             name: meta.name,
             length: meta.length,
@@ -185,6 +194,7 @@ impl Compiler {
             script: meta.script,
             field_inits: Vec::new(),
             no_arguments: meta.no_arguments,
+            private_names,
         });
         self.functions.len() - 1
     }
@@ -1713,6 +1723,9 @@ impl Compiler {
                     // write path can detect assignment attempts exactly.
                     let private_method = matches!(key, PropKey::Private(_));
                     let key = self.compile_key_hoisted(key, key_temp.as_deref())?;
+                    if *is_static {
+                        self.emit(Op::CheckStaticKey { key });
+                    }
                     match kind {
                         MethodKind::Getter => {
                             self.emit(Op::DefGetter {
@@ -1747,6 +1760,21 @@ impl Compiler {
                 } => {
                     let init_idx =
                         self.compile_field_fn(key, init.as_ref(), key_temp.as_deref())?;
+                    // Computed static field keys face the same `prototype`
+                    // ban as methods — validate the hoisted key before the
+                    // initializer runs (ECMA-262 §15.7.14). Literal keys
+                    // already error at parse time.
+                    if *is_static {
+                        if let Some(temp) = key_temp.as_deref() {
+                            let key_name = self.name_id(temp)?;
+                            let key_reg = self.reg()?;
+                            self.emit(Op::GetName {
+                                dst: key_reg,
+                                name: key_name,
+                            });
+                            self.emit(Op::CheckStaticKey { key: key_reg });
+                        }
+                    }
                     if *is_static {
                         self.emit(Op::ArgMark);
                         let call = self.reg()?;

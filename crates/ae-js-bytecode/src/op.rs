@@ -49,6 +49,12 @@ pub struct ByteFunc {
     /// `arguments` object does not exist and eval code inheriting this context
     /// must reject `arguments` as an early error (ECMA-262 §15.7.1).
     pub no_arguments: bool,
+    /// Lexically enclosing private-name scope chain at the function's
+    /// definition point, outermost first: (textual name, compiled key)
+    /// pairs. Direct eval inside the function inherits it so `eval` source
+    /// can reference the same private elements (ECMA-262 §19.2.1.1 —
+    /// the eval's private environment is the caller's).
+    pub private_names: Vec<(String, String)>,
 }
 
 /// Compiled script and the functions it closes over.
@@ -304,6 +310,14 @@ pub enum Op {
         dst: u32,
         /// Heritage value register.
         super_reg: u32,
+    },
+    /// Throw a TypeError when a computed static class element key is the
+    /// string `prototype` (ECMA-262 §15.7.14 — the static-semantics ban on
+    /// literal keys is a parse error, but computed keys surface only at
+    /// evaluation time). Non-string keys pass through.
+    CheckStaticKey {
+        /// Key register to validate.
+        key: u32,
     },
     /// register is non-null, plain `GetName` resolution otherwise.
     GetNameRef {
@@ -769,6 +783,11 @@ impl Program {
             out.push(u8::from(func.construct));
             out.push(u8::from(func.script));
             out.push(u8::from(func.no_arguments));
+            write_u32(&mut out, u32_len(func.private_names.len()));
+            for (textual, compiled) in &func.private_names {
+                write_str(&mut out, textual);
+                write_str(&mut out, compiled);
+            }
             write_u32(&mut out, u32_len(func.field_inits.len()));
             for id in &func.field_inits {
                 write_u32(&mut out, *id);
@@ -826,6 +845,13 @@ impl Program {
             let construct = read_u8(bytes, &mut i)? == 1;
             let script = read_u8(bytes, &mut i)? == 1;
             let no_arguments = read_u8(bytes, &mut i)? == 1;
+            let private_len = read_u32(bytes, &mut i)?;
+            let mut private_names = Vec::new();
+            for _ in 0..private_len {
+                let textual = read_str(bytes, &mut i)?;
+                let compiled = read_str(bytes, &mut i)?;
+                private_names.push((textual, compiled));
+            }
             let init_len = read_u32(bytes, &mut i)?;
             let mut field_inits = Vec::new();
             for _ in 0..init_len {
@@ -850,6 +876,7 @@ impl Program {
                 script,
                 field_inits,
                 no_arguments,
+                private_names,
             });
         }
         if i != bytes.len() {
@@ -1025,6 +1052,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::GetNameRef { dst, name, ref_obj } => words.extend([70, dst, name, ref_obj]),
         Op::TemplateObject { dst, base, count } => words.extend([74, dst, base, count]),
         Op::ClassHeritage { dst, super_reg } => words.extend([75, dst, super_reg]),
+        Op::CheckStaticKey { key } => words.extend([76, key, 0]),
         Op::SetNameRef { name, ref_obj, src } => words.extend([71, name, ref_obj, src]),
         Op::ToPropKey { dst, src } => push3(words, 72, dst, src),
         Op::GetPropMemo { dst, obj, key, ck } => words.extend([73, dst, obj, key, ck]),
@@ -1215,6 +1243,13 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         75 => Op::ClassHeritage {
             dst: take(words, i)?,
             super_reg: take(words, i)?,
+        },
+        76 => Op::CheckStaticKey {
+            key: {
+                let key = take(words, i)?;
+                let _pad = take(words, i)?;
+                key
+            },
         },
         69 => Op::ResolveNameRef {
             dst: take(words, i)?,

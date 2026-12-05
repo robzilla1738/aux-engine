@@ -990,6 +990,10 @@ impl<'gc> Interp<'gc> {
                 self.write_reg(dst, iter)
             }
             Op::ForInNext { dst, iter, done_pc } => self.for_in_next(dst, iter, done_pc),
+            Op::CheckStaticKey { key } => {
+                let key_val = self.read_reg(key)?;
+                self.check_static_key(key_val)
+            }
             Op::ClassHeritage { dst, super_reg } => {
                 let super_val = self.read_reg(super_reg)?;
                 let proto = self.class_heritage_proto(super_val)?;

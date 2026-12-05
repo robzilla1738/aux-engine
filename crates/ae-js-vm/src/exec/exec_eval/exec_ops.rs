@@ -10001,6 +10001,18 @@ impl<'gc> Interp<'gc> {
         Ok(self.func_snap(value)?.constructable)
     }
 
+    /// Computed static class element keys may not be the string
+    /// `prototype` (ECMA-262 §15.7.14 — the runtime half of the ban, since
+    /// computed keys are unknowable at parse time).
+    pub(crate) fn check_static_key(&mut self, key: Val<'gc>) -> Result<(), Fail<'gc>> {
+        if let Some(text) = self.primitive_string(key)? {
+            if text == "prototype" {
+                return Err(self.type_error("static class elements may not be named 'prototype'"));
+            }
+        }
+        Ok(())
+    }
+
     /// Class heritage validation (ECMA-262 §15.7.14 steps 5-8): the
     /// non-null extends value must be a constructor, and the value of its
     /// `prototype` property must be an object or null. Returns the

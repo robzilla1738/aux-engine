@@ -173,6 +173,9 @@ pub const DECL_LET: u8 = 1;
 pub const DECL_CONST: u8 = 2;
 /// Script-level `var` / function on the global object.
 pub const DECL_GLOBAL: u8 = 3;
+/// Function-expression self-name: immutable like a `const` but silent on
+/// sloppy writes, matching CreateImmutableBinding consensus behavior.
+pub const DECL_FNNAME: u8 = 4;
 
 /// Ordinary call. `this` is `undefined` (strict callee) or the global object.
 pub const CALL: u8 = 0;
@@ -708,6 +711,10 @@ pub enum Op {
     },
     /// Push a declarative environment.
     EnterEnv,
+    /// Push a declarative environment that becomes the frame's variable
+    /// environment — the second tier of a non-simple-parameter function
+    /// (ECMA-262 §9.2.12 FunctionDeclarationInstantiation step 28).
+    EnterVarEnv,
     /// Pop a declarative environment.
     LeaveEnv,
     /// Push a `with` environment (ECMA-262 §9.1.1.2).
@@ -1178,6 +1185,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::SetSuper { key, src } => push3(words, 54, key, src),
         Op::EnterEnv => words.push(55),
         Op::LeaveEnv => words.push(56),
+        Op::EnterVarEnv => words.push(81),
         Op::EnterWith { obj } => push3(words, 57, obj, 0),
         Op::RegExp {
             dst,
@@ -1492,6 +1500,7 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         },
         55 => Op::EnterEnv,
         56 => Op::LeaveEnv,
+        81 => Op::EnterVarEnv,
         57 => {
             let obj = take(words, i)?;
             let _pad = take(words, i)?;

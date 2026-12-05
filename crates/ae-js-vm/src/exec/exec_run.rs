@@ -1221,6 +1221,7 @@ impl<'gc> Interp<'gc> {
                 self.set_super(key, value)
             }
             Op::EnterEnv => self.enter_env(false, None),
+            Op::EnterVarEnv => self.enter_var_env(),
             Op::LeaveEnv => self.leave_env(),
             Op::EnterWith { obj } => {
                 let obj = self.read_reg(obj)?;

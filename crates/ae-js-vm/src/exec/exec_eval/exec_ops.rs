@@ -12,8 +12,8 @@ use ae_js_bytecode::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, CALL_EVAL, CALL_METHOD,
-    CALL_NEW, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS,
-    UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, compile_script_with_super,
+    CALL_NEW, DECL_CONST, DECL_FNNAME, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_DEC, UN_INC,
+    UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, compile_script_with_super,
 };
 use ae_regex::RegExp;
 
@@ -85,6 +85,7 @@ struct EnvSnap<'gc> {
 
 struct BindingView {
     index: usize,
+    kind: u8,
     mutable: bool,
     initialized: bool,
     imm: u64,
@@ -3038,6 +3039,37 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
+    pub(crate) fn enter_var_env(&mut self) -> Result<(), Fail<'gc>> {
+        // Spec: ECMA-262 §9.2.12 FunctionDeclarationInstantiation — when the
+        // formals carry parameter expressions, the body's `var` bindings
+        // instantiate in a fresh declarative environment BELOW the parameter
+        // environment, so closures created by parameter initializers never
+        // observe them. The first-enter rule in enter_env cannot express
+        // this second tier, so the frame variable environment moves here
+        // explicitly; later nested-block enters must not, which the
+        // first_env_done flag already guarantees.
+        self.enter_env(false, None)?;
+        let env = self
+            .envs
+            .last()
+            .copied()
+            .ok_or_else(|| host("no environment"))?;
+        // The variable-environment walk keys off the `derived` marker — only
+        // boundary environments carry it — so the new tier must take the
+        // marker itself; the parameter environment keeps its own copy of the
+        // flag without harm since the walk stops at the first boundary it
+        // finds. The frame slot stays in step for the eval machinery, which
+        // reads it directly rather than walking.
+        self.scope
+            .mutate_cell(env, |cell, _| {
+                cell.derived = true;
+            })
+            .map_err(fail_gc)?;
+        let frame = self.frames.last_mut().ok_or_else(|| host("no frame"))?;
+        frame.var_env = VariableEnv::Declarative(env);
+        Ok(())
+    }
+
     pub(crate) fn leave_env(&mut self) -> Result<(), Fail<'gc>> {
         let floor = self
             .frames
@@ -3052,7 +3084,7 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn declare(&mut self, name: &str, kind: u8) -> Result<(), Fail<'gc>> {
-        if kind == DECL_LET || kind == DECL_CONST {
+        if kind == DECL_LET || kind == DECL_CONST || kind == DECL_FNNAME {
             let env = self
                 .envs
                 .last()
@@ -3081,9 +3113,14 @@ impl<'gc> Interp<'gc> {
             let bind_kind = if kind == DECL_CONST {
                 BIND_CONST
             } else {
+                // Function-expression self-names are immutable through the
+                // mutable flag alone — their kind stays lexical so the write
+                // path can tell them apart from `const`, whose writes throw
+                // even in sloppy mode (ECMA-262 §9.1.1.1.3 consensus).
                 BIND_LET
             };
-            return self.add_binding(env, name, bind_kind, kind != DECL_CONST, false);
+            let mutable = kind == DECL_LET;
+            return self.add_binding(env, name, bind_kind, mutable, false);
         }
         if kind == DECL_VAR || kind == DECL_GLOBAL {
             let eval_target = self
@@ -3307,11 +3344,16 @@ impl<'gc> Interp<'gc> {
                 );
             }
             if !view.mutable {
-                // Immutable bindings throw on every write regardless of the
-                // enclosing mode — the strict-conditional reading of
-                // SetMutableBinding does not match consensus behavior, and
-                // test262 expects TypeError in sloppy mode too.
-                return Err(self.type_error(&format!("Assignment to constant variable '{name}'")));
+                // `const` writes throw in either mode, but every other
+                // immutable binding — function-expression self-names in
+                // particular — throws only for strict references and is a
+                // silent no-op in sloppy mode (ECMA-262 §9.1.1.1.3).
+                if view.kind == BIND_CONST || self.frame_strict() {
+                    return Err(
+                        self.type_error(&format!("Assignment to constant variable '{name}'"))
+                    );
+                }
+                return Ok(());
             }
             return self.write_binding(env, index, value, true);
         }
@@ -3343,12 +3385,17 @@ impl<'gc> Interp<'gc> {
                     )));
                 }
                 if !view.mutable {
-                    // Immutable bindings throw on every write regardless of
-                    // the enclosing mode — see the memoized write path for
-                    // the consensus-behavior note.
-                    return Err(
-                        self.type_error(&format!("Assignment to constant variable '{name}'"))
-                    );
+                    // `const` writes throw in either mode, but every other
+                    // immutable binding — function-expression self-names in
+                    // particular — follows SetMutableBinding literally: the
+                    // write throws only when the reference is strict and is
+                    // silently ignored otherwise (ECMA-262 §9.1.1.1.3).
+                    if view.kind == BIND_CONST || self.frame_strict() {
+                        return Err(
+                            self.type_error(&format!("Assignment to constant variable '{name}'"))
+                        );
+                    }
+                    return Ok(());
                 }
                 self.write_binding(env, index, value, true)
             }
@@ -9897,6 +9944,7 @@ impl<'gc> Interp<'gc> {
         };
         Ok(BindingView {
             index,
+            kind: binding.kind,
             mutable: binding.mutable,
             initialized: binding.initialized,
             imm: binding.slot.imm,

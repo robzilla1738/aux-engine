@@ -14,9 +14,9 @@ use crate::op::{
     BIN_ADD, BIN_AND, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_EVAL,
-    CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_GLOBAL, DECL_LET, DECL_VAR, Op, Program,
-    UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF, WHEN_FALSY,
-    WHEN_NOT_NULLISH, WHEN_TRUTHY,
+    CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_FNNAME, DECL_GLOBAL, DECL_LET, DECL_VAR, Op,
+    Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_TYPEOF, UN_VOID, WHEN_DEF,
+    WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_TRUTHY,
 };
 
 /// The script cannot be lowered. The message names the construct.
@@ -401,6 +401,11 @@ impl Compiler {
         self.env_depth += 1;
     }
 
+    fn enter_var_env(&mut self) {
+        self.emit(Op::EnterVarEnv);
+        self.env_depth += 1;
+    }
+
     fn leave(&mut self) {
         self.emit(Op::LeaveEnv);
         self.env_depth -= 1;
@@ -426,16 +431,7 @@ impl Compiler {
         self.skip_fn.clear();
         self.copy_fn.clear();
         if kind != ScopeKind::Block {
-            let mut vars = Vec::new();
-            // The scope's own lexical declarations intervene between nested
-            // block functions and the variable environment exactly as they do
-            // in block validation — their suppression belongs in collection.
-            let mut own_lexicals = Vec::new();
-            for stmt in stmts {
-                lexical_names(stmt, strict, &mut own_lexicals);
-            }
-            let own_names: Vec<String> = own_lexicals.into_iter().map(|(name, _)| name).collect();
-            collect_vars_blocked(stmts, &mut vars, strict, &own_names);
+            let vars = collect_scope_var_names(stmts, strict);
             let mut seen = Vec::new();
             for name in vars {
                 if seen.iter().any(|found| found == &name) {
@@ -2901,10 +2897,26 @@ impl Compiler {
         // throughout the body, shadowed by parameters and body declarations.
         if expression && matches!(role, Role::Function) {
             if let Some(name) = func.name.clone() {
-                self.declare(&name, DECL_CONST)?;
-                let this_fn = self.reg()?;
-                self.emit(Op::Callee { dst: this_fn });
-                self.init_name(&name, this_fn)?;
+                // ECMA-262 §9.2.4 — the self-name lives in an intermediate
+                // environment OUTSIDE the parameter environment, so a formal
+                // of the same name shadows it for the entire body. A fully
+                // shadowed binding is unobservable, which makes skipping the
+                // declaration exact whenever a parameter collides — including
+                // inside parameter defaults, where the shadowing parameter
+                // binding is what every lookup would find anyway.
+                let mut shadowing: Vec<String> = Vec::new();
+                for param in &func.params {
+                    param_binding_names(&param.binding, &mut shadowing);
+                }
+                if let Some(rest) = &func.rest {
+                    param_binding_names(rest, &mut shadowing);
+                }
+                if !shadowing.iter().any(|param| param == &name) {
+                    self.declare(&name, DECL_FNNAME)?;
+                    let this_fn = self.reg()?;
+                    self.emit(Op::Callee { dst: this_fn });
+                    self.init_name(&name, this_fn)?;
+                }
             }
         }
         if !arrow {
@@ -2921,6 +2933,44 @@ impl Compiler {
             }
         }
         self.bind_params(func)?;
+        // ECMA-262 §9.2.12 FunctionDeclarationInstantiation step 28: with a
+        // non-simple parameter list the body's var bindings instantiate in a
+        // fresh variable environment BELOW the parameter environment, so
+        // closures created by parameter initializers do not observe them.
+        // Var names colliding with parameter names initialize with the
+        // parameter's value — a copy, since the binding is distinct.
+        let non_simple = func.rest.is_some()
+            || func.params.iter().any(|param| {
+                param.default.is_some() || !matches!(param.binding, Binding::Ident(_))
+            });
+        if non_simple && !func.body.is_empty() {
+            let strict = self.functions[self.current].strict;
+            let vars = collect_scope_var_names(&func.body, strict);
+            let mut param_names = Vec::new();
+            for param in &func.params {
+                param_binding_names(&param.binding, &mut param_names);
+            }
+            if let Some(rest) = &func.rest {
+                param_binding_names(rest, &mut param_names);
+            }
+            self.enter_var_env();
+            let mut copied: Vec<String> = Vec::new();
+            for name in vars {
+                if copied.iter().any(|done| done == &name) {
+                    continue;
+                }
+                if param_names.iter().any(|param| param == &name) {
+                    copied.push(name.clone());
+                    // The read must precede the declaration: once the variable
+                    // environment carries its own binding the name resolves
+                    // there instead of the parameter environment, and the copy
+                    // would read its own uninitialized slot.
+                    let value = self.compile_expr(&Expr::Ident(name.clone()))?;
+                    self.declare(&name, DECL_VAR)?;
+                    self.init_name(&name, value)?;
+                }
+            }
+        }
         if func.is_generator {
             // Spec: ECMA-262 §27.3.1.1 — parameter binding initialization and
             // declaration instantiation complete eagerly at call time; the
@@ -4929,6 +4979,23 @@ fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<(String, bool)>) {
 /// `var` declarations hoist regardless; the suppression applies only to the
 /// function hoists. Catch parameters do not suppress — their interleaving is
 /// the separate §B.3.4 mechanism.
+/// Collect the `var`-declared names a function or script scope instantiates:
+/// the same blocked-by-lexical collection compile_scope performs, shared so
+/// the parameter-copy pass declares exactly the set the body will.
+fn collect_scope_var_names(stmts: &[Stmt], strict: bool) -> Vec<String> {
+    // The scope's own lexical declarations intervene between nested block
+    // functions and the variable environment exactly as they do in block
+    // validation — their suppression belongs in collection.
+    let mut own_lexicals = Vec::new();
+    for stmt in stmts {
+        lexical_names(stmt, strict, &mut own_lexicals);
+    }
+    let own_names: Vec<String> = own_lexicals.into_iter().map(|(name, _)| name).collect();
+    let mut vars = Vec::new();
+    collect_vars_blocked(stmts, &mut vars, strict, &own_names);
+    vars
+}
+
 fn collect_vars_blocked(stmts: &[Stmt], out: &mut Vec<String>, strict: bool, blocked: &[String]) {
     for stmt in stmts {
         collect_vars_stmt(stmt, out, strict, false, blocked);

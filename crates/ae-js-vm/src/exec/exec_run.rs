@@ -7,7 +7,7 @@ use ae_js_bytecode::{Constant, Op, Program};
 
 use super::{
     ABSENT, EvalOutcome, Fail, Frame, Interp, NO_DST, PKey, Pending, Phase, Val, VariableEnv,
-    VmError, host, host_gc,
+    VmError, compiled_private_key, host, host_gc,
 };
 
 pub(crate) fn fail_gc<'gc>(err: GcError) -> Fail<'gc> {
@@ -168,20 +168,6 @@ pub(crate) fn json_escape(text: &str) -> String {
     }
     out.push('"');
     out
-}
-
-/// Matches the exact shape the compiler emits for private elements:
-/// `\u{0}#name#<decimal counter>` (see `private_key` in ae-js-bytecode).
-/// Bare NUL-prefixed user keys — legal property names — must not trip the
-/// brand check, so the trailing counter is verified as decimal digits.
-fn compiled_private_key(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix('\0') else {
-        return false;
-    };
-    let Some((_, tail)) = rest.rsplit_once('#') else {
-        return false;
-    };
-    !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 impl<'gc> Interp<'gc> {

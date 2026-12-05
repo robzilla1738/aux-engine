@@ -922,6 +922,20 @@ pub(crate) enum Hint {
     String,
 }
 
+/// Matches the exact shape the compiler emits for private elements:
+/// `\u{0}#name#<decimal counter>` (see `private_key` in ae-js-bytecode).
+/// Bare NUL-prefixed user keys — legal property names — must not trip the
+/// brand check, so the trailing counter is verified as decimal digits.
+pub(crate) fn compiled_private_key(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('\0') else {
+        return false;
+    };
+    let Some((_, tail)) = rest.rsplit_once('#') else {
+        return false;
+    };
+    !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 #[derive(Clone)]
 pub(crate) enum PKey {
     Index(u32),

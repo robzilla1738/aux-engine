@@ -32,6 +32,14 @@ use crate::native::{
 };
 use crate::value::{self, TAG_UNINIT};
 
+/// ECMA-262 §9.5/§15.7.1: private element access is direct slot access that
+/// never dispatches proxy traps — the elements live on the proxy object
+/// itself, and the unguessable compiled keys can never reach user-defined
+/// trap code either way, so bypassing the dispatch is observably exact.
+fn private_keyed(key: &PKey) -> bool {
+    matches!(key, PKey::Str(text) if crate::exec::compiled_private_key(text))
+}
+
 use super::super::exec_run::{
     fail_gc, json_escape, parse_key, prop_matches, slice_units, stored_key, utf16_units, write_slot,
 };
@@ -1127,7 +1135,7 @@ impl<'gc> Interp<'gc> {
             return Ok(None);
         };
         let kind = self.kind(cell)?;
-        if kind == KIND_PROXY {
+        if kind == KIND_PROXY && !private_keyed(key) {
             return self.proxy_get_own_property(cell, key);
         }
         if kind == KIND_TYPED_ARRAY
@@ -1476,7 +1484,7 @@ impl<'gc> Interp<'gc> {
             return Ok(false);
         };
         let kind = self.kind(cell)?;
-        if kind == KIND_PROXY {
+        if kind == KIND_PROXY && !private_keyed(key) {
             return self.proxy_define_property(cell, key, desc);
         }
         if kind == KIND_TYPED_ARRAY
@@ -8354,7 +8362,7 @@ impl<'gc> Interp<'gc> {
         receiver: Val<'gc>,
     ) -> Result<Option<Val<'gc>>, Fail<'gc>> {
         let kind = self.kind(cell)?;
-        if kind == KIND_PROXY {
+        if kind == KIND_PROXY && !private_keyed(key) {
             // A proxy never falls through to its own prototype chain — the
             // trap result, or the forwarded target lookup, is final.
             return Ok(Some(self.proxy_get(cell, key, receiver)?));
@@ -8460,7 +8468,7 @@ impl<'gc> Interp<'gc> {
             }
             seen.push(raw);
             let kind = self.kind(cell)?;
-            if kind == KIND_PROXY {
+            if kind == KIND_PROXY && !private_keyed(key) {
                 return self.proxy_set(cell, key, value, receiver);
             }
             if kind == KIND_WEB_STORAGE
@@ -8584,7 +8592,7 @@ impl<'gc> Interp<'gc> {
                 return Ok(false);
             }
             seen.push(raw);
-            if self.kind(cell)? == KIND_PROXY {
+            if self.kind(cell)? == KIND_PROXY && !private_keyed(key) {
                 return self.proxy_has(cell, key);
             }
             if self.kind(cell)? == KIND_TYPED_ARRAY && self.typed_numeric_index(key).is_some() {

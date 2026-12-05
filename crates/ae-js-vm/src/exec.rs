@@ -1108,6 +1108,11 @@ pub(crate) struct Interp<'gc> {
     promise_proto: Gc<'gc, JsCell>,
     promise_ctor: Gc<'gc, JsCell>,
     pub(crate) date_proto: Gc<'gc, JsCell>,
+    /// Set only for the span of a single generator `next` drive: the
+    /// delegated iterator's result object passes through to the consumer
+    /// verbatim, so its `value` reads stay lazy exactly as YieldDelegate
+    /// specifies. The object itself roots in the cell's promise_result.
+    pub(crate) delegate_forward: bool,
     aggregate_error_proto: Gc<'gc, JsCell>,
     typed_protos: [Gc<'gc, JsCell>; 12],
     buffer_registry: ae_gc::FinalizationRegistryId,

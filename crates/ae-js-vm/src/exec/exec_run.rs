@@ -312,6 +312,7 @@ impl<'gc> Interp<'gc> {
         let typed_protos = <[_; 12]>::try_from(typed_protos)
             .map_err(|_| VmError::Host("typed prototype root missing after install".to_owned()))?;
         Ok(Self {
+            delegate_forward: false,
             scope,
             program,
             symbols,

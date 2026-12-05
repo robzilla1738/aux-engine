@@ -2677,6 +2677,15 @@ impl<'gc> Interp<'gc> {
                     .mutate_cell(gen_obj, |cell, _| cell.iter_done = false)
                     .map_err(fail_gc)?;
                 let value = self.generator_delivery(gen_obj)?;
+                if self.delegate_forward {
+                    // A delegated result object already carries its own
+                    // done/value shape — wrapping it would force the reads
+                    // the delegation deliberately deferred.
+                    self.delegate_forward = false;
+                    if self.is_object(value)? {
+                        return Ok(value);
+                    }
+                }
                 if new_state == 1 {
                     self.iter_result(value, false)
                 } else {
@@ -2755,12 +2764,18 @@ impl<'gc> Interp<'gc> {
             }
             let done_val = self.get_str(result, "done")?;
             let done = self.to_boolean(done_val)?;
-            value = self.get_str(result, "value")?;
             if done {
                 // The delegation never suspends: `yield*` evaluates to the final
                 // value directly and the body continues.
+                value = self.get_str(result, "value")?;
                 return self.write_reg(dst, value);
             }
+            // Unfinished first results pass through to the consumer verbatim,
+            // exactly like every later delegated step — the delivery slot
+            // carries the result object itself and the forward flag tells
+            // the driving `next` not to rewrap it.
+            value = result;
+            self.delegate_forward = true;
         }
         // Store the iterator record on the generator object. `home` carries
         // the iterator, the captured-target slot pair carries the next method,
@@ -3438,6 +3453,20 @@ impl<'gc> Interp<'gc> {
         }
         let done_val = self.get_str(result, "done")?;
         let done = self.to_boolean(done_val)?;
+        // ECMA-262 §14.4.4 YieldDelegate: an unfinished result passes to the
+        // consumer verbatim — reading `value` here would fire user getters
+        // before the consumer ever asks, so sync generators forward the
+        // object itself and skip the read entirely. Async generators keep
+        // the eager read: their continuation awaits the unwrapped value.
+        if !done && !self.is_async_generator(gen_obj)? {
+            self.scope
+                .mutate_cell(gen_obj, |cell, token| {
+                    write_slot(token, &mut cell.promise_result, result);
+                })
+                .map_err(fail_gc)?;
+            self.delegate_forward = true;
+            return Ok(());
+        }
         let value = self.get_str(result, "value")?;
         self.delegate_result_core(gen_obj, done, value, depth)
     }

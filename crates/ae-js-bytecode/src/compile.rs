@@ -4202,11 +4202,11 @@ impl Compiler {
                                 done_pc: 0,
                             });
                             // Live path: the iterator produced a value.
-                            let try_at = self.close_region_start();
+                            let (try_at, close_flag) = self.close_region_start()?;
                             let live_value =
                                 self.apply_default(default, value, expr_hint(target))?;
                             self.bind_assign_target(target, live_value)?;
-                            self.close_region_end(try_at, iter)?;
+                            self.close_region_end(try_at, close_flag, iter)?;
                             if last && rest.is_none() {
                                 self.emit(Op::IterClose { iter });
                             }
@@ -4323,37 +4323,58 @@ impl Compiler {
     /// exceptions from target evaluation, defaults, or nested binding close
     /// the iterator before propagating (ECMA-262 §14.3.3.1, §13.15.5.5 —
     /// the close covers `BindingInitialization`, not `IteratorStep`).
-    fn close_region_start(&mut self) -> usize {
-        self.emit(Op::Try {
+    /// Opens a close-guarded destructuring region: the try intercepts every
+    /// abrupt completion — throws exactly as generator return unwinds — and
+    /// the finally closes the pattern iterator unless the binding work
+    /// finished normally, which the flag register records (ECMA-262
+    /// §13.7.5.13 step 5 with §7.4.6).
+    fn close_region_start(&mut self) -> Result<(usize, u32), CompileError> {
+        let flag = self.reg()?;
+        self.emit(Op::LoadBool {
+            dst: flag,
+            value: false,
+        });
+        let try_at = self.emit(Op::Try {
             catch_pc: u32::MAX,
             finally_pc: u32::MAX,
             end_pc: 0,
-        })
+        });
+        Ok((try_at, flag))
     }
 
-    /// Closes a region opened by `close_region_start`: normal completion falls
-    /// through; the catch path closes the iterator and rethrows.
-    fn close_region_end(&mut self, try_at: usize, iter: u32) -> Result<(), CompileError> {
+    /// Closes a region opened by `close_region_start`: the normal path presets
+    /// the flag so the finally skips its close, while every abrupt completion
+    /// arrives with the flag still clear and closes exactly once.
+    fn close_region_end(
+        &mut self,
+        try_at: usize,
+        flag: u32,
+        iter: u32,
+    ) -> Result<(), CompileError> {
+        self.emit(Op::LoadBool {
+            dst: flag,
+            value: true,
+        });
         self.emit(Op::TryEnd);
-        let skip = self.jump(0);
-        let catch_pc = self.here()?;
+        let finally_pc = self.here()?;
+        let skip_close = self.jump_if(flag, WHEN_TRUTHY);
         self.emit(Op::IterClose { iter });
-        let exc = self.reg()?;
-        self.emit(Op::LoadException { dst: exc });
-        self.emit(Op::Throw { src: exc });
+        let after_close = self.here()?;
+        self.patch(skip_close, after_close)?;
+        self.emit(Op::FinallyEnd);
         let end_pc = self.here()?;
-        self.patch(skip, end_pc)?;
         let op = self.functions[self.current]
             .ops
             .get_mut(try_at)
             .ok_or_else(|| err("missing try"))?;
         if let Op::Try {
             catch_pc: catch_slot,
+            finally_pc: finally_slot,
             end_pc: end_slot,
-            ..
         } = op
         {
-            *catch_slot = catch_pc;
+            *catch_slot = u32::MAX;
+            *finally_slot = finally_pc;
             *end_slot = end_pc;
         }
         Ok(())
@@ -4403,14 +4424,14 @@ impl Compiler {
                         done_pc: 0,
                     });
                     if let Some(element) = element {
-                        let try_at = self.close_region_start();
+                        let (try_at, close_flag) = self.close_region_start()?;
                         let value = self.apply_default(
                             element.default.as_ref(),
                             value,
                             Self::binding_hint(&element.binding),
                         )?;
                         self.bind(&element.binding, value, dest)?;
-                        self.close_region_end(try_at, iter)?;
+                        self.close_region_end(try_at, close_flag, iter)?;
                     }
                     if last && rest.is_none() {
                         self.emit(Op::IterClose { iter });

@@ -969,6 +969,15 @@ impl Compiler {
         self.enter();
         let is_async = matches!(kind, VarKind::AwaitUsing);
         let mut entries = Vec::new();
+        // The region opens before the first acquisition: when a later
+        // initializer throws, the resources already acquired must still
+        // dispose — and the undefined-method witness in each unacquired
+        // register pair keeps the sequence exact (ECMA-262 §14.3.3.1).
+        let try_at = self.emit(Op::Try {
+            catch_pc: u32::MAX,
+            finally_pc: u32::MAX,
+            end_pc: 0,
+        });
         for decl in decls {
             let value = if let Some(init) = &decl.init {
                 self.compile_expr(init)?
@@ -998,11 +1007,6 @@ impl Compiler {
             self.bind(&decl.binding, value, Dest::Const)?;
             entries.push((method, value_reg, scratch));
         }
-        let try_at = self.emit(Op::Try {
-            catch_pc: u32::MAX,
-            finally_pc: u32::MAX,
-            end_pc: 0,
-        });
         self.compile_for_plain(test, update, body, labels)?;
         self.emit(Op::TryEnd);
         let finally_pc = self.here()?;

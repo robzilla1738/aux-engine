@@ -663,15 +663,29 @@ impl<'a> Parser<'a> {
         if self.cur_is_exact("using") {
             let mark = self.mark();
             self.advance()?;
-            // `for (using of …)` is never a declaration — the lookahead
+            // `for (using of of …)` is never a declaration — the lookahead
             // exclusion keeps the identifier-expression reading of the
-            // member-access loop shape (ECMA-262 §14.7.5 lookahead).
+            // member-access loop shape — but `for (using of = …;;)` is one,
+            // since the initializer makes the C-style production unambiguous
+            // (ECMA-262 §14.7.5 lookahead applies to the of-production only).
             let declares = matches!(self.cur.kind, Tok::Ident(_))
-                && self
-                    .ident_text()
-                    .is_some_and(|text| text != "in" && text != "of");
+                && self.ident_text().is_some_and(|text| text != "in");
             if declares {
                 let binding = self.parse_binding(depth + 1, true)?;
+                // A binding literally named `of` is only declarative when an
+                // initializer follows — every other continuation keeps the
+                // expression reading, since the of-production excludes it by
+                // lookahead and nothing else is a valid declaration tail.
+                let binding_is_of = matches!(&binding, Binding::Ident(name) if name == "of");
+                if binding_is_of && self.cur.kind != Tok::Eq {
+                    self.rewind(mark);
+                    let expr = self.parse_expression(depth + 1, false)?;
+                    if self.at_kw(Kw::In) || self.cur_is_exact("of") {
+                        return self.finish_for_each(depth, ForLeft::Expr(expr), is_await);
+                    }
+                    self.expect(Tok::Semi, "';'")?;
+                    return self.finish_c_for(depth, Some(ForInit::Expr(expr)));
+                }
                 if self.cur_is_exact("of") {
                     return self.finish_for_each(
                         depth,
@@ -687,15 +701,19 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
+                let mut decls = vec![VarDecl {
+                    binding,
+                    init: init_expr,
+                }];
+                if self.bump_if(Tok::Comma)? {
+                    decls.extend(self.parse_decl_list(depth + 1, VarKind::Using, false)?);
+                }
                 self.expect(Tok::Semi, "';'")?;
                 return self.finish_c_for(
                     depth,
                     Some(ForInit::Decl {
                         kind: VarKind::Using,
-                        decls: vec![VarDecl {
-                            binding,
-                            init: init_expr,
-                        }],
+                        decls,
                     }),
                 );
             }

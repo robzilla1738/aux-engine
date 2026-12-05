@@ -2511,8 +2511,27 @@ impl<'a> Parser<'a> {
                         continue;
                     };
                     if let Expr::Spread(inner) = item {
+                        // ECMA-262 §14.3.3: the rest element is final and
+                        // carries no initializer — both shapes parse as
+                        // ordinary expressions under the cover grammar, so
+                        // the reinterpretation rejects them here.
+                        if rest.is_some() {
+                            return Err(self.err("multiple rest elements in a binding pattern"));
+                        }
+                        if matches!(
+                            *inner,
+                            Expr::Assign {
+                                op: AssignOp::Assign,
+                                ..
+                            }
+                        ) {
+                            return Err(self.err("rest element cannot have an initializer"));
+                        }
                         rest = Some(Box::new(self.cover_binding(*inner)?));
                     } else {
+                        if rest.is_some() {
+                            return Err(self.err("rest element must be the final element"));
+                        }
                         elements.push(Some(self.cover_element(item)?));
                     }
                 }
@@ -2523,7 +2542,21 @@ impl<'a> Parser<'a> {
                 let mut rest = None;
                 for prop in props {
                     match prop {
-                        ObjProp::Spread(expr) => rest = Some(Box::new(self.cover_binding(expr)?)),
+                        ObjProp::Spread(expr) => {
+                            if rest.is_some() {
+                                return Err(self.err("multiple rest elements in a binding pattern"));
+                            }
+                            if matches!(
+                                expr,
+                                Expr::Assign {
+                                    op: AssignOp::Assign,
+                                    ..
+                                }
+                            ) {
+                                return Err(self.err("rest element cannot have an initializer"));
+                            }
+                            rest = Some(Box::new(self.cover_binding(expr)?));
+                        }
                         ObjProp::Value { key, value, .. } => {
                             let element = self.cover_element(value)?;
                             out.push(BindingProp {

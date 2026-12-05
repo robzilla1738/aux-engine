@@ -993,7 +993,7 @@ impl<'gc> Interp<'gc> {
             if kind == KIND_TYPED_ARRAY {
                 return self.typed_array_length_value(cell);
             }
-            if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+            if kind == KIND_ARRAY {
                 return Ok(self.scope.get(cell).map_err(fail_gc)?.length);
             }
         }
@@ -3918,9 +3918,14 @@ impl<'gc> Interp<'gc> {
         let arrow = meta.arrow;
         let constructable = meta.construct && !meta.arrow;
         let derived = meta.derived;
-        let cell = self.alloc_with(|token| {
+        // GetFunctionRealm capture: the interpreter's intrinsic fields are the
+        // running realm, so the global at creation time is the function's
+        // realm identity for cross-realm prototype fallback (ECMA-262 §7.3.24).
+        let realm = self.global;
+        let cell = self.alloc_with(move |token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
             cell.proto = token.field(proto);
+            cell.realm = token.field(realm);
             cell.env = token.field_option(env);
             cell.func_id = func;
             cell.name = name;
@@ -6004,6 +6009,8 @@ impl<'gc> Interp<'gc> {
         let proto = self.get_str(new_target, "prototype")?;
         if self.is_object(proto)? {
             self.set_prototype(obj, proto, true)?;
+        } else if let Some(realm_proto) = self.ctor_realm_proto_named(new_target, "Iterator")? {
+            self.set_prototype(obj, Val::from_cell(realm_proto), true)?;
         }
         Ok(obj)
     }
@@ -9535,6 +9542,25 @@ impl<'gc> Interp<'gc> {
         if let Some(proto) = custom_proto {
             self.set_prototype(function, proto, true)?;
         }
+        // GetFunctionRealm propagation (ECMA-262 §20.2.1.1): the dynamic
+        // function belongs to the constructor's realm, captured on the
+        // constructor cell at bootstrap — not the running realm whose
+        // intrinsics the compilation happened to consult.
+        if let Some(callee_cell) = callee.cell {
+            if let Some(realm) = self
+                .scope
+                .read_field(callee_cell, |c| &c.realm)
+                .map_err(fail_gc)?
+            {
+                if let Some(fn_cell) = function.cell {
+                    self.scope
+                        .mutate_cell(fn_cell, |cell, token| {
+                            cell.realm = token.field(realm);
+                        })
+                        .map_err(fail_gc)?;
+                }
+            }
+        }
         Ok(function)
     }
 
@@ -10678,10 +10704,92 @@ impl<'gc> Interp<'gc> {
         self.to_object(this)
     }
 
+    /// GetPrototypeFromConstructor's realm fallback (ECMA-262 §10.1.10 step
+    /// 3): when the constructor's own `prototype` is not an object, the
+    /// intrinsic comes from the constructor's function realm — captured as
+    /// the realm-global on the function cell at creation. The intrinsic is
+    /// named after the constructor property of the object's current
+    /// prototype, resolved as a global property of that realm. `None` means
+    /// the same-realm fast path, where the allocation default already holds.
+    pub(crate) fn ctor_realm_proto(
+        &mut self,
+        obj: Val<'gc>,
+        new_target: Val<'gc>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(target_cell) = new_target.cell else {
+            return Ok(None);
+        };
+        let Some(global) = self
+            .scope
+            .read_field(target_cell, |c| &c.realm)
+            .map_err(fail_gc)?
+        else {
+            return Ok(None);
+        };
+        if global == self.global {
+            return Ok(None);
+        }
+        let Some(obj_cell) = obj.cell else {
+            return Ok(None);
+        };
+        let Some(cur_proto) = self
+            .scope
+            .read_field(obj_cell, |c| &c.proto)
+            .map_err(fail_gc)?
+        else {
+            return Ok(None);
+        };
+        let ctor = self.get(
+            Val::from_cell(cur_proto),
+            PKey::Str("constructor".to_owned()),
+            obj,
+        )?;
+        if !self.is_object(ctor)? {
+            return Ok(None);
+        }
+        let name_val = self.get_str(ctor, "name")?;
+        let Some(name) = self.primitive_string(name_val)? else {
+            return Ok(None);
+        };
+        if name.is_empty() {
+            return Ok(None);
+        }
+        self.ctor_realm_proto_named(new_target, &name)
+    }
+    /// The name-resolved core of [`Interp::ctor_realm_proto`]: the intrinsic
+    /// constructor is the named property of the constructor's realm-global
+    /// and its `prototype` property is the cross-realm default.
+    pub(crate) fn ctor_realm_proto_named(
+        &mut self,
+        new_target: Val<'gc>,
+        name: &str,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(target_cell) = new_target.cell else {
+            return Ok(None);
+        };
+        let Some(global) = self
+            .scope
+            .read_field(target_cell, |c| &c.realm)
+            .map_err(fail_gc)?
+        else {
+            return Ok(None);
+        };
+        if global == self.global {
+            return Ok(None);
+        }
+        let intrinsic = self.get_str(Val::from_cell(global), name)?;
+        if !self.is_object(intrinsic)? {
+            return Ok(None);
+        }
+        let proto = self.get_str(intrinsic, "prototype")?;
+        Ok(proto.cell)
+    }
     fn make_instance(&mut self, new_target: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let proto_val = self.get_str(new_target, "prototype")?;
         let proto = if self.is_object(proto_val)? {
             proto_val.cell.unwrap_or(self.object_proto)
+        } else if let Some(realm_proto) = self.ctor_realm_proto_named(new_target, "Object")? {
+            realm_proto
         } else {
             self.object_proto
         };

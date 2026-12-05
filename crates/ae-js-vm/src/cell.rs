@@ -347,6 +347,9 @@ pub(crate) struct JsCell {
     pub parent: GcField<JsCell>,
     /// `with` object, iterator target, or related object.
     pub target: GcField<JsCell>,
+    /// The realm-global object captured at function creation — the
+    /// GetFunctionRealm identity for prototype fallback resolution.
+    pub realm: GcField<JsCell>,
     /// Environment bindings.
     pub bindings: Vec<Binding>,
     /// Arrow-captured `this` bits.
@@ -411,6 +414,7 @@ impl JsCell {
             home: GcField::null(),
             parent: GcField::null(),
             target: GcField::null(),
+            realm: GcField::null(),
             bindings: Vec::new(),
             captured_this_imm: value::undef(),
             captured_this: GcField::null(),
@@ -456,6 +460,7 @@ unsafe impl Trace for JsCell {
         tracer.mark_field(&self.home);
         tracer.mark_field(&self.parent);
         tracer.mark_field(&self.target);
+        tracer.mark_field(&self.realm);
         for binding in &self.bindings {
             mark_slot(&binding.slot, tracer);
         }
@@ -492,6 +497,7 @@ unsafe impl Trace for JsCell {
         updater.update_field(&mut self.home);
         updater.update_field(&mut self.parent);
         updater.update_field(&mut self.target);
+        updater.update_field(&mut self.realm);
         for binding in &mut self.bindings {
             update_slot(&mut binding.slot, updater);
         }
@@ -603,6 +609,7 @@ impl SnapshotCodec for JsCell {
         // attribute are the newest optional tails.
         out.push(u8::from(self.fn_name_deleted));
         out.push(u8::from(self.length_writable));
+        push_u32(&mut out, self.realm.raw().raw());
         Ok(out)
     }
 
@@ -742,6 +749,9 @@ impl SnapshotCodec for JsCell {
         }
         if version >= 2 && cur.i < cur.bytes.len() {
             cell.length_writable = cur.u8()? == 1;
+            if cur.i < cur.bytes.len() {
+                cell.realm = edges.field(CompressedPtr::from_raw(cur.u32()?));
+            }
         }
         if cur.i != cur.bytes.len() {
             return Err(truncated());

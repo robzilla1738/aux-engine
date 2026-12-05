@@ -2896,6 +2896,31 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
 
     let lexical = blank(scope, KIND_ENV)?;
 
+    // Realm capture for the constructor inventory: every function installed
+    // as a global property is a constructable or callable builtin of this
+    // realm, so its cell carries the realm-global for GetFunctionRealm-driven
+    // prototype fallback and Function-constructor realm propagation
+    // (ECMA-262 §7.3.24, §10.1.10).
+    let ctor_indices: Vec<usize> = scope
+        .get(global)?
+        .props
+        .iter()
+        .enumerate()
+        .filter(|(_, prop)| !prop.accessor)
+        .map(|(index, _)| index)
+        .collect();
+    for index in ctor_indices {
+        let Some(target) = scope.read_field(global, |cell| &cell.props[index].value.edge)? else {
+            continue;
+        };
+        if scope.get(target)?.kind != KIND_FUNCTION {
+            continue;
+        }
+        scope.mutate_cell(target, |cell, token| {
+            cell.realm = token.field(global);
+        })?;
+    }
+
     Ok(Boot {
         global: scope.root(global)?,
         lexical: scope.root(lexical)?,
@@ -3664,6 +3689,11 @@ pub(crate) fn apply_new_target<'gc>(
     let proto = vm.get_str(new_target, "prototype")?;
     if vm.is_object(proto)? {
         vm.set_prototype(obj, proto, true)?;
+    } else if let Some(realm_proto) = vm.ctor_realm_proto(obj, new_target)? {
+        // GetPrototypeFromConstructor step 3: a missing or non-object
+        // constructor prototype resolves the intrinsic in the constructor's
+        // own realm rather than the running one (ECMA-262 §10.1.10).
+        vm.set_prototype(obj, Val::from_cell(realm_proto), true)?;
     }
     Ok(obj)
 }

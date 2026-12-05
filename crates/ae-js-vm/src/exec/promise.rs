@@ -420,6 +420,8 @@ impl<'gc> Interp<'gc> {
         let proto_value = self.get_str(new_target, "prototype")?;
         let proto = if self.is_object(proto_value)? {
             proto_value.cell.unwrap_or(self.promise_proto)
+        } else if let Some(realm_proto) = self.ctor_realm_proto_named(new_target, "Promise")? {
+            realm_proto
         } else {
             self.promise_proto
         };

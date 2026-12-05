@@ -9796,6 +9796,9 @@ impl<'gc> Interp<'gc> {
             },
         )?;
         self.create_data_str(realm_obj, "eval", Val::from_cell(eval_fn))?;
+        // test262 host contract: the realm record's script-evaluation entry
+        // point is spelled `evalScript` — same child-realm indirect eval.
+        self.create_data_str(realm_obj, "evalScript", Val::from_cell(eval_fn))?;
         Ok(realm_obj)
     }
 

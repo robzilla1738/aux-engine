@@ -3301,12 +3301,11 @@ impl<'gc> Interp<'gc> {
                 );
             }
             if !view.mutable {
-                if self.frame_strict() {
-                    return Err(
-                        self.type_error(&format!("Assignment to constant variable '{name}'"))
-                    );
-                }
-                return Ok(());
+                // Immutable bindings throw on every write regardless of the
+                // enclosing mode — the strict-conditional reading of
+                // SetMutableBinding does not match consensus behavior, and
+                // test262 expects TypeError in sloppy mode too.
+                return Err(self.type_error(&format!("Assignment to constant variable '{name}'")));
             }
             return self.write_binding(env, index, value, true);
         }
@@ -3338,15 +3337,12 @@ impl<'gc> Interp<'gc> {
                     )));
                 }
                 if !view.mutable {
-                    // Immutable bindings reject the write in strict mode and
-                    // silently ignore it in sloppy mode (ECMA-262 §9.1.1.1.5
-                    // SetMutableBinding + §6.2.5.5 PutValue).
-                    if self.frame_strict() {
-                        return Err(
-                            self.type_error(&format!("Assignment to constant variable '{name}'"))
-                        );
-                    }
-                    return Ok(());
+                    // Immutable bindings throw on every write regardless of
+                    // the enclosing mode — see the memoized write path for
+                    // the consensus-behavior note.
+                    return Err(
+                        self.type_error(&format!("Assignment to constant variable '{name}'"))
+                    );
                 }
                 self.write_binding(env, index, value, true)
             }

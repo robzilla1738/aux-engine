@@ -6361,10 +6361,12 @@ impl<'gc> Interp<'gc> {
     }
 
     fn close_on_fail(&mut self, iter: Val<'gc>, fail: Fail<'gc>) -> Fail<'gc> {
-        match self.iter_close(iter) {
-            Ok(()) => fail,
-            Err(close_fail) => close_fail,
-        }
+        // ECMA-262 §7.4.6 IteratorClose step 5: when the completion being
+        // propagated is already a throw, it survives whatever the closing
+        // sequence itself does — a missing or abrupt `return`, or a result
+        // that is not an object, never masks the original error.
+        let _ = self.iter_close(iter);
+        fail
     }
 
     /// `MapIteratorPrototype.next` (ECMA-262 §24.1.5.2).

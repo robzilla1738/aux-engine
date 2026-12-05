@@ -869,16 +869,6 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 id: N_NUM_IS_SAFE_INTEGER,
                 length: 1,
             },
-            Method {
-                name: "parseFloat",
-                id: N_NUM_PARSE_FLOAT,
-                length: 1,
-            },
-            Method {
-                name: "parseInt",
-                id: N_NUM_PARSE_INT,
-                length: 2,
-            },
         ],
     )?;
     let boolean_ctor = ctor(
@@ -2977,6 +2967,11 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             false,
         )?;
         def_gc(scope, global, method.name, func, true, false, true)?;
+        // ECMA-262 §20.1.2.12-13: Number.parseInt/parseFloat ARE the global
+        // functions — the same object installed in both places.
+        if method.name == "parseInt" || method.name == "parseFloat" {
+            def_gc(scope, number_ctor, method.name, func, true, false, true)?;
+        }
     }
     def_gc(scope, global, "globalThis", global, true, false, true)?;
     def_num(

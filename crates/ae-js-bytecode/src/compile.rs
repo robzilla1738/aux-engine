@@ -943,6 +943,20 @@ impl Compiler {
     ) -> Result<(), CompileError> {
         reject_bare_lexical(body, self.functions[self.current].strict, true)?;
         self.reset_completion()?;
+        let lexical = matches!(
+            left,
+            ForLeft::Decl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            }
+        );
+        // Same head-evaluation TDZ scope as for-of (ECMA-262 §14.7.5.6).
+        if lexical {
+            self.enter();
+            if let ForLeft::Decl { kind, binding } = left {
+                self.declare_binding(binding, *kind)?;
+            }
+        }
         let obj = self.compile_expr(right)?;
         let iter = self.reg()?;
         self.emit(Op::ForIn { dst: iter, obj });
@@ -953,13 +967,6 @@ impl Compiler {
             iter,
             done_pc: 0,
         });
-        let lexical = matches!(
-            left,
-            ForLeft::Decl {
-                kind: VarKind::Let | VarKind::Const,
-                ..
-            }
-        );
         let outer = self.env_depth;
         if lexical {
             self.enter();
@@ -973,7 +980,11 @@ impl Compiler {
         let _ = self.jump(loop_pc);
         let end_pc = self.here()?;
         self.patch(done, end_pc)?;
-        self.finish_loop(loop_pc, end_pc)
+        let result = self.finish_loop(loop_pc, end_pc);
+        if lexical {
+            self.leave();
+        }
+        result
     }
 
     fn compile_for_of(
@@ -989,6 +1000,23 @@ impl Compiler {
         if is_await {
             return self.compile_for_await_of(left, right, body, labels);
         }
+        let lexical = matches!(
+            left,
+            ForLeft::Decl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            }
+        );
+        // Spec: ECMA-262 §14.7.5.6 (`ForIn/OfHeadEvaluation`) — a lexical head
+        // declaration instantiates its bindings in a fresh environment before
+        // the right side evaluates, so a self-referencing expression like
+        // `for (const x of [x])` reads the uninitialized binding and throws.
+        if lexical {
+            self.enter();
+            if let ForLeft::Decl { kind, binding } = left {
+                self.declare_binding(binding, *kind)?;
+            }
+        }
         let iterable = self.compile_expr(right)?;
         let iter = self.reg()?;
         self.emit(Op::GetIterator {
@@ -1002,13 +1030,6 @@ impl Compiler {
             iter,
             done_pc: 0,
         });
-        let lexical = matches!(
-            left,
-            ForLeft::Decl {
-                kind: VarKind::Let | VarKind::Const,
-                ..
-            }
-        );
         let outer = self.env_depth;
         if lexical {
             self.enter();
@@ -1023,7 +1044,11 @@ impl Compiler {
         let close_pc = self.here()?;
         self.patch(done, close_pc)?;
         let end_pc = self.here()?;
-        self.finish_loop(loop_pc, end_pc)
+        let result = self.finish_loop(loop_pc, end_pc);
+        if lexical {
+            self.leave();
+        }
+        result
     }
 
     /// `for await (… of …)` (ECMA-262 §14.7.5.7): each step calls the

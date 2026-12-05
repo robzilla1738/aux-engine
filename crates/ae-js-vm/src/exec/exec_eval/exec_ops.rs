@@ -3067,13 +3067,21 @@ impl<'gc> Interp<'gc> {
         let target_cell = target.cell.ok_or_else(|| host("object without a cell"))?;
         let handler_cell = handler.cell.ok_or_else(|| host("object without a cell"))?;
         let object_proto = self.object_proto;
-        let cell = self.alloc_with(|token| {
+        // GetFunctionRealm forwards through the proxy to its target
+        // (ECMA-262 §7.3.24 note — a proxy exotic object's realm is the
+        // target function's), so the capture copies at creation.
+        let target_realm = self
+            .scope
+            .read_field(target_cell, |object| &object.realm)
+            .map_err(fail_gc)?;
+        let cell = self.alloc_with(move |token| {
             let mut cell = JsCell::blank(KIND_PROXY);
             cell.proto = token.field(object_proto);
             cell.target = token.field(target_cell);
             cell.parent = token.field(handler_cell);
             cell.constructable = constructable;
             cell.strict = callable;
+            cell.realm = token.field_option(target_realm);
             cell
         })?;
         Ok(Val::from_cell(cell))

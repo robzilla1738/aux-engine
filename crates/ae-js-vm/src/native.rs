@@ -7167,12 +7167,13 @@ fn array_concat<'gc>(
     this: Val<'gc>,
     args: &[Val<'gc>],
 ) -> Result<Val<'gc>, Fail<'gc>> {
-    // ECMA-262 §23.1.3.1 step 1: the result comes from ArraySpeciesCreate —
-    // the constructor and @@species reads are observable, and a subclassed
-    // receiver yields a subclassed result.
-    let out = vm.array_species_create(this, 0)?;
+    // ECMA-262 §23.1.3.1 steps 1-2: the receiver coerces through ToObject
+    // before anything else — a primitive this contributes its wrapper as
+    // the first element and species resolution reads the wrapper.
+    let o = vm.to_object(this)?;
+    let out = vm.array_species_create(o, 0)?;
     let mut next = 0u32;
-    let mut parts = vec![this];
+    let mut parts = vec![o];
     parts.extend_from_slice(args);
     for part in parts {
         // ECMA-262 §22.1.3.1 IsConcatSpreadable: @@isConcatSpreadable when

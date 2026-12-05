@@ -104,8 +104,6 @@ struct FuncSnap<'gc> {
     constructable: bool,
     derived: bool,
     class_ctor: bool,
-    length: f64,
-    name: String,
     env: Option<Gc<'gc, JsCell>>,
     this_val: Val<'gc>,
     target_val: Val<'gc>,
@@ -8376,11 +8374,48 @@ impl<'gc> Interp<'gc> {
         let snap = self.func_snap(target)?;
         let proto = self.function_proto;
         let count = u32::try_from(partial.len()).unwrap_or(u32::MAX);
-        let mut length = snap.length - f64::from(count);
-        if !length.is_finite() || length < 0.0 {
+        // ECMA-262 §20.2.3.2 steps 5-12: the length and name are observable
+        // property reads on the target, not its creation-time internals —
+        // the length passes through ToIntegerOrInfinity before the partial
+        // count comes off, and a non-string name contributes nothing.
+        let mut length = if self.own_has(target, &PKey::Str("length".to_owned()))? {
+            let raw = self.get_str(target, "length")?;
+            // ECMA-262 §20.2.3.2 step 6: only a Number length participates at
+            // all — every other type falls to the zero default without any
+            // conversion attempt, so a Symbol length never throws.
+            if let Some(number) = value::as_f64(raw.bits) {
+                let converted = number.trunc();
+                if converted == f64::INFINITY {
+                    f64::INFINITY
+                } else {
+                    let reduced = converted - f64::from(count);
+                    // spec max(·, 0) collapses negative zero to positive.
+                    if reduced.is_nan() || reduced <= 0.0 {
+                        0.0
+                    } else {
+                        reduced
+                    }
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        if length.is_finite() && length < 0.0 {
             length = 0.0;
         }
-        let name = format!("bound {}", snap.name);
+        let name_val = self.get_str(target, "name")?;
+        let name = if let Some(cell) = name_val.cell {
+            if self.kind(cell)? == KIND_STRING {
+                let text = self.scope.get(cell).map_err(fail_gc)?.text.clone();
+                format!("bound {text}")
+            } else {
+                "bound ".to_owned()
+            }
+        } else {
+            "bound ".to_owned()
+        };
         let constructable = snap.constructable;
         let this_bits = bound_this.bits;
         let this_cell = bound_this.cell;
@@ -10594,8 +10629,6 @@ impl<'gc> Interp<'gc> {
             constructable,
             derived,
             class_ctor,
-            length,
-            name,
             this_imm,
             this_raw,
             target_imm,
@@ -10610,8 +10643,6 @@ impl<'gc> Interp<'gc> {
                 object.constructable,
                 object.derived,
                 object.class_ctor,
-                object.length,
-                object.name.clone(),
                 object.captured_this_imm,
                 object.captured_this.raw().raw(),
                 object.captured_target_imm,
@@ -10634,8 +10665,6 @@ impl<'gc> Interp<'gc> {
             constructable,
             derived,
             class_ctor,
-            length,
-            name,
             env,
             this_val,
             target_val,
@@ -11345,6 +11374,31 @@ impl<'gc> Interp<'gc> {
         if !self.is_callable(ctor)? {
             return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
         }
+        self.ordinary_has_instance(ctor, value)
+    }
+    /// `OrdinaryHasInstance` (ECMA-262 §20.3.3.2): bound constructors recurse
+    /// through InstanceofOperator on their target — so the target's own
+    /// @@hasInstance decides — and ordinary constructors walk the operand's
+    /// full [[GetPrototypeOf]] chain against their `prototype`.
+    pub(crate) fn ordinary_has_instance(
+        &mut self,
+        ctor: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<bool, Fail<'gc>> {
+        if !self.is_callable(ctor)? {
+            return Ok(false);
+        }
+        if let Some(cell) = ctor.cell
+            && self.scope.get(cell).map_err(fail_gc)?.native_id == crate::native::N_BOUND
+        {
+            let target = self
+                .scope
+                .read_field(cell, |object| &object.target)
+                .map_err(fail_gc)?;
+            if let Some(target) = target {
+                return self.instance_of(value, Val::from_cell(target));
+            }
+        }
         if !self.is_object(value)? {
             return Ok(false);
         }
@@ -11365,7 +11419,7 @@ impl<'gc> Interp<'gc> {
             }
             seen.push(raw);
             // OrdinaryHasInstance reads the full `[[GetPrototypeOf]]` chain
-            // (ECMA-262 §21.3.6.3 step 5) — for proxies in the chain the trap
+            // (ECMA-262 §20.3.3.2 step 5) — for proxies in the chain the trap
             // decides the reported parent rather than the stored field.
             let parent_val = self.get_prototype(Val::from_cell(cell))?;
             let Some(parent) = parent_val.cell else {

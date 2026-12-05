@@ -466,6 +466,7 @@ pub(crate) const N_ITER_WRAP_RETURN: u32 = 827;
 pub(crate) const N_SUPPRESSED_ERROR: u32 = 828;
 pub(crate) const N_ARR_TO_LOCALE_STRING: u32 = 829;
 pub(crate) const N_NUM_TO_LOCALE_STRING: u32 = 830;
+pub(crate) const N_FN_HAS_INSTANCE: u32 = 831;
 pub(crate) const N_STR_ANCHOR: u32 = 386;
 pub(crate) const N_STR_BIG: u32 = 387;
 pub(crate) const N_STR_BLINK: u32 = 388;
@@ -1127,6 +1128,26 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
                 length: 0,
             },
         ],
+    )?;
+    // %Function.prototype[@@hasInstance]% (ECMA-262 §20.2.3.5) is the one
+    // function-prototype member the specification freezes entirely —
+    // non-writable, non-enumerable, and non-configurable alike.
+    let has_instance_fn = make_fn(
+        scope,
+        "[Symbol.hasInstance]",
+        1,
+        N_FN_HAS_INSTANCE,
+        function_proto,
+        false,
+    )?;
+    def_gc_key(
+        scope,
+        function_proto,
+        Key::Sym(SYM_HAS_INSTANCE),
+        has_instance_fn,
+        false,
+        false,
+        false,
     )?;
     install(
         scope,
@@ -3223,6 +3244,10 @@ pub(crate) fn call<'gc>(
         N_FN_CALL => fn_call(vm, this, args),
         N_FN_APPLY => fn_apply(vm, this, arg(0), arg(1)),
         N_FN_BIND => fn_bind(vm, this, arg(0), &args[1.min(args.len())..]),
+        N_FN_HAS_INSTANCE => {
+            let result = vm.ordinary_has_instance(this, arg(0))?;
+            Ok(Val::bool(result))
+        }
         N_FN_TO_STRING => {
             let text = fn_to_string(vm, this)?;
             vm.new_string(&text)
@@ -4796,6 +4821,12 @@ fn fn_apply<'gc>(
     }
     let mut list = Vec::new();
     if !vm.is_nullish(arg_array) {
+        // CreateListFromArrayLike (ECMA-262 §7.3.18 step 2): anything that
+        // is neither nullish nor an object is a TypeError before the length
+        // read ever happens.
+        if !vm.is_object(arg_array)? {
+            return Err(vm.type_error("apply argument list is not an object"));
+        }
         let len = vm.length_of(arg_array)?;
         let count = value::to_uint32(len);
         for index in 0..count {

@@ -1746,6 +1746,7 @@ impl Compiler {
             }
         }
         let mut field_inits = Vec::new();
+        let mut private_installs: Vec<(String, PropKey, MethodKind)> = Vec::new();
         let mut element_temps = key_temps.into_iter();
         for element in elements {
             let key_temp = element_temps.next().flatten();
@@ -1763,6 +1764,22 @@ impl Compiler {
                     // PrivateSet step 4): install them non-writable so the
                     // write path can detect assignment attempts exactly.
                     let private_method = matches!(key, PropKey::Private(_));
+                    if private_method && !*is_static {
+                        // ECMA-262 §9.2.7 InitializeInstanceElements: instance
+                        // private methods and accessors install per-instance
+                        // during construction — not on the prototype at class
+                        // definition time. The closure object itself is created
+                        // once here and shared across every instance; the
+                        // hidden lexical temp carries it to the per-instance
+                        // installer, which runs ahead of the field
+                        // initializers.
+                        let temp = format!("\u{200c}pm{temp_index}");
+                        temp_index += 1;
+                        self.declare(&temp, DECL_LET)?;
+                        self.init_name(&temp, method)?;
+                        private_installs.push((temp, key.clone(), *kind));
+                        continue;
+                    }
                     let key = self.compile_key_hoisted(key, key_temp.as_deref())?;
                     if *is_static {
                         self.emit(Op::CheckStaticKey { key });
@@ -1865,6 +1882,14 @@ impl Compiler {
                 }
             }
         }
+        if !private_installs.is_empty() {
+            let installer = self.compile_private_installer(&private_installs)?;
+            let installer_id =
+                u32::try_from(installer).map_err(|_| err("function index overflow"))?;
+            // ECMA-262 §9.2.7: every private method installs before any field
+            // initializer runs, regardless of interleaving in source order.
+            field_inits.insert(0, installer_id);
+        }
         self.functions[ctor_idx].field_inits = field_inits;
         if pushed_private {
             self.private_scopes.pop();
@@ -1889,6 +1914,79 @@ impl Compiler {
             }
         }
         self.compile_func(func, Role::Method, None)
+    }
+
+    /// Compiles the per-instance private element installer: a synthetic
+    /// zero-argument function that defines each instance private method and
+    /// accessor on `this` in definition order. The closures are read from
+    /// the hidden lexical temps captured at class evaluation, so every
+    /// instance receives the same function objects (ECMA-262 §9.2.7).
+    fn compile_private_installer(
+        &mut self,
+        installs: &[(String, PropKey, MethodKind)],
+    ) -> Result<usize, CompileError> {
+        let idx = self.push_func(FuncMeta {
+            name: None,
+            length: 0,
+            strict: true,
+            arrow: false,
+            is_async: false,
+            is_generator: false,
+            derived: false,
+            construct: false,
+            script: false,
+            no_arguments: true,
+        });
+        let saved = self.snapshot();
+        self.current = idx;
+        self.env_depth = 0;
+        self.no_arguments = true;
+        self.loops.clear();
+        self.completing = false;
+        self.allows_super = true;
+        self.enter();
+        for (temp, key, kind) in installs {
+            let temp_id = self.intern_string(temp)?;
+            let method = self.reg()?;
+            self.emit(Op::GetName {
+                dst: method,
+                name: temp_id,
+            });
+            let this_reg = self.reg()?;
+            self.emit(Op::LoadThis { dst: this_reg });
+            let key_reg = self.compile_key_hoisted(key, None)?;
+            match kind {
+                MethodKind::Getter => {
+                    self.emit(Op::DefGetter {
+                        obj: this_reg,
+                        key: key_reg,
+                        src: method,
+                        enumerable: 0,
+                    });
+                }
+                MethodKind::Setter => {
+                    self.emit(Op::DefSetter {
+                        obj: this_reg,
+                        key: key_reg,
+                        src: method,
+                        enumerable: 0,
+                    });
+                }
+                MethodKind::Method => {
+                    self.emit(Op::DefMethod {
+                        obj: this_reg,
+                        key: key_reg,
+                        src: method,
+                        attrs: 0b1100,
+                    });
+                }
+            }
+        }
+        let ret = self.reg()?;
+        self.emit(Op::LoadUndef { dst: ret });
+        self.emit(Op::Return { src: ret });
+        self.restore(saved);
+        Ok(idx)
     }
 
     fn compile_field_fn(

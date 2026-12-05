@@ -175,6 +175,10 @@ struct Parser<'a> {
     cur: Token,
     in_async: bool,
     in_generator: bool,
+    /// Set while parsing a class static initialization block body: `await`
+    /// is a reserved identifier there even though await expressions are not
+    /// valid either (ECMA-262 §15.7.14 early errors).
+    in_static_block: bool,
     /// Set while parsing a single-statement body (`if`/`for`/`while`/`with`
     /// bodies and labels): lexical declarations are not statements, so `let`
     /// there is an identifier in sloppy mode — `for (;;) let\n{}` parses as
@@ -192,6 +196,7 @@ impl<'a> Parser<'a> {
             cur,
             in_async: false,
             in_generator: false,
+            in_static_block: false,
             no_lexical_decl: false,
         })
     }
@@ -287,7 +292,7 @@ impl<'a> Parser<'a> {
         if lexical && name == "let" {
             return Err(self.err("'let' is not a valid lexical binding name"));
         }
-        if self.in_async && name == "await" {
+        if (self.in_async || self.in_static_block) && name == "await" {
             return Err(self.err("'await' is not a valid binding name in an async function"));
         }
         if self.in_generator && name == "yield" {
@@ -1392,7 +1397,7 @@ impl<'a> Parser<'a> {
                 // use there is an early error even in sloppy mode, including
                 // the arrow-parameter form handled just below (ECMA-262
                 // §12.1.1, §13.1.1).
-                if self.in_async && owned == "await" {
+                if (self.in_async || self.in_static_block) && owned == "await" {
                     return Err(self
                         .err("'await' is not a valid identifier reference in an async function"));
                 }
@@ -1605,6 +1610,8 @@ impl<'a> Parser<'a> {
         }
         let outer_async = self.in_async;
         self.in_async = is_async;
+        let outer_static = self.in_static_block;
+        self.in_static_block = false;
         let parsed = (|| {
             if self.cur.kind == Tok::LBrace {
                 self.advance()?;
@@ -1617,6 +1624,7 @@ impl<'a> Parser<'a> {
                 Ok((Vec::new(), Some(Box::new(expr)), false))
             }
         })();
+        self.in_static_block = outer_static;
         self.in_async = outer_async;
         let (mut body, expression, strict) = parsed?;
         if strict && params_are_non_simple(&params, rest.as_deref()) {
@@ -1807,6 +1815,15 @@ impl<'a> Parser<'a> {
             if escaped_key {
                 return Err(self.err("escaped reserved word is not a valid shorthand property"));
             }
+            // Shorthand properties are identifier references — the same
+            // await/yield reservations apply as in expression position
+            // (ECMA-262 §12.1.1, §15.7.14).
+            if (self.in_async || self.in_static_block) && name == "await" {
+                return Err(self.err("'await' is not a valid shorthand property here"));
+            }
+            if self.in_generator && name == "yield" {
+                return Err(self.err("'yield' is not a valid shorthand property in a generator"));
+            }
             // Cover grammar (ECMA-262 §13.15.5): `{a = init}` is not valid in
             // an object literal but IS the destructuring shorthand with a
             // default. Parse it as an assignment-shaped value; the compiler
@@ -1855,6 +1872,16 @@ impl<'a> Parser<'a> {
             Tok::Number { value, legacy: _ } => {
                 self.advance()?;
                 Ok((PropKey::Number(value), None))
+            }
+            Tok::BigInt(text) => {
+                // Spec: ECMA-262 §12.9.4 — a BigInt literal is a valid
+                // LiteralPropertyName; its key is the decimal string value.
+                // Radix-prefixed forms canonicalize through the digit text;
+                // decimal digits are already canonical (leading zeros are
+                // impossible in a well-formed BigIntLiteral).
+                self.advance()?;
+                let key = bigint_key_text(&text);
+                Ok((PropKey::String(key), None))
             }
             Tok::Kw(kw) => {
                 let Some(name) = keyword_token_name(kw) else {
@@ -1943,6 +1970,12 @@ impl<'a> Parser<'a> {
         is_generator: bool,
     ) -> Result<Func, SyntaxError> {
         let outer_async = self.in_async;
+        // The static-block await reservation does not cross the function
+        // boundary — parameters included, since they belong to the
+        // function's own scope (ECMA-262 §15.7.14 early errors are
+        // non-recursive into function bodies).
+        let outer_static_fn = self.in_static_block;
+        self.in_static_block = false;
         let name = if method {
             None
         } else if expression {
@@ -1977,6 +2010,7 @@ impl<'a> Parser<'a> {
         let body_result = self.parse_stmt_list(depth + 1, false);
         self.in_async = outer_async;
         self.in_generator = outer_generator;
+        self.in_static_block = outer_static_fn;
         let body = body_result?;
         self.expect(Tok::RBrace, "'}'")?;
         let directive = has_use_strict(&body);
@@ -2259,7 +2293,34 @@ impl<'a> Parser<'a> {
                     // a statement list evaluated once at class definition
                     // time with `this` bound to the constructor.
                     self.advance()?;
-                    let body = self.parse_stmt_list(depth + 1, false)?;
+                    // The block body parses with fresh yield/await grammar
+                    // parameters: neither enclosing async nor generator
+                    // context reaches inside, but `await` stays reserved as
+                    // an identifier through the early-error rules.
+                    let outer_async = self.in_async;
+                    let outer_generator = self.in_generator;
+                    let outer_static = self.in_static_block;
+                    self.in_async = false;
+                    self.in_generator = false;
+                    self.in_static_block = true;
+                    // Static-block function declarations are block-level
+                    // bindings, so the statement loop needs the same
+                    // Annex-B-position lookahead bare blocks use — the
+                    // generic statement-list path deliberately leaves it off
+                    // because function-body and script top-level functions
+                    // are var-scoped instead (ECMA-262 §15.7.14, §14.2).
+                    let body_result = (|this: &mut Self| {
+                        let mut stmts = Vec::new();
+                        while this.cur.kind != Tok::RBrace && this.cur.kind != Tok::Eof {
+                            let annex = this.at_function_decl()?;
+                            stmts.push(this.parse_stmt(depth + 1, annex)?);
+                        }
+                        Ok(stmts)
+                    })(self);
+                    self.in_async = outer_async;
+                    self.in_generator = outer_generator;
+                    self.in_static_block = outer_static;
+                    let body: Vec<Stmt> = body_result?;
                     self.expect(Tok::RBrace, "'}'")?;
                     elements.push(ClassElement::StaticBlock { body });
                     continue;
@@ -3474,5 +3535,52 @@ fn is_eval_or_arguments(expr: &Expr) -> bool {
         Expr::Ident(name) => name == "eval" || name == "arguments",
         Expr::Paren(inner) => is_eval_or_arguments(inner),
         _ => false,
+    }
+}
+
+/// Canonical decimal text of a BigInt literal body (radix prefix included
+/// for non-decimal forms).  Conversion is exact digit arithmetic — decimal
+/// digits pass through, while `0x`/`0o`/`0b` forms expand through repeated
+/// multiply-add in base 10.
+fn bigint_key_text(text: &str) -> String {
+    let (radix, digits) =
+        if let Some(rest) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (16u32, rest)
+        } else if let Some(rest) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+            (8u32, rest)
+        } else if let Some(rest) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            (2u32, rest)
+        } else {
+            (10u32, text)
+        };
+    if radix == 10 {
+        return digits.to_owned();
+    }
+    let mut acc: Vec<u8> = vec![0];
+    for ch in digits.chars() {
+        let digit = u32::from(hex_val_pub(ch));
+        let mut carry = digit;
+        for slot in &mut acc {
+            let v = u32::from(*slot) * radix + carry;
+            *slot = (v % 10) as u8;
+            carry = v / 10;
+        }
+        while carry > 0 {
+            acc.push((carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    while acc.len() > 1 && *acc.last().unwrap_or(&0) == 0 {
+        acc.pop();
+    }
+    acc.iter().rev().map(|d| (b'0' + d) as char).collect()
+}
+
+fn hex_val_pub(ch: char) -> u8 {
+    match ch {
+        '0'..='9' => ch as u8 - b'0',
+        'a'..='f' => ch as u8 - b'a' + 10,
+        'A'..='F' => ch as u8 - b'A' + 10,
+        _ => 0,
     }
 }

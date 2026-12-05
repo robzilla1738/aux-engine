@@ -2527,6 +2527,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(Tok::LBrace, "'{'")?;
         let mut elements = Vec::new();
+        let mut seen_constructor = false;
         while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
             if self.bump_if(Tok::Semi)? {
                 continue;
@@ -2639,6 +2640,30 @@ impl<'a> Parser<'a> {
                     is_static,
                 });
             } else {
+                // Constructor semantics before the body parse: instance
+                // elements named `constructor` must be the one plain method
+                // of the class — special methods (getters, setters,
+                // generators, async forms) are early errors there, and a
+                // second plain constructor duplicates the first
+                // (ECMA-262 §15.7.1). Static elements named constructor are
+                // ordinary methods and never enter this accounting.
+                let instance_ctor = !is_static
+                    && matches!(
+                        &key,
+                        PropKey::Ident(text) | PropKey::String(text) if text == "constructor"
+                    );
+                if instance_ctor {
+                    if method_generator {
+                        return Err(self.err("a generator constructor is not allowed"));
+                    }
+                    if matches!(kind, MethodKind::Getter | MethodKind::Setter) {
+                        return Err(self.err("an accessor constructor is not allowed"));
+                    }
+                    if seen_constructor {
+                        return Err(self.err("duplicate constructor in class body"));
+                    }
+                    seen_constructor = true;
+                }
                 let func =
                     self.parse_method_body(depth + 1, name_hint, method_async, method_generator)?;
                 // ECMA-262 §14.3.8/§14.3.9 early errors: getters take no

@@ -2978,7 +2978,7 @@ pub(crate) fn call<'gc>(
             arg(1),
             new_target,
         ),
-        N_REGEXP => regexp_ctor(vm, arg(0), arg(1)),
+        N_REGEXP => regexp_ctor(vm, arg(0), arg(1), new_target),
         N_RE_G_FLAGS => vm.regexp_flags_getter(this),
         N_RE_G_SOURCE => vm.regexp_source_getter(this),
         N_RE_G_GLOBAL => vm.regexp_flag_getter(this, 'g'),
@@ -3735,29 +3735,35 @@ fn regexp_ctor<'gc>(
     vm: &mut Interp<'gc>,
     pattern: Val<'gc>,
     flags: Val<'gc>,
+    new_target: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     // ECMA-262 §22.2.4.1: a regexp pattern donates its source in every case;
     // the flags come from the argument when given, else from the pattern.
-    if vm.is_regexp_spec(pattern)? {
+    let made = if vm.is_regexp_spec(pattern)? {
         let (source, pattern_flags) = vm.regexp_source(pattern)?;
         let flag = if vm.is_undefined(flags) {
             pattern_flags
         } else {
             vm.to_string(flags)?
         };
-        return vm.new_regexp(&source, &flag);
-    }
-    let source = if vm.is_undefined(pattern) {
-        String::new()
+        vm.new_regexp(&source, &flag)?
     } else {
-        vm.to_string(pattern)?
+        let source = if vm.is_undefined(pattern) {
+            String::new()
+        } else {
+            vm.to_string(pattern)?
+        };
+        let flag = if vm.is_undefined(flags) {
+            String::new()
+        } else {
+            vm.to_string(flags)?
+        };
+        vm.new_regexp(&source, &flag)?
     };
-    let flag = if vm.is_undefined(flags) {
-        String::new()
-    } else {
-        vm.to_string(flags)?
-    };
-    vm.new_regexp(&source, &flag)
+    // OrdinaryCreateFromConstructor: subclassed construction receives its
+    // prototype from newTarget.prototype — a `class R extends RegExp`
+    // instance must chain through R.prototype so subclass methods resolve.
+    apply_new_target(vm, made, new_target)
 }
 
 fn symbol_ctor<'gc>(

@@ -3967,8 +3967,18 @@ impl<'gc> Interp<'gc> {
         self.write_index(state, 7, padding)?;
         if mode == "longest" && !self.is_undefined(padding) {
             let pair_count = self.length_of(pairs)? as u32;
-            let drained = self.zip_drain_padding(padding, pair_count)?;
-            self.write_index(state, 10, drained)?;
+            match self.zip_drain_padding(padding, pair_count) {
+                Ok(drained) => {
+                    self.write_index(state, 10, drained)?;
+                }
+                Err(fail) => {
+                    // Construction failure closes every input already
+                    // resolved, in reverse order; close errors are ignored
+                    // in favour of the original (iterator-zip proposal).
+                    let _ = self.zip_close_reverse(pairs, pair_count, 0);
+                    return Err(fail);
+                }
+            }
         }
         Ok(helper)
     }
@@ -4584,6 +4594,12 @@ impl<'gc> Interp<'gc> {
                     dones.push(done);
                     values.push(value);
                     if mode == "shortest" && done {
+                        break;
+                    }
+                    if mode == "strict" && dones.len() > 1 && dones[0] != done {
+                        // strict: the round ends at the first input whose
+                        // completion disagrees with an earlier input — the
+                        // length mismatch is a TypeError after closing.
                         break;
                     }
                 }

@@ -301,6 +301,16 @@ pub enum Op {
         /// Source register.
         src: u32,
     },
+    /// Convert a value to a property key once, memoizing the conversion of
+    /// a computed member key so a compound assignment's read and write share
+    /// it (ECMA-262 §6.2.5.4/5 — `[[ReferencedName]]` conversion happens at
+    /// first use and is then fixed in the reference).
+    ToPropKey {
+        /// Destination register.
+        dst: u32,
+        /// Source register holding the unevaluated-key value.
+        src: u32,
+    },
     /// Annex-B block-function copy: write the nearest *var* binding of the
     /// name, skipping intervening declarative bindings — a no-op when no var
     /// binding exists because the hoist was suppressed (ECMA-262 §B.3.2).
@@ -977,6 +987,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::ResolveNameRef { dst, name } => push3(words, 69, dst, name),
         Op::GetNameRef { dst, name, ref_obj } => words.extend([70, dst, name, ref_obj]),
         Op::SetNameRef { name, ref_obj, src } => words.extend([71, name, ref_obj, src]),
+        Op::ToPropKey { dst, src } => push3(words, 72, dst, src),
         Op::TypeofName { dst, name } => push3(words, 15, dst, name),
         Op::DeleteName { dst, name } => push3(words, 16, dst, name),
         Op::Declare { name, kind } => push3(words, 17, name, u32::from(kind)),
@@ -1144,6 +1155,10 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         },
         68 => Op::SetVarName {
             name: take(words, i)?,
+            src: take(words, i)?,
+        },
+        72 => Op::ToPropKey {
+            dst: take(words, i)?,
             src: take(words, i)?,
         },
         69 => Op::ResolveNameRef {

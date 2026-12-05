@@ -3203,14 +3203,34 @@ impl<'gc> Interp<'gc> {
         }
     }
 
-    /// `ResolveNameRef` — memoize the object base of an identifier reference
-    /// created once for a compound or logical assignment (ECMA-262 §13.15.2).
-    /// Declarative bindings cannot disappear mid-operation, so only object
-    /// environments — `with` objects and the global object — need capture.
+    /// `ToPropKey` — convert a value to the property-key representation used
+    /// for memoized member references: symbols pass through, everything else
+    /// becomes a string (ECMA-262 §7.1.19, applied once per reference).
+    pub(crate) fn prop_key_val(&mut self, val: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let prim = if self.is_object(val)? {
+            self.to_primitive(val, Hint::String)?
+        } else {
+            val
+        };
+        if self.symbol_id(prim).is_some() || self.is_string(prim)? {
+            return Ok(prim);
+        }
+        let text = self.to_string(prim)?;
+        self.new_string(&text)
+    }
+
+    /// `ResolveNameRef` — memoize the base of an identifier reference created
+    /// once for a compound or logical assignment (ECMA-262 §13.15.2). Object
+    /// bases (`with` objects, the global object) capture the object itself;
+    /// declarative bindings capture the environment cell — bindings are
+    /// push-only within an environment, so the cell plus a fresh env-local
+    /// name lookup exactly reproduces the original reference even when a
+    /// sloppy direct eval introduces a shadowing binding mid-operation
+    /// (ECMA-262 §19.2.1.3).
     pub(crate) fn resolve_name_ref(&mut self, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
         match self.lookup(name)? {
             Some(Found::Object(obj)) => Ok(obj),
-            Some(Found::Binding { .. }) => Ok(Val::null()),
+            Some(Found::Binding { env, .. }) => Ok(Val::from_cell(env)),
             None => {
                 let global = self.global_val();
                 let key = parse_key(name);
@@ -3231,10 +3251,29 @@ impl<'gc> Interp<'gc> {
         name: &str,
         base: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        if let Some(env) = self.env_cell_of(base)? {
+            let Some(index) = self.find_binding(env, name)? else {
+                return Err(host("memoized binding missing"));
+            };
+            return self.read_binding(env, index, true);
+        }
         if self.is_object(base)? {
             return self.get_str(base, name);
         }
         self.get_name(name)
+    }
+
+    /// The environment cell behind a memoized reference capsule, if the
+    /// capsule is one — environment cells carry `KIND_ENV` and never reach
+    /// script-observable object positions, so the kind test is exact.
+    fn env_cell_of(&self, val: Val<'gc>) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(cell) = val.cell else {
+            return Ok(None);
+        };
+        if self.kind(cell)? == KIND_ENV {
+            return Ok(Some(cell));
+        }
+        Ok(None)
     }
 
     pub(crate) fn set_name_ref(
@@ -3243,6 +3282,26 @@ impl<'gc> Interp<'gc> {
         base: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
+        if let Some(env) = self.env_cell_of(base)? {
+            let Some(index) = self.find_binding(env, name)? else {
+                return Err(host("memoized binding missing"));
+            };
+            let view = self.binding_view(env, index)?;
+            if !view.initialized {
+                return Err(
+                    self.reference_error(&format!("Cannot access '{name}' before initialization"))
+                );
+            }
+            if !view.mutable {
+                if self.frame_strict() {
+                    return Err(
+                        self.type_error(&format!("Assignment to constant variable '{name}'"))
+                    );
+                }
+                return Ok(());
+            }
+            return self.write_binding(env, index, value, true);
+        }
         if self.is_object(base)? {
             let strict = self.frame_strict();
             if strict {

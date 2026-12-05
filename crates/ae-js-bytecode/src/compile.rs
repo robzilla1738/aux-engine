@@ -3071,11 +3071,13 @@ impl Compiler {
                         ));
                     }
                     let key = self.compile_expr(property)?;
-                    return Ok(Place::Super { key });
+                    let ck = self.reg()?;
+                    return Ok(Place::Super { key, ck });
                 }
                 let object = self.compile_expr(object)?;
                 let key = self.compile_expr(property)?;
-                Ok(Place::Prop { object, key })
+                let ck = self.reg()?;
+                Ok(Place::Prop { object, key, ck })
             }
             _ => Err(err("invalid update target")),
         }
@@ -3093,18 +3095,26 @@ impl Compiler {
                 });
                 Ok(dst)
             }
-            Place::Prop { object, key } => {
+            Place::Prop { object, key, ck } => {
+                self.emit(Op::ToPropKey {
+                    dst: *ck,
+                    src: *key,
+                });
                 let dst = self.reg()?;
                 self.emit(Op::GetProp {
                     dst,
                     obj: *object,
-                    key: *key,
+                    key: *ck,
                 });
                 Ok(dst)
             }
-            Place::Super { key } => {
+            Place::Super { key, ck } => {
+                self.emit(Op::ToPropKey {
+                    dst: *ck,
+                    src: *key,
+                });
                 let dst = self.reg()?;
-                self.emit(Op::GetSuper { dst, key: *key });
+                self.emit(Op::GetSuper { dst, key: *ck });
                 Ok(dst)
             }
         }
@@ -3121,16 +3131,16 @@ impl Compiler {
                 });
                 Ok(())
             }
-            Place::Prop { object, key } => {
+            Place::Prop { object, ck, .. } => {
                 self.emit(Op::SetProp {
                     obj: *object,
-                    key: *key,
+                    key: *ck,
                     src,
                 });
                 Ok(())
             }
-            Place::Super { key } => {
-                self.emit(Op::SetSuper { key: *key, src });
+            Place::Super { ck, .. } => {
+                self.emit(Op::SetSuper { key: *ck, src });
                 Ok(())
             }
         }
@@ -3539,9 +3549,14 @@ enum Place {
     Prop {
         object: u32,
         key: u32,
+        /// Converted-key register: `read_place` fills it with the memoized
+        /// property key so the write shares one conversion (ECMA-262
+        /// §6.2.5.4 — `[[ReferencedName]]` is converted once per reference).
+        ck: u32,
     },
     Super {
         key: u32,
+        ck: u32,
     },
 }
 

@@ -655,6 +655,11 @@ impl<'gc> Interp<'gc> {
                 let value = self.read_reg(src)?;
                 self.set_name(&name, value)
             }
+            Op::ToPropKey { dst, src } => {
+                let value = self.read_reg(src)?;
+                let key = self.prop_key_val(value)?;
+                self.write_reg(dst, key)
+            }
             Op::SetVarName { name, src } => {
                 let name = self.const_str(name)?;
                 let value = self.read_reg(src)?;

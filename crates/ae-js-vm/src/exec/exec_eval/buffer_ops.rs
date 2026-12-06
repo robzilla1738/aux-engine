@@ -2017,20 +2017,31 @@ impl<'gc> Interp<'gc> {
     }
 
     fn dv_buffer(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // The buffer getter carries no detachment check at all — the buffer
+        // object itself is the answer however it stands (ECMA-262 §25.3.4.1).
         let view = self.data_receiver(this)?;
-        self.require_attached(view.buffer)?;
         Ok(Val::from_cell(view.buffer))
     }
 
     fn dv_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // IsViewOutOfBounds leniency: detached or resized-out views report
+        // +0 rather than throwing (ECMA-262 §25.3.4.2).
         let view = self.data_receiver(this)?;
-        self.require_attached(view.buffer)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(Val::number(0.0));
+        }
         Ok(Val::number(self.data_len(&view)? as f64))
     }
 
     fn dv_byte_offset(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let view = self.data_receiver(this)?;
-        self.require_attached(view.buffer)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(Val::number(0.0));
+        }
+        let info = self.buf_of(view.buffer)?;
+        if view.offset > info.len {
+            return Ok(Val::number(0.0));
+        }
         Ok(Val::number(view.offset as f64))
     }
 

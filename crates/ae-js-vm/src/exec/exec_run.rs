@@ -90,7 +90,11 @@ pub(crate) fn canonical_numeric_index(text: &str) -> Option<f64> {
 }
 
 pub(crate) fn numeric_text(text: &str) -> f64 {
-    let text = text.trim_matches(char::is_whitespace);
+    // ECMA-262 §7.1.4.1.1 trims StrWhiteSpace, which is the Unicode
+    // White_Space union PLUS U+FEFF (the zero-width no-break space) — the
+    // Rust `char::is_whitespace` property omits it, so the trim set is
+    // spelled out here rather than widened through the std property.
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     if text.is_empty() {
         return 0.0;
     }

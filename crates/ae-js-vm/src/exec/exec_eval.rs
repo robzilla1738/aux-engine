@@ -50,7 +50,20 @@ impl<'gc> Interp<'gc> {
         }
         let name = self.get_str(value, "name")?;
         let name = if self.is_undefined(name) {
-            "Error".to_owned()
+            // Non-error objects carry no `name` — harness constructors like
+            // Test262Error still identify through the constructor, exactly as
+            // the reference runners match negative expectations.
+            let ctor = self.get_str(value, "constructor")?;
+            if self.is_object(ctor)? {
+                let ctor_name = self.get_str(ctor, "name")?;
+                if self.is_undefined(ctor_name) {
+                    "Error".to_owned()
+                } else {
+                    self.to_string(ctor_name)?
+                }
+            } else {
+                "Error".to_owned()
+            }
         } else {
             self.to_string(name)?
         };

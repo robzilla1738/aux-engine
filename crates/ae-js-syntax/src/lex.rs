@@ -164,6 +164,11 @@ pub(crate) struct Lexer<'a> {
     src: &'a str,
     i: usize,
     template: bool,
+    /// Whether any real token has been emitted — before the first one the
+    /// file-start run of whitespace and comments still counts as the start
+    /// of the source text, where annex-B `-->` comments open freely
+    /// (ECMA-262 §B.1.3).
+    seen_token: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -172,6 +177,7 @@ impl<'a> Lexer<'a> {
             src,
             i: 0,
             template: false,
+            seen_token: false,
         }
     }
 
@@ -200,11 +206,15 @@ impl<'a> Lexer<'a> {
             '`' => {
                 self.bump();
                 self.template = true;
+                self.seen_token = true;
                 return self.read_template_chunk_from(newline_before, offset);
             }
             '/' if regexp => self.read_regexp()?,
             _ => self.read_token(ch)?,
         };
+        if !matches!(kind, Tok::Eof) {
+            self.seen_token = true;
+        }
         Ok(Token {
             kind,
             newline_before,
@@ -1055,16 +1065,7 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
-            if ch == '-' && newline && self.starts_with("-->") {
-                while let Some(c) = self.peek() {
-                    if is_line_terminator(c) {
-                        break;
-                    }
-                    self.bump();
-                }
-                continue;
-            }
-            if self.i == 0 && ch == '-' && self.starts_with("-->") {
+            if ch == '-' && (newline || !self.seen_token) && self.starts_with("-->") {
                 while let Some(c) = self.peek() {
                     if is_line_terminator(c) {
                         break;

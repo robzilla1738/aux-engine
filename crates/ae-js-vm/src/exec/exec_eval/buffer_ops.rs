@@ -1636,11 +1636,16 @@ impl<'gc> Interp<'gc> {
         let offset = self.exact_len(view.offset + from * size)?;
         let count = self.exact_len(to.saturating_sub(from))?;
         let buffer = Val::from_cell(view.buffer);
-        self.species_create(
-            this,
-            view.kind,
-            vec![buffer, Val::number(offset), Val::number(count)],
-        )
+        // Length-tracking receivers with no end argument forward just the
+        // buffer and byte offset — the constructor then tracks the backing
+        // the same way the receiver did — while every other shape passes
+        // the explicit element count (ECMA-262 §23.2.3.27 steps 15-17).
+        let args = if is_auto_length(view.stored) && !has_end {
+            vec![buffer, Val::number(offset)]
+        } else {
+            vec![buffer, Val::number(offset), Val::number(count)]
+        };
+        self.species_create(this, view.kind, args)
     }
 
     /// Spec: ECMA-262 §23.2.3.27. The result uses the receiver's constructor.

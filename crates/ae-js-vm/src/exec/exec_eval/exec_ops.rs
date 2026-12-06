@@ -9361,7 +9361,11 @@ impl<'gc> Interp<'gc> {
                     BIN_MUL => a * b,
                     BIN_DIV => a / b,
                     BIN_REM => a % b,
-                    BIN_POW => a.powf(b),
+                    // Spec: ECMA-262 Number::exponentiate — JavaScript
+                    // deviates from IEEE `pow` whenever the exponent is
+                    // infinite: `abs(base) == 1` is NaN rather than 1, and
+                    // the magnitude cases pick the inverse pole.
+                    BIN_POW => number_exponentiate(a, b),
                     BIN_SHL => f64::from(value::to_int32(a).wrapping_shl(amount)),
                     BIN_SHR => f64::from(value::to_int32(a).wrapping_shr(amount)),
                     BIN_USHR => f64::from(value::to_uint32(a).wrapping_shr(amount)),
@@ -12319,6 +12323,26 @@ impl<'gc> Interp<'gc> {
         }
         Ok(false)
     }
+}
+
+/// Spec: ECMA-262 Number::exponentiate. IEEE `pow` answers 1 for
+/// `pow(±1, ±∞)`; JavaScript answers NaN, and the infinite-exponent
+/// magnitude cases are spelled out rather than inherited.
+fn number_exponentiate(base: f64, exponent: f64) -> f64 {
+    if exponent.is_infinite() {
+        let magnitude = base.abs();
+        if magnitude == 1.0 {
+            return f64::NAN;
+        }
+        if exponent.is_sign_positive() {
+            if magnitude < 1.0 {
+                return 0.0;
+            }
+        } else if magnitude > 1.0 {
+            return 0.0;
+        }
+    }
+    base.powf(exponent)
 }
 
 fn string_length(text: &str) -> f64 {

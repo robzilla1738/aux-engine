@@ -168,6 +168,7 @@ struct Mark {
     i: usize,
     template: bool,
     cur: Token,
+    braces: usize,
 }
 
 struct Parser<'a> {
@@ -190,6 +191,14 @@ struct Parser<'a> {
     /// if/iteration bodies only, so the with production rejects every
     /// function declaration form outright (ECMA-262 §14.11 with §B.3.4).
     no_fn_decl: bool,
+    /// Regex/division disambiguation: one entry per `{` in flight, `true`
+    /// when the brace was lexed in expression-start position — object
+    /// literals and destructuring are values, so a `/` after their closing
+    /// brace divides; block-end braces still allow a regex to follow.
+    brace_stack: Vec<bool>,
+    /// The regex flag the most recent lexer read used — the classification
+    /// of whatever token that read produced.
+    last_regex_flag: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -205,6 +214,8 @@ impl<'a> Parser<'a> {
             active_labels: Vec::new(),
             no_lexical_decl: false,
             no_fn_decl: false,
+            brace_stack: Vec::new(),
+            last_regex_flag: true,
         })
     }
 
@@ -225,17 +236,31 @@ impl<'a> Parser<'a> {
             i,
             template,
             cur: self.cur.clone(),
+            braces: self.brace_stack.len(),
         }
     }
 
     fn rewind(&mut self, mark: Mark) {
         self.lex.rewind(mark.i, mark.template);
         self.cur = mark.cur;
+        self.brace_stack.truncate(mark.braces);
     }
 
     fn advance(&mut self) -> Result<(), SyntaxError> {
-        let regex = allows_regexp(&self.cur.kind);
+        let regex = if matches!(self.cur.kind, Tok::RBrace) {
+            // A brace that opened in expression-start position closed an
+            // object literal or destructuring — a value — so what follows
+            // divides rather than opening a regex. Blocks close in statement
+            // position and leave the expression-start context intact.
+            !self.brace_stack.pop().unwrap_or(false)
+        } else {
+            allows_regexp(&self.cur.kind)
+        };
+        if matches!(self.cur.kind, Tok::LBrace) {
+            self.brace_stack.push(self.last_regex_flag);
+        }
         self.cur = self.lex.read(regex)?;
+        self.last_regex_flag = regex;
         Ok(())
     }
 

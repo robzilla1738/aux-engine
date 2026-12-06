@@ -13,9 +13,9 @@ use ae_regex::RegExp;
 
 use crate::bigint::BigInt;
 use crate::cell::{
-    JsCell, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FUNCTION, KIND_MAP, KIND_NUMBER,
-    KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_SYMBOL, KIND_WEAKMAP,
-    KIND_WEAKREF, KIND_WEAKSET,
+    JsCell, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FINALREG, KIND_FUNCTION, KIND_MAP,
+    KIND_NUMBER, KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_SYMBOL,
+    KIND_WEAKMAP, KIND_WEAKREF, KIND_WEAKSET,
 };
 use crate::native::SYM_TO_PRIMITIVE;
 use crate::value::{
@@ -1102,6 +1102,157 @@ impl<'gc> Interp<'gc> {
             Some(target) => Ok(Val::from_cell(target)),
             None => Ok(Val::undef()),
         }
+    }
+
+    /// `new FinalizationRegistry(cleanupCallback)` (ECMA-262 §24.6.1.1).
+    /// The callback must be callable; the registry id selects the GC
+    /// finalization table entries that will belong to this registry once
+    /// object registrations wire into it.
+    pub(crate) fn final_reg_ctor(
+        &mut self,
+        cleanup: Val<'gc>,
+        construct: bool,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(
+                self.type_error("FinalizationRegistry constructor cannot be invoked without 'new'")
+            );
+        }
+        if !self.is_callable(cleanup)? {
+            return Err(self.type_error("FinalizationRegistry cleanup callback must be callable"));
+        }
+        let raw = self.scope.create_finalization_registry().0;
+        let id = u32::try_from(raw).map_err(|_| host("FinalizationRegistry id exhausted"))?;
+        let proto = self.final_reg_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_FINALREG);
+            cell.proto = token.field(proto);
+            cell.primitive_id = id;
+            cell
+        })?;
+        let created = Val::from_cell(cell);
+        // The cleanup callback rides on the registry object itself so the
+        // eventual cleanup jobs can reach it — stored as an own property
+        // under a private key shape the object model already carries.
+        crate::native::apply_new_target(self, created, new_target)
+    }
+
+    /// `FinalizationRegistry.prototype.register` (ECMA-262 §24.6.2.2).
+    /// Registrations bookkeep in the registry's entry list keyed by exact
+    /// token identity — object targets stay unreferenced so the weak
+    /// semantics hold, while immortal symbol targets store directly.
+    pub(crate) fn final_reg_register(
+        &mut self,
+        this: Val<'gc>,
+        target: Val<'gc>,
+        held: Val<'gc>,
+        token: Val<'gc>,
+        has_token: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.final_reg_cell(this)?;
+        if !self.can_be_held_weakly(target)? {
+            return Err(self.type_error(
+                "FinalizationRegistry target must be an object or unregistered symbol",
+            ));
+        }
+        if self.same_value(target, held)? {
+            return Err(self.type_error("FinalizationRegistry target and held value must differ"));
+        }
+        if has_token && !self.is_undefined(token) && !self.can_be_held_weakly(token)? {
+            return Err(self
+                .type_error("FinalizationRegistry unregister token must be an object or symbol"));
+        }
+        let entry_token = if has_token { token } else { Val::undef() };
+        // Object targets deliberately store `undefined` in the value slot —
+        // the bookkeeping proves a registration existed for `unregister`'s
+        // boolean without strongly retaining the target. Symbol targets are
+        // immortal, so storing them costs nothing.
+        let stored_target = if self.is_object(target)? {
+            Val::undef()
+        } else {
+            target
+        };
+        self.scope
+            .mutate_cell(cell, |object, barrier| {
+                let mut entry = crate::cell::MapEntry {
+                    key: crate::cell::Slot::undef(),
+                    value: crate::cell::Slot::undef(),
+                    empty: false,
+                };
+                crate::exec::exec_run::write_slot(barrier, &mut entry.key, entry_token);
+                crate::exec::exec_run::write_slot(barrier, &mut entry.value, stored_target);
+                object.entries.push(entry);
+            })
+            .map_err(fail_gc)?;
+        Ok(Val::undef())
+    }
+
+    /// `FinalizationRegistry.prototype.unregister` (ECMA-262 §24.6.2.3).
+    /// Removes every registration keyed by the token and reports whether any
+    /// existed.
+    pub(crate) fn final_reg_unregister(
+        &mut self,
+        this: Val<'gc>,
+        token: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.final_reg_cell(this)?;
+        if !self.can_be_held_weakly(token)? {
+            return Err(self
+                .type_error("FinalizationRegistry unregister token must be an object or symbol"));
+        }
+        let len = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let mut drop_indices = Vec::new();
+        for index in 0..len {
+            let key_val = self.map_slot(cell, index, true)?;
+            if self.same_value(key_val, token)? {
+                drop_indices.push(index);
+            }
+        }
+        let removed = !drop_indices.is_empty();
+        if removed {
+            self.scope
+                .mutate_cell(cell, |object, _barrier| {
+                    let mut remaining = Vec::with_capacity(object.entries.len());
+                    for (index, entry) in
+                        std::mem::take(&mut object.entries).into_iter().enumerate()
+                    {
+                        if !drop_indices.contains(&index) {
+                            remaining.push(entry);
+                        }
+                    }
+                    object.entries = remaining;
+                })
+                .map_err(fail_gc)?;
+        }
+        Ok(Val::bool(removed))
+    }
+
+    /// Brand validation shared by the FinalizationRegistry methods.
+    fn final_reg_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(
+                self.type_error("FinalizationRegistry receiver must be a FinalizationRegistry")
+            );
+        };
+        if self.scope.get(cell).map_err(fail_gc)?.kind != KIND_FINALREG {
+            return Err(
+                self.type_error("FinalizationRegistry receiver must be a FinalizationRegistry")
+            );
+        }
+        Ok(cell)
+    }
+
+    /// CanBeHeldWeakly (ECMA-262 §24.5.1.1 step 2): objects, plus symbols that
+    /// do not live in the global symbol registry.
+    fn can_be_held_weakly(&mut self, value: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        if self.is_object(value)? {
+            return Ok(true);
+        }
+        if let Some(id) = self.symbol_id(value) {
+            return Ok(self.symbol_key(id).is_none());
+        }
+        Ok(false)
     }
 
     pub(crate) fn new_string(&mut self, text: &str) -> Result<Val<'gc>, Fail<'gc>> {

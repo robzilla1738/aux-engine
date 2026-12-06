@@ -527,9 +527,7 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "dynamic-import" | "import.meta" | "json-modules" | "arbitrary-module-namespace-names" => {
             Some("module evaluation is absent from ae-js-vm")
         }
-        "FinalizationRegistry" | "host-gc-required" => {
-            Some("finalization or a host-exposed GC hook are absent")
-        }
+        "host-gc-required" => Some("a host-exposed GC hook is absent"),
 
         "regexp-duplicate-named-groups" => {
             Some("duplicate named capture groups are not implemented by ae-regex")
@@ -546,7 +544,6 @@ fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
 
 fn unsupported_global(name: &str) -> Option<&'static str> {
     match name {
-        "FinalizationRegistry" => Some("FinalizationRegistry"),
         "Intl" => Some("Intl"),
         "ShadowRealm" => Some("ShadowRealm"),
         "Temporal" => Some("Temporal"),

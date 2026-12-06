@@ -220,6 +220,9 @@ pub(crate) const N_DATE_TO_PRIMITIVE: u32 = 336;
 pub(crate) const N_WEAKMAP: u32 = 132;
 pub(crate) const N_WEAKREF: u32 = 500;
 pub(crate) const N_WEAKREF_DEREF: u32 = 501;
+pub(crate) const N_FINALREG: u32 = 502;
+pub(crate) const N_FINALREG_REGISTER: u32 = 503;
+pub(crate) const N_FINALREG_UNREGISTER: u32 = 504;
 pub(crate) const N_WEAKMAP_DELETE: u32 = 133;
 pub(crate) const N_WEAKMAP_GET: u32 = 134;
 pub(crate) const N_WEAKMAP_GET_OR_INSERT: u32 = 135;
@@ -686,6 +689,7 @@ pub(crate) struct Boot {
     pub set_proto: Root<JsCell>,
     pub weak_map_proto: Root<JsCell>,
     pub weak_ref_proto: Root<JsCell>,
+    pub final_reg_proto: Root<JsCell>,
     pub weak_set_proto: Root<JsCell>,
     pub array_buffer_proto: Root<JsCell>,
     pub shared_array_buffer_proto: Root<JsCell>,
@@ -2737,6 +2741,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let weak_ref_proto = ordinary(scope)?;
     set_proto(scope, weak_ref_proto, object_proto)?;
     let weak_ref_ctor = install_weak_ref(scope, weak_ref_proto, string_proto, function_proto)?;
+    let final_reg_proto = ordinary(scope)?;
+    set_proto(scope, final_reg_proto, object_proto)?;
+    let final_reg_ctor = install_final_reg(scope, final_reg_proto, string_proto, function_proto)?;
     let buffers = install_buffers(scope, object_proto, string_proto, function_proto)?;
     let (promise_proto, promise_ctor) =
         install_promise(scope, object_proto, string_proto, function_proto)?;
@@ -2862,6 +2869,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("WeakMap", weak_map_ctor),
         ("WeakSet", weak_set_ctor),
         ("WeakRef", weak_ref_ctor),
+        ("FinalizationRegistry", final_reg_ctor),
         ("ArrayBuffer", buffers.array_buffer_ctor),
         ("SharedArrayBuffer", buffers.shared_array_buffer_ctor),
         ("Atomics", buffers.atomics),
@@ -3134,6 +3142,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         set_proto: scope.root(set_prototype)?,
         weak_map_proto: scope.root(weak_map_proto)?,
         weak_ref_proto: scope.root(weak_ref_proto)?,
+        final_reg_proto: scope.root(final_reg_proto)?,
         weak_set_proto: scope.root(weak_set_proto)?,
         array_buffer_proto: scope.root(buffers.array_buffer_proto)?,
         shared_array_buffer_proto: scope.root(buffers.shared_array_buffer_proto)?,
@@ -3545,6 +3554,9 @@ pub(crate) fn call<'gc>(
         N_WEAKMAP => weak_map_ctor(vm, arg(0), construct, new_target),
         N_WEAKREF => vm.weak_ref_ctor(arg(0), construct, new_target),
         N_WEAKREF_DEREF => vm.weak_ref_deref(this),
+        N_FINALREG => vm.final_reg_ctor(arg(0), construct, new_target),
+        N_FINALREG_REGISTER => vm.final_reg_register(this, arg(0), arg(1), arg(2), args.len() >= 3),
+        N_FINALREG_UNREGISTER => vm.final_reg_unregister(this, arg(0)),
         N_WEAKMAP_DELETE => vm.weak_map_delete(this, arg(0)),
         N_WEAKMAP_GET => vm.weak_map_get(this, arg(0)),
         N_WEAKMAP_GET_OR_INSERT => vm.weak_map_get_or_insert(this, arg(0), arg(1)),
@@ -10339,6 +10351,60 @@ fn install_weak_ref<'gc>(
 }
 
 /// Spec: ECMA-262 §24.3.2 and §24.3.3. No `size`, `clear`, `forEach`, or `@@iterator`.
+/// `FinalizationRegistry` (ECMA-262 §24.6) — constructor plus the shared
+/// prototype carrying `register`/`unregister`.
+fn install_final_reg<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = ctor(
+        scope,
+        "FinalizationRegistry",
+        1,
+        N_FINALREG,
+        function_proto,
+        proto,
+    )?;
+    install(
+        scope,
+        proto,
+        proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "register",
+                id: N_FINALREG_REGISTER,
+                length: 2,
+            },
+            Method {
+                name: "unregister",
+                id: N_FINALREG_UNREGISTER,
+                length: 1,
+            },
+        ],
+    )?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        cell.extensible = false;
+        "FinalizationRegistry".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(ctor)
+}
+
 fn install_weak_map<'gc>(
     scope: &mut GcScope<'gc>,
     proto: Gc<'gc, JsCell>,

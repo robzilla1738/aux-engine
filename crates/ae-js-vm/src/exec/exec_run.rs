@@ -285,6 +285,9 @@ impl<'gc> Interp<'gc> {
         let weak_ref_proto = scope
             .handle_from_named_root::<JsCell>("weak.ref.proto")
             .map_err(host_gc)?;
+        let final_reg_proto = scope
+            .handle_from_named_root::<JsCell>("final.reg.proto")
+            .map_err(host_gc)?;
         let array_buffer_proto = scope
             .handle_from_named_root::<JsCell>("array.buffer.proto")
             .map_err(host_gc)?;
@@ -365,6 +368,7 @@ impl<'gc> Interp<'gc> {
             weak_map_proto,
             weak_set_proto,
             weak_ref_proto,
+            final_reg_proto,
             array_buffer_proto,
             shared_array_buffer_proto,
             data_view_proto,

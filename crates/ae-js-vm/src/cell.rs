@@ -120,6 +120,11 @@ pub(crate) const KIND_SHARED_ARRAY_BUFFER: u8 = 33;
 /// symbols never collect, so `length` then carries the target symbol id.
 pub(crate) const KIND_WEAKREF: u8 = 34;
 
+/// `FinalizationRegistry` exotic object (ECMA-262 §24.6). `primitive_id` is
+/// the GC finalization registry id selecting which table entries belong to
+/// this registry.
+pub(crate) const KIND_FINALREG: u8 = 35;
+
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;
 /// `Map.prototype.values` iterator.

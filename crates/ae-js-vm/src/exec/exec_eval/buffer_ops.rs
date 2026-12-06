@@ -2835,7 +2835,10 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("Atomics operations expect a typed array"));
         };
         let kind = self.cell_u32(cell)?;
-        if matches!(kind, EL_FLOAT32 | EL_FLOAT64 | EL_UINT8_CLAMPED) {
+        if matches!(
+            kind,
+            crate::buffer::EL_FLOAT16 | EL_FLOAT32 | EL_FLOAT64 | EL_UINT8_CLAMPED
+        ) {
             return Err(self.type_error("Atomics operations require an integer typed array"));
         }
         if waitable && !matches!(kind, EL_INT32 | EL_BIGINT64) {
@@ -2867,6 +2870,12 @@ impl<'gc> Interp<'gc> {
         index: u64,
         bits: u64,
     ) -> Result<(), Fail<'gc>> {
+        // Read-modify-write and store operations are writes first — an
+        // immutable backing rejects them before any bits land
+        // (immutable-arraybuffer proposal, ValidateAtomicAccess write path).
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("Atomics cannot write an immutable ArrayBuffer"));
+        }
         let info = self.buf_of(view.buffer)?;
         let width = element_size(view.kind);
         let at = view.offset + index * width as u64;

@@ -1571,6 +1571,12 @@ impl<'gc> Interp<'gc> {
         if k.is_finite() && k < 0.0 {
             k += len;
         }
+        // Negative zero survives the comparison fold because IEEE equality
+        // treats it as zero — canonicalize before the index conversion,
+        // which reads the sign bit and would otherwise miss element zero.
+        if k == 0.0 {
+            k = 0.0;
+        }
         if !(0.0..len).contains(&k) {
             return Ok(Val::undef());
         }

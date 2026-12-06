@@ -132,6 +132,9 @@ impl<'gc> Interp<'gc> {
             native::N_AB_RESIZE => self.ab_resize(this, arg(0)),
             native::N_AB_TRANSFER => self.ab_transfer(this, arg(0), !args.is_empty(), false),
             native::N_AB_TRANSFER_FIXED => self.ab_transfer(this, arg(0), !args.is_empty(), true),
+            native::N_AB_TRANSFER_IMMUTABLE => {
+                self.ab_transfer_immutable(this, arg(0), !args.is_empty())
+            }
             native::N_TYPED_ARRAY => self.typed_ctor(callee, args, new_target, construct),
             native::N_TA_BUFFER => self.ta_buffer(this),
             native::N_TA_BYTE_LENGTH => self.ta_byte_length(this),
@@ -1223,6 +1226,23 @@ impl<'gc> Interp<'gc> {
         Ok(Val::null())
     }
 
+    /// `ArrayBuffer.prototype.transferToImmutable` — the transfer semantics of
+    /// `transferToFixedLength` with the immutable brand on the new backing
+    /// store, so every later write through a view gates on IsImmutableBuffer.
+    fn ab_transfer_immutable(
+        &mut self,
+        this: Val<'gc>,
+        length: Val<'gc>,
+        has_length: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let out = self.ab_transfer(this, length, has_length, true)?;
+        if let Some(cell) = out.cell() {
+            self.scope
+                .mutate_cell(cell, |c, _| c.immutable = true)
+                .map_err(fail_gc)?;
+        }
+        Ok(out)
+    }
     fn ab_transfer(
         &mut self,
         this: Val<'gc>,
@@ -2069,6 +2089,12 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let kind = self.callee_kind(callee)?;
         let view = self.data_receiver(this)?;
+        // IsImmutableBuffer gates ahead of every other validation — even the
+        // index conversion never runs for a write into an immutable backing
+        // (ECMA-262 §25.3.5 SetViewValue step 3).
+        if value.is_some() && self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("ArrayBuffer is immutable"));
+        }
         let width = element_size(kind);
         let at = self.to_index(offset)?;
         let raw = match &value {

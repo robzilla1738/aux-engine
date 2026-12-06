@@ -234,6 +234,7 @@ pub(crate) const N_AB_SLICE: u32 = 149;
 pub(crate) const N_AB_RESIZE: u32 = 150;
 pub(crate) const N_AB_TRANSFER: u32 = 151;
 pub(crate) const N_AB_TRANSFER_FIXED: u32 = 152;
+pub(crate) const N_AB_TRANSFER_IMMUTABLE: u32 = 837;
 pub(crate) const N_TYPED_ARRAY: u32 = 153;
 pub(crate) const N_TA_BUFFER: u32 = 154;
 pub(crate) const N_TA_BYTE_LENGTH: u32 = 155;
@@ -348,7 +349,8 @@ pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
 pub(crate) const WEB_STORAGE_SESSION_ROOT: &str = "web.storage.session";
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
-    (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
+    id == N_AB_TRANSFER_IMMUTABLE
+        || (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
         || (N_SAB_CTOR..=N_ATOMICS_PAUSE).contains(&id)
         || (N_TA_KEYS..=N_TA_WITH).contains(&id)
         || id == N_TA_ABSTRACT
@@ -9222,6 +9224,11 @@ fn install_buffers<'gc>(
             Method {
                 name: "transferToFixedLength",
                 id: N_AB_TRANSFER_FIXED,
+                length: 0,
+            },
+            Method {
+                name: "transferToImmutable",
+                id: N_AB_TRANSFER_IMMUTABLE,
                 length: 0,
             },
         ],

@@ -6264,7 +6264,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .read_field(cell, |c| &c.target)
             .map_err(fail_gc)?
-            .ok_or_else(|| host("wrap missing its state"))?;
+            .ok_or_else(|| self.type_error("Iterator wrapper receiver lacks its iterated state"))?;
         let state = Val::from_cell(state_cell);
         let iterator = self.read_index(state, 0)?;
         let next = self.read_index(state, 1)?;
@@ -6285,7 +6285,7 @@ impl<'gc> Interp<'gc> {
             .scope
             .read_field(cell, |c| &c.target)
             .map_err(fail_gc)?
-            .ok_or_else(|| host("wrap missing its state"))?;
+            .ok_or_else(|| self.type_error("Iterator wrapper receiver lacks its iterated state"))?;
         let state = Val::from_cell(state_cell);
         let iterator = self.read_index(state, 0)?;
         let ret = self.get_str(iterator, "return")?;

@@ -1323,7 +1323,7 @@ mod tests {
             "DataView(new ArrayBuffer(8))",
             "new Uint8Array(new BigInt64Array(1))",
             "new BigInt64Array(new Uint8Array(8))",
-            "var wide = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 16 }), 0, 8); wide[0] = 1n",
+            "var wide = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 16 }), 0, 4); wide[0] = 1n",
             "'use strict'; delete new Uint8Array([1])[0]",
         ] {
             assert_throws(&mut realm, source, "TypeError")?;
@@ -1387,7 +1387,7 @@ mod tests {
             "BigInt64Array.from([1])",
             "Uint8Array.from(new BigInt64Array([1n]))",
             "var detached = new Uint8Array([1]); detached.buffer.transfer(); detached.map(function(v) { return v; })",
-            "var grow = new ArrayBuffer(4, { maxByteLength: 16 }); var oob = new Uint8Array(grow, 0, 8); oob.map(function(v) { return v; })",
+            "var grow = new ArrayBuffer(4, { maxByteLength: 16 }); var oob = new Uint8Array(grow, 0, 4); grow.resize(2); oob.map(function(v) { return v; })",
             "class Short extends Uint8Array { constructor() { super(0); } } var sample = new Uint8Array([1, 2]); sample.constructor = Short; sample.map(function(v) { return v; })",
             "Uint8Array.from.call(1, [1])",
         ] {
@@ -1461,7 +1461,7 @@ mod tests {
             "buffer.resize(2); auto.length === 2 && fixed.length === 2",
             "buffer.resize(0); auto.length === 0 && fixed.length === 0 && fixed.byteOffset === 0",
             "buffer.resize(4); fixed.length === 2 && fixed.byteOffset === 0 && auto.length === 4",
-            "var oob = new Uint8Array(buffer, 0, 8); oob.length === 0; oob[0] = 1; buffer.resize(8); oob.length === 8 && oob[0] === 0",
+            "buffer.resize(8); var oob = new Uint8Array(buffer, 0, 8); buffer.resize(4); oob.length === 0; oob[0] = 1; buffer.resize(8); oob.length === 8 && oob[0] === 0",
             "var raw = new ArrayBuffer(4); var view = new DataView(raw); view.setUint32(0, 0x04030201); var big = new Uint8Array(raw); big[0] === 4 && big[1] === 3 && big[2] === 2 && big[3] === 1",
             "view.setUint32(0, 0x04030201, true); big[0] === 1 && big[1] === 2 && big[2] === 3 && big[3] === 4 && view.getUint32(0, true) === 0x04030201",
             "var growable = new ArrayBuffer(4, { maxByteLength: 16 }); var data = new DataView(growable, 4); data.byteLength === 0 && data.byteOffset === 4; growable.resize(12); data.byteLength === 8 && data.byteOffset === 4",

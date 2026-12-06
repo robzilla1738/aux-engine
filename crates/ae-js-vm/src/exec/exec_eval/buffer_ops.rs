@@ -573,7 +573,10 @@ impl<'gc> Interp<'gc> {
         if size == 0 || offset % size != 0 {
             return Err(self.range_error("TypedArray offset is not aligned"));
         }
-        if offset > info.limit() {
+        // Construction validates against the backing's current length even
+        // when it is resizable — the maximum is the growth ceiling, not the
+        // extent a new view may cover (ECMA-262 §23.2.4.5 steps 10-13).
+        if offset > info.len {
             return Err(self.range_error("TypedArray offset is out of range"));
         }
         let stored = match explicit {
@@ -582,7 +585,7 @@ impl<'gc> Interp<'gc> {
                     .checked_mul(size)
                     .and_then(|bytes| offset.checked_add(bytes))
                     .ok_or_else(|| self.range_error("TypedArray length is out of range"))?;
-                if bytes > info.limit() {
+                if bytes > info.len {
                     return Err(self.range_error("TypedArray length is out of range"));
                 }
                 self.exact_len(len)?
@@ -1681,19 +1684,13 @@ impl<'gc> Interp<'gc> {
         };
         let (from, to) = self.element_range(len, start, end, has_end)?;
         let size = element_size(view.kind) as u64;
-        // The coercions ran user code that may have resized or detached the
-        // backing — the range computed against the captured length validates
-        // here exactly as the construction would: detachment is a TypeError
-        // while a range that no longer fits is the constructor's RangeError
-        // (ECMA-262 §23.2.3.27 steps 11-14, §23.2.4.5 step 17).
-        if self.is_detached(view.buffer)? {
-            return Err(self.type_error("TypedArray backing is detached"));
-        }
-        let end_byte = view.offset + to * size;
-        let live = self.buf_of(view.buffer)?.len;
-        if end_byte > live || view.offset + from * size > live {
-            return Err(self.range_error("subarray range is out of bounds"));
-        }
+        // No revalidation happens after the coercions — every computed value
+        // derives from the slots captured at entry, so detachment or resizing
+        // mid-coercion still forwards consistent geometry to the species
+        // constructor. When the default constructor then builds the view over
+        // a detached or shrunk backing it rejects naturally from inside the
+        // construction, while a custom species constructor simply receives
+        // the computed arguments (ECMA-262 §23.2.3.27 steps 13-17).
         let offset = self.exact_len(view.offset + from * size)?;
         let count = self.exact_len(to.saturating_sub(from))?;
         let buffer = Val::from_cell(view.buffer);
@@ -3657,11 +3654,7 @@ impl<'gc> Interp<'gc> {
     }
 }
 
-impl Buf<'_> {
-    fn limit(&self) -> u64 {
-        if self.resizable { self.max } else { self.len }
-    }
-}
+impl Buf<'_> {}
 
 /// Spec: ECMA-262 §23.1.3.30.1. The first abrupt comparison stops the sort.
 fn sort_values<'gc>(

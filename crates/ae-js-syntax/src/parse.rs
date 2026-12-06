@@ -109,7 +109,10 @@ pub fn parse_dynamic_function(
     is_async: bool,
     is_generator: bool,
 ) -> Result<Func, SyntaxError> {
-    let parameter_source = format!("({parameters})");
+    // The synthetic closer must sit on its own line — a trailing line comment
+    // (`//` or an annex-B `-->`) inside the parameter text otherwise swallows
+    // it and the parse errors at end of input.
+    let parameter_source = format!("({parameters}\n)");
     let mut parameter_parser = Parser::new(&parameter_source)?;
     parameter_parser.expect(Tok::LParen, "'('")?;
     let (params, rest) = parameter_parser.parse_params(1)?;

@@ -1192,14 +1192,23 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ab_resizable(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let info = self.buffer_receiver(this)?;
-        Ok(Val::bool(info.resizable))
+        // The resizable bit is static metadata — even a detached buffer
+        // answers it, because the accessor never touches the backing store
+        // (ECMA-262 §25.1.5.2).
+        let cell = self.buffer_cell(this)?;
+        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.strict))
     }
 
     /// `get ArrayBuffer.prototype.immutable` — the brand bit installed by
     /// `transferToImmutable`, with the ordinary receiver brand validation
     /// ahead of it (immutable-arraybuffer proposal).
     fn ab_immutable(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // Shared buffers are a TypeError here even though the bit itself is
+        // plain metadata — the accessor brands them out explicitly
+        // (immutable-arraybuffer proposal, getter step 3).
+        if self.kind_cell(this, KIND_SHARED_ARRAY_BUFFER)?.is_some() {
+            return Err(self.type_error("immutable called on a SharedArrayBuffer"));
+        }
         let cell = self.buffer_cell(this)?;
         Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.immutable))
     }

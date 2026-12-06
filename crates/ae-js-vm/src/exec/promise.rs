@@ -2645,14 +2645,30 @@ impl<'gc> Interp<'gc> {
         mode: u8,
         has_argument: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let Some(gen_obj) = this.cell else {
-            return Err(self.type_error("Async generator method on incompatible receiver"));
+        // Invalid receivers never throw synchronously — the methods return a
+        // promise rejected with the TypeError so the failure surfaces through
+        // the rejection handler like every other completion
+        // (ECMA-262 §27.6.3.3 step 6, §27.6.3.4 step 5).
+        let valid = match this.cell {
+            Some(gen_obj) => {
+                self.kind(gen_obj)? == KIND_GENERATOR && self.is_async_generator(gen_obj)?
+            }
+            None => false,
         };
-        if self.kind(gen_obj)? != KIND_GENERATOR || !self.is_async_generator(gen_obj)? {
-            return Err(self.type_error("Async generator method on incompatible receiver"));
-        }
         let promise_cell = self.new_async_promise()?;
         let promise = Val::from_cell(promise_cell);
+        if !valid {
+            let error = self.make_error(
+                self.type_error_proto,
+                "TypeError",
+                "Async generator method on incompatible receiver",
+            )?;
+            self.reject_promise(promise_cell, error)?;
+            return Ok(promise);
+        }
+        let Some(gen_obj) = this.cell else {
+            return Err(host("async generator receiver vanished"));
+        };
         let resolving = self.create_resolving_functions(promise)?;
         let request = self.new_object()?;
         self.create_data_str(request, "mode", Val::number(f64::from(mode)))?;

@@ -759,6 +759,13 @@ impl<'a> Lexer<'a> {
                     }
                     '\u{2028}' | '\u{2029}' => {}
                     c if c.is_ascii_digit() => {
+                        if template {
+                            // Legacy octal escapes exist only in non-strict
+                            // string literals — the template grammar excludes
+                            // them in every mode, tagged or not (ECMA-262
+                            // §12.9.6 with Annex B.1.2 scoping).
+                            return Err(self.error("octal escape in template literal"));
+                        }
                         legacy = true;
                         out.push(self.octal_escape(c)?);
                     }
@@ -906,7 +913,7 @@ impl<'a> Lexer<'a> {
             };
             if ch == '`' {
                 self.template = false;
-                let raw = self.src.get(raw_start..self.i - 1).unwrap_or("").to_owned();
+                let raw = normalize_trv(self.src.get(raw_start..self.i - 1).unwrap_or(""));
                 return Ok(Token {
                     kind: Tok::Template {
                         cooked,
@@ -922,7 +929,7 @@ impl<'a> Lexer<'a> {
                 // input until the parser reaches the closing brace and resumes
                 // template scanning (ECMA-262 §12.8.6).
                 self.template = false;
-                let raw = self.src.get(raw_start..self.i - 2).unwrap_or("").to_owned();
+                let raw = normalize_trv(self.src.get(raw_start..self.i - 2).unwrap_or(""));
                 return Ok(Token {
                     kind: Tok::Template {
                         cooked,
@@ -949,11 +956,28 @@ impl<'a> Lexer<'a> {
                     '\r' => {
                         self.eat('\n');
                     }
+                    // A line continuation swallows every line terminator
+                    // kind, separators included (ECMA-262 §12.9.6.1 — the TV
+                    // of `<LS>`/`<PS>` after the reverse solidus is empty).
+                    '\u{2028}' | '\u{2029}' => {}
                     'x' => cooked.push(self.hex_char(2)?),
                     'u' => cooked.push(self.unicode_char()?),
                     '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => cooked.push('\0'),
+                    c if c.is_ascii_digit() => {
+                        // The template grammar has no legacy octal production
+                        // at all — `\8`, `\9`, and digit-followed `\0` are
+                        // syntax errors in every mode (ECMA-262 §12.9.6 with
+                        // Annex B.1.2 scoped to string literals only).
+                        return Err(self.error("octal escape in template literal"));
+                    }
                     other => cooked.push(other),
                 }
+            } else if ch == '\r' {
+                // The TV normalizes line terminator sequences exactly like
+                // the TRV — a bare carriage return collapses with a following
+                // newline into the single LF (ECMA-262 §12.9.6.1).
+                self.eat('\n');
+                cooked.push('\n');
             } else {
                 cooked.push(ch);
             }
@@ -1168,6 +1192,28 @@ fn hex_val(ch: char) -> u32 {
         'A'..='F' => u32::from(ch) - u32::from('A') + 10,
         _ => 0,
     }
+}
+
+/// Template raw values normalize every line terminator sequence to LF —
+/// the raw slice is verbatim except CRLF and lone CR both collapse
+/// (ECMA-262 §12.9.6.1 — the TRV of `<CRLF>` and `<CR>` is `<LF>`).
+fn normalize_trv(raw: &str) -> String {
+    if !raw.contains('\r') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn parse_hex_cp(digits: &str) -> Option<u32> {

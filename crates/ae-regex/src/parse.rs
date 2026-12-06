@@ -184,10 +184,17 @@ impl Parser {
             char::from_u32(cp),
             Some(')' | '*' | '+' | '?' | '{' | '|' | ']')
         ) {
-            return Err(self.err(format!(
-                "unexpected '{}'",
-                char::from_u32(cp).unwrap_or('?')
-            )));
+            // Non-unicode braces never error in atom position — they are
+            // PatternCharacters exactly like letters (ECMA-262 §B.1.4); the
+            // closing brace never errors in either position there either.
+            let lax_brace =
+                matches!(char::from_u32(cp), Some('{' | '}')) && !self.flags.unicode_mode();
+            if !lax_brace {
+                return Err(self.err(format!(
+                    "unexpected '{}'",
+                    char::from_u32(cp).unwrap_or('?')
+                )));
+            }
         }
         Ok(self.node(Kind::Char(cp)))
     }
@@ -558,7 +565,7 @@ impl Parser {
             {
                 return Ok(ClassAtom::Char(self.octal_escape()?));
             }
-            let ch = self.escape_char()?;
+            let ch = self.escape_char(true)?;
             return Ok(ClassAtom::Char(ch));
         }
         Ok(ClassAtom::Char(cp))
@@ -933,7 +940,7 @@ impl Parser {
                 self.eat();
                 return Ok(next);
             }
-            return self.escape_char();
+            return self.escape_char(true);
         }
         if matches!(
             char::from_u32(cp),
@@ -1141,10 +1148,10 @@ impl Parser {
             }
         }
         if self.peek() == Some(u32::from('u')) || self.peek() == Some(u32::from('x')) {
-            let ch = self.escape_char()?;
+            let ch = self.escape_char(false)?;
             return Ok(self.node(Kind::Char(ch)));
         }
-        let ch = self.escape_char()?;
+        let ch = self.escape_char(false)?;
         Ok(self.node(Kind::Char(ch)))
     }
 
@@ -1259,7 +1266,8 @@ impl Parser {
         Ok(value)
     }
 
-    fn escape_char(&mut self) -> Result<u32, RegexError> {
+    fn escape_char(&mut self, in_class: bool) -> Result<u32, RegexError> {
+        let escape_start = self.i;
         let Some(cp) = self.eat() else {
             return Err(self.err("trailing backslash"));
         };
@@ -1315,13 +1323,27 @@ impl Parser {
                 return self.unicode_escape_sequence(unicode);
             }
             'c' => {
-                let Some(ctrl) = self.peek() else {
-                    return Err(self.err("bad control escape"));
-                };
-                if unicode && !char::from_u32(ctrl).is_some_and(|c| c.is_ascii_alphabetic()) {
-                    return Err(self.err("invalid unicode escape: \\c requires a letter"));
+                // Annex B.1.4: the control escape takes ASCII letters
+                // everywhere, and digits or the underscore inside character
+                // classes — every other follower (or none) degrades the
+                // sequence to a literal backslash followed by the letter `c`
+                // re-read as ordinary input. Unicode mode keeps the strict
+                // letter requirement.
+                let follower = self.peek().and_then(char::from_u32);
+                let letter = follower.is_some_and(|c| c.is_ascii_alphabetic());
+                let class_ext =
+                    in_class && follower.is_some_and(|c| c.is_ascii_digit() || c == '_');
+                if !letter && !class_ext {
+                    if unicode {
+                        return Err(self.err("invalid unicode escape: \\c requires a letter"));
+                    }
+                    self.i = escape_start;
+                    return Ok(u32::from('\\'));
                 }
                 self.eat();
+                let Some(ctrl) = follower.map(|c| u32::from(c)) else {
+                    return Err(self.err("bad control escape"));
+                };
                 return Ok(ctrl & 0x1f);
             }
             _ => None,
@@ -1431,7 +1453,20 @@ impl Parser {
                     self.eat();
                     (0, Some(1), false)
                 }
-                Some('{') => self.braces()?,
+                Some('{') => {
+                    // Annex B.1.4 leniency: in non-unicode patterns a brace
+                    // that cannot open a quantifier is simply the next
+                    // literal — `a{` and `a{x` match the brace verbatim.
+                    let digit_follows = self
+                        .units
+                        .get(self.i + 1)
+                        .copied()
+                        .is_some_and(crate::text::is_ascii_digit_cp);
+                    if !digit_follows && !self.flags.unicode_mode() {
+                        return Ok(body);
+                    }
+                    self.braces()?
+                }
                 _ => return Ok(body),
             };
         let lazy = if self.peek() == Some(u32::from('?')) {
@@ -1440,10 +1475,21 @@ impl Parser {
         } else {
             false
         };
-        if matches!(
+        // A second quantifier after the first is an early error — but in
+        // non-unicode patterns a brace only counts as a quantifier when it
+        // actually opens one, exactly like the initial scan above.
+        let double_simple = matches!(
             self.peek().map(|c| char::from_u32(c)),
-            Some(Some('*' | '+' | '?' | '{'))
-        ) {
+            Some(Some('*' | '+' | '?'))
+        );
+        let double_brace = self.peek() == Some(u32::from('{'))
+            && (self.flags.unicode_mode()
+                || self
+                    .units
+                    .get(self.i + 1)
+                    .copied()
+                    .is_some_and(crate::text::is_ascii_digit_cp));
+        if double_simple || double_brace {
             return Err(self.err("nothing to repeat"));
         }
         Ok(self.node(Kind::Repeat {

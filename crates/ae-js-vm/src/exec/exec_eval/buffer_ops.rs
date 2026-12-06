@@ -1230,16 +1230,63 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let info = self.buffer_receiver(this)?;
         let from = clamp_byte(info.len, self.to_integer(start)?);
-        let to = if has_end {
+        // An explicit undefined end is the same as no end at all — the
+        // argument-presence distinction does not reach the default
+        // (ECMA-262 §25.1.5.4 ResolveBounds).
+        let to = if has_end && !self.is_undefined(end) {
             clamp_byte(info.len, self.to_integer(end)?)
         } else {
             info.len
         };
         let to = to.max(from);
-        let bytes = self.read_span(info.handle, from, to - from)?;
-        let len = bytes.len() as u64;
-        let cell = self.alloc_buffer(len, None, Some(bytes))?;
-        Ok(Val::from_cell(cell))
+        let len = to - from;
+        // SpeciesConstructor: the receiver's constructor @@species decides
+        // the result allocation, defaulting to %ArrayBuffer% when either
+        // read is missing, and a non-constructor species is a TypeError
+        // (ECMA-262 §25.1.5.4 step 18, §7.3.23).
+        let ctor_val = self.get_str(this, "constructor")?;
+        let species = if self.is_undefined(ctor_val) {
+            Val::undef()
+        } else {
+            if !self.is_object(ctor_val)? {
+                return Err(self.type_error("ArrayBuffer constructor is not an object"));
+            }
+            self.get(ctor_val, PKey::Sym(crate::native::SYM_SPECIES), ctor_val)?
+        };
+        let produced = if self.is_nullish(species) {
+            self.alloc_buffer(len, None, None)?
+        } else {
+            if !self.is_callable(species)? {
+                return Err(self.type_error("ArrayBuffer species is not a constructor"));
+            }
+            let out = self.construct(species, vec![Val::number(len as f64)])?;
+            let Some(out_cell) = self.kind_cell(out, KIND_ARRAY_BUFFER)? else {
+                return Err(self.type_error("slice species result is not an ArrayBuffer"));
+            };
+            // The species result cannot be the receiver itself, cannot be
+            // smaller than the slice, and cannot be immutable or shared —
+            // each ordering matters because the validations observe user
+            // state (ECMA-262 §25.1.5.4 steps 20-24).
+            if out_cell == info.cell {
+                return Err(self.type_error("slice species result is the same ArrayBuffer"));
+            }
+            let out_info = self.buf_of(out_cell)?;
+            if self.scope.get(out_cell).map_err(fail_gc)?.immutable {
+                return Err(self.type_error("slice species result is immutable"));
+            }
+            if out_info.len < len {
+                return Err(self.type_error("slice species result is smaller than the slice"));
+            }
+            out_cell
+        };
+        // The species construction ran user code — the source may have been
+        // detached underneath the operation, and the copy re-validates
+        // before any bytes move.
+        self.require_attached(info.cell)?;
+        let bytes = self.read_span(info.handle, from, len)?;
+        let dest = self.buf_of(produced)?;
+        self.write_span(dest.handle, 0, &bytes)?;
+        Ok(Val::from_cell(produced))
     }
 
     /// test262 host hook `$262.detachArrayBuffer` (test262 INTERPRETING.md):

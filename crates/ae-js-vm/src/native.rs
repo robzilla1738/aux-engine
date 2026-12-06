@@ -371,6 +371,8 @@ pub(crate) const N_ADISP_DEFER: u32 = 530;
 pub(crate) const N_ADISP_MOVE: u32 = 531;
 pub(crate) const N_ADISP_DISPOSE: u32 = 532;
 pub(crate) const N_ADISP_DISPOSED: u32 = 533;
+pub(crate) const N_ADISP_STEP_FULFILL: u32 = 534;
+pub(crate) const N_ADISP_STEP_REJECT: u32 = 535;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -3596,6 +3598,8 @@ pub(crate) fn call<'gc>(
         N_ADISP_MOVE => vm.adisp_stack_move(this),
         N_ADISP_DISPOSE => vm.adisp_stack_dispose(this),
         N_ADISP_DISPOSED => vm.adisp_stack_disposed(this),
+        N_ADISP_STEP_FULFILL => vm.adisp_step_continue(callee, arg(0), false),
+        N_ADISP_STEP_REJECT => vm.adisp_step_continue(callee, arg(0), true),
         N_DISP_STACK => vm.disp_stack_ctor(construct, new_target),
         N_DISP_USE => vm.disp_stack_use(this, arg(0)),
         N_DISP_ADOPT => vm.disp_stack_adopt(this, arg(0), arg(1)),

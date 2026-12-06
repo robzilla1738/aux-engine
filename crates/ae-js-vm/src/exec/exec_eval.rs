@@ -1488,6 +1488,12 @@ impl<'gc> Interp<'gc> {
             return Err(self.reference_error("AsyncDisposableStack is already disposed"));
         }
         if self.is_undefined(value) || self.is_null(value) {
+            // Unlike the synchronous stack, the async one tracks null-ish
+            // values: the record carries no method, but disposal still
+            // performs its single await hop for it — this is what makes
+            // `await using x = null` observably asynchronous (ECMA-262
+            // §27.4.3.2 step 4, §27.4.3.5 Dispose needsAwait note).
+            self.disp_stack_push(cell, value, Val::undef(), 3)?;
             return Ok(value);
         }
         let mut method = self.get(value, PKey::Sym(crate::native::SYM_ASYNC_DISPOSE), value)?;
@@ -1606,37 +1612,7 @@ impl<'gc> Interp<'gc> {
         self.scope
             .mutate_cell(cell, |object, _| object.entries.clear())
             .map_err(fail_gc)?;
-        let mut pending: Option<Val<'gc>> = None;
-        for entry_obj in entries {
-            let value = self.get_str(entry_obj, "v")?;
-            let method = self.get_str(entry_obj, "m")?;
-            let kind_bits = self.get_str(entry_obj, "k")?;
-            let kind = self.to_number(kind_bits)? as u8;
-            let result = match kind {
-                0 => self.call_value(method, value, &[], CallMode::Call),
-                1 => self.call_value(method, Val::undef(), &[value], CallMode::Call),
-                _ => self.call_value(method, Val::undef(), &[], CallMode::Call),
-            };
-            if let Err(fail) = result {
-                match fail {
-                    Fail::Throw(reason) => {
-                        pending = Some(match pending {
-                            None => reason,
-                            Some(suppressed) => self.make_suppressed_error(
-                                reason,
-                                suppressed,
-                                Some("An error was suppressed during disposal"),
-                            )?,
-                        });
-                    }
-                    other => return Err(other),
-                }
-            }
-        }
-        match pending {
-            Some(reason) => self.reject_promise(promise_cell, reason)?,
-            None => self.resolve_promise(promise_cell, Val::undef())?,
-        }
+        self.adisp_chain_start(&entries, promise_cell)?;
         Ok(promise)
     }
 

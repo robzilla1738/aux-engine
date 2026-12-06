@@ -25,12 +25,13 @@ use crate::cell::{
     KIND_PROMISE_ELEMENT, KIND_PROMISE_RESOLVING, PromiseReaction, Slot,
 };
 use crate::native::{
-    N_AGEN_RETURN_DRIVE_FULFILL, N_AGEN_RETURN_DRIVE_REJECT, N_AGEN_RETURN_FULFILL,
-    N_AGEN_YIELD_FULFILL, N_AGEN_YIELD_REJECT, N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT,
-    N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT, N_PROMISE_CAPABILITY_EXECUTOR,
-    N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN, N_PROMISE_REASON_THROWER,
-    N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION, N_PROMISE_SETTLED_FULFILL_ELEMENT,
-    N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK, SYM_SPECIES,
+    N_ADISP_STEP_FULFILL, N_ADISP_STEP_REJECT, N_AGEN_RETURN_DRIVE_FULFILL,
+    N_AGEN_RETURN_DRIVE_REJECT, N_AGEN_RETURN_FULFILL, N_AGEN_YIELD_FULFILL, N_AGEN_YIELD_REJECT,
+    N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT, N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT,
+    N_PROMISE_CAPABILITY_EXECUTOR, N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN,
+    N_PROMISE_REASON_THROWER, N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION,
+    N_PROMISE_SETTLED_FULFILL_ELEMENT, N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK,
+    SYM_SPECIES,
 };
 use crate::value;
 
@@ -2670,6 +2671,154 @@ impl<'gc> Interp<'gc> {
         let outcome = self.generator_drive(generator, argument, mode, depth, true);
         self.agen_drive_outcome(generator, outcome)?;
         Ok(Val::undef())
+    }
+
+    /// `DisposeAsync` stepper: the state object carries the remaining
+    /// resource entries as indexed properties plus the chain bookkeeping —
+    /// `n`/`i` entry count and cursor, `pending`/`hasp` the accumulated
+    /// failure, and `rp` the promise `disposeAsync` returned. Invoking one
+    /// disposer per microtask hop is what gives every result its await, even
+    /// when the value is null or undefined (ECMA-262 §27.4.3.5 — Dispose
+    /// step 3 awaits unconditionally for the async hint).
+    pub(crate) fn adisp_chain_start(
+        &mut self,
+        entries: &[Val<'gc>],
+        result_promise: Gc<'gc, JsCell>,
+    ) -> Result<(), Fail<'gc>> {
+        let state = self.new_object()?;
+        self.create_data_str(state, "n", Val::number(entries.len() as f64))?;
+        self.create_data_str(state, "i", Val::number(0.0))?;
+        self.create_data_str(state, "hasp", Val::bool(false))?;
+        self.create_data_str(state, "pending", Val::undef())?;
+        self.create_data_str(state, "rp", Val::from_cell(result_promise))?;
+        for (index, entry) in entries.iter().enumerate() {
+            self.create_data_str(state, &index.to_string(), *entry)?;
+        }
+        self.adisp_step_drive(state, Val::undef(), false)
+    }
+
+    /// Continuation entry shared by the fulfill and reject closures: a
+    /// rejection first accumulates into the pending failure chain, then the
+    /// drain advances exactly as a fulfillment would.
+    pub(crate) fn adisp_step_continue(
+        &mut self,
+        callee: Val<'gc>,
+        argument: Val<'gc>,
+        rejection: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("disposeAsync step continuation without a cell"));
+        };
+        let state = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("disposeAsync step missing its state"))?;
+        self.adisp_step_drive(Val::from_cell(state), argument, rejection)?;
+        Ok(Val::undef())
+    }
+
+    /// One drain iteration: record a rejection if one arrived, invoke the
+    /// next disposer, and either chain its result through the promise hop or
+    /// settle the outcome promise when the entries run out.
+    fn adisp_step_drive(
+        &mut self,
+        state: Val<'gc>,
+        argument: Val<'gc>,
+        rejection: bool,
+    ) -> Result<(), Fail<'gc>> {
+        if rejection {
+            self.adisp_chain_error(state, argument)?;
+        }
+        loop {
+            let n_bits = self.get_str(state, "n")?;
+            let count = self.to_number(n_bits)? as usize;
+            let i_bits = self.get_str(state, "i")?;
+            let cursor = self.to_number(i_bits)? as usize;
+            if cursor >= count {
+                let rp_bits = self.get_str(state, "rp")?;
+                let Some(rp) = rp_bits.cell else {
+                    return Err(host("disposeAsync result promise vanished"));
+                };
+                let hasp_bits = self.get_str(state, "hasp")?;
+                let hasp = self.to_boolean(hasp_bits)?;
+                if hasp {
+                    let pending = self.get_str(state, "pending")?;
+                    self.reject_promise(rp, pending)?;
+                } else {
+                    self.resolve_promise(rp, Val::undef())?;
+                }
+                return Ok(());
+            }
+            self.create_data_str(state, "i", Val::number((cursor + 1) as f64))?;
+            let entry_obj = self.get_str(state, &cursor.to_string())?;
+            let value = self.get_str(entry_obj, "v")?;
+            let method = self.get_str(entry_obj, "m")?;
+            let kind_bits = self.get_str(entry_obj, "k")?;
+            let kind = self.to_number(kind_bits)? as u8;
+            let result = match kind {
+                0 => self.call_value(method, value, &[], CallMode::Call),
+                1 => self.call_value(method, Val::undef(), &[value], CallMode::Call),
+                2 => self.call_value(method, Val::undef(), &[], CallMode::Call),
+                // Kind 3: a null-ish registration — nothing to call, but the
+                // await hop still happens with undefined.
+                _ => Ok(Val::undef()),
+            };
+            match result {
+                Ok(produced) => {
+                    // Every disposer result awaits through the promise hop —
+                    // thenables flatten, primitives simply defer — and the
+                    // drain resumes from the continuations (ECMA-262
+                    // §27.4.3.5 Dispose step 3a).
+                    let intrinsic = Val::from_cell(self.promise_ctor);
+                    let resolved = match self.promise_resolve_op(intrinsic, produced) {
+                        Ok(resolved) => resolved,
+                        Err(Fail::Throw(reason)) => {
+                            self.adisp_chain_error(state, reason)?;
+                            continue;
+                        }
+                        Err(fail) => return Err(fail),
+                    };
+                    let Some(state_cell) = state.cell else {
+                        return Err(host("disposeAsync state without a cell"));
+                    };
+                    let fulfill =
+                        self.native_promise_function(N_ADISP_STEP_FULFILL, 1, state_cell)?;
+                    let reject =
+                        self.native_promise_function(N_ADISP_STEP_REJECT, 1, state_cell)?;
+                    let capability = self.new_promise_capability(intrinsic)?;
+                    self.perform_promise_then(resolved, fulfill, reject, capability)?;
+                    return Ok(());
+                }
+                Err(Fail::Throw(reason)) => {
+                    // A synchronous throw has no result to await — record it
+                    // and move straight to the next entry.
+                    self.adisp_chain_error(state, reason)?;
+                }
+                Err(fail) => return Err(fail),
+            }
+        }
+    }
+
+    /// Accumulate one disposal failure into the chain state: the first error
+    /// passes through as-is, later ones wrap it in `SuppressedError`
+    /// (ECMA-262 §27.4.3.5 — the suppressed/disposed pairing).
+    fn adisp_chain_error(&mut self, state: Val<'gc>, reason: Val<'gc>) -> Result<(), Fail<'gc>> {
+        let hasp_bits = self.get_str(state, "hasp")?;
+        let hasp = self.to_boolean(hasp_bits)?;
+        if hasp {
+            let suppressed = self.get_str(state, "pending")?;
+            let wrapped = self.make_suppressed_error(
+                reason,
+                suppressed,
+                Some("An error was suppressed during disposal"),
+            )?;
+            self.create_data_str(state, "pending", wrapped)?;
+        } else {
+            self.create_data_str(state, "hasp", Val::bool(true))?;
+            self.create_data_str(state, "pending", reason)?;
+        }
+        Ok(())
     }
 
     /// Shared drive-outcome handling: synchronous generator failures settle

@@ -4558,10 +4558,19 @@ impl<'gc> Interp<'gc> {
         // completion after inputs have opened closes the acquired iterators in
         // reverse order and then the iterables iterator itself before the
         // original error propagates (iterator-zip proposal).
+        // The close-all list covers the outer iterables iterator only while
+        // its own stepping is not the failure source — an iterator whose own
+        // next or result validation throws is not closed again, while a
+        // failure inside an input's flattenable acquisition closes both the
+        // acquired inputs and the outer iterator (IteratorStepValue /
+        // IteratorCloseAll in the iterator-zip proposal).
+        let mut outer_stepping = false;
         let resolution: Result<(), Fail<'gc>> = (|interp: &mut Self| {
             loop {
+                outer_stepping = true;
                 let result = interp.call_value(outer_next, outer, &[], CallMode::Call)?;
                 let (done, item) = interp.iterator_result_pair(result)?;
+                outer_stepping = false;
                 if done {
                     break;
                 }
@@ -4579,7 +4588,9 @@ impl<'gc> Interp<'gc> {
         if let Err(fail) = resolution {
             let pair_count = self.length_of(pairs)? as u32;
             let _ = self.zip_close_reverse(pairs, pair_count, 0);
-            let _ = self.iter_close(outer);
+            if !outer_stepping {
+                let _ = self.iter_close(outer);
+            }
             return Err(fail);
         }
         let helper = self.make_iter_helper(9, Val::undef(), Val::undef(), Val::undef(), 0.0)?;

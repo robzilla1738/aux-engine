@@ -10960,7 +10960,7 @@ fn install_iterator_intrinsics<'gc>(
     let zip_keyed = make_fn(
         scope,
         "zipKeyed",
-        2,
+        1,
         N_ITERATOR_ZIP_KEYED,
         function_proto,
         false,

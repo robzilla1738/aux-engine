@@ -1733,6 +1733,13 @@ impl<'gc> Interp<'gc> {
         let len = self.exposed_count(&view)?;
         let raw = self.convert_raw(view.kind, value)?;
         let (from, to) = self.element_range(len, start, end, has_end)?;
+        // Detachment is only checked once the coercions finish — their user
+        // code runs first by design, but a backing that died underneath the
+        // conversion rejects the fill outright
+        // (ECMA-262 §23.2.3.12 step 10).
+        if self.is_detached(view.buffer)? {
+            return Err(self.type_error("TypedArray backing is detached"));
+        }
         // Writes past the live extent drop silently — a mid-coercion shrink
         // truncates the fill rather than throwing.
         let live = if self.is_detached(view.buffer)? {

@@ -1878,7 +1878,7 @@ mod tests {
             "var acc={}; Object.defineProperty(acc,'x',{get:function(){return 1},configurable:true}); Reflect.defineProperty(acc,'x',{value:2}) === true && acc.x === 2",
             "var arr=[1,2,3]; Reflect.defineProperty(arr,'length',{value:2}) === true && arr.length === 2 && arr[2] === undefined",
             "var desc=Reflect.getOwnPropertyDescriptor([], 'length'); desc.writable === true && desc.enumerable === false && desc.configurable === false",
-            "var taInvalid=new Uint8Array(2); var converted=false; Reflect.set(taInvalid,'8',{valueOf:function(){converted=true; return 7}}) === false && converted && taInvalid[8] === undefined",
+            "var taInvalid=new Uint8Array(2); var converted=false; Reflect.set(taInvalid,'8',{valueOf:function(){converted=true; return 7}}) === true && converted && taInvalid[8] === undefined",
         ] {
             assert_eq!(eval(&mut realm, source)?, "true", "{source}");
         }

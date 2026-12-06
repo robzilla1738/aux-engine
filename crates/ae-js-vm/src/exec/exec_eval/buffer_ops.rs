@@ -3673,8 +3673,12 @@ fn view_is_oob(view: &View<'_>, buf_len: u64) -> bool {
     if size == 0 || view.offset > buf_len {
         return true;
     }
+    // Length-tracking views survive partial tails — the trailing bytes that
+    // cannot form an element simply expose nothing, and only an offset past
+    // the end invalidates the view (resizable-arraybuffer proposal,
+    // IsTypedArrayOutOfBounds).
     if is_auto_length(view.stored) {
-        return !(buf_len - view.offset).is_multiple_of(size);
+        return false;
     }
     let Some(len) = finite_index(view.stored) else {
         return true;

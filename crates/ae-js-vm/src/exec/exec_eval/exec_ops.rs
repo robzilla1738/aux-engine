@@ -9578,10 +9578,13 @@ impl<'gc> Interp<'gc> {
                 });
                 if same_receiver {
                     // `IntegerIndexedElementSet` performs numeric conversion even
-                    // when the index is invalid; the Boolean result then reports
-                    // that no indexed write was accepted.
+                    // when the index is invalid, and the write then drops
+                    // silently — the set succeeds vacuously rather than
+                    // reporting rejection, so strict-mode code observes no
+                    // TypeError for out-of-bounds stores
+                    // (align-detached-buffer-semantics-with-web-reality).
                     self.typed_array_set(cell, index, value)?;
-                    return self.typed_array_has_index(cell, index);
+                    return Ok(true);
                 }
                 if !self.typed_array_has_index(cell, index)? {
                     // A canonical numeric index outside the typed array is not a

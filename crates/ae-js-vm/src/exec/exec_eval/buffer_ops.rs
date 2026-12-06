@@ -2057,6 +2057,14 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let compare = self.sort_compare(comparefn, has_compare)?;
         let cell = self.typed_cell(this)?;
+        // Sorting rewrites the backing in place, so immutability rejects the
+        // operation during validation — ahead of every comparison, and even
+        // for a zero-length receiver (immutable-arraybuffer proposal,
+        // ValidateTypedArray write mode).
+        let probe = self.typed_view(cell)?;
+        if self.scope.get(probe.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("TypedArray backing is immutable"));
+        }
         let items = self.sorted_copy(cell, compare)?;
         self.element_count(cell)?;
         self.write_indexed(cell, &items)?;

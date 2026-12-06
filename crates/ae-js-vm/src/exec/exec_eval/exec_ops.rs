@@ -4554,20 +4554,33 @@ impl<'gc> Interp<'gc> {
         }
         let outer_next = self.get_str(outer, "next")?;
         let pairs = self.new_array()?;
-        loop {
-            let result = self.call_value(outer_next, outer, &[], CallMode::Call)?;
-            let (done, item) = self.iterator_result_pair(result)?;
-            if done {
-                break;
+        // Input resolution runs inside IteratorCloseAll semantics: any abrupt
+        // completion after inputs have opened closes the acquired iterators in
+        // reverse order and then the iterables iterator itself before the
+        // original error propagates (iterator-zip proposal).
+        let resolution: Result<(), Fail<'gc>> = (|interp: &mut Self| {
+            loop {
+                let result = interp.call_value(outer_next, outer, &[], CallMode::Call)?;
+                let (done, item) = interp.iterator_result_pair(result)?;
+                if done {
+                    break;
+                }
+                if !interp.is_object(item)? {
+                    return Err(interp.type_error("Iterator.zip inputs must be objects"));
+                }
+                let (iter, next) = interp.acquire_flattenable(item)?;
+                let pair = interp.new_array()?;
+                interp.array_push_val(pair, iter)?;
+                interp.array_push_val(pair, next)?;
+                interp.array_push_val(pairs, pair)?;
             }
-            if !self.is_object(item)? {
-                return Err(self.type_error("Iterator.zip inputs must be objects"));
-            }
-            let (iter, next) = self.acquire_flattenable(item)?;
-            let pair = self.new_array()?;
-            self.array_push_val(pair, iter)?;
-            self.array_push_val(pair, next)?;
-            self.array_push_val(pairs, pair)?;
+            Ok(())
+        })(self);
+        if let Err(fail) = resolution {
+            let pair_count = self.length_of(pairs)? as u32;
+            let _ = self.zip_close_reverse(pairs, pair_count, 0);
+            let _ = self.iter_close(outer);
+            return Err(fail);
         }
         let helper = self.make_iter_helper(9, Val::undef(), Val::undef(), Val::undef(), 0.0)?;
         let Some(cell) = helper.cell else {
@@ -4672,21 +4685,50 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(iterables)? {
             return Err(self.type_error("Iterator.zipKeyed input must be an object"));
         }
-        let keys = self.own_keys(iterables, true)?;
+        // OwnPropertyKeys snapshot first, then each key revalidates through
+        // [[GetOwnProperty]] for enumerability — a key deleted or hidden by an
+        // earlier getter is skipped silently rather than erroring, exactly as
+        // the keyed-combinator enumeration contract requires (iterator-zip
+        // proposal step 10-12). Abrupt completions close every input already
+        // acquired in reverse order before propagating.
+        let snapshot = self.own_property_keys(iterables)?;
         let keys_arr = self.new_array()?;
         let pairs = self.new_array()?;
-        for key in &keys {
-            let item = self.get_str(iterables, key)?;
-            if !self.is_object(item)? {
-                return Err(self.type_error("Iterator.zipKeyed inputs must be objects"));
+        let mut keys: Vec<String> = Vec::new();
+        for key in &snapshot {
+            let resolution: Result<bool, Fail<'gc>> = (|interp: &mut Self| {
+                let Some(desc) = interp.own_property(iterables, key)? else {
+                    return Ok(false);
+                };
+                if !desc.enumerable {
+                    return Ok(false);
+                }
+                let item = interp.get(iterables, key.clone(), iterables)?;
+                // Undefined-valued properties skip out of the input set
+                // entirely — they contribute neither key nor pair.
+                if interp.is_undefined(item) {
+                    return Ok(false);
+                }
+                if !interp.is_object(item)? {
+                    return Err(interp.type_error("Iterator.zipKeyed inputs must be objects"));
+                }
+                let (iter, next) = interp.acquire_flattenable(item)?;
+                let pair = interp.new_array()?;
+                interp.array_push_val(pair, iter)?;
+                interp.array_push_val(pair, next)?;
+                interp.array_push_val(pairs, pair)?;
+                let key_val = interp.key_value(key)?;
+                interp.array_push_val(keys_arr, key_val)?;
+                if let PKey::Str(name) = key {
+                    keys.push(name.clone());
+                }
+                Ok(true)
+            })(self);
+            if let Err(fail) = resolution {
+                let pair_count = self.length_of(pairs)? as u32;
+                let _ = self.zip_close_reverse(pairs, pair_count, 0);
+                return Err(fail);
             }
-            let (iter, next) = self.acquire_flattenable(item)?;
-            let pair = self.new_array()?;
-            self.array_push_val(pair, iter)?;
-            self.array_push_val(pair, next)?;
-            self.array_push_val(pairs, pair)?;
-            let key_val = self.new_string(key)?;
-            self.array_push_val(keys_arr, key_val)?;
         }
         let helper = self.make_iter_helper(9, Val::undef(), Val::undef(), Val::undef(), 0.0)?;
         let Some(cell) = helper.cell else {
@@ -4698,6 +4740,29 @@ impl<'gc> Interp<'gc> {
         self.write_index(state, 4, mode_val)?;
         self.write_index(state, 7, padding)?;
         self.write_index(state, 11, keys_arr)?;
+        if mode == "longest" && self.is_object(padding)? {
+            // Keyed padding drains eagerly at zipKeyed time: each input key
+            // reads `padding[key]` once, in key order, and the positional list
+            // the stepper substitutes from is exactly that sequence
+            // (iterator-zip proposal step 14).
+            let drained = self.new_array()?;
+            let key_count = self.length_of(keys_arr)? as u32;
+            for index in 0..key_count {
+                let read: Result<(), Fail<'gc>> = (|interp: &mut Self| {
+                    let key_val = interp.get_index(keys_arr, index)?;
+                    let key = interp.val_key(key_val)?;
+                    let value = interp.get(padding, key, padding)?;
+                    interp.array_push_val(drained, value)?;
+                    Ok(())
+                })(self);
+                if let Err(fail) = read {
+                    let pair_count = self.length_of(pairs)? as u32;
+                    let _ = self.zip_close_reverse(pairs, pair_count, 0);
+                    return Err(fail);
+                }
+            }
+            self.write_index(state, 10, drained)?;
+        }
         Ok(helper)
     }
 
@@ -5280,11 +5345,17 @@ impl<'gc> Interp<'gc> {
                     }
                     return self.iter_result(arr, false);
                 }
-                let out = self.new_object()?;
+                // zipKeyed result objects are null-prototype keyed records —
+                // the properties appear in input key order (iterator-zip
+                // proposal, CreateKeyedZipResultObject).
+                let out_cell = self
+                    .scope
+                    .alloc_with(|_token| JsCell::blank(crate::cell::KIND_ORDINARY))
+                    .map_err(fail_gc)?;
+                let out = Val::from_cell(out_cell);
                 for (index, value) in values.into_iter().enumerate() {
                     let key_val = self.get_index(keys_arr, index as u32)?;
-                    let key_text = self.string_of(key_val)?;
-                    let key = parse_key(&key_text);
+                    let key = self.val_key(key_val)?;
                     self.create_data_property_or_throw(out, &key, value)?;
                 }
                 self.iter_result(out, false)

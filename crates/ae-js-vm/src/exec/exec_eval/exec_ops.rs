@@ -3392,7 +3392,16 @@ impl<'gc> Interp<'gc> {
         // plain assignment.
         match self.lookup(name)? {
             Some(Found::Binding { env, index }) => self.write_binding(env, index, value, true),
-            Some(Found::Object(obj)) => self.set_str(obj, name, value, self.frame_strict()),
+            Some(Found::Object(obj)) => {
+                // SetMutableBinding (ECMA-262 §8.1.1.2.3) re-checks existence
+                // before writing — a strict reference to a deleted binding
+                // throws rather than recreating the property.
+                let exists = self.has(obj, &parse_key(name))?;
+                if !exists && self.frame_strict() {
+                    return Err(self.reference_error(&format!("{name} is not defined")));
+                }
+                self.set_str(obj, name, value, self.frame_strict())
+            }
             None => self.set(
                 self.global_val(),
                 parse_key(name),
@@ -3445,7 +3454,21 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn get_name(&mut self, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
         match self.lookup(name)? {
             Some(Found::Binding { env, index }) => self.read_binding(env, index, true),
-            Some(Found::Object(obj)) => self.get_str(obj, name),
+            Some(Found::Object(obj)) => {
+                // Object-environment GetBindingValue (ECMA-262 §8.1.1.2.2)
+                // re-checks existence after the lookup's HasBinding — the
+                // pair of `has` traps is observable through a proxy, and a
+                // binding deleted in between answers undefined in sloppy
+                // mode rather than reading through.
+                let exists = self.has(obj, &parse_key(name))?;
+                if !exists {
+                    if self.frame_strict() {
+                        return Err(self.reference_error(&format!("{name} is not defined")));
+                    }
+                    return Ok(Val::undef());
+                }
+                self.get_str(obj, name)
+            }
             None => {
                 let global = self.global_val();
                 let key = parse_key(name);
@@ -3513,6 +3536,17 @@ impl<'gc> Interp<'gc> {
             return self.read_binding(env, index, true);
         }
         if self.is_object(base)? {
+            // GetBindingValue re-checks existence before reading — the second
+            // `has` trap is observable, and a binding deleted since the
+            // lookup answers undefined in sloppy mode rather than reading
+            // through (ECMA-262 §8.1.1.2.2).
+            let key = parse_key(name);
+            if !self.has(base, &key)? {
+                if self.frame_strict() {
+                    return Err(self.reference_error(&format!("{name} is not defined")));
+                }
+                return Ok(Val::undef());
+            }
             return self.get_str(base, name);
         }
         self.get_name(name)
@@ -3563,16 +3597,13 @@ impl<'gc> Interp<'gc> {
         }
         if self.is_object(base)? {
             let strict = self.frame_strict();
-            if strict {
-                // Strict object-environment write through a memoized
-                // reference: when a getter or the right-hand side deleted the
-                // property mid-operation the binding no longer exists, and a
-                // strict write to an unresolvable reference is a
-                // ReferenceError rather than a silent recreation.
-                let key = parse_key(name);
-                if !self.has(base, &key)? {
-                    return Err(self.reference_error(&format!("{name} is not defined")));
-                }
+            // SetMutableBinding re-checks existence unconditionally — the
+            // `has` trap pair is observable through a proxy in either mode;
+            // only the consequence of a missing binding depends on
+            // strictness (ECMA-262 §8.1.1.2.3).
+            let key = parse_key(name);
+            if !self.has(base, &key)? && strict {
+                return Err(self.reference_error(&format!("{name} is not defined")));
             }
             return self.set_str(base, name, value, strict);
         }
@@ -3603,7 +3634,16 @@ impl<'gc> Interp<'gc> {
                 }
                 self.write_binding(env, index, value, true)
             }
-            Some(Found::Object(obj)) => self.set_str(obj, name, value, self.frame_strict()),
+            Some(Found::Object(obj)) => {
+                // SetMutableBinding (ECMA-262 §8.1.1.2.3) re-checks existence
+                // before writing — a strict reference to a deleted binding
+                // throws rather than recreating the property.
+                let exists = self.has(obj, &parse_key(name))?;
+                if !exists && self.frame_strict() {
+                    return Err(self.reference_error(&format!("{name} is not defined")));
+                }
+                self.set_str(obj, name, value, self.frame_strict())
+            }
             None => {
                 let global = self.global_val();
                 let key = parse_key(name);

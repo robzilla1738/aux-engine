@@ -6781,9 +6781,13 @@ fn pad3(n: f64) -> String {
 fn year_str(y: f64) -> String {
     if (0.0..=9999.0).contains(&y) {
         format!("{:04}", y as i64)
+    } else if y < 0.0 {
+        // Negative years carry the sign ahead of at least four digits —
+        // the six-digit padding applies only to positive extended years
+        // (ECMA-262 §21.4.4.41 YearString).
+        format!("-{:04}", y.abs() as i64)
     } else {
-        let sign = if y < 0.0 { "-" } else { "+" };
-        format!("{}{:06}", sign, y.abs() as i64)
+        format!("+{:06}", y as i64)
     }
 }
 
@@ -6794,7 +6798,7 @@ fn date_format_date(t_local: f64) -> String {
         WEEKDAYS[date::week_day(t_local) as usize],
         MONTHS[date::month_from_time(t_local) as usize],
         pad2(date::date_from_time(t_local)),
-        date::year_from_time(t_local) as i64
+        year_str(date::year_from_time(t_local))
     )
 }
 
@@ -6890,7 +6894,7 @@ fn date_to_utc_string<'gc>(vm: &mut Interp<'gc>, this: Val<'gc>) -> Result<Val<'
             WEEKDAYS[date::week_day(t) as usize],
             pad2(date::date_from_time(t)),
             MONTHS[date::month_from_time(t) as usize],
-            date::year_from_time(t) as i64,
+            year_str(date::year_from_time(t)),
             pad2(date::hours_from_time(t)),
             pad2(date::min_from_time(t)),
             pad2(date::sec_from_time(t))

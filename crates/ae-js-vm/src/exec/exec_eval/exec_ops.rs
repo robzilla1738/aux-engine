@@ -4252,10 +4252,24 @@ impl<'gc> Interp<'gc> {
             self.collect_for_in(obj)?
         };
         let proto = self.iter_proto;
+        // The object rides along on the enumerator: properties deleted
+        // before their turn must not enumerate, so each step re-validates
+        // the key against the live chain (ECMA-262 §14.7.5.11 note — the
+        // enumeration visits names, not snapshot values).
+        let retained = if self.is_nullish(obj) {
+            None
+        } else if self.is_object(obj)? {
+            Some(obj)
+        } else {
+            Some(self.to_object(obj)?)
+        };
         let cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ITER);
             cell.proto = token.field(proto);
             cell.keys = keys;
+            if let Some(retained_cell) = retained.and_then(|value| value.cell) {
+                cell.home = token.field(retained_cell);
+            }
             cell
         })?;
         Ok(Val::from_cell(cell))
@@ -4271,19 +4285,64 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = iter.cell else {
             return self.jump(done_pc);
         };
-        let key = {
-            let object = self.scope.get(cell).map_err(fail_gc)?;
-            object
-                .keys
-                .get(value::u32_as_usize(object.iter_index))
-                .cloned()
+        loop {
+            let key = {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
+                object
+                    .keys
+                    .get(value::u32_as_usize(object.iter_index))
+                    .cloned()
+            };
+            let Some(key) = key else {
+                return self.jump(done_pc);
+            };
+            self.bump_iter(cell)?;
+            // Liveness check: the nearest own appearance of the key on the
+            // chain must still exist and still be enumerable — a deletion
+            // or a shadowing change since collection skips the key
+            // entirely (ECMA-262 §14.7.5.11 note).
+            if self.for_in_live(cell, &key)? {
+                let value = self.new_string(&key)?;
+                return self.write_reg(dst, value);
+            }
+        }
+    }
+
+    /// Whether a collected for-in key still enumerates: the first own
+    /// appearance down the prototype chain decides — present and enumerable
+    /// enumerates, missing or shadowed by a non-enumerable own property
+    /// does not.
+    fn for_in_live(&mut self, iter: Gc<'gc, JsCell>, key: &str) -> Result<bool, Fail<'gc>> {
+        let Some(start) = self
+            .scope
+            .read_field(iter, |cell| &cell.home)
+            .map_err(fail_gc)?
+        else {
+            return Ok(true);
         };
-        let Some(key) = key else {
-            return self.jump(done_pc);
-        };
-        self.bump_iter(cell)?;
-        let value = self.new_string(&key)?;
-        self.write_reg(dst, value)
+        let mut current = Some(Val::from_cell(start));
+        let mut seen = Vec::new();
+        while let Some(cursor) = current {
+            let Some(cursor_cell) = cursor.cell else {
+                break;
+            };
+            let raw = cursor_cell.compressed().raw();
+            if seen.contains(&raw) {
+                break;
+            }
+            seen.push(raw);
+            let pkey = parse_key(key);
+            if let Some(own) = self.own_property(cursor, &pkey)? {
+                return Ok(own.enumerable);
+            }
+            let parent = self.get_prototype(cursor)?;
+            current = if parent.cell.is_some() {
+                Some(parent)
+            } else {
+                None
+            };
+        }
+        Ok(false)
     }
 
     pub(crate) fn get_iterator(&mut self, src: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
@@ -11789,6 +11848,7 @@ impl<'gc> Interp<'gc> {
     fn collect_for_in(&mut self, obj: Val<'gc>) -> Result<Vec<String>, Fail<'gc>> {
         let mut keys = Vec::new();
         let mut seen = Vec::new();
+        let mut seen_names: Vec<String> = Vec::new();
         let start = if self.is_object(obj)? {
             obj
         } else {
@@ -11817,9 +11877,15 @@ impl<'gc> Interp<'gc> {
                     PKey::Index(index) => index.to_string(),
                     PKey::Sym(_) => continue,
                 };
-                if keys.iter().any(|found| found == &text) {
+                // Shadowing is settled at collection time by first
+                // appearance down the chain — a non-enumerable own property
+                // still hides an enumerable prototype member, so the dedup
+                // set tracks every seen name rather than only the
+                // enumerable survivors (ECMA-262 §14.7.5.11 step 4.c).
+                if seen_names.iter().any(|found| found == &text) {
                     continue;
                 }
+                seen_names.push(text.clone());
                 let enumerable = match self.own_property(cursor, &key)? {
                     Some(own) => own.enumerable,
                     None => false,

@@ -1546,6 +1546,13 @@ impl<'gc> Interp<'gc> {
         let cell = self.typed_cell(this)?;
         let view = self.typed_view(cell)?;
         self.require_attached(view.buffer)?;
+        // Creation validates the view like every other method — a
+        // fixed-length array whose backing shrunk out of bounds rejects
+        // here, while length-tracking views iterate their live extent
+        // (ECMA-262 §23.2.6.1 step 2, ValidateTypedArray).
+        if self.view_oob(&view)? {
+            return Err(self.type_error("TypedArray is out of bounds"));
+        }
         let proto = self.iter_proto;
         let iter = self.alloc_with(|token| {
             let mut cursor = JsCell::blank(KIND_ITER);

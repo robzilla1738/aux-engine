@@ -129,6 +129,9 @@ pub(crate) const ITER_SET_ENTRY: u32 = 5;
 pub(crate) const ITER_TA_KEY: u32 = 6;
 /// `%TypedArray%.prototype.entries`. Each yield is `[index, value]`.
 pub(crate) const ITER_TA_ENTRY: u32 = 7;
+/// TypedArray values iteration — distinct from the array-values zero mode
+/// because typed-array steps validate their view bounds.
+pub(crate) const ITER_TA_VALUE: u32 = 15;
 /// Iterator cursor kind for `Array.prototype.keys` — yields indices.
 pub(crate) const ITER_ARR_KEY: u32 = 8;
 /// Iterator cursor kind for `Array.prototype.entries` — yields `[index, value]` pairs.

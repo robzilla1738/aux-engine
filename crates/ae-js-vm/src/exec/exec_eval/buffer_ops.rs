@@ -16,8 +16,8 @@ use crate::buffer::{
     element_name, element_size, is_auto_length,
 };
 use crate::cell::{
-    ITER_TA_ENTRY, ITER_TA_KEY, JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW, KIND_ITER,
-    KIND_SHARED_ARRAY_BUFFER, KIND_TYPED_ARRAY,
+    ITER_TA_ENTRY, ITER_TA_KEY, ITER_TA_VALUE, JsCell, KIND_ARRAY_BUFFER, KIND_DATA_VIEW,
+    KIND_ITER, KIND_SHARED_ARRAY_BUFFER, KIND_TYPED_ARRAY,
 };
 use crate::native::{self, SYM_ITERATOR};
 
@@ -1512,7 +1512,7 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ta_values(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        self.typed_iterator(this, 0)
+        self.typed_iterator(this, ITER_TA_VALUE)
     }
 
     /// Spec: ECMA-262 §23.2.3.16 and §23.2.3.7. Validate before creating the cursor.
@@ -2520,6 +2520,17 @@ impl<'gc> Interp<'gc> {
     ) -> Result<bool, Fail<'gc>> {
         let view = self.typed_view(cell)?;
         self.is_detached(view.buffer)
+    }
+
+    /// Out-of-bounds check over a typed-array cell for consumers outside
+    /// the buffer module — the iterator step validation shares the view
+    /// computation rather than duplicating the extent arithmetic.
+    pub(crate) fn typed_view_oob(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        if self.is_detached(view.buffer)? {
+            return Ok(false);
+        }
+        self.view_oob(&view)
     }
 
     pub(crate) fn is_detached(&self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {

@@ -21,9 +21,10 @@ use crate::bigint::{BigInt, BigIntError};
 use crate::cell::{
     BIND_CONST, BIND_LET, BIND_VAR, Binding, ITER_ARR_ENTRY, ITER_ARR_KEY, ITER_MAP_KEY,
     ITER_MAP_VALUE, ITER_RE_MATCHALL, ITER_SET_ENTRY, ITER_SET_VALUE, ITER_TA_ENTRY, ITER_TA_KEY,
-    JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION, KIND_ITER, KIND_MAP,
-    KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_TYPED_ARRAY, KIND_WEAK_BOX,
-    KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE, Key, MapEntry, Prop, Slot,
+    ITER_TA_VALUE, JsCell, KIND_ARGUMENTS, KIND_ARRAY, KIND_ENV, KIND_ERROR, KIND_FUNCTION,
+    KIND_ITER, KIND_MAP, KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET, KIND_STRING,
+    KIND_TYPED_ARRAY, KIND_WEAK_BOX, KIND_WEAKMAP, KIND_WEAKSET, KIND_WEB_STORAGE, Key, MapEntry,
+    Prop, Slot,
 };
 use crate::native::{
     self, N_BOUND, SYM_ASYNC_ITERATOR, SYM_ITERATOR, SYM_TO_STRING_TAG, SYM_UNSCOPABLES,
@@ -6613,7 +6614,7 @@ impl<'gc> Interp<'gc> {
         if mode == ITER_RE_MATCHALL {
             return self.regexp_iterator_step(cell);
         }
-        if mode == ITER_TA_KEY || mode == ITER_TA_ENTRY {
+        if mode == ITER_TA_KEY || mode == ITER_TA_ENTRY || mode == ITER_TA_VALUE {
             return self.typed_array_iterator_step(cell, mode);
         }
         if mode != 0 && mode != ITER_ARR_KEY && mode != ITER_ARR_ENTRY {
@@ -6710,6 +6711,14 @@ impl<'gc> Interp<'gc> {
         if self.typed_backing_detached(target)? {
             return Err(self.type_error("TypedArray iterator backing buffer is detached"));
         }
+        // Out-of-bounds views fail the step the same way detachment does —
+        // a fixed-length view whose backing shrunk under it can no longer
+        // honor reads, while length-tracking views shrink their iteration
+        // live through the lenient length read below
+        // (ECMA-262 §23.2.6.1 step 6).
+        if self.typed_view_oob(target)? {
+            return Err(self.type_error("TypedArray iterator view is out of bounds"));
+        }
         let len = value::to_uint32(self.length_of(target_val)?);
         if index >= len {
             self.finish_iter(iter)?;
@@ -6718,6 +6727,8 @@ impl<'gc> Interp<'gc> {
         let key = Val::number(f64::from(index));
         let yielded = if mode == ITER_TA_KEY {
             key
+        } else if mode == ITER_TA_VALUE {
+            self.get_index(target_val, index)?
         } else {
             let value = self.get_index(target_val, index)?;
             let pair = self.new_array()?;

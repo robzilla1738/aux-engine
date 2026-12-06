@@ -5143,7 +5143,7 @@ impl<'gc> Interp<'gc> {
             }
             produced
         } else {
-            if !self.is_undefined(method) {
+            if !self.is_nullish(method) {
                 return Err(self.type_error("flatMap result is not iterable"));
             }
             val
@@ -5947,6 +5947,68 @@ impl<'gc> Interp<'gc> {
     /// management disposal point on the shared iterator root: forward to the
     /// iterator's own `return` method when one exists and finish undefined
     /// either way (ECMA-262 §27.1.3).
+    /// `%IteratorPrototype%.constructor` accessor (ECMA-262 §27.1.3.1): the
+    /// getter returns %Iterator% — resolved through the global binding so the
+    /// same intrinsic the constructor install created is what user code sees.
+    pub(crate) fn iter_ctor_get(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let global = self.global_val();
+        self.get_str(global, "Iterator")
+    }
+    /// The constructor setter applies SetterThatIgnoresPrototypeProperties
+    /// with %IteratorPrototype% as home: non-object receivers and the home
+    /// object itself throw, an own accessor or data property takes the
+    /// ordinary [[Set]] path, and anything else creates an own data property
+    /// shadowing the inherited accessor.
+    pub(crate) fn iter_ctor_set(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.iter_home_set(this, value, PKey::Str("constructor".to_owned()))
+    }
+    /// `%IteratorPrototype% [ @@toStringTag ]` getter — the constant tag
+    /// string, independent of the receiver (ECMA-262 §27.1.3.14).
+    pub(crate) fn iter_tag_get(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        self.new_string("Iterator")
+    }
+    /// The @@toStringTag setter shares the constructor setter's
+    /// SetterThatIgnoresPrototypeProperties shape, keyed on the symbol.
+    pub(crate) fn iter_tag_set(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.iter_home_set(this, value, PKey::Sym(crate::native::SYM_TO_STRING_TAG))
+    }
+    fn iter_home_set(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+        key: PKey,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? {
+            return Err(self.type_error("Iterator prototype setter requires an object receiver"));
+        }
+        let global = self.global_val();
+        let ctor = self.get_str(global, "Iterator")?;
+        let home = self.get_str(ctor, "prototype")?;
+        let same_home = match (this.cell, home.cell) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        if same_home {
+            return Err(self.type_error("Cannot assign to the Iterator prototype home accessor"));
+        }
+        if self.own_property(this, &key)?.is_some() {
+            // An own property — data or accessor — takes the ordinary [[Set]]
+            // path with the receiver as itself; the prototype chain is never
+            // consulted, matching SetterThatIgnoresPrototypeProperties.
+            self.set(this, key, value, this, true)?;
+        } else {
+            self.create_data_property_or_throw(this, &key, value)?;
+        }
+        Ok(Val::undef())
+    }
     pub(crate) fn iter_dispose(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         if !self.is_object(this)? && !self.is_undefined(this) {
             return Err(self.type_error("Iterator dispose on incompatible receiver"));

@@ -161,6 +161,10 @@ pub(crate) const N_ITER_EVERY: u32 = 377;
 pub(crate) const N_ITER_FIND: u32 = 378;
 pub(crate) const N_ITER_TOARRAY: u32 = 379;
 pub(crate) const N_ITER_DISPOSE: u32 = 836;
+pub(crate) const N_ITER_CTOR_GET: u32 = 838;
+pub(crate) const N_ITER_CTOR_SET: u32 = 839;
+pub(crate) const N_ITER_TAG_GET: u32 = 840;
+pub(crate) const N_ITER_TAG_SET: u32 = 841;
 pub(crate) const N_ITER_HELPER_NEXT: u32 = 380;
 pub(crate) const N_ITER_HELPER_RETURN: u32 = 381;
 pub(crate) const N_DATE_CTOR: u32 = 287;
@@ -794,22 +798,6 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     // other builtin iterator prototype — sits below %IteratorPrototype%, so
     // the helper methods reach every iterator in the system.
     set_proto(scope, iter_proto, iterator_proto)?;
-    let iter_root_tag = scope.alloc_with(|token| {
-        let mut cell = JsCell::blank(crate::cell::KIND_STRING);
-        cell.extensible = false;
-        "Iterator".clone_into(&mut cell.text);
-        cell.proto = token.field(string_proto);
-        cell
-    })?;
-    def_gc_key(
-        scope,
-        iterator_proto,
-        Key::Sym(SYM_TO_STRING_TAG),
-        iter_root_tag,
-        false,
-        false,
-        true,
-    )?;
     let iterator_intrinsics =
         install_iterator_intrinsics(scope, iterator_proto, function_proto, string_proto)?;
     let async_gen = install_async_generator_intrinsics(
@@ -3840,6 +3828,10 @@ pub(crate) fn call<'gc>(
         N_ITER_FIND => vm.iter_consume(this, arg(0), 4),
         N_ITER_TOARRAY => vm.iter_to_array(this),
         N_ITER_DISPOSE => vm.iter_dispose(this),
+        N_ITER_CTOR_GET => vm.iter_ctor_get(),
+        N_ITER_CTOR_SET => vm.iter_ctor_set(this, arg(0)),
+        N_ITER_TAG_GET => vm.iter_tag_get(),
+        N_ITER_TAG_SET => vm.iter_tag_set(this, arg(0)),
         N_ITER_HELPER_NEXT => vm.iter_helper_next(this),
         N_ITER_WRAP_NEXT => vm.iter_wrap_next(this),
         N_ITER_WRAP_RETURN => vm.iter_wrap_return(this),
@@ -10909,6 +10901,56 @@ fn install_iterator_intrinsics<'gc>(
         def_gc(scope, iterator_proto, name, func, true, false, true)?;
     }
 
+    // %IteratorPrototype%.constructor and @@toStringTag are accessor pairs:
+    // the getters return %Iterator% and the constant tag, the setters apply
+    // SetterThatIgnoresPrototypeProperties against the home object
+    // (ECMA-262 §27.1.3.1, §27.1.3.14).
+    let ctor_get = make_fn(
+        scope,
+        "get constructor",
+        0,
+        N_ITER_CTOR_GET,
+        function_proto,
+        false,
+    )?;
+    let ctor_set = make_fn(
+        scope,
+        "set constructor",
+        1,
+        N_ITER_CTOR_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair_key(
+        scope,
+        iterator_proto,
+        Key::Str("constructor".to_owned()),
+        Some(ctor_get),
+        Some(ctor_set),
+    )?;
+    let tag_get = make_fn(
+        scope,
+        "get [Symbol.toStringTag]",
+        0,
+        N_ITER_TAG_GET,
+        function_proto,
+        false,
+    )?;
+    let tag_set = make_fn(
+        scope,
+        "set [Symbol.toStringTag]",
+        1,
+        N_ITER_TAG_SET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair_key(
+        scope,
+        iterator_proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        Some(tag_get),
+        Some(tag_set),
+    )?;
     let iter_dispose = make_fn(
         scope,
         "[Symbol.dispose]",

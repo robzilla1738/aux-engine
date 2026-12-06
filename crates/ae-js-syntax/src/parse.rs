@@ -3770,6 +3770,7 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
             }
             if let Some(ForInit::Decl { decls, .. }) = init {
                 for decl in decls {
+                    enforce_strict_binding(&decl.binding)?;
                     if let Some(init) = &decl.init {
                         enforce_strict_expr(init)?;
                     }
@@ -3787,8 +3788,9 @@ fn enforce_strict_stmt(stmt: &Stmt) -> Result<(), SyntaxError> {
         | Stmt::ForOf {
             left, right, body, ..
         } => {
-            if let ForLeft::Expr(expr) = left {
-                enforce_strict_expr(expr)?;
+            match left {
+                ForLeft::Expr(expr) => enforce_strict_expr(expr)?,
+                ForLeft::Decl { binding, .. } => enforce_strict_binding(binding)?,
             }
             enforce_strict_expr(right)?;
             enforce_strict_stmt(body)

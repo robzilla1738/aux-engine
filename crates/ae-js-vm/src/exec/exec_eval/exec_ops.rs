@@ -4276,6 +4276,18 @@ impl<'gc> Interp<'gc> {
                 break;
             }
             let element = self.get_str(result, "value")?;
+            // Items must be numbers already — no conversion runs, so a
+            // non-number value is a TypeError before any valueOf could fire
+            // (Math.sumPrecise proposal, step 6.c).
+            if self.as_number(element).is_none() {
+                // The error path closes the iterator before propagating —
+                // abrupt completion semantics apply even to validation
+                // failures (Math.sumPrecise proposal, step 6.c,
+                // IteratorClose).
+                let failure = self.type_error("Math.sumPrecise encountered a non-number value");
+                let _ = self.iter_close(iter);
+                return Err(failure);
+            }
             let n = self.to_number(element)?;
             if n.is_nan() {
                 has_nan = true;

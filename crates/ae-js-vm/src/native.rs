@@ -8446,16 +8446,29 @@ fn round_half_up(n: f64) -> f64 {
     if !n.is_finite() {
         return n;
     }
-    // ECMA-262 §21.3.2.28: half away from −∞, and `Math.round(-0.5)` is −0.
-    if (-0.5..0.0).contains(&n) {
+    // ECMA-262 §21.3.2.28: half away from −∞, and every input in
+    // [-0.5, -0] rounds to −0 — the exact −0 input included, which IEEE
+    // equality would otherwise slip past the range test into +0.
+    if (-0.5..0.0).contains(&n) || n == 0.0 && n.is_sign_negative() {
         return -0.0;
     }
-    // Above 2^52 the input is already integral and adding 0.5 rounds at the
-    // magnitude's ulp instead of vanishing, so the fold must be skipped.
+    // Above 2^52 the input is already integral.
     if n.abs() >= 4503599627370496.0 {
         return n;
     }
-    (n + 0.5).floor()
+    // floor(x + 0.5) is not the spec operation — the addition itself rounds
+    // at values like 0.5 - ε/4 and flips the result. Splitting into integer
+    // and fraction keeps every step exact, and the half case breaks toward
+    // +∞ as required (ECMA-262 §21.3.2.28 step 3).
+    let floor = n.floor();
+    let frac = n - floor;
+    if frac > 0.5 {
+        floor + 1.0
+    } else if frac < 0.5 {
+        floor
+    } else {
+        n.ceil()
+    }
 }
 
 /// Clamps a `ToIntegerOrInfinity` index argument into `0..=len` (ECMA-262 §23.1.3

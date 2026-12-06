@@ -826,15 +826,19 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
+                let mut decls = vec![VarDecl {
+                    binding,
+                    init: init_expr,
+                }];
+                if self.bump_if(Tok::Comma)? {
+                    decls.extend(self.parse_decl_list(depth + 1, VarKind::AwaitUsing, false)?);
+                }
                 self.expect(Tok::Semi, "';'")?;
                 return self.finish_c_for(
                     depth,
                     Some(ForInit::Decl {
                         kind: VarKind::AwaitUsing,
-                        decls: vec![VarDecl {
-                            binding,
-                            init: init_expr,
-                        }],
+                        decls,
                     }),
                 );
             }

@@ -5449,13 +5449,14 @@ fn check_scope(stmts: &[Stmt], extra: &[String], strict: bool) -> Result<(), Com
             // The sloppy plain-function hoist puts the same name in both
             // lists legitimately; every other lexical/var overlap is an error.
             let self_hoist = plain_fns.iter().any(|found| found == name);
-            // Annex-B sloppy mode never errors a var-hoisted name against an
-            // inherited binding: catch parameters and function parameters
-            // share the variable environment with hoisted block functions
-            // (ECMA-262 §B.3.2/§B.3.4 apply the collision rule only to true
-            // lexical declarations of the same scope).
-            let inherited_sloppy = !strict && inherited.iter().any(|outer| outer == name);
-            if !self_hoist && !inherited_sloppy {
+            // A var-hoisted name never errors against an inherited binding
+            // in either mode: catch parameters live in their own scope while
+            // the var belongs to the variable environment, and function
+            // parameters share that environment outright — the collision
+            // rule applies only to true lexical declarations of the same
+            // scope (ECMA-262 §14.15.1 static semantics with §B.3.5).
+            let inherited_var = inherited.iter().any(|outer| outer == name);
+            if !self_hoist && !inherited_var {
                 return Err(err(format!(
                     "identifier '{name}' has already been declared"
                 )));

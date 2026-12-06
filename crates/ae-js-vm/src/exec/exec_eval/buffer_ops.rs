@@ -1374,12 +1374,25 @@ impl<'gc> Interp<'gc> {
         has_length: bool,
         fixed: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let info = self.buffer_receiver(this)?;
+        // ArrayBufferCopyAndDetach ordering: the length conversion runs
+        // user code BEFORE the detached and immutable validations, so a
+        // detached or immutable receiver still observes its valueOf —
+        // and that conversion may itself detach the buffer
+        // (ECMA-262 §25.1.2.10 steps 4-6).
+        let cell = self.buffer_cell(this)?;
         let new_len = if has_length && !self.is_undefined(length) {
-            self.to_index(length)?
+            Some(self.to_index(length)?)
         } else {
-            info.len
+            None
         };
+        if self.is_detached(cell)? {
+            return Err(self.type_error("ArrayBuffer is detached"));
+        }
+        if self.scope.get(cell).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("ArrayBuffer is immutable"));
+        }
+        let info = self.buf_of(cell)?;
+        let new_len = new_len.unwrap_or(info.len);
         let keep_resizable = info.resizable && !fixed;
         if keep_resizable && new_len > info.max {
             return Err(self.range_error("ArrayBuffer transfer exceeds maxByteLength"));

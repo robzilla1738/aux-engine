@@ -10513,7 +10513,7 @@ fn make_bigint_ctor<'gc>(
     scope: &mut GcScope<'gc>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
-    let bigint_ctor = make_fn(scope, "BigInt", 1, N_BIGINT, function_proto, false)?;
+    let bigint_ctor = make_fn(scope, "BigInt", 1, N_BIGINT, function_proto, true)?;
     let as_int_n = make_fn(scope, "asIntN", 2, N_BIGINT_AS_INT_N, function_proto, false)?;
     let as_uint_n = make_fn(
         scope,

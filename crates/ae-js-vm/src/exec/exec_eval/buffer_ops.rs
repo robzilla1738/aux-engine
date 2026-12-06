@@ -1788,6 +1788,13 @@ impl<'gc> Interp<'gc> {
         if self.is_detached(view.buffer)? {
             return Err(self.type_error("TypedArray backing is detached"));
         }
+        // A fixed-length view shrunk entirely out of bounds rejects the same
+        // way — only length-tracking views still clamp writes against their
+        // live extent (ECMA-262 §23.2.3.12 step 11, align-detached semantics).
+        let view_now = self.typed_view(cell)?;
+        if self.view_oob(&view_now)? {
+            return Err(self.type_error("TypedArray is out of bounds"));
+        }
         // Writes past the live extent drop silently — a mid-coercion shrink
         // truncates the fill rather than throwing.
         let live = if self.is_detached(view.buffer)? {

@@ -6709,11 +6709,20 @@ fn date_ctor<'gc>(
 }
 
 fn date_coerce_single<'gc>(vm: &mut Interp<'gc>, v: Val<'gc>) -> Result<f64, Fail<'gc>> {
-    if vm.is_string(v)? || vm.cell_kind_is(v, KIND_STRING)? {
-        let text = vm.to_string(v)?;
+    // The single-argument constructor converts with the default hint first
+    // and only then inspects the primitive — a string result feeds the date
+    // parser while anything else converts numerically, so an object's
+    // @@toPrimitive decides which path it takes (ECMA-262 §21.4.2.1 step 5).
+    let prim = if vm.is_object(v)? {
+        vm.to_primitive(v, crate::exec::Hint::Default)?
+    } else {
+        v
+    };
+    if vm.is_string(prim)? || vm.cell_kind_is(prim, KIND_STRING)? {
+        let text = vm.to_string(prim)?;
         return Ok(date_parse_string(&text).unwrap_or(f64::NAN));
     }
-    let n = vm.to_number(v)?;
+    let n = vm.to_number(prim)?;
     Ok(date::time_clip(n))
 }
 

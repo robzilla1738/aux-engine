@@ -6659,19 +6659,20 @@ impl<'gc> Interp<'gc> {
             self.finish_iter(cell)?;
             return self.iter_result(Val::undef(), true);
         }
+        let next_index = index.saturating_add(1);
         let yielded = if mode == ITER_ARR_KEY {
-            self.bump_iter(cell)?;
+            self.set_iter_index(cell, next_index)?;
             Val::number(f64::from(index))
         } else if mode == ITER_ARR_ENTRY {
             let value = self.get_index(target_val, index)?;
             let pair = self.new_array()?;
             self.create_data_index(pair, 0, Val::number(f64::from(index)))?;
             self.create_data_index(pair, 1, value)?;
-            self.bump_iter(cell)?;
+            self.set_iter_index(cell, next_index)?;
             pair
         } else {
             let value = self.get_index(target_val, index)?;
-            self.bump_iter(cell)?;
+            self.set_iter_index(cell, next_index)?;
             value
         };
         self.iter_result(yielded, false)
@@ -11748,6 +11749,16 @@ impl<'gc> Interp<'gc> {
         Ok(obj)
     }
 
+    /// Write the iteration index outright — the spec assignment is the
+    /// locally captured index plus one, never an increment of the live slot,
+    /// so reentrant steps taken while the length was read cannot double
+    /// count (ECMA-262 §23.1.5.1 step 11).
+    fn set_iter_index(&mut self, cell: Gc<'gc, JsCell>, index: u32) -> Result<(), Fail<'gc>> {
+        self.scope
+            .mutate_cell(cell, |object, _| object.iter_index = index)
+            .map_err(fail_gc)?;
+        Ok(())
+    }
     fn bump_iter(&mut self, cell: Gc<'gc, JsCell>) -> Result<(), Fail<'gc>> {
         self.scope
             .mutate_cell(cell, |object, _| {

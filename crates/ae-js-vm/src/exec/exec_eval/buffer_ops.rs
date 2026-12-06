@@ -1744,7 +1744,7 @@ impl<'gc> Interp<'gc> {
                 offset: src.offset + from * element_size(src.kind) as u64,
                 ..src
             };
-            self.copy_bytes(&shifted, &dest_view, count)?;
+            self.copy_bytes_destructive(&shifted, &dest_view, count)?;
         } else {
             let mut values = Vec::new();
             for index in from..to {
@@ -2767,12 +2767,44 @@ impl<'gc> Interp<'gc> {
         let width = element_size(src.kind) as u64;
         let nbytes = count * width;
         let src_info = self.buf_of(src.buffer)?;
-        let bytes = self.read_span(src_info.handle, src.offset, nbytes)?;
         if self.scope.get(dest.buffer).map_err(fail_gc)?.immutable {
             return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
         }
         let dest_info = self.buf_of(dest.buffer)?;
+        let bytes = self.read_span(src_info.handle, src.offset, nbytes)?;
         self.write_span(dest_info.handle, dest.offset + dest_index * width, &bytes)
+    }
+
+    /// `slice`'s same-type copy is destructive when the ranges overlap inside
+    /// one backing: the spec walks forward writing each byte before reading
+    /// the next, so an aliasing destination corrupts source bytes the copy
+    /// has not read yet — observable through species constructors that return
+    /// views over the receiver's own buffer (ECMA-262 §23.2.3.27 step 14.g.ix).
+    fn copy_bytes_destructive(
+        &mut self,
+        src: &View<'gc>,
+        dest: &View<'gc>,
+        count: u64,
+    ) -> Result<(), Fail<'gc>> {
+        let width = element_size(src.kind) as u64;
+        let nbytes = count * width;
+        let src_info = self.buf_of(src.buffer)?;
+        if self.scope.get(dest.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
+        }
+        let dest_info = self.buf_of(dest.buffer)?;
+        if src_info.handle == dest_info.handle
+            && src.offset < dest.offset + nbytes
+            && dest.offset < src.offset + nbytes
+        {
+            for step in 0..nbytes {
+                let byte = self.read_span(src_info.handle, src.offset + step, 1)?;
+                self.write_span(dest_info.handle, dest.offset + step, &byte)?;
+            }
+            return Ok(());
+        }
+        let bytes = self.read_span(src_info.handle, src.offset, nbytes)?;
+        self.write_span(dest_info.handle, dest.offset, &bytes)
     }
 
     /// Allocate a fixed-length shared buffer. Shared blocks never detach and

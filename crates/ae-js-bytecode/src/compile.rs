@@ -15,8 +15,8 @@ use crate::op::{
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, ByteFunc, CALL, CALL_EVAL,
     CALL_METHOD, CALL_NEW, Constant, DECL_CONST, DECL_FNNAME, DECL_GLOBAL, DECL_LET, DECL_VAR, Op,
-    Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_PLUS, UN_STR, UN_TYPEOF, UN_VOID,
-    WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_TRUTHY,
+    Program, UN_BITNOT, UN_DEC, UN_INC, UN_MINUS, UN_NOT, UN_NUMERIC, UN_PLUS, UN_STR, UN_TYPEOF,
+    UN_VOID, WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_TRUTHY,
 };
 
 /// The script cannot be lowered. The message names the construct.
@@ -4044,9 +4044,17 @@ impl Compiler {
         argument: &Expr,
     ) -> Result<u32, CompileError> {
         let place = self.place(peel(argument))?;
-        let current = self.read_place(&place)?;
-        // Spec: ECMA-262 §13.4. The step is in the operand's numeric type
-        // (`BigInt` steps by `1n`), so it is a unary op, not `+ 1`.
+        let raw = self.read_place(&place)?;
+        // Spec: ECMA-262 §13.4 step 3 — the expression value is the operand
+        // after `ToNumeric`, not the raw reference value; postfix forms
+        // answer the converted value, and the step computes from it in the
+        // operand's numeric type (`BigInt` steps by `1n`).
+        let current = self.reg()?;
+        self.emit(Op::Un {
+            dst: current,
+            op: UN_NUMERIC,
+            src: raw,
+        });
         let updated = self.reg()?;
         self.emit(Op::Un {
             dst: updated,

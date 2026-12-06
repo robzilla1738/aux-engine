@@ -160,6 +160,9 @@ pub const UN_STR: u8 = 9;
 /// Increment by one in the operand's numeric type (`ToNumeric`, ECMA-262 §13.4).
 /// Lowering `++` to binary `+ 1` would stringify strings and reject `BigInt`s.
 pub const UN_INC: u8 = 7;
+/// `ToNumeric` identity — the operand value of an update expression
+/// (ECMA-262 §13.4 step 3).
+pub const UN_NUMERIC: u8 = 10;
 /// Decrement by one in the operand's numeric type (ECMA-262 §13.4).
 pub const UN_DEC: u8 = 8;
 

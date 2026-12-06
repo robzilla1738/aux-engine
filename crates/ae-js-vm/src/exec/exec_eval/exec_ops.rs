@@ -13,7 +13,7 @@ use ae_js_bytecode::{
     BIN_IN, BIN_INSTANCEOF, BIN_LT, BIN_LTE, BIN_MUL, BIN_NE, BIN_NULLISH, BIN_OR, BIN_POW,
     BIN_REM, BIN_SEQ, BIN_SHL, BIN_SHR, BIN_SNE, BIN_SUB, BIN_USHR, CALL_EVAL, CALL_METHOD,
     CALL_NEW, DECL_CONST, DECL_FNNAME, DECL_GLOBAL, DECL_LET, DECL_VAR, UN_BITNOT, UN_DEC, UN_INC,
-    UN_MINUS, UN_NOT, UN_PLUS, UN_STR, UN_TYPEOF, UN_VOID, compile_script_with_super,
+    UN_MINUS, UN_NOT, UN_NUMERIC, UN_PLUS, UN_STR, UN_TYPEOF, UN_VOID, compile_script_with_super,
 };
 use ae_regex::RegExp;
 
@@ -9443,6 +9443,10 @@ impl<'gc> Interp<'gc> {
                 Numeric::Number(number) => Ok(Val::number(f64::from(!value::to_int32(number)))),
             },
             // Spec: ECMA-262 §13.4 (`++`/`--` step in the numeric type).
+            UN_NUMERIC => match self.to_numeric(value)? {
+                Numeric::BigInt(bigint) => Ok(self.new_bigint(bigint)),
+                Numeric::Number(number) => Ok(Val::number(number)),
+            },
             UN_INC => match self.to_numeric(value)? {
                 Numeric::BigInt(bigint) => Ok(self.new_bigint(bigint.add(&BigInt::one()))),
                 Numeric::Number(number) => Ok(Val::number(number + 1.0)),

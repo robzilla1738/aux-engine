@@ -1459,8 +1459,13 @@ impl<'a> Parser<'a> {
         stop_call: bool,
     ) -> Result<Expr, SyntaxError> {
         self.depth(depth)?;
+        // A template literal can never tag through an optional chain — once
+        // any `?.` link enters the chain the tail productions exclude
+        // TemplateLiteral outright (ECMA-262 §13.3 early errors).
+        let mut chain_optional = false;
         loop {
             if self.cur.kind == Tok::QDot {
+                chain_optional = true;
                 self.advance()?;
                 if self.cur.kind == Tok::LParen {
                     let arguments = self.parse_args(depth + 1)?;
@@ -1532,6 +1537,9 @@ impl<'a> Parser<'a> {
                     argument: Box::new(expr),
                 };
             } else if let Tok::Template { cooked, raw, tail } = self.cur.kind.clone() {
+                if chain_optional {
+                    return Err(self.err("template literal cannot tag an optional chain"));
+                }
                 // Spec: ECMA-262 §13.3.11 — a template literal directly after a
                 // member or call expression is a tagged-template call. No line
                 // terminator restriction applies.

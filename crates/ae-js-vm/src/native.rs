@@ -7624,10 +7624,10 @@ fn str_split<'gc>(
         u32::MAX
     };
     let out = vm.new_array()?;
-    if cap == 0 {
-        return Ok(out);
-    }
     if vm.is_undefined(sep) {
+        if cap == 0 {
+            return Ok(out);
+        }
         let value = vm.new_string(&text)?;
         vm.create_data_index(out, 0, value)?;
         return Ok(out);
@@ -7635,7 +7635,13 @@ fn str_split<'gc>(
     if vm.is_regexp_spec(sep)? {
         return split_regexp(vm, &text, sep, cap);
     }
+    // ECMA-262 §22.1.3.21: the separator stringifies BEFORE the zero-limit
+    // early return inside SplitString, so a throwing toString escapes even
+    // when the limit is zero.
     let sep = vm.to_string(sep)?;
+    if cap == 0 {
+        return Ok(out);
+    }
     if sep.is_empty() {
         let units = utf16(&text);
         let mut index = 0u32;

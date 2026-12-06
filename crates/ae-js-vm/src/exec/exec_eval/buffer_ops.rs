@@ -1633,6 +1633,19 @@ impl<'gc> Interp<'gc> {
         let view = self.typed_view(cell)?;
         let (from, to) = self.element_range(len, start, end, has_end)?;
         let size = element_size(view.kind) as u64;
+        // The coercions ran user code that may have resized or detached the
+        // backing — the range computed against the captured length validates
+        // here exactly as the construction would: detachment is a TypeError
+        // while a range that no longer fits is the constructor's RangeError
+        // (ECMA-262 §23.2.3.27 steps 11-14, §23.2.4.5 step 17).
+        if self.is_detached(view.buffer)? {
+            return Err(self.type_error("TypedArray backing is detached"));
+        }
+        let end_byte = view.offset + to * size;
+        let live = self.buf_of(view.buffer)?.len;
+        if end_byte > live || view.offset + from * size > live {
+            return Err(self.range_error("subarray range is out of bounds"));
+        }
         let offset = self.exact_len(view.offset + from * size)?;
         let count = self.exact_len(to.saturating_sub(from))?;
         let buffer = Val::from_cell(view.buffer);

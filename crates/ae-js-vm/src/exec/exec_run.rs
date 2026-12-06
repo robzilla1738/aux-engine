@@ -1197,7 +1197,7 @@ impl<'gc> Interp<'gc> {
                     let pairing = match self.frames.last() {
                         Some(frame) => match frame.pending {
                             super::Pending::Throw(suppressed) => {
-                                Some(self.make_suppressed_error(error, suppressed))
+                                Some(self.make_suppressed_error(error, suppressed, None))
                             }
                             super::Pending::None | super::Pending::Normal => Some(Ok(error)),
                             _ => None,
@@ -1256,7 +1256,7 @@ impl<'gc> Interp<'gc> {
                                 _ => None,
                             });
                         if let (Fail::Throw(error), Some(suppressed)) = (&err, pending_throw) {
-                            let pairing = self.make_suppressed_error(*error, suppressed)?;
+                            let pairing = self.make_suppressed_error(*error, suppressed, None)?;
                             return Err(Fail::Throw(pairing));
                         }
                         Err(err).map(|_: Val<'gc>| ())

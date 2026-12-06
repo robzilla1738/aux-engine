@@ -1685,21 +1685,16 @@ impl<'gc> Interp<'gc> {
         message: Val<'gc>,
         new_target: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let obj = self.make_suppressed_error(error, suppressed)?;
-        let obj = crate::native::apply_new_target(self, obj, new_target)?;
-        if !self.is_undefined(message) {
-            let text = self.to_string(message)?;
-            let message_val = self.new_string(&text)?;
-            self.def_val(
-                obj.cell
-                    .ok_or_else(|| host("suppressed error without a cell"))?,
-                &PKey::Str("message".to_owned()),
-                message_val,
-                true,
-                false,
-                true,
-            )?;
-        }
+        // The message conversion is user-visible and must run BEFORE the
+        // error/suppressed installation — spec steps 3 through 5 order the
+        // observable effects that way (ECMA-262 §20.5.8.1).
+        let converted = if !self.is_undefined(message) {
+            Some(self.to_string(message)?)
+        } else {
+            None
+        };
+        let obj = self.make_suppressed_error(error, suppressed, converted.as_deref())?;
+        crate::native::apply_new_target(self, obj, new_target)?;
         Ok(obj)
     }
 
@@ -1710,6 +1705,7 @@ impl<'gc> Interp<'gc> {
         &mut self,
         error: Val<'gc>,
         suppressed: Val<'gc>,
+        message: Option<&str>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let proto = self.suppressed_error_proto;
         let cell = self
@@ -1723,6 +1719,17 @@ impl<'gc> Interp<'gc> {
             })
             .map_err(fail_gc)?;
         let obj = Val::from_cell(cell);
+        if let Some(text) = message {
+            let message_val = self.new_string(text)?;
+            self.def_val(
+                cell,
+                &PKey::Str("message".to_owned()),
+                message_val,
+                true,
+                false,
+                true,
+            )?;
+        }
         for (key, value) in [("error", error), ("suppressed", suppressed)] {
             self.def_val(cell, &PKey::Str(key.to_owned()), value, true, false, true)?;
         }

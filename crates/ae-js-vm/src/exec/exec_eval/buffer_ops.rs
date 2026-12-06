@@ -1629,8 +1629,16 @@ impl<'gc> Interp<'gc> {
         has_end: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
         let view = self.typed_view(cell)?;
+        // The length snapshot is lenient — even a detached receiver reports
+        // zero here rather than throwing, because both index coercions must
+        // run their user code before the detached check rejects the call
+        // (ECMA-262 §23.2.3.27 steps 5-11).
+        let len = if self.is_detached(view.buffer)? {
+            0
+        } else {
+            self.exposed_count(&view)?
+        };
         let (from, to) = self.element_range(len, start, end, has_end)?;
         let size = element_size(view.kind) as u64;
         // The coercions ran user code that may have resized or detached the
@@ -3163,7 +3171,10 @@ impl<'gc> Interp<'gc> {
         has_end: bool,
     ) -> Result<(u64, u64), Fail<'gc>> {
         let from = clamp_byte(len, self.to_integer(start)?);
-        let to = if has_end {
+        // An explicit undefined end defaults exactly like an omitted one —
+        // only a present non-undefined value converts
+        // (ECMA-262 §23.2.3.27 step 9).
+        let to = if has_end && !self.is_undefined(end) {
             clamp_byte(len, self.to_integer(end)?)
         } else {
             len

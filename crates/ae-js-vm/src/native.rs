@@ -4827,6 +4827,14 @@ fn object_freeze_impl<'gc>(vm: &mut Interp<'gc>, target: Val<'gc>) -> Result<Val
     if !vm.is_object(target)? {
         return Ok(target);
     }
+    // A typed array backed by a resizable buffer can never freeze while any
+    // element stays exposed — the backing could grow or shrink under the
+    // frozen shape — while a zero-length or fixed-backpacking array freezes
+    // like any ordinary object (resizable-arraybuffer revision to
+    // ECMA-262 §20.1.2.8).
+    if vm.typed_freeze_blocked(target)? {
+        return Err(vm.type_error("Cannot freeze a typed array backed by a resizable buffer"));
+    }
     // ECMA-262 §20.1.2.8 step 3: a false status — typically a proxy whose
     // preventExtensions trap answers false — is a TypeError, not silence.
     if !vm.set_integrity_level(target, true)? {

@@ -2241,6 +2241,30 @@ impl<'gc> Interp<'gc> {
         })
     }
 
+    /// Freeze validation for typed arrays backed by resizable buffers: any
+    /// exposed element blocks freezing because the backing could still grow
+    /// or shrink under the frozen shape (resizable-arraybuffer revision).
+    pub(crate) fn typed_freeze_blocked(&mut self, val: Val<'gc>) -> Result<bool, Fail<'gc>> {
+        let Some(view) = self.typed_view_opt(val)? else {
+            return Ok(false);
+        };
+        // Every typed array backed by a resizable buffer refuses to freeze —
+        // even a zero-length or fully-shrunken one — because the backing can
+        // always regrow under the frozen shape.
+        let info = self.buf_of(view.buffer)?;
+        Ok(info.resizable)
+    }
+    /// Optional typed-array view resolution for cross-module validation that
+    /// must not throw on other object kinds.
+    fn typed_view_opt(&mut self, val: Val<'gc>) -> Result<Option<View<'gc>>, Fail<'gc>> {
+        let Some(cell) = val.cell() else {
+            return Ok(None);
+        };
+        if !matches!(self.cell_kind(val)?, Some(KIND_TYPED_ARRAY)) {
+            return Ok(None);
+        }
+        Ok(Some(self.typed_view(cell)?))
+    }
     fn typed_view(&mut self, cell: Gc<'gc, JsCell>) -> Result<View<'gc>, Fail<'gc>> {
         let slots = self.view_slots(cell)?;
         let buffer = slots

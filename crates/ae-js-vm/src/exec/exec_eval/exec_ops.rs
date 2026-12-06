@@ -4456,6 +4456,13 @@ impl<'gc> Interp<'gc> {
                 return Err(self.type_error("Iterator.concat arguments must be objects"));
             }
             let method = self.get(*item, PKey::Sym(SYM_ITERATOR), *item)?;
+            // The method validates eagerly at the concat call — undefined,
+            // null, or non-callable are all TypeErrors before the helper
+            // ever exists, not lazily on first step (iterator-concat
+            // proposal §27.1.2.2 step 2).
+            if !self.is_callable(method)? {
+                return Err(self.type_error("Iterator.concat arguments must be iterable"));
+            }
             let pair = self.new_array()?;
             self.array_push_val(pair, *item)?;
             self.array_push_val(pair, method)?;
@@ -5192,6 +5199,12 @@ impl<'gc> Interp<'gc> {
         let inner = self.call_value(ret, iterator, &[], CallMode::Call)?;
         if !self.is_object(inner)? {
             return Err(self.type_error("Iterator return result is not an object"));
+        }
+        if kind == 8 {
+            // concat's close still forwards to the active inner iterator,
+            // but the helper result itself is always a fresh iterator result
+            // — the inner object never escapes (iterator-concat proposal).
+            return self.iter_result(Val::undef(), true);
         }
         // The helper forwards the inner result object itself — a fresh
         // object is never created around it.

@@ -1552,9 +1552,22 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
         let view = self.typed_view(cell)?;
-        self.require_attached(view.buffer)?;
-        let target_len = self.exposed_count(&view)?;
+        // The validation order is observable: immutability is checked before
+        // the offset conversion runs any user code, detachment is re-checked
+        // after it, and an out-of-bounds target is a TypeError rather than
+        // the RangeError a plain fit failure produces
+        // (ECMA-262 §23.2.3.23 steps 5-12).
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("TypedArray backing is immutable"));
+        }
         let start = self.element_offset(offset)?;
+        if self.is_detached(view.buffer)? {
+            return Err(self.type_error("TypedArray backing is detached"));
+        }
+        if self.view_oob(&view)? {
+            return Err(self.type_error("TypedArray is out of bounds"));
+        }
+        let target_len = self.exposed_count(&view)?;
         if self.cell_kind(source)? == Some(KIND_TYPED_ARRAY) {
             let src = source
                 .cell
@@ -1588,17 +1601,13 @@ impl<'gc> Interp<'gc> {
         self.fit(start, src_len, target_len)?;
         // SetTypedArrayFromArrayLike interleaves reads and writes one element
         // at a time — a source getter observes every earlier write already in
-        // the target, and an abrupt getter leaves the partial copy visible.
-        // Each iteration also re-validates detachment because the getter ran
-        // user code (ECMA-262 §23.2.3.23.1 step 21).
+        // the target, and an abrupt getter leaves the partial copy visible
+        // (ECMA-262 §23.2.3.23.1).
         for index in 0..src_len {
             let value = self.value_at(list, index)?;
-            if self.is_detached(view.buffer)? {
-                return Err(self.type_error("TypedArray backing detached during set"));
-            }
-            // Writes landing beyond the live extent are dropped by the
-            // integer-indexed setter itself, so a mid-copy shrink silently
-            // truncates rather than throwing.
+            // Mid-iteration detachment is not an error — the current spec
+            // drops the detached write silently through the integer-indexed
+            // setter rather than throwing, so the loop simply continues.
             self.typed_array_set(cell, (start + index) as f64, value)?;
         }
         Ok(Val::undef())

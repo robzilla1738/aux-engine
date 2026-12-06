@@ -6226,6 +6226,29 @@ impl<'gc> Interp<'gc> {
             "next".clone_into(&mut cell.name);
             cell
         })?;
+        // The kinded next is a built-in function object in its own right —
+        // own length and name properties exactly as the spec's function
+        // construction would install them.
+        let zero = self.num_val(0.0);
+        let mut len_desc = PropertyDesc::data_value(zero);
+        len_desc.writable = Some(false);
+        len_desc.enumerable = Some(false);
+        len_desc.configurable = Some(true);
+        self.define_own_property(
+            Val::from_cell(next_fn),
+            &PKey::Str("length".to_owned()),
+            len_desc,
+        )?;
+        let name_val = self.new_string("next")?;
+        let mut name_desc = PropertyDesc::data_value(name_val);
+        name_desc.writable = Some(false);
+        name_desc.enumerable = Some(false);
+        name_desc.configurable = Some(true);
+        self.define_own_property(
+            Val::from_cell(next_fn),
+            &PKey::Str("name".to_owned()),
+            name_desc,
+        )?;
         self.create_data_str(proto, "next", Val::from_cell(next_fn))?;
         let tag_val = self.new_string(tag)?;
         let mut desc = PropertyDesc::data_value(tag_val);

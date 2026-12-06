@@ -1001,12 +1001,17 @@ impl<'a> Parser<'a> {
         self.expect(Tok::RParen, "')'")?;
         self.expect(Tok::LBrace, "'{'")?;
         let mut cases = Vec::new();
+        let mut seen_default = false;
         while self.cur.kind != Tok::RBrace && self.cur.kind != Tok::Eof {
             let test = if self.eat_kw(Kw::Case)? {
                 let expr = self.parse_expression(depth + 1, true)?;
                 self.expect(Tok::Colon, "':'")?;
                 Some(expr)
             } else if self.eat_kw(Kw::Default)? {
+                if seen_default {
+                    return Err(self.err("duplicate 'default' clause in switch"));
+                }
+                seen_default = true;
                 self.expect(Tok::Colon, "':'")?;
                 None
             } else {

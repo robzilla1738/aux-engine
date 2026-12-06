@@ -1567,7 +1567,25 @@ impl<'gc> Interp<'gc> {
     /// thenables flatten through the returned promise chain; failures chain
     /// through `SuppressedError` exactly like the sync counterpart.
     pub(crate) fn adisp_stack_dispose(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let cell = self.adisp_stack_cell(this)?;
+        // Invalid receivers never throw synchronously — disposeAsync returns
+        // a promise rejected with the TypeError (ECMA-262 §27.4.3.5 step 2
+        // routes through the implicit async boundary).
+        let valid = this
+            .cell
+            .is_some_and(|cell| matches!(self.kind(cell), Ok(crate::cell::KIND_ASYNC_DISPOSABLE)));
+        if !valid {
+            let promise_cell = self.new_async_promise()?;
+            let error = self.make_error(
+                self.type_error_proto,
+                "TypeError",
+                "AsyncDisposableStack method on incompatible receiver",
+            )?;
+            self.reject_promise(promise_cell, error)?;
+            return Ok(Val::from_cell(promise_cell));
+        }
+        let Some(cell) = this.cell else {
+            return Err(host("async disposable receiver vanished"));
+        };
         let promise_cell = self.new_async_promise()?;
         let promise = Val::from_cell(promise_cell);
         if self.scope.get(cell).map_err(fail_gc)?.iter_done {

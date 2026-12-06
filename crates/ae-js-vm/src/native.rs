@@ -253,7 +253,6 @@ pub(crate) const N_TA_SUBARRAY: u32 = 160;
 pub(crate) const N_TA_SLICE: u32 = 161;
 pub(crate) const N_TA_FILL: u32 = 162;
 pub(crate) const N_TA_JOIN: u32 = 163;
-pub(crate) const N_TA_TO_STRING: u32 = 500;
 pub(crate) const N_TA_REVERSE: u32 = 164;
 pub(crate) const N_TA_INDEX_OF: u32 = 165;
 pub(crate) const N_TA_INCLUDES: u32 = 166;
@@ -357,8 +356,7 @@ pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
 pub(crate) const WEB_STORAGE_SESSION_ROOT: &str = "web.storage.session";
 
 pub(crate) fn is_buffer_native(id: u32) -> bool {
-    id == N_TA_TO_STRING
-        || id == N_AB_TRANSFER_IMMUTABLE
+    id == N_AB_TRANSFER_IMMUTABLE
         || id == N_AB_IMMUTABLE
         || id == N_AB_SLICE_IMMUTABLE
         || id == N_TA_TAG_GET
@@ -3073,6 +3071,28 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         }
     }
 
+    // `%TypedArray%.prototype.toString` is the very same function object as
+    // `Array.prototype.toString` — the strictness typed arrays need arrives
+    // through their own `join` override, which the shared generic delegates
+    // to (ECMA-262 §23.2.3.31, §23.1.3.30).
+    let to_string_slot = scope
+        .get(array_proto)?
+        .props
+        .iter()
+        .position(|prop| matches!(&prop.key, Key::Str(name) if name == "toString"));
+    if let Some(slot) = to_string_slot {
+        if let Some(shared) = scope.read_field(array_proto, |cell| &cell.props[slot].value.edge)? {
+            def_gc(
+                scope,
+                buffers.typed_array_proto,
+                "toString",
+                shared,
+                true,
+                false,
+                true,
+            )?;
+        }
+    }
     Ok(Boot {
         global: scope.root(global)?,
         lexical: scope.root(lexical)?,
@@ -9373,11 +9393,6 @@ fn install_buffers<'gc>(
                 name: "join",
                 id: N_TA_JOIN,
                 length: 1,
-            },
-            Method {
-                name: "toString",
-                id: N_TA_TO_STRING,
-                length: 0,
             },
             Method {
                 name: "toLocaleString",

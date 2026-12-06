@@ -2111,9 +2111,35 @@ impl<'gc> Interp<'gc> {
         } else {
             Val::number(self.to_number(value)?)
         };
-        let Some(actual) = absolute_index(integer, len) else {
-            return Err(self.range_error("Invalid typed array index"));
+        // Index resolution is range-free here — negatives fold against the
+        // captured length, and validity judges only after the value
+        // conversion runs: its user code can resize the backing, and the
+        // check then applies to the post-conversion extent rather than the
+        // length captured at entry (ECMA-262 §23.2.3.38 steps 5-9).
+        let len_f = len as f64;
+        let resolved = if integer < 0.0 {
+            len_f + integer
+        } else {
+            integer
         };
+        let actual = if resolved.is_finite()
+            && resolved >= 0.0
+            && resolved.fract() == 0.0
+            && resolved <= u64::MAX as f64
+        {
+            resolved as u64
+        } else {
+            u64::MAX
+        };
+        let view_now = self.typed_view(cell)?;
+        let live = if self.is_detached(view_now.buffer)? {
+            0
+        } else {
+            self.exposed_count(&view_now)?
+        };
+        if actual >= live {
+            return Err(self.range_error("Invalid typed array index"));
+        }
         let mut items = Vec::new();
         for slot in 0..len {
             if slot == actual {
@@ -3610,24 +3636,6 @@ fn finite_index(value: f64) -> Option<u64> {
     }
     Some(value as u64)
 }
-
-fn absolute_index(integer: f64, len: u64) -> Option<u64> {
-    if !integer.is_finite() {
-        return None;
-    }
-    let len_f = len as f64;
-    let value = if integer < 0.0 {
-        len_f + integer
-    } else {
-        integer
-    };
-    if value < 0.0 || value >= len_f || value.fract() != 0.0 {
-        None
-    } else {
-        Some(value as u64)
-    }
-}
-
 fn clamp_byte(len: u64, value: f64) -> u64 {
     let len_f = len as f64;
     let value = if value.is_nan() {

@@ -2131,9 +2131,16 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
         let len = self.element_count(cell)?;
+        // Writes restructure the backing in place, so immutability rejects
+        // the operation during validation — before any index conversion runs
+        // user code (ECMA-262 §23.2.3.6, ValidateTypedArray write mode).
+        let probe = self.typed_view(cell)?;
+        if self.scope.get(probe.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("TypedArray backing is immutable"));
+        }
         let target_index = clamp_byte(len, self.to_integer(target)?);
         let start_index = clamp_byte(len, self.to_integer(start)?);
-        let end_index = if has_end {
+        let end_index = if has_end && !self.is_undefined(end) {
             clamp_byte(len, self.to_integer(end)?)
         } else {
             len

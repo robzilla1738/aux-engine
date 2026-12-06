@@ -3799,7 +3799,13 @@ impl<'gc> Interp<'gc> {
             let outcome = match mode {
                 0 => self.call_value(next, iterator, argv, CallMode::Call),
                 1 => {
-                    let throw_method = self.get_str(iterator, "throw")?;
+                    let throw_method = match self.get_str(iterator, "throw") {
+                        Ok(method) => method,
+                        Err(Fail::Throw(error)) => {
+                            return self.delegate_inject(gen_obj, error, depth);
+                        }
+                        Err(fail) => return Err(fail),
+                    };
                     if self.is_callable(throw_method)? {
                         self.call_value(throw_method, iterator, &[argument], CallMode::Call)
                     } else {
@@ -3808,7 +3814,13 @@ impl<'gc> Interp<'gc> {
                     }
                 }
                 _ => {
-                    let return_method = self.get_str(iterator, "return")?;
+                    let return_method = match self.get_str(iterator, "return") {
+                        Ok(method) => method,
+                        Err(Fail::Throw(error)) => {
+                            return self.delegate_inject(gen_obj, error, depth);
+                        }
+                        Err(fail) => return Err(fail),
+                    };
                     if self.is_callable(return_method)? {
                         self.call_value(return_method, iterator, &[argument], CallMode::Call)
                     } else {
@@ -3839,7 +3851,13 @@ impl<'gc> Interp<'gc> {
             1 => {
                 // Forward to inner `throw` when it exists; otherwise close the
                 // iterator and inject the exception at the suspension point.
-                let throw_method = self.get_str(iterator, "throw")?;
+                let throw_method = match self.get_str(iterator, "throw") {
+                    Ok(method) => method,
+                    Err(Fail::Throw(error)) => {
+                        return self.delegate_inject(gen_obj, error, depth);
+                    }
+                    Err(fail) => return Err(fail),
+                };
                 if self.is_callable(throw_method)? {
                     match self.call_value(throw_method, iterator, &[argument], CallMode::Call) {
                         Ok(result) => self.delegate_result(gen_obj, result, depth),
@@ -3862,7 +3880,13 @@ impl<'gc> Interp<'gc> {
             }
             _ => {
                 // `return` completion: forward to inner `return` when present.
-                let return_method = self.get_str(iterator, "return")?;
+                let return_method = match self.get_str(iterator, "return") {
+                    Ok(method) => method,
+                    Err(Fail::Throw(error)) => {
+                        return self.delegate_inject(gen_obj, error, depth);
+                    }
+                    Err(fail) => return Err(fail),
+                };
                 if self.is_callable(return_method)? {
                     match self.call_value(return_method, iterator, &[argument], CallMode::Call) {
                         Ok(result) => {
@@ -3875,9 +3899,25 @@ impl<'gc> Interp<'gc> {
                                 )?;
                                 return self.delegate_inject(gen_obj, error, depth);
                             }
-                            let done_val = self.get_str(result, "done")?;
+                            // The return-delegation reads run user getters —
+                            // abrupt completions inject into the generator at
+                            // the yield* point exactly like the next/throw
+                            // paths (ECMA-262 §27.5.1.2).
+                            let done_val = match self.get_str(result, "done") {
+                                Ok(done_val) => done_val,
+                                Err(Fail::Throw(error)) => {
+                                    return self.delegate_inject(gen_obj, error, depth);
+                                }
+                                Err(fail) => return Err(fail),
+                            };
                             let done = self.to_boolean(done_val)?;
-                            let value = self.get_str(result, "value")?;
+                            let value = match self.get_str(result, "value") {
+                                Ok(value) => value,
+                                Err(Fail::Throw(error)) => {
+                                    return self.delegate_inject(gen_obj, error, depth);
+                                }
+                                Err(fail) => return Err(fail),
+                            };
                             if done {
                                 self.delegate_return(gen_obj, value, depth)
                             } else {
@@ -3918,7 +3958,15 @@ impl<'gc> Interp<'gc> {
             let error = self.make_error(proto, "TypeError", "Iterator result is not an object")?;
             return self.delegate_inject(gen_obj, error, depth);
         }
-        let done_val = self.get_str(result, "done")?;
+        // Reading the result object's properties runs user code — getters
+        // may throw, and that abrupt completion belongs INSIDE the generator
+        // as a throw at the yield* point, not escaping the drive machinery
+        // (ECMA-262 §27.5.1.2 GetIteratorResult abrupt propagation).
+        let done_val = match self.get_str(result, "done") {
+            Ok(done_val) => done_val,
+            Err(Fail::Throw(error)) => return self.delegate_inject(gen_obj, error, depth),
+            Err(fail) => return Err(fail),
+        };
         let done = self.to_boolean(done_val)?;
         // ECMA-262 §14.4.4 YieldDelegate: an unfinished result passes to the
         // consumer verbatim — reading `value` here would fire user getters
@@ -3934,7 +3982,11 @@ impl<'gc> Interp<'gc> {
             self.delegate_forward = true;
             return Ok(());
         }
-        let value = self.get_str(result, "value")?;
+        let value = match self.get_str(result, "value") {
+            Ok(value) => value,
+            Err(Fail::Throw(error)) => return self.delegate_inject(gen_obj, error, depth),
+            Err(fail) => return Err(fail),
+        };
         self.delegate_result_core(gen_obj, done, value, depth)
     }
 

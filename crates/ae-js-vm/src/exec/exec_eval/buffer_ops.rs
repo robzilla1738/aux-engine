@@ -407,7 +407,10 @@ impl<'gc> Interp<'gc> {
             None
         };
         let info = self.buf_of(buf)?;
-        if byte_offset > info.limit() {
+        // The offset validates against the buffer's current length even when
+        // the buffer may later grow — the resize headroom of a resizable
+        // backing never relaxes construction (ECMA-262 §25.3.2.1 step 6).
+        if byte_offset > info.len {
             return Err(self.range_error("DataView offset is out of range"));
         }
         let stored = match explicit {
@@ -415,7 +418,7 @@ impl<'gc> Interp<'gc> {
                 let end = byte_offset
                     .checked_add(len)
                     .ok_or_else(|| self.range_error("DataView length is out of range"))?;
-                if end > info.limit() {
+                if end > info.len {
                     return Err(self.range_error("DataView length is out of range"));
                 }
                 len as f64
@@ -437,7 +440,28 @@ impl<'gc> Interp<'gc> {
             cell.target = token.field(buf);
             cell
         })?;
-        native::apply_new_target(self, Val::from_cell(cell), new_target)
+        // Resolving the prototype from the constructor's newTarget runs user
+        // code, and that code may detach or resize the backing buffer — the
+        // validations above were taken against a pre-getter snapshot, so the
+        // constructor re-validates the final state before returning the
+        // instance (ECMA-262 §25.3.2.1).
+        let out = native::apply_new_target(self, Val::from_cell(cell), new_target)?;
+        if self.is_detached(buf)? {
+            return Err(self.type_error("ArrayBuffer is detached"));
+        }
+        let post = self.buf_of(buf)?;
+        if byte_offset > post.len {
+            return Err(self.range_error("DataView offset is out of range"));
+        }
+        if let Some(len) = explicit {
+            if byte_offset
+                .checked_add(len)
+                .is_none_or(|end| end > post.len)
+            {
+                return Err(self.range_error("DataView length is out of range"));
+            }
+        }
+        Ok(out)
     }
 
     fn alloc_typed_len(

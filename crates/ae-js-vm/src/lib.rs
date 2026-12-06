@@ -1464,7 +1464,7 @@ mod tests {
             "var oob = new Uint8Array(buffer, 0, 8); oob.length === 0; oob[0] = 1; buffer.resize(8); oob.length === 8 && oob[0] === 0",
             "var raw = new ArrayBuffer(4); var view = new DataView(raw); view.setUint32(0, 0x04030201); var big = new Uint8Array(raw); big[0] === 4 && big[1] === 3 && big[2] === 2 && big[3] === 1",
             "view.setUint32(0, 0x04030201, true); big[0] === 1 && big[1] === 2 && big[2] === 3 && big[3] === 4 && view.getUint32(0, true) === 0x04030201",
-            "var growable = new ArrayBuffer(4, { maxByteLength: 16 }); var data = new DataView(growable, 8); data.byteLength === 0 && data.byteOffset === 8; growable.resize(12); data.byteLength === 4 && data.byteOffset === 8",
+            "var growable = new ArrayBuffer(4, { maxByteLength: 16 }); var data = new DataView(growable, 4); data.byteLength === 0 && data.byteOffset === 4; growable.resize(12); data.byteLength === 8 && data.byteOffset === 4",
             "ArrayBuffer.isView(new Uint8Array(raw)) && ArrayBuffer.isView(view) && ArrayBuffer.isView(raw) === false && ArrayBuffer.isView([]) === false",
             "var source = new ArrayBuffer(4); var old = new Uint8Array(source); old[0] = 9; var moved = source.transfer(); source.detached === true && new Uint8Array(moved)[0] === 9 && moved.byteLength === 4",
             "new ArrayBuffer(4).transfer(8).byteLength === 8",
@@ -1483,13 +1483,18 @@ mod tests {
             "0"
         );
         assert_throws(&mut realm, "new ArrayBuffer(4).resize(1)", "TypeError")?;
-        // The auto-length view constructed beyond the current end of its
-        // resizable buffer is out of bounds while the buffer stays small, so
-        // the access is a TypeError under the resizable-arraybuffer revision
-        // rather than the legacy RangeError.
+        // Construction validates the offset against the backing's current
+        // length even with growth headroom (ECMA-262 §25.3.2.1 step 6), and
+        // shrinking the buffer under a once-valid view makes every later
+        // access a TypeError under the resizable-arraybuffer revision.
         assert_throws(
             &mut realm,
-            "var growable = new ArrayBuffer(4, { maxByteLength: 8 }); var data = new DataView(growable, 8); data.getUint8(0)",
+            "new DataView(new ArrayBuffer(4, { maxByteLength: 8 }), 8)",
+            "RangeError",
+        )?;
+        assert_throws(
+            &mut realm,
+            "var growable = new ArrayBuffer(8, { maxByteLength: 8 }); var data = new DataView(growable, 4); growable.resize(2); data.getUint8(0)",
             "TypeError",
         )?;
         Ok(())

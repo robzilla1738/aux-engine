@@ -357,6 +357,7 @@ impl<'gc> Interp<'gc> {
                 thenable,
                 then,
             } => self.run_thenable_job(promise, thenable, then),
+            Microtask::AsyncGeneratorStep { gen_obj } => self.agen_step(gen_obj),
         }
     }
 
@@ -2684,7 +2685,12 @@ impl<'gc> Interp<'gc> {
             (cell.iter_index, cell.iter_done)
         };
         if !running {
-            self.agen_step(gen_obj)?;
+            // The generator never starts synchronously — even an idle head
+            // request drives from a job, because the resolution of its
+            // promise must queue behind reactions attached after the method
+            // returns (ECMA-262 §27.6.3.2, async resolution timing).
+            self.microtasks
+                .push_back(Microtask::AsyncGeneratorStep { gen_obj });
         }
         Ok(promise)
     }
@@ -2796,7 +2802,13 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(());
         }
-        self.agen_step(gen_obj)
+        // Chaining to the next queued request is a job for the same reason
+        // the initial start is — the head promise settles before any of the
+        // reactions it triggered run, and the successor must not begin ahead
+        // of them.
+        self.microtasks
+            .push_back(Microtask::AsyncGeneratorStep { gen_obj });
+        Ok(())
     }
 
     /// Shared driver for `next` / `return` / `throw` (ECMA-262 §27.3.3.2–.4).

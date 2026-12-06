@@ -6524,14 +6524,14 @@ fn date_set_part<'gc>(
             let (dy, dmo, dd) = if t0.is_nan() {
                 (
                     yy,
-                    if nums[1].is_nan() { 0.0 } else { nums[1] },
-                    if nums[2].is_nan() { 1.0 } else { nums[2] },
+                    if args.len() > 1 { nums[1] } else { 0.0 },
+                    if args.len() > 2 { nums[2] } else { 1.0 },
                 )
             } else {
                 (
                     yy,
-                    if nums[1].is_nan() { mo } else { nums[1] },
-                    if nums[2].is_nan() { d } else { nums[2] },
+                    if args.len() > 1 { nums[1] } else { mo },
+                    if args.len() > 2 { nums[2] } else { d },
                 )
             };
             let _ = base;
@@ -6540,7 +6540,7 @@ fn date_set_part<'gc>(
         DatePart::Month => (
             y,
             nums[0],
-            if nums[1].is_nan() { d } else { nums[1] },
+            if args.len() > 1 { nums[1] } else { d },
             h,
             mi,
             sec,
@@ -6552,9 +6552,9 @@ fn date_set_part<'gc>(
             mo,
             d,
             nums[0],
-            if nums[1].is_nan() { mi } else { nums[1] },
-            if nums[2].is_nan() { sec } else { nums[2] },
-            if nums[3].is_nan() { ms } else { nums[3] },
+            if args.len() > 1 { nums[1] } else { mi },
+            if args.len() > 2 { nums[2] } else { sec },
+            if args.len() > 3 { nums[3] } else { ms },
         ),
         DatePart::Minutes => (
             y,
@@ -6562,8 +6562,8 @@ fn date_set_part<'gc>(
             d,
             h,
             nums[0],
-            if nums[1].is_nan() { sec } else { nums[1] },
-            if nums[2].is_nan() { ms } else { nums[2] },
+            if args.len() > 1 { nums[1] } else { sec },
+            if args.len() > 2 { nums[2] } else { ms },
         ),
         DatePart::Seconds => (
             y,
@@ -6572,7 +6572,7 @@ fn date_set_part<'gc>(
             h,
             mi,
             nums[0],
-            if nums[1].is_nan() { ms } else { nums[1] },
+            if args.len() > 1 { nums[1] } else { ms },
         ),
         DatePart::Ms => (y, mo, d, h, mi, sec, nums[0]),
         DatePart::Day => unreachable!(),

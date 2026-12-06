@@ -269,9 +269,29 @@ impl<'gc> Interp<'gc> {
     ) -> Result<f64, Fail<'gc>> {
         // Spec: §23.2.4 TypedArrayLength — out-of-bounds views (including
         // detached buffers) report length +0 rather than throwing.
+        self.lenient_typed_length(cell)
+    }
+    /// The lenient primitive behind the length accessors: detached and
+    /// out-of-bounds views report +0 without throwing, matching the spec's
+    /// accessor leniency exactly.
+    pub(crate) fn lenient_typed_length(&mut self, cell: Gc<'gc, JsCell>) -> Result<f64, Fail<'gc>> {
         let view = self.typed_view(cell)?;
         if self.is_detached(view.buffer)? {
             return Ok(0.0);
+        }
+        Ok(self.exposed_count(&view)? as f64)
+    }
+    /// ValidateTypedArray's length step: method bodies reject out-of-bounds
+    /// views outright rather than reading the clamped zero the accessors
+    /// report, because the view's backing no longer covers its extent
+    /// (ECMA-262 §23.2.5.1 step 3).
+    pub(crate) fn strict_typed_length(&mut self, cell: Gc<'gc, JsCell>) -> Result<f64, Fail<'gc>> {
+        let view = self.typed_view(cell)?;
+        if self.is_detached(view.buffer)? {
+            return Err(self.type_error("TypedArray backing buffer is detached"));
+        }
+        if self.view_oob(&view)? {
+            return Err(self.type_error("TypedArray is out of bounds"));
         }
         Ok(self.exposed_count(&view)? as f64)
     }
@@ -1500,7 +1520,7 @@ impl<'gc> Interp<'gc> {
 
     fn ta_at(&mut self, this: Val<'gc>, index: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
-        let len = self.typed_array_length_value(cell)?;
+        let len = self.strict_typed_length(cell)?;
         let mut k = self.to_integer(index)?;
         if k.is_finite() && k < 0.0 {
             k += len;
@@ -1674,7 +1694,7 @@ impl<'gc> Interp<'gc> {
 
     fn ta_join(&mut self, this: Val<'gc>, separator: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
-        let len = self.typed_array_length_value(cell)?;
+        let len = self.strict_typed_length(cell)?;
         let sep = if self.is_undefined(separator) {
             ",".to_owned()
         } else {
@@ -1697,7 +1717,7 @@ impl<'gc> Interp<'gc> {
     /// separator is the host locale list separator (`,` absent Intl).
     fn ta_locale_string(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
-        let len = self.typed_array_length_value(cell)?;
+        let len = self.strict_typed_length(cell)?;
         let mut out = String::new();
         let count = len as u64;
         for index in 0..count {
@@ -2160,7 +2180,7 @@ impl<'gc> Interp<'gc> {
         if !self.is_callable(callback)? {
             return Err(self.type_error("TypedArray forEach callback is not a function"));
         }
-        let len = self.typed_array_length_value(cell)?;
+        let len = self.strict_typed_length(cell)?;
         for index in 0..len as u64 {
             let value = self.typed_array_get(cell, index as f64)?;
             self.call_value(

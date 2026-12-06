@@ -5019,10 +5019,11 @@ impl<'gc> Interp<'gc> {
             let _ = self.iter_close(this);
             return Err(self.type_error("Iterator helper callback is not a function"));
         }
-        // The underlying `next` is read lazily — on the helper's first step —
-        // never at wrapper creation (§27.1.4: GetIteratorDirect runs inside
-        // the closure, not in the method).
-        self.make_iter_helper(kind, this, Val::undef(), callback, 0.0)
+        // GetIteratorDirect is part of the method itself: after the callback
+        // validates, the underlying `next` is read eagerly and a throwing
+        // getter propagates out of the constructor call (§27.1.4).
+        let next_method = self.get_str(this, "next")?;
+        self.make_iter_helper(kind, this, next_method, callback, 0.0)
     }
 
     /// `take`/`drop` entries: the limit is a non-negative integer coerced
@@ -5055,7 +5056,11 @@ impl<'gc> Interp<'gc> {
             return Err(self.range_error("Iterator helper limit must be a non-negative integer"));
         }
         let n = truncated;
-        self.make_iter_helper(kind, this, Val::undef(), Val::undef(), n)
+        // GetIteratorDirect after the limit validates: the `next` read is
+        // part of the method and its getter effects follow the coercions in
+        // the effect order the tests pin down (§27.1.4.4/5).
+        let next_method = self.get_str(this, "next")?;
+        self.make_iter_helper(kind, this, next_method, Val::undef(), n)
     }
 
     fn iter_helper_state(

@@ -15,7 +15,7 @@ use crate::bigint::BigInt;
 use crate::cell::{
     JsCell, KIND_ARRAY, KIND_BIGINT, KIND_BOOL, KIND_ERROR, KIND_FUNCTION, KIND_MAP, KIND_NUMBER,
     KIND_ORDINARY, KIND_PROXY, KIND_REGEXP, KIND_SET, KIND_STRING, KIND_SYMBOL, KIND_WEAKMAP,
-    KIND_WEAKSET,
+    KIND_WEAKREF, KIND_WEAKSET,
 };
 use crate::native::SYM_TO_PRIMITIVE;
 use crate::value::{
@@ -1024,6 +1024,84 @@ impl<'gc> Interp<'gc> {
             cell
         })?;
         Ok(Val::from_cell(cell))
+    }
+
+    /// `new WeakRef(target)` (ECMA-262 §24.5.1.1). The target must satisfy
+    /// CanBeHeldWeakly — an object, or a symbol outside the global registry.
+    /// Object targets live in the GC weak table behind an external handle;
+    /// symbol targets never collect, so the id stores directly.
+    pub(crate) fn weak_ref_ctor(
+        &mut self,
+        target: Val<'gc>,
+        construct: bool,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(self.type_error("WeakRef constructor cannot be invoked without 'new'"));
+        }
+        let mut handle_raw = 0u32;
+        let mut symbol_bits = 0.0f64;
+        if self.is_object(target)? {
+            let Some(target_cell) = target.cell else {
+                return Err(self.type_error("WeakRef target must be an object"));
+            };
+            let weak = self.scope.weak(target_cell).map_err(fail_gc)?;
+            let handle = self
+                .scope
+                .insert_external(ae_gc::external_table::ExternalTypeTag::WEAK_REF, weak)
+                .map_err(fail_gc)?;
+            handle_raw = handle.raw();
+        } else if let Some(id) = self.symbol_id(target) {
+            // Registered symbols must stay strongly reachable through the
+            // registry itself, so they cannot be held weakly (ECMA-262
+            // §24.5.1.1 step 2, CanBeHeldWeakly).
+            if self.symbol_key(id).is_some() {
+                return Err(self.type_error("WeakRef target must not be a registered symbol"));
+            }
+            symbol_bits = f64::from(id);
+        } else {
+            return Err(self.type_error("WeakRef target must be an object or symbol"));
+        }
+        let proto = self.weak_ref_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(KIND_WEAKREF);
+            cell.proto = token.field(proto);
+            cell.primitive_id = handle_raw;
+            cell.length = symbol_bits;
+            cell
+        })?;
+        crate::native::apply_new_target(self, Val::from_cell(cell), new_target)
+    }
+
+    /// `WeakRef.prototype.deref` (ECMA-262 §24.5.2.2). Object targets upgrade
+    /// through the weak table — a collected target reads as undefined — while
+    /// symbol targets are immortal and always resolve.
+    pub(crate) fn weak_ref_deref(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("WeakRef deref receiver must be a WeakRef"));
+        };
+        if self.scope.get(cell).map_err(fail_gc)?.kind != KIND_WEAKREF {
+            return Err(self.type_error("WeakRef deref receiver must be a WeakRef"));
+        }
+        let (handle_raw, symbol_bits) = {
+            let state = self.scope.get(cell).map_err(fail_gc)?;
+            (state.primitive_id, state.length)
+        };
+        if handle_raw == 0 {
+            return Ok(Val::symbol(symbol_bits as u32));
+        }
+        let weak = self
+            .scope
+            .external::<ae_gc::weak::WeakRef<JsCell>>(
+                ae_gc::external_table::ExternalHandle::from_raw(handle_raw),
+                ae_gc::external_table::ExternalTypeTag::WEAK_REF,
+            )
+            .map_err(fail_gc)?
+            .clone();
+        match self.scope.upgrade_weak::<JsCell>(&weak).map_err(fail_gc)? {
+            Some(target) => Ok(Val::from_cell(target)),
+            None => Ok(Val::undef()),
+        }
     }
 
     pub(crate) fn new_string(&mut self, text: &str) -> Result<Val<'gc>, Fail<'gc>> {

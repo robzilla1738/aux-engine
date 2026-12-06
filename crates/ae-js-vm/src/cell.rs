@@ -115,6 +115,11 @@ pub(crate) const KIND_HTMLDDA: u8 = 32;
 /// separately so detach/transfer paths reject it.
 pub(crate) const KIND_SHARED_ARRAY_BUFFER: u8 = 33;
 
+/// `WeakRef` exotic object (ECMA-262 §24.5). `primitive_id` is the external
+/// handle of the GC weak-reference box, or zero when the target is a symbol —
+/// symbols never collect, so `length` then carries the target symbol id.
+pub(crate) const KIND_WEAKREF: u8 = 34;
+
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;
 /// `Map.prototype.values` iterator.

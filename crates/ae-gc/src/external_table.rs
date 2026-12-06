@@ -32,6 +32,8 @@ impl ExternalTypeTag {
     pub const BACKING_STORE: Self = Self(3);
     /// Reserved tag for compiled bytecode / JIT code handles.
     pub const COMPILED_CODE: Self = Self(4);
+    /// Reserved tag for JS `WeakRef` handle boxes.
+    pub const WEAK_REF: Self = Self(5);
     /// First user/subsystem custom tag value.
     pub const CUSTOM_BASE: u16 = 0x0100;
 

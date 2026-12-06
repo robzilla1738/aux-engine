@@ -218,6 +218,8 @@ pub(crate) const N_DATE_TO_LOCALE_DATE: u32 = 334;
 pub(crate) const N_DATE_TO_LOCALE_TIME: u32 = 335;
 pub(crate) const N_DATE_TO_PRIMITIVE: u32 = 336;
 pub(crate) const N_WEAKMAP: u32 = 132;
+pub(crate) const N_WEAKREF: u32 = 500;
+pub(crate) const N_WEAKREF_DEREF: u32 = 501;
 pub(crate) const N_WEAKMAP_DELETE: u32 = 133;
 pub(crate) const N_WEAKMAP_GET: u32 = 134;
 pub(crate) const N_WEAKMAP_GET_OR_INSERT: u32 = 135;
@@ -683,6 +685,7 @@ pub(crate) struct Boot {
     pub map_proto: Root<JsCell>,
     pub set_proto: Root<JsCell>,
     pub weak_map_proto: Root<JsCell>,
+    pub weak_ref_proto: Root<JsCell>,
     pub weak_set_proto: Root<JsCell>,
     pub array_buffer_proto: Root<JsCell>,
     pub shared_array_buffer_proto: Root<JsCell>,
@@ -2731,6 +2734,9 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let weak_set_proto = ordinary(scope)?;
     set_proto(scope, weak_set_proto, object_proto)?;
     let weak_set_ctor = install_weak_set(scope, weak_set_proto, string_proto, function_proto)?;
+    let weak_ref_proto = ordinary(scope)?;
+    set_proto(scope, weak_ref_proto, object_proto)?;
+    let weak_ref_ctor = install_weak_ref(scope, weak_ref_proto, string_proto, function_proto)?;
     let buffers = install_buffers(scope, object_proto, string_proto, function_proto)?;
     let (promise_proto, promise_ctor) =
         install_promise(scope, object_proto, string_proto, function_proto)?;
@@ -2855,6 +2861,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("Set", set_ctor),
         ("WeakMap", weak_map_ctor),
         ("WeakSet", weak_set_ctor),
+        ("WeakRef", weak_ref_ctor),
         ("ArrayBuffer", buffers.array_buffer_ctor),
         ("SharedArrayBuffer", buffers.shared_array_buffer_ctor),
         ("Atomics", buffers.atomics),
@@ -3126,6 +3133,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         map_proto: scope.root(map_proto)?,
         set_proto: scope.root(set_prototype)?,
         weak_map_proto: scope.root(weak_map_proto)?,
+        weak_ref_proto: scope.root(weak_ref_proto)?,
         weak_set_proto: scope.root(weak_set_proto)?,
         array_buffer_proto: scope.root(buffers.array_buffer_proto)?,
         shared_array_buffer_proto: scope.root(buffers.shared_array_buffer_proto)?,
@@ -3535,6 +3543,8 @@ pub(crate) fn call<'gc>(
         N_ARR_FLAT => array_flat(vm, this, arg(0)),
         N_ARR_FLAT_MAP => array_flat_map(vm, this, arg(0), arg(1)),
         N_WEAKMAP => weak_map_ctor(vm, arg(0), construct, new_target),
+        N_WEAKREF => vm.weak_ref_ctor(arg(0), construct, new_target),
+        N_WEAKREF_DEREF => vm.weak_ref_deref(this),
         N_WEAKMAP_DELETE => vm.weak_map_delete(this, arg(0)),
         N_WEAKMAP_GET => vm.weak_map_get(this, arg(0)),
         N_WEAKMAP_GET_OR_INSERT => vm.weak_map_get_or_insert(this, arg(0), arg(1)),
@@ -10273,6 +10283,46 @@ fn install_weak_set<'gc>(
         let mut cell = JsCell::blank(KIND_STRING);
         cell.extensible = false;
         "WeakSet".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(ctor)
+}
+
+/// `WeakRef` (ECMA-262 §24.5) — constructor plus the shared prototype carrying
+/// `deref`. The constructor validates CanBeHeldWeakly at runtime.
+fn install_weak_ref<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = ctor(scope, "WeakRef", 1, N_WEAKREF, function_proto, proto)?;
+    install(
+        scope,
+        proto,
+        proto,
+        string_proto,
+        function_proto,
+        &[Method {
+            name: "deref",
+            id: N_WEAKREF_DEREF,
+            length: 0,
+        }],
+    )?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        cell.extensible = false;
+        "WeakRef".clone_into(&mut cell.text);
         cell.proto = token.field(string_proto);
         cell
     })?;

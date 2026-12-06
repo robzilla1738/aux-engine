@@ -527,8 +527,8 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "dynamic-import" | "import.meta" | "json-modules" | "arbitrary-module-namespace-names" => {
             Some("module evaluation is absent from ae-js-vm")
         }
-        "FinalizationRegistry" | "WeakRef" | "host-gc-required" => {
-            Some("weak references/finalization or a host-exposed GC hook are absent")
+        "FinalizationRegistry" | "host-gc-required" => {
+            Some("finalization or a host-exposed GC hook are absent")
         }
 
         "regexp-duplicate-named-groups" => {
@@ -550,7 +550,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
         "Intl" => Some("Intl"),
         "ShadowRealm" => Some("ShadowRealm"),
         "Temporal" => Some("Temporal"),
-        "WeakRef" => Some("WeakRef"),
         _ => None,
     }
 }

@@ -6535,7 +6535,15 @@ fn date_set_part<'gc>(
                 )
             };
             let _ = base;
-            (dy, dmo, dd, h, mi, sec, ms)
+            // The epoch substitution covers the whole time value: with no
+            // valid receiver time the clock components read as midnight,
+            // not as the NaN the component helpers produce for an invalid
+            // local time.
+            if t0.is_nan() {
+                (dy, dmo, dd, 0.0, 0.0, 0.0, 0.0)
+            } else {
+                (dy, dmo, dd, h, mi, sec, ms)
+            }
         }
         DatePart::Month => (
             y,
@@ -6596,10 +6604,11 @@ fn date_set_part<'gc>(
     // writing: the spec reads [[DateValue]] before the conversions run, so
     // even a valueOf that mutates the date must not be clobbered by the
     // NaN result. Argument-produced NaN still writes normally.
-    // Every setter short-circuits the same way — the current spec dropped
-    // the legacy epoch substitution the year/month/date setters once had,
-    // so an invalid captured time never reaches the write at all.
-    if t0.is_nan() {
+    // Every setter except setFullYear short-circuits the same way — the
+    // current spec dropped the legacy epoch substitution in the month and
+    // date setters but kept it for the year, whose invalid receiver snaps
+    // to the epoch before conversion even begins (ECMA-262 §21.4.4.23).
+    if t0.is_nan() && !matches!(part, DatePart::Year) {
         return Ok(Val::number(f64::NAN));
     }
     let clipped = date::time_clip(time);

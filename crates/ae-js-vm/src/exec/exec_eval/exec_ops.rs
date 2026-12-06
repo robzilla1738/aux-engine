@@ -5304,8 +5304,11 @@ impl<'gc> Interp<'gc> {
                     let result = match self.call_value(next, iter, &[], CallMode::Call) {
                         Ok(result) => result,
                         Err(fail) => {
-                            // Abrupt mid-round: close every unexhausted input
-                            // in reverse, then rethrow the original error.
+                            // Abrupt mid-round: the failing iterator leaves
+                            // openIters FIRST — only the remaining unexhausted
+                            // inputs close, in reverse, before the original
+                            // error rethrows (IteratorZip step 3.a).
+                            mask_bits |= 1u64 << index;
                             let _ = self.zip_close_reverse(pairs, count, mask_bits);
                             self.iter_mark_exhausted_cell(cell);
                             return Err(fail);
@@ -5314,6 +5317,7 @@ impl<'gc> Interp<'gc> {
                     let (done, value) = match self.iterator_result_pair(result) {
                         Ok(pair) => pair,
                         Err(fail) => {
+                            mask_bits |= 1u64 << index;
                             let _ = self.zip_close_reverse(pairs, count, mask_bits);
                             self.iter_mark_exhausted_cell(cell);
                             return Err(fail);

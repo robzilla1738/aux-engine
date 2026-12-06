@@ -1579,6 +1579,13 @@ impl<'gc> Interp<'gc> {
             }
             let src_view = self.typed_view(src)?;
             self.require_attached(src_view.buffer)?;
+            // An out-of-bounds source is a TypeError for the same reason the
+            // target is — its backing no longer covers the view extent, so
+            // the element reads cannot honor the copy
+            // (ECMA-262 §23.2.3.23.2 step 11).
+            if self.view_oob(&src_view)? {
+                return Err(self.type_error("source TypedArray is out of bounds"));
+            }
             let src_len = self.exposed_count(&src_view)?;
             self.fit(start, src_len, target_len)?;
             if view.kind == src_kind {

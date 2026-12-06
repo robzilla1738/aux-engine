@@ -11407,7 +11407,7 @@ fn install_async_generator_intrinsics<'gc>(
     set_proto(scope, proto, async_iterator_proto)?;
     let next = make_fn(scope, "next", 1, N_AGEN_NEXT, function_proto, false)?;
     def_gc(scope, proto, "next", next, true, false, true)?;
-    let r#return = make_fn(scope, "return", 2, N_AGEN_RETURN, function_proto, false)?;
+    let r#return = make_fn(scope, "return", 1, N_AGEN_RETURN, function_proto, false)?;
     def_gc(scope, proto, "return", r#return, true, false, true)?;
     let throw = make_fn(scope, "throw", 1, N_AGEN_THROW, function_proto, false)?;
     def_gc(scope, proto, "throw", throw, true, false, true)?;

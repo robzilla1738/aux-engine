@@ -25,11 +25,12 @@ use crate::cell::{
     KIND_PROMISE_ELEMENT, KIND_PROMISE_RESOLVING, PromiseReaction, Slot,
 };
 use crate::native::{
-    N_AGEN_YIELD_FULFILL, N_AGEN_YIELD_REJECT, N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT,
-    N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT, N_PROMISE_CAPABILITY_EXECUTOR,
-    N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN, N_PROMISE_REASON_THROWER,
-    N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION, N_PROMISE_SETTLED_FULFILL_ELEMENT,
-    N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK, SYM_SPECIES,
+    N_AGEN_RETURN_FULFILL, N_AGEN_YIELD_FULFILL, N_AGEN_YIELD_REJECT, N_ASYNC_RESUME_FULFILL,
+    N_ASYNC_RESUME_REJECT, N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT,
+    N_PROMISE_CAPABILITY_EXECUTOR, N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN,
+    N_PROMISE_REASON_THROWER, N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION,
+    N_PROMISE_SETTLED_FULFILL_ELEMENT, N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK,
+    SYM_SPECIES,
 };
 use crate::value;
 
@@ -2562,6 +2563,19 @@ impl<'gc> Interp<'gc> {
         argument: Val<'gc>,
         rejection: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        self.agen_yield_continue_done(callee, argument, rejection, false)
+    }
+
+    /// Shared yield/return continuation: the `done` flag distinguishes a
+    /// yield resolution from a return completion — both settle the queue
+    /// head, but only the completion carries `done: true`.
+    pub(crate) fn agen_yield_continue_done(
+        &mut self,
+        callee: Val<'gc>,
+        argument: Val<'gc>,
+        rejection: bool,
+        done: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let Some(function) = callee.cell else {
             return Err(host("async generator yield continuation without a cell"));
         };
@@ -2573,9 +2587,37 @@ impl<'gc> Interp<'gc> {
         if rejection {
             self.agen_settle(generator, Err(argument))?;
         } else {
-            self.agen_settle(generator, Ok((argument, false)))?;
+            self.agen_settle(generator, Ok((argument, done)))?;
         }
         Ok(Val::undef())
+    }
+
+    /// Return completions await their value exactly like yields do — the
+    /// promise-unwrap hop defers resolution behind later-attached reactions,
+    /// and a rejected return value rejects the head promise rather than
+    /// fulfilling with the broken promise itself (ECMA-262 §27.6.3.6).
+    pub(crate) fn agen_return_settle(
+        &mut self,
+        generator: Gc<'gc, JsCell>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let resolved = match self.promise_resolve_op(intrinsic, value) {
+            Ok(resolved) => resolved,
+            Err(Fail::Throw(reason)) => {
+                // The unwrap itself broke — a throwing constructor or then
+                // getter. Nothing may escape synchronously: the queue head
+                // rejects with the failure instead (ECMA-262 §27.6.3.9 — the
+                // completed-state clause is infallible by construction).
+                self.agen_settle(generator, Err(reason))?;
+                return Ok(());
+            }
+            Err(fail) => return Err(fail),
+        };
+        let fulfill = self.native_promise_function(N_AGEN_RETURN_FULFILL, 1, generator)?;
+        let reject = self.native_promise_function(N_AGEN_YIELD_REJECT, 1, generator)?;
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(resolved, fulfill, reject, capability)
     }
 
     /// The queue's occupied indices straight from the elements map. The
@@ -2722,7 +2764,16 @@ impl<'gc> Interp<'gc> {
             .map_err(fail_gc)?;
         let depth = self.frames.len();
         let outcome = if state == 2 {
-            self.agen_settle(gen_obj, Ok((Val::undef(), true)))?;
+            // A completed generator never resumes — but the completion kind
+            // still shapes the settlement: return requests fulfill with the
+            // value they carried, throw requests reject with it, and plain
+            // nexts fulfill undefined (ECMA-262 §27.6.3.9
+            // AsyncGeneratorResumeNext completed-state clauses).
+            match mode {
+                1 => self.agen_settle(gen_obj, Err(value))?,
+                2 => self.agen_return_settle(gen_obj, value)?,
+                _ => self.agen_settle(gen_obj, Ok((Val::undef(), true)))?,
+            }
             Ok(())
         } else {
             self.generator_drive(gen_obj, value, mode, depth, has_argument)

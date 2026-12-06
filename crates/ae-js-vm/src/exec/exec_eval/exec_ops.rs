@@ -11585,8 +11585,9 @@ impl<'gc> Interp<'gc> {
             self.frames.pop();
             if async_gen {
                 // ECMA-262 §27.6.3.5: completion resolves the head-of-queue
-                // request with `done: true` and drains the rest of the queue.
-                self.agen_settle(generator, Ok((result, true)))?;
+                // request with `done: true` — through the promise-unwrap hop
+                // so thenable return values assimilate before settling.
+                self.agen_return_settle(generator, result)?;
             }
             return Ok(());
         }

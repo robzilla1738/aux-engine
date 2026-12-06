@@ -1820,7 +1820,12 @@ impl<'gc> Interp<'gc> {
                 out.push_str(&sep);
             }
             let value = self.typed_array_get(cell, index as f64)?;
-            out.push_str(&self.to_string(value)?);
+            // Detached or shrunk reads surface as undefined and join as the
+            // empty string rather than the text "undefined"
+            // (ECMA-262 §23.2.3.15 step 10.c).
+            if !self.is_nullish(value) {
+                out.push_str(&self.to_string(value)?);
+            }
         }
         self.new_string(&out)
     }

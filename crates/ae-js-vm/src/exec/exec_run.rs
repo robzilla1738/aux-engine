@@ -1304,6 +1304,7 @@ impl<'gc> Interp<'gc> {
                 let value = self.read_reg(src)?;
                 self.set_super_memo(raw, ck, value)
             }
+            Op::RaiseSuperDelete => Err(self.reference_error("Unsupported reference to 'super'")),
             Op::EnterEnv => self.enter_env(false, None),
             Op::EnterVarEnv => self.enter_var_env(),
             Op::LeaveEnv => self.leave_env(),

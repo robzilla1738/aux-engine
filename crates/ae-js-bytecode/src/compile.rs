@@ -4022,6 +4022,20 @@ impl Compiler {
             Expr::Member {
                 object, property, ..
             } => {
+                if matches!(peel(object), Expr::Super) {
+                    // The key expression still evaluates — its side effects
+                    // are part of reference formation — but conversion never
+                    // happens: the super-reference check throws ReferenceError
+                    // first, with the this-binding check ordering ahead of
+                    // even the key (ECMA-262 §13.5.1.2 step 4.b).
+                    let probe = self.reg()?;
+                    self.emit(Op::LoadThis { dst: probe });
+                    let _key = self.compile_expr(property)?;
+                    self.emit(Op::RaiseSuperDelete);
+                    let dst = self.reg()?;
+                    self.emit(Op::LoadBool { dst, value: false });
+                    return Ok(dst);
+                }
                 let obj = self.compile_expr(object)?;
                 let key = self.compile_expr(property)?;
                 let dst = self.reg()?;

@@ -592,7 +592,7 @@ impl<'gc> Interp<'gc> {
 
     /// Steps 7–15 of promise resolve functions (ECMA-262 §27.2.1.3.2), after
     /// `[[AlreadyResolved]]` has been claimed.
-    fn resolve_promise(
+    pub(crate) fn resolve_promise(
         &mut self,
         promise: Gc<'gc, JsCell>,
         resolution: Val<'gc>,
@@ -635,7 +635,7 @@ impl<'gc> Interp<'gc> {
 
     /// `RejectPromise` (ECMA-262 §27.2.1.7). `HostPromiseRejectionTracker` is the
     /// default no-op host hook, so `[[PromiseIsHandled]]` has no observable effect here.
-    fn reject_promise(
+    pub(crate) fn reject_promise(
         &mut self,
         promise: Gc<'gc, JsCell>,
         reason: Val<'gc>,

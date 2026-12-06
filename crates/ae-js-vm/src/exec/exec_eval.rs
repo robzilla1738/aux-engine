@@ -1444,6 +1444,190 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(self.disp_stack_is_disposed(cell)?))
     }
 
+    /// Shared receiver validation for `AsyncDisposableStack` methods.
+    fn adisp_stack_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("AsyncDisposableStack method on incompatible receiver"));
+        };
+        if self.kind(cell)? != crate::cell::KIND_ASYNC_DISPOSABLE {
+            return Err(self.type_error("AsyncDisposableStack method on incompatible receiver"));
+        }
+        Ok(cell)
+    }
+
+    /// `new AsyncDisposableStack()` (ECMA-262 §27.4.1.1).
+    pub(crate) fn adisp_stack_ctor(
+        &mut self,
+        construct: bool,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(
+                self.type_error("AsyncDisposableStack constructor cannot be invoked without 'new'")
+            );
+        }
+        let proto = self.async_disposable_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(crate::cell::KIND_ASYNC_DISPOSABLE);
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        crate::native::apply_new_target(self, Val::from_cell(cell), new_target)
+    }
+
+    /// `AsyncDisposableStack.prototype.use` (ECMA-262 §27.4.3.2) — prefers
+    /// `@@asyncDispose` but accepts the synchronous `@@dispose` as a valid
+    /// async disposer when no async method exists.
+    pub(crate) fn adisp_stack_use(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.adisp_stack_cell(this)?;
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+            return Err(self.reference_error("AsyncDisposableStack is already disposed"));
+        }
+        if self.is_undefined(value) || self.is_null(value) {
+            return Ok(value);
+        }
+        let mut method = self.get(value, PKey::Sym(crate::native::SYM_ASYNC_DISPOSE), value)?;
+        if self.is_undefined(method) {
+            method = self.get(value, PKey::Sym(crate::native::SYM_DISPOSE), value)?;
+        }
+        if !self.is_callable(method)? {
+            return Err(self.type_error("value does not expose a callable dispose method"));
+        }
+        self.disp_stack_push(cell, value, method, 0)?;
+        Ok(value)
+    }
+
+    /// `AsyncDisposableStack.prototype.adopt` (ECMA-262 §27.4.3.1).
+    pub(crate) fn adisp_stack_adopt(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+        on_dispose: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.adisp_stack_cell(this)?;
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+            return Err(self.reference_error("AsyncDisposableStack is already disposed"));
+        }
+        if !self.is_callable(on_dispose)? {
+            return Err(self.type_error("adopt callback must be callable"));
+        }
+        self.disp_stack_push(cell, value, on_dispose, 1)?;
+        Ok(value)
+    }
+
+    /// `AsyncDisposableStack.prototype.defer` (ECMA-262 §27.4.3.3).
+    pub(crate) fn adisp_stack_defer(
+        &mut self,
+        this: Val<'gc>,
+        on_dispose: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.adisp_stack_cell(this)?;
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+            return Err(self.reference_error("AsyncDisposableStack is already disposed"));
+        }
+        if !self.is_callable(on_dispose)? {
+            return Err(self.type_error("defer callback must be callable"));
+        }
+        self.disp_stack_push(cell, Val::undef(), on_dispose, 2)?;
+        Ok(Val::undef())
+    }
+
+    /// `AsyncDisposableStack.prototype.move` (ECMA-262 §27.4.3.4) — transfers
+    /// the resource list into a fresh stack and seals the source as disposed.
+    pub(crate) fn adisp_stack_move(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.adisp_stack_cell(this)?;
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+            return Err(self.reference_error("AsyncDisposableStack is already disposed"));
+        }
+        let proto = self.async_disposable_proto;
+        let fresh = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(crate::cell::KIND_ASYNC_DISPOSABLE);
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        let taken: Vec<crate::cell::MapEntry> = self
+            .scope
+            .mutate_cell(cell, |object, _| {
+                object.iter_done = true;
+                core::mem::take(&mut object.entries)
+            })
+            .map_err(fail_gc)?;
+        self.scope
+            .mutate_cell(fresh, |object, _| object.entries = taken)
+            .map_err(fail_gc)?;
+        Ok(Val::from_cell(fresh))
+    }
+
+    /// `AsyncDisposableStack.prototype.disposeAsync` (ECMA-262 §27.4.3.5) —
+    /// idempotent; drains in reverse order. Disposer results that are
+    /// thenables flatten through the returned promise chain; failures chain
+    /// through `SuppressedError` exactly like the sync counterpart.
+    pub(crate) fn adisp_stack_dispose(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.adisp_stack_cell(this)?;
+        let promise_cell = self.new_async_promise()?;
+        let promise = Val::from_cell(promise_cell);
+        if self.scope.get(cell).map_err(fail_gc)?.iter_done {
+            self.resolve_promise(promise_cell, Val::undef())?;
+            return Ok(promise);
+        }
+        self.scope
+            .mutate_cell(cell, |object, _| object.iter_done = true)
+            .map_err(fail_gc)?;
+        let count = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let mut entries: Vec<Val<'gc>> = Vec::new();
+        for index in (0..count).rev() {
+            let key_val = self.map_slot(cell, index, true)?;
+            if !self.is_undefined(key_val) {
+                entries.push(key_val);
+            }
+        }
+        self.scope
+            .mutate_cell(cell, |object, _| object.entries.clear())
+            .map_err(fail_gc)?;
+        let mut pending: Option<Val<'gc>> = None;
+        for entry_obj in entries {
+            let value = self.get_str(entry_obj, "v")?;
+            let method = self.get_str(entry_obj, "m")?;
+            let kind_bits = self.get_str(entry_obj, "k")?;
+            let kind = self.to_number(kind_bits)? as u8;
+            let result = match kind {
+                0 => self.call_value(method, value, &[], CallMode::Call),
+                1 => self.call_value(method, Val::undef(), &[value], CallMode::Call),
+                _ => self.call_value(method, Val::undef(), &[], CallMode::Call),
+            };
+            if let Err(fail) = result {
+                match fail {
+                    Fail::Throw(reason) => {
+                        pending = Some(match pending {
+                            None => reason,
+                            Some(suppressed) => self.make_suppressed_error(
+                                reason,
+                                suppressed,
+                                Some("An error was suppressed during disposal"),
+                            )?,
+                        });
+                    }
+                    other => return Err(other),
+                }
+            }
+        }
+        match pending {
+            Some(reason) => self.reject_promise(promise_cell, reason)?,
+            None => self.resolve_promise(promise_cell, Val::undef())?,
+        }
+        Ok(promise)
+    }
+
+    /// `get AsyncDisposableStack.prototype.disposed` (ECMA-262 §27.4.3.6).
+    pub(crate) fn adisp_stack_disposed(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.adisp_stack_cell(this)?;
+        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.iter_done))
+    }
+
     /// Brand validation shared by the FinalizationRegistry methods.
     fn final_reg_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {

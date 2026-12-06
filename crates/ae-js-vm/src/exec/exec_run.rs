@@ -291,6 +291,9 @@ impl<'gc> Interp<'gc> {
         let disposable_proto = scope
             .handle_from_named_root::<JsCell>("disposable.proto")
             .map_err(host_gc)?;
+        let async_disposable_proto = scope
+            .handle_from_named_root::<JsCell>("async.disposable.proto")
+            .map_err(host_gc)?;
         let array_buffer_proto = scope
             .handle_from_named_root::<JsCell>("array.buffer.proto")
             .map_err(host_gc)?;
@@ -372,6 +375,7 @@ impl<'gc> Interp<'gc> {
             weak_set_proto,
             weak_ref_proto,
             disposable_proto,
+            async_disposable_proto,
             final_reg_proto,
             array_buffer_proto,
             shared_array_buffer_proto,

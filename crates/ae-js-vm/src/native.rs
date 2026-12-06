@@ -235,6 +235,7 @@ pub(crate) const N_AB_MAX_BYTE_LENGTH: u32 = 146;
 pub(crate) const N_AB_RESIZABLE: u32 = 147;
 pub(crate) const N_AB_DETACHED: u32 = 148;
 pub(crate) const N_AB_IMMUTABLE: u32 = 842;
+pub(crate) const N_AB_SLICE_IMMUTABLE: u32 = 843;
 pub(crate) const N_AB_SLICE: u32 = 149;
 pub(crate) const N_AB_RESIZE: u32 = 150;
 pub(crate) const N_AB_TRANSFER: u32 = 151;
@@ -356,6 +357,7 @@ pub(crate) const WEB_STORAGE_SESSION_ROOT: &str = "web.storage.session";
 pub(crate) fn is_buffer_native(id: u32) -> bool {
     id == N_AB_TRANSFER_IMMUTABLE
         || id == N_AB_IMMUTABLE
+        || id == N_AB_SLICE_IMMUTABLE
         || (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
         || (N_SAB_CTOR..=N_ATOMICS_PAUSE).contains(&id)
         || (N_TA_KEYS..=N_TA_WITH).contains(&id)
@@ -9227,6 +9229,11 @@ fn install_buffers<'gc>(
                 name: "transferToFixedLength",
                 id: N_AB_TRANSFER_FIXED,
                 length: 0,
+            },
+            Method {
+                name: "sliceToImmutable",
+                id: N_AB_SLICE_IMMUTABLE,
+                length: 2,
             },
             Method {
                 name: "transferToImmutable",

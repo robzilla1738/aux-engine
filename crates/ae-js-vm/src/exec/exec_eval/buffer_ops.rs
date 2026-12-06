@@ -129,6 +129,9 @@ impl<'gc> Interp<'gc> {
             native::N_AB_RESIZABLE => self.ab_resizable(this),
             native::N_AB_DETACHED => self.ab_detached(this),
             native::N_AB_IMMUTABLE => self.ab_immutable(this),
+            native::N_AB_SLICE_IMMUTABLE => {
+                self.ab_slice_immutable(this, arg(0), arg(1), args.len() >= 2)
+            }
             native::N_AB_SLICE => self.ab_slice(this, arg(0), arg(1), args.len() >= 2),
             native::N_AB_RESIZE => self.ab_resize(this, arg(0)),
             native::N_AB_TRANSFER => self.ab_transfer(this, arg(0), !args.is_empty(), false),
@@ -1289,6 +1292,41 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(produced))
     }
 
+    /// `ArrayBuffer.prototype.sliceToImmutable` — the slice bounds machinery
+    /// without any species negotiation: the result is always a fresh
+    /// immutable copy, and a resize that shrinks the source under the
+    /// computed end is a RangeError caught after the coercions
+    /// (immutable-arraybuffer proposal).
+    fn ab_slice_immutable(
+        &mut self,
+        this: Val<'gc>,
+        start: Val<'gc>,
+        end: Val<'gc>,
+        has_end: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let info = self.buffer_receiver(this)?;
+        let from = clamp_byte(info.len, self.to_integer(start)?);
+        let to = if has_end && !self.is_undefined(end) {
+            clamp_byte(info.len, self.to_integer(end)?)
+        } else {
+            info.len
+        };
+        let to = to.max(from);
+        let len = to - from;
+        // The coercions ran user code — the backing may have shrunk under
+        // the computed end, and unlike slice there is no species
+        // construction to recheck detachment against.
+        let current = self.buf_of(info.cell)?.len;
+        if current < to {
+            return Err(self.range_error("ArrayBuffer shrunk below the slice end"));
+        }
+        let bytes = self.read_span(info.handle, from, len)?;
+        let cell = self.alloc_buffer(len, None, Some(bytes))?;
+        self.scope
+            .mutate_cell(cell, |c, _| c.immutable = true)
+            .map_err(fail_gc)?;
+        Ok(Val::from_cell(cell))
+    }
     /// test262 host hook `$262.detachArrayBuffer` (test262 INTERPRETING.md):
     /// detach the buffer and return null. Not part of ECMA-262 — it exists so
     /// host-detach conformance tests can exercise the detached-state machine.

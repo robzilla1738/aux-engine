@@ -2038,8 +2038,22 @@ impl<'gc> Interp<'gc> {
         if self.is_detached(view.buffer)? {
             return Ok(Val::number(0.0));
         }
+        // Out-of-bounds for a fixed-length view means its whole extent no
+        // longer fits — the offset inside the buffer is not enough on its
+        // own (ECMA-262 §25.3.4.3 IsViewOutOfBounds).
         let info = self.buf_of(view.buffer)?;
-        if view.offset > info.len {
+        let out_of_bounds = if is_auto_length(view.stored) {
+            view.offset > info.len
+        } else {
+            match finite_index(view.stored) {
+                Some(fixed) => view
+                    .offset
+                    .checked_add(fixed)
+                    .is_none_or(|end| end > info.len),
+                None => true,
+            }
+        };
+        if out_of_bounds {
             return Ok(Val::number(0.0));
         }
         Ok(Val::number(view.offset as f64))

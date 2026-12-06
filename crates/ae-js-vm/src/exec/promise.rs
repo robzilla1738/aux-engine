@@ -1924,6 +1924,22 @@ impl<'gc> Interp<'gc> {
         self.finish_async_suspend()
     }
 
+    /// `op_await` variant for async disposal results: identical suspension
+    /// except the rejection continuation merges the failure into the
+    /// finally frame's pending completion instead of raising it.
+    pub(crate) fn op_await_dispose(&mut self, dst: u32, src: u32) -> Result<(), Fail<'gc>> {
+        let value = self.read_reg(src)?;
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let promise = self.promise_resolve_op(intrinsic, value)?;
+        let continuation = self.capture_async_frame(dst)?;
+        let fulfill = self.native_promise_function(N_ASYNC_RESUME_FULFILL, 1, continuation)?;
+        let reject =
+            self.native_promise_function(crate::native::N_DISPOSE_AWAIT_REJECT, 1, continuation)?;
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(promise, fulfill, reject, capability)?;
+        self.finish_async_suspend()
+    }
+
     pub(crate) fn capture_async_frame(
         &mut self,
         resume_dst: u32,
@@ -2170,6 +2186,63 @@ impl<'gc> Interp<'gc> {
         } else {
             self.write_reg(resume_dst, argument)?;
         }
+        if self.frames.len() > depth {
+            self.run_until(depth)?;
+        }
+        Ok(Val::undef())
+    }
+
+    /// Rejection continuation for an async disposal await: the failure is
+    /// the disposal result, which DisposeResources merges into the
+    /// completion already in flight — chaining through SuppressedError over
+    /// a pending throw, superseding anything else — rather than raising at
+    /// the await point like an ordinary rejection (ECMA-262 §7.4.7).
+    pub(crate) fn dispose_await_reject(
+        &mut self,
+        callee: Val<'gc>,
+        argument: Val<'gc>,
+        construct: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if construct {
+            return Err(self.type_error("An async continuation is not a constructor"));
+        }
+        let Some(function) = callee.cell else {
+            return Err(host("dispose continuation closure without a cell"));
+        };
+        let continuation = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("dispose continuation closure missing its state"))?;
+        if self.scope.get(continuation).map_err(fail_gc)?.iter_done {
+            return Ok(Val::undef());
+        }
+        self.scope
+            .mutate_cell(continuation, |cell, _| cell.iter_done = true)
+            .map_err(fail_gc)?;
+        let values = self.continuation_values(continuation)?;
+        let (depth, resume_dst) = self.restore_async_frame(&values)?;
+        // Merge into the restored frame's pending completion, then resume as
+        // though the await completed: FinallyEnd re-raises the accumulated
+        // chain once the remaining disposals have run.
+        let mut merged = crate::exec::Pending::Throw(argument);
+        if let Some(frame) = self.frames.last() {
+            match frame.pending {
+                crate::exec::Pending::Throw(suppressed) => {
+                    merged = crate::exec::Pending::Throw(
+                        self.make_suppressed_error(argument, suppressed, None)?,
+                    );
+                }
+                crate::exec::Pending::None
+                | crate::exec::Pending::Normal
+                | crate::exec::Pending::Return(_)
+                | crate::exec::Pending::Unwind { .. } => {}
+            }
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            frame.pending = merged;
+        }
+        self.write_reg(resume_dst, Val::undef())?;
         if self.frames.len() > depth {
             self.run_until(depth)?;
         }

@@ -586,6 +586,12 @@ impl<'gc> Interp<'gc> {
             if info.phase != Phase::InFinally && info.finally_pc != ABSENT {
                 self.set_phase(index, Phase::InFinally)?;
                 self.set_pending(Pending::Throw(value))?;
+                // The exception is captured in the pending completion now —
+                // nothing in the finally body may observe it as the current
+                // exception: calls made there (disposal methods in
+                // particular) start with a clean raise state rather than
+                // instantly re-unwinding on the leftover value.
+                self.exception = None;
                 self.restore_env(info.env_len)?;
                 self.jump(info.finally_pc)?;
                 return Ok(true);
@@ -1199,6 +1205,7 @@ impl<'gc> Interp<'gc> {
             }
             Op::Dispose { method, value } => {
                 let method = self.read_reg(method)?;
+
                 // The boolean-false witness marks a declarator control flow
                 // bypassed entirely — no resource ever registered, so no
                 // Dispose call exists at all. Acquired nullish resources
@@ -1277,24 +1284,48 @@ impl<'gc> Interp<'gc> {
                 let call_result = self.call_value(method, value, &[], super::CallMode::Call);
                 match call_result {
                     Err(err) => {
-                        // The same §7.4.7 pairing as the sync op — a rejected
-                        // await is the remaining unparsed edge, since it
-                        // surfaces through the async-resume machinery rather
-                        // than this dispatch.
-                        let pending_throw =
-                            self.frames.last().and_then(|frame| match frame.pending {
-                                super::Pending::Throw(value) => Some(value),
-                                _ => None,
-                            });
-                        if let (Fail::Throw(error), Some(suppressed)) = (&err, pending_throw) {
-                            let pairing = self.make_suppressed_error(*error, suppressed, None)?;
-                            return Err(Fail::Throw(pairing));
+                        // A synchronously throwing disposer completes its
+                        // Dispose step immediately — no await follows — and
+                        // the failure merges into the frame's pending
+                        // completion exactly like the sync op: paired through
+                        // SuppressedError over a throw in flight, becoming
+                        // the pending throw otherwise, while the disposal
+                        // sequence continues with the remaining resources
+                        // (ECMA-262 §7.4.6 step 2 with §7.4.7 step 4).
+                        if let Fail::Throw(error) = err {
+                            let pairing = match self.frames.last() {
+                                Some(frame) => match frame.pending {
+                                    super::Pending::Throw(suppressed) => {
+                                        Some(self.make_suppressed_error(error, suppressed, None))
+                                    }
+                                    super::Pending::None | super::Pending::Normal => {
+                                        Some(Ok(error))
+                                    }
+                                    _ => None,
+                                },
+                                None => Some(Ok(error)),
+                            };
+                            match pairing {
+                                Some(Ok(value)) => {
+                                    if let Some(frame) = self.frames.last_mut() {
+                                        frame.pending = super::Pending::Throw(value);
+                                        return Ok(());
+                                    }
+                                    return Err(Fail::Throw(value));
+                                }
+                                Some(Err(fail)) => return Err(fail),
+                                None => return Ok(()),
+                            }
                         }
                         Err(err).map(|_: Val<'gc>| ())
                     }
                     Ok(result) => {
                         self.write_reg(scratch, result)?;
-                        self.op_await(scratch, scratch)
+                        // The disposal await carries a bespoke rejection
+                        // continuation: a rejected disposer is the disposal
+                        // result, which merges into the pending completion
+                        // rather than raising over it (ECMA-262 §7.4.7).
+                        self.op_await_dispose(scratch, scratch)
                     }
                 }
             }

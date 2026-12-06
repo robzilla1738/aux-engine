@@ -373,6 +373,10 @@ pub(crate) const N_ADISP_DISPOSE: u32 = 532;
 pub(crate) const N_ADISP_DISPOSED: u32 = 533;
 pub(crate) const N_ADISP_STEP_FULFILL: u32 = 534;
 pub(crate) const N_ADISP_STEP_REJECT: u32 = 535;
+/// Rejection half of an async `using` disposal await: the failure merges
+/// into the finally frame's pending completion through SuppressedError
+/// chaining instead of raising over it (ECMA-262 §7.4.7 step 4.a).
+pub(crate) const N_DISPOSE_AWAIT_REJECT: u32 = 536;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -3900,6 +3904,7 @@ pub(crate) fn call<'gc>(
         N_PROMISE_REASON_THROWER => vm.promise_reason_thrower(callee, construct),
         N_ASYNC_RESUME_FULFILL => vm.async_resume(callee, arg(0), false, construct),
         N_ASYNC_RESUME_REJECT => vm.async_resume(callee, arg(0), true, construct),
+        N_DISPOSE_AWAIT_REJECT => vm.dispose_await_reject(callee, arg(0), construct),
         N_ASYNC_FUNCTION => {
             vm.create_dynamic_function(args, true, false, callee, new_target, construct)
         }

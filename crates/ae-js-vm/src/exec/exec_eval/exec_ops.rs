@@ -4675,6 +4675,12 @@ impl<'gc> Interp<'gc> {
         iterables: Val<'gc>,
         options: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
+        // The iterables input validates before anything else — including the
+        // options read — because the spec orders its object check first
+        // (iterator-zip proposal, keyed variant step 1).
+        if !self.is_object(iterables)? {
+            return Err(self.type_error("Iterator.zipKeyed iterables must be an object"));
+        }
         let mut mode = "shortest".to_owned();
         let mut padding = Val::undef();
         if !self.is_undefined(options) {

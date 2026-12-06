@@ -3411,7 +3411,16 @@ impl Compiler {
                         (CALL_METHOD, receiver)
                     } else if eval_reference {
                         eval_reference = false;
-                        (CALL_EVAL, result)
+                        // `eval?.(...)` is never the direct-eval form — the
+                        // optional chain breaks the syntactic reference, so
+                        // the call evaluates in the global scope exactly like
+                        // an indirect invocation (ECMA-262 §13.3.6.1 with
+                        // §19.2.1.1 — only `eval(...)` carries candidacy).
+                        if optional {
+                            (CALL, result)
+                        } else {
+                            (CALL_EVAL, result)
+                        }
                     } else {
                         (CALL, result)
                     };

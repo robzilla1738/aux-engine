@@ -222,6 +222,13 @@ struct Compiler {
     /// element compiles to (ECMA-262 §15.7.1 — private names are lexically
     /// scoped to the class body).
     private_scopes: Vec<Vec<(String, String)>>,
+    /// Formal parameter names of the function whose body is compiling —
+    /// innermost last across nested functions. An annex-B block function
+    /// sharing any of these names skips the var-environment copy entirely:
+    /// the binding already exists as the parameter, and FunctionDeclaration-
+    /// Instantiation suppresses the interleave exactly so the argument value
+    /// survives (ECMA-262 §B.3.3.1 step ii).
+    fn_param_names: Vec<Vec<String>>,
     /// Open `using` scopes, innermost last. Each frame tracks the acquisition
     /// counter register plus the ordered (name, captured-method register)
     /// pairs the scope disposes in reverse at exit (ECMA-262 §7.4.7).
@@ -609,7 +616,11 @@ impl Compiler {
                         }
                         let value = self.compile_func(func, Role::Function, None)?;
                         self.init_name(name, value)?;
-                        if !self.copy_fn.iter().any(|found| found == name) {
+                        let is_param = self
+                            .fn_param_names
+                            .last()
+                            .is_some_and(|params| params.iter().any(|param| param == name));
+                        if !is_param && !self.copy_fn.iter().any(|found| found == name) {
                             self.copy_fn.push(name.clone());
                         }
                     }
@@ -3029,7 +3040,26 @@ impl Compiler {
             // generator object before any body instruction executes.
             self.emit(Op::GeneratorStart);
         }
-        self.compile_scope(&func.body, ScopeKind::Function)?;
+        let mut param_names = Vec::new();
+        for param in &func.params {
+            param_binding_names(&param.binding, &mut param_names);
+        }
+        if let Some(rest) = &func.rest {
+            param_binding_names(rest, &mut param_names);
+        }
+        // The arguments object binds through FunctionDeclarationInstantiation
+        // exactly like a parameter for annex-B purposes: a block-level
+        // `function arguments` must not overwrite it either (ECMA-262
+        // §B.3.3.1 with §10.2.11 — arrows never bind arguments at all).
+        let shadowed = func.params.iter().any(|param| is_arguments(&param.binding))
+            || func.rest.as_deref().is_some_and(is_arguments);
+        if !shadowed && !matches!(role, Role::Arrow) {
+            param_names.push("arguments".to_owned());
+        }
+        self.fn_param_names.push(param_names);
+        let body_result = self.compile_scope(&func.body, ScopeKind::Function);
+        self.fn_param_names.pop();
+        body_result?;
         if let Some(expr) = &func.expression {
             let value = self.compile_expr(expr)?;
             self.emit(Op::Return { src: value });

@@ -2108,7 +2108,6 @@ impl<'gc> Interp<'gc> {
             return Err(self.type_error("TypedArray backing is immutable"));
         }
         let items = self.sorted_copy(cell, compare)?;
-        self.element_count(cell)?;
         self.write_indexed(cell, &items)?;
         Ok(this)
     }
@@ -3465,7 +3464,15 @@ impl<'gc> Interp<'gc> {
         cell: Gc<'gc, JsCell>,
         items: &[Val<'gc>],
     ) -> Result<(), Fail<'gc>> {
+        // The sort comparison runs user code that can detach or shrink the
+        // backing — the write-back drops elements silently exactly like the
+        // integer-indexed setter would rather than rejecting the whole sort
+        // (ECMA-262 §23.2.3.26 step 14, IntegerIndexedElementSet semantics).
         for (index, value) in items.iter().copied().enumerate() {
+            let view = self.typed_view(cell)?;
+            if self.is_detached(view.buffer)? || index as u64 >= self.exposed_count(&view)? {
+                continue;
+            }
             self.typed_array_set(cell, index as f64, value)?;
         }
         Ok(())

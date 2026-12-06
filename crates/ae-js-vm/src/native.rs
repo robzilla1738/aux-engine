@@ -3952,7 +3952,8 @@ fn string_ctor<'gc>(
     // stringify a primitive Symbol; implicit `ToString` still throws.
     let text = if missing {
         String::new()
-    } else if let Some(id) = vm.symbol_id(value) {
+    } else if !construct && vm.symbol_id(value).is_some() {
+        let id = vm.symbol_id(value).unwrap_or(0);
         format!("Symbol({})", vm.symbol_description(id).unwrap_or_default())
     } else {
         vm.to_string(value)?

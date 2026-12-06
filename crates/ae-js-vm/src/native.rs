@@ -355,6 +355,8 @@ pub(crate) const N_AGEN_THROW: u32 = 364;
 pub(crate) const N_AGEN_YIELD_FULFILL: u32 = 365;
 pub(crate) const N_AGEN_YIELD_REJECT: u32 = 366;
 pub(crate) const N_AGEN_RETURN_FULFILL: u32 = 505;
+pub(crate) const N_AGEN_RETURN_DRIVE_FULFILL: u32 = 506;
+pub(crate) const N_AGEN_RETURN_DRIVE_REJECT: u32 = 507;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -3891,6 +3893,8 @@ pub(crate) fn call<'gc>(
         N_AGEN_THROW => vm.agen_enqueue(this, arg(0), 1, !args.is_empty()),
         N_AGEN_YIELD_FULFILL => vm.agen_yield_continue(callee, arg(0), false),
         N_AGEN_RETURN_FULFILL => vm.agen_yield_continue_done(callee, arg(0), false, true),
+        N_AGEN_RETURN_DRIVE_FULFILL => vm.agen_await_return_continue(callee, arg(0), false),
+        N_AGEN_RETURN_DRIVE_REJECT => vm.agen_await_return_continue(callee, arg(0), true),
         N_AGEN_DELEGATE_FULFILL => vm.agen_delegate_continue(callee, arg(0), false),
         N_AGEN_DELEGATE_REJECT => vm.agen_delegate_continue(callee, arg(0), true),
         N_AGEN_YIELD_REJECT => vm.agen_yield_continue(callee, arg(0), true),

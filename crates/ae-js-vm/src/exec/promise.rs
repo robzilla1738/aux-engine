@@ -25,12 +25,12 @@ use crate::cell::{
     KIND_PROMISE_ELEMENT, KIND_PROMISE_RESOLVING, PromiseReaction, Slot,
 };
 use crate::native::{
-    N_AGEN_RETURN_FULFILL, N_AGEN_YIELD_FULFILL, N_AGEN_YIELD_REJECT, N_ASYNC_RESUME_FULFILL,
-    N_ASYNC_RESUME_REJECT, N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT,
-    N_PROMISE_CAPABILITY_EXECUTOR, N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN,
-    N_PROMISE_REASON_THROWER, N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION,
-    N_PROMISE_SETTLED_FULFILL_ELEMENT, N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK,
-    SYM_SPECIES,
+    N_AGEN_RETURN_DRIVE_FULFILL, N_AGEN_RETURN_DRIVE_REJECT, N_AGEN_RETURN_FULFILL,
+    N_AGEN_YIELD_FULFILL, N_AGEN_YIELD_REJECT, N_ASYNC_RESUME_FULFILL, N_ASYNC_RESUME_REJECT,
+    N_PROMISE_ALL_ELEMENT, N_PROMISE_ANY_ELEMENT, N_PROMISE_CAPABILITY_EXECUTOR,
+    N_PROMISE_FINALLY_CATCH, N_PROMISE_FINALLY_THEN, N_PROMISE_REASON_THROWER,
+    N_PROMISE_REJECT_FUNCTION, N_PROMISE_RESOLVE_FUNCTION, N_PROMISE_SETTLED_FULFILL_ELEMENT,
+    N_PROMISE_SETTLED_REJECT_ELEMENT, N_PROMISE_VALUE_THUNK, SYM_SPECIES,
 };
 use crate::value;
 
@@ -2620,6 +2620,79 @@ impl<'gc> Interp<'gc> {
         self.perform_promise_then(resolved, fulfill, reject, capability)
     }
 
+    /// `AsyncGeneratorAwaitReturn` entry: unwrap the return value and wire
+    /// continuations that resume the generator with the result — fulfilled
+    /// values resume as return completions, rejections and unwrap failures as
+    /// throw completions (ECMA-262 §27.6.3.6).
+    fn agen_await_return(
+        &mut self,
+        generator: Gc<'gc, JsCell>,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        let resolved = match self.promise_resolve_op(intrinsic, value) {
+            Ok(resolved) => resolved,
+            Err(Fail::Throw(reason)) => {
+                // The unwrap itself broke — resume the generator with the
+                // failure as a throw completion so body-level catch clauses
+                // observe it.
+                let depth = self.frames.len();
+                let outcome = self.generator_drive(generator, reason, 1, depth, true);
+                return self.agen_drive_outcome(generator, outcome);
+            }
+            Err(fail) => return Err(fail),
+        };
+        let fulfill = self.native_promise_function(N_AGEN_RETURN_DRIVE_FULFILL, 1, generator)?;
+        let reject = self.native_promise_function(N_AGEN_RETURN_DRIVE_REJECT, 1, generator)?;
+        let capability = self.new_promise_capability(intrinsic)?;
+        self.perform_promise_then(resolved, fulfill, reject, capability)
+    }
+
+    /// Continuation for the await-return unwrap: drive the generator with the
+    /// resolved value as a return completion, or with the rejection reason as
+    /// a throw completion.
+    pub(crate) fn agen_await_return_continue(
+        &mut self,
+        callee: Val<'gc>,
+        argument: Val<'gc>,
+        rejection: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(function) = callee.cell else {
+            return Err(host("await-return continuation without a cell"));
+        };
+        let generator = self
+            .scope
+            .read_field(function, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("await-return continuation missing its generator"))?;
+        let mode = if rejection { 1 } else { 2 };
+        let depth = self.frames.len();
+        let outcome = self.generator_drive(generator, argument, mode, depth, true);
+        self.agen_drive_outcome(generator, outcome)?;
+        Ok(Val::undef())
+    }
+
+    /// Shared drive-outcome handling: synchronous generator failures settle
+    /// the queue head as a rejection rather than escaping the job.
+    fn agen_drive_outcome(
+        &mut self,
+        generator: Gc<'gc, JsCell>,
+        outcome: Result<(), Fail<'gc>>,
+    ) -> Result<(), Fail<'gc>> {
+        if let Err(fail) = outcome {
+            if matches!(fail, Fail::Throw(_)) {
+                let reason = match fail {
+                    Fail::Throw(reason) => reason,
+                    other => return Err(other),
+                };
+                self.agen_settle(generator, Err(reason))?;
+                return Ok(());
+            }
+            return Err(fail);
+        }
+        Ok(())
+    }
+
     /// The queue's occupied indices straight from the elements map. The
     /// array-length scalar is not authoritative here — indexed elements are
     /// — and a BTreeMap iteration gives FIFO order for free.
@@ -2774,6 +2847,16 @@ impl<'gc> Interp<'gc> {
                 2 => self.agen_return_settle(gen_obj, value)?,
                 _ => self.agen_settle(gen_obj, Ok((Val::undef(), true)))?,
             }
+            Ok(())
+        } else if mode == 2 {
+            // `AsyncGeneratorAwaitReturn`: the return value unwraps through
+            // the promise machinery BEFORE the generator resumes — the
+            // unwrapped value resumes as a return completion, and either an
+            // unwrap failure or a later rejection resumes it as a throw, so
+            // try/catch inside the body observes the failure (ECMA-262
+            // §27.6.3.6). The generator stays in its running state while the
+            // unwrap pends.
+            self.agen_await_return(gen_obj, value)?;
             Ok(())
         } else {
             self.generator_drive(gen_obj, value, mode, depth, has_argument)

@@ -643,6 +643,10 @@ pub enum Op {
     GetIterator {
         /// Iterator-record register.
         dst: u32,
+        /// Captured `next` method — the record freezes it at creation exactly
+        /// like the spec, so later redefinitions of the method are invisible
+        /// to the loop (ECMA-262 §7.4.2 GetIterator step 4).
+        next: u32,
         /// Iterable register.
         src: u32,
     },
@@ -652,6 +656,8 @@ pub enum Op {
         dst: u32,
         /// Iterator-record register.
         iter: u32,
+        /// The frozen `next` method captured by `GetIterator`.
+        next: u32,
         /// Instruction index when the iterator is done.
         done_pc: u32,
     },
@@ -1240,8 +1246,13 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::FinallyEnd => words.push(46),
         Op::ForIn { dst, obj } => push3(words, 47, dst, obj),
         Op::ForInNext { dst, iter, done_pc } => words.extend([48, dst, iter, done_pc]),
-        Op::GetIterator { dst, src } => push3(words, 49, dst, src),
-        Op::IterStep { dst, iter, done_pc } => words.extend([50, dst, iter, done_pc]),
+        Op::GetIterator { dst, next, src } => words.extend([49, dst, next, src]),
+        Op::IterStep {
+            dst,
+            iter,
+            next,
+            done_pc,
+        } => words.extend([50, dst, iter, next, done_pc]),
         Op::IterClose { iter } => push3(words, 51, iter, 0),
         Op::UsingAcquire { dst, src } => push3(words, 77, dst, src),
         Op::Dispose { method, value } => push3(words, 78, method, value),
@@ -1560,11 +1571,13 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         },
         49 => Op::GetIterator {
             dst: take(words, i)?,
+            next: take(words, i)?,
             src: take(words, i)?,
         },
         50 => Op::IterStep {
             dst: take(words, i)?,
             iter: take(words, i)?,
+            next: take(words, i)?,
             done_pc: take(words, i)?,
         },
         51 => {

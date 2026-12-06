@@ -1160,12 +1160,19 @@ impl<'gc> Interp<'gc> {
                 let proto = self.class_heritage_proto(super_val)?;
                 self.write_reg(dst, proto)
             }
-            Op::GetIterator { dst, src } => {
+            Op::GetIterator { dst, next, src } => {
                 let src = self.read_reg(src)?;
                 let iter = self.get_iterator(src)?;
+                let next_fn = self.iter_next_method(iter)?;
+                self.write_reg(next, next_fn)?;
                 self.write_reg(dst, iter)
             }
-            Op::IterStep { dst, iter, done_pc } => self.iter_step_op(dst, iter, done_pc),
+            Op::IterStep {
+                dst,
+                iter,
+                next,
+                done_pc,
+            } => self.iter_step_op(dst, iter, next, done_pc),
             Op::GetAsyncIterator { dst, src } => {
                 let src = self.read_reg(src)?;
                 let iter = self.get_async_iterator(src)?;

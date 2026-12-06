@@ -1415,8 +1415,10 @@ impl Compiler {
         }
         let iterable = self.compile_expr(right)?;
         let iter = self.reg()?;
+        let next_fn = self.reg()?;
         self.emit(Op::GetIterator {
             dst: iter,
+            next: next_fn,
             src: iterable,
         });
         // ECMA-262 §14.7.5.6/§7.4.8 — IteratorClose runs on every abrupt
@@ -1472,6 +1474,7 @@ impl Compiler {
         let done = self.emit(Op::IterStep {
             dst: value,
             iter,
+            next: next_fn,
             done_pc: 0,
         });
         let inner_depth = self.env_depth;
@@ -4591,7 +4594,12 @@ impl Compiler {
                     }
                 }
                 let iter = self.reg()?;
-                self.emit(Op::GetIterator { dst: iter, src });
+                let next_fn = self.reg()?;
+                self.emit(Op::GetIterator {
+                    dst: iter,
+                    next: next_fn,
+                    src,
+                });
                 let mut rest = None;
                 let mut count = 0usize;
                 for item in items {
@@ -4629,6 +4637,7 @@ impl Compiler {
                             let done = self.emit(Op::IterStep {
                                 dst: value,
                                 iter,
+                                next: next_fn,
                                 done_pc: 0,
                             });
                             if last && rest.is_none() {
@@ -4668,6 +4677,7 @@ impl Compiler {
                             let done = self.emit(Op::IterStep {
                                 dst: value,
                                 iter,
+                                next: next_fn,
                                 done_pc: 0,
                             });
                             // Live path: the iterator produced a value.
@@ -4733,6 +4743,7 @@ impl Compiler {
                     let done = self.emit(Op::IterStep {
                         dst: value,
                         iter,
+                        next: next_fn,
                         done_pc: 0,
                     });
                     self.emit(Op::ArrayElem { arr, src: value });
@@ -4909,7 +4920,12 @@ impl Compiler {
             },
             Binding::Array { elements, rest } => {
                 let iter = self.reg()?;
-                self.emit(Op::GetIterator { dst: iter, src });
+                let next_fn = self.reg()?;
+                self.emit(Op::GetIterator {
+                    dst: iter,
+                    next: next_fn,
+                    src,
+                });
                 // IteratorClose fires exactly when the pattern completes
                 // without observing `done: true` (ECMA-262 §14.3.3.1: close
                 // unless the record is exhausted).  The control flow encodes the spec's
@@ -4939,6 +4955,7 @@ impl Compiler {
                     let done = self.emit(Op::IterStep {
                         dst: value,
                         iter,
+                        next: next_fn,
                         done_pc: 0,
                     });
                     if let Some(element) = element {
@@ -4996,6 +5013,7 @@ impl Compiler {
                     let done = self.emit(Op::IterStep {
                         dst: value,
                         iter,
+                        next: next_fn,
                         done_pc: 0,
                     });
                     self.emit(Op::ArrayElem { arr, src: value });

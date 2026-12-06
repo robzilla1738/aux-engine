@@ -6631,13 +6631,14 @@ impl<'gc> Interp<'gc> {
         &mut self,
         dst: u32,
         iter: u32,
+        next: u32,
         done_pc: u32,
     ) -> Result<(), Fail<'gc>> {
         let iter = self.read_reg(iter)?;
-        let next = self.get_str(iter, "next")?;
-        if !self.is_callable(next)? {
-            return Err(self.type_error("Iterator next is not a function"));
-        }
+        // The method is the frozen capture from GetIterator — never re-read
+        // here, so mutating the iterator mid-loop cannot redirect the loop
+        // (ECMA-262 §7.4.2/§7.4.8).
+        let next = self.read_reg(next)?;
         let result = self.call_value(next, iter, &[], CallMode::Call)?;
         if !self.is_object(result)? {
             return Err(self.type_error("Iterator result is not an object"));
@@ -7164,7 +7165,7 @@ impl<'gc> Interp<'gc> {
         Ok(Some(self.get_str(result, "value")?))
     }
     /// Capture the iterator's next method once, as GetIteratorFromMethod does.
-    fn iter_next_method(&mut self, iter: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    pub(crate) fn iter_next_method(&mut self, iter: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let next = self.get_str(iter, "next")?;
         if !self.is_callable(next)? {
             return Err(self.type_error("Iterator next is not a function"));

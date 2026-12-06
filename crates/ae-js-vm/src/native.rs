@@ -6596,7 +6596,10 @@ fn date_set_part<'gc>(
     // writing: the spec reads [[DateValue]] before the conversions run, so
     // even a valueOf that mutates the date must not be clobbered by the
     // NaN result. Argument-produced NaN still writes normally.
-    if t0.is_nan() && !matches!(part, DatePart::Year | DatePart::Month | DatePart::Date) {
+    // Every setter short-circuits the same way — the current spec dropped
+    // the legacy epoch substitution the year/month/date setters once had,
+    // so an invalid captured time never reaches the write at all.
+    if t0.is_nan() {
         return Ok(Val::number(f64::NAN));
     }
     let clipped = date::time_clip(time);

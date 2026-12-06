@@ -222,6 +222,13 @@ struct Compiler {
     /// element compiles to (ECMA-262 §15.7.1 — private names are lexically
     /// scoped to the class body).
     private_scopes: Vec<Vec<(String, String)>>,
+    /// Block-lexical binding names of every block scope enclosing the
+    /// compile point, innermost last — reset at function boundaries. An
+    /// annex-B block function whose name collides with any of these would
+    /// produce an early error if written as the variable statement the
+    /// hoist models, so the copy is suppressed exactly as the parameter
+    /// collision suppresses it (ECMA-262 §B.3.3.1 step ii).
+    block_lexical_stack: Vec<Vec<String>>,
     /// Formal parameter names of the function whose body is compiling —
     /// innermost last across nested functions. An annex-B block function
     /// sharing any of these names skips the var-environment copy entirely:
@@ -437,6 +444,42 @@ impl Compiler {
     fn compile_scope(&mut self, stmts: &[Stmt], kind: ScopeKind) -> Result<(), CompileError> {
         let strict = self.functions[self.current].strict;
         check_scope(stmts, &[], strict)?;
+        if kind == ScopeKind::Block {
+            let mut lexicals = Vec::new();
+            for stmt in stmts {
+                lexical_names(stmt, strict, &mut lexicals);
+            }
+            let mut names: Vec<String> = lexicals.into_iter().map(|(name, _)| name).collect();
+            // Sloppy plain block functions are block-lexical bindings too —
+            // lexical_names omits them exactly because they also hoist, but
+            // for collision purposes they intervene precisely like a `let`.
+            if !strict {
+                for stmt in stmts {
+                    if let Stmt::Function {
+                        func,
+                        annex_b: true,
+                    } = stmt
+                    {
+                        if !func.is_generator && !func.is_async {
+                            if let Some(name) = &func.name {
+                                if !names.iter().any(|found| found == name) {
+                                    names.push(name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.block_lexical_stack.push(names);
+            let result = self.compile_scope_inner(stmts, kind);
+            self.block_lexical_stack.pop();
+            return result;
+        }
+        self.compile_scope_inner(stmts, kind)
+    }
+
+    fn compile_scope_inner(&mut self, stmts: &[Stmt], kind: ScopeKind) -> Result<(), CompileError> {
+        let strict = self.functions[self.current].strict;
         let saved_skip = self.skip_fn.clone();
         let saved_copy = self.copy_fn.clone();
         self.skip_fn.clear();
@@ -620,7 +663,14 @@ impl Compiler {
                             .fn_param_names
                             .last()
                             .is_some_and(|params| params.iter().any(|param| param == name));
-                        if !is_param && !self.copy_fn.iter().any(|found| found == name) {
+                        let enclosing = self.block_lexical_stack.len().saturating_sub(1);
+                        let is_blocked = self.block_lexical_stack[..enclosing]
+                            .iter()
+                            .any(|scope| scope.iter().any(|blocked| blocked == name));
+                        if !is_param
+                            && !is_blocked
+                            && !self.copy_fn.iter().any(|found| found == name)
+                        {
                             self.copy_fn.push(name.clone());
                         }
                     }
@@ -3057,7 +3107,9 @@ impl Compiler {
             param_names.push("arguments".to_owned());
         }
         self.fn_param_names.push(param_names);
+        let saved_block_lexicals = std::mem::take(&mut self.block_lexical_stack);
         let body_result = self.compile_scope(&func.body, ScopeKind::Function);
+        self.block_lexical_stack = saved_block_lexicals;
         self.fn_param_names.pop();
         body_result?;
         if let Some(expr) = &func.expression {

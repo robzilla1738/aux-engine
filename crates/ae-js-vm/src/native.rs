@@ -6592,6 +6592,13 @@ fn date_set_part<'gc>(
             date::local_to_utc(civil)
         }
     };
+    // An invalid receiver short-circuits the time-part setters without
+    // writing: the spec reads [[DateValue]] before the conversions run, so
+    // even a valueOf that mutates the date must not be clobbered by the
+    // NaN result. Argument-produced NaN still writes normally.
+    if t0.is_nan() && !matches!(part, DatePart::Year | DatePart::Month | DatePart::Date) {
+        return Ok(Val::number(f64::NAN));
+    }
     let clipped = date::time_clip(time);
     date_set_value(vm, this, clipped)?;
     Ok(Val::number(clipped))

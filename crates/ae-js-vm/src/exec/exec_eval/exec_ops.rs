@@ -5882,7 +5882,15 @@ impl<'gc> Interp<'gc> {
             let _ = self.iter_close(this);
             return Err(self.type_error("chunk size must be a number"));
         };
-        if n.is_nan() || n.is_infinite() || n < 1.0 || n.floor() != n || n >= 4294967296.0 {
+        // Non-integral numbers — NaN, infinities, fractions — are TypeError,
+        // and only integral values outside the inclusive 1..2^32-1 interval
+        // are RangeError; both validations close the iterator before the
+        // error propagates (chunking proposal steps 5-6).
+        if n.is_nan() || n.is_infinite() || n.floor() != n {
+            let _ = self.iter_close(this);
+            return Err(self.type_error("chunk size must be an integral number"));
+        }
+        if n < 1.0 || n >= 4294967296.0 {
             let _ = self.iter_close(this);
             return Err(self.range_error("chunk size must be a positive integer"));
         }
@@ -5919,6 +5927,24 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `Iterator.prototype.toArray` (§27.1.4.11).
+    /// `%IteratorPrototype% [ @@dispose ] ( )` — the explicit-resource-
+    /// management disposal point on the shared iterator root: forward to the
+    /// iterator's own `return` method when one exists and finish undefined
+    /// either way (ECMA-262 §27.1.3).
+    pub(crate) fn iter_dispose(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        if !self.is_object(this)? && !self.is_undefined(this) {
+            return Err(self.type_error("Iterator dispose on incompatible receiver"));
+        }
+        let method = self.get_str(this, "return")?;
+        if self.is_undefined(method) {
+            return Ok(Val::undef());
+        }
+        if !self.is_callable(method)? {
+            return Err(self.type_error("Iterator return is not callable"));
+        }
+        self.call_value(method, this, &[], CallMode::Call)?;
+        Ok(Val::undef())
+    }
     pub(crate) fn iter_to_array(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         if this.cell.is_none() {
             return Err(self.type_error("Iterator.prototype.toArray on incompatible receiver"));

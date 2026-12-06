@@ -160,6 +160,7 @@ pub(crate) const N_ITER_SOME: u32 = 376;
 pub(crate) const N_ITER_EVERY: u32 = 377;
 pub(crate) const N_ITER_FIND: u32 = 378;
 pub(crate) const N_ITER_TOARRAY: u32 = 379;
+pub(crate) const N_ITER_DISPOSE: u32 = 836;
 pub(crate) const N_ITER_HELPER_NEXT: u32 = 380;
 pub(crate) const N_ITER_HELPER_RETURN: u32 = 381;
 pub(crate) const N_DATE_CTOR: u32 = 287;
@@ -3836,6 +3837,7 @@ pub(crate) fn call<'gc>(
         N_ITER_EVERY => vm.iter_consume(this, arg(0), 3),
         N_ITER_FIND => vm.iter_consume(this, arg(0), 4),
         N_ITER_TOARRAY => vm.iter_to_array(this),
+        N_ITER_DISPOSE => vm.iter_dispose(this),
         N_ITER_HELPER_NEXT => vm.iter_helper_next(this),
         N_ITER_WRAP_NEXT => vm.iter_wrap_next(this),
         N_ITER_WRAP_RETURN => vm.iter_wrap_return(this),
@@ -10900,6 +10902,15 @@ fn install_iterator_intrinsics<'gc>(
         def_gc(scope, iterator_proto, name, func, true, false, true)?;
     }
 
+    let iter_dispose = make_fn(
+        scope,
+        "[Symbol.dispose]",
+        0,
+        N_ITER_DISPOSE,
+        function_proto,
+        false,
+    )?;
+    def_sym(scope, iterator_proto, SYM_DISPOSE, iter_dispose)?;
     // %IteratorHelperPrototype% — §27.1.3.1.
     let helper_proto = ordinary(scope)?;
     set_proto(scope, helper_proto, iterator_proto)?;

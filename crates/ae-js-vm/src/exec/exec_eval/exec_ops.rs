@@ -4049,21 +4049,73 @@ impl<'gc> Interp<'gc> {
         Ok(())
     }
 
-    pub(in super::super) fn get_super(&mut self, key: PKey) -> Result<Val<'gc>, Fail<'gc>> {
+    /// Ordered super access: the base resolves strictly before the key
+    /// conversion runs, so mutations fired by user conversion code cannot
+    /// relocate the lookup (ECMA-262 §13.3.7.1 — GetSuperBase precedes
+    /// ToPropertyKey).
+    pub(in super::super) fn get_super_val(&mut self, raw: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let (proto, receiver) = self.super_base()?;
+        let converted = self.prop_key_val(raw)?;
+        let key = self.val_key(converted)?;
         self.walk_get(Some(proto), &key, receiver)
     }
 
-    pub(in super::super) fn set_super(
+    /// Write twin of the ordered read — same base-then-convert contract.
+    pub(in super::super) fn set_super_val(
         &mut self,
-        key: PKey,
+        raw: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
         let (proto, receiver) = self.super_base()?;
+        let converted = self.prop_key_val(raw)?;
+        let key = self.val_key(converted)?;
         if self.walk_set(proto, &key, value, receiver)? {
             Ok(())
-        } else {
+        } else if self.frame_strict() {
             Err(self.type_error("Cannot assign to super property"))
+        } else {
+            // Non-strict super writes fail silently exactly like ordinary
+            // non-strict property writes (ECMA-262 §6.2.5.5 PutValue step
+            // 6.c — only strict references throw).
+            Ok(())
+        }
+    }
+
+    /// Memoized super read: conversion writes back to `ck` so a paired write
+    /// shares it — converting an already-converted key runs no user code, so
+    /// unconditional conversion never double-fires (ECMA-262 §13.3.7.1).
+    pub(in super::super) fn get_super_memo(
+        &mut self,
+        raw: Val<'gc>,
+        ck: u32,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (proto, receiver) = self.super_base()?;
+        let converted = self.prop_key_val(raw)?;
+        self.write_reg(ck, converted)?;
+        let key = self.val_key(converted)?;
+        self.walk_get(Some(proto), &key, receiver)
+    }
+
+    /// Memoized super write — the write twin of the memoized read.
+    pub(in super::super) fn set_super_memo(
+        &mut self,
+        raw: Val<'gc>,
+        ck: u32,
+        value: Val<'gc>,
+    ) -> Result<(), Fail<'gc>> {
+        let (proto, receiver) = self.super_base()?;
+        let converted = self.prop_key_val(raw)?;
+        self.write_reg(ck, converted)?;
+        let key = self.val_key(converted)?;
+        if self.walk_set(proto, &key, value, receiver)? {
+            Ok(())
+        } else if self.frame_strict() {
+            Err(self.type_error("Cannot assign to super property"))
+        } else {
+            // Non-strict super writes fail silently exactly like ordinary
+            // non-strict property writes (ECMA-262 §6.2.5.5 PutValue step
+            // 6.c — only strict references throw).
+            Ok(())
         }
     }
 
@@ -11616,9 +11668,14 @@ impl<'gc> Interp<'gc> {
     }
 
     fn super_base(&mut self) -> Result<(Gc<'gc, JsCell>, Val<'gc>), Fail<'gc>> {
-        let (callee, receiver) = {
+        // The this-binding resolution is part of superbase construction and
+        // must run — and fail — before any key conversion user code: an
+        // uninitialized binding is a ReferenceError here, not whatever the
+        // conversion would have produced (ECMA-262 §13.3.7.1 steps 1-2).
+        let receiver = self.current_this()?;
+        let callee = {
             let frame = self.frames.last().ok_or_else(|| host("no frame"))?;
-            (frame.callee, self.current_this_copied(frame))
+            frame.callee
         };
         let Some(cell) = callee.cell else {
             return Err(self.type_error("super is not available"));
@@ -11634,13 +11691,6 @@ impl<'gc> Interp<'gc> {
             .proto_of(home)?
             .ok_or_else(|| self.type_error("super prototype is null"))?;
         Ok((proto, receiver))
-    }
-
-    fn current_this_copied(&self, frame: &Frame<'gc>) -> Val<'gc> {
-        Val {
-            bits: frame.this_bits,
-            cell: frame.this_cell,
-        }
     }
 
     fn try_len(&self) -> Result<usize, Fail<'gc>> {

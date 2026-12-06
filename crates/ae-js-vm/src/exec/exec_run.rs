@@ -1285,14 +1285,24 @@ impl<'gc> Interp<'gc> {
             }
             Op::SuperCall { dst } => self.super_call(dst),
             Op::GetSuper { dst, key } => {
-                let key = self.val_key(self.read_reg(key)?)?;
-                let value = self.get_super(key)?;
+                let raw = self.read_reg(key)?;
+                let value = self.get_super_val(raw)?;
                 self.write_reg(dst, value)
             }
             Op::SetSuper { key, src } => {
-                let key = self.val_key(self.read_reg(key)?)?;
+                let raw = self.read_reg(key)?;
                 let value = self.read_reg(src)?;
-                self.set_super(key, value)
+                self.set_super_val(raw, value)
+            }
+            Op::GetSuperMemo { dst, key, ck } => {
+                let raw = self.read_reg(key)?;
+                let value = self.get_super_memo(raw, ck)?;
+                self.write_reg(dst, value)
+            }
+            Op::SetSuperMemo { key, ck, src } => {
+                let raw = self.read_reg(key)?;
+                let value = self.read_reg(src)?;
+                self.set_super_memo(raw, ck, value)
             }
             Op::EnterEnv => self.enter_env(false, None),
             Op::EnterVarEnv => self.enter_var_env(),

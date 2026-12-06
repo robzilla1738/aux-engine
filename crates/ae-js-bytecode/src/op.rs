@@ -732,6 +732,27 @@ pub enum Op {
         /// Source register.
         src: u32,
     },
+    /// `super[key]` read with memoized conversion — the super base resolves
+    /// BEFORE the key converts, and the conversion memoizes into `ck` so a
+    /// compound write shares it (ECMA-262 §13.3.7.1 step ordering).
+    GetSuperMemo {
+        /// Destination register.
+        dst: u32,
+        /// Raw key register.
+        key: u32,
+        /// Converted-key output register shared with the write.
+        ck: u32,
+    },
+    /// `super[key] = value` write with memoized conversion — same ordering
+    /// contract as the read.
+    SetSuperMemo {
+        /// Raw key register.
+        key: u32,
+        /// Converted-key register shared with the read.
+        ck: u32,
+        /// Source register.
+        src: u32,
+    },
     /// Push a declarative environment.
     EnterEnv,
     /// Push a declarative environment that becomes the frame's variable
@@ -1221,6 +1242,8 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::SuperCall { dst } => push3(words, 52, dst, 0),
         Op::GetSuper { dst, key } => push3(words, 53, dst, key),
         Op::SetSuper { key, src } => push3(words, 54, key, src),
+        Op::GetSuperMemo { dst, key, ck } => words.extend([84, dst, key, ck]),
+        Op::SetSuperMemo { key, ck, src } => words.extend([85, key, ck, src]),
         Op::EnterEnv => words.push(55),
         Op::LeaveEnv => words.push(56),
         Op::EnterVarEnv => words.push(81),
@@ -1544,6 +1567,16 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
         },
         54 => Op::SetSuper {
             key: take(words, i)?,
+            src: take(words, i)?,
+        },
+        84 => Op::GetSuperMemo {
+            dst: take(words, i)?,
+            key: take(words, i)?,
+            ck: take(words, i)?,
+        },
+        85 => Op::SetSuperMemo {
+            key: take(words, i)?,
+            ck: take(words, i)?,
             src: take(words, i)?,
         },
         55 => Op::EnterEnv,

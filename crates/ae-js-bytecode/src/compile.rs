@@ -3503,6 +3503,14 @@ impl Compiler {
                         let pc = self.here()?;
                         self.patch(skip, pc)?;
                     }
+                    // The superbase this-binding check orders before the
+                    // key expression — an uninitialized `this` is a
+                    // ReferenceError even when the key itself would throw
+                    // (ECMA-262 §13.3.7.1 steps 1-3).
+                    if !saw_prop {
+                        let probe = self.reg()?;
+                        self.emit(Op::LoadThis { dst: probe });
+                    }
                     let key = self.compile_expr(key)?;
                     let dst = self.reg()?;
                     if saw_prop {
@@ -4210,6 +4218,8 @@ impl Compiler {
                             "'super' is only valid inside a method or derived constructor",
                         ));
                     }
+                    let probe = self.reg()?;
+                    self.emit(Op::LoadThis { dst: probe });
                     let key = self.compile_expr(property)?;
                     self.emit(Op::SetSuper { key, src });
                     return Ok(());
@@ -4258,6 +4268,8 @@ impl Compiler {
                             "'super' is only valid inside a method or derived constructor",
                         ));
                     }
+                    let probe = self.reg()?;
+                    self.emit(Op::LoadThis { dst: probe });
                     let key = self.compile_expr(property)?;
                     let ck = self.reg()?;
                     // Write-only paths (destructuring targets) never run
@@ -4301,12 +4313,12 @@ impl Compiler {
                 Ok(dst)
             }
             Place::Super { key, ck } => {
-                self.emit(Op::ToPropKey {
-                    dst: *ck,
-                    src: *key,
-                });
                 let dst = self.reg()?;
-                self.emit(Op::GetSuper { dst, key: *ck });
+                self.emit(Op::GetSuperMemo {
+                    dst,
+                    key: *key,
+                    ck: *ck,
+                });
                 Ok(dst)
             }
         }
@@ -4331,8 +4343,16 @@ impl Compiler {
                 });
                 Ok(())
             }
-            Place::Super { ck, .. } => {
-                self.emit(Op::SetSuper { key: *ck, src });
+            Place::Super { ck, key, .. } => {
+                // Conversion is idempotent over already-converted keys, so
+                // the memo write shares the read's conversion when one ran
+                // and performs its own otherwise — never twice.
+                let _ = key;
+                self.emit(Op::SetSuperMemo {
+                    key: *ck,
+                    ck: *ck,
+                    src,
+                });
                 Ok(())
             }
         }

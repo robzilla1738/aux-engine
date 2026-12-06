@@ -5115,20 +5115,30 @@ impl<'gc> Interp<'gc> {
         if !self.is_object(val)? {
             return Err(self.type_error("flatMap result is not iterable"));
         }
-        let next = self.get_str(val, "next")?;
-        if self.is_callable(next)? {
-            return Ok((val, next));
-        }
+        // GetIteratorFlattenable reads @@iterator before anything else: when
+        // the method exists it decides the iterator, and only a missing
+        // method treats the input object itself as the iterator record. The
+        // `next` read comes last, exactly as GetIteratorDirect performs it.
         let method = self.get(val, PKey::Sym(SYM_ITERATOR), val)?;
-        if !self.is_callable(method)? {
-            return Err(self.type_error("flatMap result is not iterable"));
-        }
-        let iter = self.call_value(method, val, &[], CallMode::Call)?;
-        if !self.is_object(iter)? {
-            return Err(self.type_error("flatMap inner iterator is not an object"));
-        }
-        let inner_next = self.get_str(iter, "next")?;
-        Ok((iter, inner_next))
+        let iter = if self.is_callable(method)? {
+            let produced = self.call_value(method, val, &[], CallMode::Call)?;
+            if !self.is_object(produced)? {
+                return Err(self.type_error("flatMap inner iterator is not an object"));
+            }
+            produced
+        } else {
+            if !self.is_undefined(method) {
+                return Err(self.type_error("flatMap result is not iterable"));
+            }
+            val
+        };
+        // The `next` read happens here exactly as GetIteratorDirect orders it,
+        // but its callability is not part of flattenable validation — a plain
+        // object without iteration methods still acquires, and the failure
+        // surfaces when the missing next is first called (iterator-zip
+        // proposal, zip input resolution).
+        let next = self.get_str(iter, "next")?;
+        Ok((iter, next))
     }
 
     /// Spec: §27.1.3.3 %IteratorHelperPrototype%.return — unless the helper

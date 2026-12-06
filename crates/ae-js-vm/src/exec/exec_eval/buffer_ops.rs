@@ -132,6 +132,7 @@ impl<'gc> Interp<'gc> {
             native::N_AB_SLICE_IMMUTABLE => {
                 self.ab_slice_immutable(this, arg(0), arg(1), args.len() >= 2)
             }
+            native::N_TA_TAG_GET => self.ta_tag_get(this),
             native::N_AB_SLICE => self.ab_slice(this, arg(0), arg(1), args.len() >= 2),
             native::N_AB_RESIZE => self.ab_resize(this, arg(0)),
             native::N_AB_TRANSFER => self.ab_transfer(this, arg(0), !args.is_empty(), false),
@@ -1461,6 +1462,16 @@ impl<'gc> Interp<'gc> {
         Ok(Val::from_cell(cell))
     }
 
+    /// `get %TypedArray%.prototype[@@toStringTag]` — the receiver's element
+    /// kind decides the tag; anything that is not a typed array reads back
+    /// undefined rather than throwing (ECMA-262 §23.2.3.31).
+    fn ta_tag_get(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(cell) = self.kind_cell(this, KIND_TYPED_ARRAY)? else {
+            return Ok(Val::undef());
+        };
+        let kind = self.cell_u32(cell)?;
+        self.new_string(element_name(kind))
+    }
     fn ta_buffer(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         // The buffer accessor reports the backing object even after
         // detachment — the brand check is the only validation, because the

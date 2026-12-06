@@ -236,6 +236,7 @@ pub(crate) const N_AB_RESIZABLE: u32 = 147;
 pub(crate) const N_AB_DETACHED: u32 = 148;
 pub(crate) const N_AB_IMMUTABLE: u32 = 842;
 pub(crate) const N_AB_SLICE_IMMUTABLE: u32 = 843;
+pub(crate) const N_TA_TAG_GET: u32 = 844;
 pub(crate) const N_AB_SLICE: u32 = 149;
 pub(crate) const N_AB_RESIZE: u32 = 150;
 pub(crate) const N_AB_TRANSFER: u32 = 151;
@@ -358,6 +359,7 @@ pub(crate) fn is_buffer_native(id: u32) -> bool {
     id == N_AB_TRANSFER_IMMUTABLE
         || id == N_AB_IMMUTABLE
         || id == N_AB_SLICE_IMMUTABLE
+        || id == N_TA_TAG_GET
         || (N_ARRAY_BUFFER..=N_DV_SET).contains(&id)
         || (N_SAB_CTOR..=N_ATOMICS_PAUSE).contains(&id)
         || (N_TA_KEYS..=N_TA_WITH).contains(&id)
@@ -9658,7 +9660,7 @@ fn install_buffers<'gc>(
 fn install_typed_kinds<'gc>(
     scope: &mut GcScope<'gc>,
     typed_proto: Gc<'gc, JsCell>,
-    string_proto: Gc<'gc, JsCell>,
+    _string_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
 ) -> Result<TypedKindTables<'gc>, GcError> {
     let mut protos: [Option<Gc<'gc, JsCell>>; 12] = std::array::from_fn(|_| None);
@@ -9713,7 +9715,7 @@ fn install_typed_kinds<'gc>(
         let bits = value::float_bits(f64::from(element.size));
         def_num(scope, ctor, "BYTES_PER_ELEMENT", bits, false, false, false)?;
         def_num(scope, proto, "BYTES_PER_ELEMENT", bits, false, false, false)?;
-        def_brand(scope, proto, string_proto, element.name)?;
+
         if element.name == "Uint8Array" {
             // The base64/hex proposal methods are Uint8Array-specific:
             // static decoders on the constructor, instance encoders and
@@ -9745,6 +9747,24 @@ fn install_typed_kinds<'gc>(
         ))?;
         *ctor_slot = Some(ctor);
     }
+    // %TypedArray%.prototype[@@toStringTag] is one shared accessor whose
+    // getter derives the tag from the receiver's element kind — the kind
+    // prototypes carry no own brand (ECMA-262 §23.2.3.31).
+    let tag_getter = make_fn(
+        scope,
+        "get [Symbol.toStringTag]",
+        0,
+        N_TA_TAG_GET,
+        function_proto,
+        false,
+    )?;
+    def_accessor_pair_key(
+        scope,
+        typed_proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        Some(tag_getter),
+        None,
+    )?;
     Ok(TypedKindTables {
         protos: filled_table(protos, "each element kind has a prototype")?,
         ctors: filled_table(ctors, "each element kind has a constructor")?,

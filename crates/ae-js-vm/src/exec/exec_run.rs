@@ -1199,7 +1199,13 @@ impl<'gc> Interp<'gc> {
             }
             Op::Dispose { method, value } => {
                 let method = self.read_reg(method)?;
-                if self.is_nullish(method) {
+                // The boolean-false witness marks a declarator control flow
+                // bypassed entirely — no resource ever registered, so no
+                // Dispose call exists at all. Acquired nullish resources
+                // record undefined and skip identically for the sync hint.
+                if self.is_nullish(method)
+                    || (method.cell.is_none() && method.bits == crate::value::bool_bits(false))
+                {
                     return Ok(());
                 }
                 let value = self.read_reg(value)?;
@@ -1252,6 +1258,14 @@ impl<'gc> Interp<'gc> {
                 // because the resource was nullish, since CreateDisposableResource
                 // still records those for the async hint. The observable is
                 // microtask timing, so the skip must itself suspend.
+                // The boolean-false witness is the bypassed-declarator
+                // sentinel: nothing ever registered, no Dispose call exists,
+                // and — unlike an acquired nullish resource — no await hop
+                // suspends either (ECMA-262 §7.4.7 — the disposal list only
+                // ever holds resources CreateDisposableResource produced).
+                if method.cell.is_none() && method.bits == crate::value::bool_bits(false) {
+                    return Ok(());
+                }
                 if self.is_nullish(method) {
                     self.write_reg(scratch, Val::undef())?;
                     return self.op_await(scratch, scratch);

@@ -494,7 +494,10 @@ impl Compiler {
                 let method = self.reg()?;
                 let value = self.reg()?;
                 let scratch = self.reg()?;
-                self.emit(Op::LoadUndef { dst: method });
+                self.emit(Op::LoadBool {
+                    dst: method,
+                    value: false,
+                });
                 self.emit(Op::LoadUndef { dst: value });
                 entries.push(UsingEntry {
                     method,
@@ -992,7 +995,10 @@ impl Compiler {
             let method = self.reg()?;
             let value_reg = self.reg()?;
             let scratch = self.reg()?;
-            self.emit(Op::LoadUndef { dst: method });
+            self.emit(Op::LoadBool {
+                dst: method,
+                value: false,
+            });
             if is_async {
                 self.emit(Op::UsingAcquireAsync {
                     dst: method,
@@ -1426,7 +1432,10 @@ impl Compiler {
         });
         self.bind_for_left(left, value)?;
         if let Some((method_reg, value_reg, _)) = using_regs {
-            self.emit(Op::LoadUndef { dst: method_reg });
+            self.emit(Op::LoadBool {
+                dst: method_reg,
+                value: false,
+            });
             if using_async {
                 self.emit(Op::UsingAcquireAsync {
                     dst: method_reg,
@@ -1625,7 +1634,10 @@ impl Compiler {
         });
         self.bind_for_left(left, value)?;
         if let Some((method_reg, value_reg, _)) = using_regs {
-            self.emit(Op::LoadUndef { dst: method_reg });
+            self.emit(Op::LoadBool {
+                dst: method_reg,
+                value: false,
+            });
             if using_async {
                 self.emit(Op::UsingAcquireAsync {
                     dst: method_reg,

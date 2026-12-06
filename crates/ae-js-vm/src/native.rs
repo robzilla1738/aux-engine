@@ -357,6 +357,13 @@ pub(crate) const N_AGEN_YIELD_REJECT: u32 = 366;
 pub(crate) const N_AGEN_RETURN_FULFILL: u32 = 505;
 pub(crate) const N_AGEN_RETURN_DRIVE_FULFILL: u32 = 506;
 pub(crate) const N_AGEN_RETURN_DRIVE_REJECT: u32 = 507;
+pub(crate) const N_DISP_STACK: u32 = 508;
+pub(crate) const N_DISP_USE: u32 = 509;
+pub(crate) const N_DISP_ADOPT: u32 = 510;
+pub(crate) const N_DISP_DEFER: u32 = 511;
+pub(crate) const N_DISP_MOVE: u32 = 512;
+pub(crate) const N_DISP_DISPOSE: u32 = 513;
+pub(crate) const N_DISP_DISPOSED: u32 = 514;
 
 /// Hidden root of the realm's single local-storage object.
 pub(crate) const WEB_STORAGE_LOCAL_ROOT: &str = "web.storage.local";
@@ -692,6 +699,7 @@ pub(crate) struct Boot {
     pub set_proto: Root<JsCell>,
     pub weak_map_proto: Root<JsCell>,
     pub weak_ref_proto: Root<JsCell>,
+    pub disposable_proto: Root<JsCell>,
     pub final_reg_proto: Root<JsCell>,
     pub weak_set_proto: Root<JsCell>,
     pub array_buffer_proto: Root<JsCell>,
@@ -2747,6 +2755,10 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let final_reg_proto = ordinary(scope)?;
     set_proto(scope, final_reg_proto, object_proto)?;
     let final_reg_ctor = install_final_reg(scope, final_reg_proto, string_proto, function_proto)?;
+    let disposable_proto = ordinary(scope)?;
+    set_proto(scope, disposable_proto, object_proto)?;
+    let disposable_ctor =
+        install_disposable_stack(scope, disposable_proto, string_proto, function_proto)?;
     let buffers = install_buffers(scope, object_proto, string_proto, function_proto)?;
     let (promise_proto, promise_ctor) =
         install_promise(scope, object_proto, string_proto, function_proto)?;
@@ -2873,6 +2885,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("WeakSet", weak_set_ctor),
         ("WeakRef", weak_ref_ctor),
         ("FinalizationRegistry", final_reg_ctor),
+        ("DisposableStack", disposable_ctor),
         ("ArrayBuffer", buffers.array_buffer_ctor),
         ("SharedArrayBuffer", buffers.shared_array_buffer_ctor),
         ("Atomics", buffers.atomics),
@@ -3145,6 +3158,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         set_proto: scope.root(set_prototype)?,
         weak_map_proto: scope.root(weak_map_proto)?,
         weak_ref_proto: scope.root(weak_ref_proto)?,
+        disposable_proto: scope.root(disposable_proto)?,
         final_reg_proto: scope.root(final_reg_proto)?,
         weak_set_proto: scope.root(weak_set_proto)?,
         array_buffer_proto: scope.root(buffers.array_buffer_proto)?,
@@ -3557,6 +3571,13 @@ pub(crate) fn call<'gc>(
         N_WEAKMAP => weak_map_ctor(vm, arg(0), construct, new_target),
         N_WEAKREF => vm.weak_ref_ctor(arg(0), construct, new_target),
         N_WEAKREF_DEREF => vm.weak_ref_deref(this),
+        N_DISP_STACK => vm.disp_stack_ctor(construct, new_target),
+        N_DISP_USE => vm.disp_stack_use(this, arg(0)),
+        N_DISP_ADOPT => vm.disp_stack_adopt(this, arg(0), arg(1)),
+        N_DISP_DEFER => vm.disp_stack_defer(this, arg(0)),
+        N_DISP_MOVE => vm.disp_stack_move(this),
+        N_DISP_DISPOSE => vm.disp_stack_dispose(this),
+        N_DISP_DISPOSED => vm.disp_stack_disposed(this),
         N_FINALREG => vm.final_reg_ctor(arg(0), construct, new_target),
         N_FINALREG_REGISTER => vm.final_reg_register(this, arg(0), arg(1), arg(2), args.len() >= 3),
         N_FINALREG_UNREGISTER => vm.final_reg_unregister(this, arg(0)),
@@ -10396,6 +10417,85 @@ fn install_final_reg<'gc>(
         let mut cell = JsCell::blank(crate::cell::KIND_STRING);
         cell.extensible = false;
         "FinalizationRegistry".clone_into(&mut cell.text);
+        cell.proto = token.field(string_proto);
+        cell
+    })?;
+    def_gc_key(
+        scope,
+        proto,
+        Key::Sym(SYM_TO_STRING_TAG),
+        tag,
+        false,
+        false,
+        true,
+    )?;
+    Ok(ctor)
+}
+
+/// `DisposableStack` (ECMA-262 §27.3 explicit resource management) —
+/// constructor plus the prototype carrying `use`/`adopt`/`defer`/`move`/
+/// `dispose`, the `disposed` accessor, and the `@@dispose` alias.
+fn install_disposable_stack<'gc>(
+    scope: &mut GcScope<'gc>,
+    proto: Gc<'gc, JsCell>,
+    string_proto: Gc<'gc, JsCell>,
+    function_proto: Gc<'gc, JsCell>,
+) -> Result<Gc<'gc, JsCell>, GcError> {
+    let ctor = ctor(
+        scope,
+        "DisposableStack",
+        0,
+        N_DISP_STACK,
+        function_proto,
+        proto,
+    )?;
+    install(
+        scope,
+        proto,
+        proto,
+        string_proto,
+        function_proto,
+        &[
+            Method {
+                name: "use",
+                id: N_DISP_USE,
+                length: 1,
+            },
+            Method {
+                name: "adopt",
+                id: N_DISP_ADOPT,
+                length: 2,
+            },
+            Method {
+                name: "defer",
+                id: N_DISP_DEFER,
+                length: 1,
+            },
+            Method {
+                name: "move",
+                id: N_DISP_MOVE,
+                length: 0,
+            },
+        ],
+    )?;
+    // `@@dispose` is the exact same function object as `dispose` — create it
+    // once and publish under both keys (ECMA-262 §27.3.3.7).
+    let dispose = make_fn(scope, "dispose", 0, N_DISP_DISPOSE, function_proto, false)?;
+    def_gc(scope, proto, "dispose", dispose, true, false, true)?;
+    def_sym(scope, proto, SYM_DISPOSE, dispose)?;
+    let disposed = make_fn(
+        scope,
+        "get disposed",
+        0,
+        N_DISP_DISPOSED,
+        function_proto,
+        false,
+    )?;
+    def_getter(scope, proto, "disposed", disposed)?;
+    let tag = scope.alloc_with(|token| {
+        let mut cell = JsCell::blank(crate::cell::KIND_STRING);
+        cell.extensible = false;
+        "DisposableStack".clone_into(&mut cell.text);
         cell.proto = token.field(string_proto);
         cell
     })?;

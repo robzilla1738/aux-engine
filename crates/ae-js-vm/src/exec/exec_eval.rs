@@ -1228,6 +1228,222 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(removed))
     }
 
+    /// Receiver validation shared by every `DisposableStack` method —
+    /// anything without the internal resource-list shape is a TypeError
+    /// (ECMA-262 §27.3.3 internal slots requirement).
+    fn disp_stack_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
+        let Some(cell) = this.cell else {
+            return Err(self.type_error("DisposableStack method on incompatible receiver"));
+        };
+        if self.kind(cell)? != crate::cell::KIND_DISPOSABLE {
+            return Err(self.type_error("DisposableStack method on incompatible receiver"));
+        }
+        Ok(cell)
+    }
+
+    fn disp_stack_is_disposed(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        Ok(self.scope.get(cell).map_err(fail_gc)?.iter_done)
+    }
+
+    /// Push one resource entry. `kind` selects the disposal calling
+    /// convention: 0 = use-style (`method` invoked with the resource as
+    /// `this`), 1 = adopt-style (`method(undefined, resource)`), 2 = defer
+    /// (`method(undefined)`). Entries ride in the cell's entries vec keyed by
+    /// small record objects so every participant is GC-visible.
+    fn disp_stack_push(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+        value: Val<'gc>,
+        method: Val<'gc>,
+        kind: u8,
+    ) -> Result<(), Fail<'gc>> {
+        let entry_obj = self.new_object()?;
+        self.create_data_str(entry_obj, "v", value)?;
+        self.create_data_str(entry_obj, "m", method)?;
+        self.create_data_str(entry_obj, "k", Val::number(f64::from(kind)))?;
+        self.scope
+            .mutate_cell(cell, |object, barrier| {
+                let mut entry = crate::cell::MapEntry {
+                    key: crate::cell::Slot::undef(),
+                    value: crate::cell::Slot::undef(),
+                    empty: false,
+                };
+                crate::exec::exec_run::write_slot(barrier, &mut entry.key, entry_obj);
+                object.entries.push(entry);
+            })
+            .map_err(fail_gc)?;
+        Ok(())
+    }
+
+    /// `new DisposableStack()` (ECMA-262 §27.3.1.1) — no arguments; the
+    /// instance starts empty and undisposed.
+    pub(crate) fn disp_stack_ctor(
+        &mut self,
+        construct: bool,
+        new_target: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if !construct {
+            return Err(
+                self.type_error("DisposableStack constructor cannot be invoked without 'new'")
+            );
+        }
+        let proto = self.disposable_proto;
+        let cell = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(crate::cell::KIND_DISPOSABLE);
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        crate::native::apply_new_target(self, Val::from_cell(cell), new_target)
+    }
+
+    /// `DisposableStack.prototype.use` (ECMA-262 §27.3.3.2): null-ish values
+    /// pass through untracked; anything else must expose a callable
+    /// `@@dispose` method, which registers use-style.
+    pub(crate) fn disp_stack_use(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.disp_stack_cell(this)?;
+        if self.disp_stack_is_disposed(cell)? {
+            return Err(self.reference_error("DisposableStack is already disposed"));
+        }
+        if self.is_undefined(value) || self.is_null(value) {
+            return Ok(value);
+        }
+        let method = self.get(value, PKey::Sym(crate::native::SYM_DISPOSE), value)?;
+        if !self.is_callable(method)? {
+            return Err(self.type_error("value does not expose a callable Symbol.dispose method"));
+        }
+        self.disp_stack_push(cell, value, method, 0)?;
+        Ok(value)
+    }
+
+    /// `DisposableStack.prototype.adopt` (ECMA-262 §27.3.3.1) — registers an
+    /// arbitrary cleanup callable to receive the value as its argument.
+    pub(crate) fn disp_stack_adopt(
+        &mut self,
+        this: Val<'gc>,
+        value: Val<'gc>,
+        on_dispose: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.disp_stack_cell(this)?;
+        if self.disp_stack_is_disposed(cell)? {
+            return Err(self.reference_error("DisposableStack is already disposed"));
+        }
+        if !self.is_callable(on_dispose)? {
+            return Err(self.type_error("adopt callback must be callable"));
+        }
+        self.disp_stack_push(cell, value, on_dispose, 1)?;
+        Ok(value)
+    }
+
+    /// `DisposableStack.prototype.defer` (ECMA-262 §27.3.3.3) — registers a
+    /// no-argument cleanup callable.
+    pub(crate) fn disp_stack_defer(
+        &mut self,
+        this: Val<'gc>,
+        on_dispose: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.disp_stack_cell(this)?;
+        if self.disp_stack_is_disposed(cell)? {
+            return Err(self.reference_error("DisposableStack is already disposed"));
+        }
+        if !self.is_callable(on_dispose)? {
+            return Err(self.type_error("defer callback must be callable"));
+        }
+        self.disp_stack_push(cell, Val::undef(), on_dispose, 2)?;
+        Ok(Val::undef())
+    }
+
+    /// `DisposableStack.prototype.move` (ECMA-262 §27.3.3.4) — transfers the
+    /// resource list into a fresh stack and marks the source disposed, so it
+    /// can never dispose the moved resources nor accept new ones.
+    pub(crate) fn disp_stack_move(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.disp_stack_cell(this)?;
+        if self.disp_stack_is_disposed(cell)? {
+            return Err(self.reference_error("DisposableStack is already disposed"));
+        }
+        let proto = self.disposable_proto;
+        let fresh = self.alloc_with(|token| {
+            let mut cell = JsCell::blank(crate::cell::KIND_DISPOSABLE);
+            cell.proto = token.field(proto);
+            cell
+        })?;
+        let taken: Vec<crate::cell::MapEntry> = self
+            .scope
+            .mutate_cell(cell, |object, _| {
+                object.iter_done = true;
+                core::mem::take(&mut object.entries)
+            })
+            .map_err(fail_gc)?;
+        self.scope
+            .mutate_cell(fresh, |object, _| object.entries = taken)
+            .map_err(fail_gc)?;
+        Ok(Val::from_cell(fresh))
+    }
+
+    /// `DisposableStack.prototype.dispose` (ECMA-262 §27.3.3.5) — idempotent;
+    /// runs the resource list in reverse registration order, chaining
+    /// failures through `SuppressedError`.
+    pub(crate) fn disp_stack_dispose(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.disp_stack_cell(this)?;
+        if self.disp_stack_is_disposed(cell)? {
+            return Ok(Val::undef());
+        }
+        self.scope
+            .mutate_cell(cell, |object, _| object.iter_done = true)
+            .map_err(fail_gc)?;
+        let count = self.scope.get(cell).map_err(fail_gc)?.entries.len();
+        let mut entries: Vec<Val<'gc>> = Vec::new();
+        for index in (0..count).rev() {
+            let key_val = self.map_slot(cell, index, true)?;
+            if !self.is_undefined(key_val) {
+                entries.push(key_val);
+            }
+        }
+        self.scope
+            .mutate_cell(cell, |object, _| object.entries.clear())
+            .map_err(fail_gc)?;
+        let mut pending: Option<Val<'gc>> = None;
+        for entry_obj in entries {
+            let value = self.get_str(entry_obj, "v")?;
+            let method = self.get_str(entry_obj, "m")?;
+            let kind_bits = self.get_str(entry_obj, "k")?;
+            let kind = self.to_number(kind_bits)? as u8;
+            let result = match kind {
+                0 => self.call_value(method, value, &[], CallMode::Call),
+                1 => self.call_value(method, Val::undef(), &[value], CallMode::Call),
+                _ => self.call_value(method, Val::undef(), &[], CallMode::Call),
+            };
+            if let Err(fail) = result {
+                match fail {
+                    Fail::Throw(reason) => {
+                        pending = Some(match pending {
+                            None => reason,
+                            Some(suppressed) => self.make_suppressed_error(
+                                reason,
+                                suppressed,
+                                Some("An error was suppressed during disposal"),
+                            )?,
+                        });
+                    }
+                    other => return Err(other),
+                }
+            }
+        }
+        if let Some(reason) = pending {
+            return Err(Fail::Throw(reason));
+        }
+        Ok(Val::undef())
+    }
+
+    /// `get DisposableStack.prototype.disposed` (ECMA-262 §27.3.3.6).
+    pub(crate) fn disp_stack_disposed(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.disp_stack_cell(this)?;
+        Ok(Val::bool(self.disp_stack_is_disposed(cell)?))
+    }
+
     /// Brand validation shared by the FinalizationRegistry methods.
     fn final_reg_cell(&mut self, this: Val<'gc>) -> Result<Gc<'gc, JsCell>, Fail<'gc>> {
         let Some(cell) = this.cell else {

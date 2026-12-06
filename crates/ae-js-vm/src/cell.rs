@@ -124,6 +124,7 @@ pub(crate) const KIND_WEAKREF: u8 = 34;
 /// the GC finalization registry id selecting which table entries belong to
 /// this registry.
 pub(crate) const KIND_FINALREG: u8 = 35;
+pub(crate) const KIND_DISPOSABLE: u8 = 36;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

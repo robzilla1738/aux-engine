@@ -1361,6 +1361,13 @@ impl<'gc> Interp<'gc> {
     /// detach the buffer and return null. Not part of ECMA-262 — it exists so
     /// host-detach conformance tests can exercise the detached-state machine.
     fn host_detach_array_buffer(&mut self, buffer: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // The harness detaches freely — including buffers a transfer already
+        // detached — so the hook validates the brand but tolerates the
+        // detached state instead of throwing the receiver error.
+        let cell = self.buffer_cell(buffer)?;
+        if self.is_detached(cell)? {
+            return Ok(Val::null());
+        }
         let info = self.buffer_receiver(buffer)?;
         let token = u64::from(info.handle.raw());
         self.scope

@@ -1706,11 +1706,28 @@ impl<'gc> Interp<'gc> {
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
         let view = self.typed_view(cell)?;
-        self.require_attached(view.buffer)?;
-        let raw = self.convert_raw(view.kind, value)?;
+        // Fill's validation order is observable: the out-of-bounds and
+        // immutable rejections happen before any conversion runs user code,
+        // and the fill indices are computed against the length captured at
+        // entry even when a coercion resizes the backing underneath
+        // (ECMA-262 §23.2.3.12).
+        if self.is_detached(view.buffer)? || self.view_oob(&view)? {
+            return Err(self.type_error("TypedArray is out of bounds"));
+        }
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("TypedArray backing is immutable"));
+        }
         let len = self.exposed_count(&view)?;
+        let raw = self.convert_raw(view.kind, value)?;
         let (from, to) = self.element_range(len, start, end, has_end)?;
-        for index in from..to {
+        // Writes past the live extent drop silently — a mid-coercion shrink
+        // truncates the fill rather than throwing.
+        let live = if self.is_detached(view.buffer)? {
+            0
+        } else {
+            self.exposed_count(&view)?
+        };
+        for index in from..to.min(live) {
             self.store_raw(&view, index, &raw)?;
         }
         Ok(this)

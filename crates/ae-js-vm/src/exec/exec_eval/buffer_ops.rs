@@ -2062,7 +2062,29 @@ impl<'gc> Interp<'gc> {
             None => None,
         };
         let little = width > 1 && self.to_boolean(endian)?;
-        self.require_attached(view.buffer)?;
+        // IsViewOutOfBounds gates first with a TypeError: a view whose fixed
+        // extent — or whose auto-length offset — no longer fits its shrunken
+        // buffer is out of bounds entirely, and only a view still inside its
+        // buffer reports access past its own length as a RangeError
+        // (ECMA-262 §25.3.5/6, resizable-arraybuffer revision).
+        if self.is_detached(view.buffer)? {
+            return Err(self.type_error("ArrayBuffer is detached"));
+        }
+        let info = self.buf_of(view.buffer)?;
+        let out_of_bounds = if is_auto_length(view.stored) {
+            view.offset > info.len
+        } else {
+            match finite_index(view.stored) {
+                Some(fixed) => view
+                    .offset
+                    .checked_add(fixed)
+                    .is_none_or(|end| end > info.len),
+                None => true,
+            }
+        };
+        if out_of_bounds {
+            return Err(self.type_error("DataView is out of bounds"));
+        }
         let available = self.data_len(&view)?;
         let end = at
             .checked_add(width as u64)

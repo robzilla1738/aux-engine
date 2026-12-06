@@ -1483,10 +1483,14 @@ mod tests {
             "0"
         );
         assert_throws(&mut realm, "new ArrayBuffer(4).resize(1)", "TypeError")?;
+        // The auto-length view constructed beyond the current end of its
+        // resizable buffer is out of bounds while the buffer stays small, so
+        // the access is a TypeError under the resizable-arraybuffer revision
+        // rather than the legacy RangeError.
         assert_throws(
             &mut realm,
             "var growable = new ArrayBuffer(4, { maxByteLength: 8 }); var data = new DataView(growable, 8); data.getUint8(0)",
-            "RangeError",
+            "TypeError",
         )?;
         Ok(())
     }

@@ -226,10 +226,13 @@ impl<'a> Lexer<'a> {
             '~' => Ok(self.simple(Tok::Tilde)),
             '?' => {
                 self.bump();
-                if self.eat('.') {
-                    if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        return Err(self.error("numeric literal cannot follow '?.'"));
-                    }
+                // `?.` forms the optional-chaining punctuator only when no
+                // decimal digit follows the dot — `true ?.30 : false` is a
+                // conditional with the fraction `.30`, not a chain
+                // (ECMA-262 §12.3 OptionalChainingPunctuator lookahead).
+                if self.peek() == Some('.') && !self.peek_at(1).is_some_and(|c| c.is_ascii_digit())
+                {
+                    self.bump();
                     Ok(Tok::QDot)
                 } else if self.eat('?') {
                     if self.eat('=') {

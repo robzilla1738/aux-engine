@@ -1427,7 +1427,10 @@ impl<'a> Parser<'a> {
         if self.bump_if(Tok::Dot)? {
             if self.cur_is_exact("target") {
                 self.advance()?;
-                return Ok(Expr::NewTarget);
+                // Member access and optional chaining continue off the
+                // meta-property exactly as they do off any primary
+                // (ECMA-262 §13.3 — `new.target?.a` is a valid chain).
+                return self.parse_postfix(depth + 1, Expr::NewTarget, false);
             }
             return Err(self.err("expected 'new.target'"));
         }

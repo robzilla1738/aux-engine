@@ -128,6 +128,7 @@ impl<'gc> Interp<'gc> {
             native::N_AB_MAX_BYTE_LENGTH => self.ab_max_byte_length(this),
             native::N_AB_RESIZABLE => self.ab_resizable(this),
             native::N_AB_DETACHED => self.ab_detached(this),
+            native::N_AB_IMMUTABLE => self.ab_immutable(this),
             native::N_AB_SLICE => self.ab_slice(this, arg(0), arg(1), args.len() >= 2),
             native::N_AB_RESIZE => self.ab_resize(this, arg(0)),
             native::N_AB_TRANSFER => self.ab_transfer(this, arg(0), !args.is_empty(), false),
@@ -1192,6 +1193,13 @@ impl<'gc> Interp<'gc> {
         Ok(Val::bool(info.resizable))
     }
 
+    /// `get ArrayBuffer.prototype.immutable` — the brand bit installed by
+    /// `transferToImmutable`, with the ordinary receiver brand validation
+    /// ahead of it (immutable-arraybuffer proposal).
+    fn ab_immutable(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let cell = self.buffer_cell(this)?;
+        Ok(Val::bool(self.scope.get(cell).map_err(fail_gc)?.immutable))
+    }
     fn ab_detached(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.buffer_cell(this)?;
         Ok(Val::bool(self.is_detached(cell)?))

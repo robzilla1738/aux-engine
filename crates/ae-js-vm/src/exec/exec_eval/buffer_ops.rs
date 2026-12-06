@@ -324,10 +324,10 @@ impl<'gc> Interp<'gc> {
             self.to_index(length)?
         };
         let mut max = None;
-        if has_options && !self.is_undefined(options) {
-            if !self.is_object(options)? {
-                return Err(self.type_error("ArrayBuffer options must be an object"));
-            }
+        // Non-object options carry no maxByteLength at all — the spec treats
+        // them as empty rather than rejecting them
+        // (GetArrayBufferMaxByteLengthOption step 1).
+        if has_options && !self.is_undefined(options) && self.is_object(options)? {
             let raw = self.get_str(options, "maxByteLength")?;
             if !self.is_undefined(raw) {
                 let limit = self.to_index(raw)?;
@@ -1164,10 +1164,9 @@ impl<'gc> Interp<'gc> {
 
     fn ab_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
         // Spec: §25.1.5.1 — the accessor returns +0 for detached buffers
-        // rather than throwing.
-        let Some(cell) = this.cell else {
-            return Err(self.type_error("ArrayBuffer byteLength on incompatible receiver"));
-        };
+        // rather than throwing, but the brand check still comes first: any
+        // receiver without the ArrayBuffer internal slots is a TypeError.
+        let cell = self.buffer_cell(this)?;
         if self.is_detached(cell)? {
             return Ok(Val::number(0.0));
         }
@@ -1176,10 +1175,9 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ab_max_byte_length(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        // Spec: §25.1.5.3 — detached buffers report +0.
-        let Some(cell) = this.cell else {
-            return Err(self.type_error("ArrayBuffer maxByteLength on incompatible receiver"));
-        };
+        // Spec: §25.1.5.3 — detached buffers report +0, but only receivers
+        // carrying the ArrayBuffer brand get that far.
+        let cell = self.buffer_cell(this)?;
         if self.is_detached(cell)? {
             return Ok(Val::number(0.0));
         }
@@ -2474,10 +2472,10 @@ impl<'gc> Interp<'gc> {
             self.to_index(length)?
         };
         let mut max = None;
-        if has_options && !self.is_undefined(options) {
-            if !self.is_object(options)? {
-                return Err(self.type_error("SharedArrayBuffer options must be an object"));
-            }
+        // Non-object options carry no maxByteLength at all — the spec treats
+        // them as empty rather than rejecting them
+        // (GetArrayBufferMaxByteLengthOption step 1).
+        if has_options && !self.is_undefined(options) && self.is_object(options)? {
             let raw = self.get_str(options, "maxByteLength")?;
             if !self.is_undefined(raw) {
                 let limit = self.to_index(raw)?;

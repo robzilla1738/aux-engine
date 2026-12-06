@@ -3916,26 +3916,47 @@ impl<'gc> Interp<'gc> {
                                 Err(fail) => return Err(fail),
                             };
                             let done = self.to_boolean(done_val)?;
-                            let value = match self.get_str(result, "value") {
-                                Ok(value) => value,
-                                Err(Fail::Throw(error)) => {
-                                    return self.delegate_inject(gen_obj, error, depth);
-                                }
-                                Err(fail) => return Err(fail),
-                            };
                             if done {
+                                // Only a completing result reads `value` —
+                                // unfinished ones forward to the consumer
+                                // verbatim so user getters fire strictly on
+                                // demand (ECMA-262 §27.5.1.2 forwarding note).
+                                let value = match self.get_str(result, "value") {
+                                    Ok(value) => value,
+                                    Err(Fail::Throw(error)) => {
+                                        return self.delegate_inject(gen_obj, error, depth);
+                                    }
+                                    Err(fail) => return Err(fail),
+                                };
                                 self.delegate_return(gen_obj, value, depth)
-                            } else {
-                                // Not done: the forwarded return produced another
-                                // yielded value — deliver it and stay suspended.
+                            } else if self.is_async_generator(gen_obj)? {
+                                // Async delegates await the value eagerly —
+                                // the continuation resolves the queue head
+                                // once it unwraps.
+                                let value = match self.get_str(result, "value") {
+                                    Ok(value) => value,
+                                    Err(Fail::Throw(error)) => {
+                                        return self.delegate_inject(gen_obj, error, depth);
+                                    }
+                                    Err(fail) => return Err(fail),
+                                };
                                 self.scope
                                     .mutate_cell(gen_obj, |cell, token| {
                                         write_slot(token, &mut cell.promise_result, value);
                                     })
                                     .map_err(fail_gc)?;
-                                if self.is_async_generator(gen_obj)? {
-                                    self.agen_yield_settle(gen_obj, value)?;
-                                }
+                                self.agen_yield_settle(gen_obj, value)?;
+                                Ok(())
+                            } else {
+                                // Sync forwarding: the result object passes to
+                                // the consumer verbatim — no `value` read at
+                                // all until the consumer asks for it.
+                                self.scope
+                                    .mutate_cell(gen_obj, |cell, token| {
+                                        write_slot(token, &mut cell.promise_result, result);
+                                    })
+                                    .map_err(fail_gc)?;
+                                self.delegate_forward = true;
                                 Ok(())
                             }
                         }

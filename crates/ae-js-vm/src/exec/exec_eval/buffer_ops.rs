@@ -1969,6 +1969,14 @@ impl<'gc> Interp<'gc> {
         let Some(dest) = created.cell else {
             return Ok(created);
         };
+        // The destination validates before the first callback runs — a
+        // species result backed by an immutable buffer rejects here rather
+        // than mid-iteration, so user code never observes partial writes
+        // (ECMA-262 §23.2.3.19 step 8, ValidateTypedArray write access).
+        let dest_view = self.typed_view(dest)?;
+        if self.scope.get(dest_view.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
+        }
         for index in 0..len {
             let value = self.typed_array_get(cell, index as f64)?;
             let mapped = self.call_value(

@@ -1791,6 +1791,13 @@ impl<'gc> Interp<'gc> {
         let cell = self.typed_cell(this)?;
         let view = self.typed_view(cell)?;
         self.require_attached(view.buffer)?;
+        // Reverse mutates every element in place, so an out-of-bounds view
+        // rejects during validation — length-tracking views still pass and
+        // reverse live against the current extent
+        // (ECMA-262 §23.2.3.24, ValidateTypedArray).
+        if self.view_oob(&view)? {
+            return Err(self.type_error("TypedArray is out of bounds"));
+        }
         let len = self.exposed_count(&view)?;
         let mut values = Vec::new();
         for index in 0..len {

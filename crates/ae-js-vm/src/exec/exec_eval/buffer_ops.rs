@@ -1462,8 +1462,10 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ta_buffer(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        // The buffer accessor reports the backing object even after
+        // detachment — the brand check is the only validation, because the
+        // internal slot itself never disappears (ECMA-262 §23.2.4.1).
         let view = self.typed_receiver(this)?;
-        self.require_attached(view.buffer)?;
         Ok(Val::from_cell(view.buffer))
     }
 

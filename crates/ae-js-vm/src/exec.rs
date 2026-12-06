@@ -1136,6 +1136,10 @@ pub(crate) struct Interp<'gc> {
     /// verbatim, so its `value` reads stay lazy exactly as YieldDelegate
     /// specifies. The object itself roots in the cell's promise_result.
     pub(crate) delegate_forward: bool,
+    /// Whether the active delegation iterates a true async iterator — its
+    /// values pass through unwrapped, unlike async-from-sync delegation
+    /// where each value awaits (ECMA-262 §27.6.3.6 step 5).
+    pub(crate) delegate_async: bool,
     aggregate_error_proto: Gc<'gc, JsCell>,
     typed_protos: [Gc<'gc, JsCell>; 12],
     buffer_registry: ae_gc::FinalizationRegistryId,

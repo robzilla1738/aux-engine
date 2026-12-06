@@ -3188,6 +3188,9 @@ impl<'gc> Interp<'gc> {
                 operand,
             )?;
             if self.is_undefined(async_method) || self.is_null(async_method) {
+                // Async-from-sync delegation: every value awaits through the
+                // promise hop exactly like the wrapper the spec interposes.
+                self.delegate_async = false;
                 self.get_iterator(operand)?
             } else {
                 if !self.is_callable(async_method)? {
@@ -3197,6 +3200,11 @@ impl<'gc> Interp<'gc> {
                 if !self.is_object(iter)? {
                     return Err(self.type_error("asyncIterator result is not an object"));
                 }
+                // True async iterators already promise their values through
+                // the result objects themselves — awaiting again would
+                // observably unwrap a thenable the protocol forwards
+                // verbatim.
+                self.delegate_async = true;
                 iter
             }
         } else {
@@ -3699,7 +3707,13 @@ impl<'gc> Interp<'gc> {
                 })
                 .map_err(fail_gc);
             match written {
-                Ok(()) => self.agen_yield_settle(generator, value),
+                Ok(()) => {
+                    if self.delegate_async {
+                        self.agen_settle(generator, Ok((value, false)))
+                    } else {
+                        self.agen_yield_settle(generator, value)
+                    }
+                }
                 Err(fail) => Err(fail),
             }
         } else {
@@ -3930,9 +3944,6 @@ impl<'gc> Interp<'gc> {
                                 };
                                 self.delegate_return(gen_obj, value, depth)
                             } else if self.is_async_generator(gen_obj)? {
-                                // Async delegates await the value eagerly —
-                                // the continuation resolves the queue head
-                                // once it unwraps.
                                 let value = match self.get_str(result, "value") {
                                     Ok(value) => value,
                                     Err(Fail::Throw(error)) => {
@@ -3945,7 +3956,18 @@ impl<'gc> Interp<'gc> {
                                         write_slot(token, &mut cell.promise_result, value);
                                     })
                                     .map_err(fail_gc)?;
-                                self.agen_yield_settle(gen_obj, value)?;
+                                if self.delegate_async {
+                                    // True async iterators forward values
+                                    // verbatim — the protocol already
+                                    // promises them, so the queue head
+                                    // settles without the unwrap hop.
+                                    self.agen_settle(gen_obj, Ok((value, false)))?;
+                                } else {
+                                    // Async-from-sync delegates await the
+                                    // value eagerly — the continuation
+                                    // resolves the queue head once it unwraps.
+                                    self.agen_yield_settle(gen_obj, value)?;
+                                }
                                 Ok(())
                             } else {
                                 // Sync forwarding: the result object passes to
@@ -4049,7 +4071,14 @@ impl<'gc> Interp<'gc> {
                 })
                 .map_err(fail_gc)?;
             if self.is_async_generator(gen_obj)? {
-                self.agen_yield_settle(gen_obj, value)?;
+                if self.delegate_async {
+                    // True async iterators forward values verbatim — the
+                    // protocol already promises them through the result
+                    // objects, so the queue head settles without unwrapping.
+                    self.agen_settle(gen_obj, Ok((value, false)))?;
+                } else {
+                    self.agen_yield_settle(gen_obj, value)?;
+                }
             }
             Ok(())
         }

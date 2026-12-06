@@ -359,8 +359,18 @@ impl<'gc> Interp<'gc> {
                 if limit < byte_len {
                     return Err(self.range_error("maxByteLength is less than byteLength"));
                 }
+                self.validate_reservation(limit)?;
                 max = Some(limit);
             }
+        }
+        // AllocateArrayBuffer resolves the constructor prototype before the
+        // byte-data block exists — the prototype getter is user code that
+        // must observe its throw ahead of any allocation-limit RangeError
+        // (ECMA-262 §25.1.1.1 steps 2-5).
+        if self.is_object(new_target)? {
+            // Forcing the getter now is the observable half of the
+            // resolution; the result applies after allocation below.
+            let _ = self.get_str(new_target, "prototype")?;
         }
         let cell = self.alloc_buffer(byte_len, max, None)?;
         native::apply_new_target(self, Val::from_cell(cell), new_target)
@@ -1239,11 +1249,20 @@ impl<'gc> Interp<'gc> {
     }
 
     fn ab_resize(&mut self, this: Val<'gc>, length: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
-        let info = self.buffer_receiver(this)?;
-        if !info.resizable {
+        // Brand and resizability are metadata checks that never touch the
+        // backing; the length conversion then runs its user code before the
+        // detached validation, because the spec orders ToIndex ahead of the
+        // attachment check (resizable-arraybuffer proposal, resize steps 2-5).
+        let cell = self.buffer_cell(this)?;
+        let resizable = self.scope.get(cell).map_err(fail_gc)?.strict;
+        if !resizable {
             return Err(self.type_error("ArrayBuffer is not resizable"));
         }
         let new_len = self.to_index(length)?;
+        if self.is_detached(cell)? {
+            return Err(self.type_error("ArrayBuffer is detached"));
+        }
+        let info = self.buffer_receiver(this)?;
         if new_len > info.max {
             return Err(self.range_error("ArrayBuffer resize exceeds maxByteLength"));
         }
@@ -2756,6 +2775,7 @@ impl<'gc> Interp<'gc> {
                 if limit < byte_len {
                     return Err(self.range_error("maxByteLength is less than byteLength"));
                 }
+                self.validate_reservation(limit)?;
                 max = Some(limit);
             }
         }
@@ -3128,6 +3148,20 @@ impl<'gc> Interp<'gc> {
         } else {
             Err(self.range_error("ArrayBuffer access is out of range"))
         }
+    }
+
+    /// The maximum of a resizable buffer is a growth promise the backing
+    /// must fulfill, so it faces the same allocation ceiling as an up-front
+    /// length — absurd reservations reject at construction rather than the
+    /// first resize (ECMA-262 §25.1.1.1 step 6, CreateByteDataBlock).
+    fn validate_reservation(&mut self, limit: u64) -> Result<(), Fail<'gc>> {
+        let size =
+            usize::try_from(limit).map_err(|_| self.range_error("Invalid array buffer length"))?;
+        let mut probe: Vec<u8> = Vec::new();
+        if probe.try_reserve_exact(size).is_err() {
+            return Err(self.range_error("Array buffer allocation failed"));
+        }
+        Ok(())
     }
 
     fn resize_store(&mut self, handle: ExternalHandle, new_len: u64) -> Result<(), Fail<'gc>> {

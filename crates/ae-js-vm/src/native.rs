@@ -7612,11 +7612,23 @@ fn str_substr<'gc>(
     if from < 0.0 {
         from = 0.0;
     }
-    let from = value::to_uint32(from).min(len);
+    // The start clamps into range rather than wrapping — a modulo conversion
+    // would send Infinity to zero and restart the slice at the beginning
+    // (ECMA-262 §B.2.3 steps 4–6 clamp ToInteger results directly).
+    let from = if from.is_nan() {
+        0
+    } else if from >= f64::from(len) {
+        len
+    } else {
+        from as u32
+    };
     // The length is an unbounded integer clamped against the string — *not*
     // the modular `ToUint32` conversion, which would drop `Infinity` to zero
     // and wrap large values (ECMA-262 §B.2.3.1).
-    let size = if has_len {
+    // An explicitly-undefined length behaves exactly like an absent one —
+    // the size runs to the string end (ECMA-262 §B.2.3 step 7 maps
+    // undefined to +Infinity before clamping).
+    let size = if has_len && !vm.is_undefined(len_val) {
         vm.to_integer(len_val)?.max(0.0)
     } else {
         f64::from(len)

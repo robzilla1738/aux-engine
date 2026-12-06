@@ -1780,7 +1780,7 @@ impl<'gc> Interp<'gc> {
         includes: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
-        let len = self.typed_array_length_value(cell)? as u64;
+        let len = self.strict_typed_length(cell)? as u64;
         if len == 0 {
             return Ok(if includes {
                 Val::bool(false)
@@ -1793,6 +1793,19 @@ impl<'gc> Interp<'gc> {
         } else {
             clamp_byte(len, self.to_integer(from)?)
         };
+        // The index coercion ran user code that may have detached or shrunk
+        // the backing out from under the view — the search methods answer
+        // that leniently with a not-found result rather than the entry-time
+        // TypeError (ECMA-262 §23.2.3.15 step 9).
+        let view = self.typed_view(cell)?;
+        if self.is_detached(view.buffer)? || self.view_oob(&view)? {
+            return Ok(if includes {
+                Val::bool(false)
+            } else {
+                Val::number(-1.0)
+            });
+        }
+        let len = self.exposed_count(&view)?;
         if start >= len && !includes {
             return Ok(Val::number(-1.0));
         }
@@ -2077,7 +2090,7 @@ impl<'gc> Interp<'gc> {
         has_from: bool,
     ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
-        let len = self.element_count(cell)?;
+        let len = self.strict_typed_length(cell)? as u64;
         if len == 0 {
             return Ok(Val::number(-1.0));
         }
@@ -2086,6 +2099,17 @@ impl<'gc> Interp<'gc> {
         } else {
             (len - 1) as f64
         };
+        // Same post-coercion leniency as the forward search — a backing
+        // shrunk or detached inside valueOf answers not-found here
+        // (ECMA-262 §23.2.3.19 step 10).
+        let view = self.typed_view(cell)?;
+        if self.is_detached(view.buffer)? || self.view_oob(&view)? {
+            return Ok(Val::number(-1.0));
+        }
+        let len = self.exposed_count(&view)?;
+        if len == 0 {
+            return Ok(Val::number(-1.0));
+        }
         if n == f64::NEG_INFINITY {
             return Ok(Val::number(-1.0));
         }

@@ -155,6 +155,16 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = obj.cell else {
             return Ok(Val::undef());
         };
+        // Legacy live-caller magic: reading `caller` on a function object
+        // bypasses the inherited %ThrowTypeError% poison and resolves the
+        // receiver's active invocation instead, unless an own property
+        // shadows the lookup (test262 `features: caller` consensus).
+        if matches!(&key, PKey::Str(text) if text.as_str() == "caller")
+            && self.scope.get(cell).map_err(fail_gc)?.kind == KIND_FUNCTION
+            && self.prop_at(cell, &key)?.is_none()
+        {
+            return self.function_caller_get(obj);
+        }
         self.walk_get(Some(cell), &key, receiver)
     }
 

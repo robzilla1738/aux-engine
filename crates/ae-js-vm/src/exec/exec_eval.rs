@@ -1850,6 +1850,75 @@ impl<'gc> Interp<'gc> {
         self.frames.last().is_some_and(|frame| frame.strict)
     }
 
+    /// `get Function.prototype.caller` — the legacy live-caller accessor.
+    /// Strict, arrow, class, async, generator, bound, and builtin receivers
+    /// throw, as does any receiver that is not a function at all. A sloppy
+    /// bytecode receiver resolves to the deepest active invocation of itself
+    /// and answers the function object executing in the invoking frame; a
+    /// strict invoker throws instead, and any non-function invoker (script,
+    /// eval, or native boundary) reads as `null` (test262 `features: caller`
+    /// semantics, mirroring engine consensus).
+    pub(crate) fn function_caller_get(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let mut restricted = false;
+        let mut answer = Val::null();
+        let mut decided = false;
+        if let Some(cell) = this.cell {
+            let (kind, strict, arrow, class_ctor, native_id, func_id) = {
+                let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
+                (
+                    cell_ref.kind,
+                    cell_ref.strict,
+                    cell_ref.arrow,
+                    cell_ref.class_ctor,
+                    cell_ref.native_id,
+                    cell_ref.func_id,
+                )
+            };
+            if kind != KIND_FUNCTION || strict || arrow || class_ctor || native_id != 0 {
+                restricted = true;
+            } else {
+                let meta = self.meta(func_id)?;
+                if meta.is_generator || meta.is_async {
+                    restricted = true;
+                }
+            }
+            if !restricted {
+                for index in (0..self.frames.len()).rev() {
+                    if !self.frames[index].callee.same_object(this) {
+                        continue;
+                    }
+                    decided = true;
+                    if index == 0 {
+                        break;
+                    }
+                    let invoker_strict_frame = self.frames[index - 1].strict;
+                    let invoker_callee = self.frames[index - 1].callee;
+                    if let Some(invoker_cell) = invoker_callee.cell {
+                        let (invoker_kind, invoker_strict, invoker_native) = {
+                            let cell_ref = self.scope.get(invoker_cell).map_err(fail_gc)?;
+                            (cell_ref.kind, cell_ref.strict, cell_ref.native_id)
+                        };
+                        if invoker_kind == KIND_FUNCTION {
+                            if invoker_strict_frame && invoker_strict {
+                                restricted = true;
+                            } else if invoker_native == 0 {
+                                answer = invoker_callee;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        } else {
+            restricted = true;
+        }
+        let _ = decided;
+        if restricted {
+            return Err(self.type_error("'caller' and 'arguments' are restricted"));
+        }
+        Ok(answer)
+    }
+
     pub(crate) fn current_this(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
         let caller_index = self
             .frames

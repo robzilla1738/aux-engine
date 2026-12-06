@@ -5177,10 +5177,33 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("Iterator helper return on incompatible receiver"));
         };
-        let (iterator, _, _, _, kind, state) = self.iter_helper_state(cell)?;
+        // GeneratorResumeAbrupt validates the same not-executing state as an
+        // ordinary resume: a reentrant next or return while the close itself
+        // is running is a TypeError (GeneratorValidate step 6) — the flag is
+        // the same state-array slot the next wrapper uses.
+        let state_probe = self.iter_helper_state(cell)?;
+        let executing = self.read_index(state_probe.5, 5)?;
+        if !self.is_undefined(executing) {
+            return Err(self.type_error("Iterator helper is already running"));
+        }
         if self.iter_helper_completed(cell)? {
             return self.iter_result(Val::undef(), true);
         }
+        // Only a helper that already started resumes as a generator body —
+        // suspended-start completion is terminal without execution, so the
+        // executing flag (and its reentrancy validation) applies exactly
+        // when the generator has a suspended body to resume.
+        let started = self.read_index(state_probe.5, 6)?;
+        if self.is_undefined(started) {
+            return self.iter_helper_return_inner(cell);
+        }
+        self.write_index(state_probe.5, 5, Val::number(1.0))?;
+        let outcome = self.iter_helper_return_inner(cell);
+        let _ = self.write_index(state_probe.5, 5, Val::undef());
+        outcome
+    }
+    fn iter_helper_return_inner(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
+        let (iterator, _, _, _, kind, state) = self.iter_helper_state(cell)?;
         self.iter_mark_exhausted_cell(cell);
         if kind == 9 {
             // zip: return forwards as a reverse-order close of every
@@ -5226,6 +5249,13 @@ impl<'gc> Interp<'gc> {
         // TypeError (GeneratorValidate step 6). Slot 5 of the state array is
         // the executing flag, reset on every exit path.
         let state_probe = self.iter_helper_state(cell)?;
+        // GeneratorValidate checks the executing state before anything else —
+        // even a helper already completed by its own in-progress close throws
+        // on a reentrant step, because the generator is still executing.
+        let executing = self.read_index(state_probe.5, 5)?;
+        if !self.is_undefined(executing) {
+            return Err(self.type_error("Iterator helper is already running"));
+        }
         // A completed helper — exhausted normally or completed abruptly —
         // yields done without stepping the underlying iterator again, and
         // its return is no longer forwarded (§27.1.3.2: the closure is a
@@ -5233,11 +5263,11 @@ impl<'gc> Interp<'gc> {
         if self.iter_helper_completed(cell)? {
             return self.iter_result(Val::undef(), true);
         }
-        let executing = self.read_index(state_probe.5, 5)?;
-        if !self.is_undefined(executing) {
-            return Err(self.type_error("Iterator helper is already running"));
-        }
         self.write_index(state_probe.5, 5, Val::number(1.0))?;
+        // Slot 6 records that the generator body has started at least once —
+        // a helper closed from suspended-start never executes, so its close
+        // performs no reentrancy validation at all.
+        self.write_index(state_probe.5, 6, Val::number(1.0))?;
         let result = self.iter_helper_next_inner(cell);
         let _ = self.write_index(state_probe.5, 5, Val::undef());
         if result.is_err() {

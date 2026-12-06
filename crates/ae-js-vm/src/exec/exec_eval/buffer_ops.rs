@@ -2821,6 +2821,23 @@ impl<'gc> Interp<'gc> {
     ) -> Result<(View<'gc>, u64), Fail<'gc>> {
         self.atomic_view_waitable(typed_array, index, false)
     }
+    /// Write-mode validation — immutable backing rejects the operation
+    /// inside ValidateTypedArray, before index conversion runs user code
+    /// (immutable-arraybuffer proposal, ValidateIntegerTypedArray step 3).
+    fn atomic_view_write(
+        &mut self,
+        typed_array: Val<'gc>,
+        index: Val<'gc>,
+    ) -> Result<(View<'gc>, u64), Fail<'gc>> {
+        let Some(cell) = self.kind_cell(typed_array, KIND_TYPED_ARRAY)? else {
+            return Err(self.type_error("Atomics operations expect a typed array"));
+        };
+        let view = self.typed_view(cell)?;
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("Atomics cannot write an immutable ArrayBuffer"));
+        }
+        self.atomic_view_waitable(typed_array, index, false)
+    }
 
     /// Spec: ECMA-262 §25.4.3.1/§25.4.3.2 — element-kind validation precedes
     /// index conversion, and `wait`/`notify` further restrict the kinds to
@@ -2932,7 +2949,7 @@ impl<'gc> Interp<'gc> {
         index: Val<'gc>,
         value: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (view, position) = self.atomic_view(typed_array, index)?;
+        let (view, position) = self.atomic_view_write(typed_array, index)?;
         let (bits, shown) = self.atomic_operand_bits(view.kind, value)?;
         self.atomic_bits_write(&view, position, bits)?;
         Ok(shown)
@@ -2948,7 +2965,7 @@ impl<'gc> Interp<'gc> {
         value: Val<'gc>,
         op: AtomicOp,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (view, position) = self.atomic_view(typed_array, index)?;
+        let (view, position) = self.atomic_view_write(typed_array, index)?;
         let (operand, _) = self.atomic_operand_bits(view.kind, value)?;
         let prior = self.atomic_bits_read(&view, position)?;
         let next = match op {
@@ -2972,7 +2989,7 @@ impl<'gc> Interp<'gc> {
         expected: Val<'gc>,
         replacement: Val<'gc>,
     ) -> Result<Val<'gc>, Fail<'gc>> {
-        let (view, position) = self.atomic_view(typed_array, index)?;
+        let (view, position) = self.atomic_view_write(typed_array, index)?;
         let width = element_size(view.kind);
         let mask = mask_for_width(width);
         let (expect_bits, _) = self.atomic_operand_bits(view.kind, expected)?;

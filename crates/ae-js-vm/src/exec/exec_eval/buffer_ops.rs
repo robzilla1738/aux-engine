@@ -2607,6 +2607,13 @@ impl<'gc> Interp<'gc> {
     }
 
     fn store_raw(&mut self, view: &View<'gc>, index: u64, raw: &Raw) -> Result<(), Fail<'gc>> {
+        // Immutable backing stores reject every element write — the bit is
+        // fixed once the buffer becomes immutable and no internal machinery
+        // writes through this path afterward
+        // (immutable-arraybuffer proposal, IntegerIndexedElementSet step 8).
+        if self.scope.get(view.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
+        }
         let info = self.buf_of(view.buffer)?;
         let width = element_size(view.kind);
         let packed = pack_raw(view.kind, raw, true);
@@ -2634,6 +2641,9 @@ impl<'gc> Interp<'gc> {
         let nbytes = count * width;
         let src_info = self.buf_of(src.buffer)?;
         let bytes = self.read_span(src_info.handle, src.offset, nbytes)?;
+        if self.scope.get(dest.buffer).map_err(fail_gc)?.immutable {
+            return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
+        }
         let dest_info = self.buf_of(dest.buffer)?;
         self.write_span(dest_info.handle, dest.offset + dest_index * width, &bytes)
     }

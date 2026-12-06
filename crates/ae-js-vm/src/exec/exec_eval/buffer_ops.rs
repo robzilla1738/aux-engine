@@ -1586,12 +1586,20 @@ impl<'gc> Interp<'gc> {
         let integer = self.to_integer(length)?;
         let src_len = self.list_len(integer)?;
         self.fit(start, src_len, target_len)?;
-        let mut values = Vec::new();
+        // SetTypedArrayFromArrayLike interleaves reads and writes one element
+        // at a time — a source getter observes every earlier write already in
+        // the target, and an abrupt getter leaves the partial copy visible.
+        // Each iteration also re-validates detachment because the getter ran
+        // user code (ECMA-262 §23.2.3.23.1 step 21).
         for index in 0..src_len {
-            values.push(self.value_at(list, index)?);
-        }
-        for (index, value) in values.into_iter().enumerate() {
-            self.typed_array_set(cell, (start + index as u64) as f64, value)?;
+            let value = self.value_at(list, index)?;
+            if self.is_detached(view.buffer)? {
+                return Err(self.type_error("TypedArray backing detached during set"));
+            }
+            // Writes landing beyond the live extent are dropped by the
+            // integer-indexed setter itself, so a mid-copy shrink silently
+            // truncates rather than throwing.
+            self.typed_array_set(cell, (start + index) as f64, value)?;
         }
         Ok(Val::undef())
     }
@@ -3012,7 +3020,10 @@ impl<'gc> Interp<'gc> {
         if !value.is_finite() || value < 0.0 {
             return Err(self.range_error("Offset is out of bounds"));
         }
-        finite_index(value).ok_or_else(|| self.range_error("Offset is out of bounds"))
+        // Negative zero survives ToIntegerOrInfinity but is a valid offset
+        // here — canonicalize it ahead of the index conversion, which
+        // rejects -0 for the canonical-string lookup path's sake.
+        finite_index(value + 0.0).ok_or_else(|| self.range_error("Offset is out of bounds"))
     }
 
     fn element_range(

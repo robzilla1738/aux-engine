@@ -6249,7 +6249,13 @@ impl<'gc> Interp<'gc> {
             &PKey::Str("name".to_owned()),
             name_desc,
         )?;
-        self.create_data_str(proto, "next", Val::from_cell(next_fn))?;
+        // Built-in prototype methods are writable and configurable but never
+        // enumerable — the ordinary-create-data path would mark it visible.
+        let mut next_desc = PropertyDesc::data_value(Val::from_cell(next_fn));
+        next_desc.writable = Some(true);
+        next_desc.enumerable = Some(false);
+        next_desc.configurable = Some(true);
+        self.define_own_property(proto, &PKey::Str("next".to_owned()), next_desc)?;
         let tag_val = self.new_string(tag)?;
         let mut desc = PropertyDesc::data_value(tag_val);
         desc.writable = Some(false);
@@ -8598,7 +8604,13 @@ impl<'gc> Interp<'gc> {
         let last_num = self.to_number(last)?;
         self.set_str(matcher, "lastIndex", Val::number(last_num.max(0.0)), false)?;
         let global = flags.contains('g');
-        let proto = self.iter_proto;
+        let proto = self
+            .kinded_iter_proto(
+                "\u{200c}regexp-string-iterator-proto",
+                "RegExp String Iterator",
+            )?
+            .cell()
+            .unwrap_or(self.iter_proto);
         let clone_cell = matcher
             .cell
             .ok_or_else(|| host("matchAll clone without a cell"))?;

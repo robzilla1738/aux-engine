@@ -1880,7 +1880,20 @@ impl<'gc> Interp<'gc> {
             if index > 0 {
                 out.push(',');
             }
-            let value = self.typed_array_get(cell, index as f64)?;
+            // Reads past the live backing yield undefined and stringify as
+            // the empty string rather than rejecting — the iteration bound
+            // was captured at entry, so a backing that shrinks mid-callback
+            // still contributes its trailing commas (ECMA-262 §23.2.3.30).
+            let view_now = self.typed_view(cell)?;
+            let value =
+                if self.is_detached(view_now.buffer)? || index >= self.exposed_count(&view_now)? {
+                    Val::undef()
+                } else {
+                    self.typed_array_get(cell, index as f64)?
+                };
+            if self.is_undefined(value) {
+                continue;
+            }
             let method = self.get_str(value, "toLocaleString")?;
             if !self.is_callable(method)? {
                 return Err(self.type_error("element toLocaleString is not callable"));

@@ -1885,15 +1885,18 @@ impl<'gc> Interp<'gc> {
         // the backing out from under the view — the search methods answer
         // that leniently with a not-found result rather than the entry-time
         // TypeError (ECMA-262 §23.2.3.15 step 9).
-        let view = self.typed_view(cell)?;
-        if self.is_detached(view.buffer)? || self.view_oob(&view)? {
-            return Ok(if includes {
-                Val::bool(false)
-            } else {
-                Val::number(-1.0)
-            });
+        // The iteration bound is the length captured at entry — positions a
+        // mid-coercion shrink pushed out of bounds read back undefined. The
+        // methods diverge on invalid views: includes still scans those
+        // positions and can match undefined, while indexOf answers an
+        // out-of-bounds or detached view with not-found
+        // (ECMA-262 §23.2.3.15/16, align-detached semantics).
+        if !includes {
+            let view = self.typed_view(cell)?;
+            if self.is_detached(view.buffer)? || self.view_oob(&view)? {
+                return Ok(Val::number(-1.0));
+            }
         }
-        let len = self.exposed_count(&view)?;
         if start >= len && !includes {
             return Ok(Val::number(-1.0));
         }
@@ -2201,10 +2204,9 @@ impl<'gc> Interp<'gc> {
         if self.is_detached(view.buffer)? || self.view_oob(&view)? {
             return Ok(Val::number(-1.0));
         }
-        let len = self.exposed_count(&view)?;
-        if len == 0 {
-            return Ok(Val::number(-1.0));
-        }
+        // Position arithmetic uses the length captured at entry — positions
+        // a mid-coercion shrink exposed read back undefined during the scan
+        // (ECMA-262 §23.2.3.19, align-detached semantics).
         if n == f64::NEG_INFINITY {
             return Ok(Val::number(-1.0));
         }

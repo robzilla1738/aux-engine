@@ -1088,11 +1088,6 @@ pub(crate) enum Microtask<'gc> {
         thenable: Val<'gc>,
         then: Val<'gc>,
     },
-    /// Async generator queue driver (ECMA-262 §27.6.3.2). Enqueued requests
-    /// never start the generator synchronously — resolution timing is only
-    /// correct when the head request begins executing from a job, so every
-    /// `next`/`return`/`throw` enqueues one of these.
-    AsyncGeneratorStep { gen_obj: Gc<'gc, JsCell> },
 }
 
 /// Mutable interpreter state for one mutation epoch.

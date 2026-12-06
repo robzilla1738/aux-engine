@@ -357,7 +357,6 @@ impl<'gc> Interp<'gc> {
                 thenable,
                 then,
             } => self.run_thenable_job(promise, thenable, then),
-            Microtask::AsyncGeneratorStep { gen_obj } => self.agen_step(gen_obj),
         }
     }
 
@@ -2541,11 +2540,10 @@ impl<'gc> Interp<'gc> {
         generator: Gc<'gc, JsCell>,
         value: Val<'gc>,
     ) -> Result<(), Fail<'gc>> {
-        if !self.is_object(value)? {
-            // Non-objects are never thenables; settle directly (ECMA-262
-            // §27.6.3.7 — the await of a primitive resolves immediately).
-            return self.agen_settle(generator, Ok((value, false)));
-        }
+        // Every yield value awaits through the promise machinery, primitives
+        // included — the unwrap hop is what makes resolution asynchronous,
+        // so reactions attached after the method returns still observe the
+        // queue order the requests settled in (ECMA-262 §27.6.3.7 steps 7-10).
         let intrinsic = Val::from_cell(self.promise_ctor);
         let resolved = self.promise_resolve_op(intrinsic, value)?;
         // The closures carry the generator itself as their native target —
@@ -2685,12 +2683,13 @@ impl<'gc> Interp<'gc> {
             (cell.iter_index, cell.iter_done)
         };
         if !running {
-            // The generator never starts synchronously — even an idle head
-            // request drives from a job, because the resolution of its
-            // promise must queue behind reactions attached after the method
-            // returns (ECMA-262 §27.6.3.2, async resolution timing).
-            self.microtasks
-                .push_back(Microtask::AsyncGeneratorStep { gen_obj });
+            // The drive itself is synchronous — the generator body runs
+            // through its first yield immediately so side effects order with
+            // the caller's own synchronous code. Only resolution is async:
+            // every yield value awaits through the promise-unwrap hop, which
+            // is what queues resolution behind later-attached reactions
+            // (ECMA-262 §27.6.3.7 steps 7-10).
+            self.agen_step(gen_obj)?;
         }
         Ok(promise)
     }
@@ -2802,13 +2801,7 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(());
         }
-        // Chaining to the next queued request is a job for the same reason
-        // the initial start is — the head promise settles before any of the
-        // reactions it triggered run, and the successor must not begin ahead
-        // of them.
-        self.microtasks
-            .push_back(Microtask::AsyncGeneratorStep { gen_obj });
-        Ok(())
+        self.agen_step(gen_obj)
     }
 
     /// Shared driver for `next` / `return` / `throw` (ECMA-262 §27.3.3.2–.4).

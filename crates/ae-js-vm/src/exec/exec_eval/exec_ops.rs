@@ -7299,10 +7299,17 @@ impl<'gc> Interp<'gc> {
                 }
                 SET_OP_DIFFERENCE => self.set_remove_key(result, key),
                 SET_OP_SYM_DIFF => {
-                    if self.map_find(result, key)?.is_some() {
+                    // The membership test reads the LIVE receiver — mid-scan
+                    // mutations redirect later keys — while the result edit
+                    // tombstones present keys and appends only keys still
+                    // absent from the result entirely (ECMA-262
+                    // §24.2.4.8 symmetricDifference steps 7-9).
+                    if self.map_find(cell, key)?.is_some() {
                         self.set_remove_key(result, key)
-                    } else {
+                    } else if self.map_find(result, key)?.is_none() {
                         self.set_push_raw(result, key)
+                    } else {
+                        Ok(())
                     }
                 }
                 // union

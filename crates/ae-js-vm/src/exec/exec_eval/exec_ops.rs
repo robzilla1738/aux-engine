@@ -5205,6 +5205,36 @@ impl<'gc> Interp<'gc> {
     fn iter_helper_return_inner(&mut self, cell: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {
         let (iterator, _, _, _, kind, state) = self.iter_helper_state(cell)?;
         self.iter_mark_exhausted_cell(cell);
+        if kind == 5 {
+            // flatMap close ordering: the generator body is suspended inside
+            // its inner-iteration loop, so the active mapper-result iterator
+            // closes BEFORE the underlying one — exactly the nested
+            // IteratorClose layering of the spec body (§27.1.4.3). An inner
+            // close error does not skip the outer close.
+            let inner = self.read_index(state, 3)?;
+            if !self.is_undefined(inner) {
+                self.write_index(state, 3, Val::undef())?;
+                let inner_close = self.iter_close(inner);
+                let outer_close = self.iter_close(iterator);
+                inner_close?;
+                outer_close?;
+                return self.iter_result(Val::undef(), true);
+            }
+        }
+        if kind == 8 {
+            // concat forwards only to the iterator it has actively acquired —
+            // before the first step there is no inner iterator at all, so
+            // the close completes trivially without touching any input
+            // (iterator-concat proposal: inputs open lazily as stepping
+            // reaches them).
+            let active = self.read_index(state, 0)?;
+            if self.is_undefined(active) {
+                return self.iter_result(Val::undef(), true);
+            }
+            self.write_index(state, 0, Val::undef())?;
+            self.iter_close(active)?;
+            return self.iter_result(Val::undef(), true);
+        }
         if kind == 9 {
             // zip: return forwards as a reverse-order close of every
             // unexhausted input; closing continues past individual errors

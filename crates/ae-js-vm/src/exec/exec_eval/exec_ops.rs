@@ -5894,7 +5894,12 @@ impl<'gc> Interp<'gc> {
             let _ = self.iter_close(this);
             return Err(self.range_error("chunk size must be a positive integer"));
         }
-        if kind == 7 {
+        // Windows validates the undersized mode before the iterator's `next`
+        // is touched, and the validation failure is a TypeError closing the
+        // iterator (chunking proposal steps 7-8). The `next` read itself is
+        // eager — GetIteratorDirect captures it at call time — but its
+        // callability only matters when the first step invokes it.
+        let mode = if kind == 7 {
             let mode = if self.is_undefined(undersized) {
                 "only-full".to_owned()
             } else {
@@ -5908,9 +5913,15 @@ impl<'gc> Interp<'gc> {
             };
             if mode != "only-full" && mode != "allow-partial" {
                 let _ = self.iter_close(this);
-                return Err(self.range_error("undersized must be 'only-full' or 'allow-partial'"));
+                return Err(self.type_error("undersized must be 'only-full' or 'allow-partial'"));
             }
-            let helper = self.make_iter_helper(kind, this, Val::undef(), Val::undef(), n)?;
+            mode
+        } else {
+            String::new()
+        };
+        let next_method = self.get_str(this, "next")?;
+        if kind == 7 {
+            let helper = self.make_iter_helper(kind, this, next_method, Val::undef(), n)?;
             // State slots: 3 = buffer array, 4 = partial-mode flag.
             let Some(cell) = helper.cell else {
                 return Err(self.type_error("helper is not an object"));
@@ -5923,7 +5934,7 @@ impl<'gc> Interp<'gc> {
             }
             return Ok(helper);
         }
-        self.make_iter_helper(kind, this, Val::undef(), Val::undef(), n)
+        self.make_iter_helper(kind, this, next_method, Val::undef(), n)
     }
 
     /// `Iterator.prototype.toArray` (§27.1.4.11).

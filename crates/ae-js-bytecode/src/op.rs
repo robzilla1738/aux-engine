@@ -761,6 +761,12 @@ pub enum Op {
     /// never happens because the super-reference check fires first
     /// (ECMA-262 §13.5.1.2 step 4.b).
     RaiseSuperDelete,
+    /// Sloppy-mode assignment to a non-reference target — a call result,
+    /// literal, or any value-shaped expression — throws a ReferenceError
+    /// the moment the reference would be validated: after the target's own
+    /// side effects, before the right-hand side runs (ECMA-262 §13.15.2
+    /// with the IsValidSimpleAssignmentTarget static semantics).
+    RaiseAssignTarget,
     /// Push a declarative environment.
     EnterEnv,
     /// Push a declarative environment that becomes the frame's variable
@@ -1253,6 +1259,7 @@ fn encode_one(words: &mut Vec<u32>, op: &Op) {
         Op::GetSuperMemo { dst, key, ck } => words.extend([84, dst, key, ck]),
         Op::SetSuperMemo { key, ck, src } => words.extend([85, key, ck, src]),
         Op::RaiseSuperDelete => words.push(86),
+        Op::RaiseAssignTarget => words.push(87),
         Op::EnterEnv => words.push(55),
         Op::LeaveEnv => words.push(56),
         Op::EnterVarEnv => words.push(81),
@@ -1589,6 +1596,7 @@ fn decode_one(words: &[u32], i: &mut usize) -> Result<Op, DecodeError> {
             src: take(words, i)?,
         },
         86 => Op::RaiseSuperDelete,
+        87 => Op::RaiseAssignTarget,
         55 => Op::EnterEnv,
         56 => Op::LeaveEnv,
         81 => Op::EnterVarEnv,

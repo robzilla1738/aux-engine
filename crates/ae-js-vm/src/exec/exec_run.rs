@@ -1351,6 +1351,9 @@ impl<'gc> Interp<'gc> {
                 self.set_super_memo(raw, ck, value)
             }
             Op::RaiseSuperDelete => Err(self.reference_error("Unsupported reference to 'super'")),
+            Op::RaiseAssignTarget => {
+                Err(self.reference_error("Invalid left-hand side in assignment"))
+            }
             Op::EnterEnv => self.enter_env(false, None),
             Op::EnterVarEnv => self.enter_var_env(),
             Op::LeaveEnv => self.leave_env(),

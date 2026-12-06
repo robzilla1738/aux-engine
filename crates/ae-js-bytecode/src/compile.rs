@@ -4160,6 +4160,24 @@ impl Compiler {
         prefix: bool,
         argument: &Expr,
     ) -> Result<u32, CompileError> {
+        // Sloppy update of a non-reference target — `f()++` — evaluates the
+        // operand's side effects, then throws before any conversion or step:
+        // the valueOf of the result never runs (ECMA-262 §13.4 with the
+        // IsValidSimpleAssignmentTarget validation ordering).
+        // Only call-family results defer validation to runtime — every
+        // other non-reference shape (`this`, literals, binary expressions)
+        // is the static-semantics early error in every mode.
+        let non_reference = matches!(peel(argument), Expr::Call { .. });
+        if non_reference && !self.functions[self.current].strict {
+            let value = self.compile_expr(argument)?;
+            let sink = self.reg()?;
+            self.emit(Op::Move {
+                dst: sink,
+                src: value,
+            });
+            self.emit(Op::RaiseAssignTarget);
+            return Ok(sink);
+        }
         let place = self.place(peel(argument))?;
         let raw = self.read_place(&place)?;
         // Spec: ECMA-262 §13.4 step 3 — the expression value is the operand
@@ -4222,6 +4240,29 @@ impl Compiler {
         right: &Expr,
     ) -> Result<u32, CompileError> {
         if op == AssignOp::Assign {
+            // Sloppy-mode targets that are not references at all — call
+            // results, literals, binary expressions — still evaluate: the
+            // target's side effects run, then the reference validation
+            // throws before the right-hand side is ever evaluated
+            // (ECMA-262 §13.15.2 — strict mode keeps the early error).
+            let non_reference = matches!(peel(left), Expr::Call { .. });
+            if non_reference && !self.functions[self.current].strict {
+                let value = self.compile_expr(left)?;
+                let sink = self.reg()?;
+                self.emit(Op::Move {
+                    dst: sink,
+                    src: value,
+                });
+                self.emit(Op::RaiseAssignTarget);
+                // The right-hand side never runs, but it compiles so every
+                // closure and name it carries stays registered.
+                let rhs = self.compile_expr(right)?;
+                self.emit(Op::Move {
+                    dst: sink,
+                    src: rhs,
+                });
+                return Ok(sink);
+            }
             // Assignment to a bare identifier reference infers the name of an
             // anonymous function definition (ECMA-262 §13.15.2). The
             // reference itself is created before the right-hand side is
@@ -4287,6 +4328,26 @@ impl Compiler {
         // Logical assignment (ECMA-262 §13.15.2): the target reference is
         // evaluated exactly once, and the right-hand side runs only when the
         // current value fails the operator's short-circuit condition.
+        // Sloppy compound assignment to a non-reference — `f() += x` — runs
+        // the target's side effects then throws before the read and before
+        // the right-hand side, exactly like the plain-assignment validation
+        // (ECMA-262 §13.15.2).
+        let non_reference = matches!(peel(left), Expr::Call { .. });
+        if non_reference && !self.functions[self.current].strict {
+            let value = self.compile_expr(left)?;
+            let sink = self.reg()?;
+            self.emit(Op::Move {
+                dst: sink,
+                src: value,
+            });
+            self.emit(Op::RaiseAssignTarget);
+            let rhs = self.compile_expr(right)?;
+            self.emit(Op::Move {
+                dst: sink,
+                src: rhs,
+            });
+            return Ok(sink);
+        }
         let when = match op {
             AssignOp::LogicalOr => Some(WHEN_TRUTHY),
             AssignOp::LogicalAnd => Some(WHEN_FALSY),
@@ -4363,6 +4424,21 @@ impl Compiler {
                 self.bind_expr(left, src)
             }
             Expr::Super => Err(err("cannot assign to 'super'")),
+            Expr::Call { .. } if !self.functions[self.current].strict => {
+                // Sloppy iteration heads validate the target at write time:
+                // the enumeration value already sits in `src`, the target's
+                // own side effects run now, and the validation throws before
+                // the write — the body's first pass never starts
+                // (ECMA-262 §14.7.5 with §13.15.2).
+                let value = self.compile_expr(left)?;
+                let sink = self.reg()?;
+                self.emit(Op::Move {
+                    dst: sink,
+                    src: value,
+                });
+                self.emit(Op::RaiseAssignTarget);
+                Ok(())
+            }
             _ => Err(err("invalid assignment target")),
         }
     }

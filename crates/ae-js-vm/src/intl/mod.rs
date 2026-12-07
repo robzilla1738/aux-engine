@@ -30,6 +30,7 @@ mod list;
 mod locale;
 mod number;
 mod plural;
+mod segmenter;
 pub(crate) mod tag;
 
 /// First native id owned by the Intl subsystem.
@@ -82,6 +83,7 @@ pub(crate) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         _ if (N_INTL_BASE + 300..plural::N_END).contains(&id) => plural::call(vm, id, c),
         _ if (N_INTL_BASE + 400..collator::N_END).contains(&id) => collator::call(vm, id, c),
         _ if (N_INTL_BASE + 500..list::N_END).contains(&id) => list::call(vm, id, c),
+        _ if (N_INTL_BASE + 600..segmenter::N_END).contains(&id) => segmenter::call(vm, id, c),
         _ => Err(crate::exec::host(format!("unknown Intl native {id}"))),
     }
 }
@@ -96,6 +98,7 @@ pub(crate) struct Boot<'a, 'gc> {
     pub(crate) object_proto: Gc<'gc, JsCell>,
     pub(crate) function_proto: Gc<'gc, JsCell>,
     pub(crate) string_proto: Gc<'gc, JsCell>,
+    pub(crate) iterator_proto: Gc<'gc, JsCell>,
     pub(crate) holder: Gc<'gc, JsCell>,
 }
 
@@ -187,6 +190,7 @@ pub(crate) fn install<'gc>(
     object_proto: Gc<'gc, JsCell>,
     function_proto: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,
+    iterator_proto: Gc<'gc, JsCell>,
 ) -> Result<Gc<'gc, JsCell>, GcError> {
     let holder = scope.alloc_with(|_| JsCell::blank(KIND_ORDINARY))?;
     let mut boot = Boot {
@@ -194,6 +198,7 @@ pub(crate) fn install<'gc>(
         object_proto,
         function_proto,
         string_proto,
+        iterator_proto,
         holder,
     };
     native::def_gc(boot.scope, holder, FUNCTION_PROTO, function_proto, true, false, true)?;
@@ -206,6 +211,7 @@ pub(crate) fn install<'gc>(
     plural::install(&mut boot, intl)?;
     collator::install(&mut boot, intl)?;
     list::install(&mut boot, intl)?;
+    segmenter::install(&mut boot, intl)?;
     Ok(intl)
 }
 

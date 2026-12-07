@@ -348,6 +348,7 @@ name = "ae-url"
 version = "0.1.0"
 dependencies = [
  "ae-base",
+ "ae-specgen",
  "idna",
  "psl",
 ]

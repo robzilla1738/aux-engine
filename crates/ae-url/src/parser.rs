@@ -477,10 +477,9 @@ impl Url {
         if self.has_opaque_path() {
             return;
         }
-        let mut clone = self.clone();
-        if run_basic_parser(value, None, &mut clone, Some(ParserState::Host)).is_ok() {
-            *self = clone;
-        }
+        // State override mutates in place. A later port failure still keeps
+        // the host that was written before the parser returned.
+        let _ = run_basic_parser(value, None, self, Some(ParserState::Host));
     }
 
     /// Sets `hostname` (`URL.prototype.hostname` setter).
@@ -490,10 +489,7 @@ impl Url {
         if self.has_opaque_path() {
             return;
         }
-        let mut clone = self.clone();
-        if run_basic_parser(value, None, &mut clone, Some(ParserState::Hostname)).is_ok() {
-            *self = clone;
-        }
+        let _ = run_basic_parser(value, None, self, Some(ParserState::Hostname));
     }
 
     /// Sets `port` (`URL.prototype.port` setter).
@@ -507,10 +503,7 @@ impl Url {
             self.port = None;
             return;
         }
-        let mut clone = self.clone();
-        if run_basic_parser(value, None, &mut clone, Some(ParserState::Port)).is_ok() {
-            *self = clone;
-        }
+        let _ = run_basic_parser(value, None, self, Some(ParserState::Port));
     }
 
     /// Sets `pathname` (`URL.prototype.pathname` setter).

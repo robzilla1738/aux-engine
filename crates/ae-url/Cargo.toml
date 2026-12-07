@@ -11,5 +11,8 @@ ae-base.workspace = true
 idna.workspace = true
 psl.workspace = true
 
+[dev-dependencies]
+ae-specgen.workspace = true
+
 [lints]
 workspace = true

@@ -144,8 +144,20 @@ mod tests {
         assert_eq!(jp.hostname(), "xn--wgv71a119e.jp");
         assert_eq!(domain_to_unicode(&jp.hostname()), "日本語.jp");
 
-        // Invalid punycode must be rejected.
-        assert_eq!(Url::parse("https://xn--/"), Err(UrlError::InvalidDomain));
+        // ASCII invalid Punycode is kept (WHATWG URL §3.3 step 5). A
+        // non-ASCII label that ToASCII empties still fails.
+        let passthrough = Url::parse("https://xn--/")?;
+        assert_eq!(passthrough.href(), "https://xn--/");
+        assert_eq!(passthrough.hostname(), "xn--");
+        assert_eq!(domain_to_unicode("xn--"), "xn--");
+        assert_eq!(
+            Url::parse("http://a.b.c.XN--pokxncvks")?.href(),
+            "http://a.b.c.xn--pokxncvks/"
+        );
+        assert_eq!(
+            Url::parse("https://\u{00AD}/"),
+            Err(UrlError::InvalidDomain)
+        );
         Ok(())
     }
 

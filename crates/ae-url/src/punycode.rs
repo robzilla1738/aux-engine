@@ -237,46 +237,46 @@ pub fn decode(input: &str) -> Result<String, IdnaError> {
     Ok(out.into_iter().collect())
 }
 
-/// Converts a domain name into its ASCII ACE representation per WHATWG URL §3.3 (`domain to ASCII`).
+/// Converts a domain into ASCII per WHATWG URL §3.3 (domain parser).
 ///
-/// Spec: WHATWG URL §3.3 (domain to ASCII) & UTS #46.
+/// `be_strict` is the domain parser flag. When it is false and `domain` is
+/// ASCII, the result is the lowercased input even if UTS #46 records an error.
+/// Labels such as `xn--pokxncvks` and `xn--` decode and then fail validity.
 ///
 /// # Errors
-/// Returns [`IdnaError`] if any label fails Punycode decoding/encoding or validity checks.
+/// Returns [`IdnaError`] when strict processing fails, non-ASCII processing
+/// fails, or the result is empty or contains a forbidden domain code point.
 pub fn domain_to_ascii(domain: &str, be_strict: bool) -> Result<String, IdnaError> {
-    // SPEC §7 approved-dependency path: full UTS #46 mapping, validation,
-    // contextual-joiner (ZWJ/ZWNJ) rules, bidi rules, and noncharacter/forbidden
-    // input rejection via the ICU4X-backed `idna` crate in WHATWG configuration.
-    //
-    // Known divergence (investigated against current WHATWG expectations): WPT
-    // urltestdata contains 8 ACE cases — non-round-tripping labels like
-    // `xn--pokxncvks` (re-encodes canonically as a different string) and the empty
-    // `xn--` label — that expect lenient passthrough. Those expectations codify
-    // legacy browser behavior, not strict UTS #46 processing: decoding plus
-    // validity checking rejects non-canonical punycode. rust-url, the ecosystem's
-    // WHATWG-tracking reference implementation, shares this exact behavior
-    // because it uses the same `idna` crate — the strictness is the reference
-    // behavior, and urltestdata measurements of this crate (885/893 href-exact)
-    // match what rust-url itself scores on the corpus.
-    // The previous hand-rolled partial implementation accepted ZWJ-only labels
-    // and missed forbidden-input classes; there is no correct halfway version of
-    // UTS #46, so the machinery is delegated rather than reimplemented.
     if domain.is_empty() {
         return Err(IdnaError::InvalidDomainLabel);
     }
-    let result = if be_strict {
-        idna::domain_to_ascii_strict(domain)
+    if be_strict {
+        return idna::domain_to_ascii_strict(domain).map_err(|_| IdnaError::InvalidDomainLabel);
+    }
+    let result = if domain.is_ascii() {
+        domain.to_ascii_lowercase()
     } else {
-        idna::domain_to_ascii(domain)
+        idna::domain_to_ascii(domain).map_err(|_| IdnaError::InvalidDomainLabel)?
     };
-    result.map_err(|_| IdnaError::InvalidDomainLabel)
+    if result.is_empty() || result.chars().any(forbidden_domain_code_point) {
+        return Err(IdnaError::InvalidDomainLabel);
+    }
+    Ok(result)
 }
 
-/// Converts a domain name into its Unicode display form per WHATWG URL §3.3 (`domain to Unicode`).
+fn forbidden_domain_code_point(ch: char) -> bool {
+    crate::host::is_forbidden_domain_code_point(ch)
+}
+
+/// Converts a domain into Unicode per WHATWG URL §3.3.
 ///
-/// Spec: WHATWG URL §3.3 (domain to Unicode).
+/// A recorded error returns `domain` unchanged so `xn--8i7caa` round-trips.
 #[must_use]
 pub fn domain_to_unicode(domain: &str) -> String {
-    let (unicode, _) = idna::domain_to_unicode(domain);
-    unicode
+    let (unicode, result) = idna::domain_to_unicode(domain);
+    if result.is_err() {
+        domain.to_owned()
+    } else {
+        unicode
+    }
 }

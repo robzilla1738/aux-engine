@@ -26,6 +26,7 @@ use crate::native::{self, SYM_TO_STRING_TAG};
 
 mod collator;
 mod digits;
+mod list;
 mod locale;
 mod number;
 mod plural;
@@ -80,6 +81,7 @@ pub(crate) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         _ if (N_INTL_BASE + 200..number::N_END).contains(&id) => number::call(vm, id, c),
         _ if (N_INTL_BASE + 300..plural::N_END).contains(&id) => plural::call(vm, id, c),
         _ if (N_INTL_BASE + 400..collator::N_END).contains(&id) => collator::call(vm, id, c),
+        _ if (N_INTL_BASE + 500..list::N_END).contains(&id) => list::call(vm, id, c),
         _ => Err(crate::exec::host(format!("unknown Intl native {id}"))),
     }
 }
@@ -203,6 +205,7 @@ pub(crate) fn install<'gc>(
     number::install(&mut boot, intl)?;
     plural::install(&mut boot, intl)?;
     collator::install(&mut boot, intl)?;
+    list::install(&mut boot, intl)?;
     Ok(intl)
 }
 

@@ -1,93 +1,118 @@
-//! Vendored WPT MIME type corpus through the shipped parser.
+//! Vendored WHATWG MIME type corpus driven through the shipped parser.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
 use ae_net::MimeType;
 use ae_specgen::{JsonValue, parse_json};
 
-fn corpus(name: &str) -> Result<Vec<JsonValue>, String> {
+fn corpus(name: &str) -> Result<JsonValue, String> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../corpora/wpt/mimesniff/mime-types/resources")
         .join(name);
     let text =
         fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
-    let root = parse_json(&text).map_err(|err| format!("parse {}: {err}", path.display()))?;
-    root.as_array()
-        .ok_or_else(|| format!("{name} root must be an array"))
-        .map(<[JsonValue]>::to_vec)
+    parse_json(&text).map_err(|err| format!("parse {}: {err}", path.display()))
 }
 
-fn check(name: &str) -> Result<(), String> {
-    let cases = corpus(name)?;
+fn check(name: &str) -> Result<usize, String> {
+    let root = corpus(name)?;
+    let cases = root
+        .as_array()
+        .ok_or_else(|| format!("{name} root must be an array"))?;
+    let objects = cases
+        .iter()
+        .filter(|case| case.as_object().is_some())
+        .count();
     let mut ran = 0usize;
     let mut failures = Vec::new();
-    for case in cases {
-        let Some(object) = case.as_object() else {
+    for (index, case) in cases.iter().enumerate() {
+        if case.as_str().is_some() {
             continue;
+        }
+        if case.as_object().is_none() {
+            return Err(format!("{name} entry {index} is not a string or object"));
+        }
+        let Some(input) = case.get("input").and_then(JsonValue::as_str) else {
+            return Err(format!("{name} entry {index} is missing input"));
         };
-        let input = case
-            .get("input")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| format!("{name} case missing input"))?;
         ran += 1;
         let parsed = MimeType::parse(input);
-        let actual = parsed.as_ref().map(MimeType::serialize).unwrap_or_default();
-        let expected = match case.get("output") {
-            Some(JsonValue::Null) | None => String::new(),
-            Some(JsonValue::String(value)) => value.clone(),
-            Some(_) => return Err(format!("{name} output for {input:?} is not a string")),
+        let expected_output = match case.get("output") {
+            Some(JsonValue::Null) => None,
+            Some(JsonValue::String(value)) => Some(value.as_str()),
+            _ => {
+                return Err(format!(
+                    "{name} output for entry {index} is not a string or null"
+                ));
+            }
         };
-        if actual != expected {
-            failures.push(format!("{input:?}: expected {expected:?}, got {actual:?}"));
-            continue;
+        let actual_output = parsed.as_ref().map(MimeType::serialize);
+        if actual_output.as_deref() != expected_output {
+            failures.push(format!(
+                "{input:?}: expected {expected_output:?}, got {actual_output:?}"
+            ));
         }
-        if let Some(minimized) = case
-            .get("minimizedMIMEType")
-            .and_then(JsonValue::as_str)
-            .filter(|value| !value.is_empty())
-        {
-            let essence = parsed.as_ref().map(MimeType::essence).unwrap_or_default();
-            if essence != minimized {
+        if let Some(field) = case.get("minimizedMIMEType") {
+            let Some(expected) = field.as_str() else {
+                return Err(format!(
+                    "{name} minimizedMIMEType for {input:?} is not a string"
+                ));
+            };
+            let actual = match &parsed {
+                Some(mime) => mime.minimized(),
+                None => String::new(),
+            };
+            if actual != expected {
                 failures.push(format!(
-                    "{input:?} minimized: expected {minimized}, got {essence}"
+                    "{input:?} minimizedMIMEType: expected {expected:?}, got {actual:?}"
                 ));
             }
         }
-        if object.contains_key("encoding") {
-            let actual_encoding = parsed.as_ref().and_then(MimeType::charset_encoding_name);
-            let expected_encoding = match case.get("encoding") {
-                Some(JsonValue::Null) => None,
-                Some(JsonValue::String(value)) => Some(value.as_str()),
-                _ => return Err(format!("{name} encoding for {input:?} is not a string")),
+        if let Some(field) = case.get("encoding") {
+            let expected = match field {
+                JsonValue::Null => None,
+                JsonValue::String(value) => Some(value.as_str()),
+                _ => {
+                    return Err(format!(
+                        "{name} encoding for {input:?} is not a string or null"
+                    ));
+                }
             };
-            if actual_encoding != expected_encoding {
+            let actual = parsed.as_ref().and_then(MimeType::charset_encoding_name);
+            if actual != expected {
                 failures.push(format!(
-                    "{input:?} encoding: expected {expected_encoding:?}, got {actual_encoding:?}"
+                    "{input:?} encoding: expected {expected:?}, got {actual:?}"
                 ));
             }
         }
     }
-    if ran == 0 {
-        return Err(format!("{name} contained no cases"));
+    if ran == 0 || ran != objects {
+        return Err(format!("{name} compared {ran} of {objects} objects"));
     }
     if failures.is_empty() {
-        return Ok(());
+        return Ok(ran);
     }
     let mut report = format!("{} of {ran} {name} cases failed\n", failures.len());
     for failure in failures.iter().take(20) {
         report.push_str(failure);
         report.push('\n');
     }
+    if failures.len() > 20 {
+        writeln!(report, "... {} more", failures.len() - 20).map_err(|err| err.to_string())?;
+    }
     Err(report)
 }
 
 #[test]
 fn mime_types_json_matches_the_shipped_parser() -> Result<(), String> {
-    check("mime-types.json")
+    check("mime-types.json")?;
+    Ok(())
 }
 
 #[test]
 fn generated_mime_types_json_matches_the_shipped_parser() -> Result<(), String> {
-    check("generated-mime-types.json")
+    check("generated-mime-types.json")?;
+    Ok(())
 }

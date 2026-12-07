@@ -1,41 +1,42 @@
-//! WHATWG MIME type parsing and serialization.
+//! WHATWG MIME type records, parsing, serialization, and minimization.
 //!
-//! Spec: MIME Sniffing Standard, "parse a MIME type" and "serialize a MIME type".
+//! Spec: MIME Sniffing §4 (<https://mimesniff.spec.whatwg.org/#understanding-mime-types>).
 
-use ae_encoding::encoding_for_label;
+use ae_encoding::{Encoding, encoding_for_label};
 
 use crate::headers::is_tchar;
 
-/// A parsed MIME type record.
+/// A MIME type record.
+///
+/// Spec: MIME Sniffing §4.1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MimeType {
     /// Type, ASCII-lowercased.
     pub type_name: String,
     /// Subtype, ASCII-lowercased.
     pub subtype: String,
-    /// Parameters in insertion order. Names are ASCII-lowercased. Values are not.
+    /// Parameters in insertion order. Names are ASCII-lowercased; values are not.
     pub parameters: Vec<(String, String)>,
 }
 
 impl MimeType {
-    /// Parses `input` per the MIME Sniffing Standard.
+    /// Parses `input` into a MIME type record.
     ///
-    /// Returns `None` when the type or subtype is missing or is not an HTTP token.
+    /// Returns `None` on failure.
+    ///
+    /// Spec: MIME Sniffing §4.4 (`parse a MIME type`).
     #[must_use]
     pub fn parse(input: &str) -> Option<Self> {
         let trimmed = trim_http_whitespace(input);
-        if trimmed.is_empty() {
-            return None;
-        }
         let mut cursor = Cursor::new(trimmed);
         let type_name = cursor.collect_while(|ch| ch != '/');
-        if type_name.is_empty() || !is_http_token(&type_name) || cursor.eof() {
+        if type_name.is_empty() || !solely_http_token_code_points(&type_name) || cursor.eof() {
             return None;
         }
         cursor.bump();
         let mut subtype = cursor.collect_while(|ch| ch != ';');
-        subtype = trim_http_whitespace_end(&subtype);
-        if subtype.is_empty() || !is_http_token(&subtype) {
+        trim_trailing_http_whitespace(&mut subtype);
+        if subtype.is_empty() || !solely_http_token_code_points(&subtype) {
             return None;
         }
         let mut parameters = Vec::new();
@@ -45,26 +46,31 @@ impl MimeType {
             let parameter_name = cursor
                 .collect_while(|ch| ch != ';' && ch != '=')
                 .to_ascii_lowercase();
+            if cursor.peek() == Some(';') {
+                continue;
+            }
+            if !cursor.eof() {
+                cursor.bump();
+            }
             if cursor.eof() {
                 break;
             }
-            if cursor.next() == Some(';') {
-                continue;
-            }
-            cursor.bump();
-            let parameter_value = if cursor.next() == Some('"') {
-                cursor.collect_quoted_string()
+            let parameter_value = if cursor.peek() == Some('"') {
+                let value = cursor.collect_quoted_string();
+                // Characters between the closing quote and the next `;` are discarded.
+                cursor.skip_while(|ch| ch != ';');
+                value
             } else {
-                let raw = cursor.collect_while(|ch| ch != ';');
-                let value = trim_http_whitespace_end(&raw);
+                let mut value = cursor.collect_while(|ch| ch != ';');
+                trim_trailing_http_whitespace(&mut value);
                 if value.is_empty() {
                     continue;
                 }
                 value
             };
             if parameter_name.is_empty()
-                || !is_http_token(&parameter_name)
-                || parameter_value_has_controls(&parameter_value)
+                || !solely_http_token_code_points(&parameter_name)
+                || !solely_http_quoted_string_tokens(&parameter_value)
                 || parameters.iter().any(|(name, _)| name == &parameter_name)
             {
                 continue;
@@ -79,12 +85,16 @@ impl MimeType {
     }
 
     /// Returns `type/subtype` with no parameters.
+    ///
+    /// Spec: MIME Sniffing §4.2 (essence).
     #[must_use]
     pub fn essence(&self) -> String {
         format!("{}/{}", self.type_name, self.subtype)
     }
 
-    /// Serializes the record, quoting parameter values that are not HTTP tokens.
+    /// Serializes the record.
+    ///
+    /// Spec: MIME Sniffing §4.5 (`serialize a MIME type`).
     #[must_use]
     pub fn serialize(&self) -> String {
         let mut out = self.essence();
@@ -92,25 +102,37 @@ impl MimeType {
             out.push(';');
             out.push_str(name);
             out.push('=');
-            if value.is_empty() || !is_http_token(value) {
-                out.push('"');
-                for ch in value.chars() {
-                    if ch == '"' || ch == '\\' {
-                        out.push('\\');
-                    }
-                    out.push(ch);
-                }
-                out.push('"');
-            } else {
-                out.push_str(value);
-            }
+            append_serialized_value(&mut out, value);
         }
         out
     }
 
-    /// Resolves the `charset` parameter through the Encoding Standard.
+    /// Minimizes a supported MIME type.
     ///
-    /// The returned name is the canonical encoding name, such as `GBK`.
+    /// Spec: MIME Sniffing §4.2 (`minimize a supported MIME type`).
+    #[must_use]
+    pub fn minimized(&self) -> String {
+        if is_javascript_mime_type(&self.type_name, &self.subtype) {
+            return "text/javascript".to_owned();
+        }
+        if is_json_mime_type(&self.type_name, &self.subtype) {
+            return "application/json".to_owned();
+        }
+        if self.type_name == "image" && self.subtype == "svg+xml" {
+            return "image/svg+xml".to_owned();
+        }
+        if is_xml_mime_type(&self.type_name, &self.subtype) {
+            return "application/xml".to_owned();
+        }
+        if is_supported_by_user_agent(&self.type_name, &self.subtype) {
+            return self.essence();
+        }
+        String::new()
+    }
+
+    /// Canonical encoding name from the `charset` parameter, if it labels one.
+    ///
+    /// Spec: Encoding §4.2 (`get an encoding`), using the `charset` parameter as the label.
     #[must_use]
     pub fn charset_encoding_name(&self) -> Option<&'static str> {
         let value = self
@@ -118,31 +140,84 @@ impl MimeType {
             .iter()
             .find(|(name, _)| name == "charset")
             .map(|(_, value)| value.as_str())?;
-        encoding_for_label(value).map(ae_encoding::Encoding::name)
+        encoding_for_label(value).map(Encoding::name)
     }
 }
 
-fn is_http_token(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii() && is_tchar(byte))
+fn append_serialized_value(out: &mut String, value: &str) {
+    if value.is_empty() || !solely_http_token_code_points(value) {
+        out.push('"');
+        for ch in value.chars() {
+            if ch == '"' || ch == '\\' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(value);
+    }
 }
 
+/// HTTP whitespace is LF, CR, TAB, and SPACE. It excludes U+000C FF.
+///
+/// Spec: Fetch §2.2.
 fn is_http_whitespace(ch: char) -> bool {
     matches!(ch, '\t' | '\n' | '\r' | ' ')
 }
 
-fn parameter_value_has_controls(value: &str) -> bool {
-    value.chars().any(|ch| {
-        let code = u32::from(ch);
-        code == 0x7F || code > 0xFF || (code < 0x20 && ch != '\t')
-    })
+fn solely_http_token_code_points(value: &str) -> bool {
+    value.chars().all(|ch| u8::try_from(ch).is_ok_and(is_tchar))
+}
+
+fn is_http_quoted_string_token_code_point(ch: char) -> bool {
+    matches!(ch, '\t' | '\u{0020}'..='\u{007E}' | '\u{0080}'..='\u{00FF}')
+}
+
+fn solely_http_quoted_string_tokens(value: &str) -> bool {
+    value.chars().all(is_http_quoted_string_token_code_point)
 }
 
 fn trim_http_whitespace(input: &str) -> &str {
     input.trim_matches(is_http_whitespace)
 }
 
-fn trim_http_whitespace_end(input: &str) -> String {
-    input.trim_end_matches(is_http_whitespace).to_owned()
+fn trim_trailing_http_whitespace(input: &mut String) {
+    let trimmed = input.trim_end_matches(is_http_whitespace).len();
+    input.truncate(trimmed);
+}
+
+fn is_javascript_mime_type(type_name: &str, subtype: &str) -> bool {
+    matches!(
+        (type_name, subtype),
+        (
+            "application" | "text",
+            "ecmascript" | "javascript" | "x-ecmascript" | "x-javascript"
+        ) | (
+            "text",
+            "javascript1.0"
+                | "javascript1.1"
+                | "javascript1.2"
+                | "javascript1.3"
+                | "javascript1.4"
+                | "javascript1.5"
+                | "jscript"
+                | "livescript"
+        )
+    )
+}
+
+fn is_json_mime_type(type_name: &str, subtype: &str) -> bool {
+    subtype.ends_with("+json") || matches!((type_name, subtype), ("application" | "text", "json"))
+}
+
+fn is_xml_mime_type(type_name: &str, subtype: &str) -> bool {
+    subtype.ends_with("+xml") || matches!((type_name, subtype), ("application" | "text", "xml"))
+}
+
+/// MIME Sniffing §4.2 step 5 is user-agent-defined. This engine presents HTML documents.
+fn is_supported_by_user_agent(type_name: &str, subtype: &str) -> bool {
+    type_name == "text" && subtype == "html"
 }
 
 struct Cursor<'a> {
@@ -159,41 +234,51 @@ impl<'a> Cursor<'a> {
         self.pos >= self.input.len()
     }
 
-    fn next(&self) -> Option<char> {
+    fn peek(&self) -> Option<char> {
         self.input[self.pos..].chars().next()
     }
 
     fn bump(&mut self) {
-        if let Some(ch) = self.next() {
+        if let Some(ch) = self.peek() {
             self.pos += ch.len_utf8();
         }
     }
 
-    fn collect_while(&mut self, pred: impl Fn(char) -> bool) -> String {
+    fn collect_while(&mut self, mut pred: impl FnMut(char) -> bool) -> String {
         let start = self.pos;
-        while self.next().is_some_and(&pred) {
+        while let Some(ch) = self.peek() {
+            if !pred(ch) {
+                break;
+            }
             self.bump();
         }
         self.input[start..self.pos].to_owned()
     }
 
-    fn skip_http_whitespace(&mut self) {
-        while self.next().is_some_and(is_http_whitespace) {
-            self.bump();
-        }
+    fn skip_while(&mut self, pred: impl FnMut(char) -> bool) {
+        let _ = self.collect_while(pred);
     }
 
+    fn skip_http_whitespace(&mut self) {
+        self.skip_while(is_http_whitespace);
+    }
+
+    /// Collects an HTTP quoted string with extract-value set.
+    ///
+    /// The caller guarantees the current code point is `"`.
+    ///
+    /// Spec: Fetch §2.2 (`collect an HTTP quoted string`).
     fn collect_quoted_string(&mut self) -> String {
         self.bump();
         let mut value = String::new();
         loop {
             value.push_str(&self.collect_while(|ch| ch != '"' && ch != '\\'));
-            let Some(mark) = self.next() else {
+            let Some(mark) = self.peek() else {
                 break;
             };
             self.bump();
             if mark == '\\' {
-                if let Some(escaped) = self.next() {
+                if let Some(escaped) = self.peek() {
                     value.push(escaped);
                     self.bump();
                 } else {

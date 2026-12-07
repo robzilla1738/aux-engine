@@ -24,6 +24,7 @@ use crate::cell::{JsCell, KIND_INTL, KIND_ORDINARY, Key};
 use crate::exec::{Fail, Interp, PKey, PropertyDesc, Val, fail_gc};
 use crate::native::{self, SYM_TO_STRING_TAG};
 
+mod collator;
 mod digits;
 mod locale;
 mod number;
@@ -78,6 +79,7 @@ pub(crate) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         _ if (N_LOCALE_BASE..N_LOCALE_BASE + 100).contains(&id) => locale::call(vm, id, c),
         _ if (N_INTL_BASE + 200..number::N_END).contains(&id) => number::call(vm, id, c),
         _ if (N_INTL_BASE + 300..plural::N_END).contains(&id) => plural::call(vm, id, c),
+        _ if (N_INTL_BASE + 400..collator::N_END).contains(&id) => collator::call(vm, id, c),
         _ => Err(crate::exec::host(format!("unknown Intl native {id}"))),
     }
 }
@@ -200,6 +202,7 @@ pub(crate) fn install<'gc>(
     locale::install(&mut boot, intl)?;
     number::install(&mut boot, intl)?;
     plural::install(&mut boot, intl)?;
+    collator::install(&mut boot, intl)?;
     Ok(intl)
 }
 

@@ -146,7 +146,7 @@ icu_provider = "2.4"
 icu_plurals = { version = "2.4", features = ["compiled_data", "unstable"] }
 icu_collator = { version = "2.4", features = ["compiled_data"] }
 icu_list = { version = "2.4", features = ["compiled_data"] }
-icu_datetime = { version = "2.4", features = ["compiled_data"] }
+icu_datetime = { version = "2.4", features = ["compiled_data", "unstable"] }
 icu_calendar = { version = "2.4", features = ["compiled_data"] }
 icu_time = { version = "2.4", features = ["compiled_data"] }
 icu_normalizer = { version = "2.4", features = ["compiled_data"] }

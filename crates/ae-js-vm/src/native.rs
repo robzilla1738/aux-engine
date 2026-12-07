@@ -3593,9 +3593,18 @@ pub(crate) fn call<'gc>(
         N_DATE_TO_ISO => date_to_iso(vm, this),
         N_DATE_TO_UTC_STRING => date_to_utc_string(vm, this),
         N_DATE_TO_JSON => date_to_json(vm, this),
-        N_DATE_TO_LOCALE_STRING => date_to_string(vm, this),
-        N_DATE_TO_LOCALE_DATE => date_to_date_string(vm, this),
-        N_DATE_TO_LOCALE_TIME => date_to_time_string(vm, this),
+        // Spec: ECMA-402 §20.4.1–§20.4.3 — the locale-sensitive Date
+        // conversions format through Intl.DateTimeFormat.
+        N_DATE_TO_LOCALE_STRING | N_DATE_TO_LOCALE_DATE | N_DATE_TO_LOCALE_TIME => {
+            use crate::intl::datetime::{Defaults, Required, date_to_locale_string};
+            let time = date_value(vm, this)?;
+            let (required, defaults) = match id {
+                N_DATE_TO_LOCALE_STRING => (Required::Any, Defaults::All),
+                N_DATE_TO_LOCALE_DATE => (Required::Date, Defaults::Date),
+                _ => (Required::Time, Defaults::Time),
+            };
+            date_to_locale_string(vm, time, arg(0), arg(1), required, defaults)
+        }
         N_DATE_TO_PRIMITIVE => date_to_primitive(vm, this, arg(0)),
         N_ARR_TO_REVERSED => array_to_reversed(vm, this),
         N_ARR_TO_SORTED => array_to_sorted(vm, this, arg(0)),

@@ -294,7 +294,7 @@ impl TzZone {
     /// The UTC offset in milliseconds in effect at unix-ms `t`, defaulting to
     /// the first standard-time type before the first transition (RFC 8536
     /// recommends the first non-DST type for pre-transition instants).
-    fn offset_ms(&self, unix_ms: f64) -> (f64, usize, bool) {
+    pub(crate) fn offset_ms(&self, unix_ms: f64) -> (f64, usize, bool) {
         let secs = (unix_ms / 1000.0).floor() as i64;
         let idx = match self.transitions.binary_search(&secs) {
             Ok(i) => self.transition_types.get(i).copied().unwrap_or(0),

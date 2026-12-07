@@ -26,6 +26,7 @@ use crate::native::{self, SYM_TO_STRING_TAG};
 
 mod collator;
 mod digits;
+pub(crate) mod datetime;
 mod display;
 mod list;
 mod locale;
@@ -88,6 +89,7 @@ pub(crate) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         _ if (N_INTL_BASE + 600..segmenter::N_END).contains(&id) => segmenter::call(vm, id, c),
         _ if (N_INTL_BASE + 700..relative::N_END).contains(&id) => relative::call(vm, id, c),
         _ if (N_INTL_BASE + 800..display::N_END).contains(&id) => display::call(vm, id, c),
+        _ if (N_INTL_BASE + 900..datetime::N_END).contains(&id) => datetime::call(vm, id, c),
         _ => Err(crate::exec::host(format!("unknown Intl native {id}"))),
     }
 }
@@ -218,6 +220,7 @@ pub(crate) fn install<'gc>(
     segmenter::install(&mut boot, intl)?;
     relative::install(&mut boot, intl)?;
     display::install(&mut boot, intl)?;
+    datetime::install(&mut boot, intl)?;
     Ok(intl)
 }
 

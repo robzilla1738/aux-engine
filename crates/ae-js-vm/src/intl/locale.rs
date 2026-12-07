@@ -4,7 +4,7 @@ use ae_gc::{Gc, GcError};
 use icu_locale::subtags::{Language, Region, Script, Variant, Variants};
 use icu_calendar::types::Weekday;
 use icu_calendar::week::WeekInformation;
-use icu_locale::{Direction, Locale, LocaleDirectionality, LocaleExpander};
+use icu_locale::{Direction, LanguageIdentifier, Locale, LocaleDirectionality, LocaleExpander};
 
 use super::{
     Boot, Call, N_LOCALE_BASE, SVC_LOCALE, Slots, coerce_options_to_object, create_instance,
@@ -93,9 +93,8 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_MAXIMIZE | N_MINIMIZE => {
             let expander = LocaleExpander::new_extended();
             let mut updated = locale.clone();
-            if id == N_MAXIMIZE {
-                expander.maximize(&mut updated.id);
-            } else {
+            add_likely_subtags(&expander, &mut updated.id);
+            if id == N_MINIMIZE {
                 expander.minimize(&mut updated.id);
             }
             let proto = super::intrinsic(vm, c.callee, "Locale.prototype")?;
@@ -200,7 +199,12 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         // (likely) script, undefined when the script has no known order.
         N_GET_TEXT_INFO => {
             let object = vm.new_object()?;
-            let direction = match LocaleDirectionality::new_extended().get(&locale.id) {
+            // An explicit unknown script (`Zzzz`) has no character order.
+            let unknown_script = locale.id.script.is_some_and(|script| script.as_str() == "Zzzz");
+            let mut maximal = locale.id.clone();
+            add_likely_subtags(&LocaleExpander::new_extended(), &mut maximal);
+            let known = if unknown_script { None } else { LocaleDirectionality::new_extended().get(&maximal) };
+            let direction = match known {
                 Some(Direction::RightToLeft) => vm.new_string("rtl")?,
                 Some(Direction::LeftToRight) => vm.new_string("ltr")?,
                 _ => Val::undef(),
@@ -248,6 +252,21 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
     }
 }
 
+/// Spec: UTS #35 "Add Likely Subtags". CLDR resolves an undetermined
+/// language without a script match through the `und` entry; ICU4X reaches
+/// that entry only through its script, so it is retried with that script.
+fn add_likely_subtags(expander: &LocaleExpander, id: &mut LanguageIdentifier) {
+    expander.maximize(id);
+    if id.language.is_unknown() && id.script.is_none() {
+        let mut seeded = id.clone();
+        seeded.script = Script::try_from_str("Latn").ok();
+        expander.maximize(&mut seeded);
+        if !seeded.language.is_unknown() {
+            *id = seeded;
+        }
+    }
+}
+
 /// The locale whose region drives region-keyed CLDR data, in UTS #35
 /// order: the `rg` override, the region subtag, the `sd` subdivision's
 /// region, the Add Likely Subtags region, then the world (`001`).
@@ -263,7 +282,7 @@ fn info_locale(locale: &Locale) -> Locale {
     let mut result = Locale::from(locale.id.clone());
     result.id.region = from_keyword("rg", true).or(locale.id.region).or_else(|| from_keyword("sd", false)).or_else(|| {
         let mut maximal = locale.id.clone();
-        LocaleExpander::new_extended().maximize(&mut maximal);
+        add_likely_subtags(&LocaleExpander::new_extended(), &mut maximal);
         maximal.region
     });
     if result.id.region.is_none() {

@@ -24,7 +24,9 @@ use crate::cell::{JsCell, KIND_INTL, KIND_ORDINARY, Key};
 use crate::exec::{Fail, Interp, PKey, PropertyDesc, Val, fail_gc};
 use crate::native::{self, SYM_TO_STRING_TAG};
 
+mod digits;
 mod locale;
+mod number;
 pub(crate) mod tag;
 
 /// First native id owned by the Intl subsystem.
@@ -73,6 +75,7 @@ pub(crate) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         }
         N_SUPPORTED_VALUES_OF => supported_values_of(vm, c.arg(0)),
         _ if (N_LOCALE_BASE..N_LOCALE_BASE + 100).contains(&id) => locale::call(vm, id, c),
+        _ if (N_INTL_BASE + 200..number::N_END).contains(&id) => number::call(vm, id, c),
         _ => Err(crate::exec::host(format!("unknown Intl native {id}"))),
     }
 }
@@ -187,16 +190,244 @@ pub(crate) fn install<'gc>(
         string_proto,
         holder,
     };
+    native::def_gc(boot.scope, holder, FUNCTION_PROTO, function_proto, true, false, true)?;
     let intl = boot.object(object_proto)?;
     boot.tag(intl, "Intl")?;
     boot.method(intl, "getCanonicalLocales", 1, N_GET_CANONICAL_LOCALES)?;
     boot.method(intl, "supportedValuesOf", 1, N_SUPPORTED_VALUES_OF)?;
     locale::install(&mut boot, intl)?;
+    number::install(&mut boot, intl)?;
     Ok(intl)
 }
 
 // ---------------------------------------------------------------------------
 // Object model helpers
+
+/// Holder key of `%Function.prototype%`, for functions created at run time.
+const FUNCTION_PROTO: &str = "%Function.prototype%";
+/// Holder key of the legacy-constructor fallback symbol (ECMA-402 §8.1.x
+/// `%Intl%.[[FallbackSymbol]]`).
+const FALLBACK_SYMBOL: &str = "%FallbackSymbol%";
+
+/// One element of a formatted-parts list (ECMA-402 "Parts Record").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FPart {
+    pub(crate) kind: &'static str,
+    pub(crate) text: String,
+    pub(crate) source: Option<&'static str>,
+}
+
+impl FPart {
+    pub(crate) fn new(kind: &'static str, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            source: None,
+        }
+    }
+}
+
+/// Concatenates the values of a parts list.
+pub(crate) fn parts_text(parts: &[FPart]) -> String {
+    parts.iter().map(|part| part.text.as_str()).collect()
+}
+
+/// Builds the Array of `{ type, value [, source] [, unit] }` objects that
+/// every `formatToParts` returns. `unit` is attached to all non-literal
+/// parts when given (RelativeTimeFormat).
+pub(crate) fn parts_array<'gc>(vm: &mut Interp<'gc>, parts: &[FPart], unit: Option<&str>) -> Result<Val<'gc>, Fail<'gc>> {
+    let array = vm.new_array()?;
+    for (index, part) in parts.iter().enumerate() {
+        let object = vm.new_object()?;
+        set_string(vm, object, "type", part.kind)?;
+        set_string(vm, object, "value", &part.text)?;
+        if let Some(unit) = unit
+            && part.kind != "literal"
+        {
+            set_string(vm, object, "unit", unit)?;
+        }
+        if let Some(source) = part.source {
+            set_string(vm, object, "source", source)?;
+        }
+        vm.create_data_index(array, index as u32, object)?;
+    }
+    Ok(array)
+}
+
+/// A `fmt::Write` sink that records the byte span of every ICU4X part.
+struct PartSink {
+    text: String,
+    spans: Vec<(usize, usize, &'static str)>,
+}
+
+impl std::fmt::Write for PartSink {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
+impl writeable::PartsWrite for PartSink {
+    type SubPartsWrite = Self;
+
+    fn with_part(
+        &mut self,
+        part: writeable::Part,
+        mut f: impl FnMut(&mut Self::SubPartsWrite) -> std::fmt::Result,
+    ) -> std::fmt::Result {
+        let start = self.text.len();
+        f(self)?;
+        self.spans.push((start, self.text.len(), part.value));
+        Ok(())
+    }
+}
+
+/// Renders an ICU4X `Writeable`, returning its text and annotated spans
+/// `(start, end, part name)` in completion order.
+pub(crate) fn write_parts(value: &impl writeable::Writeable) -> (String, Vec<(usize, usize, &'static str)>) {
+    let mut sink = PartSink {
+        text: String::new(),
+        spans: Vec::new(),
+    };
+    // Writing into a String cannot fail; a formatter error leaves the text
+    // produced so far.
+    let _ = value.write_to_parts(&mut sink);
+    (sink.text, sink.spans)
+}
+
+/// Creates an anonymous built-in function that captures `captured` in its
+/// `home` edge (bound `format`/`compare` functions, ECMA-402 §16.5.2).
+pub(crate) fn bound_function<'gc>(
+    vm: &mut Interp<'gc>,
+    callee: Val<'gc>,
+    id: u32,
+    length: u32,
+    captured: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let holder_val = holder(vm, callee)?;
+    let function_proto = vm.get_str(holder_val, FUNCTION_PROTO)?;
+    let (Some(holder_cell), Some(proto_cell), Some(captured_cell)) = (holder_val.cell(), function_proto.cell(), captured.cell()) else {
+        return Err(crate::exec::host("Intl bound function is missing an intrinsic"));
+    };
+    let cell = vm.alloc_with(|token| {
+        let mut cell = JsCell::blank(crate::cell::KIND_FUNCTION);
+        cell.proto = token.field(proto_cell);
+        cell.native_id = id;
+        cell.length = f64::from(length);
+        cell.target = token.field(holder_cell);
+        cell.home = token.field(captured_cell);
+        cell
+    })?;
+    let function = Val::from_cell(cell);
+    for (name, value) in [("length", Val::number(f64::from(length))), ("name", vm.new_string("")?)] {
+        vm.define_own_property(
+            function,
+            &PKey::Str(name.to_owned()),
+            PropertyDesc {
+                value: Some(value),
+                writable: Some(false),
+                getter: None,
+                setter: None,
+                enumerable: Some(false),
+                configurable: Some(true),
+            },
+        )?;
+    }
+    Ok(function)
+}
+
+/// The object captured by a [`bound_function`], or cached on a service
+/// object, in the `home` edge.
+pub(crate) fn home_of<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+    let Some(cell) = value.cell() else {
+        return Ok(None);
+    };
+    Ok(vm.scope.read_field(cell, |c| &c.home).map_err(fail_gc)?.map(Val::from_cell))
+}
+
+/// Stores `target` in the `home` edge of `object`.
+pub(crate) fn set_home<'gc>(vm: &mut Interp<'gc>, object: Val<'gc>, target: Val<'gc>) -> Result<(), Fail<'gc>> {
+    let (Some(cell), Some(target_cell)) = (object.cell(), target.cell()) else {
+        return Err(crate::exec::host("Intl home edge requires objects"));
+    };
+    vm.scope
+        .mutate_cell(cell, |c, token| {
+            c.home = token.field(target_cell);
+        })
+        .map_err(fail_gc)
+}
+
+/// `%Intl%.[[FallbackSymbol]]` of the callee's realm, created on first use.
+fn fallback_symbol<'gc>(vm: &mut Interp<'gc>, callee: Val<'gc>) -> Result<PKey, Fail<'gc>> {
+    let holder_val = holder(vm, callee)?;
+    let mut symbol = vm.get_str(holder_val, FALLBACK_SYMBOL)?;
+    if vm.symbol_id(symbol).is_none() {
+        symbol = vm.new_symbol(Some("IntlLegacyConstructedSymbol".to_owned()));
+        define_hidden(vm, holder_val, PKey::Str(FALLBACK_SYMBOL.to_owned()), symbol)?;
+    }
+    match vm.symbol_id(symbol) {
+        Some(id) => Ok(PKey::Sym(id)),
+        None => Err(crate::exec::host("Intl fallback symbol allocation failed")),
+    }
+}
+
+/// Spec: ECMA-402 §16.1.1 step 5 ChainNumberFormat / §11.1.1 step 4
+/// ChainDateTimeFormat (normative optional legacy constructor behaviour).
+pub(crate) fn chain_legacy<'gc>(
+    vm: &mut Interp<'gc>,
+    c: &Call<'_, 'gc>,
+    name: &str,
+    instance: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    if c.construct || !vm.is_object(c.this)? {
+        return Ok(instance);
+    }
+    let ctor = intrinsic(vm, c.callee, name)?;
+    if !vm.ordinary_has_instance(ctor, c.this)? {
+        return Ok(instance);
+    }
+    let key = fallback_symbol(vm, c.callee)?;
+    let defined = vm.define_own_property(
+        c.this,
+        &key,
+        PropertyDesc {
+            value: Some(instance),
+            writable: Some(false),
+            getter: None,
+            setter: None,
+            enumerable: Some(false),
+            configurable: Some(false),
+        },
+    )?;
+    if !defined {
+        return Err(vm.type_error("cannot define the Intl legacy constructor slot"));
+    }
+    Ok(c.this)
+}
+
+/// Spec: ECMA-402 §16.5.x UnwrapNumberFormat / §11.5.x UnwrapDateTimeFormat.
+pub(crate) fn unwrap_legacy<'gc>(
+    vm: &mut Interp<'gc>,
+    c: &Call<'_, 'gc>,
+    service: u32,
+    name: &str,
+    what: &str,
+) -> Result<(Val<'gc>, Slots), Fail<'gc>> {
+    if let Some(slots) = slots_of(vm, c.this, service)? {
+        return Ok((c.this, slots));
+    }
+    if vm.is_object(c.this)? {
+        let ctor = intrinsic(vm, c.callee, name)?;
+        if vm.ordinary_has_instance(ctor, c.this)? {
+            let key = fallback_symbol(vm, c.callee)?;
+            let inner = vm.get(c.this, key, c.this)?;
+            if let Some(slots) = slots_of(vm, inner, service)? {
+                return Ok((inner, slots));
+            }
+        }
+    }
+    Err(vm.type_error(&format!("{what} called on an incompatible receiver")))
+}
 // ---------------------------------------------------------------------------
 
 /// The realm holder reachable from an Intl native function.

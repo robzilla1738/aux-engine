@@ -1049,11 +1049,11 @@ fn define_tag(module: &mut Module, type_index: u32) -> Result<(), Error> {
         Some(_) => return Err(Error::invalid("function type")),
         None => return Err(Error::invalid("type index")),
     };
-    // The exception-handling grammar restricts tag result types to empty,
-    // but the stack-switching extension uses result types to type the values
-    // a resumed continuation receives. Payloads are type-agnostic values at
-    // runtime, so both forms execute uniformly.
-    let _ = func;
+    // Exception tags are `[t*] -> []`. A result type is invalid on a defined
+    // tag and on an imported tag, before linking looks up the import.
+    if !func.results.is_empty() {
+        return Err(Error::invalid("non-empty tag result type"));
+    }
     module.tags.push(type_index);
     Ok(())
 }

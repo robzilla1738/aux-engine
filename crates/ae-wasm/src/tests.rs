@@ -5868,22 +5868,29 @@ fn uncaught_throw_traps() -> Result<(), Error> {
         })
     ));
 
-    // Tags may wrap types with results: the stack-switching design uses
-    // result types on tags for suspension payoff typing.
+    // A tag type is `[t*] -> []`. A result makes the module invalid.
     let results = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
         section(13, &[1, 0x00, 0])?,
     ]);
-    assert!(Module::parse(&results).is_ok());
-    // The tag may name a type with results even beside a function whose own
-    // type has none.
+    assert!(matches!(
+        Module::parse(&results),
+        Err(Error::Invalid {
+            detail: "non-empty tag result type"
+        })
+    ));
     let results_beside_func = module_bytes(&[
         section(1, &[2, 0x60, 0, 0, 0x60, 0, 1, 0x7f])?,
         func_section(&[0])?,
         section(13, &[1, 0x00, 1])?,
         code(&[&[0x00, 0x0b]])?,
     ]);
-    assert!(Module::parse(&results_beside_func).is_ok());
+    assert!(matches!(
+        Module::parse(&results_beside_func),
+        Err(Error::Invalid {
+            detail: "non-empty tag result type"
+        })
+    ));
     let missing_type = module_bytes(&[section(13, &[1, 0x00, 0])?]);
     assert!(matches!(
         Module::parse(&missing_type),
@@ -6268,13 +6275,17 @@ fn imported_tag_is_thrown_and_exported() -> Result<(), Error> {
             ..
         })
     ));
-    // Tags may wrap types with results: the stack-switching design uses
-    // result types on tags for suspension payoff typing.
+    // An imported tag with a result is invalid before the import is resolved.
     let results = module_bytes(&[
         section(1, &[1, 0x60, 0, 1, 0x7f])?,
         section(2, &[1, 1, b'e', 1, b't', 0x04, 0x00, 0])?,
     ]);
-    assert!(Module::parse(&results).is_ok());
+    assert!(matches!(
+        Module::parse(&results),
+        Err(Error::Invalid {
+            detail: "non-empty tag result type"
+        })
+    ));
     Ok(())
 }
 
@@ -8781,7 +8792,12 @@ fn memory64_is_supported_and_non_core_limits_are_malformed() -> Result<(), Error
     }
     // binary.wast: flag 0x08 is malformed even when the section ends on that
     // byte, and also when a minimum and page-size exponent follow.
-    for payload in [vec![1, 0x08], vec![1, 0x08, 0, 0], vec![1, 0x08, 0, 16], vec![1, 0x10, 0]] {
+    for payload in [
+        vec![1, 0x08],
+        vec![1, 0x08, 0, 0],
+        vec![1, 0x08, 0, 16],
+        vec![1, 0x10, 0],
+    ] {
         let bytes = module_bytes(&[section(5, &payload)?]);
         assert!(matches!(
             Module::parse(&bytes),

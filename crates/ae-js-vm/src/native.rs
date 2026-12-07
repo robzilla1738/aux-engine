@@ -2880,6 +2880,8 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
 
     let global = ordinary(scope)?;
     set_proto(scope, global, object_proto)?;
+    // Spec: ECMA-402 §8 — the `Intl` namespace and its service constructors.
+    let intl = crate::intl::install(scope, object_proto, function_proto, string_proto)?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
         ("$262", host_262),
         ("Object", object_ctor),
@@ -2919,6 +2921,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
         ("JSON", json),
         ("Reflect", reflect),
         ("Proxy", proxy_ctor_cell),
+        ("Intl", intl),
     ];
     for (name, cell) in globals {
         def_gc(scope, global, name, *cell, true, false, true)?;
@@ -3239,6 +3242,17 @@ pub(crate) fn call<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let arg = |index: usize| args.get(index).copied().unwrap_or_else(Val::undef);
     match id {
+        id if crate::intl::owns(id) => crate::intl::call(
+            vm,
+            id,
+            &crate::intl::Call {
+                callee,
+                this,
+                args,
+                new_target,
+                construct,
+            },
+        ),
         id if (N_RE_STATIC_GET..N_RE_STATIC_GET + 14).contains(&id) => {
             vm.regexp_static_getter(this, (id - N_RE_STATIC_GET) as usize)
         }
@@ -11287,7 +11301,7 @@ fn mutate<'gc>(
     Ok(())
 }
 
-fn make_fn<'gc>(
+pub(crate) fn make_fn<'gc>(
     scope: &mut GcScope<'gc>,
     name: &str,
     length: u32,
@@ -11799,7 +11813,7 @@ fn install<'gc>(
     Ok(())
 }
 
-fn def_gc<'gc>(
+pub(crate) fn def_gc<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: &str,
@@ -11819,7 +11833,7 @@ fn def_gc<'gc>(
     )
 }
 
-fn def_gc_key<'gc>(
+pub(crate) fn def_gc_key<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: Key,
@@ -11839,7 +11853,7 @@ fn def_gc_key<'gc>(
     Ok(())
 }
 
-fn def_accessor_pair<'gc>(
+pub(crate) fn def_accessor_pair<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     key: &str,
@@ -11910,7 +11924,7 @@ fn def_num<'gc>(
     Ok(())
 }
 
-fn def_str<'gc>(
+pub(crate) fn def_str<'gc>(
     scope: &mut GcScope<'gc>,
     obj: Gc<'gc, JsCell>,
     string_proto: Gc<'gc, JsCell>,

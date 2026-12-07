@@ -126,6 +126,10 @@ pub(crate) const KIND_WEAKREF: u8 = 34;
 pub(crate) const KIND_FINALREG: u8 = 35;
 pub(crate) const KIND_DISPOSABLE: u8 = 36;
 pub(crate) const KIND_ASYNC_DISPOSABLE: u8 = 37;
+/// ECMA-402 Intl service object. `primitive_id` is the service brand, `keys`
+/// holds the internal slots as alternating name/value strings, and
+/// `iter_done` records that the slots are initialized.
+pub(crate) const KIND_INTL: u8 = 38;
 
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;

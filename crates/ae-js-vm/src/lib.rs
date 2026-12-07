@@ -80,6 +80,7 @@ mod buffer;
 mod cell;
 mod date;
 mod exec;
+mod intl;
 mod native;
 mod value;
 

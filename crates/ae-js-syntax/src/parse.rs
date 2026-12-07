@@ -89,7 +89,37 @@ pub fn parse_script_with_strict(
         propagate_strict(&mut body);
         enforce_strict_list(&body)?;
     }
-    Ok(Script { body, strict })
+    Ok(Script {
+        body,
+        strict,
+        module: false,
+    })
+}
+
+/// Parses `source` as a module.
+///
+/// Modules are strict. `await` is reserved as a binding name in every nested
+/// scope, and an `await` expression or `await using` declaration is legal at
+/// the top level, outside nested functions (ECMA-262 §16.1, §14.1). Import
+/// and export declarations are rejected.
+///
+/// # Errors
+/// Returns [`SyntaxError`] for invalid syntax or a host stack guard trip.
+pub fn parse_module(source: &str) -> Result<Script, SyntaxError> {
+    let mut parser = Parser::new(source)?;
+    parser.in_module = true;
+    parser.module_top = true;
+    let mut body = parser.parse_stmt_list(0, true)?;
+    if parser.cur.kind != Tok::Eof {
+        return Err(parser.err("unexpected token after module"));
+    }
+    propagate_strict(&mut body);
+    enforce_strict_list(&body)?;
+    Ok(Script {
+        body,
+        strict: true,
+        module: true,
+    })
 }
 
 /// Parses dynamic-constructor formal parameters and body as one function.
@@ -178,6 +208,11 @@ struct Parser<'a> {
     lex: Lexer<'a>,
     cur: Token,
     in_async: bool,
+    /// Module goal. `await` stays reserved inside nested functions.
+    in_module: bool,
+    /// Top level of a module, outside nested functions. `await` expressions
+    /// and `await using` are legal here.
+    module_top: bool,
     in_generator: bool,
     /// Set while parsing a class static initialization block body: `await`
     /// is a reserved identifier there even though await expressions are not
@@ -212,6 +247,8 @@ impl<'a> Parser<'a> {
             lex,
             cur,
             in_async: false,
+            in_module: false,
+            module_top: false,
             in_generator: false,
             in_static_block: false,
             active_labels: Vec::new(),
@@ -224,6 +261,39 @@ impl<'a> Parser<'a> {
 
     fn err(&self, message: impl Into<String>) -> SyntaxError {
         SyntaxError::at(self.lex.source(), self.cur.offset, message)
+    }
+
+    /// Await expressions and `await using` are legal in async functions and
+    /// at module top level. Nested functions clear `module_top`.
+    fn await_expr_ok(&self) -> bool {
+        self.in_async || self.module_top
+    }
+
+    /// `await` is not a binding or identifier reference in modules, async
+    /// functions, or static blocks.
+    fn await_reserved(&self) -> bool {
+        self.in_async || self.in_module || self.in_static_block
+    }
+
+    /// Import and export declarations are not part of this evaluator.
+    /// `import(` stays a call expression.
+    fn reject_module_declaration(&mut self) -> Result<(), SyntaxError> {
+        if !self.in_module {
+            return Ok(());
+        }
+        if self.cur_is_exact("export") {
+            return Err(self.err("export declarations are not supported"));
+        }
+        if self.cur_is_exact("import") {
+            let mark = self.mark();
+            self.advance()?;
+            let call = self.cur.kind == Tok::LParen;
+            self.rewind(mark);
+            if !call {
+                return Err(self.err("import declarations are not supported"));
+            }
+        }
+        Ok(())
     }
 
     fn depth(&self, depth: u32) -> Result<(), SyntaxError> {
@@ -327,8 +397,8 @@ impl<'a> Parser<'a> {
         if lexical && name == "let" {
             return Err(self.err("'let' is not a valid lexical binding name"));
         }
-        if (self.in_async || self.in_static_block) && name == "await" {
-            return Err(self.err("'await' is not a valid binding name in an async function"));
+        if self.await_reserved() && name == "await" {
+            return Err(self.err("'await' is not a valid binding name here"));
         }
         if self.in_generator && name == "yield" {
             return Err(self.err("'yield' is not a valid binding name in a generator"));
@@ -351,6 +421,7 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self, depth: u32, annex_ok: bool) -> Result<Stmt, SyntaxError> {
         self.depth(depth)?;
+        self.reject_module_declaration()?;
         match self.cur.kind {
             Tok::Semi => {
                 self.advance()?;
@@ -604,7 +675,7 @@ impl<'a> Parser<'a> {
         // `await using` declares in async contexts only (ECMA-262 §14.3.3) —
         // outside them the tokens stay an ordinary await expression over the
         // `using` identifier.
-        if self.cur_is_exact("await") && self.in_async && !self.no_lexical_decl {
+        if self.cur_is_exact("await") && self.await_expr_ok() && !self.no_lexical_decl {
             let mark = self.mark();
             self.advance()?;
             let using_next = self.cur_is_exact("using");
@@ -727,9 +798,9 @@ impl<'a> Parser<'a> {
 
     fn parse_for(&mut self, depth: u32) -> Result<Stmt, SyntaxError> {
         self.advance()?;
-        // `for await (` is valid only inside async contexts — async functions,
-        // async generators, and module top-levels (ECMA-262 §14.7.5).
-        let is_await = self.cur_is_exact("await") && self.in_async;
+        // `for await (` and `for (await using …)` are valid in async functions
+        // and at module top level (ECMA-262 §14.7.5).
+        let is_await = self.cur_is_exact("await") && self.await_expr_ok();
         if is_await {
             self.advance()?;
         }
@@ -740,9 +811,8 @@ impl<'a> Parser<'a> {
         // `for (using …)` and `for (await using …)` head declarations are
         // contextual exactly as their statement forms are — the keyword only
         // introduces a declaration when a binding identifier directly follows
-        // (ECMA-262 §14.7.5). `await using` requires the async loop form's
-        // context but parses in any async function since the plain `for`
-        // head accepts it as well.
+        // (ECMA-262 §14.7.5). `await using` uses the same context as
+        // `for await`, including module top level.
         if self.cur_is_exact("using") {
             let mark = self.mark();
             self.advance()?;
@@ -802,7 +872,7 @@ impl<'a> Parser<'a> {
             }
             self.rewind(mark);
         }
-        if self.cur_is_exact("await") && self.in_async {
+        if self.cur_is_exact("await") && self.await_expr_ok() {
             let mark = self.mark();
             self.advance()?;
             let using_next = self.cur_is_exact("using");
@@ -1417,7 +1487,7 @@ impl<'a> Parser<'a> {
                 argument: Box::new(argument),
             });
         }
-        if self.cur_is("await") && self.in_async {
+        if self.cur_is("await") && self.await_expr_ok() {
             self.advance()?;
             let argument = self.parse_unary(depth + 1)?;
             return Ok(Expr::Await(Box::new(argument)));
@@ -1684,7 +1754,7 @@ impl<'a> Parser<'a> {
                 // use there is an early error even in sloppy mode, including
                 // the arrow-parameter form handled just below (ECMA-262
                 // §12.1.1, §13.1.1).
-                if (self.in_async || self.in_static_block) && owned == "await" {
+                if self.await_reserved() && owned == "await" {
                     return Err(self
                         .err("'await' is not a valid identifier reference in an async function"));
                 }
@@ -1787,7 +1857,7 @@ impl<'a> Parser<'a> {
                         self.err("'yield' is not a valid identifier reference in a generator")
                     );
                 }
-                if (self.in_async || self.in_static_block) && owned == "await" {
+                if self.await_reserved() && owned == "await" {
                     return Err(self
                         .err("'await' is not a valid identifier reference in an async function"));
                 }
@@ -1943,6 +2013,8 @@ impl<'a> Parser<'a> {
         }
         let outer_async = self.in_async;
         self.in_async = is_async;
+        let outer_module_top = self.module_top;
+        self.module_top = false;
         let outer_static = self.in_static_block;
         self.in_static_block = false;
         let outer_labels_arrow = std::mem::take(&mut self.active_labels);
@@ -1960,6 +2032,7 @@ impl<'a> Parser<'a> {
         })();
         self.in_static_block = outer_static;
         self.in_async = outer_async;
+        self.module_top = outer_module_top;
         self.active_labels = outer_labels_arrow;
         let (mut body, expression, strict) = parsed?;
         if strict && params_are_non_simple(&params, rest.as_deref()) {
@@ -2179,7 +2252,7 @@ impl<'a> Parser<'a> {
             // Shorthand properties are identifier references — the same
             // await/yield reservations apply as in expression position
             // (ECMA-262 §12.1.1, §15.7.14).
-            if (self.in_async || self.in_static_block) && name == "await" {
+            if self.await_reserved() && name == "await" {
                 return Err(self.err("'await' is not a valid shorthand property here"));
             }
             if self.in_generator && name == "yield" {
@@ -2368,6 +2441,8 @@ impl<'a> Parser<'a> {
         };
         self.in_static_block = false;
         self.in_async = false;
+        let outer_module_top = self.module_top;
+        self.module_top = false;
         let outer_generator_params = self.in_generator;
         self.in_generator = false;
         let outer_labels = std::mem::take(&mut self.active_labels);
@@ -2377,10 +2452,12 @@ impl<'a> Parser<'a> {
         let (params, rest) = params_result?;
         if is_async && async_params_are_invalid(&params, rest.as_deref()) {
             self.in_async = outer_async;
+            self.module_top = outer_module_top;
             return Err(self.err("'await' is not valid in async function parameters"));
         }
         if is_generator && generator_params_are_invalid(&params, rest.as_deref()) {
             self.in_async = outer_async;
+            self.module_top = outer_module_top;
             return Err(self.err("'yield' is not valid in generator function parameters"));
         }
         self.expect(Tok::RParen, "')'")?;
@@ -2390,6 +2467,7 @@ impl<'a> Parser<'a> {
         self.in_generator = is_generator;
         let body_result = self.parse_stmt_list(depth + 1, false);
         self.in_async = outer_async;
+        self.module_top = outer_module_top;
         self.in_generator = outer_generator;
         self.in_static_block = outer_static_fn;
         self.active_labels = outer_labels;
@@ -2590,7 +2668,7 @@ impl<'a> Parser<'a> {
                             if lexical && name == "let" {
                                 return Err(self.err("'let' is not a valid lexical binding name"));
                             }
-                            if (self.in_async || self.in_static_block) && name == "await" {
+                            if self.await_reserved() && name == "await" {
                                 return Err(self.err(
                                     "'await' is not a valid binding name in an async function",
                                 ));
@@ -2801,9 +2879,11 @@ impl<'a> Parser<'a> {
                     let outer_async = self.in_async;
                     let outer_generator = self.in_generator;
                     let outer_static = self.in_static_block;
+                    let outer_module_top = self.module_top;
                     self.in_async = false;
                     self.in_generator = false;
                     self.in_static_block = true;
+                    self.module_top = false;
                     // Static-block function declarations are block-level
                     // bindings, so the statement loop needs the same
                     // Annex-B-position lookahead bare blocks use — the
@@ -2821,6 +2901,7 @@ impl<'a> Parser<'a> {
                     self.in_async = outer_async;
                     self.in_generator = outer_generator;
                     self.in_static_block = outer_static;
+                    self.module_top = outer_module_top;
                     let body: Vec<Stmt> = body_result?;
                     self.expect(Tok::RBrace, "'}'")?;
                     elements.push(ClassElement::StaticBlock { body });

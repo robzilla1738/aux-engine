@@ -404,11 +404,16 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn run(&mut self, main: u32) -> Result<EvalOutcome, VmError> {
-        let script_result = self.push_script(main).and_then(|()| self.run_loop());
+        let async_promise = match self.push_script(main) {
+            Ok(promise) => promise,
+            Err(fail) => return Err(self.fail_to_vm(fail)),
+        };
+        let script_result = self.run_loop();
         // ECMA-262 §27.2 jobs are checkpointed after the outermost script, even
         // when that script completed abruptly. Promise reaction jobs catch script
         // exceptions into their derived promise; a drain error here is therefore
-        // a host failure or an abrupt custom capability call.
+        // a host failure or an abrupt custom capability call. An async module
+        // suspends on `await using` disposal and resumes from those jobs.
         let drain_result = self.drain_microtasks();
         if let Err(fail) = drain_result {
             return Err(self.fail_to_vm(fail));
@@ -416,7 +421,14 @@ impl<'gc> Interp<'gc> {
         if let Err(fail) = script_result {
             return Err(self.fail_to_vm(fail));
         }
-        let value = self.returned.unwrap_or_else(Val::undef);
+        let value = if let Some(promise) = async_promise {
+            match self.async_evaluation_value(promise) {
+                Ok(value) => value,
+                Err(fail) => return Err(self.fail_to_vm(fail)),
+            }
+        } else {
+            self.returned.unwrap_or_else(Val::undef)
+        };
         let type_of = self
             .type_name(value)
             .map_err(|fail| self.fail_to_vm(fail))?;
@@ -434,8 +446,13 @@ impl<'gc> Interp<'gc> {
         })
     }
 
-    fn push_script(&mut self, main: u32) -> Result<(), Fail<'gc>> {
+    fn push_script(&mut self, main: u32) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
         let meta = self.meta(main)?;
+        let async_promise = if meta.is_async {
+            Some(self.new_async_promise()?)
+        } else {
+            None
+        };
         self.envs.clear();
         self.envs.push(self.lexical);
         self.arg_stack.clear();
@@ -467,7 +484,7 @@ impl<'gc> Interp<'gc> {
             in_function: false,
             super_property: false,
             super_call: false,
-            async_promise: None,
+            async_promise,
             generator: None,
             async_suspended: false,
             arg_base: 0,
@@ -475,7 +492,7 @@ impl<'gc> Interp<'gc> {
         });
         self.returned = None;
         self.throw_floor = 0;
-        Ok(())
+        Ok(async_promise)
     }
 
     fn run_loop(&mut self) -> Result<(), Fail<'gc>> {

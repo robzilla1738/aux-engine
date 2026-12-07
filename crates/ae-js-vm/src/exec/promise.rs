@@ -1912,6 +1912,30 @@ impl<'gc> Interp<'gc> {
     /// flattened into a GC cell, attached as the fulfillment and rejection
     /// reactions, removed from the Rust control stack, and the async result
     /// promise is delivered as the original call result.
+    /// The fulfillment value of an async module evaluation, or the rejection
+    /// as a throw. The promise is the script frame's result promise.
+    pub(crate) fn async_evaluation_value(
+        &mut self,
+        promise: Gc<'gc, JsCell>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        let (state, imm, raw) = {
+            let cell = self.scope.get(promise).map_err(fail_gc)?;
+            (
+                cell.primitive_id,
+                cell.promise_result.imm,
+                cell.promise_result.edge.raw().raw(),
+            )
+        };
+        let value = self.value_from_parts(imm, raw)?;
+        if state == PROMISE_FULFILLED {
+            return Ok(value);
+        }
+        if state == PROMISE_REJECTED {
+            return Err(Fail::Throw(value));
+        }
+        Err(host("module evaluation did not settle"))
+    }
+
     pub(crate) fn op_await(&mut self, dst: u32, src: u32) -> Result<(), Fail<'gc>> {
         let value = self.read_reg(src)?;
         let intrinsic = Val::from_cell(self.promise_ctor);

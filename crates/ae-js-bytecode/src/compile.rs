@@ -6,8 +6,9 @@
 use std::fmt;
 
 use ae_js_syntax::{
-    AssignOp, BinOp, Binding, Class, ClassElement, Expr, ForInit, ForLeft, Func, MethodKind,
-    NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase, UnaryOp, UpdateOp, VarDecl, VarKind,
+    Arg, AssignOp, BinOp, Binding, Class, ClassElement, Expr, ForInit, ForLeft, Func, MethodKind,
+    NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase, TemplatePart, UnaryOp, UpdateOp,
+    VarDecl, VarKind,
 };
 
 use crate::op::{
@@ -89,13 +90,15 @@ pub fn compile_script_eval(
     // Block, loop, or function body — the bare Script statement list is not
     // a valid container, whether reached directly or through eval.
     for stmt in &script.body {
-        if matches!(
-            stmt,
-            Stmt::Var {
-                kind: VarKind::Using | VarKind::AwaitUsing,
-                ..
-            }
-        ) {
+        if !script.module
+            && matches!(
+                stmt,
+                Stmt::Var {
+                    kind: VarKind::Using | VarKind::AwaitUsing,
+                    ..
+                }
+            )
+        {
             return Err(err(
                 "using declarations are not allowed at the top level of a script",
             ));
@@ -122,7 +125,7 @@ pub fn compile_script_eval(
         length: 0,
         strict: script.strict,
         arrow: false,
-        is_async: false,
+        is_async: script.module && module_body_awaits(&script.body),
         is_generator: false,
         derived: false,
         class_ctor: false,
@@ -142,6 +145,185 @@ pub fn compile_script_eval(
         functions: compiler.functions,
         main: 0,
     })
+}
+
+/// A module evaluation is async when its own body awaits. Nested functions
+/// are separate async functions and do not make the module itself async.
+fn module_body_awaits(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_awaits)
+}
+
+fn stmt_awaits(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Var { kind, decls } => {
+            matches!(kind, VarKind::AwaitUsing)
+                || decls
+                    .iter()
+                    .any(|decl| decl.init.as_ref().is_some_and(expr_awaits))
+        }
+        Stmt::Block(body) => module_body_awaits(body),
+        Stmt::Expr(expr) | Stmt::Throw(expr) => expr_awaits(expr),
+        Stmt::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_awaits(test)
+                || stmt_awaits(consequent)
+                || alternate.as_deref().is_some_and(stmt_awaits)
+        }
+        Stmt::While { test, body } | Stmt::Do { body, test } => {
+            expr_awaits(test) || stmt_awaits(body)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_ref().is_some_and(for_init_awaits)
+                || test.as_ref().is_some_and(expr_awaits)
+                || update.as_ref().is_some_and(expr_awaits)
+                || stmt_awaits(body)
+        }
+        Stmt::ForIn { left, right, body } => {
+            for_left_awaits(left) || expr_awaits(right) || stmt_awaits(body)
+        }
+        Stmt::ForOf {
+            left,
+            right,
+            body,
+            is_await,
+        } => *is_await || for_left_awaits(left) || expr_awaits(right) || stmt_awaits(body),
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            module_body_awaits(block)
+                || handler
+                    .as_ref()
+                    .is_some_and(|catch| module_body_awaits(&catch.body))
+                || finalizer
+                    .as_ref()
+                    .is_some_and(|body| module_body_awaits(body))
+        }
+        Stmt::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_awaits(discriminant)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(expr_awaits) || module_body_awaits(&case.body)
+                })
+        }
+        Stmt::Label { body, .. } | Stmt::With { body, .. } => stmt_awaits(body),
+        Stmt::Return(expr) => expr.as_ref().is_some_and(expr_awaits),
+        Stmt::Function { .. }
+        | Stmt::Class(_)
+        | Stmt::Empty
+        | Stmt::Continue(_)
+        | Stmt::Break(_)
+        | Stmt::Debugger => false,
+    }
+}
+
+fn for_left_awaits(left: &ForLeft) -> bool {
+    match left {
+        ForLeft::Decl {
+            kind: VarKind::AwaitUsing,
+            ..
+        } => true,
+        ForLeft::Decl { .. } => false,
+        ForLeft::Expr(expr) => expr_awaits(expr),
+    }
+}
+
+fn for_init_awaits(init: &ForInit) -> bool {
+    match init {
+        ForInit::Decl { kind, decls } => {
+            matches!(kind, VarKind::AwaitUsing)
+                || decls
+                    .iter()
+                    .any(|decl| decl.init.as_ref().is_some_and(expr_awaits))
+        }
+        ForInit::Expr(expr) => expr_awaits(expr),
+    }
+}
+
+fn expr_awaits(expr: &Expr) -> bool {
+    match expr {
+        Expr::Await(_) => true,
+        Expr::Function(_) | Expr::Arrow(_) | Expr::Class(_) => false,
+        Expr::Paren(inner)
+        | Expr::Unary {
+            argument: inner, ..
+        }
+        | Expr::Update {
+            argument: inner, ..
+        }
+        | Expr::Spread(inner) => expr_awaits(inner),
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            expr_awaits(left) || expr_awaits(right)
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => expr_awaits(test) || expr_awaits(consequent) || expr_awaits(alternate),
+        Expr::Array(elements) => elements.iter().flatten().any(expr_awaits),
+        Expr::Sequence(exprs) => exprs.iter().any(expr_awaits),
+        Expr::Call {
+            callee, arguments, ..
+        }
+        | Expr::New {
+            callee, arguments, ..
+        } => expr_awaits(callee) || arguments.iter().any(arg_awaits),
+        Expr::Member {
+            object, property, ..
+        } => expr_awaits(object) || expr_awaits(property),
+        Expr::Yield { value, .. } => value.as_deref().is_some_and(expr_awaits),
+        Expr::Object(props) => props.iter().any(|prop| match prop {
+            ObjProp::Value { key, value, .. } => key_awaits(key) || expr_awaits(value),
+            ObjProp::Method { key, .. } => key_awaits(key),
+            ObjProp::Spread(expr) => expr_awaits(expr),
+        }),
+        Expr::Template(parts) => parts.iter().any(template_awaits),
+        Expr::TaggedTemplate { tag, parts } => {
+            expr_awaits(tag) || parts.iter().any(template_awaits)
+        }
+        Expr::Ident(_)
+        | Expr::PrivateName(_)
+        | Expr::This
+        | Expr::Super
+        | Expr::NewTarget
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::BigInt(_)
+        | Expr::String { .. }
+        | Expr::Regex { .. } => false,
+    }
+}
+
+fn arg_awaits(arg: &Arg) -> bool {
+    match arg {
+        Arg::Expr(expr) | Arg::Spread(expr) => expr_awaits(expr),
+    }
+}
+
+fn template_awaits(part: &TemplatePart) -> bool {
+    match part {
+        TemplatePart::Expr(expr) => expr_awaits(expr),
+        TemplatePart::Text { .. } => false,
+    }
+}
+
+fn key_awaits(key: &PropKey) -> bool {
+    match key {
+        PropKey::Computed(expr) => expr_awaits(expr),
+        PropKey::Ident(_) | PropKey::Private(_) | PropKey::String(_) | PropKey::Number(_) => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5871,5 +6053,28 @@ fn param_binding_names(binding: &Binding, out: &mut Vec<String>) {
                 param_binding_names(rest, out);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod module_await_tests {
+    use super::compile_script;
+
+    #[test]
+    fn for_await_using_marks_the_module_async() -> Result<(), String> {
+        let script = ae_js_syntax::parse_module("for (await using x of y) {}")
+            .map_err(|err| err.to_string())?;
+        if !script.module {
+            return Err("parsed module was not marked as a module".to_owned());
+        }
+        let program = compile_script(&script).map_err(|err| err.to_string())?;
+        let main = program
+            .functions
+            .get(usize::try_from(program.main).map_err(|err| err.to_string())?)
+            .ok_or_else(|| "missing main function".to_owned())?;
+        if !main.is_async {
+            return Err("module for-of await using must evaluate asynchronously".to_owned());
+        }
+        Ok(())
     }
 }

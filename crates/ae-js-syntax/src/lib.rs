@@ -65,7 +65,9 @@ mod lex;
 mod parse;
 
 pub use ast::*;
-pub use parse::{SyntaxError, parse_dynamic_function, parse_script, parse_script_with_strict};
+pub use parse::{
+    SyntaxError, parse_dynamic_function, parse_module, parse_script, parse_script_with_strict,
+};
 
 #[cfg(test)]
 mod tests {
@@ -194,6 +196,43 @@ mod tests {
         assert!(script("077n;").is_err());
         assert!(script("0b12n;").is_err());
         assert!(script("1nx;").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn module_for_await_using_is_a_for_of_declaration() -> Result<(), SyntaxError> {
+        let parsed = parse_module("for (await using x of y) {}")?;
+        assert!(matches!(
+            parsed.body.first(),
+            Some(Stmt::ForOf {
+                is_await: false,
+                left: ForLeft::Decl {
+                    kind: VarKind::AwaitUsing,
+                    binding: Binding::Ident(name),
+                },
+                ..
+            }) if name == "x"
+        ));
+        assert!(parse_module("function f() { for (await using x of y) {} }").is_err());
+        assert!(parse_script("for (await using x of y) {}").is_err());
+        let looped = parse_module(
+            "function resource(id) { return { id: id }; }
+            for (await using x of [resource(1)]) { x; }",
+        )?;
+        assert!(
+            looped.body.iter().any(|stmt| matches!(
+                stmt,
+                Stmt::ForOf {
+                    is_await: false,
+                    left: ForLeft::Decl {
+                        kind: VarKind::AwaitUsing,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "module for-await-using parsed as {looped:?}"
+        );
         Ok(())
     }
 }

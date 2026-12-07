@@ -2844,4 +2844,28 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn module_for_await_using_disposes_each_iteration_binding() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // Each iteration gets its own binding, and `@@asyncDispose` runs
+        // before the next iteration's body. A shared binding would make every
+        // closure return the last id, and disposal after the loop would leave
+        // the second body seeing an empty log.
+        let result = realm.eval_module(
+            "var log = [];
+            function resource(id) {
+              return { id: id, [Symbol.asyncDispose]() { log.push('d' + id); } };
+            }
+            var seen = [];
+            var closed = [];
+            for (await using x of [resource(1), resource(2), resource(3)]) {
+              seen.push(log.join('-') + ':b' + x.id);
+              closed.push(function () { return x.id; });
+            }
+            seen.join(',') + '|' + log.join(',') + '|' + closed[0]() + closed[1]() + closed[2]()",
+        )?;
+        assert_eq!(result.value, ":b1,d1:b2,d1-d2:b3|d1,d2,d3|123");
+        Ok(())
+    }
 }

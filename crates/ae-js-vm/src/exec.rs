@@ -17,7 +17,7 @@ use ae_gc::{
 };
 use ae_jit_masm::thread_dispatch;
 use ae_js_bytecode::{Program, compile_script, rebase};
-use ae_js_syntax::parse_script;
+use ae_js_syntax::{parse_module, parse_script};
 
 use crate::WebStorageHost;
 use crate::bigint::BigInt;
@@ -215,6 +215,23 @@ impl Realm {
     /// Syntax, compile, exception, or host failure.
     pub fn eval(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
         let script = parse_script(source).map_err(|err| VmError::Syntax(err.to_string()))?;
+        self.eval_script(script)
+    }
+
+    /// Parse `source` as a module, then compile, link, and run it.
+    ///
+    /// A module whose body awaits — including `for (await using …)` disposal —
+    /// is an async evaluation. Import and export declarations are rejected
+    /// by the parser.
+    ///
+    /// # Errors
+    /// Syntax, compile, exception, or host failure.
+    pub fn eval_module(&mut self, source: &str) -> Result<EvalOutcome, VmError> {
+        let script = parse_module(source).map_err(|err| VmError::Syntax(err.to_string()))?;
+        self.eval_script(script)
+    }
+
+    fn eval_script(&mut self, script: ae_js_syntax::Script) -> Result<EvalOutcome, VmError> {
         let compiled = compile_script(&script).map_err(|err| VmError::Compile(err.to_string()))?;
         let main = link(&mut self.program, compiled)?;
         let symbols = std::mem::take(&mut self.symbols);

@@ -10195,6 +10195,7 @@ impl<'gc> Interp<'gc> {
         let script = ae_js_syntax::Script {
             body: vec![ae_js_syntax::Stmt::Expr(ae_js_syntax::Expr::Function(func))],
             strict: false,
+            module: false,
         };
         let compiled = compile_script_with_super(&script, false, false, false)
             .map_err(|err| self.syntax_error(&err.to_string()))?;

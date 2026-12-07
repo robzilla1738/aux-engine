@@ -663,4 +663,7 @@ pub struct Script {
     pub body: Vec<Stmt>,
     /// `"use strict"` prologue or an inherited strict context.
     pub strict: bool,
+    /// Parsed with the Module goal. Always strict. `await` is reserved, and
+    /// `await using` is legal at the top level.
+    pub module: bool,
 }

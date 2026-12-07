@@ -2819,4 +2819,29 @@ mod tests {
         assert_eq!(eval(&mut realm, "objectResultsOk")?, "true");
         Ok(())
     }
+
+    #[test]
+    fn with_call_resolves_a_proxy_binding_once() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        // A missing with-binding consults `has` once and does not read
+        // @@unscopables (ECMA-262 object-environment HasBinding).
+        assert_eq!(
+            eval(
+                &mut realm,
+                "var log = []; var proxy = new Proxy({}, { has(t, pk) { log.push('has:' + String(pk)); return Reflect.has(t, pk); }, get(t, pk, r) { log.push('get:' + String(pk)); return Reflect.get(t, pk, r); } }); with (proxy) { Object(); } log.join(',')"
+            )?,
+            "has:Object"
+        );
+        // A present binding is HasBinding (`has`, then @@unscopables) followed
+        // by one GetBindingValue (`has`, then `get`). The call does not
+        // resolve the name a second time.
+        assert_eq!(
+            eval(
+                &mut realm,
+                "log = []; var present = new Proxy({ Object }, { has(t, pk) { log.push('has:' + String(pk)); return Reflect.has(t, pk); }, get(t, pk, r) { log.push('get:' + String(pk)); return Reflect.get(t, pk, r); } }); with (present) { Object(); } log.join(',')"
+            )?,
+            "has:Object,get:Symbol(Symbol.unscopables),has:Object,get:Object"
+        );
+        Ok(())
+    }
 }

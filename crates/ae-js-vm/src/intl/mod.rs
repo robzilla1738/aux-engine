@@ -225,6 +225,34 @@ pub(crate) fn install<'gc>(
 }
 
 // ---------------------------------------------------------------------------
+// Locale-sensitive ECMA-262 built-ins (ECMA-402 §17–§20)
+
+/// Spec: ECMA-402 §18.2.1 Number.prototype.toLocaleString and §19.1.1
+/// BigInt.prototype.toLocaleString — `value` is the receiver's primitive.
+pub(crate) fn number_to_locale_string<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+    locales: Val<'gc>,
+    options: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let slots = number::initialize(vm, locales, options)?;
+    let numeric = number::to_intl_mathematical_value(vm, value)?;
+    vm.new_string(&parts_text(&number::Formatter::new(&slots).format(&numeric)))
+}
+
+/// Spec: ECMA-402 §17.1.1 String.prototype.localeCompare.
+pub(crate) fn locale_compare<'gc>(
+    vm: &mut Interp<'gc>,
+    left: &str,
+    right: &str,
+    locales: Val<'gc>,
+    options: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let slots = collator::initialize(vm, locales, options)?;
+    collator::compare(&slots, left, right).map(Val::number).map_err(crate::exec::host)
+}
+
+// ---------------------------------------------------------------------------
 // Object model helpers
 
 /// Holder key of `%Function.prototype%`, for functions created at run time.

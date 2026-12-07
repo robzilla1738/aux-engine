@@ -3339,7 +3339,11 @@ pub(crate) fn call<'gc>(
         N_BIGINT_VALUE_OF => vm.bigint_of(this),
         N_BIGINT_TO_STRING => bigint_to_string(vm, this, arg(0)),
         // ECMA-262 §21.2.3.2 permits decimal formatting when ECMA-402 is absent.
-        N_BIGINT_TO_LOCALE_STRING => bigint_to_string(vm, this, Val::undef()),
+        // Spec: ECMA-402 §19.1.1 BigInt.prototype.toLocaleString.
+        N_BIGINT_TO_LOCALE_STRING => {
+            let primitive = vm.bigint_of(this)?;
+            crate::intl::number_to_locale_string(vm, primitive, arg(0), arg(1))
+        }
         N_BIGINT_AS_INT_N => bigint_as_n(vm, arg(0), arg(1), true),
         N_BIGINT_AS_UINT_N => bigint_as_n(vm, arg(0), arg(1), false),
         N_PROXY => proxy_ctor(vm, arg(0), arg(1), construct),
@@ -3527,7 +3531,11 @@ pub(crate) fn call<'gc>(
         N_ARR_UNSHIFT => array_unshift(vm, this, args),
         N_ARR_JOIN => array_join(vm, this, arg(0)),
         N_ARR_TO_LOCALE_STRING => array_to_locale_string(vm, this),
-        N_NUM_TO_LOCALE_STRING => number_to_locale_string(vm, this),
+        // Spec: ECMA-402 §18.2.1 Number.prototype.toLocaleString.
+        N_NUM_TO_LOCALE_STRING => {
+            let number = vm.number_of(this)?;
+            crate::intl::number_to_locale_string(vm, Val::number(number), arg(0), arg(1))
+        }
         N_ARR_TO_STRING => array_to_string(vm, this),
         N_ARR_MAP => array_map(vm, this, arg(0), arg(1)),
         N_ARR_FILTER => array_filter(vm, this, arg(0), arg(1)),
@@ -3772,7 +3780,7 @@ pub(crate) fn call<'gc>(
         N_ITER_IDENTITY => Ok(this),
         N_STR_REPEAT => str_repeat(vm, this, arg(0)),
         N_STR_CODE_POINT_AT => str_code_point_at(vm, this, arg(0)),
-        N_STR_LOCALE_COMPARE => str_locale_compare(vm, this, arg(0)),
+        N_STR_LOCALE_COMPARE => str_locale_compare(vm, this, arg(0), arg(1), arg(2)),
         N_STR_RAW => str_raw(vm, args),
         N_STR_PAD_START => str_pad(vm, this, arg(0), arg(1), true),
         N_STR_PAD_END => str_pad(vm, this, arg(0), arg(1), false),
@@ -4594,14 +4602,6 @@ fn array_to_locale_string<'gc>(
         index += 1;
     }
     vm.new_string(&out)
-}
-/// `Number.prototype.toLocaleString` (ECMA-262 §21.1.3.4): with no locale
-/// negotiation support the default-locale rendering is the decimal one.
-fn number_to_locale_string<'gc>(
-    vm: &mut Interp<'gc>,
-    this: Val<'gc>,
-) -> Result<Val<'gc>, Fail<'gc>> {
-    number_to_string_impl(vm, this, Val::undef(), true)
 }
 fn number_to_string_impl<'gc>(
     vm: &mut Interp<'gc>,
@@ -8109,18 +8109,15 @@ fn str_locale_compare<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
     that: Val<'gc>,
+    locales: Val<'gc>,
+    options: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     if vm.is_nullish(this) {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
-    let a = utf16(&vm.string_of(this)?);
-    let b = utf16(&vm.to_string(that)?);
-    let order = a.cmp(&b);
-    Ok(Val::number(match order {
-        std::cmp::Ordering::Less => -1.0,
-        std::cmp::Ordering::Equal => 0.0,
-        std::cmp::Ordering::Greater => 1.0,
-    }))
+    let a = vm.to_string(this)?;
+    let b = vm.to_string(that)?;
+    crate::intl::locale_compare(vm, &a, &b, locales, options)
 }
 
 /// Spec: ECMA-262 §22.1.3.15/16 — String.prototype.padStart/padEnd.

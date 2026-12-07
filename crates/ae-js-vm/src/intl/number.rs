@@ -1163,6 +1163,7 @@ impl<'a> Formatter<'a> {
                 kind: "approximatelySign",
                 text: APPROXIMATELY_SIGN.to_owned(),
                 source: Some("shared"),
+                unit: None,
             }];
             for part in &mut first {
                 part.source = Some("shared");
@@ -1190,6 +1191,7 @@ impl<'a> Formatter<'a> {
             kind: "literal",
             text: separator,
             source: Some("shared"),
+            unit: None,
         });
         out.extend(second);
         out

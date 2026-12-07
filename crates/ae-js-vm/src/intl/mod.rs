@@ -28,6 +28,7 @@ mod collator;
 mod digits;
 pub(crate) mod datetime;
 mod display;
+mod duration;
 mod list;
 mod locale;
 mod number;
@@ -90,6 +91,7 @@ pub(crate) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         _ if (N_INTL_BASE + 700..relative::N_END).contains(&id) => relative::call(vm, id, c),
         _ if (N_INTL_BASE + 800..display::N_END).contains(&id) => display::call(vm, id, c),
         _ if (N_INTL_BASE + 900..datetime::N_END).contains(&id) => datetime::call(vm, id, c),
+        _ if (N_INTL_BASE + 1000..duration::N_END).contains(&id) => duration::call(vm, id, c),
         _ => Err(crate::exec::host(format!("unknown Intl native {id}"))),
     }
 }
@@ -221,6 +223,7 @@ pub(crate) fn install<'gc>(
     relative::install(&mut boot, intl)?;
     display::install(&mut boot, intl)?;
     datetime::install(&mut boot, intl)?;
+    duration::install(&mut boot, intl)?;
     Ok(intl)
 }
 
@@ -293,6 +296,9 @@ pub(crate) struct FPart {
     pub(crate) kind: &'static str,
     pub(crate) text: String,
     pub(crate) source: Option<&'static str>,
+    /// The `unit` field of a part, when it differs per part
+    /// (DurationFormat).
+    pub(crate) unit: Option<&'static str>,
 }
 
 impl FPart {
@@ -301,6 +307,7 @@ impl FPart {
             kind,
             text: text.into(),
             source: None,
+            unit: None,
         }
     }
 }
@@ -319,8 +326,8 @@ pub(crate) fn parts_array<'gc>(vm: &mut Interp<'gc>, parts: &[FPart], unit: Opti
         let object = vm.new_object()?;
         set_string(vm, object, "type", part.kind)?;
         set_string(vm, object, "value", &part.text)?;
-        if let Some(unit) = unit
-            && part.kind != "literal"
+        if let Some(unit) = part.unit.or(unit)
+            && (part.kind != "literal" || part.unit.is_some())
         {
             set_string(vm, object, "unit", unit)?;
         }

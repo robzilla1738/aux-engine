@@ -36,7 +36,7 @@ pub(super) fn install<'gc>(boot: &mut Boot<'_, 'gc>, intl: Gc<'gc, JsCell>) -> R
 
 /// Spec: ECMA-402 §14.5.2 FormatList / §14.5.1 CreatePartsFromList over
 /// the CLDR pattern of the given locale, type and style.
-pub(crate) fn format_list(locale: &str, kind: &str, style: &str, items: &[String]) -> Vec<FPart> {
+pub(crate) fn format_list(locale: &str, kind: &str, style: &str, items: &[String]) -> Result<Vec<FPart>, String> {
     let locale = locale.parse::<Locale>().unwrap_or(Locale::UNKNOWN);
     let options = ListFormatterOptions::default().with_length(match style {
         "short" => ListLength::Short,
@@ -49,16 +49,14 @@ pub(crate) fn format_list(locale: &str, kind: &str, style: &str, items: &[String
         "unit" => ListFormatter::try_new_unit(prefs, options),
         _ => ListFormatter::try_new_and(prefs, options),
     };
-    let Ok(formatter) = formatter else {
-        return items.iter().map(|item| FPart::new("element", item.as_str())).collect();
-    };
+    let formatter = formatter.map_err(|error| format!("list pattern data is unavailable: {error}"))?;
     let (text, mut spans) = write_parts(&formatter.format(items.iter().map(String::as_str)));
     spans.sort_unstable_by_key(|(start, _, _)| *start);
-    spans
+    Ok(spans
         .into_iter()
         .filter(|(start, end, _)| end > start)
         .map(|(start, end, name)| FPart::new(if name == "element" { "element" } else { "literal" }, &text[start..end]))
-        .collect()
+        .collect())
 }
 
 /// Spec: ECMA-402 §14.5.3 StringListFromIterable.
@@ -111,7 +109,8 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_FORMAT | N_FORMAT_TO_PARTS => {
             let slots = require_slots(vm, c.this, SVC_LIST_FORMAT, "Intl.ListFormat.prototype.format")?;
             let items = string_list(vm, c.arg(0))?;
-            let parts = format_list(slot(&slots, "dataLocale"), slot(&slots, "type"), slot(&slots, "style"), &items);
+            let parts = format_list(slot(&slots, "dataLocale"), slot(&slots, "type"), slot(&slots, "style"), &items)
+                .map_err(crate::exec::host)?;
             if id == N_FORMAT {
                 vm.new_string(&parts_text(&parts))
             } else {

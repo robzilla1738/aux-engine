@@ -12,7 +12,9 @@ use temporal_rs::{
     ZonedDateTime,
 };
 
-use super::fields::{Bag, Want, calendar_of_bag, integer_if_integral, read_bag};
+use super::fields::{
+    Bag, Want, calendar_of_bag, check_calendar_annotation, integer_if_integral, read_bag,
+};
 use super::options::{disambiguation, offset, options_object, overflow};
 use super::{TemporalSlot, ok, slot_of};
 use crate::exec::{Fail, Hint, Interp, Val};
@@ -220,6 +222,7 @@ pub(crate) fn to_date<'gc>(
         return ok(vm, date);
     }
     let text = require_string(vm, item, "date")?;
+    check_calendar_annotation(vm, &text)?;
     let parsed = ParsedDate::from_utf8(text.as_bytes());
     let parsed = ok(vm, parsed)?;
     let options = options_object(vm, options)?;
@@ -259,6 +262,7 @@ pub(crate) fn to_date_time<'gc>(
         return ok(vm, date_time);
     }
     let text = require_string(vm, item, "date-time")?;
+    check_calendar_annotation(vm, &text)?;
     let parsed = ParsedDateTime::from_utf8(text.as_bytes());
     let parsed = ok(vm, parsed)?;
     let options = options_object(vm, options)?;
@@ -291,6 +295,7 @@ pub(crate) fn to_year_month<'gc>(
         return ok(vm, year_month);
     }
     let text = require_string(vm, item, "year-month")?;
+    check_calendar_annotation(vm, &text)?;
     let parsed = ParsedDate::year_month_from_utf8(text.as_bytes());
     let parsed = ok(vm, parsed)?;
     let options = options_object(vm, options)?;
@@ -333,6 +338,7 @@ pub(crate) fn to_month_day<'gc>(
         return ok(vm, month_day);
     }
     let text = require_string(vm, item, "month-day")?;
+    check_calendar_annotation(vm, &text)?;
     let parsed = ParsedDate::month_day_from_utf8(text.as_bytes());
     let parsed = ok(vm, parsed)?;
     let options = options_object(vm, options)?;
@@ -384,6 +390,7 @@ pub(crate) fn to_zoned<'gc>(
         return ok(vm, zoned);
     }
     let text = require_string(vm, item, "zoned date-time")?;
+    check_calendar_annotation(vm, &text)?;
     let parsed =
         ParsedZonedDateTime::from_utf8_with_provider(text.as_bytes(), &*COMPILED_TZ_PROVIDER);
     let parsed = ok(vm, parsed)?;
@@ -443,6 +450,7 @@ pub(crate) fn relative_to<'gc>(
         return ok(vm, zoned).map(|zoned| Some(RelativeTo::ZonedDateTime(zoned)));
     }
     let text = require_string(vm, value, "relativeTo")?;
+    check_calendar_annotation(vm, &text)?;
     let relative = RelativeTo::try_from_str_with_provider(&text, &*COMPILED_TZ_PROVIDER);
     ok(vm, relative).map(Some)
 }

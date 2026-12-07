@@ -812,6 +812,80 @@ mod tests {
     }
 
     #[test]
+    fn zoned_date_time_with_prefers_the_receiver_offset_by_default() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let cases = [
+            // A change that crosses a DST boundary keeps the wall-clock time
+            // and takes the zone's offset at the new date.
+            (
+                "Temporal.ZonedDateTime.from('2024-01-15T12:00[America/Vancouver]')\
+                 .with({month: 7}).toString()",
+                "2024-07-15T12:00:00-07:00[America/Vancouver]",
+            ),
+            // A wall-clock time inside the spring-forward gap resolves with
+            // the `compatible` disambiguation.
+            (
+                "Temporal.ZonedDateTime.from('2024-03-10T12:00[America/Vancouver]')\
+                 .with({hour: 2, minute: 30}).toString()",
+                "2024-03-10T03:30:00-07:00[America/Vancouver]",
+            ),
+            // In the repeated fall-back hour the receiver's offset selects
+            // the matching occurrence.
+            (
+                "Temporal.ZonedDateTime.from('2024-11-03T01:30-08:00[America/Vancouver]')\
+                 .with({minute: 45}).toString()",
+                "2024-11-03T01:45:00-08:00[America/Vancouver]",
+            ),
+            (
+                "Temporal.ZonedDateTime.from('2024-01-15T12:00[America/Vancouver]')\
+                 .with({month: 7}, {offset: 'ignore'}).toString()",
+                "2024-07-15T12:00:00-07:00[America/Vancouver]",
+            ),
+            (
+                "Temporal.ZonedDateTime.from('2024-01-15T12:00[America/Vancouver]')\
+                 .with({month: 7, offset: '-08:00'}, {offset: 'use'}).toString()",
+                "2024-07-15T13:00:00-07:00[America/Vancouver]",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+        }
+        assert_throws(
+            &mut realm,
+            "Temporal.ZonedDateTime.from('2024-01-15T12:00[America/Vancouver]')\
+             .with({month: 7}, {offset: 'reject'})",
+            "RangeError",
+        )
+    }
+
+    #[test]
+    fn bare_islamic_calendar_identifier_is_not_an_available_calendar() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        for source in [
+            "Temporal.PlainDate.from({year: 1500, month: 1, day: 1, calendar: 'islamic'})",
+            "Temporal.ZonedDateTime.from({year: 1500, month: 1, day: 1, calendar: 'islamic'})",
+            "Temporal.PlainDate.from('2024-01-01[u-ca=islamic]')",
+            "Temporal.PlainYearMonth.from('2024-01-01[u-ca=islamic]')",
+            "Temporal.ZonedDateTime.from('2024-01-01T00:00[UTC][u-ca=islamic]')",
+            "new Temporal.PlainDate(2024, 1, 1, 'Islamic')",
+            "Temporal.PlainDate.from('2024-01-01').withCalendar('islamic')",
+            "Temporal.PlainDate.from('2024-01-01').withCalendar('islamic-rgsa')",
+            "new Temporal.Duration(0, 1).total({unit: 'days', \
+             relativeTo: '2024-01-01[u-ca=islamic]'})",
+        ] {
+            assert_throws(&mut realm, source, "RangeError")?;
+        }
+        assert_eq!(
+            eval(
+                &mut realm,
+                "Temporal.PlainDate.from('2024-01-01[u-ca=islamic-tbla]').calendarId",
+            )?,
+            "islamic-tbla"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn temporal_objects_are_branded_and_described_per_spec() -> Result<(), VmError> {
         let mut realm = realm()?;
         let cases = [

@@ -163,8 +163,41 @@ pub(crate) fn calendar_from_identifier<'gc>(
     let Some(text) = vm.primitive_string(value)? else {
         return Err(vm.type_error("calendar must be a string"));
     };
-    let calendar = Calendar::try_from_utf8(text.as_bytes());
+    canonicalize_calendar(vm, text.as_bytes())
+}
+
+/// `CanonicalizeCalendar` (Temporal §12.1.1): the ASCII-lowercased identifier
+/// must be a member of `AvailableCalendars`. The Intl era and monthCode
+/// proposal's `AvailableCalendars` excludes the bare `"islamic"` identifier
+/// (and `"islamic-rgsa"`): both name a region-dependent Hijri variant that
+/// only `Intl.DateTimeFormat` may resolve through its fallback. `temporal_rs`
+/// already rejects `"islamic-rgsa"` but resolves `"islamic"` to the tabular
+/// Friday-epoch calendar, so that identifier is rejected here.
+pub(crate) fn canonicalize_calendar<'gc>(
+    vm: &mut Interp<'gc>,
+    identifier: &[u8],
+) -> Result<Calendar, Fail<'gc>> {
+    if identifier.eq_ignore_ascii_case(b"islamic") {
+        return Err(vm.range_error("unknown calendar \"islamic\""));
+    }
+    let calendar = Calendar::try_from_utf8(identifier);
     ok(vm, calendar)
+}
+
+/// Applies the `AvailableCalendars` membership test of
+/// [`canonicalize_calendar`] to the calendar annotation of an RFC 9557
+/// string that `temporal_rs` is about to parse and canonicalize itself. A
+/// string without a parsable annotation is left to the parser's own errors.
+pub(crate) fn check_calendar_annotation<'gc>(
+    vm: &mut Interp<'gc>,
+    text: &str,
+) -> Result<(), Fail<'gc>> {
+    match temporal_rs::parsers::parse_allowed_calendar_formats(text.as_bytes()) {
+        Some(annotation) if !annotation.is_empty() => {
+            canonicalize_calendar(vm, annotation).map(|_| ())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `ToTemporalCalendarIdentifier` (Temporal §12.1.4): a calendar-carrying
@@ -182,12 +215,11 @@ pub(crate) fn to_calendar<'gc>(
     let Some(text) = vm.primitive_string(value)? else {
         return Err(vm.type_error("calendar must be a string or a Temporal object with a calendar"));
     };
-    let calendar = match temporal_rs::parsers::parse_allowed_calendar_formats(text.as_bytes()) {
+    match temporal_rs::parsers::parse_allowed_calendar_formats(text.as_bytes()) {
         Some([]) => Ok(Calendar::ISO),
-        Some(annotation) => Calendar::try_from_utf8(annotation),
-        None => Calendar::try_from_utf8(text.as_bytes()),
-    };
-    ok(vm, calendar)
+        Some(annotation) => canonicalize_calendar(vm, annotation),
+        None => canonicalize_calendar(vm, text.as_bytes()),
+    }
 }
 
 /// `GetTemporalCalendarIdentifierWithISODefault` (Temporal §12.1.5).

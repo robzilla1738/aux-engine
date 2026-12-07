@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use temporal_rs::ZonedDateTime;
 use temporal_rs::fields::ZonedDateTimeFields;
-use temporal_rs::options::ToStringRoundingOptions;
+use temporal_rs::options::{OffsetDisambiguation, ToStringRoundingOptions};
 use temporal_rs::provider::{COMPILED_TZ_PROVIDER, TransitionDirection};
 
 use super::convert::{calendar_getter, number, optional_time, string, to_duration, to_zoned};
@@ -167,15 +167,24 @@ pub(crate) fn call<'gc>(
             )?;
             let options = options_object(vm, call.arg(1))?;
             let disambiguation = disambiguation(vm, options)?;
-            let offset_option = offset(vm, options)?;
+            // GetTemporalOffsetOption(resolvedOptions, ~prefer~). The
+            // fallback is applied here because `temporal_rs` treats an absent
+            // offset option as ~reject~, which is the default of
+            // ZonedDateTime.from, not of `with`.
+            let offset_option = offset(vm, options)?.unwrap_or(OffsetDisambiguation::Prefer);
             let overflow = overflow(vm, options)?;
             bag.regulate(vm, overflow)?;
             let mut fields = ZonedDateTimeFields::new();
             fields.calendar_fields = bag.calendar;
             fields.time = bag.time;
             fields.offset = bag.offset;
-            let result =
-                zoned.with_with_provider(fields, disambiguation, offset_option, overflow, provider);
+            let result = zoned.with_with_provider(
+                fields,
+                disambiguation,
+                Some(offset_option),
+                overflow,
+                provider,
+            );
             let result = ok(vm, result)?;
             new_zoned(vm, call, result)
         }

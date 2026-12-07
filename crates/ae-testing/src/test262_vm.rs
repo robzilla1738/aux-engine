@@ -507,6 +507,11 @@ fn canonical_successful_completion(completion: &JsCompletion) -> JsCompletion {
 /// metadata, and negative parse tests must not pass merely because the parser rejects an entire
 /// unimplemented production.
 fn unsupported_feature(feature: &str) -> Option<&'static str> {
+    // `Intl.Era-monthcode` names the non-ISO calendar era/monthCode semantics of Temporal. They
+    // are carried by `temporal_rs` and need no `Intl` object, so the feature is available.
+    if feature == "Intl.Era-monthcode" {
+        return None;
+    }
     if feature.starts_with("Intl.") || feature == "intl-normative-optional" {
         return Some("ECMA-402 Intl is absent from ae-js-vm");
     }
@@ -536,9 +541,46 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
     }
 }
 
+/// Maps the name of a non-computed member access (`object.name`) to the absent capability it
+/// denotes for the case being scanned.
+type MemberCapability = fn(&str) -> Option<&'static str>;
+
 fn unsupported_source_capability(case: &Test262Case) -> Option<&'static str> {
     let script = parse_script(&case.source).ok()?;
-    script.body.iter().find_map(unsupported_in_stmt)
+    let members: MemberCapability = if requires_ecma402_temporal_formatting(case) {
+        ecma402_temporal_formatting_member
+    } else {
+        |_| None
+    };
+    script
+        .body
+        .iter()
+        .find_map(|statement| unsupported_in_stmt(members, statement))
+}
+
+/// Whether `case` belongs to the ECMA-402 suite (`test/intl402`, see Test262 `INTERPRETING.md`)
+/// and exercises Temporal.
+///
+/// The Temporal proposal's amendments to ECMA-402 redefine every `Temporal.*.prototype.toLocaleString` in terms of
+/// `Intl.DateTimeFormat` (`Intl.DurationFormat` for durations). ae-js-vm implements the
+/// ECMA-262 definitions, which return the `toString` form, so ECMA-402 expectations for those
+/// methods measure an absent formatter rather than Temporal itself. The ECMA-262 suite's
+/// `toLocaleString` tests are unaffected and keep running.
+fn requires_ecma402_temporal_formatting(case: &Test262Case) -> bool {
+    case.metadata.features.contains("Temporal")
+        && case
+            .path
+            .components()
+            .any(|component| component.as_os_str() == "intl402")
+}
+
+fn ecma402_temporal_formatting_member(name: &str) -> Option<&'static str> {
+    match name {
+        "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString" => {
+            Some("ECMA-402 Temporal locale-sensitive formatting (Intl.DateTimeFormat)")
+        }
+        _ => None,
+    }
 }
 
 fn unsupported_global(name: &str) -> Option<&'static str> {
@@ -555,27 +597,36 @@ fn first_capability(
     candidates.into_iter().flatten().next()
 }
 
-fn unsupported_in_stmts(statements: &[Stmt]) -> Option<&'static str> {
-    statements.iter().find_map(unsupported_in_stmt)
+fn unsupported_in_stmts(members: MemberCapability, statements: &[Stmt]) -> Option<&'static str> {
+    statements
+        .iter()
+        .find_map(|node| unsupported_in_stmt(members, node))
 }
 
-fn unsupported_in_exprs(expressions: &[Expr]) -> Option<&'static str> {
-    expressions.iter().find_map(unsupported_in_expr)
+fn unsupported_in_exprs(members: MemberCapability, expressions: &[Expr]) -> Option<&'static str> {
+    expressions
+        .iter()
+        .find_map(|node| unsupported_in_expr(members, node))
 }
 
-fn unsupported_in_optional_expr(expression: Option<&Expr>) -> Option<&'static str> {
-    expression.and_then(unsupported_in_expr)
+fn unsupported_in_optional_expr(
+    members: MemberCapability,
+    expression: Option<&Expr>,
+) -> Option<&'static str> {
+    expression.and_then(|node| unsupported_in_expr(members, node))
 }
 
-fn unsupported_in_stmt(statement: &Stmt) -> Option<&'static str> {
+fn unsupported_in_stmt(members: MemberCapability, statement: &Stmt) -> Option<&'static str> {
     match statement {
         Stmt::Empty | Stmt::Continue(_) | Stmt::Break(_) | Stmt::Debugger => None,
-        Stmt::Block(body) => unsupported_in_stmts(body),
-        Stmt::Expr(expression) | Stmt::Throw(expression) => unsupported_in_expr(expression),
+        Stmt::Block(body) => unsupported_in_stmts(members, body),
+        Stmt::Expr(expression) | Stmt::Throw(expression) => {
+            unsupported_in_expr(members, expression)
+        }
         Stmt::Var { decls, .. } => decls.iter().find_map(|decl| {
             first_capability([
-                unsupported_in_binding(&decl.binding),
-                unsupported_in_optional_expr(decl.init.as_ref()),
+                unsupported_in_binding(members, &decl.binding),
+                unsupported_in_optional_expr(members, decl.init.as_ref()),
             ])
         }),
         Stmt::If {
@@ -583,175 +634,215 @@ fn unsupported_in_stmt(statement: &Stmt) -> Option<&'static str> {
             consequent,
             alternate,
         } => first_capability([
-            unsupported_in_expr(test),
-            unsupported_in_stmt(consequent),
-            alternate.as_deref().and_then(unsupported_in_stmt),
+            unsupported_in_expr(members, test),
+            unsupported_in_stmt(members, consequent),
+            alternate
+                .as_deref()
+                .and_then(|node| unsupported_in_stmt(members, node)),
         ]),
-        Stmt::While { test, body } => {
-            first_capability([unsupported_in_expr(test), unsupported_in_stmt(body)])
-        }
-        Stmt::Do { body, test } => {
-            first_capability([unsupported_in_stmt(body), unsupported_in_expr(test)])
-        }
+        Stmt::While { test, body } => first_capability([
+            unsupported_in_expr(members, test),
+            unsupported_in_stmt(members, body),
+        ]),
+        Stmt::Do { body, test } => first_capability([
+            unsupported_in_stmt(members, body),
+            unsupported_in_expr(members, test),
+        ]),
         Stmt::For {
             init,
             test,
             update,
             body,
         } => first_capability([
-            init.as_ref().and_then(unsupported_in_for_init),
-            unsupported_in_optional_expr(test.as_ref()),
-            unsupported_in_optional_expr(update.as_ref()),
-            unsupported_in_stmt(body),
+            init.as_ref()
+                .and_then(|node| unsupported_in_for_init(members, node)),
+            unsupported_in_optional_expr(members, test.as_ref()),
+            unsupported_in_optional_expr(members, update.as_ref()),
+            unsupported_in_stmt(members, body),
         ]),
         Stmt::ForIn { left, right, body }
         | Stmt::ForOf {
             left, right, body, ..
         } => first_capability([
-            unsupported_in_for_left(left),
-            unsupported_in_expr(right),
-            unsupported_in_stmt(body),
+            unsupported_in_for_left(members, left),
+            unsupported_in_expr(members, right),
+            unsupported_in_stmt(members, body),
         ]),
-        Stmt::Return(expression) => unsupported_in_optional_expr(expression.as_ref()),
+        Stmt::Return(expression) => unsupported_in_optional_expr(members, expression.as_ref()),
         Stmt::Try {
             block,
             handler,
             finalizer,
         } => first_capability([
-            unsupported_in_stmts(block),
+            unsupported_in_stmts(members, block),
             handler.as_ref().and_then(|catch| {
                 first_capability([
-                    catch.param.as_ref().and_then(unsupported_in_binding),
-                    unsupported_in_stmts(&catch.body),
+                    catch
+                        .param
+                        .as_ref()
+                        .and_then(|node| unsupported_in_binding(members, node)),
+                    unsupported_in_stmts(members, &catch.body),
                 ])
             }),
-            finalizer.as_deref().and_then(unsupported_in_stmts),
+            finalizer
+                .as_deref()
+                .and_then(|node| unsupported_in_stmts(members, node)),
         ]),
-        Stmt::Function { func, .. } => unsupported_in_func(func),
-        Stmt::Class(class) => unsupported_in_class(class),
+        Stmt::Function { func, .. } => unsupported_in_func(members, func),
+        Stmt::Class(class) => unsupported_in_class(members, class),
         Stmt::Switch {
             discriminant,
             cases,
         } => first_capability([
-            unsupported_in_expr(discriminant),
-            cases.iter().find_map(unsupported_in_switch_case),
+            unsupported_in_expr(members, discriminant),
+            cases
+                .iter()
+                .find_map(|node| unsupported_in_switch_case(members, node)),
         ]),
-        Stmt::Label { body, .. } => unsupported_in_stmt(body),
-        Stmt::With { object, body } => {
-            first_capability([unsupported_in_expr(object), unsupported_in_stmt(body)])
-        }
+        Stmt::Label { body, .. } => unsupported_in_stmt(members, body),
+        Stmt::With { object, body } => first_capability([
+            unsupported_in_expr(members, object),
+            unsupported_in_stmt(members, body),
+        ]),
     }
 }
 
-fn unsupported_in_for_init(init: &ForInit) -> Option<&'static str> {
+fn unsupported_in_for_init(members: MemberCapability, init: &ForInit) -> Option<&'static str> {
     match init {
         ForInit::Decl { decls, .. } => decls.iter().find_map(|decl| {
             first_capability([
-                unsupported_in_binding(&decl.binding),
-                unsupported_in_optional_expr(decl.init.as_ref()),
+                unsupported_in_binding(members, &decl.binding),
+                unsupported_in_optional_expr(members, decl.init.as_ref()),
             ])
         }),
-        ForInit::Expr(expression) => unsupported_in_expr(expression),
+        ForInit::Expr(expression) => unsupported_in_expr(members, expression),
     }
 }
 
-fn unsupported_in_for_left(left: &ForLeft) -> Option<&'static str> {
+fn unsupported_in_for_left(members: MemberCapability, left: &ForLeft) -> Option<&'static str> {
     match left {
-        ForLeft::Decl { binding, .. } => unsupported_in_binding(binding),
-        ForLeft::Expr(expression) => unsupported_in_expr(expression),
+        ForLeft::Decl { binding, .. } => unsupported_in_binding(members, binding),
+        ForLeft::Expr(expression) => unsupported_in_expr(members, expression),
     }
 }
 
-fn unsupported_in_switch_case(case: &SwitchCase) -> Option<&'static str> {
+fn unsupported_in_switch_case(
+    members: MemberCapability,
+    case: &SwitchCase,
+) -> Option<&'static str> {
     first_capability([
-        unsupported_in_optional_expr(case.test.as_ref()),
-        unsupported_in_stmts(&case.body),
+        unsupported_in_optional_expr(members, case.test.as_ref()),
+        unsupported_in_stmts(members, &case.body),
     ])
 }
 
-fn unsupported_in_binding_element(element: &BindingElement) -> Option<&'static str> {
+fn unsupported_in_binding_element(
+    members: MemberCapability,
+    element: &BindingElement,
+) -> Option<&'static str> {
     first_capability([
-        unsupported_in_binding(&element.binding),
-        unsupported_in_optional_expr(element.default.as_ref()),
+        unsupported_in_binding(members, &element.binding),
+        unsupported_in_optional_expr(members, element.default.as_ref()),
     ])
 }
 
-fn unsupported_in_binding_prop(prop: &BindingProp) -> Option<&'static str> {
+fn unsupported_in_binding_prop(
+    members: MemberCapability,
+    prop: &BindingProp,
+) -> Option<&'static str> {
     first_capability([
-        unsupported_in_prop_key(&prop.key),
-        unsupported_in_binding(&prop.binding),
-        unsupported_in_optional_expr(prop.default.as_ref()),
+        unsupported_in_prop_key(members, &prop.key),
+        unsupported_in_binding(members, &prop.binding),
+        unsupported_in_optional_expr(members, prop.default.as_ref()),
     ])
 }
 
-fn unsupported_in_binding(binding: &Binding) -> Option<&'static str> {
+fn unsupported_in_binding(members: MemberCapability, binding: &Binding) -> Option<&'static str> {
     match binding {
         Binding::Ident(_) => None,
         Binding::Array { elements, rest } => first_capability([
             elements
                 .iter()
                 .flatten()
-                .find_map(unsupported_in_binding_element),
-            rest.as_deref().and_then(unsupported_in_binding),
+                .find_map(|node| unsupported_in_binding_element(members, node)),
+            rest.as_deref()
+                .and_then(|node| unsupported_in_binding(members, node)),
         ]),
         Binding::Object { props, rest } => first_capability([
-            props.iter().find_map(unsupported_in_binding_prop),
-            rest.as_deref().and_then(unsupported_in_binding),
+            props
+                .iter()
+                .find_map(|node| unsupported_in_binding_prop(members, node)),
+            rest.as_deref()
+                .and_then(|node| unsupported_in_binding(members, node)),
         ]),
     }
 }
 
-fn unsupported_in_prop_key(key: &PropKey) -> Option<&'static str> {
+fn unsupported_in_prop_key(members: MemberCapability, key: &PropKey) -> Option<&'static str> {
     match key {
-        PropKey::Computed(expression) => unsupported_in_expr(expression),
+        PropKey::Computed(expression) => unsupported_in_expr(members, expression),
         PropKey::Ident(_) | PropKey::String(_) | PropKey::Number(_) | PropKey::Private(_) => None,
     }
 }
 
-fn unsupported_in_func(func: &Func) -> Option<&'static str> {
+fn unsupported_in_func(members: MemberCapability, func: &Func) -> Option<&'static str> {
     first_capability([
-        func.params.iter().find_map(unsupported_in_binding_element),
-        func.rest.as_deref().and_then(unsupported_in_binding),
-        unsupported_in_stmts(&func.body),
-        func.expression.as_deref().and_then(unsupported_in_expr),
+        func.params
+            .iter()
+            .find_map(|node| unsupported_in_binding_element(members, node)),
+        func.rest
+            .as_deref()
+            .and_then(|node| unsupported_in_binding(members, node)),
+        unsupported_in_stmts(members, &func.body),
+        func.expression
+            .as_deref()
+            .and_then(|node| unsupported_in_expr(members, node)),
     ])
 }
 
-fn unsupported_in_class(class: &Class) -> Option<&'static str> {
+fn unsupported_in_class(members: MemberCapability, class: &Class) -> Option<&'static str> {
     first_capability([
-        class.super_class.as_deref().and_then(unsupported_in_expr),
+        class
+            .super_class
+            .as_deref()
+            .and_then(|node| unsupported_in_expr(members, node)),
         class.elements.iter().find_map(|element| match element {
-            ClassElement::Method { key, func, .. } => {
-                first_capability([unsupported_in_prop_key(key), unsupported_in_func(func)])
-            }
-            ClassElement::Field { key, init, .. } => first_capability([
-                unsupported_in_prop_key(key),
-                unsupported_in_optional_expr(init.as_ref()),
+            ClassElement::Method { key, func, .. } => first_capability([
+                unsupported_in_prop_key(members, key),
+                unsupported_in_func(members, func),
             ]),
-            ClassElement::StaticBlock { body } => body.iter().find_map(unsupported_in_stmt),
+            ClassElement::Field { key, init, .. } => first_capability([
+                unsupported_in_prop_key(members, key),
+                unsupported_in_optional_expr(members, init.as_ref()),
+            ]),
+            ClassElement::StaticBlock { body } => body
+                .iter()
+                .find_map(|node| unsupported_in_stmt(members, node)),
         }),
     ])
 }
 
-fn unsupported_in_obj_prop(prop: &ObjProp) -> Option<&'static str> {
+fn unsupported_in_obj_prop(members: MemberCapability, prop: &ObjProp) -> Option<&'static str> {
     match prop {
-        ObjProp::Value { key, value, .. } => {
-            first_capability([unsupported_in_prop_key(key), unsupported_in_expr(value)])
-        }
-        ObjProp::Method { key, func, .. } => {
-            first_capability([unsupported_in_prop_key(key), unsupported_in_func(func)])
-        }
-        ObjProp::Spread(expression) => unsupported_in_expr(expression),
+        ObjProp::Value { key, value, .. } => first_capability([
+            unsupported_in_prop_key(members, key),
+            unsupported_in_expr(members, value),
+        ]),
+        ObjProp::Method { key, func, .. } => first_capability([
+            unsupported_in_prop_key(members, key),
+            unsupported_in_func(members, func),
+        ]),
+        ObjProp::Spread(expression) => unsupported_in_expr(members, expression),
     }
 }
 
-fn unsupported_in_arg(argument: &Arg) -> Option<&'static str> {
+fn unsupported_in_arg(members: MemberCapability, argument: &Arg) -> Option<&'static str> {
     match argument {
-        Arg::Expr(expression) | Arg::Spread(expression) => unsupported_in_expr(expression),
+        Arg::Expr(expression) | Arg::Spread(expression) => unsupported_in_expr(members, expression),
     }
 }
 
-fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
+fn unsupported_in_expr(members: MemberCapability, expression: &Expr) -> Option<&'static str> {
     match expression {
         Expr::Ident(name) => unsupported_global(name),
         Expr::This
@@ -764,26 +855,36 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
         | Expr::String { .. }
         | Expr::Regex { .. }
         | Expr::PrivateName(_) => None,
-        Expr::Array(items) => items.iter().flatten().find_map(unsupported_in_expr),
-        Expr::Object(props) => props.iter().find_map(unsupported_in_obj_prop),
-        Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => unsupported_in_expr(inner),
-        Expr::Yield { value, .. } => value.as_deref().and_then(unsupported_in_expr),
-        Expr::Function(func) | Expr::Arrow(func) => unsupported_in_func(func),
-        Expr::Class(class) => unsupported_in_class(class),
+        Expr::Array(items) => items
+            .iter()
+            .flatten()
+            .find_map(|node| unsupported_in_expr(members, node)),
+        Expr::Object(props) => props
+            .iter()
+            .find_map(|node| unsupported_in_obj_prop(members, node)),
+        Expr::Await(inner) | Expr::Paren(inner) | Expr::Spread(inner) => {
+            unsupported_in_expr(members, inner)
+        }
+        Expr::Yield { value, .. } => value
+            .as_deref()
+            .and_then(|node| unsupported_in_expr(members, node)),
+        Expr::Function(func) | Expr::Arrow(func) => unsupported_in_func(members, func),
+        Expr::Class(class) => unsupported_in_class(members, class),
         Expr::Unary { argument, .. } | Expr::Update { argument, .. } => {
-            unsupported_in_expr(argument)
+            unsupported_in_expr(members, argument)
         }
-        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
-            first_capability([unsupported_in_expr(left), unsupported_in_expr(right)])
-        }
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => first_capability([
+            unsupported_in_expr(members, left),
+            unsupported_in_expr(members, right),
+        ]),
         Expr::Conditional {
             test,
             consequent,
             alternate,
         } => first_capability([
-            unsupported_in_expr(test),
-            unsupported_in_expr(consequent),
-            unsupported_in_expr(alternate),
+            unsupported_in_expr(members, test),
+            unsupported_in_expr(members, consequent),
+            unsupported_in_expr(members, alternate),
         ]),
         Expr::Call {
             callee, arguments, ..
@@ -791,21 +892,32 @@ fn unsupported_in_expr(expression: &Expr) -> Option<&'static str> {
         | Expr::New {
             callee, arguments, ..
         } => first_capability([
-            unsupported_in_expr(callee),
-            arguments.iter().find_map(unsupported_in_arg),
+            unsupported_in_expr(members, callee),
+            arguments
+                .iter()
+                .find_map(|node| unsupported_in_arg(members, node)),
         ]),
         Expr::Member {
-            object, property, ..
-        } => first_capability([unsupported_in_expr(object), unsupported_in_expr(property)]),
-        Expr::Sequence(expressions) => unsupported_in_exprs(expressions),
+            object,
+            property,
+            computed,
+            ..
+        } => first_capability([
+            unsupported_in_expr(members, object),
+            match (computed, property.as_ref()) {
+                (false, Expr::String { value, .. }) => members(value),
+                _ => unsupported_in_expr(members, property),
+            },
+        ]),
+        Expr::Sequence(expressions) => unsupported_in_exprs(members, expressions),
         Expr::Template(parts) => parts.iter().find_map(|part| match part {
             TemplatePart::Text { .. } => None,
-            TemplatePart::Expr(expression) => unsupported_in_expr(expression),
+            TemplatePart::Expr(expression) => unsupported_in_expr(members, expression),
         }),
-        Expr::TaggedTemplate { tag, parts } => unsupported_in_expr(tag).or_else(|| {
+        Expr::TaggedTemplate { tag, parts } => unsupported_in_expr(members, tag).or_else(|| {
             parts.iter().find_map(|part| match part {
                 TemplatePart::Text { .. } => None,
-                TemplatePart::Expr(expression) => unsupported_in_expr(expression),
+                TemplatePart::Expr(expression) => unsupported_in_expr(members, expression),
             })
         }),
     }
@@ -1056,6 +1168,55 @@ mod tests {
                 error.message
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ecma402_temporal_locale_formatting_is_a_capability_error_only_in_intl402()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new("temporal-locale-formatting")?;
+        let executor = fixture.executor()?;
+        let source = "/*---\ndescription: temporal formatting\nfeatures: [Temporal]\n---*/\nvar text = new Temporal.PlainDate(2024, 1, 15).toLocaleString();\nif (text !== '2024-01-15') { throw new Test262Error(text); }\n";
+        let at = |path: &str| -> Result<Test262Case, Test262Error> {
+            Ok(Test262Case {
+                test_id: path.to_owned(),
+                path: PathBuf::from(path),
+                ..case(source)?
+            })
+        };
+
+        // ECMA-262 defines toLocaleString without Intl, so the 262 suite runs it.
+        let ecma262 = at("test/built-ins/Temporal/PlainDate/prototype/toLocaleString/case.js")?;
+        assert_eq!(
+            executor.execute(Test262Tier::Tier0Interpreter, &ecma262)?,
+            JsCompletion::Normal
+        );
+
+        // The ECMA-402 suite expects Intl.DateTimeFormat output from the same call.
+        let ecma402 = at("test/intl402/Temporal/PlainDate/prototype/toLocaleString/case.js")?;
+        let Err(error) = executor.execute(Test262Tier::Tier0Interpreter, &ecma402) else {
+            return Err("ECMA-402 Temporal formatting unexpectedly completed".into());
+        };
+        assert!(
+            error
+                .message
+                .contains("Temporal locale-sensitive formatting"),
+            "{}",
+            error.message
+        );
+
+        // Other ECMA-402 Temporal behaviour is carried by temporal_rs and still executes.
+        let non_formatting = Test262Case {
+            test_id: "test/intl402/Temporal/PlainDate/from/case.js".to_owned(),
+            path: PathBuf::from("test/intl402/Temporal/PlainDate/from/case.js"),
+            ..case(
+                "/*---\ndescription: temporal calendar\nfeatures: [Temporal, Intl.Era-monthcode]\n---*/\nvar date = Temporal.PlainDate.from({ year: 2024, monthCode: 'M01', day: 15, calendar: 'gregory' });\nif (date.era !== 'ce') { throw new Test262Error(String(date.era)); }\n",
+            )?
+        };
+        assert_eq!(
+            executor.execute(Test262Tier::Tier0Interpreter, &non_formatting)?,
+            JsCompletion::Normal
+        );
         Ok(())
     }
 

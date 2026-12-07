@@ -120,6 +120,7 @@ impl Document {
         if !parent_connected {
             return Ok(());
         }
+        self.hide_popovers_in_removed_subtree(node)?;
         self.enqueue_disconnected(node)?;
         let descendants = self.shadow_descendants(node)?;
         for descendant in descendants {

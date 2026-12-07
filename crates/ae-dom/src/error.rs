@@ -25,6 +25,9 @@ pub enum DomError {
     NotFound,
     /// The operation is defined and this node cannot accept it.
     NotSupported,
+    /// The node is connected and supports the operation, but its current state
+    /// does not. Popover showing and hiding use this for `InvalidStateError`.
+    InvalidState,
     /// An offset is outside the node or splits a Unicode scalar.
     IndexSize,
     /// The boundary points are not in the same tree.
@@ -52,6 +55,9 @@ impl fmt::Display for DomError {
             Self::NotFound => formatter.write_str("child is not in the parent"),
             Self::NotSupported => {
                 formatter.write_str("DOM operation is not supported on this node")
+            }
+            Self::InvalidState => {
+                formatter.write_str("DOM operation is invalid in the node's current state")
             }
             Self::IndexSize => formatter.write_str("offset is outside the node or splits a scalar"),
             Self::WrongDocument => formatter.write_str("boundary points are in different trees"),

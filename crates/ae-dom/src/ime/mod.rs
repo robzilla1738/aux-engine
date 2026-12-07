@@ -257,6 +257,7 @@ fn unit_error(error: &DomError) -> ImeError {
         | DomError::HierarchyRequest
         | DomError::NotFound
         | DomError::NotSupported
+        | DomError::InvalidState
         | DomError::WrongDocument
         | DomError::Capacity
         | DomError::SlotsExhausted

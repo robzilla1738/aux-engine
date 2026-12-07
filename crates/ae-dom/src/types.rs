@@ -122,6 +122,43 @@ pub struct ListenerOptions {
     pub effect: ListenerEffect,
 }
 
+/// Popover kind from the `popover` attribute.
+///
+/// Spec: WHATWG HTML, the popover attribute. A missing attribute is not a
+/// popover. The empty string and `auto` are [`PopoverKind::Auto`]. An unknown
+/// token uses the invalid-value default, [`PopoverKind::Manual`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopoverKind {
+    /// `auto`, or the empty string.
+    Auto,
+    /// `manual`, or any invalid token.
+    Manual,
+    /// `hint`.
+    Hint,
+}
+
+/// One `beforetoggle` or `toggle` event fired for a popover.
+///
+/// `beforetoggle` is dispatched before the visibility state changes. `toggle`
+/// waits until [`crate::Document::flush_popover_toggles`], the rendering step
+/// this document can run without a browser frame loop. Neither event bubbles.
+/// `beforetoggle` is cancelable only when `new_state` is `"open"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopoverToggle {
+    /// The popover element.
+    pub element: NodeSlot,
+    /// `"beforetoggle"` or `"toggle"`.
+    pub name: &'static str,
+    /// `"open"` or `"closed"`.
+    pub old_state: &'static str,
+    /// `"open"` or `"closed"`.
+    pub new_state: &'static str,
+    /// Whether `preventDefault` can cancel the transition.
+    pub cancelable: bool,
+    /// Popover toggle events do not bubble.
+    pub bubbles: bool,
+}
+
 /// `EventInit` fields this dispatcher honors.
 ///
 /// Spec: WHATWG DOM §2.2.

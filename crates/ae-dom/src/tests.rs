@@ -3,8 +3,8 @@ use ae_html::{ShadowRootMode, SlotAssignmentMode};
 
 use crate::{
     CustomElementDefinition, CustomElementState, Document, DomError, EventInit, EventPhase,
-    ListenerEffect, ListenerOptions, MutationKind, ObserveOptions, Reaction, ShadowOptions,
-    StorageEvent, StorageEventInit,
+    ListenerEffect, ListenerOptions, MutationKind, ObserveOptions, PopoverKind, PopoverToggle,
+    Reaction, ShadowOptions, StorageEvent, StorageEventInit,
 };
 
 fn document() -> Result<Document, DomError> {
@@ -445,4 +445,181 @@ fn storage_event_keeps_exact_utf16_and_legacy_reinitialization() {
     assert_eq!(event.key, None);
     assert_eq!(event.url, "https://example.com/clear");
     assert_eq!(event.storage_area, None);
+}
+
+fn prevent_default() -> ListenerOptions {
+    ListenerOptions {
+        capture: false,
+        once: false,
+        passive: false,
+        effect: ListenerEffect::PreventDefault,
+    }
+}
+
+fn toggle_names(doc: &Document) -> Vec<&'static str> {
+    doc.popover_toggles()
+        .iter()
+        .map(|event| event.name)
+        .collect()
+}
+
+#[test]
+fn popover_show_hide_stack_and_toggle_events() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let html = doc.create_element("html")?;
+    doc.append_child(doc.root(), html)?;
+    let bare = doc.create_element("div")?;
+    doc.append_child(html, bare)?;
+    assert!(matches!(
+        doc.show_popover(bare),
+        Err(DomError::NotSupported)
+    ));
+    assert!(matches!(
+        doc.toggle_popover(bare, None),
+        Err(DomError::NotSupported)
+    ));
+
+    let disconnected = doc.create_element("div")?;
+    doc.set_attribute(disconnected, "popover", "auto")?;
+    assert_eq!(doc.popover_kind(disconnected)?, Some(PopoverKind::Auto));
+    assert!(matches!(
+        doc.show_popover(disconnected),
+        Err(DomError::InvalidState)
+    ));
+
+    let pop = doc.create_element("div")?;
+    doc.append_child(html, pop)?;
+    doc.set_popover(pop, Some(""))?;
+    assert_eq!(doc.popover_kind(pop)?, Some(PopoverKind::Auto));
+    doc.set_popover(pop, Some("nope"))?;
+    assert_eq!(doc.popover_kind(pop)?, Some(PopoverKind::Manual));
+    doc.set_popover(pop, Some("hint"))?;
+    assert_eq!(doc.popover_kind(pop)?, Some(PopoverKind::Hint));
+    doc.set_popover(pop, None)?;
+    assert_eq!(doc.popover_kind(pop)?, None);
+    doc.set_attribute(pop, "popover", "auto")?;
+
+    doc.add_listener(pop, "beforetoggle", prevent_default())?;
+    assert!(!doc.toggle_popover(pop, Some(true))?);
+    assert!(!doc.popover_open(pop)?);
+    assert!(doc.popover_toggles().iter().any(|event| {
+        event
+            == &PopoverToggle {
+                element: pop,
+                name: "beforetoggle",
+                old_state: "closed",
+                new_state: "open",
+                cancelable: true,
+                bubbles: false,
+            }
+    }));
+    doc.flush_popover_toggles()?;
+    assert_eq!(toggle_names(&doc), vec!["beforetoggle"]);
+
+    // The canceling listener was not `once`, so replace the element.
+    let pop = doc.create_element("div")?;
+    doc.append_child(html, pop)?;
+    doc.set_attribute(pop, "popover", "auto")?;
+    assert!(doc.toggle_popover(pop, None)?);
+    assert!(doc.popover_open(pop)?);
+    let opening = doc.popover_toggles()[doc.popover_toggles().len() - 1];
+    assert_eq!(opening.name, "beforetoggle");
+    assert_eq!(opening.new_state, "open");
+    assert!(opening.cancelable);
+    doc.flush_popover_toggles()?;
+    let opened = doc.popover_toggles()[doc.popover_toggles().len() - 1];
+    assert_eq!(
+        opened,
+        PopoverToggle {
+            element: pop,
+            name: "toggle",
+            old_state: "closed",
+            new_state: "open",
+            cancelable: false,
+            bubbles: false,
+        }
+    );
+    assert!(matches!(doc.show_popover(pop), Err(DomError::InvalidState)));
+    assert!(doc.toggle_popover(pop, Some(true))?);
+    assert!(!doc.toggle_popover(pop, Some(false))?);
+    assert!(!doc.popover_open(pop)?);
+    assert!(matches!(doc.hide_popover(pop), Err(DomError::InvalidState)));
+    Ok(())
+}
+
+#[test]
+fn popover_stacks_keep_ancestors_and_manual_popovers() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let html = doc.create_element("html")?;
+    doc.append_child(doc.root(), html)?;
+    let parent = doc.create_element("div")?;
+    let child = doc.create_element("div")?;
+    doc.set_attribute(parent, "popover", "auto")?;
+    doc.set_attribute(child, "popover", "auto")?;
+    doc.append_child(html, parent)?;
+    doc.append_child(parent, child)?;
+    doc.show_popover(parent)?;
+    doc.show_popover(child)?;
+    assert!(doc.popover_open(parent)?);
+    assert!(doc.popover_open(child)?);
+    doc.hide_popover(parent)?;
+    assert!(!doc.popover_open(parent)?);
+    assert!(!doc.popover_open(child)?);
+
+    let first = doc.create_element("div")?;
+    let second = doc.create_element("div")?;
+    let manual = doc.create_element("div")?;
+    doc.append_child(html, first)?;
+    doc.append_child(html, second)?;
+    doc.append_child(html, manual)?;
+    doc.set_attribute(first, "popover", "auto")?;
+    doc.set_attribute(second, "popover", "auto")?;
+    doc.set_attribute(manual, "popover", "manual")?;
+    doc.show_popover(manual)?;
+    doc.show_popover(first)?;
+    doc.show_popover(second)?;
+    assert!(doc.popover_open(manual)?);
+    assert!(!doc.popover_open(first)?);
+    assert!(doc.popover_open(second)?);
+
+    let host = doc.create_element("div")?;
+    let button = doc.create_element("button")?;
+    let invoked = doc.create_element("div")?;
+    doc.set_attribute(host, "popover", "auto")?;
+    doc.set_attribute(invoked, "popover", "auto")?;
+    doc.set_attribute(invoked, "id", "target")?;
+    doc.set_attribute(button, "popovertarget", "target")?;
+    doc.append_child(html, host)?;
+    doc.append_child(host, button)?;
+    doc.append_child(html, invoked)?;
+    doc.show_popover(host)?;
+    doc.show_popover(invoked)?;
+    assert!(doc.popover_open(host)?);
+    assert!(doc.popover_open(invoked)?);
+    Ok(())
+}
+
+#[test]
+fn popover_toggle_coalesces_and_removal_hides() -> Result<(), DomError> {
+    let mut doc = document()?;
+    let html = doc.create_element("html")?;
+    doc.append_child(doc.root(), html)?;
+    let coalesced = doc.create_element("div")?;
+    doc.append_child(html, coalesced)?;
+    doc.set_attribute(coalesced, "popover", "manual")?;
+    doc.flush_popover_toggles()?;
+    let before = doc.popover_toggles().len();
+    doc.show_popover(coalesced)?;
+    doc.hide_popover(coalesced)?;
+    doc.flush_popover_toggles()?;
+    let added: Vec<_> = doc.popover_toggles()[before..]
+        .iter()
+        .map(|event| event.name)
+        .collect();
+    assert_eq!(added, vec!["beforetoggle", "beforetoggle"]);
+
+    doc.show_popover(coalesced)?;
+    doc.remove_child(html, coalesced)?;
+    assert!(!doc.popover_open(coalesced)?);
+    Ok(())
 }

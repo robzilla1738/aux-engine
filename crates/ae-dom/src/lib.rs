@@ -8,7 +8,7 @@
 //! [`core_member_offset`]. Each node has one `GC` cell ([`ae_gc::DomNodeCell`]) rooted
 //! for the life of the [`Document`].
 //!
-//! Not implemented, and not stubbed: popover, dialog, `document.all`, slot distribution,
+//! Not implemented, and not stubbed: dialog, `document.all`, slot distribution,
 //! declarative shadow adoption, focus delegation, node iterators, namespaced
 //! attributes, `AbortSignal` listeners, `characterData` records, trusted-event legacy
 //! aliases, and running a custom element constructor as JavaScript `this`.
@@ -26,6 +26,7 @@ mod forms;
 mod ime;
 mod name;
 mod observe;
+mod popover;
 mod types;
 
 pub use document::Document;
@@ -36,7 +37,8 @@ pub use ime::{CodeUnitRange, CompositionSession, EditSession, ImeError};
 pub use types::{
     CustomElementDefinition, CustomElementState, DispatchOutcome, DispatchRecord, EventInit,
     EventPhase, ListenerEffect, ListenerOptions, MutationKind, MutationRecord, ObserveOptions,
-    ObserverId, Reaction, ShadowOptions, StorageEvent, StorageEventInit,
+    ObserverId, PopoverKind, PopoverToggle, Reaction, ShadowOptions, StorageEvent,
+    StorageEventInit,
 };
 
 pub use ae_html::{Namespace, ShadowRootMode, SlotAssignmentMode};

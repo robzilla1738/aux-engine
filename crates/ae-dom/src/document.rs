@@ -140,7 +140,8 @@ impl Columns {
 /// The tree is pinned `SoA` columns. Each live node has one [`DomNodeCell`] rooted for
 /// the document's lifetime, so a get clones that root instead of allocating another cell.
 ///
-/// Popover, dialog, slot distribution, and declarative shadow adoption are absent.
+/// Dialog, slot distribution, and declarative shadow adoption are absent.
+/// Popover showing does not move focus: this document has no focus state.
 /// Form control state, live ranges, and the document selection live beside the tree.
 #[derive(Debug)]
 pub struct Document {
@@ -158,6 +159,12 @@ pub struct Document {
     pub(crate) controls: crate::forms::Controls,
     pub(crate) selection: crate::editing::Selection,
     pub(crate) live_ranges: crate::editing::LiveRangeRegistry,
+    pub(crate) popover_showing: Vec<NodeSlot>,
+    pub(crate) auto_popovers: Vec<NodeSlot>,
+    pub(crate) hint_popovers: Vec<NodeSlot>,
+    pub(crate) popover_pending: Vec<crate::popover::PendingToggle>,
+    pub(crate) popover_log: Vec<crate::types::PopoverToggle>,
+    pub(crate) popover_busy: bool,
     root_node: NodeSlot,
     wrappers: Vec<Option<Root<DomNodeCell<()>>>>,
 }
@@ -209,6 +216,12 @@ impl Document {
             controls: crate::forms::Controls::default(),
             selection: crate::editing::Selection::default(),
             live_ranges: crate::editing::LiveRangeRegistry::default(),
+            popover_showing: Vec::new(),
+            auto_popovers: Vec::new(),
+            hint_popovers: Vec::new(),
+            popover_pending: Vec::new(),
+            popover_log: Vec::new(),
+            popover_busy: false,
             root_node: NodeSlot::new(0, 0),
             wrappers: Vec::new(),
         };
@@ -419,6 +432,9 @@ impl Document {
         self.queue_attribute(element, &stored, old.clone());
         self.note_attribute(element, &stored, old.clone(), Some(value.to_owned()));
         self.forms_attribute_changed(element, &stored, old.as_deref(), Some(value))?;
+        if stored == "popover" {
+            self.popover_attribute_changed(element)?;
+        }
         Ok(())
     }
 
@@ -437,6 +453,9 @@ impl Document {
         self.queue_attribute(element, &stored, Some(old.clone()));
         self.note_attribute(element, &stored, Some(old.clone()), None);
         self.forms_attribute_changed(element, &stored, Some(&old), None)?;
+        if stored == "popover" {
+            self.popover_attribute_changed(element)?;
+        }
         Ok(())
     }
 
@@ -961,7 +980,7 @@ impl Document {
         Err(DomError::InvalidNode)
     }
 
-    fn require_element(&self, element: NodeSlot) -> Result<usize, DomError> {
+    pub(crate) fn require_element(&self, element: NodeSlot) -> Result<usize, DomError> {
         let index = self.must(element)?;
         if self.columns.kind[index] != NodeKind::Element {
             return Err(DomError::TypeMismatch);
@@ -981,7 +1000,7 @@ impl Document {
         Ok(stored)
     }
 
-    fn attribute_at(&self, index: usize, name: &str) -> Option<&str> {
+    pub(crate) fn attribute_at(&self, index: usize, name: &str) -> Option<&str> {
         let (start, end) = self.attribute_span(index).ok()?;
         self.attrs
             .get(start..end)?

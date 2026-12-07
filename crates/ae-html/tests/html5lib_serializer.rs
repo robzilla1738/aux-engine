@@ -1,261 +1,223 @@
-//! html5lib serializer corpus harness.
-#![allow(clippy::too_many_lines)]
-//!
-//! The fixture events are translated into the crate's DOM and serialized with the WHATWG HTML
-//! fragment serializer. This intentionally tests the engine serializer rather than Python's
-//! configurable html5lib serializer options; cases requiring non-WHATWG output options are explicit
-//! compatibility gaps in the ratchet file.
+//! html5lib serializer corpus, driven through `serialize_html5lib`.
 
-use ae_html::dom::{AttrNamespace, Attribute, HtmlDocument, Namespace};
-use ae_html::serialize_document;
-use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
-fn namespace(value: &Value) -> Namespace {
-    match value.as_str() {
-        Some("http://www.w3.org/2000/svg") => Namespace::Svg,
-        Some("http://www.w3.org/1998/Math/MathML") => Namespace::MathMl,
-        _ => Namespace::Html,
-    }
-}
+use ae_html::{Html5libQuotes, Html5libSerializeOptions, Html5libToken, serialize_html5lib};
+use serde_json::Value;
 
-fn build_document(events: &[Value]) -> Result<HtmlDocument, String> {
-    let mut document = HtmlDocument::new();
-    let root = document.root();
-    let mut stack = vec![root];
-    for event in events {
-        let array = event.as_array().ok_or("serializer event is not an array")?;
-        let kind = array
-            .first()
-            .and_then(Value::as_str)
-            .ok_or("missing event kind")?;
-        let parent = *stack.last().ok_or("empty serializer event stack")?;
-        match kind {
-            "StartTag" | "EmptyTag" => {
-                let (ns, tag_index, attr_index) = if kind == "StartTag" {
-                    (namespace(&array[1]), 2, 3)
-                } else {
-                    (Namespace::Html, 1, 2)
-                };
-                let tag = array
-                    .get(tag_index)
+fn attrs(value: &Value) -> Result<Vec<(String, String)>, String> {
+    match value {
+        Value::Object(map) if map.is_empty() => Ok(Vec::new()),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                let name = item
+                    .get("name")
                     .and_then(Value::as_str)
-                    .ok_or("missing tag")?;
-                let mut attrs = Vec::new();
-                if let Some(values) = array.get(attr_index).and_then(Value::as_array) {
-                    for value in values {
-                        let local = value
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .ok_or("missing attribute name")?;
-                        let text = value
-                            .get("value")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let local_name =
-                            document.intern(local).ok_or("attribute interning failed")?;
-                        let (namespace, prefix) =
-                            match value.get("namespace").and_then(Value::as_str) {
-                                Some("http://www.w3.org/XML/1998/namespace") => {
-                                    (AttrNamespace::Xml, document.intern("xml"))
-                                }
-                                Some("http://www.w3.org/2000/xmlns/") => {
-                                    (AttrNamespace::Xmlns, document.intern("xmlns"))
-                                }
-                                Some("http://www.w3.org/1999/xlink") => {
-                                    (AttrNamespace::XLink, document.intern("xlink"))
-                                }
-                                _ => (AttrNamespace::None, None),
-                            };
-                        attrs.push(Attribute {
-                            namespace,
-                            prefix,
-                            local_name,
-                            value: text,
-                        });
-                    }
-                }
-                let node = document
-                    .create_element(ns, tag, attrs)
-                    .ok_or("element allocation failed")?;
-                document.append_child(parent, node);
-                if kind == "StartTag" {
-                    stack.push(node);
-                }
-            }
-            "EndTag" => {
-                let tag = array.get(1).and_then(Value::as_str).unwrap_or("");
-                while stack.len() > 1 {
-                    let node = stack.pop().ok_or("stack underflow")?;
-                    if document.tag_name(node) == Some(tag) {
-                        break;
-                    }
-                }
-            }
-            "Characters" => {
-                let text = array
-                    .get(1)
+                    .ok_or("missing attribute name")?
+                    .to_owned();
+                let value = item
+                    .get("value")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let node = document.create_text(text).ok_or("text allocation failed")?;
-                document.append_child(parent, node);
-            }
-            "Comment" => {
-                let text = array
-                    .get(1)
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let node = document
-                    .create_comment(text)
-                    .ok_or("comment allocation failed")?;
-                document.append_child(parent, node);
-            }
-            "Doctype" => {
-                let node = document
-                    .create_doctype(
-                        array.get(1).and_then(Value::as_str).map(str::to_owned),
-                        array
-                            .get(2)
-                            .and_then(Value::as_str)
-                            .filter(|x| !x.is_empty())
-                            .map(str::to_owned),
-                        array
-                            .get(3)
-                            .and_then(Value::as_str)
-                            .filter(|x| !x.is_empty())
-                            .map(str::to_owned),
-                    )
-                    .ok_or("doctype allocation failed")?;
-                document.append_child(parent, node);
-            }
-            other => return Err(format!("unsupported serializer event {other}")),
-        }
+                Ok((name, value))
+            })
+            .collect(),
+        other => Err(format!("unsupported attribute list {other}")),
     }
-    Ok(document)
 }
 
-fn ratchet(root: &Path) -> std::collections::BTreeSet<String> {
-    fs::read_to_string(root.join("serializer-known-failures.txt"))
+fn token(event: &Value) -> Result<Html5libToken, String> {
+    let array = event.as_array().ok_or("serializer event is not an array")?;
+    let kind = array
+        .first()
+        .and_then(Value::as_str)
+        .ok_or("missing event kind")?;
+    match kind {
+        "StartTag" => Ok(Html5libToken::StartTag {
+            name: array
+                .get(2)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            attrs: attrs(array.get(3).ok_or("missing start-tag attributes")?)?,
+        }),
+        "EmptyTag" => Ok(Html5libToken::EmptyTag {
+            name: array
+                .get(1)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            attrs: attrs(array.get(2).ok_or("missing empty-tag attributes")?)?,
+        }),
+        "EndTag" => Ok(Html5libToken::EndTag {
+            name: array
+                .get(2)
+                .or_else(|| array.get(1))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        }),
+        "Characters" => Ok(Html5libToken::Characters(
+            array
+                .get(1)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        )),
+        "Comment" => Ok(Html5libToken::Comment(
+            array
+                .get(1)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        )),
+        "Doctype" => Ok(Html5libToken::Doctype {
+            name: array
+                .get(1)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            public_id: array
+                .get(2)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            system_id: array
+                .get(3)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        }),
+        other => Err(format!("unsupported serializer event {other}")),
+    }
+}
+
+fn options_from(value: Option<&Value>) -> Html5libSerializeOptions {
+    let mut options = Html5libSerializeOptions::default();
+    let Some(object) = value.and_then(Value::as_object) else {
+        return options;
+    };
+    if let Some(mode) = object.get("quote_attr_values") {
+        options.quote_attr_values =
+            if mode.as_bool() == Some(true) || mode.as_str() == Some("always") {
+                Html5libQuotes::Always
+            } else if mode.as_str() == Some("spec") {
+                Html5libQuotes::Spec
+            } else {
+                Html5libQuotes::Legacy
+            };
+    }
+    if let Some(quote) = object.get("quote_char").and_then(Value::as_str) {
+        options.quote_char = quote.chars().next().unwrap_or('"');
+        options.use_best_quote_char = false;
+    }
+    if let Some(value) = object
+        .get("minimize_boolean_attributes")
+        .and_then(Value::as_bool)
+    {
+        options.minimize_boolean_attributes = value;
+    }
+    if let Some(value) = object.get("use_trailing_solidus").and_then(Value::as_bool) {
+        options.use_trailing_solidus = value;
+    }
+    if let Some(value) = object
+        .get("space_before_trailing_solidus")
+        .and_then(Value::as_bool)
+    {
+        options.space_before_trailing_solidus = value;
+    }
+    if let Some(value) = object.get("escape_lt_in_attrs").and_then(Value::as_bool) {
+        options.escape_lt_in_attrs = value;
+    }
+    if let Some(value) = object.get("escape_rcdata").and_then(Value::as_bool) {
+        options.escape_rcdata = value;
+    }
+    if let Some(value) = object.get("omit_optional_tags").and_then(Value::as_bool) {
+        options.omit_optional_tags = value;
+    }
+    if let Some(value) = object.get("strip_whitespace").and_then(Value::as_bool) {
+        options.strip_whitespace = value;
+    }
+    if let Some(value) = object.get("inject_meta_charset").and_then(Value::as_bool) {
+        options.inject_meta_charset = value;
+    }
+    if let Some(encoding) = object.get("encoding").and_then(Value::as_str) {
+        options.encoding = Some(encoding.to_owned());
+    }
+    options
+}
+
+fn accepted(test: &Value) -> Vec<String> {
+    test.get("expected")
+        .or_else(|| test.get("xhtml"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_owned)
-        .collect()
-}
-
-fn dom_serializer_model(events: &[Value]) -> bool {
-    // html5lib's Python serializer emits a lexical event stream: it can omit end tags and rewrite
-    // optional tags. ae-html implements the WHATWG DOM fragment serializer, which always serializes
-    // the actual tree. Only balanced event streams are directly comparable across those models.
-    let voids = [
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-        "source", "track", "wbr",
-    ];
-    let mut stack: Vec<String> = Vec::new();
-    for event in events {
-        let Some(a) = event.as_array() else {
-            return false;
-        };
-        match a.first().and_then(Value::as_str) {
-            Some("StartTag") => {
-                let tag = a.get(2).and_then(Value::as_str).unwrap_or("");
-                if !voids.contains(&tag) {
-                    stack.push(tag.to_owned());
-                }
-            }
-            Some("EndTag") => {
-                let tag = a.get(1).and_then(Value::as_str).unwrap_or("");
-                if stack.pop().as_deref() != Some(tag) {
-                    return false;
-                }
-            }
-            Some("Characters" | "Comment" | "Doctype" | "EmptyTag") => {}
-            _ => return false,
-        }
-    }
-    stack.is_empty()
 }
 
 #[test]
 fn html5lib_serializer_corpus() -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/html5lib/serializer");
-    let known = ratchet(&root);
-    let mut seen_known = std::collections::BTreeSet::new();
-    let mut unexpected = Vec::new();
-    let mut total = 0usize;
-    let mut event_stream_only = 0usize;
-    for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().is_none_or(|x| x != "test") {
-            continue;
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&root).map_err(|err| err.to_string())? {
+        let path = entry.map_err(|err| err.to_string())?.path();
+        if path.extension().is_some_and(|ext| ext == "test") {
+            files.push(path);
         }
+    }
+    files.sort();
+    let mut total = 0usize;
+    let mut failures = Vec::new();
+    for path in files {
         let json: Value =
-            serde_json::from_str(&fs::read_to_string(&path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        for test in json
+            serde_json::from_str(&fs::read_to_string(&path).map_err(|err| err.to_string())?)
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+        let tests = json
             .get("tests")
             .and_then(Value::as_array)
-            .ok_or("missing tests array")?
-        {
+            .ok_or("missing tests array")?;
+        for test in tests {
             total += 1;
             let description = test
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or("unnamed");
-            let id = format!(
-                "{}::{description}",
-                path.file_name()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or("fixture")
-            );
             let input = test
                 .get("input")
                 .and_then(Value::as_array)
                 .ok_or("missing input")?;
-            if test.get("options").is_some() || !dom_serializer_model(input) {
-                event_stream_only += 1;
-                continue;
-            }
-            let result = build_document(input).map(|document| serialize_document(&document));
-            let expected = test
-                .get("expected")
-                .or_else(|| test.get("xhtml"))
-                .and_then(Value::as_array)
-                .and_then(|x| x.first())
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let passes = result.as_ref().is_ok_and(|actual| actual == expected);
-            if passes && known.contains(&id) {
-                unexpected.push(format!(
-                    "ratcheted serializer case now passes; remove it: {id}"
+            let tokens = input.iter().map(token).collect::<Result<Vec<_>, _>>()?;
+            let actual = serialize_html5lib(&tokens, &options_from(test.get("options")));
+            let expected = accepted(test);
+            if !expected.iter().any(|candidate| candidate == &actual) {
+                failures.push(format!(
+                    "{}::{description}: expected {expected:?}, got {actual:?}",
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("fixture")
                 ));
-            } else if !passes && !known.contains(&id) {
-                let actual = result.unwrap_or_else(|e| format!("construction error: {e}"));
-                unexpected.push(format!("{id}: expected {expected:?}, got {actual:?}"));
-            } else if !passes {
-                seen_known.insert(id);
             }
         }
     }
-    for id in known.difference(&seen_known) {
-        if !unexpected.iter().any(|x| x.contains(id)) {
-            unexpected.push(format!(
-                "ratcheted serializer case did not execute or unexpectedly passes: {id}"
-            ));
-        }
+    if total == 0 {
+        return Err("serializer corpus contained no tests".to_owned());
     }
-    if unexpected.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} serializer corpus mismatches out of {total} tests ({event_stream_only} event-stream-only cases explicitly classified)\n{}",
-            unexpected.len(),
-            unexpected.join("\n")
-        ))
+    if failures.is_empty() {
+        return Ok(());
     }
+    let mut report = format!("{} of {total} serializer cases failed\n", failures.len());
+    for failure in failures.iter().take(20) {
+        report.push_str(failure);
+        report.push('\n');
+    }
+    Err(report)
 }

@@ -200,6 +200,7 @@ version = "0.1.0"
 dependencies = [
  "ae-base",
  "ae-encoding",
+ "ae-specgen",
  "ae-url",
  "aws-lc-rs",
  "bytes",

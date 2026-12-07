@@ -74,6 +74,7 @@ pub mod hpack;
 pub mod hpack_huffman;
 mod hpack_huffman_table;
 pub mod http1;
+pub mod mime;
 pub mod partition;
 pub mod proxy;
 pub mod qpack_dyn;
@@ -98,4 +99,5 @@ pub use http1::{
     parse_response_head, read_response, read_response_from, request_head, response_body_framing,
     serialize_request_head, serialize_response_head, write_request,
 };
+pub use mime::MimeType;
 pub use partition::{ConnectionKey, NetworkPartitionKey};

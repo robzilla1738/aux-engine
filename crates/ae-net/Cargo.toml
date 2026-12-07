@@ -18,5 +18,8 @@ hickory-proto.workspace = true
 aws-lc-rs.workspace = true
 bytes.workspace = true
 
+[dev-dependencies]
+ae-specgen.workspace = true
+
 [lints]
 workspace = true

@@ -451,6 +451,9 @@ struct Shape {
     time: Option<TimePrecision>,
     zone: Option<ZoneStyle>,
     era: bool,
+    /// Whether the year keeps its locale-default width (`dateStyle`) rather
+    /// than always showing every digit (explicit components).
+    styled: bool,
 }
 
 /// The reference instant patterns are selected with; the pattern of a field
@@ -473,7 +476,13 @@ fn select_pattern(locale: &Locale, shape: &Shape) -> Result<Vec<Token>, String> 
         shape.date,
         Some(DateFields::Y | DateFields::YM | DateFields::YMD | DateFields::YMDE)
     ) {
-        builder.year_style = Some(if shape.era { YearStyle::WithEra } else { YearStyle::Full });
+        builder.year_style = if shape.era {
+            Some(YearStyle::WithEra)
+        } else if shape.styled {
+            None
+        } else {
+            Some(YearStyle::Full)
+        };
     }
     let field_set = builder.build_composite().map_err(|error| format!("unsupported date-time field set: {error}"))?;
     let formatter = DateTimeFormatter::<CompositeFieldSet>::try_new(locale.into(), field_set)
@@ -496,6 +505,15 @@ fn default_hour_cycle(data_locale: &str) -> &'static str {
         Some(('k', _)) => "h24",
         _ => "h23",
     }
+}
+
+/// `[[LocaleData]].[[<locale>]].[[hourCycle12]]`: CLDR `timeData` lists `K`
+/// (h11) ahead of `h` among the allowed 12-hour cycles only for Japan.
+fn hour_cycle_12(data_locale: &str) -> &'static str {
+    let japan = data_locale.parse::<Locale>().is_ok_and(|locale| {
+        locale.id.region.map_or(locale.id.language.as_str() == "ja", |region| region.as_str() == "JP")
+    });
+    if japan || default_hour_cycle(data_locale) == "h11" { "h11" } else { "h12" }
 }
 
 /// `[[LocaleData]].[[<locale>]]` for the relevant extension keys `ca`, `hc`
@@ -659,6 +677,7 @@ fn component_pattern(
     // CLDR keeps minutes and seconds two-digit after a larger field.
     if let Some(value) = get("minute")
         && !hour
+        && !second
     {
         set_width(&mut tokens, "m", numeric_width(value));
     }
@@ -702,7 +721,10 @@ fn component_pattern(
 /// Builds the pattern for `dateStyle`/`timeStyle` (ECMA-402 §11.1.2 step 37,
 /// DateTimeStyleFormat) from the locale's CLDR length patterns.
 fn style_pattern(locale: &Locale, date_style: Option<&str>, time_style: Option<&str>) -> Result<Vec<Token>, String> {
-    let mut shape = Shape::default();
+    let mut shape = Shape {
+        styled: true,
+        ..Shape::default()
+    };
     if let Some(style) = date_style {
         shape.date = Some(if style == "full" { DateFields::YMDE } else { DateFields::YMD });
         shape.length = Some(match style {
@@ -828,9 +850,7 @@ pub(crate) fn initialize<'gc>(
     // Steps 38–41 and 46–50: the hour cycle of the format.
     let locale_cycle = resolved.value("hc").unwrap_or("h23").to_owned();
     let hour_cycle = match hour12 {
-        Some(true) => {
-            if default_hour_cycle(&resolved.data_locale) == "h11" { "h11" } else { "h12" }.to_owned()
-        }
+        Some(true) => hour_cycle_12(&resolved.data_locale).to_owned(),
         Some(false) => "h23".to_owned(),
         None => locale_cycle,
     };
@@ -879,7 +899,16 @@ pub(crate) fn initialize<'gc>(
     let mut put = |key: &str, value: &str| {
         slots.insert(key.to_owned(), value.to_owned());
     };
-    put("locale", &resolved.locale);
+    // Step 15.a: `hour12` nulls the hour-cycle request, so an `hc` keyword
+    // is not part of the resolved locale.
+    let mut resolved_locale = resolved.locale.clone();
+    if hour12.is_some()
+        && let Ok(mut parsed) = resolved_locale.parse::<Locale>()
+    {
+        tag::set_keyword(&mut parsed, tag::KEY_HC, None);
+        resolved_locale = parsed.to_string();
+    }
+    put("locale", &resolved_locale);
     put("dataLocale", &resolved.data_locale);
     put("calendar", &calendar);
     put("numberingSystem", &numbering);
@@ -976,10 +1005,46 @@ pub(crate) fn format_parts(slots: &Slots, t: f64) -> Result<Vec<FPart>, String> 
     else {
         return Err("resolved Intl locale is not a valid language tag".to_owned());
     };
-    let pattern: DateTimePattern =
-        slot(slots, "pattern").parse().map_err(|error| format!("invalid date-time pattern: {error:?}"))?;
+    // ICU4X formats no `k` field: an `h24` pattern is formatted as `h23`
+    // and midnight's hour replaced by the locale's digits for 24.
+    let source = slot(slots, "pattern");
+    let mut tokens = tokenize(source);
+    let midnight_as_24 = has_field(&tokens, "k") && of_day < 3_600_000;
+    for token in &mut tokens {
+        if let Token::Field(ch @ 'k', _) = token {
+            *ch = 'H';
+        }
+    }
+    let parse = |text: &str| {
+        text.parse::<DateTimePattern>().map_err(|error| format!("invalid date-time pattern: {error:?}"))
+    };
+    let pattern = parse(&serialize(&tokens))?;
     let locale = &locale;
-    let pattern = &pattern;
+    if midnight_as_24 {
+        let minute_24 = Time::try_new(0, 24, 0, 0).map_err(|_| "time of day is out of range".to_owned())?;
+        let minute_pattern = parse("m")?;
+        let digits = format_in!(Gregorian, Gregorian, locale, &minute_pattern, date, minute_24, zone)?.text;
+        let mut parts = format_calendar(calendar, locale, &pattern, date, time, zone)?;
+        for part in &mut parts {
+            if part.kind == "hour" {
+                part.text.clone_from(&digits);
+            }
+        }
+        return Ok(parts);
+    }
+    format_calendar(calendar, locale, &pattern, date, time, zone)
+}
+
+/// Formats in the calendar named by `[[Calendar]]`; ICU4X's pattern API is
+/// typed by calendar, so each supported calendar is its own instantiation.
+fn format_calendar(
+    calendar: &str,
+    locale: &Locale,
+    pattern: &DateTimePattern,
+    date: Date<Iso>,
+    time: Time,
+    zone: icu_time::TimeZoneInfo<icu_time::zone::models::AtTime>,
+) -> Result<Vec<FPart>, String> {
     let sink = match calendar {
         "buddhist" => format_in!(Buddhist, Buddhist, locale, pattern, date, time, zone),
         "chinese" => format_in!(ChineseTraditional, ChineseTraditional::new(), locale, pattern, date, time, zone),

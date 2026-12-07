@@ -63,7 +63,7 @@ fn data_locale(slots: &Slots) -> Locale {
 ///
 /// Spec: ECMA-402 §17.5.2 ResolvePlural steps 4–6 (FormatNumericToString,
 /// then PluralRuleSelect over the formatted string).
-fn operand_decimal(slots: &Slots, value: f64) -> Decimal {
+pub(crate) fn operand_decimal(slots: &Slots, value: f64) -> Decimal {
     let rounded = DigitOptions::from_slots(slots).round(&Dec::from_f64(value.abs()));
     let text = if rounded.fraction.is_empty() {
         rounded.integer

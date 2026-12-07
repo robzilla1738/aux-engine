@@ -30,6 +30,7 @@ mod list;
 mod locale;
 mod number;
 mod plural;
+mod relative;
 mod segmenter;
 pub(crate) mod tag;
 
@@ -84,6 +85,7 @@ pub(crate) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         _ if (N_INTL_BASE + 400..collator::N_END).contains(&id) => collator::call(vm, id, c),
         _ if (N_INTL_BASE + 500..list::N_END).contains(&id) => list::call(vm, id, c),
         _ if (N_INTL_BASE + 600..segmenter::N_END).contains(&id) => segmenter::call(vm, id, c),
+        _ if (N_INTL_BASE + 700..relative::N_END).contains(&id) => relative::call(vm, id, c),
         _ => Err(crate::exec::host(format!("unknown Intl native {id}"))),
     }
 }
@@ -212,6 +214,7 @@ pub(crate) fn install<'gc>(
     collator::install(&mut boot, intl)?;
     list::install(&mut boot, intl)?;
     segmenter::install(&mut boot, intl)?;
+    relative::install(&mut boot, intl)?;
     Ok(intl)
 }
 

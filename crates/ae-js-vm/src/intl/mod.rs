@@ -27,6 +27,7 @@ use crate::native::{self, SYM_TO_STRING_TAG};
 mod digits;
 mod locale;
 mod number;
+mod plural;
 pub(crate) mod tag;
 
 /// First native id owned by the Intl subsystem.
@@ -76,6 +77,7 @@ pub(crate) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_SUPPORTED_VALUES_OF => supported_values_of(vm, c.arg(0)),
         _ if (N_LOCALE_BASE..N_LOCALE_BASE + 100).contains(&id) => locale::call(vm, id, c),
         _ if (N_INTL_BASE + 200..number::N_END).contains(&id) => number::call(vm, id, c),
+        _ if (N_INTL_BASE + 300..plural::N_END).contains(&id) => plural::call(vm, id, c),
         _ => Err(crate::exec::host(format!("unknown Intl native {id}"))),
     }
 }
@@ -197,6 +199,7 @@ pub(crate) fn install<'gc>(
     boot.method(intl, "supportedValuesOf", 1, N_SUPPORTED_VALUES_OF)?;
     locale::install(&mut boot, intl)?;
     number::install(&mut boot, intl)?;
+    plural::install(&mut boot, intl)?;
     Ok(intl)
 }
 

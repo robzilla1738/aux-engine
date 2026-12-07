@@ -240,6 +240,32 @@ pub(crate) fn number_to_locale_string<'gc>(
     vm.new_string(&parts_text(&number::Formatter::new(&slots).format(&numeric)))
 }
 
+/// Spec: ECMA-402 §17.1.2.1 TransformCase. Only Azeri, Lithuanian and
+/// Turkish carry language-sensitive mappings in Unicode `SpecialCasing`;
+/// every other locale uses the root mappings.
+pub(crate) fn transform_case<'gc>(
+    vm: &mut Interp<'gc>,
+    text: &str,
+    locales: Val<'gc>,
+    upper: bool,
+) -> Result<Val<'gc>, Fail<'gc>> {
+    let requested = canonicalize_locale_list(vm, locales)?;
+    let tag = requested.first().map_or(DEFAULT_LOCALE, String::as_str);
+    let language = tag
+        .parse::<Locale>()
+        .ok()
+        .map(|locale| locale.id.language)
+        .filter(|language| matches!(language.as_str(), "az" | "lt" | "tr"))
+        .map_or(LanguageIdentifier::UNKNOWN, LanguageIdentifier::from);
+    let mapper = icu_casemap::CaseMapper::new();
+    let mapped = if upper {
+        mapper.uppercase_to_string(text, &language)
+    } else {
+        mapper.lowercase_to_string(text, &language)
+    };
+    vm.new_string(&mapped)
+}
+
 /// Spec: ECMA-402 §17.1.1 String.prototype.localeCompare.
 pub(crate) fn locale_compare<'gc>(
     vm: &mut Interp<'gc>,

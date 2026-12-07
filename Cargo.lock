@@ -173,6 +173,7 @@ dependencies = [
  "ae-regex",
  "fixed_decimal",
  "icu_calendar",
+ "icu_casemap",
  "icu_collator",
  "icu_datetime",
  "icu_decimal",

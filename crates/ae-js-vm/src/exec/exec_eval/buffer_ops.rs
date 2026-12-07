@@ -151,7 +151,7 @@ impl<'gc> Interp<'gc> {
             native::N_TA_SLICE => self.ta_slice(this, arg(0), arg(1), args.len() >= 2),
             native::N_TA_FILL => self.ta_fill(this, arg(0), arg(1), arg(2), args.len() >= 3),
             native::N_TA_JOIN => self.ta_join(this, arg(0)),
-            native::N_TA_LOCALE_STR => self.ta_locale_string(this),
+            native::N_TA_LOCALE_STR => self.ta_locale_string(this, arg(0), arg(1)),
             native::N_TA_REVERSE => self.ta_reverse(this),
             native::N_TA_INDEX_OF => self.ta_search(this, arg(0), arg(1), false),
             native::N_TA_INCLUDES => self.ta_search(this, arg(0), arg(1), true),
@@ -1857,7 +1857,12 @@ impl<'gc> Interp<'gc> {
     /// Spec: ECMA-262 §23.2.3.31. Each element converts through its own
     /// `toLocaleString` method rather than plain string conversion, and the
     /// separator is the host locale list separator (`,` absent Intl).
-    fn ta_locale_string(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+    fn ta_locale_string(
+        &mut self,
+        this: Val<'gc>,
+        locales: Val<'gc>,
+        options: Val<'gc>,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
         let cell = self.typed_cell(this)?;
         let len = self.strict_typed_length(cell)?;
         let mut out = String::new();
@@ -1884,7 +1889,8 @@ impl<'gc> Interp<'gc> {
             if !self.is_callable(method)? {
                 return Err(self.type_error("element toLocaleString is not callable"));
             }
-            let piece = self.call_value(method, value, &[], CallMode::Call)?;
+            // Spec: ECMA-402 §20.1.1 — elements receive locales and options.
+            let piece = self.call_value(method, value, &[locales, options], CallMode::Call)?;
             out.push_str(&self.to_string(piece)?);
         }
         self.new_string(&out)

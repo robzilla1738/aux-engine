@@ -427,6 +427,8 @@ pub(crate) const N_STR_INCLUDES: u32 = 66;
 pub(crate) const N_STR_SPLIT: u32 = 67;
 pub(crate) const N_STR_LOWER: u32 = 68;
 pub(crate) const N_STR_UPPER: u32 = 69;
+pub(crate) const N_STR_LOCALE_LOWER: u32 = 845;
+pub(crate) const N_STR_LOCALE_UPPER: u32 = 846;
 pub(crate) const N_STR_TRIM: u32 = 70;
 pub(crate) const N_STR_REPLACE: u32 = 71;
 pub(crate) const N_STR_STARTS: u32 = 72;
@@ -1629,7 +1631,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             },
             Method {
                 name: "toLocaleLowerCase",
-                id: N_STR_LOWER,
+                id: N_STR_LOCALE_LOWER,
                 length: 0,
             },
             Method {
@@ -1639,7 +1641,7 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
             },
             Method {
                 name: "toLocaleUpperCase",
-                id: N_STR_UPPER,
+                id: N_STR_LOCALE_UPPER,
                 length: 0,
             },
             Method {
@@ -3530,7 +3532,7 @@ pub(crate) fn call<'gc>(
         N_ARR_SHIFT => array_shift(vm, this),
         N_ARR_UNSHIFT => array_unshift(vm, this, args),
         N_ARR_JOIN => array_join(vm, this, arg(0)),
-        N_ARR_TO_LOCALE_STRING => array_to_locale_string(vm, this),
+        N_ARR_TO_LOCALE_STRING => array_to_locale_string(vm, this, arg(0), arg(1)),
         // Spec: ECMA-402 §18.2.1 Number.prototype.toLocaleString.
         N_NUM_TO_LOCALE_STRING => {
             let number = vm.number_of(this)?;
@@ -3723,6 +3725,15 @@ pub(crate) fn call<'gc>(
             }
             let text = vm.string_of(this)?.to_lowercase();
             vm.new_string(&text)
+        }
+        // Spec: ECMA-402 §17.1.2/§17.1.3 String.prototype.toLocaleLowerCase
+        // and toLocaleUpperCase.
+        N_STR_LOCALE_LOWER | N_STR_LOCALE_UPPER => {
+            if vm.is_nullish(this) {
+                return Err(vm.type_error("String.prototype method called on null or undefined"));
+            }
+            let text = vm.to_string(this)?;
+            crate::intl::transform_case(vm, &text, arg(0), id == N_STR_LOCALE_UPPER)
         }
         N_STR_UPPER => {
             if vm.is_nullish(this) {
@@ -4581,6 +4592,8 @@ fn number_to_precision<'gc>(
 fn array_to_locale_string<'gc>(
     vm: &mut Interp<'gc>,
     this: Val<'gc>,
+    locales: Val<'gc>,
+    options: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let this = vm.to_object(this)?;
     let len = array_len(vm, this)?;
@@ -4596,7 +4609,9 @@ fn array_to_locale_string<'gc>(
             if !vm.is_callable(func)? {
                 return Err(vm.type_error("toLocaleString is not callable"));
             }
-            let rendered = vm.call_value(func, element, &[], CallMode::Call)?;
+            // Spec: ECMA-402 §20.1.1 step 6.c.i — the element conversion
+            // receives the caller's locales and options.
+            let rendered = vm.call_value(func, element, &[locales, options], CallMode::Call)?;
             out.push_str(&vm.to_string(rendered)?);
         }
         index += 1;

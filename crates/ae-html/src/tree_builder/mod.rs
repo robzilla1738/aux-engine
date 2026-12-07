@@ -465,7 +465,13 @@ impl<'a> TreeBuilder<'a> {
             self.parse_error("doctype-in-body");
             return;
         }
-        let (_error, quirks) = doctype_error_and_quirks(&doctype, self.options.iframe_srcdoc);
+        // Spec: WHATWG HTML §13.2.6.4.1 (initial insertion mode) — a DOCTYPE
+        // whose name is not `html` or whose identifiers are non-conforming is
+        // a parse error in addition to whatever the tokenizer reported.
+        let (error, quirks) = doctype_error_and_quirks(&doctype, self.options.iframe_srcdoc);
+        if error {
+            self.parse_error("unexpected-doctype");
+        }
         if let Some(node) =
             self.document
                 .create_doctype(doctype.name, doctype.public_id, doctype.system_id)

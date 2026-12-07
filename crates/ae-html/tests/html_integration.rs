@@ -1,9 +1,37 @@
 //! Integration coverage for serialization, preload scanning, fast path, templates, and DSD.
 
 use ae_html::{
-    HtmlFastPathParser, Namespace, NodeKind, PreloadKind, parse_document, parse_fragment,
-    scan_preloads, serialize_document,
+    HtmlFastPathParser, Namespace, NodeKind, PreloadKind, QuirksMode, parse_document,
+    parse_fragment, scan_preloads, serialize_document,
 };
+
+#[test]
+fn nonconforming_doctype_is_a_parse_error_and_selects_quirks() -> Result<(), String> {
+    let conforming = parse_document("<!DOCTYPE html><p>").map_err(|err| err.to_string())?;
+    if conforming
+        .errors
+        .iter()
+        .any(|err| err.code == "unexpected-doctype")
+    {
+        return Err("a conforming html doctype was reported as unexpected".into());
+    }
+    if conforming.document.quirks_mode() != QuirksMode::NoQuirks {
+        return Err("a conforming html doctype selected quirks mode".into());
+    }
+
+    let quirky = parse_document("<!DOCTYPE foo><p>").map_err(|err| err.to_string())?;
+    if !quirky
+        .errors
+        .iter()
+        .any(|err| err.code == "unexpected-doctype")
+    {
+        return Err("a non-html doctype did not record unexpected-doctype".into());
+    }
+    if quirky.document.quirks_mode() != QuirksMode::Quirks {
+        return Err("a non-html doctype did not select quirks mode".into());
+    }
+    Ok(())
+}
 
 #[test]
 fn serializer_escapes_and_preserves_raw_text() -> Result<(), String> {

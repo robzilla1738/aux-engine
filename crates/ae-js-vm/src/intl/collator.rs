@@ -38,7 +38,7 @@ pub(super) fn install<'gc>(boot: &mut Boot<'_, 'gc>, intl: Gc<'gc, JsCell>) -> R
 }
 
 /// Whether CLDR tailors `locale` for the collation type `collation`.
-fn has_tailoring(locale: &str, collation: &str) -> bool {
+pub(super) fn has_tailoring(locale: &str, collation: &str) -> bool {
     let (Ok(parsed), Ok(attributes)) = (locale.parse::<Locale>(), DataMarkerAttributes::try_from_str(collation)) else {
         return false;
     };

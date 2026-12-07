@@ -2,7 +2,9 @@
 
 use ae_gc::{Gc, GcError};
 use icu_locale::subtags::{Language, Region, Script, Variant, Variants};
-use icu_locale::{Locale, LocaleExpander};
+use icu_calendar::types::Weekday;
+use icu_calendar::week::WeekInformation;
+use icu_locale::{Direction, Locale, LocaleDirectionality, LocaleExpander};
 
 use super::{
     Boot, Call, N_LOCALE_BASE, SVC_LOCALE, Slots, coerce_options_to_object, create_instance,
@@ -27,6 +29,13 @@ const N_GET_NUMERIC: u32 = N_LOCALE_BASE + 18;
 const N_GET_REGION: u32 = N_LOCALE_BASE + 19;
 const N_GET_SCRIPT: u32 = N_LOCALE_BASE + 20;
 const N_GET_VARIANTS: u32 = N_LOCALE_BASE + 21;
+const N_GET_CALENDARS: u32 = N_LOCALE_BASE + 30;
+const N_GET_COLLATIONS: u32 = N_LOCALE_BASE + 31;
+const N_GET_HOUR_CYCLES: u32 = N_LOCALE_BASE + 32;
+const N_GET_NUMBERING_SYSTEMS: u32 = N_LOCALE_BASE + 33;
+const N_GET_TEXT_INFO: u32 = N_LOCALE_BASE + 34;
+const N_GET_TIME_ZONES: u32 = N_LOCALE_BASE + 35;
+const N_GET_WEEK_INFO: u32 = N_LOCALE_BASE + 36;
 
 /// Installs `Intl.Locale` (ECMA-402 §15.2–§15.3).
 pub(super) fn install<'gc>(boot: &mut Boot<'_, 'gc>, intl: Gc<'gc, JsCell>) -> Result<(), GcError> {
@@ -35,6 +44,17 @@ pub(super) fn install<'gc>(boot: &mut Boot<'_, 'gc>, intl: Gc<'gc, JsCell>) -> R
     boot.method(proto, "maximize", 0, N_MAXIMIZE)?;
     boot.method(proto, "minimize", 0, N_MINIMIZE)?;
     boot.method(proto, "toString", 0, N_TO_STRING)?;
+    for (name, id) in [
+        ("getCalendars", N_GET_CALENDARS),
+        ("getCollations", N_GET_COLLATIONS),
+        ("getHourCycles", N_GET_HOUR_CYCLES),
+        ("getNumberingSystems", N_GET_NUMBERING_SYSTEMS),
+        ("getTextInfo", N_GET_TEXT_INFO),
+        ("getTimeZones", N_GET_TIME_ZONES),
+        ("getWeekInfo", N_GET_WEEK_INFO),
+    ] {
+        boot.method(proto, name, 0, id)?;
+    }
     for (name, id) in [
         ("baseName", N_GET_BASE_NAME),
         ("calendar", N_GET_CALENDAR),
@@ -122,8 +142,134 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                 vm.new_string(&locale.id.variants.to_string())
             }
         }
+        // Spec: ECMA-402 §15.3.x Intl.Locale.prototype.getCalendars —
+        // the `ca` keyword, else the region's CLDR preferred calendar
+        // followed by the Gregorian calendar every region also uses.
+        N_GET_CALENDARS => {
+            let list = match tag::keyword(&locale, tag::KEY_CA) {
+                Some(calendar) => vec![calendar],
+                None => {
+                    let preferred = super::datetime::default_calendar(&info_locale(&locale).to_string());
+                    let mut list = vec![preferred.to_owned()];
+                    if preferred != "gregory" {
+                        list.push("gregory".to_owned());
+                    }
+                    list
+                }
+            };
+            super::array_from_strings(vm, &list)
+        }
+        // Spec: §15.3.x getCollations — the `co` keyword, else the CLDR
+        // collation types of the locale without "standard" and "search".
+        N_GET_COLLATIONS => {
+            let list = match tag::keyword(&locale, tag::KEY_CO) {
+                Some(collation) => vec![collation],
+                None => {
+                    let data_locale = super::best_available(&locale.id.to_string());
+                    let data_locale = data_locale.as_deref().unwrap_or("und");
+                    let mut list: Vec<String> = super::COLLATIONS
+                        .iter()
+                        .filter(|name| {
+                            !matches!(**name, "standard" | "search") && super::collator::has_tailoring(data_locale, name)
+                        })
+                        .map(|name| (*name).to_owned())
+                        .collect();
+                    list.sort();
+                    list
+                }
+            };
+            super::array_from_strings(vm, &list)
+        }
+        // Spec: §15.3.x getHourCycles.
+        N_GET_HOUR_CYCLES => {
+            let cycle = tag::keyword(&locale, tag::KEY_HC)
+                .unwrap_or_else(|| super::datetime::default_hour_cycle(&info_locale(&locale).to_string()).to_owned());
+            super::array_from_strings(vm, &[cycle])
+        }
+        // Spec: §15.3.x getNumberingSystems.
+        N_GET_NUMBERING_SYSTEMS => {
+            let system = tag::keyword(&locale, tag::KEY_NU).unwrap_or_else(|| {
+                match super::best_available(&locale.id.to_string()) {
+                    Some(available) => super::number::default_numbering_system(&available),
+                    None => "latn".to_owned(),
+                }
+            });
+            super::array_from_strings(vm, &[system])
+        }
+        // Spec: §15.3.x getTextInfo — the character order of the locale's
+        // (likely) script, undefined when the script has no known order.
+        N_GET_TEXT_INFO => {
+            let object = vm.new_object()?;
+            let direction = match LocaleDirectionality::new_extended().get(&locale.id) {
+                Some(Direction::RightToLeft) => vm.new_string("rtl")?,
+                Some(Direction::LeftToRight) => vm.new_string("ltr")?,
+                _ => Val::undef(),
+            };
+            vm.create_data_str(object, "direction", direction)?;
+            Ok(object)
+        }
+        // Spec: §15.3.x getTimeZones — undefined without a region subtag,
+        // else the sorted IANA zones the host tz database lists for it.
+        N_GET_TIME_ZONES => {
+            let Some(region) = locale.id.region else {
+                return Ok(Val::undef());
+            };
+            let zones = super::datetime::region_time_zones(region.as_str()).map_err(crate::exec::host)?;
+            super::array_from_strings(vm, &zones)
+        }
+        // Spec: §15.3.x getWeekInfo — CLDR `weekData` of the region; an
+        // `fw` keyword naming a weekday overrides the first day.
+        N_GET_WEEK_INFO => {
+            let info = WeekInformation::try_new((&info_locale(&locale)).into())
+                .map_err(|error| crate::exec::host(format!("week data is unavailable: {error}")))?;
+            let number = |day: Weekday| f64::from(day as u8);
+            let first = match tag::keyword(&locale, tag::KEY_FW).as_deref() {
+                Some("mon") => 1.0,
+                Some("tue") => 2.0,
+                Some("wed") => 3.0,
+                Some("thu") => 4.0,
+                Some("fri") => 5.0,
+                Some("sat") => 6.0,
+                Some("sun") => 7.0,
+                _ => number(info.first_weekday),
+            };
+            let mut days: Vec<f64> = info.weekend().map(number).collect();
+            days.sort_by(f64::total_cmp);
+            let weekend = vm.new_array()?;
+            for (index, day) in days.iter().enumerate() {
+                vm.create_data_index(weekend, index as u32, Val::number(*day))?;
+            }
+            let object = vm.new_object()?;
+            vm.create_data_str(object, "firstDay", Val::number(first))?;
+            vm.create_data_str(object, "weekend", weekend)?;
+            Ok(object)
+        }
         _ => Err(crate::exec::host(format!("unknown Intl.Locale native {id}"))),
     }
+}
+
+/// The locale whose region drives region-keyed CLDR data, in UTS #35
+/// order: the `rg` override, the region subtag, the `sd` subdivision's
+/// region, the Add Likely Subtags region, then the world (`001`).
+fn info_locale(locale: &Locale) -> Locale {
+    let from_keyword = |name: &str, whole: bool| {
+        let value = tag::keyword(locale, tag::parse_key(name)?)?;
+        let region = value.get(..2)?;
+        if whole && value.get(2..) != Some("zzzz") {
+            return None;
+        }
+        Region::try_from_str(&region.to_ascii_uppercase()).ok()
+    };
+    let mut result = Locale::from(locale.id.clone());
+    result.id.region = from_keyword("rg", true).or(locale.id.region).or_else(|| from_keyword("sd", false)).or_else(|| {
+        let mut maximal = locale.id.clone();
+        LocaleExpander::new_extended().maximize(&mut maximal);
+        maximal.region
+    });
+    if result.id.region.is_none() {
+        result.id.region = Region::try_from_str("001").ok();
+    }
+    result
 }
 
 /// Spec: ECMA-402 §15.1.1 Intl.Locale ( tag [ , options ] ).

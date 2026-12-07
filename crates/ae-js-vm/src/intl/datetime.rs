@@ -140,6 +140,27 @@ fn zone_rules(identifier: &str) -> Option<Arc<TzZone>> {
     loaded
 }
 
+/// The IANA zones the host tz database (`zone.tab`) assigns to an ISO 3166
+/// region, sorted by code unit.
+pub(super) fn region_time_zones(region: &str) -> Result<Vec<String>, String> {
+    let table = ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo", "/etc/zoneinfo"]
+        .iter()
+        .find_map(|root| std::fs::read_to_string(format!("{root}/zone.tab")).ok())
+        .ok_or_else(|| "the host time zone database has no zone.tab".to_owned())?;
+    let mut zones: Vec<String> = table
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut columns = line.split('\t');
+            let code = columns.next()?;
+            let zone = columns.nth(1)?;
+            (code == region).then(|| zone.to_owned())
+        })
+        .collect();
+    zones.sort();
+    Ok(zones)
+}
+
 /// Whether offsets for the named zone can be computed on this host.
 fn zone_is_usable(normalized: &str, canonical: &str) -> bool {
     is_utc_zone(canonical) || zone_rules(canonical).is_some() || zone_rules(normalized).is_some()
@@ -492,7 +513,7 @@ fn select_pattern(locale: &Locale, shape: &Shape) -> Result<Vec<Token>, String> 
 
 /// The locale's default hour cycle (CLDR `timeData` preferred cycle), read
 /// from the hour field of its time pattern.
-fn default_hour_cycle(data_locale: &str) -> &'static str {
+pub(super) fn default_hour_cycle(data_locale: &str) -> &'static str {
     let shape = Shape {
         length: Some(Length::Short),
         time: Some(TimePrecision::Minute),

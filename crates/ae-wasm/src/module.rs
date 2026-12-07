@@ -1318,14 +1318,14 @@ fn abstract_heap(tag: u8) -> Option<AbstractHeap> {
 
 /// Parse one memory type.
 ///
-/// Spec: WebAssembly 3.0 §5.3.9 (Limits) and §5.3.12 (Memory Types). Core
-/// 3.0 encodes i32 memories with flags `0x00` and `0x01`; flags `0x04` and
-/// `0x05` are the memory64 grammar productions and are outside ae-wasm's
-/// supported i32-memory subset. All other flags are malformed in core 3.0.
+/// Spec: WebAssembly 3.0 §5.3.9 (Limits). Bits 0, 1, and 2 are the maximum,
+/// shared, and memory64 flags. Bit 3 and above have no core production.
+/// Those flags are malformed before the minimum is read, so a section that
+/// ends on the flag byte is not "unexpected end".
 fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
     let offset = reader.abs();
     let flags = reader.u8()?;
-    if flags > 0x0F {
+    if flags & 0xF8 != 0 {
         return Err(Error::malformed(offset, "malformed limits flags"));
     }
     let memory64 = flags & 0x04 != 0;
@@ -1336,20 +1336,7 @@ fn parse_memtype(reader: &mut Reader<'_>) -> Result<MemType, Error> {
     if shared && max.is_none() {
         return Err(Error::invalid("shared memory must have maximum"));
     }
-    // Custom-page-sizes proposal: bit 3 encodes a page-size exponent as a
-    // u32 LEB; the page size is two to that power.
-    let pagesize = if flags & 0x08 != 0 {
-        let exponent = reader.u32()?;
-        // The grammar bounds the exponent below 64; the `u32` page-size
-        // field additionally cannot represent exponents 32 and above.
-        let Some(size) = 1u32.checked_shl(exponent) else {
-            return Err(Error::malformed(offset, "invalid custom page size"));
-        };
-        size
-    } else {
-        65_536
-    };
-    check_memory_limits_pagesize(min, max, memory64, pagesize).map(|ty| MemType { shared, ..ty })
+    check_memory_limits_pagesize(min, max, memory64, 65_536).map(|ty| MemType { shared, ..ty })
 }
 
 fn parse_globaltype(reader: &mut Reader<'_>, types: &[DefType]) -> Result<GlobalType, Error> {

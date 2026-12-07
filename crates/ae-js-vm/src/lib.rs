@@ -57,7 +57,7 @@
 //! `then`/`catch`/`finally`, `Promise.resolve`, and `Promise.reject`. Reaction
 //! and thenable jobs use the realm's FIFO microtask checkpoint after the
 //! outermost script. Absent from this tier: modules, `async`, generators,
-//! `Proxy`, `Intl`, `Temporal`, `Date`, `SharedArrayBuffer`, and `Atomics`.
+//! `Proxy`, `Intl`, `Date`, `SharedArrayBuffer`, and `Atomics`.
 //! Host rejection tracking is also absent. The full promise combinator surface
 //! (`Promise.all`, `allSettled`, `any`, `race`, `try`, `withResolvers`,
 //! `Promise.prototype.finally`, and `AggregateError`) is installed following
@@ -81,6 +81,7 @@ mod cell;
 mod date;
 mod exec;
 mod native;
+mod temporal;
 mod value;
 
 pub use exec::{EvalOutcome, Realm, RealmSnapshot, VmError};
@@ -750,6 +751,164 @@ mod tests {
         ] {
             assert_throws(&mut realm, source, "TypeError")?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_values_use_temporal_rs_semantics() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let cases = [
+            ("typeof Temporal", "object"),
+            (
+                "Object.prototype.toString.call(Temporal)",
+                "[object Temporal]",
+            ),
+            (
+                "Temporal.PlainDate.from('2024-01-31').add({months: 1}).toString()",
+                "2024-02-29",
+            ),
+            (
+                "Temporal.Duration.from('P1Y2M3DT4H').round({largestUnit: 'day', \
+                 relativeTo: '2024-01-01'}).toString()",
+                "P428DT4H",
+            ),
+            (
+                "Temporal.ZonedDateTime.from('2024-03-10T01:30[America/New_York]')\
+                 .add({hours: 1}).toString()",
+                "2024-03-10T03:30:00-04:00[America/New_York]",
+            ),
+            (
+                "Temporal.Instant.fromEpochMilliseconds(0).toZonedDateTimeISO('Asia/Tokyo').hour",
+                "9",
+            ),
+            (
+                "Temporal.PlainDate.from('2024-03-01').withCalendar('hebrew').monthCode",
+                "M05L",
+            ),
+            (
+                "new Temporal.PlainTime(23, 59, 59).round('hour').toString()",
+                "00:00:00",
+            ),
+            ("Temporal.PlainYearMonth.from('2024-02').daysInMonth", "29"),
+            (
+                "Temporal.PlainMonthDay.from('02-29').toPlainDate({year: 2023}).toString()",
+                "2023-02-28",
+            ),
+            (
+                "new Date(1000).toTemporalInstant().epochNanoseconds",
+                "1000000000",
+            ),
+            ("Temporal.Now.instant() instanceof Temporal.Instant", "true"),
+            ("typeof Temporal.Now.timeZoneId()", "string"),
+            (
+                "Number(8692288669465520373761n) === 8692288669465520373761",
+                "true",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_objects_are_branded_and_described_per_spec() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        let cases = [
+            // Brand checks: prototype methods reject foreign receivers.
+            (
+                "try { Temporal.PlainDate.prototype.toString.call({}) } \
+                 catch (e) { e instanceof TypeError }",
+                "true",
+            ),
+            (
+                "try { Temporal.Instant.prototype.add.call(new Temporal.Duration(), {}) } \
+                 catch (e) { e instanceof TypeError }",
+                "true",
+            ),
+            (
+                "try { Temporal.PlainDate(2024, 1, 1) } catch (e) { e instanceof TypeError }",
+                "true",
+            ),
+            (
+                "try { +new Temporal.Duration(1) } catch (e) { e instanceof TypeError }",
+                "true",
+            ),
+            (
+                "try { new Temporal.PlainDate(2024, 2, 30) } catch (e) { e instanceof RangeError }",
+                "true",
+            ),
+            // Descriptors.
+            (
+                "JSON.stringify(Object.getOwnPropertyDescriptor(globalThis, 'Temporal'))\
+                 .includes('\"enumerable\":false')",
+                "true",
+            ),
+            (
+                "let d = Object.getOwnPropertyDescriptor(Temporal.PlainDate.prototype, 'year'); \
+                 [typeof d.get, d.set, d.enumerable, d.configurable, d.get.name].join()",
+                "function,,false,true,get year",
+            ),
+            (
+                "Temporal.ZonedDateTime.prototype[Symbol.toStringTag]",
+                "Temporal.ZonedDateTime",
+            ),
+            (
+                "[Temporal.PlainDateTime.length, Temporal.Duration.compare.length].join()",
+                "3,2",
+            ),
+            // Subclassing goes through NewTarget's prototype.
+            (
+                "class D extends Temporal.PlainDate {}; let s = new D(2024, 5, 6); \
+                 [s instanceof D, s.day, s.add({days: 1}) instanceof D].join()",
+                "true,6,false",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(eval(&mut realm, source)?, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_slots_survive_snapshot_and_collection() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "let vals = [ \
+               new Temporal.Instant(1700000000123456789n), \
+               new Temporal.Duration(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), \
+               Temporal.PlainDate.from('2024-03-01[u-ca=hebrew]'), \
+               new Temporal.PlainTime(1, 2, 3, 4, 5, 6), \
+               Temporal.PlainDateTime.from('-000044-03-15T12:30:00.5[u-ca=gregory]'), \
+               new Temporal.PlainYearMonth(2024, 2, 'iso8601', 15), \
+               new Temporal.PlainMonthDay(2, 29, 'iso8601', 2000), \
+               Temporal.PlainYearMonth.from('2024-03-01[u-ca=japanese]'), \
+               Temporal.ZonedDateTime.from('2024-07-01T12:00+02:00[Europe/Berlin][u-ca=islamic-civil]'), \
+               new Temporal.ZonedDateTime(0n, '+05:30') ]; \
+             const show = () => vals.map(v => v.toString({calendarName: 'always'})).join(' ');",
+        )?;
+        let before = eval(&mut realm, "show()")?;
+        let saved = realm.snapshot()?;
+        eval(&mut realm, "vals = [];")?;
+        realm.collect_major()?;
+        realm.restore(&saved)?;
+        realm.collect_minor()?;
+        realm.collect_major()?;
+        assert_eq!(eval(&mut realm, "show()")?, before);
+        assert_eq!(
+            eval(
+                &mut realm,
+                "vals.map(v => Object.getPrototypeOf(v) === Temporal[v.constructor.name].prototype).join()"
+            )?,
+            "true,true,true,true,true,true,true,true,true,true"
+        );
+        // Intrinsics stay reachable for natives after restore and collection.
+        assert_eq!(
+            eval(&mut realm, "vals[2].add({days: 1}).toString()")?,
+            "2024-03-02[u-ca=hebrew]"
+        );
+        assert_eq!(eval(&mut realm, "vals[8].timeZoneId")?, "Europe/Berlin");
         Ok(())
     }
 

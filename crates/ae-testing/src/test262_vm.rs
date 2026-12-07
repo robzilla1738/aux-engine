@@ -532,7 +532,6 @@ fn unsupported_feature_exact(feature: &str) -> Option<&'static str> {
         "regexp-duplicate-named-groups" => {
             Some("duplicate named capture groups are not implemented by ae-regex")
         }
-        "Temporal" | "canonical-tz" => Some("Temporal/time-zone support is absent from ae-js-vm"),
         _ => None,
     }
 }
@@ -546,7 +545,6 @@ fn unsupported_global(name: &str) -> Option<&'static str> {
     match name {
         "Intl" => Some("Intl"),
         "ShadowRealm" => Some("ShadowRealm"),
-        "Temporal" => Some("Temporal"),
         _ => None,
     }
 }

@@ -122,6 +122,34 @@ impl<'gc> Interp<'gc> {
         self.error_fail(self.type_error_proto, "TypeError", message)
     }
 
+    /// A `TypeError` branded by the realm of `callee`, for throws the engine
+    /// raises before entering a frame — the callee is not yet on the frame or
+    /// native stack, so the ordinary realm branding cannot see it.
+    pub(crate) fn type_error_for_callee(&mut self, callee: Val<'gc>, message: &str) -> Fail<'gc> {
+        let Some(cell) = callee.cell else {
+            return self.type_error(message);
+        };
+        let Ok(Some(global)) = self.realm_global_of(cell) else {
+            return self.type_error(message);
+        };
+        if global == self.global {
+            return self.type_error(message);
+        }
+        let Ok(ctor) = self.get_str(Val::from_cell(global), "TypeError") else {
+            return self.type_error(message);
+        };
+        let Ok(proto) = self.get_str(ctor, "prototype") else {
+            return self.type_error(message);
+        };
+        let Some(proto) = proto.cell else {
+            return self.type_error(message);
+        };
+        match self.make_error(proto, "TypeError", message) {
+            Ok(value) => Fail::Throw(value),
+            Err(fail) => fail,
+        }
+    }
+
     pub(crate) fn reference_error(&mut self, message: &str) -> Fail<'gc> {
         self.error_fail(self.reference_error_proto, "ReferenceError", message)
     }
@@ -151,12 +179,18 @@ impl<'gc> Interp<'gc> {
         }
     }
     fn error_realm_proto(&mut self, name: &str) -> Option<Gc<'gc, JsCell>> {
+        self.running_realm_intrinsic(name)
+    }
+
+    /// The named intrinsic constructor's `prototype` property in the realm of
+    /// the running builtin or frame function (GetFunctionRealm, ECMA-262
+    /// §7.3.22), or `None` when that realm is the active one — where the
+    /// caller's own intrinsic fields already apply. Builtins whose semantics
+    /// allocate from defaults (ToObject's primitive wrappers, error branding)
+    /// resolve the intrinsic through this path.
+    pub(crate) fn running_realm_intrinsic(&mut self, name: &str) -> Option<Gc<'gc, JsCell>> {
         let callee_cell = self.running_callee_cell()?;
-        let global = self
-            .scope
-            .read_field(callee_cell, |c| &c.realm)
-            .ok()
-            .flatten()?;
+        let global = self.realm_global_of(callee_cell).ok().flatten()?;
         if global == self.global {
             return None;
         }
@@ -688,7 +722,12 @@ impl<'gc> Interp<'gc> {
         }
         // Spec: ECMA-262 §7.1.18 (ToObject on a BigInt).
         if let Some(id) = self.bigint_id(val) {
-            let proto = self.bigint_proto;
+            // A cross-realm `Object(1n)` wraps with its own realm's
+            // %BigInt.prototype%, not the caller's (ECMA-262 §7.1.18 step 4
+            // via the running builtin's function realm).
+            let proto = self
+                .running_realm_intrinsic("BigInt")
+                .unwrap_or(self.bigint_proto);
             let cell = self.alloc_with(|token| {
                 let mut cell = JsCell::blank(KIND_BIGINT);
                 cell.proto = token.field(proto);
@@ -1884,12 +1923,121 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = self.running_callee_cell() else {
             return Ok(self.global);
         };
-        let global = self
+        Ok(self.realm_global_of(cell)?.unwrap_or(self.global))
+    }
+
+    /// `GetFunctionRealm` (ECMA-262 §7.3.22) for this object model: the realm
+    /// global captured on the cell, else the nearest realm-marked intrinsic
+    /// prototype up the [[Prototype]] chain. A marker is only trusted when it
+    /// points at a realm global, recognised by the self-referential `realm`
+    /// edge every bootstrap installs — other kinds store unrelated state in
+    /// `target` (proxy targets, bound targets, iterator state).
+    pub(crate) fn realm_global_of(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        if let Some(realm) = self
             .scope
             .read_field(cell, |object| &object.realm)
             .map_err(fail_gc)?
-            .unwrap_or(self.global);
-        Ok(global)
+            && self.is_realm_global(realm)?
+        {
+            return Ok(Some(realm));
+        }
+        let mut current = Some(cell);
+        for _ in 0..64 {
+            let Some(at) = current else {
+                break;
+            };
+            if let Some(marker) = self
+                .scope
+                .read_field(at, |object| &object.target)
+                .map_err(fail_gc)?
+                && self.is_realm_global(marker)?
+            {
+                return Ok(Some(marker));
+            }
+            current = self.proto_of(at)?;
+        }
+        Ok(None)
+    }
+
+    fn is_realm_global(&mut self, cell: Gc<'gc, JsCell>) -> Result<bool, Fail<'gc>> {
+        Ok(self
+            .scope
+            .read_field(cell, |object| &object.realm)
+            .map_err(fail_gc)?
+            == Some(cell))
+    }
+
+    /// The intrinsic in `slot` of a realm's canonical table, which hangs off
+    /// the realm-global's `target` edge (built by `native::bootstrap`).
+    pub(crate) fn realm_intrinsic(
+        &mut self,
+        global: Gc<'gc, JsCell>,
+        slot: u32,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(table) = self
+            .scope
+            .read_field(global, |cell| &cell.target)
+            .map_err(fail_gc)?
+        else {
+            return Ok(None);
+        };
+        let value = self.get_str(Val::from_cell(table), &slot.to_string())?;
+        Ok(value.cell)
+    }
+
+    /// The slot of `cell` in the active realm's canonical intrinsic table,
+    /// if `cell` is one of that realm's intrinsics.
+    fn intrinsic_slot_of(&mut self, cell: Gc<'gc, JsCell>) -> Result<Option<u32>, Fail<'gc>> {
+        for slot in 0..crate::native::REALM_INTRINSIC_SLOTS {
+            if self.realm_intrinsic(self.global, slot)? == Some(cell) {
+                return Ok(Some(slot));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The canonical intrinsic table of the realm `cell` belongs to, when
+    /// that realm is not the active one.
+    pub(crate) fn realm_slots_of(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(global) = self.realm_global_of(cell)? else {
+            return Ok(None);
+        };
+        if global == self.global {
+            return Ok(None);
+        }
+        self.scope
+            .read_field(global, |object| &object.target)
+            .map_err(fail_gc)
+    }
+
+    /// `GetPrototypeFromConstructor`'s cross-realm intrinsic fallback: the
+    /// twin of the active realm's `proto` in the realm of `new_target`.
+    /// `None` means the allocation default already is that realm's intrinsic
+    /// (or the prototype is not a realm intrinsic at all).
+    pub(crate) fn realm_twin_proto(
+        &mut self,
+        proto: Gc<'gc, JsCell>,
+        new_target: Val<'gc>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        let Some(target_cell) = new_target.cell else {
+            return Ok(None);
+        };
+        let Some(global) = self.realm_global_of(target_cell)? else {
+            return Ok(None);
+        };
+        if global == self.global {
+            return Ok(None);
+        }
+        let Some(slot) = self.intrinsic_slot_of(proto)? else {
+            return Ok(None);
+        };
+        self.realm_intrinsic(global, slot)
     }
 
     fn alloc_ordinary(&mut self, proto: Gc<'gc, JsCell>) -> Result<Val<'gc>, Fail<'gc>> {

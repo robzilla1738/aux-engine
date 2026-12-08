@@ -1415,13 +1415,17 @@ impl<'gc> Interp<'gc> {
             if !self.typed_array_has_index(cell, index)? {
                 return Ok(None);
             }
+            // Immutable-arraybuffer proposal: an element of an immutable
+            // buffer is a non-writable, non-configurable data property; every
+            // mutable buffer keeps the fully writable/configurable shape.
+            let mutable = !self.typed_array_immutable(cell)?;
             return Ok(Some(OwnProperty {
                 value: self.typed_array_get(cell, index)?,
                 getter: None,
                 setter: None,
-                writable: true,
+                writable: mutable,
                 enumerable: true,
-                configurable: false,
+                configurable: mutable,
                 accessor: false,
             }));
         }
@@ -1841,7 +1845,7 @@ impl<'gc> Interp<'gc> {
         if kind == KIND_TYPED_ARRAY
             && let Some(index) = self.typed_numeric_index(key)
         {
-            return self.define_typed_index(cell, index, desc);
+            return self.define_typed_index(cell, key, index, desc);
         }
         if kind == KIND_WEB_STORAGE
             && let Some(key_units) = Self::storage_units_key(key)
@@ -1874,7 +1878,7 @@ impl<'gc> Interp<'gc> {
     }
 
     /// `ValidateAndApplyPropertyDescriptor` (ECMA-262 §10.1.6.3).
-    fn validate_apply_property_descriptor(
+    pub(crate) fn validate_apply_property_descriptor(
         &mut self,
         cell: Gc<'gc, JsCell>,
         key: &PKey,
@@ -3673,13 +3677,10 @@ impl<'gc> Interp<'gc> {
                 }
                 self.set_str(obj, name, value, self.frame_strict())
             }
-            None => self.set(
-                self.global_val(),
-                parse_key(name),
-                value,
-                self.global_val(),
-                false,
-            ),
+            None => {
+                let global = self.name_global()?;
+                self.set(global, parse_key(name), value, global, false)
+            }
         }
     }
 
@@ -3726,6 +3727,19 @@ impl<'gc> Interp<'gc> {
         self.read_found(name, found)
     }
 
+    /// The global object an unresolved identifier reads or writes. A frame
+    /// whose function was created in another realm resolves free names
+    /// against that realm's global object (ECMA-262 §9.3.1: the running
+    /// execution context's Realm is the callee's), so a cross-realm dynamic
+    /// function sees the constructor realm's globals.
+    fn name_global(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
+        let Some(callee) = self.frames.last().and_then(|frame| frame.callee.cell) else {
+            return Ok(self.global_val());
+        };
+        let global = self.realm_global_of(callee)?.unwrap_or(self.global);
+        Ok(Val::from_cell(global))
+    }
+
     /// Get the value of a reference that `lookup` already resolved.
     ///
     /// Object environments re-check the property here (GetBindingValue). That
@@ -3749,7 +3763,7 @@ impl<'gc> Interp<'gc> {
                 self.get_str(obj, name)
             }
             None => {
-                let global = self.global_val();
+                let global = self.name_global()?;
                 let key = parse_key(name);
                 if self.has(global, &key)? {
                     self.get(global, key, global)
@@ -3789,7 +3803,7 @@ impl<'gc> Interp<'gc> {
             Some(Found::Object(obj)) => Ok(obj),
             Some(Found::Binding { env, .. }) => Ok(Val::from_cell(env)),
             None => {
-                let global = self.global_val();
+                let global = self.name_global()?;
                 let key = parse_key(name);
                 if self.has(global, &key)? {
                     Ok(global)
@@ -3924,7 +3938,7 @@ impl<'gc> Interp<'gc> {
                 self.set_str(obj, name, value, self.frame_strict())
             }
             None => {
-                let global = self.global_val();
+                let global = self.name_global()?;
                 let key = parse_key(name);
                 if self.frame_strict() && !self.has(global, &key)? {
                     return Err(self.reference_error(&format!("{name} is not defined")));
@@ -3945,7 +3959,7 @@ impl<'gc> Interp<'gc> {
                 self.type_name(value)
             }
             None => {
-                let global = self.global_val();
+                let global = self.name_global()?;
                 let key = parse_key(name);
                 if self.has(global, &key)? {
                     let value = self.get(global, key, global)?;
@@ -3968,7 +3982,7 @@ impl<'gc> Interp<'gc> {
             }
             Some(Found::Object(obj)) => self.delete(obj, parse_key(name), self.frame_strict()),
             None => {
-                let global = self.global_val();
+                let global = self.name_global()?;
                 let key = parse_key(name);
                 if self.has(global, &key)? {
                     self.delete(global, key, self.frame_strict())
@@ -9435,6 +9449,16 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("RegExp.prototype.source requires a RegExp receiver"));
         };
+        if let Some(prototype) = self.regexp_prototype_brand(cell)? {
+            // ECMA-262 §22.2.6.13 step 3: only the %RegExp.prototype% of the
+            // accessor's own realm answers `(?:)`; every other realm's
+            // prototype is a brand failure.
+            return if prototype {
+                Ok(self.new_string("(?:)")?)
+            } else {
+                Err(self.type_error("RegExp.prototype.source requires a RegExp receiver"))
+            };
+        }
         if self.kind(cell)? != KIND_REGEXP {
             return Err(self.type_error("RegExp.prototype.source requires a RegExp receiver"));
         }
@@ -9445,6 +9469,23 @@ impl<'gc> Interp<'gc> {
             text
         };
         self.new_string(&shown)
+    }
+
+    /// Cross-realm identity of `%RegExp.prototype%` (ECMA-262 §22.2.6.x): a
+    /// realm's prototype carries its realm-global on the otherwise unused
+    /// `target` edge (stamped at bootstrap). Returns `Some(true)` for the
+    /// running accessor's own realm prototype, `Some(false)` for another
+    /// realm's, and `None` when the receiver is not an intrinsic prototype.
+    fn regexp_prototype_brand(&mut self, cell: Gc<'gc, JsCell>) -> Result<Option<bool>, Fail<'gc>> {
+        let marker = self
+            .scope
+            .read_field(cell, |c| &c.target)
+            .map_err(fail_gc)?;
+        let Some(owner) = marker else {
+            return Ok(None);
+        };
+        let realm = self.active_realm_global()?;
+        Ok(Some(owner == realm))
     }
 
     /// Shared boolean flag accessors (ECMA-262 §22.2.6.5-12): each brand-checks
@@ -9458,13 +9499,18 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = this.cell else {
             return Err(self.type_error("RegExp flag accessor requires a RegExp receiver"));
         };
-        // ECMA-262 §22.2.6.5 step 3: a receiver that *is* %RegExp.prototype%
-        // reads as undefined rather than throwing — every other brand failure
-        // is a TypeError. The check precedes the internal-slot test because
-        // the prototype object carries no matcher slots in the spec object
-        // model.
-        if cell == self.regexp_proto {
-            return Ok(Val::undef());
+        // ECMA-262 §22.2.6.5 step 3: a receiver that *is* the calling
+        // getter's %RegExp.prototype% reads as undefined rather than throwing
+        // — every other brand failure, including the same prototype object of
+        // a foreign realm, is a TypeError. The check precedes the
+        // internal-slot test because the prototype object carries no matcher
+        // slots in the spec object model.
+        if let Some(prototype) = self.regexp_prototype_brand(cell)? {
+            return if prototype {
+                Ok(Val::undef())
+            } else {
+                Err(self.type_error("RegExp flag accessor requires a RegExp receiver"))
+            };
         }
         if self.kind(cell)? != KIND_REGEXP {
             return Err(self.type_error("RegExp flag accessor requires a RegExp receiver"));
@@ -10182,6 +10228,13 @@ impl<'gc> Interp<'gc> {
             if kind == KIND_TYPED_ARRAY
                 && let Some(index) = self.typed_numeric_index(key)
             {
+                // Immutable-arraybuffer proposal, `[[Set]]` step 1.a.ii: every
+                // attempt to write a canonical numeric index on a view of an
+                // immutable buffer reports failure without converting the
+                // value — before own/inherited element validity matters.
+                if self.typed_array_immutable(cell)? {
+                    return Ok(false);
+                }
                 let same_receiver = receiver.cell.is_some_and(|receiver_cell| {
                     receiver_cell.compressed().raw() == cell.compressed().raw()
                 });
@@ -10664,54 +10717,72 @@ impl<'gc> Interp<'gc> {
         // function expression. Running it with the realm global environment at
         // the top of the environment stack gives the function the spec-required
         // global closure rather than capturing the constructor caller's locals.
-        let depth = self.frames.len();
-        self.push_frame(
-            main,
-            self.global_val(),
-            false,
-            Val::undef(),
-            Vec::new(),
-            None,
-            false,
-            NO_DST,
-            Val::undef(),
-        )?;
-        self.envs.push(self.lexical);
-        if let Some(frame) = self.frames.last_mut() {
-            frame.first_env_done = true;
-            frame.var_env = VariableEnv::Global;
-            frame.in_function = false;
-        }
-        self.run_until(depth)?;
-        let function = self.returned.take().unwrap_or_else(Val::undef);
-        if !self.is_object(function)? {
-            return Err(host(
-                "dynamic function compilation did not produce an object",
-            ));
-        }
-        if let Some(proto) = custom_proto {
-            self.set_prototype(function, proto, true)?;
-        }
-        // GetFunctionRealm propagation (ECMA-262 §20.2.1.1): the dynamic
-        // function belongs to the constructor's realm, captured on the
-        // constructor cell at bootstrap — not the running realm whose
-        // intrinsics the compilation happened to consult.
-        if let Some(callee_cell) = callee.cell {
-            if let Some(realm) = self
-                .scope
-                .read_field(callee_cell, |c| &c.realm)
-                .map_err(fail_gc)?
-            {
-                if let Some(fn_cell) = function.cell {
-                    self.scope
-                        .mutate_cell(fn_cell, |cell, token| {
-                            cell.realm = token.field(realm);
-                        })
-                        .map_err(fail_gc)?;
-                }
+        // A builtin executes in its own realm (ECMA-262 §9.3.1), so a
+        // constructor from another realm instantiates the function with that
+        // realm's intrinsics installed.
+        let instantiate = |vm: &mut Self| -> Result<Val<'gc>, Fail<'gc>> {
+            let depth = vm.frames.len();
+            vm.push_frame(
+                main,
+                vm.global_val(),
+                false,
+                Val::undef(),
+                Vec::new(),
+                None,
+                false,
+                NO_DST,
+                Val::undef(),
+            )?;
+            vm.envs.push(vm.lexical);
+            if let Some(frame) = vm.frames.last_mut() {
+                frame.first_env_done = true;
+                frame.var_env = VariableEnv::Global;
+                frame.in_function = false;
             }
+            vm.run_until(depth)?;
+            let function = vm.returned.take().unwrap_or_else(Val::undef);
+            if !vm.is_object(function)? {
+                return Err(host(
+                    "dynamic function compilation did not produce an object",
+                ));
+            }
+            // CreateDynamicFunction step 18: GetPrototypeFromConstructor. An
+            // object `new.target.prototype` wins; otherwise the fallback
+            // intrinsic is the twin of the freshly allocated prototype in
+            // `new.target`'s realm (ECMA-262 §10.1.10, §20.2.1.1 step 18).
+            let mut proto_applied = false;
+            if let Some(proto) = custom_proto {
+                vm.set_prototype(function, proto, true)?;
+                proto_applied = true;
+            }
+            if !proto_applied
+                && let Some(fn_cell) = function.cell
+                && let Some(current) = vm.proto_of(fn_cell)?
+                && let Some(twin) = vm.realm_twin_proto(current, new_target)?
+            {
+                vm.set_prototype(function, Val::from_cell(twin), true)?;
+            }
+            // GetFunctionRealm propagation (ECMA-262 §20.2.1.1): the dynamic
+            // function belongs to the constructor's realm — the realm the swap
+            // installed — rather than the caller's.
+            if let Some(fn_cell) = function.cell {
+                let realm = vm.global;
+                vm.scope
+                    .mutate_cell(fn_cell, |cell, token| {
+                        cell.realm = token.field(realm);
+                    })
+                    .map_err(fail_gc)?;
+            }
+            Ok(function)
+        };
+        let realm_slots = match callee.cell {
+            Some(cell) => self.realm_slots_of(cell)?,
+            None => None,
+        };
+        match realm_slots {
+            Some(slots) => self.with_realm_slots(slots, instantiate),
+            None => instantiate(self),
         }
-        Ok(function)
     }
 
     /// `get Error.prototype.stack` (error stack accessor proposal): the
@@ -10825,73 +10896,24 @@ impl<'gc> Interp<'gc> {
     pub(crate) fn realm_create(&mut self) -> Result<Val<'gc>, Fail<'gc>> {
         let boot =
             crate::native::bootstrap(&mut self.scope).map_err(|err| host(err.to_string()))?;
-        let roots: Vec<&ae_gc::Root<JsCell>> = vec![
-            &boot.global,
-            &boot.lexical,
-            &boot.object_proto,
-            &boot.function_proto,
-            &boot.async_function_proto,
-            &boot.generator_proto,
-            &boot.iterator_helper_proto,
-            &boot.generator_function_proto,
-            &boot.generator_function_ctor,
-            &boot.iterator_proto,
-            &boot.async_generator_proto,
-            &boot.async_generator_function_proto,
-            &boot.async_generator_function_ctor,
-            &boot.async_function_ctor,
-            &boot.array_proto,
-            &boot.string_proto,
-            &boot.number_proto,
-            &boot.boolean_proto,
-            &boot.symbol_proto,
-            &boot.bigint_proto,
-            &boot.error_proto,
-            &boot.type_error_proto,
-            &boot.reference_error_proto,
-            &boot.syntax_error_proto,
-            &boot.range_error_proto,
-            &boot.eval_error_proto,
-            &boot.uri_error_proto,
-            &boot.regexp_proto,
-            &boot.iter_proto,
-            &boot.map_proto,
-            &boot.set_proto,
-            &boot.weak_map_proto,
-            &boot.weak_set_proto,
-            &boot.array_buffer_proto,
-            &boot.data_view_proto,
-            &boot.promise_proto,
-            &boot.date_proto,
-            &boot.promise_ctor,
-            &boot.aggregate_error_proto,
-            &boot.typed_array_proto,
-        ];
-        let mut handles: Vec<Gc<'gc, JsCell>> = Vec::new();
-        for root in roots {
-            handles.push(
-                self.scope
-                    .handle_from_root::<JsCell>(root)
-                    .map_err(fail_gc)?,
-            );
-        }
-        for typed in &boot.typed_protos {
-            handles.push(
-                self.scope
-                    .handle_from_root::<JsCell>(typed)
-                    .map_err(fail_gc)?,
-            );
-        }
-        let global_val = Val::from_cell(handles[0]);
-        let slots = self.new_array()?;
-        for (index, handle) in handles.iter().enumerate() {
-            let slot = u32::try_from(index).unwrap_or(u32::MAX);
-            self.create_data_index(slots, slot, Val::from_cell(*handle))?;
-        }
-        let slots_cell = slots
-            .cell
-            .ok_or_else(|| host("slots array without a cell"))?;
-        let object_proto = self.object_proto;
+        // The canonical intrinsic table is built during bootstrap and hangs
+        // off the realm-global's `target` edge; the realm record shares that
+        // very table, so realm eval and native realm lookups agree on slots.
+        let global_handle = self
+            .scope
+            .handle_from_root::<JsCell>(&boot.global)
+            .map_err(fail_gc)?;
+        let slots_cell = self
+            .scope
+            .read_field(global_handle, |cell| &cell.target)
+            .map_err(fail_gc)?
+            .ok_or_else(|| host("realm global lacks its intrinsic table"))?;
+        let global_val = Val::from_cell(global_handle);
+        // The realm record and its eval entry point belong to the child realm:
+        // its intrinsics, not the creating realm's, chain them.
+        let object_proto = self
+            .realm_intrinsic(global_handle, 2)?
+            .unwrap_or(self.object_proto);
         let realm_cell = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_ORDINARY);
             cell.proto = token.field(object_proto);
@@ -10900,10 +10922,13 @@ impl<'gc> Interp<'gc> {
         })?;
         let realm_obj = Val::from_cell(realm_cell);
         self.create_data_str(realm_obj, "global", global_val)?;
-        let function_proto = self.function_proto;
+        let function_proto = self
+            .realm_intrinsic(global_handle, 3)?
+            .unwrap_or(self.function_proto);
         let eval_fn = self.alloc_with(|token| {
             let mut cell = JsCell::blank(KIND_FUNCTION);
             cell.proto = token.field(function_proto);
+            cell.realm = token.field(global_handle);
             cell.native_id = crate::native::N_262_REALM_EVAL;
             cell.length = 1.0;
             cell
@@ -10945,17 +10970,30 @@ impl<'gc> Interp<'gc> {
             .read_field(this_cell, |c| &c.target)
             .map_err(fail_gc)?
             .ok_or_else(|| self.type_error("realm eval requires a realm object receiver"))?;
+        self.with_realm_slots(slots, |vm| vm.perform_eval(input, false, false))
+    }
+
+    /// Runs `body` with the intrinsic set of the realm whose canonical
+    /// intrinsic table is `slots`, restoring the caller's set on every exit
+    /// path. A builtin executes in its own realm (ECMA-262 §9.3.1), so both
+    /// the host `$262.createRealm` eval entry and cross-realm constructor
+    /// intrinsics (CreateDynamicFunction) run through this swap.
+    fn with_realm_slots<T>(
+        &mut self,
+        slots: Gc<'gc, JsCell>,
+        body: impl FnOnce(&mut Self) -> Result<T, Fail<'gc>>,
+    ) -> Result<T, Fail<'gc>> {
         let slots_val = Val::from_cell(slots);
         let mut loaded: Vec<Gc<'gc, JsCell>> = Vec::new();
-        for index in 0..51u32 {
+        for index in 0..crate::native::REALM_INTRINSIC_SLOTS {
             let value = self.get_str(slots_val, &index.to_string())?;
             let Some(cell) = value.cell else {
                 return Err(host("child realm slots array is incomplete"));
             };
             loaded.push(cell);
         }
-        // Save the outer intrinsic set, install the child set. Canonical slot
-        // order matches the construction in `realm_create`.
+        // Save the outer intrinsic set, then install the table's realm. The
+        // slot order matches `native::intrinsic_slot_handles`.
         let saved = (
             self.global,
             self.lexical,
@@ -11029,12 +11067,15 @@ impl<'gc> Interp<'gc> {
         self.date_proto = loaded[36];
         self.promise_ctor = loaded[37];
         self.aggregate_error_proto = loaded[38];
-        for (index, typed) in loaded[40..51].iter().enumerate() {
+        for (index, typed) in loaded[40..crate::native::REALM_INTRINSIC_SLOTS as usize]
+            .iter()
+            .enumerate()
+        {
             if let Some(slot) = self.typed_protos.get_mut(index) {
                 *slot = *typed;
             }
         }
-        let result = self.perform_eval(input, false, false);
+        let result = body(self);
         self.global = saved.0;
         self.lexical = saved.1;
         self.object_proto = saved.2;
@@ -11112,6 +11153,16 @@ impl<'gc> Interp<'gc> {
         if !foreign {
             let strict_caller = direct_syntax && self.frame_strict();
             return self.perform_eval(input, direct_syntax, strict_caller);
+        }
+        // Eval code executes in the realm of the eval function (ECMA-262
+        // §19.2.1.1 steps 2-3 through the running execution context), so the
+        // whole intrinsic set is installed, not just the global and lexical
+        // roots — a `function*` created by this eval must chain through the
+        // callee realm's %GeneratorFunction.prototype%.
+        if let Some(cell) = callee.cell
+            && let Some(slots) = self.realm_slots_of(cell)?
+        {
+            return self.with_realm_slots(slots, |vm| vm.perform_eval(input, false, false));
         }
         let saved_global = self.global;
         let saved_lexical = self.lexical;
@@ -11940,14 +11991,24 @@ impl<'gc> Interp<'gc> {
             return self.launch_construct(callee, snap, args, new_target, dst);
         }
         if snap.derived || snap.class_ctor {
-            return Err(self.type_error("Class constructor cannot be invoked without 'new'"));
+            // ECMA-262 §10.2.1 step 2: the throw happens in the class's own
+            // realm, so its `TypeError` brands that realm even when the caller
+            // is elsewhere.
+            return Err(self.type_error_for_callee(
+                callee,
+                "Class constructor cannot be invoked without 'new'",
+            ));
         }
         let (receiver, nt, uninit) = if snap.arrow {
             let uninit = snap.this_val.cell.is_none()
                 && value::tag_of(snap.this_val.bits) == Some(TAG_UNINIT);
             (snap.this_val, snap.target_val, uninit)
         } else {
-            (self.coerce_this(this, snap.strict)?, Val::undef(), false)
+            (
+                self.coerce_this_for_callee(callee, this, snap.strict)?,
+                Val::undef(),
+                false,
+            )
         };
         self.push_frame(
             snap.func_id,
@@ -12106,6 +12167,37 @@ impl<'gc> Interp<'gc> {
         }
     }
 
+    /// `OrdinaryCallBindThis` (ECMA-262 §9.2.1.2) for a function whose realm
+    /// may differ from the caller's: a non-strict call binds the callee
+    /// realm's global for a nullish `this` (step 6.a.i) and boxes primitives
+    /// with the callee realm's wrapper prototypes (step 7's ToObject).
+    fn coerce_this_for_callee(
+        &mut self,
+        callee: Val<'gc>,
+        this: Val<'gc>,
+        strict: bool,
+    ) -> Result<Val<'gc>, Fail<'gc>> {
+        if strict || self.is_object(this)? {
+            return Ok(this);
+        }
+        let Some(cell) = callee.cell else {
+            return self.coerce_this(this, strict);
+        };
+        let Some(global) = self.realm_global_of(cell)? else {
+            return self.coerce_this(this, strict);
+        };
+        if global == self.global {
+            return self.coerce_this(this, strict);
+        }
+        if self.is_nullish(this) {
+            return Ok(Val::from_cell(global));
+        }
+        match self.realm_slots_of(cell)? {
+            Some(slots) => self.with_realm_slots(slots, |vm| vm.to_object(this)),
+            None => self.coerce_this(this, strict),
+        }
+    }
+
     fn coerce_this(&mut self, this: Val<'gc>, strict: bool) -> Result<Val<'gc>, Fail<'gc>> {
         if strict || self.is_object(this)? {
             return Ok(this);
@@ -12131,11 +12223,7 @@ impl<'gc> Interp<'gc> {
         let Some(target_cell) = new_target.cell else {
             return Ok(None);
         };
-        let Some(global) = self
-            .scope
-            .read_field(target_cell, |c| &c.realm)
-            .map_err(fail_gc)?
-        else {
+        let Some(global) = self.get_function_realm(target_cell)? else {
             return Ok(None);
         };
         if global == self.global {
@@ -12168,6 +12256,19 @@ impl<'gc> Interp<'gc> {
         }
         self.ctor_realm_proto_named(new_target, &name)
     }
+    /// `GetFunctionRealm` (ECMA-262 §7.3.22) with its revoked-proxy throw:
+    /// a Proxy whose target link has been severed is a TypeError, not an
+    /// unreachable realm.
+    fn get_function_realm(
+        &mut self,
+        cell: Gc<'gc, JsCell>,
+    ) -> Result<Option<Gc<'gc, JsCell>>, Fail<'gc>> {
+        if self.kind(cell)? == KIND_PROXY {
+            self.proxy_parts(cell)?;
+        }
+        self.realm_global_of(cell)
+    }
+
     /// The name-resolved core of [`Interp::ctor_realm_proto`]: the intrinsic
     /// constructor is the named property of the constructor's realm-global
     /// and its `prototype` property is the cross-realm default.
@@ -12179,11 +12280,7 @@ impl<'gc> Interp<'gc> {
         let Some(target_cell) = new_target.cell else {
             return Ok(None);
         };
-        let Some(global) = self
-            .scope
-            .read_field(target_cell, |c| &c.realm)
-            .map_err(fail_gc)?
-        else {
+        let Some(global) = self.get_function_realm(target_cell)? else {
             return Ok(None);
         };
         if global == self.global {

@@ -25,8 +25,8 @@ use crate::exec::{Fail, Interp, PKey, PropertyDesc, Val, fail_gc};
 use crate::native::{self, SYM_TO_STRING_TAG};
 
 mod collator;
-mod digits;
 pub(crate) mod datetime;
+mod digits;
 mod display;
 mod duration;
 mod list;
@@ -74,7 +74,11 @@ impl<'gc> Call<'_, 'gc> {
 }
 
 /// Dispatches an Intl native.
-pub(crate) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(crate) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
         N_GET_CANONICAL_LOCALES => {
             // Spec: ECMA-402 §8.3.1 Intl.getCanonicalLocales.
@@ -128,8 +132,24 @@ impl<'gc> Boot<'_, 'gc> {
         id: u32,
         constructable: bool,
     ) -> Result<Gc<'gc, JsCell>, GcError> {
-        let func = native::make_fn(self.scope, name, length, id, self.function_proto, constructable)?;
-        native::def_str(self.scope, func, self.string_proto, "name", name, false, false, true)?;
+        let func = native::make_fn(
+            self.scope,
+            name,
+            length,
+            id,
+            self.function_proto,
+            constructable,
+        )?;
+        native::def_str(
+            self.scope,
+            func,
+            self.string_proto,
+            "name",
+            name,
+            false,
+            false,
+            true,
+        )?;
         let holder = self.holder;
         self.scope.mutate_cell(func, |cell, token| {
             cell.target = token.field(holder);
@@ -150,7 +170,12 @@ impl<'gc> Boot<'_, 'gc> {
     }
 
     /// Defines a configurable accessor with a getter only.
-    pub(crate) fn getter(&mut self, obj: Gc<'gc, JsCell>, name: &str, id: u32) -> Result<(), GcError> {
+    pub(crate) fn getter(
+        &mut self,
+        obj: Gc<'gc, JsCell>,
+        name: &str,
+        id: u32,
+    ) -> Result<(), GcError> {
         let func = self.function(&format!("get {name}"), 0, id, false)?;
         native::def_accessor_pair(self.scope, obj, name, Some(func), None)
     }
@@ -165,7 +190,15 @@ impl<'gc> Boot<'_, 'gc> {
             cell.proto = token.field(string_proto);
             cell
         })?;
-        native::def_gc_key(self.scope, obj, Key::Sym(SYM_TO_STRING_TAG), value, false, false, true)
+        native::def_gc_key(
+            self.scope,
+            obj,
+            Key::Sym(SYM_TO_STRING_TAG),
+            value,
+            false,
+            false,
+            true,
+        )
     }
 
     /// Creates a service constructor and its prototype object, installs the
@@ -183,7 +216,15 @@ impl<'gc> Boot<'_, 'gc> {
         native::def_gc(self.scope, ctor, "prototype", proto, false, false, false)?;
         native::def_gc(self.scope, proto, "constructor", ctor, true, false, true)?;
         native::def_gc(self.scope, intl, name, ctor, true, false, true)?;
-        native::def_gc(self.scope, self.holder, &format!("{name}.prototype"), proto, true, false, true)?;
+        native::def_gc(
+            self.scope,
+            self.holder,
+            &format!("{name}.prototype"),
+            proto,
+            true,
+            false,
+            true,
+        )?;
         native::def_gc(self.scope, self.holder, name, ctor, true, false, true)?;
         Ok((ctor, proto))
     }
@@ -209,7 +250,15 @@ pub(crate) fn install<'gc>(
         iterator_proto,
         holder,
     };
-    native::def_gc(boot.scope, holder, FUNCTION_PROTO, function_proto, true, false, true)?;
+    native::def_gc(
+        boot.scope,
+        holder,
+        FUNCTION_PROTO,
+        function_proto,
+        true,
+        false,
+        true,
+    )?;
     let intl = boot.object(object_proto)?;
     boot.tag(intl, "Intl")?;
     boot.method(intl, "getCanonicalLocales", 1, N_GET_CANONICAL_LOCALES)?;
@@ -240,7 +289,9 @@ pub(crate) fn number_to_locale_string<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let slots = number::initialize(vm, locales, options)?;
     let numeric = number::to_intl_mathematical_value(vm, value)?;
-    vm.new_string(&parts_text(&number::Formatter::new(&slots).format(&numeric)))
+    vm.new_string(&parts_text(
+        &number::Formatter::new(&slots).format(&numeric),
+    ))
 }
 
 /// Spec: ECMA-402 §17.1.2.1 TransformCase. Only Azeri, Lithuanian and
@@ -278,7 +329,9 @@ pub(crate) fn locale_compare<'gc>(
     options: Val<'gc>,
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let slots = collator::initialize(vm, locales, options)?;
-    collator::compare(&slots, left, right).map(Val::number).map_err(crate::exec::host)
+    collator::compare(&slots, left, right)
+        .map(Val::number)
+        .map_err(crate::exec::host)
 }
 
 // ---------------------------------------------------------------------------
@@ -320,7 +373,11 @@ pub(crate) fn parts_text(parts: &[FPart]) -> String {
 /// Builds the Array of `{ type, value [, source] [, unit] }` objects that
 /// every `formatToParts` returns. `unit` is attached to all non-literal
 /// parts when given (RelativeTimeFormat).
-pub(crate) fn parts_array<'gc>(vm: &mut Interp<'gc>, parts: &[FPart], unit: Option<&str>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(crate) fn parts_array<'gc>(
+    vm: &mut Interp<'gc>,
+    parts: &[FPart],
+    unit: Option<&str>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     let array = vm.new_array()?;
     for (index, part) in parts.iter().enumerate() {
         let object = vm.new_object()?;
@@ -369,7 +426,9 @@ impl writeable::PartsWrite for PartSink {
 
 /// Renders an ICU4X `Writeable`, returning its text and annotated spans
 /// `(start, end, part name)` in completion order.
-pub(crate) fn write_parts(value: &impl writeable::Writeable) -> (String, Vec<(usize, usize, &'static str)>) {
+pub(crate) fn write_parts(
+    value: &impl writeable::Writeable,
+) -> (String, Vec<(usize, usize, &'static str)>) {
     let mut sink = PartSink {
         text: String::new(),
         spans: Vec::new(),
@@ -391,8 +450,12 @@ pub(crate) fn bound_function<'gc>(
 ) -> Result<Val<'gc>, Fail<'gc>> {
     let holder_val = holder(vm, callee)?;
     let function_proto = vm.get_str(holder_val, FUNCTION_PROTO)?;
-    let (Some(holder_cell), Some(proto_cell), Some(captured_cell)) = (holder_val.cell(), function_proto.cell(), captured.cell()) else {
-        return Err(crate::exec::host("Intl bound function is missing an intrinsic"));
+    let (Some(holder_cell), Some(proto_cell), Some(captured_cell)) =
+        (holder_val.cell(), function_proto.cell(), captured.cell())
+    else {
+        return Err(crate::exec::host(
+            "Intl bound function is missing an intrinsic",
+        ));
     };
     let cell = vm.alloc_with(|token| {
         let mut cell = JsCell::blank(crate::cell::KIND_FUNCTION);
@@ -404,7 +467,10 @@ pub(crate) fn bound_function<'gc>(
         cell
     })?;
     let function = Val::from_cell(cell);
-    for (name, value) in [("length", Val::number(f64::from(length))), ("name", vm.new_string("")?)] {
+    for (name, value) in [
+        ("length", Val::number(f64::from(length))),
+        ("name", vm.new_string("")?),
+    ] {
         vm.define_own_property(
             function,
             &PKey::Str(name.to_owned()),
@@ -423,15 +489,26 @@ pub(crate) fn bound_function<'gc>(
 
 /// The object captured by a [`bound_function`], or cached on a service
 /// object, in the `home` edge.
-pub(crate) fn home_of<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+pub(crate) fn home_of<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+) -> Result<Option<Val<'gc>>, Fail<'gc>> {
     let Some(cell) = value.cell() else {
         return Ok(None);
     };
-    Ok(vm.scope.read_field(cell, |c| &c.home).map_err(fail_gc)?.map(Val::from_cell))
+    Ok(vm
+        .scope
+        .read_field(cell, |c| &c.home)
+        .map_err(fail_gc)?
+        .map(Val::from_cell))
 }
 
 /// Stores `target` in the `home` edge of `object`.
-pub(crate) fn set_home<'gc>(vm: &mut Interp<'gc>, object: Val<'gc>, target: Val<'gc>) -> Result<(), Fail<'gc>> {
+pub(crate) fn set_home<'gc>(
+    vm: &mut Interp<'gc>,
+    object: Val<'gc>,
+    target: Val<'gc>,
+) -> Result<(), Fail<'gc>> {
     let (Some(cell), Some(target_cell)) = (object.cell(), target.cell()) else {
         return Err(crate::exec::host("Intl home edge requires objects"));
     };
@@ -448,7 +525,12 @@ fn fallback_symbol<'gc>(vm: &mut Interp<'gc>, callee: Val<'gc>) -> Result<PKey, 
     let mut symbol = vm.get_str(holder_val, FALLBACK_SYMBOL)?;
     if vm.symbol_id(symbol).is_none() {
         symbol = vm.new_symbol(Some("IntlLegacyConstructedSymbol".to_owned()));
-        define_hidden(vm, holder_val, PKey::Str(FALLBACK_SYMBOL.to_owned()), symbol)?;
+        define_hidden(
+            vm,
+            holder_val,
+            PKey::Str(FALLBACK_SYMBOL.to_owned()),
+            symbol,
+        )?;
     }
     match vm.symbol_id(symbol) {
         Some(id) => Ok(PKey::Sym(id)),
@@ -528,7 +610,11 @@ pub(crate) fn holder<'gc>(vm: &mut Interp<'gc>, callee: Val<'gc>) -> Result<Val<
 }
 
 /// Reads the intrinsic `name` from the holder of `callee`'s realm.
-pub(crate) fn intrinsic<'gc>(vm: &mut Interp<'gc>, callee: Val<'gc>, name: &str) -> Result<Val<'gc>, Fail<'gc>> {
+pub(crate) fn intrinsic<'gc>(
+    vm: &mut Interp<'gc>,
+    callee: Val<'gc>,
+    name: &str,
+) -> Result<Val<'gc>, Fail<'gc>> {
     let holder = holder(vm, callee)?;
     vm.get_str(holder, name)
 }
@@ -550,7 +636,10 @@ pub(crate) fn create_instance<'gc>(
             // owns newTarget (ECMA-262 §10.1.14 step 4).
             proto = Val::undef();
             if let Some(target) = c.new_target.cell()
-                && let Some(global) = vm.scope.read_field(target, |cell| &cell.realm).map_err(fail_gc)?
+                && let Some(global) = vm
+                    .scope
+                    .read_field(target, |cell| &cell.realm)
+                    .map_err(fail_gc)?
                 && global != vm.global
             {
                 let namespace = vm.get_str(Val::from_cell(global), "Intl")?;
@@ -582,7 +671,11 @@ pub(crate) fn create_instance<'gc>(
 }
 
 /// Stores the internal slots of an Intl object.
-pub(crate) fn set_slots<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>, slots: &Slots) -> Result<(), Fail<'gc>> {
+pub(crate) fn set_slots<'gc>(
+    vm: &mut Interp<'gc>,
+    obj: Val<'gc>,
+    slots: &Slots,
+) -> Result<(), Fail<'gc>> {
     let Some(cell) = obj.cell() else {
         return Err(crate::exec::host("Intl slots on a non-object"));
     };
@@ -600,7 +693,11 @@ pub(crate) fn set_slots<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>, slots: &Slots)
 
 /// Reads the internal slots of `value` when it is an initialized Intl object
 /// of brand `service`.
-pub(crate) fn slots_of<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>, service: u32) -> Result<Option<Slots>, Fail<'gc>> {
+pub(crate) fn slots_of<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+    service: u32,
+) -> Result<Option<Slots>, Fail<'gc>> {
     let Some(cell) = value.cell() else {
         return Ok(None);
     };
@@ -634,7 +731,10 @@ pub(crate) fn slot<'a>(slots: &'a Slots, name: &str) -> &'a str {
 }
 
 /// Creates an Array of string values.
-pub(crate) fn array_from_strings<'gc>(vm: &mut Interp<'gc>, items: &[String]) -> Result<Val<'gc>, Fail<'gc>> {
+pub(crate) fn array_from_strings<'gc>(
+    vm: &mut Interp<'gc>,
+    items: &[String],
+) -> Result<Val<'gc>, Fail<'gc>> {
     let array = vm.new_array()?;
     for (index, item) in items.iter().enumerate() {
         let value = vm.new_string(item)?;
@@ -644,13 +744,23 @@ pub(crate) fn array_from_strings<'gc>(vm: &mut Interp<'gc>, items: &[String]) ->
 }
 
 /// Defines an own enumerable data property holding a string.
-pub(crate) fn set_string<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>, name: &str, text: &str) -> Result<(), Fail<'gc>> {
+pub(crate) fn set_string<'gc>(
+    vm: &mut Interp<'gc>,
+    obj: Val<'gc>,
+    name: &str,
+    text: &str,
+) -> Result<(), Fail<'gc>> {
     let value = vm.new_string(text)?;
     vm.create_data_str(obj, name, value)
 }
 
 /// Defines a non-enumerable, writable, configurable data property.
-pub(crate) fn define_hidden<'gc>(vm: &mut Interp<'gc>, obj: Val<'gc>, key: PKey, value: Val<'gc>) -> Result<(), Fail<'gc>> {
+pub(crate) fn define_hidden<'gc>(
+    vm: &mut Interp<'gc>,
+    obj: Val<'gc>,
+    key: PKey,
+    value: Val<'gc>,
+) -> Result<(), Fail<'gc>> {
     vm.define_own_property(
         obj,
         &key,
@@ -787,9 +897,10 @@ pub(crate) fn resolve_locale(
         let key_data = data(key, &found);
         let mut value: Option<String> = key_data.first().cloned().flatten();
         let mut supported_keyword: Option<String> = None;
-        let requested_value = matched.requested.as_ref().and_then(|locale| {
-            tag::parse_key(key).and_then(|k| tag::keyword(locale, k))
-        });
+        let requested_value = matched
+            .requested
+            .as_ref()
+            .and_then(|locale| tag::parse_key(key).and_then(|k| tag::keyword(locale, k)));
         if let Some(requested_value) = requested_value {
             if !requested_value.is_empty() {
                 if key_data.contains(&Some(requested_value.clone())) {
@@ -827,7 +938,11 @@ pub(crate) fn resolve_locale(
     {
         for (key, value) in &supported {
             if let Some(k) = tag::parse_key(key) {
-                tag::set_keyword(&mut parsed, k, Some(if value.is_empty() { "true" } else { value }));
+                tag::set_keyword(
+                    &mut parsed,
+                    k,
+                    Some(if value.is_empty() { "true" } else { value }),
+                );
             }
         }
         locale = parsed.to_string();
@@ -844,7 +959,10 @@ pub(crate) fn resolve_locale(
 // ---------------------------------------------------------------------------
 
 /// Spec: ECMA-402 §9.2.1 CanonicalizeLocaleList.
-pub(crate) fn canonicalize_locale_list<'gc>(vm: &mut Interp<'gc>, locales: Val<'gc>) -> Result<Vec<String>, Fail<'gc>> {
+pub(crate) fn canonicalize_locale_list<'gc>(
+    vm: &mut Interp<'gc>,
+    locales: Val<'gc>,
+) -> Result<Vec<String>, Fail<'gc>> {
     let mut seen: Vec<String> = Vec::new();
     if vm.is_undefined(locales) {
         return Ok(seen);
@@ -899,7 +1017,10 @@ fn locale_list_element<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Str
 
 /// Spec: ECMA-402 §9.2.11 GetOptionsObject. `None` stands for the fresh
 /// null-prototype object, whose every property reads as undefined.
-pub(crate) fn get_options_object<'gc>(vm: &mut Interp<'gc>, options: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+pub(crate) fn get_options_object<'gc>(
+    vm: &mut Interp<'gc>,
+    options: Val<'gc>,
+) -> Result<Option<Val<'gc>>, Fail<'gc>> {
     if vm.is_undefined(options) {
         return Ok(None);
     }
@@ -910,7 +1031,10 @@ pub(crate) fn get_options_object<'gc>(vm: &mut Interp<'gc>, options: Val<'gc>) -
 }
 
 /// Spec: ECMA-402 §9.2.10 CoerceOptionsToObject.
-pub(crate) fn coerce_options_to_object<'gc>(vm: &mut Interp<'gc>, options: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+pub(crate) fn coerce_options_to_object<'gc>(
+    vm: &mut Interp<'gc>,
+    options: Val<'gc>,
+) -> Result<Option<Val<'gc>>, Fail<'gc>> {
     if vm.is_undefined(options) {
         return Ok(None);
     }
@@ -918,7 +1042,11 @@ pub(crate) fn coerce_options_to_object<'gc>(vm: &mut Interp<'gc>, options: Val<'
 }
 
 /// Reads `options[property]`, or undefined for the empty options object.
-pub(crate) fn option_value<'gc>(vm: &mut Interp<'gc>, options: Option<Val<'gc>>, property: &str) -> Result<Val<'gc>, Fail<'gc>> {
+pub(crate) fn option_value<'gc>(
+    vm: &mut Interp<'gc>,
+    options: Option<Val<'gc>>,
+    property: &str,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match options {
         Some(object) => vm.get_str(object, property),
         None => Ok(Val::undef()),
@@ -945,7 +1073,11 @@ pub(crate) fn get_string_option<'gc>(
 }
 
 /// Spec: ECMA-402 §9.2.12 GetOption with type boolean.
-pub(crate) fn get_bool_option<'gc>(vm: &mut Interp<'gc>, options: Option<Val<'gc>>, property: &str) -> Result<Option<bool>, Fail<'gc>> {
+pub(crate) fn get_bool_option<'gc>(
+    vm: &mut Interp<'gc>,
+    options: Option<Val<'gc>>,
+    property: &str,
+) -> Result<Option<bool>, Fail<'gc>> {
     let value = option_value(vm, options, property)?;
     if vm.is_undefined(value) {
         return Ok(None);
@@ -985,13 +1117,20 @@ pub(crate) fn get_number_option<'gc>(
 }
 
 /// Reads and validates the `localeMatcher` option shared by every service.
-pub(crate) fn get_locale_matcher<'gc>(vm: &mut Interp<'gc>, options: Option<Val<'gc>>) -> Result<(), Fail<'gc>> {
+pub(crate) fn get_locale_matcher<'gc>(
+    vm: &mut Interp<'gc>,
+    options: Option<Val<'gc>>,
+) -> Result<(), Fail<'gc>> {
     get_string_option(vm, options, "localeMatcher", &["lookup", "best fit"]).map(|_| ())
 }
 
 /// Spec: ECMA-402 §9.2.9 FilterLocales with §9.2.8 LookupSupportedLocales,
 /// as used by every `supportedLocalesOf`.
-pub(crate) fn supported_locales_of<'gc>(vm: &mut Interp<'gc>, locales: Val<'gc>, options: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(crate) fn supported_locales_of<'gc>(
+    vm: &mut Interp<'gc>,
+    locales: Val<'gc>,
+    options: Val<'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     let requested = canonicalize_locale_list(vm, locales)?;
     let options = coerce_options_to_object(vm, options)?;
     get_locale_matcher(vm, options)?;
@@ -1014,7 +1153,9 @@ fn supported_values_of<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<Val<'
         "calendar" => CALENDARS.iter().map(|s| (*s).to_owned()).collect(),
         "collation" => COLLATIONS.iter().map(|s| (*s).to_owned()).collect(),
         "numberingSystem" => NUMBERING_SYSTEMS.iter().map(|s| (*s).to_owned()).collect(),
-        _ => return Err(vm.range_error(&format!("invalid key \"{key}\" for Intl.supportedValuesOf"))),
+        _ => {
+            return Err(vm.range_error(&format!("invalid key \"{key}\" for Intl.supportedValuesOf")));
+        }
     };
     list.sort();
     array_from_strings(vm, &list)
@@ -1023,9 +1164,22 @@ fn supported_values_of<'gc>(vm: &mut Interp<'gc>, key: Val<'gc>) -> Result<Val<'
 /// Calendars with ICU4X arithmetic and CLDR formatting data
 /// (`icu_calendar::AnyCalendarKind`), by canonical `-u-ca-` value.
 pub(crate) const CALENDARS: &[&str] = &[
-    "buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic", "gregory", "hebrew",
-    "indian", "islamic-civil", "islamic-tbla", "islamic-umalqura", "iso8601", "japanese",
-    "persian", "roc",
+    "buddhist",
+    "chinese",
+    "coptic",
+    "dangi",
+    "ethioaa",
+    "ethiopic",
+    "gregory",
+    "hebrew",
+    "indian",
+    "islamic-civil",
+    "islamic-tbla",
+    "islamic-umalqura",
+    "iso8601",
+    "japanese",
+    "persian",
+    "roc",
 ];
 
 /// Collation types shipped by ICU4X (`-u-co-` values, CLDR `collation.xml`),

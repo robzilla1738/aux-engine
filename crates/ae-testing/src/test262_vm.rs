@@ -766,7 +766,6 @@ fn unsupported_feature(feature: &str) -> Option<&'static str> {
         && feature != "import-attributes"
         && feature != "import-defer"
         && feature != "import-text"
-
     {
         return Some("module loading and import/export evaluation are absent from ae-js-vm");
     }

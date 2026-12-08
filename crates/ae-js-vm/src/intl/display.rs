@@ -18,8 +18,9 @@ use icu_provider::prelude::*;
 
 use super::number::{self, Formatter, Numeric, is_well_formed_currency};
 use super::{
-    Boot, Call, N_INTL_BASE, Slots, canonicalize_locale_list, create_instance, get_locale_matcher, get_options_object,
-    get_string_option, require_slots, resolve_locale, set_slots, set_string, slot, supported_locales_of, tag,
+    Boot, Call, N_INTL_BASE, Slots, canonicalize_locale_list, create_instance, get_locale_matcher,
+    get_options_object, get_string_option, require_slots, resolve_locale, set_slots, set_string,
+    slot, supported_locales_of, tag,
 };
 use crate::cell::JsCell;
 use crate::exec::{Fail, Interp, Val};
@@ -65,7 +66,9 @@ fn title_case(text: &str) -> String {
 fn language_id(code: &str) -> Option<String> {
     let mut subtags = code.split('-');
     let language = subtags.next()?;
-    if !(is_alpha(language, 2..=3) || is_alpha(language, 5..=8)) || language.eq_ignore_ascii_case("root") {
+    if !(is_alpha(language, 2..=3) || is_alpha(language, 5..=8))
+        || language.eq_ignore_ascii_case("root")
+    {
         return None;
     }
     let mut out = vec![language.to_ascii_lowercase()];
@@ -74,10 +77,9 @@ fn language_id(code: &str) -> Option<String> {
     if rest.last().is_some_and(|subtag| is_alpha(subtag, 4..=4)) {
         out.push(title_case(rest.pop()?));
     }
-    if rest
-        .last()
-        .is_some_and(|subtag| is_alpha(subtag, 2..=2) || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit())))
-    {
+    if rest.last().is_some_and(|subtag| {
+        is_alpha(subtag, 2..=2) || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
+    }) {
         out.push(rest.pop()?.to_ascii_uppercase());
     }
     let mut variants: Vec<String> = Vec::new();
@@ -104,8 +106,9 @@ fn canonical_code(kind: &str, code: &str) -> Option<String> {
             // spelling.
             Some(tag::canonicalize(code).map_or(fallback, |locale| locale.to_string()))
         }
-        "region" => (is_alpha(code, 2..=2) || (code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())))
-            .then(|| code.to_ascii_uppercase()),
+        "region" => (is_alpha(code, 2..=2)
+            || (code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())))
+        .then(|| code.to_ascii_uppercase()),
         "script" => is_alpha(code, 4..=4).then(|| title_case(code)),
         "calendar" => tag::is_unicode_type(code).then(|| code.to_ascii_lowercase()),
         "dateTimeField" => matches!(
@@ -145,8 +148,14 @@ fn options(slots: &Slots) -> DisplayNamesOptions {
 }
 
 /// The CLDR display name of `code`, when the locale data has one.
-fn display_name<'gc>(vm: &mut Interp<'gc>, slots: &Slots, code: &str) -> Result<Option<String>, Fail<'gc>> {
-    let locale = slot(slots, "dataLocale").parse::<Locale>().unwrap_or(Locale::UNKNOWN);
+fn display_name<'gc>(
+    vm: &mut Interp<'gc>,
+    slots: &Slots,
+    code: &str,
+) -> Result<Option<String>, Fail<'gc>> {
+    let locale = slot(slots, "dataLocale")
+        .parse::<Locale>()
+        .unwrap_or(Locale::UNKNOWN);
     let prefs = (&locale).into();
     let options = options(slots);
     Ok(match slot(slots, "type") {
@@ -167,11 +176,17 @@ fn display_name<'gc>(vm: &mut Interp<'gc>, slots: &Slots, code: &str) -> Result<
                 None
             }
         }
-        "region" => match (code.parse::<Region>(), RegionDisplayNames::try_new(prefs, options)) {
+        "region" => match (
+            code.parse::<Region>(),
+            RegionDisplayNames::try_new(prefs, options),
+        ) {
             (Ok(region), Ok(names)) => names.of(region).map(str::to_owned),
             _ => None,
         },
-        "script" => match (code.parse::<Script>(), ScriptDisplayNames::try_new(prefs, options)) {
+        "script" => match (
+            code.parse::<Script>(),
+            ScriptDisplayNames::try_new(prefs, options),
+        ) {
             (Ok(script), Ok(names)) => names.of(script).map(str::to_owned),
             _ => None,
         },
@@ -186,7 +201,10 @@ fn display_name<'gc>(vm: &mut Interp<'gc>, slots: &Slots, code: &str) -> Result<
                 DataProvider::<CurrencyDisplaynameV1>::load(
                     &icu_experimental::provider::Baked,
                     DataRequest {
-                        id: DataIdentifierBorrowed::for_marker_attributes_and_locale(attributes, &data_locale),
+                        id: DataIdentifierBorrowed::for_marker_attributes_and_locale(
+                            attributes,
+                            &data_locale,
+                        ),
                         metadata,
                     },
                 )
@@ -201,7 +219,14 @@ fn display_name<'gc>(vm: &mut Interp<'gc>, slots: &Slots, code: &str) -> Result<
                     ("style", "currency"),
                     ("currency", code),
                     ("currencySign", "standard"),
-                    ("currencyDisplay", if slot(slots, "style") == "narrow" { "narrowSymbol" } else { "symbol" }),
+                    (
+                        "currencyDisplay",
+                        if slot(slots, "style") == "narrow" {
+                            "narrowSymbol"
+                        } else {
+                            "symbol"
+                        },
+                    ),
                 ] {
                     number_slots.insert(key.to_owned(), value.to_owned());
                 }
@@ -217,7 +242,11 @@ fn display_name<'gc>(vm: &mut Interp<'gc>, slots: &Slots, code: &str) -> Result<
     })
 }
 
-pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(super) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
         // Spec: §12.1.1 Intl.DisplayNames ( locales, options ).
         N_CTOR => {
@@ -235,15 +264,23 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                 vm,
                 options,
                 "type",
-                &["language", "region", "script", "currency", "calendar", "dateTimeField"],
+                &[
+                    "language",
+                    "region",
+                    "script",
+                    "currency",
+                    "calendar",
+                    "dateTimeField",
+                ],
             )?;
             let Some(kind) = kind else {
                 return Err(vm.type_error("Intl.DisplayNames requires a type option"));
             };
-            let fallback =
-                get_string_option(vm, options, "fallback", &["code", "none"])?.unwrap_or_else(|| "code".to_owned());
-            let language_display = get_string_option(vm, options, "languageDisplay", &["dialect", "standard"])?
-                .unwrap_or_else(|| "dialect".to_owned());
+            let fallback = get_string_option(vm, options, "fallback", &["code", "none"])?
+                .unwrap_or_else(|| "code".to_owned());
+            let language_display =
+                get_string_option(vm, options, "languageDisplay", &["dialect", "standard"])?
+                    .unwrap_or_else(|| "dialect".to_owned());
             let mut slots = Slots::new();
             slots.insert("locale".to_owned(), resolved.locale);
             slots.insert("dataLocale".to_owned(), resolved.data_locale);
@@ -259,10 +296,17 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_SUPPORTED_LOCALES_OF => supported_locales_of(vm, c.arg(0), c.arg(1)),
         // Spec: §12.3.3 Intl.DisplayNames.prototype.of ( code ).
         N_OF => {
-            let slots = require_slots(vm, c.this, SVC_DISPLAY_NAMES, "Intl.DisplayNames.prototype.of")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_DISPLAY_NAMES,
+                "Intl.DisplayNames.prototype.of",
+            )?;
             let code = vm.to_string(c.arg(0))?;
             let Some(code) = canonical_code(slot(&slots, "type"), &code) else {
-                return Err(vm.range_error(&format!("invalid {} code: {code}", slot(&slots, "type"))));
+                return Err(
+                    vm.range_error(&format!("invalid {} code: {code}", slot(&slots, "type")))
+                );
             };
             match display_name(vm, &slots, &code)? {
                 Some(name) => vm.new_string(&name),
@@ -272,7 +316,12 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         }
         // Spec: §12.3.4 Intl.DisplayNames.prototype.resolvedOptions ( ).
         N_RESOLVED_OPTIONS => {
-            let slots = require_slots(vm, c.this, SVC_DISPLAY_NAMES, "Intl.DisplayNames.prototype.resolvedOptions")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_DISPLAY_NAMES,
+                "Intl.DisplayNames.prototype.resolvedOptions",
+            )?;
             let object = vm.new_object()?;
             for name in ["locale", "style", "type", "fallback", "languageDisplay"] {
                 if slots.contains_key(name) {
@@ -281,6 +330,8 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             }
             Ok(object)
         }
-        _ => Err(crate::exec::host(format!("unknown Intl.DisplayNames native {id}"))),
+        _ => Err(crate::exec::host(format!(
+            "unknown Intl.DisplayNames native {id}"
+        ))),
     }
 }

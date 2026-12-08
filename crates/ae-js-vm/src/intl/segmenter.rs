@@ -11,9 +11,9 @@ use icu_segmenter::options::{SentenceBreakOptions, WordBreakOptions};
 use icu_segmenter::{GraphemeClusterSegmenter, SentenceSegmenter, WordSegmenter};
 
 use super::{
-    Boot, Call, N_INTL_BASE, Slots, canonicalize_locale_list, create_instance, get_locale_matcher, get_options_object,
-    get_string_option, home_of, intrinsic, require_slots, resolve_locale, set_slots, set_string, slot,
-    supported_locales_of,
+    Boot, Call, N_INTL_BASE, Slots, canonicalize_locale_list, create_instance, get_locale_matcher,
+    get_options_object, get_string_option, home_of, intrinsic, require_slots, resolve_locale,
+    set_slots, set_string, slot, supported_locales_of,
 };
 use crate::cell::{JsCell, KIND_INTL, Key};
 use crate::exec::{Fail, Interp, Val, fail_gc};
@@ -53,13 +53,37 @@ pub(super) fn install<'gc>(boot: &mut Boot<'_, 'gc>, intl: Gc<'gc, JsCell>) -> R
     let segments = boot.object(boot.object_proto)?;
     boot.method(segments, "containing", 1, N_CONTAINING)?;
     let iterator = boot.function("[Symbol.iterator]", 0, N_ITERATOR, false)?;
-    native::def_gc_key(boot.scope, segments, Key::Sym(SYM_ITERATOR), iterator, true, false, true)?;
-    native::def_gc(boot.scope, boot.holder, SEGMENTS_PROTO, segments, true, false, true)?;
+    native::def_gc_key(
+        boot.scope,
+        segments,
+        Key::Sym(SYM_ITERATOR),
+        iterator,
+        true,
+        false,
+        true,
+    )?;
+    native::def_gc(
+        boot.scope,
+        boot.holder,
+        SEGMENTS_PROTO,
+        segments,
+        true,
+        false,
+        true,
+    )?;
 
     let segment_iterator = boot.object(boot.iterator_proto)?;
     boot.method(segment_iterator, "next", 0, N_NEXT)?;
     boot.tag(segment_iterator, "Segmenter String Iterator")?;
-    native::def_gc(boot.scope, boot.holder, SEGMENT_ITERATOR_PROTO, segment_iterator, true, false, true)
+    native::def_gc(
+        boot.scope,
+        boot.holder,
+        SEGMENT_ITERATOR_PROTO,
+        segment_iterator,
+        true,
+        false,
+        true,
+    )
 }
 
 /// Computes the boundary table of `text`: one record per segment start.
@@ -72,9 +96,14 @@ fn boundaries(locale: &str, granularity: &str, text: &str) -> Result<String, &'s
         "word" => {
             let mut options = WordBreakOptions::default();
             options.content_locale = Some(&locale.id);
-            let segmenter = WordSegmenter::try_new_auto(options).map_err(|_| "word segmentation data is unavailable")?;
+            let segmenter = WordSegmenter::try_new_auto(options)
+                .map_err(|_| "word segmentation data is unavailable")?;
             let mut previous = 0;
-            for (end, kind) in segmenter.as_borrowed().segment_str(text).iter_with_word_type() {
+            for (end, kind) in segmenter
+                .as_borrowed()
+                .segment_str(text)
+                .iter_with_word_type()
+            {
                 if end > previous {
                     breaks.push((previous, kind.is_word_like()));
                     previous = end;
@@ -84,8 +113,8 @@ fn boundaries(locale: &str, granularity: &str, text: &str) -> Result<String, &'s
         "sentence" => {
             let mut options = SentenceBreakOptions::default();
             options.content_locale = Some(&locale.id);
-            let segmenter =
-                SentenceSegmenter::try_new(options).map_err(|_| "sentence segmentation data is unavailable")?;
+            let segmenter = SentenceSegmenter::try_new(options)
+                .map_err(|_| "sentence segmentation data is unavailable")?;
             let mut previous = 0;
             for end in segmenter.as_borrowed().segment_str(text) {
                 if end > previous {
@@ -107,9 +136,14 @@ fn boundaries(locale: &str, granularity: &str, text: &str) -> Result<String, &'s
     let mut table = String::with_capacity(breaks.len() * RECORD);
     let (mut byte, mut unit) = (0usize, 0usize);
     for (start, word_like) in breaks {
-        unit += text.get(byte..start).map_or(0, |gap| gap.encode_utf16().count());
+        unit += text
+            .get(byte..start)
+            .map_or(0, |gap| gap.encode_utf16().count());
         byte = start;
-        table.push_str(&format!("{byte:08x}{unit:08x}{}", if word_like { '1' } else { '0' }));
+        table.push_str(&format!(
+            "{byte:08x}{unit:08x}{}",
+            if word_like { '1' } else { '0' }
+        ));
     }
     Ok(table)
 }
@@ -122,7 +156,8 @@ struct Record {
 }
 
 fn record(table: &str, ordinal: usize) -> Option<Record> {
-    let raw = table.get(ordinal.checked_mul(RECORD)?..ordinal.checked_add(1)?.checked_mul(RECORD)?)?;
+    let raw =
+        table.get(ordinal.checked_mul(RECORD)?..ordinal.checked_add(1)?.checked_mul(RECORD)?)?;
     Some(Record {
         byte: usize::from_str_radix(raw.get(0..8)?, 16).ok()?,
         unit: usize::from_str_radix(raw.get(8..16)?, 16).ok()?,
@@ -138,7 +173,11 @@ struct Segments<'gc> {
     word: bool,
 }
 
-fn segments_of<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>, method: &str) -> Result<Segments<'gc>, Fail<'gc>> {
+fn segments_of<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+    method: &str,
+) -> Result<Segments<'gc>, Fail<'gc>> {
     let slots = require_slots(vm, value, SVC_SEGMENTS, method)?;
     let (Some(cell), Some(string)) = (value.cell(), home_of_target(vm, value)?) else {
         return Err(crate::exec::host("Segments object lost its string"));
@@ -150,11 +189,18 @@ fn segments_of<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>, method: &str) -> Resu
     })
 }
 
-fn home_of_target<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Option<Val<'gc>>, Fail<'gc>> {
+fn home_of_target<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+) -> Result<Option<Val<'gc>>, Fail<'gc>> {
     let Some(cell) = value.cell() else {
         return Ok(None);
     };
-    Ok(vm.scope.read_field(cell, |c| &c.target).map_err(fail_gc)?.map(Val::from_cell))
+    Ok(vm
+        .scope
+        .read_field(cell, |c| &c.target)
+        .map_err(fail_gc)?
+        .map(Val::from_cell))
 }
 
 /// Spec: ECMA-402 §19.7.1 CreateSegmentDataObject for the segment with the
@@ -169,21 +215,26 @@ fn segment_data<'gc>(
     };
     let found = {
         let table = &vm.scope.get(segments.cell).map_err(fail_gc)?.flags;
-        record(table, ordinal).map(|start| (record(table, ordinal + 1).map(|next| next.byte), start))
+        record(table, ordinal)
+            .map(|start| (record(table, ordinal + 1).map(|next| next.byte), start))
     };
     let Some((end, start)) = found else {
         return Ok(None);
     };
     let segment = {
         let text = &vm.scope.get(string_cell).map_err(fail_gc)?.text;
-        text.get(start.byte..end.unwrap_or(text.len())).map(str::to_owned)
+        text.get(start.byte..end.unwrap_or(text.len()))
+            .map(str::to_owned)
     };
     let Some(segment) = segment else {
         return Err(crate::exec::host("Segments boundary table is inconsistent"));
     };
     let object = vm.new_object()?;
     set_string(vm, object, "segment", &segment)?;
-    #[expect(clippy::cast_precision_loss, reason = "string offsets are far below 2^53")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "string offsets are far below 2^53"
+    )]
     vm.create_data_str(object, "index", Val::number(start.unit as f64))?;
     vm.create_data_str(object, "input", segments.string)?;
     if segments.word {
@@ -193,7 +244,12 @@ fn segment_data<'gc>(
 }
 
 /// Allocates a branded object below the intrinsic `proto_name`.
-fn branded<'gc>(vm: &mut Interp<'gc>, callee: Val<'gc>, proto_name: &str, service: u32) -> Result<Val<'gc>, Fail<'gc>> {
+fn branded<'gc>(
+    vm: &mut Interp<'gc>,
+    callee: Val<'gc>,
+    proto_name: &str,
+    service: u32,
+) -> Result<Val<'gc>, Fail<'gc>> {
     let proto = intrinsic(vm, callee, proto_name)?;
     let Some(proto_cell) = proto.cell() else {
         return Err(crate::exec::host("Segmenter intrinsic is missing"));
@@ -207,7 +263,11 @@ fn branded<'gc>(vm: &mut Interp<'gc>, callee: Val<'gc>, proto_name: &str, servic
     Ok(Val::from_cell(cell))
 }
 
-pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(super) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
         // Spec: §19.1.1 Intl.Segmenter ( [ locales [ , options ] ] ).
         N_CTOR => {
@@ -219,8 +279,13 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             let options = get_options_object(vm, c.arg(1))?;
             get_locale_matcher(vm, options)?;
             let resolved = resolve_locale(&requested, &[], &[], &|_, _| Vec::new());
-            let granularity = get_string_option(vm, options, "granularity", &["grapheme", "word", "sentence"])?
-                .unwrap_or_else(|| "grapheme".to_owned());
+            let granularity = get_string_option(
+                vm,
+                options,
+                "granularity",
+                &["grapheme", "word", "sentence"],
+            )?
+            .unwrap_or_else(|| "grapheme".to_owned());
             let mut slots = Slots::new();
             slots.insert("locale".to_owned(), resolved.locale);
             slots.insert("dataLocale".to_owned(), resolved.data_locale);
@@ -232,10 +297,19 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         // Spec: §19.3.3 Intl.Segmenter.prototype.segment with §19.5.1
         // CreateSegmentsObject.
         N_SEGMENT => {
-            let slots = require_slots(vm, c.this, SVC_SEGMENTER, "Intl.Segmenter.prototype.segment")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_SEGMENTER,
+                "Intl.Segmenter.prototype.segment",
+            )?;
             let text = vm.to_string(c.arg(0))?;
-            let table =
-                boundaries(slot(&slots, "dataLocale"), slot(&slots, "granularity"), &text).map_err(crate::exec::host)?;
+            let table = boundaries(
+                slot(&slots, "dataLocale"),
+                slot(&slots, "granularity"),
+                &text,
+            )
+            .map_err(crate::exec::host)?;
             let string = vm.new_string(&text)?;
             let segments = branded(vm, c.callee, SEGMENTS_PROTO, SVC_SEGMENTS)?;
             let (Some(cell), Some(string_cell)) = (segments.cell(), string.cell()) else {
@@ -248,13 +322,21 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                 })
                 .map_err(fail_gc)?;
             let mut state = Slots::new();
-            state.insert("granularity".to_owned(), slot(&slots, "granularity").to_owned());
+            state.insert(
+                "granularity".to_owned(),
+                slot(&slots, "granularity").to_owned(),
+            );
             set_slots(vm, segments, &state)?;
             Ok(segments)
         }
         // Spec: §19.3.4 Intl.Segmenter.prototype.resolvedOptions.
         N_RESOLVED_OPTIONS => {
-            let slots = require_slots(vm, c.this, SVC_SEGMENTER, "Intl.Segmenter.prototype.resolvedOptions")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_SEGMENTER,
+                "Intl.Segmenter.prototype.resolvedOptions",
+            )?;
             let object = vm.new_object()?;
             set_string(vm, object, "locale", slot(&slots, "locale"))?;
             set_string(vm, object, "granularity", slot(&slots, "granularity"))?;
@@ -276,8 +358,12 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                 let (mut low, mut high) = (0usize, count);
                 while low < high {
                     let middle = low + (high - low) / 2;
-                    #[expect(clippy::cast_precision_loss, reason = "string offsets are far below 2^53")]
-                    let starts_after = record(table, middle).is_none_or(|entry| entry.unit as f64 > index);
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "string offsets are far below 2^53"
+                    )]
+                    let starts_after =
+                        record(table, middle).is_none_or(|entry| entry.unit as f64 > index);
                     if starts_after {
                         high = middle;
                     } else {
@@ -294,9 +380,17 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                 let Some(string_cell) = segments.string.cell() else {
                     return Err(crate::exec::host("Segments string is not a cell"));
                 };
-                vm.scope.get(string_cell).map_err(fail_gc)?.text.encode_utf16().count()
+                vm.scope
+                    .get(string_cell)
+                    .map_err(fail_gc)?
+                    .text
+                    .encode_utf16()
+                    .count()
             };
-            #[expect(clippy::cast_precision_loss, reason = "string offsets are far below 2^53")]
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "string offsets are far below 2^53"
+            )]
             if index >= length as f64 {
                 return Ok(Val::undef());
             }
@@ -313,9 +407,16 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         }
         // Spec: §19.6.2.1 %SegmentIteratorPrototype%.next ( ).
         N_NEXT => {
-            require_slots(vm, c.this, SVC_SEGMENT_ITERATOR, "%SegmentIteratorPrototype%.next")?;
+            require_slots(
+                vm,
+                c.this,
+                SVC_SEGMENT_ITERATOR,
+                "%SegmentIteratorPrototype%.next",
+            )?;
             let (Some(cell), Some(owner)) = (c.this.cell(), home_of(vm, c.this)?) else {
-                return Err(crate::exec::host("Segment iterator lost its Segments object"));
+                return Err(crate::exec::host(
+                    "Segment iterator lost its Segments object",
+                ));
             };
             let segments = segments_of(vm, owner, "%SegmentIteratorPrototype%.next")?;
             let ordinal = vm.scope.get(cell).map_err(fail_gc)?.iter_index;
@@ -329,6 +430,8 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                 None => vm.iter_result(Val::undef(), true),
             }
         }
-        _ => Err(crate::exec::host(format!("unknown Intl.Segmenter native {id}"))),
+        _ => Err(crate::exec::host(format!(
+            "unknown Intl.Segmenter native {id}"
+        ))),
     }
 }

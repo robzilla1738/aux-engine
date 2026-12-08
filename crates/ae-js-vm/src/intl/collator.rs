@@ -11,9 +11,10 @@ use icu_locale::Locale;
 use icu_provider::prelude::*;
 
 use super::{
-    Boot, Call, N_INTL_BASE, Slots, bound_function, canonicalize_locale_list, coerce_options_to_object,
-    create_instance, get_bool_option, get_locale_matcher, get_string_option, home_of, require_slots, resolve_locale,
-    set_home, set_slots, set_string, slot, supported_locales_of, tag,
+    Boot, Call, N_INTL_BASE, Slots, bound_function, canonicalize_locale_list,
+    coerce_options_to_object, create_instance, get_bool_option, get_locale_matcher,
+    get_string_option, home_of, require_slots, resolve_locale, set_home, set_slots, set_string,
+    slot, supported_locales_of, tag,
 };
 use crate::cell::JsCell;
 use crate::exec::{Fail, Interp, Val};
@@ -39,7 +40,10 @@ pub(super) fn install<'gc>(boot: &mut Boot<'_, 'gc>, intl: Gc<'gc, JsCell>) -> R
 
 /// Whether CLDR tailors `locale` for the collation type `collation`.
 pub(super) fn has_tailoring(locale: &str, collation: &str) -> bool {
-    let (Ok(parsed), Ok(attributes)) = (locale.parse::<Locale>(), DataMarkerAttributes::try_from_str(collation)) else {
+    let (Ok(parsed), Ok(attributes)) = (
+        locale.parse::<Locale>(),
+        DataMarkerAttributes::try_from_str(collation),
+    ) else {
         return false;
     };
     let data_locale = DataLocale::from(&parsed.id);
@@ -64,7 +68,9 @@ fn locale_data(key: &str, locale: &str) -> Vec<Option<String>> {
             list.extend(
                 super::COLLATIONS
                     .iter()
-                    .filter(|name| !matches!(**name, "standard" | "search") && has_tailoring(locale, name))
+                    .filter(|name| {
+                        !matches!(**name, "standard" | "search") && has_tailoring(locale, name)
+                    })
                     .map(|name| Some((*name).to_owned())),
             );
             list
@@ -72,13 +78,22 @@ fn locale_data(key: &str, locale: &str) -> Vec<Option<String>> {
         "kn" => vec![Some("false".to_owned()), Some("true".to_owned())],
         // Danish and Maltese sort upper case first by default (CLDR).
         "kf" => {
-            let first = if locale == "da" || locale.starts_with("da-") || locale == "mt" || locale.starts_with("mt-") {
+            let first = if locale == "da"
+                || locale.starts_with("da-")
+                || locale == "mt"
+                || locale.starts_with("mt-")
+            {
                 "upper"
             } else {
                 "false"
             };
             let mut list = vec![Some(first.to_owned())];
-            list.extend(["false", "lower", "upper"].iter().filter(|v| **v != first).map(|v| Some((*v).to_owned())));
+            list.extend(
+                ["false", "lower", "upper"]
+                    .iter()
+                    .filter(|v| **v != first)
+                    .map(|v| Some((*v).to_owned())),
+            );
             list
         }
         _ => Vec::new(),
@@ -128,10 +143,15 @@ pub(crate) fn compare(slots: &Slots, left: &str, right: &str) -> Result<f64, &'s
 
 /// Spec: ECMA-402 §10.1.1 Intl.Collator ( [ locales [ , options ] ] ),
 /// steps 2–31 (InitializeCollator).
-pub(crate) fn initialize<'gc>(vm: &mut Interp<'gc>, locales: Val<'gc>, options: Val<'gc>) -> Result<Slots, Fail<'gc>> {
+pub(crate) fn initialize<'gc>(
+    vm: &mut Interp<'gc>,
+    locales: Val<'gc>,
+    options: Val<'gc>,
+) -> Result<Slots, Fail<'gc>> {
     let requested = canonicalize_locale_list(vm, locales)?;
     let options = coerce_options_to_object(vm, options)?;
-    let usage = get_string_option(vm, options, "usage", &["sort", "search"])?.unwrap_or_else(|| "sort".to_owned());
+    let usage = get_string_option(vm, options, "usage", &["sort", "search"])?
+        .unwrap_or_else(|| "sort".to_owned());
     get_locale_matcher(vm, options)?;
     let collation = get_string_option(vm, options, "collation", &[])?;
     if let Some(text) = &collation
@@ -157,8 +177,13 @@ pub(crate) fn initialize<'gc>(vm: &mut Interp<'gc>, locales: Val<'gc>, options: 
     put("collation", resolved.value("co").unwrap_or("default"));
     put("numeric", resolved.value("kn").unwrap_or("false"));
     put("caseFirst", resolved.value("kf").unwrap_or("false"));
-    let sensitivity = get_string_option(vm, options, "sensitivity", &["base", "accent", "case", "variant"])?
-        .unwrap_or_else(|| "variant".to_owned());
+    let sensitivity = get_string_option(
+        vm,
+        options,
+        "sensitivity",
+        &["base", "accent", "case", "variant"],
+    )?
+    .unwrap_or_else(|| "variant".to_owned());
     put("sensitivity", &sensitivity);
     // CLDR sets alternate=shifted by default only for Thai.
     let default_ignore = resolved.data_locale == "th" || resolved.data_locale.starts_with("th-");
@@ -167,7 +192,11 @@ pub(crate) fn initialize<'gc>(vm: &mut Interp<'gc>, locales: Val<'gc>, options: 
     Ok(slots)
 }
 
-pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(super) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
         N_CTOR => {
             let object = create_instance(vm, c, SVC_COLLATOR, "Collator")?;
@@ -194,21 +223,38 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             let slots = require_slots(vm, object, SVC_COLLATOR, "Intl.Collator compare function")?;
             let left = vm.to_string(c.arg(0))?;
             let right = vm.to_string(c.arg(1))?;
-            compare(&slots, &left, &right).map(Val::number).map_err(crate::exec::host)
+            compare(&slots, &left, &right)
+                .map(Val::number)
+                .map_err(crate::exec::host)
         }
         // Spec: §10.3.4 Intl.Collator.prototype.resolvedOptions.
         N_RESOLVED_OPTIONS => {
-            let slots = require_slots(vm, c.this, SVC_COLLATOR, "Intl.Collator.prototype.resolvedOptions")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_COLLATOR,
+                "Intl.Collator.prototype.resolvedOptions",
+            )?;
             let object = vm.new_object()?;
             for name in ["locale", "usage", "sensitivity"] {
                 set_string(vm, object, name, slot(&slots, name))?;
             }
-            vm.create_data_str(object, "ignorePunctuation", Val::bool(slot(&slots, "ignorePunctuation") == "true"))?;
+            vm.create_data_str(
+                object,
+                "ignorePunctuation",
+                Val::bool(slot(&slots, "ignorePunctuation") == "true"),
+            )?;
             set_string(vm, object, "collation", slot(&slots, "collation"))?;
-            vm.create_data_str(object, "numeric", Val::bool(slot(&slots, "numeric") == "true"))?;
+            vm.create_data_str(
+                object,
+                "numeric",
+                Val::bool(slot(&slots, "numeric") == "true"),
+            )?;
             set_string(vm, object, "caseFirst", slot(&slots, "caseFirst"))?;
             Ok(object)
         }
-        _ => Err(crate::exec::host(format!("unknown Intl.Collator native {id}"))),
+        _ => Err(crate::exec::host(format!(
+            "unknown Intl.Collator native {id}"
+        ))),
     }
 }

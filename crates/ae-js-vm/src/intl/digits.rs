@@ -155,9 +155,9 @@ impl Dec {
         };
         // Remainder relative to the increment: r = quotient mod increment,
         // plus the fractional tail. Compare against half an increment.
-        let remainder = quotient
-            .iter()
-            .fold(0u64, |acc, d| (acc * 10 + u64::from(*d)) % u64::from(increment));
+        let remainder = quotient.iter().fold(0u64, |acc, d| {
+            (acc * 10 + u64::from(*d)) % u64::from(increment)
+        });
         let tail_nonzero = tail.iter().any(|d| *d != 0);
         if remainder == 0 && !tail_nonzero {
             self.digits = quotient;
@@ -236,7 +236,11 @@ impl Dec {
         // A carry into a new leading digit (99.8 → 100) leaves one digit too
         // many; the extra digit is a zero, so dropping it is exact.
         if !self.is_zero() && self.magnitude() > magnitude {
-            self.round_to(self.magnitude() - precision as i32 + 1, 1, RoundingMode::Trunc);
+            self.round_to(
+                self.magnitude() - precision as i32 + 1,
+                1,
+                RoundingMode::Trunc,
+            );
         }
     }
 
@@ -333,9 +337,15 @@ mod tests {
 
     #[test]
     fn parses_and_prints() {
-        assert_eq!(Dec::from_f64(1234.5).to_parts(), ("1234".to_owned(), "5".to_owned()));
+        assert_eq!(
+            Dec::from_f64(1234.5).to_parts(),
+            ("1234".to_owned(), "5".to_owned())
+        );
         assert_eq!(Dec::from_f64(1e21).to_parts().0.len(), 22);
-        assert_eq!(Dec::from_f64(0.000_001).to_parts(), ("0".to_owned(), "000001".to_owned()));
+        assert_eq!(
+            Dec::from_f64(0.000_001).to_parts(),
+            ("0".to_owned(), "000001".to_owned())
+        );
         assert_eq!(Dec::from_f64(1.005).magnitude(), 0);
         assert_eq!(Dec::from_f64(0.05).magnitude(), -2);
     }

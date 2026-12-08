@@ -19,9 +19,10 @@ use icu_provider::prelude::*;
 use super::digits::{Dec, RoundingMode};
 use super::{
     Boot, Call, FPart, N_INTL_BASE, Slots, bound_function, canonicalize_locale_list, chain_legacy,
-    coerce_options_to_object, create_instance, default_number_option, get_locale_matcher, get_number_option,
-    get_string_option, home_of, option_value, parts_array, parts_text, require_slots, resolve_locale, set_home,
-    set_slots, set_string, slot, supported_locales_of, tag, unwrap_legacy, write_parts,
+    coerce_options_to_object, create_instance, default_number_option, get_locale_matcher,
+    get_number_option, get_string_option, home_of, option_value, parts_array, parts_text,
+    require_slots, resolve_locale, set_home, set_slots, set_string, slot, supported_locales_of,
+    tag, unwrap_legacy, write_parts,
 };
 use crate::cell::JsCell;
 use crate::exec::{Fail, Hint, Interp, Val};
@@ -51,7 +52,11 @@ pub(super) fn install<'gc>(boot: &mut Boot<'_, 'gc>, intl: Gc<'gc, JsCell>) -> R
     Ok(())
 }
 
-pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(super) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
         // Spec: §16.1.1 Intl.NumberFormat ( [ locales [ , options ] ] ).
         N_CTOR => {
@@ -63,7 +68,13 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_SUPPORTED_LOCALES_OF => supported_locales_of(vm, c.arg(0), c.arg(1)),
         // Spec: §16.3.3 get Intl.NumberFormat.prototype.format.
         N_GET_FORMAT => {
-            let (object, _) = unwrap_legacy(vm, c, SVC_NUMBER_FORMAT, "NumberFormat", "Intl.NumberFormat.prototype.format")?;
+            let (object, _) = unwrap_legacy(
+                vm,
+                c,
+                SVC_NUMBER_FORMAT,
+                "NumberFormat",
+                "Intl.NumberFormat.prototype.format",
+            )?;
             if let Some(bound) = home_of(vm, object)? {
                 return Ok(bound);
             }
@@ -74,19 +85,36 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         // Spec: §16.5.2 Number Format Functions.
         N_BOUND_FORMAT => {
             let Some(object) = home_of(vm, c.callee)? else {
-                return Err(crate::exec::host("bound NumberFormat function lost its target"));
+                return Err(crate::exec::host(
+                    "bound NumberFormat function lost its target",
+                ));
             };
-            let slots = require_slots(vm, object, SVC_NUMBER_FORMAT, "Intl.NumberFormat format function")?;
+            let slots = require_slots(
+                vm,
+                object,
+                SVC_NUMBER_FORMAT,
+                "Intl.NumberFormat format function",
+            )?;
             let value = to_intl_mathematical_value(vm, c.arg(0))?;
             vm.new_string(&parts_text(&Formatter::new(&slots).format(&value)))
         }
         N_FORMAT_TO_PARTS => {
-            let slots = require_slots(vm, c.this, SVC_NUMBER_FORMAT, "Intl.NumberFormat.prototype.formatToParts")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_NUMBER_FORMAT,
+                "Intl.NumberFormat.prototype.formatToParts",
+            )?;
             let value = to_intl_mathematical_value(vm, c.arg(0))?;
             parts_array(vm, &Formatter::new(&slots).format(&value), None)
         }
         N_FORMAT_RANGE | N_FORMAT_RANGE_TO_PARTS => {
-            let slots = require_slots(vm, c.this, SVC_NUMBER_FORMAT, "Intl.NumberFormat.prototype.formatRange")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_NUMBER_FORMAT,
+                "Intl.NumberFormat.prototype.formatRange",
+            )?;
             if vm.is_undefined(c.arg(0)) || vm.is_undefined(c.arg(1)) {
                 return Err(vm.type_error("formatRange requires a start and an end"));
             }
@@ -103,11 +131,18 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             }
         }
         N_RESOLVED_OPTIONS => {
-            let (_, slots) =
-                unwrap_legacy(vm, c, SVC_NUMBER_FORMAT, "NumberFormat", "Intl.NumberFormat.prototype.resolvedOptions")?;
+            let (_, slots) = unwrap_legacy(
+                vm,
+                c,
+                SVC_NUMBER_FORMAT,
+                "NumberFormat",
+                "Intl.NumberFormat.prototype.resolvedOptions",
+            )?;
             resolved_options(vm, &slots)
         }
-        _ => Err(crate::exec::host(format!("unknown Intl.NumberFormat native {id}"))),
+        _ => Err(crate::exec::host(format!(
+            "unknown Intl.NumberFormat native {id}"
+        ))),
     }
 }
 
@@ -127,7 +162,10 @@ pub(crate) fn default_numbering_system(locale: &str) -> String {
             ..Default::default()
         },
     )
-    .map_or_else(|_| "latn".to_owned(), |response| response.payload.get().numsys().to_owned())
+    .map_or_else(
+        |_| "latn".to_owned(),
+        |response| response.payload.get().numsys().to_owned(),
+    )
 }
 
 /// `[[LocaleData]].[[<locale>]].[[nu]]`: the locale default first, then
@@ -228,8 +266,8 @@ fn is_well_formed_unit(unit: &str) -> bool {
 /// Spec: ECMA-402 §16.5.x CurrencyDigits — the ISO 4217 minor unit.
 fn currency_digits(currency: &str) -> u32 {
     match currency {
-        "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" | "UGX" | "UYI" | "VND"
-        | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+        "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" | "UGX"
+        | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
         "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
         "CLF" | "UYW" => 4,
         _ => 2,
@@ -237,7 +275,8 @@ fn currency_digits(currency: &str) -> u32 {
 }
 
 const ROUNDING_INCREMENTS: &[f64] = &[
-    1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 2500.0, 5000.0,
+    1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 2500.0,
+    5000.0,
 ];
 
 fn put(slots: &mut Slots, key: &str, value: impl ToString) {
@@ -253,13 +292,15 @@ pub(crate) fn set_digit_options<'gc>(
     mut mxfd_default: f64,
     compact: bool,
 ) -> Result<(), Fail<'gc>> {
-    let mnid = get_number_option(vm, options, "minimumIntegerDigits", 1.0, 21.0, Some(1.0))?.unwrap_or(1.0);
+    let mnid = get_number_option(vm, options, "minimumIntegerDigits", 1.0, 21.0, Some(1.0))?
+        .unwrap_or(1.0);
     let mnfd_value = option_value(vm, options, "minimumFractionDigits")?;
     let mxfd_value = option_value(vm, options, "maximumFractionDigits")?;
     let mnsd_value = option_value(vm, options, "minimumSignificantDigits")?;
     let mxsd_value = option_value(vm, options, "maximumSignificantDigits")?;
     put(slots, "minimumIntegerDigits", mnid);
-    let increment = get_number_option(vm, options, "roundingIncrement", 1.0, 5000.0, Some(1.0))?.unwrap_or(1.0);
+    let increment =
+        get_number_option(vm, options, "roundingIncrement", 1.0, 5000.0, Some(1.0))?.unwrap_or(1.0);
     if !ROUNDING_INCREMENTS.contains(&increment) {
         return Err(vm.range_error("invalid roundingIncrement"));
     }
@@ -267,13 +308,33 @@ pub(crate) fn set_digit_options<'gc>(
         vm,
         options,
         "roundingMode",
-        &["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"],
+        &[
+            "ceil",
+            "floor",
+            "expand",
+            "trunc",
+            "halfCeil",
+            "halfFloor",
+            "halfExpand",
+            "halfTrunc",
+            "halfEven",
+        ],
     )?
     .unwrap_or_else(|| "halfExpand".to_owned());
-    let priority = get_string_option(vm, options, "roundingPriority", &["auto", "morePrecision", "lessPrecision"])?
-        .unwrap_or_else(|| "auto".to_owned());
-    let trailing = get_string_option(vm, options, "trailingZeroDisplay", &["auto", "stripIfInteger"])?
-        .unwrap_or_else(|| "auto".to_owned());
+    let priority = get_string_option(
+        vm,
+        options,
+        "roundingPriority",
+        &["auto", "morePrecision", "lessPrecision"],
+    )?
+    .unwrap_or_else(|| "auto".to_owned());
+    let trailing = get_string_option(
+        vm,
+        options,
+        "trailingZeroDisplay",
+        &["auto", "stripIfInteger"],
+    )?
+    .unwrap_or_else(|| "auto".to_owned());
     if increment != 1.0 {
         mxfd_default = mnfd_default;
     }
@@ -293,7 +354,8 @@ pub(crate) fn set_digit_options<'gc>(
     if need_sd {
         if has_sd {
             let mnsd = default_number_option(vm, mnsd_value, 1.0, 21.0, Some(1.0))?.unwrap_or(1.0);
-            let mxsd = default_number_option(vm, mxsd_value, mnsd, 21.0, Some(21.0))?.unwrap_or(21.0);
+            let mxsd =
+                default_number_option(vm, mxsd_value, mnsd, 21.0, Some(21.0))?.unwrap_or(21.0);
             put(slots, "minimumSignificantDigits", mnsd);
             put(slots, "maximumSignificantDigits", mxsd);
         } else {
@@ -310,7 +372,9 @@ pub(crate) fn set_digit_options<'gc>(
                 (Some(mnfd), None) => (mnfd, mxfd_default.max(mnfd)),
                 (Some(mnfd), Some(mxfd)) => {
                     if mnfd > mxfd {
-                        return Err(vm.range_error("minimumFractionDigits exceeds maximumFractionDigits"));
+                        return Err(
+                            vm.range_error("minimumFractionDigits exceeds maximumFractionDigits")
+                        );
                     }
                     (mnfd, mxfd)
                 }
@@ -354,42 +418,67 @@ pub(crate) fn set_digit_options<'gc>(
 
 /// Spec: ECMA-402 §16.1.2 InitializeNumberFormat (inlined in the
 /// constructor in current editions) with §16.1.4 SetNumberFormatUnitOptions.
-pub(crate) fn initialize<'gc>(vm: &mut Interp<'gc>, locales: Val<'gc>, options: Val<'gc>) -> Result<Slots, Fail<'gc>> {
+pub(crate) fn initialize<'gc>(
+    vm: &mut Interp<'gc>,
+    locales: Val<'gc>,
+    options: Val<'gc>,
+) -> Result<Slots, Fail<'gc>> {
     let requested = canonicalize_locale_list(vm, locales)?;
     let options = coerce_options_to_object(vm, options)?;
     get_locale_matcher(vm, options)?;
     let numbering_system = numbering_system_option(vm, options)?;
-    let resolved = resolve_locale(&requested, &[("nu", numbering_system)], &["nu"], &|_, locale| {
-        numbering_system_data(locale)
-    });
+    let resolved = resolve_locale(
+        &requested,
+        &[("nu", numbering_system)],
+        &["nu"],
+        &|_, locale| numbering_system_data(locale),
+    );
     let mut slots = Slots::new();
     put(&mut slots, "locale", &resolved.locale);
     put(&mut slots, "dataLocale", &resolved.data_locale);
-    put(&mut slots, "numberingSystem", resolved.value("nu").unwrap_or("latn"));
+    put(
+        &mut slots,
+        "numberingSystem",
+        resolved.value("nu").unwrap_or("latn"),
+    );
 
-    let style = get_string_option(vm, options, "style", &["decimal", "percent", "currency", "unit"])?
-        .unwrap_or_else(|| "decimal".to_owned());
+    let style = get_string_option(
+        vm,
+        options,
+        "style",
+        &["decimal", "percent", "currency", "unit"],
+    )?
+    .unwrap_or_else(|| "decimal".to_owned());
     let currency = get_string_option(vm, options, "currency", &[])?;
     match &currency {
         Some(code) if !is_well_formed_currency(code) => {
             return Err(vm.range_error(&format!("invalid currency code: {code}")));
         }
-        None if style == "currency" => return Err(vm.type_error("currency style requires a currency")),
+        None if style == "currency" => {
+            return Err(vm.type_error("currency style requires a currency"));
+        }
         _ => {}
     }
-    let currency_display =
-        get_string_option(vm, options, "currencyDisplay", &["code", "symbol", "narrowSymbol", "name"])?
-            .unwrap_or_else(|| "symbol".to_owned());
-    let currency_sign = get_string_option(vm, options, "currencySign", &["standard", "accounting"])?
-        .unwrap_or_else(|| "standard".to_owned());
+    let currency_display = get_string_option(
+        vm,
+        options,
+        "currencyDisplay",
+        &["code", "symbol", "narrowSymbol", "name"],
+    )?
+    .unwrap_or_else(|| "symbol".to_owned());
+    let currency_sign =
+        get_string_option(vm, options, "currencySign", &["standard", "accounting"])?
+            .unwrap_or_else(|| "standard".to_owned());
     let unit = get_string_option(vm, options, "unit", &[])?;
     match &unit {
-        Some(id) if !is_well_formed_unit(id) => return Err(vm.range_error(&format!("invalid unit: {id}"))),
+        Some(id) if !is_well_formed_unit(id) => {
+            return Err(vm.range_error(&format!("invalid unit: {id}")));
+        }
         None if style == "unit" => return Err(vm.type_error("unit style requires a unit")),
         _ => {}
     }
-    let unit_display =
-        get_string_option(vm, options, "unitDisplay", &["short", "narrow", "long"])?.unwrap_or_else(|| "short".to_owned());
+    let unit_display = get_string_option(vm, options, "unitDisplay", &["short", "narrow", "long"])?
+        .unwrap_or_else(|| "short".to_owned());
     put(&mut slots, "style", &style);
     let mut currency_code = String::new();
     if style == "currency" {
@@ -402,8 +491,13 @@ pub(crate) fn initialize<'gc>(vm: &mut Interp<'gc>, locales: Val<'gc>, options: 
         put(&mut slots, "unit", unit.unwrap_or_default());
         put(&mut slots, "unitDisplay", unit_display);
     }
-    let notation = get_string_option(vm, options, "notation", &["standard", "scientific", "engineering", "compact"])?
-        .unwrap_or_else(|| "standard".to_owned());
+    let notation = get_string_option(
+        vm,
+        options,
+        "notation",
+        &["standard", "scientific", "engineering", "compact"],
+    )?
+    .unwrap_or_else(|| "standard".to_owned());
     put(&mut slots, "notation", &notation);
     let (mnfd_default, mxfd_default) = if style == "currency" && notation == "standard" {
         let digits = f64::from(currency_digits(&currency_code));
@@ -411,9 +505,16 @@ pub(crate) fn initialize<'gc>(vm: &mut Interp<'gc>, locales: Val<'gc>, options: 
     } else {
         (0.0, if style == "percent" { 0.0 } else { 3.0 })
     };
-    set_digit_options(vm, &mut slots, options, mnfd_default, mxfd_default, notation == "compact")?;
-    let compact_display =
-        get_string_option(vm, options, "compactDisplay", &["short", "long"])?.unwrap_or_else(|| "short".to_owned());
+    set_digit_options(
+        vm,
+        &mut slots,
+        options,
+        mnfd_default,
+        mxfd_default,
+        notation == "compact",
+    )?;
+    let compact_display = get_string_option(vm, options, "compactDisplay", &["short", "long"])?
+        .unwrap_or_else(|| "short".to_owned());
     let mut default_grouping = "auto";
     if notation == "compact" {
         put(&mut slots, "compactDisplay", compact_display);
@@ -438,9 +539,13 @@ pub(crate) fn initialize<'gc>(vm: &mut Interp<'gc>, locales: Val<'gc>, options: 
         }
     };
     put(&mut slots, "useGrouping", grouping);
-    let sign_display =
-        get_string_option(vm, options, "signDisplay", &["auto", "never", "always", "exceptZero", "negative"])?
-            .unwrap_or_else(|| "auto".to_owned());
+    let sign_display = get_string_option(
+        vm,
+        options,
+        "signDisplay",
+        &["auto", "never", "always", "exceptZero", "negative"],
+    )?
+    .unwrap_or_else(|| "auto".to_owned());
     put(&mut slots, "signDisplay", sign_display);
     Ok(slots)
 }
@@ -520,7 +625,9 @@ fn resolved_options<'gc>(vm: &mut Interp<'gc>, slots: &Slots) -> Result<Val<'gc>
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Numeric {
     NaN,
-    Infinity { negative: bool },
+    Infinity {
+        negative: bool,
+    },
     /// A finite value; negative zero is a zero [`Dec`] with `neg` set.
     Finite(Dec),
 }
@@ -530,7 +637,9 @@ impl Numeric {
         if value.is_nan() {
             Self::NaN
         } else if value.is_infinite() {
-            Self::Infinity { negative: value < 0.0 }
+            Self::Infinity {
+                negative: value < 0.0,
+            }
         } else {
             Self::Finite(Dec::from_f64(value))
         }
@@ -538,7 +647,10 @@ impl Numeric {
 }
 
 /// Spec: ECMA-402 §16.5.x ToIntlMathematicalValue.
-pub(crate) fn to_intl_mathematical_value<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<Numeric, Fail<'gc>> {
+pub(crate) fn to_intl_mathematical_value<'gc>(
+    vm: &mut Interp<'gc>,
+    value: Val<'gc>,
+) -> Result<Numeric, Fail<'gc>> {
     let primitive = vm.to_primitive(value, Hint::Number)?;
     if let Some(bigint) = vm.as_bigint(primitive) {
         return Ok(Dec::parse(&bigint.to_signed_decimal()).map_or(Numeric::NaN, Numeric::Finite));
@@ -551,7 +663,9 @@ pub(crate) fn to_intl_mathematical_value<'gc>(vm: &mut Interp<'gc>, value: Val<'
         }
         let trimmed = text.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
         if trimmed.contains("Infinity") {
-            return Ok(Numeric::Infinity { negative: number < 0.0 });
+            return Ok(Numeric::Infinity {
+                negative: number < 0.0,
+            });
         }
         // StringNumericLiteral decimal forms keep their exact mathematical
         // value; non-decimal integer literals are exact through ToNumber up
@@ -603,7 +717,11 @@ pub(crate) struct Rounded {
 
 impl DigitOptions {
     pub(crate) fn from_slots(slots: &Slots) -> Self {
-        let number = |name: &str, fallback: u32| slot(slots, name).parse::<f64>().map_or(fallback, |v| v as u32);
+        let number = |name: &str, fallback: u32| {
+            slot(slots, name)
+                .parse::<f64>()
+                .map_or(fallback, |v| v as u32)
+        };
         Self {
             mnid: number("minimumIntegerDigits", 1) as usize,
             mnfd: number("minimumFractionDigits", 0),
@@ -611,7 +729,8 @@ impl DigitOptions {
             mnsd: number("minimumSignificantDigits", 1),
             mxsd: number("maximumSignificantDigits", 21),
             increment: number("roundingIncrement", 1),
-            mode: RoundingMode::parse(slot(slots, "roundingMode")).unwrap_or(RoundingMode::HalfExpand),
+            mode: RoundingMode::parse(slot(slots, "roundingMode"))
+                .unwrap_or(RoundingMode::HalfExpand),
             rounding_type: match slot(slots, "roundingType") {
                 "significantDigits" => RoundingType::Significant,
                 "morePrecision" => RoundingType::MorePrecision,
@@ -628,7 +747,8 @@ impl DigitOptions {
         value.round_significant(self.mxsd, self.mode);
         let exponent = value.magnitude();
         let (integer, mut fraction) = value.to_parts();
-        let wanted = |precision: u32| usize::try_from((precision as i32 - 1 - exponent).max(0)).unwrap_or(0);
+        let wanted =
+            |precision: u32| usize::try_from((precision as i32 - 1 - exponent).max(0)).unwrap_or(0);
         while fraction.len() < wanted(self.mxsd) {
             fraction.push('0');
         }
@@ -751,7 +871,13 @@ fn classify(text: &str, kind: &'static str, out: &mut Vec<FPart>) {
 }
 
 /// Like [`classify`], additionally carving a sign out of unannotated text.
-fn classify_signed(text: &str, kind: &'static str, sign: SignKind, sign_text: &str, out: &mut Vec<FPart>) {
+fn classify_signed(
+    text: &str,
+    kind: &'static str,
+    sign: SignKind,
+    sign_text: &str,
+    out: &mut Vec<FPart>,
+) {
     let sign_kind = match sign {
         SignKind::None => return classify(text, kind, out),
         SignKind::Minus => "minusSign",
@@ -783,8 +909,14 @@ pub(crate) struct Formatter<'a> {
 
 impl<'a> Formatter<'a> {
     pub(crate) fn new(slots: &'a Slots) -> Self {
-        let mut locale = slot(slots, "dataLocale").parse::<Locale>().unwrap_or(Locale::UNKNOWN);
-        tag::set_keyword(&mut locale, tag::KEY_NU, Some(slot(slots, "numberingSystem")));
+        let mut locale = slot(slots, "dataLocale")
+            .parse::<Locale>()
+            .unwrap_or(Locale::UNKNOWN);
+        tag::set_keyword(
+            &mut locale,
+            tag::KEY_NU,
+            Some(slot(slots, "numberingSystem")),
+        );
         Self {
             slots,
             digits: DigitOptions::from_slots(slots),
@@ -856,11 +988,17 @@ impl<'a> Formatter<'a> {
             return if sign == SignKind::Plus { "+" } else { "-" }.to_owned();
         };
         let mut probe = Decimal::from(1);
-        probe.set_sign(if sign == SignKind::Plus { Sign::Positive } else { Sign::Negative });
+        probe.set_sign(if sign == SignKind::Plus {
+            Sign::Positive
+        } else {
+            Sign::Negative
+        });
         let (text, spans) = write_parts(&formatter.format(&probe));
         spans
             .iter()
-            .filter(|(start, end, name)| end > start && (*name == "minusSign" || *name == "plusSign"))
+            .filter(|(start, end, name)| {
+                end > start && (*name == "minusSign" || *name == "plusSign")
+            })
             .map(|(start, end, _)| &text[*start..*end])
             .collect()
     }
@@ -957,10 +1095,17 @@ impl<'a> Formatter<'a> {
                 self.number_parts(decimal, self.grouping(), out);
                 out.push(FPart::new("exponentSeparator", EXPONENT_SEPARATOR));
                 if exponent < 0 {
-                    out.push(FPart::new("exponentMinusSign", self.sign_text(SignKind::Minus)));
+                    out.push(FPart::new(
+                        "exponentMinusSign",
+                        self.sign_text(SignKind::Minus),
+                    ));
                 }
                 let mut digits = Vec::new();
-                self.number_parts(&Decimal::from(exponent.unsigned_abs()), GroupingStrategy::Never, &mut digits);
+                self.number_parts(
+                    &Decimal::from(exponent.unsigned_abs()),
+                    GroupingStrategy::Never,
+                    &mut digits,
+                );
                 out.push(FPart::new("exponentInteger", parts_text(&digits)));
             }
             "compact" if exponent > 0 => {
@@ -993,8 +1138,16 @@ impl<'a> Formatter<'a> {
             SignKind::Minus => Sign::Negative,
             SignKind::Plus => Sign::Positive,
         });
-        let sign_text = if sign == SignKind::None { String::new() } else { self.sign_text(sign) };
-        let sign_kind = if sign == SignKind::Plus { "plusSign" } else { "minusSign" };
+        let sign_text = if sign == SignKind::None {
+            String::new()
+        } else {
+            self.sign_text(sign)
+        };
+        let sign_kind = if sign == SignKind::Plus {
+            "plusSign"
+        } else {
+            "minusSign"
+        };
         let mut out = Vec::new();
         let plain = |out: &mut Vec<FPart>, number: Vec<FPart>| {
             if sign != SignKind::None {
@@ -1014,11 +1167,20 @@ impl<'a> Formatter<'a> {
                 let mut digit = Vec::new();
                 self.number_parts(&Decimal::from(1), GroupingStrategy::Never, &mut digit);
                 let digit = parts_text(&digit);
-                match pattern.as_deref().and_then(|text| text.find(&digit).map(|at| (text, at))) {
+                match pattern
+                    .as_deref()
+                    .and_then(|text| text.find(&digit).map(|at| (text, at)))
+                {
                     Some((text, at)) => {
                         classify_signed(&text[..at], "percentSign", sign, &sign_text, &mut out);
                         out.extend(number);
-                        classify_signed(&text[at + digit.len()..], "percentSign", sign, &sign_text, &mut out);
+                        classify_signed(
+                            &text[at + digit.len()..],
+                            "percentSign",
+                            sign,
+                            &sign_text,
+                            &mut out,
+                        );
                     }
                     None => {
                         plain(&mut out, number);
@@ -1028,10 +1190,13 @@ impl<'a> Formatter<'a> {
             }
             "currency" => {
                 let code = self.opt("currency");
-                let formatted = self.currency_formatter(code).map(|formatter| {
-                    write_parts(&formatter.format_fixed_decimal(&signed_probe))
-                });
-                match formatted.as_ref().and_then(|(text, spans)| numeric_span(spans).map(|span| (text, spans, span))) {
+                let formatted = self
+                    .currency_formatter(code)
+                    .map(|formatter| write_parts(&formatter.format_fixed_decimal(&signed_probe)));
+                match formatted
+                    .as_ref()
+                    .and_then(|(text, spans)| numeric_span(spans).map(|span| (text, spans, span)))
+                {
                     Some((text, spans, (start, end))) => {
                         self.currency_affix(text, spans, 0, start, sign, &mut out);
                         out.extend(number);
@@ -1070,7 +1235,9 @@ impl<'a> Formatter<'a> {
         };
         match self.opt("currencyDisplay") {
             "code" => CurrencyFormatter::try_new_code(prefs, currency, options).ok(),
-            "narrowSymbol" => CurrencyFormatter::try_new_symbol_narrow(prefs, currency, options).ok(),
+            "narrowSymbol" => {
+                CurrencyFormatter::try_new_symbol_narrow(prefs, currency, options).ok()
+            }
             "name" => CurrencyFormatter::try_new_name(prefs, currency).ok(),
             _ => CurrencyFormatter::try_new_symbol(prefs, currency, options).ok(),
         }
@@ -1091,7 +1258,10 @@ impl<'a> Formatter<'a> {
         let mut signs: Vec<(usize, usize)> = spans
             .iter()
             .filter(|(start, end, name)| {
-                end > start && *start >= from && *end <= to && (*name == "minusSign" || *name == "plusSign")
+                end > start
+                    && *start >= from
+                    && *end <= to
+                    && (*name == "minusSign" || *name == "plusSign")
             })
             .map(|(start, end, _)| (*start, *end))
             .collect();
@@ -1099,7 +1269,11 @@ impl<'a> Formatter<'a> {
         for (start, end) in signs {
             classify(&text[cursor..start], "currency", out);
             out.push(FPart::new(
-                if sign == SignKind::Plus { "plusSign" } else { "minusSign" },
+                if sign == SignKind::Plus {
+                    "plusSign"
+                } else {
+                    "minusSign"
+                },
                 &text[start..end],
             ));
             cursor = end;
@@ -1137,7 +1311,10 @@ impl<'a> Formatter<'a> {
             let mut digit = Vec::new();
             self.number_parts(&Decimal::from(1), GroupingStrategy::Never, &mut digit);
             let digit = parts_text(&digit);
-            if let Some((text, at)) = pattern.as_deref().and_then(|text| text.find(&digit).map(|at| (text, at))) {
+            if let Some((text, at)) = pattern
+                .as_deref()
+                .and_then(|text| text.find(&digit).map(|at| (text, at)))
+            {
                 return (text[..at].to_owned(), text[at + digit.len()..].to_owned());
             }
             return (String::new(), "%".to_owned());
@@ -1179,8 +1356,9 @@ impl<'a> Formatter<'a> {
         }
         // CLDR root range pattern `{0}–{1}`, spaced when either adjoining
         // part is not a digit run (ICU range spacing rule).
-        let numeric_edge =
-            |part: Option<&FPart>| part.is_some_and(|p| matches!(p.kind, "integer" | "fraction" | "infinity"));
+        let numeric_edge = |part: Option<&FPart>| {
+            part.is_some_and(|p| matches!(p.kind, "integer" | "fraction" | "infinity"))
+        };
         let separator = if numeric_edge(first.last()) && numeric_edge(second.first()) {
             RANGE_SEPARATOR.to_owned()
         } else {
@@ -1267,16 +1445,31 @@ mod units {
             .map(|response| response.payload)
     }
 
-    fn render<M>(payload: &DataPayload<M>, rules: &PluralRules, value: &Decimal, placeholder: &str) -> String
+    fn render<M>(
+        payload: &DataPayload<M>,
+        rules: &PluralRules,
+        value: &Decimal,
+        placeholder: &str,
+    ) -> String
     where
         M: DataMarker<DataStruct = UnitsDisplayNames<'static>>,
     {
-        payload.get().get(value.into(), rules).interpolate((placeholder,)).to_string()
+        payload
+            .get()
+            .get(value.into(), rules)
+            .interpolate((placeholder,))
+            .to_string()
     }
 
     /// The CLDR unit pattern for `unit` at `width`, selected by the plural
     /// category of `value`, with `placeholder` substituted for the number.
-    pub(super) fn pattern(locale: &Locale, unit: &str, width: &str, value: &Decimal, placeholder: &str) -> Option<String> {
+    pub(super) fn pattern(
+        locale: &Locale,
+        unit: &str,
+        width: &str,
+        value: &Decimal,
+        placeholder: &str,
+    ) -> Option<String> {
         let attribute = format!("{width}-{unit}");
         let attribute = DataMarkerAttributes::try_from_str(&attribute).ok()?;
         let data_locale = DataLocale::from(&locale.id);
@@ -1292,21 +1485,41 @@ mod units {
         }
         match unit {
             "acre" | "hectare" => {
-                lookup!(UnitsNamesAreaCoreV1, UnitsNamesAreaExtendedV1, UnitsNamesAreaOutlierV1);
+                lookup!(
+                    UnitsNamesAreaCoreV1,
+                    UnitsNamesAreaExtendedV1,
+                    UnitsNamesAreaOutlierV1
+                );
             }
-            "day" | "hour" | "microsecond" | "millisecond" | "minute" | "month" | "nanosecond" | "second"
-            | "week" | "year" => {
-                lookup!(UnitsNamesDurationCoreV1, UnitsNamesDurationExtendedV1, UnitsNamesDurationOutlierV1);
+            "day" | "hour" | "microsecond" | "millisecond" | "minute" | "month" | "nanosecond"
+            | "second" | "week" | "year" => {
+                lookup!(
+                    UnitsNamesDurationCoreV1,
+                    UnitsNamesDurationExtendedV1,
+                    UnitsNamesDurationOutlierV1
+                );
             }
-            "centimeter" | "foot" | "inch" | "kilometer" | "meter" | "mile" | "mile-scandinavian"
-            | "millimeter" | "yard" => {
-                lookup!(UnitsNamesLengthCoreV1, UnitsNamesLengthExtendedV1, UnitsNamesLengthOutlierV1);
+            "centimeter" | "foot" | "inch" | "kilometer" | "meter" | "mile"
+            | "mile-scandinavian" | "millimeter" | "yard" => {
+                lookup!(
+                    UnitsNamesLengthCoreV1,
+                    UnitsNamesLengthExtendedV1,
+                    UnitsNamesLengthOutlierV1
+                );
             }
             "gram" | "kilogram" | "ounce" | "pound" | "stone" => {
-                lookup!(UnitsNamesMassCoreV1, UnitsNamesMassExtendedV1, UnitsNamesMassOutlierV1);
+                lookup!(
+                    UnitsNamesMassCoreV1,
+                    UnitsNamesMassExtendedV1,
+                    UnitsNamesMassOutlierV1
+                );
             }
             "fluid-ounce" | "gallon" | "liter" | "milliliter" => {
-                lookup!(UnitsNamesVolumeCoreV1, UnitsNamesVolumeExtendedV1, UnitsNamesVolumeOutlierV1);
+                lookup!(
+                    UnitsNamesVolumeCoreV1,
+                    UnitsNamesVolumeExtendedV1,
+                    UnitsNamesVolumeOutlierV1
+                );
             }
             _ => {}
         }

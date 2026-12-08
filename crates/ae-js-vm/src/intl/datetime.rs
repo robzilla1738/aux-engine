@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use ae_gc::{Gc, GcError};
 use icu_calendar::cal::{
-    Buddhist, ChineseTraditional, Coptic, Ethiopian, EthiopianEraStyle, Gregorian, Hebrew, Hijri, Indian, Japanese,
-    KoreanTraditional, Persian, Roc, hijri,
+    Buddhist, ChineseTraditional, Coptic, Ethiopian, EthiopianEraStyle, Gregorian, Hebrew, Hijri,
+    Indian, Japanese, KoreanTraditional, Persian, Roc, hijri,
 };
 use icu_calendar::types::RataDie;
 use icu_calendar::{AnyCalendarKind, Date, Iso};
@@ -23,17 +23,18 @@ use icu_datetime::fieldsets::enums::CompositeFieldSet;
 use icu_datetime::options::{Length, SubsecondDigits, TimePrecision, YearStyle};
 use icu_datetime::pattern::{DateTimePattern, FixedCalendarDateTimeNames};
 use icu_locale::Locale;
-use icu_time::zone::iana::IanaParserExtended;
 use icu_time::zone::UtcOffset;
+use icu_time::zone::iana::IanaParserExtended;
 use icu_time::{Time, TimeZone, ZonedDateTime};
 use writeable::TryWriteable;
 
 use super::number::{numbering_system_data, numbering_system_option};
 use super::{
     Boot, Call, FPart, N_INTL_BASE, Slots, bound_function, canonicalize_locale_list, chain_legacy,
-    coerce_options_to_object, create_instance, get_bool_option, get_locale_matcher, get_number_option,
-    get_string_option, home_of, option_value, parts_array, parts_text, require_slots, resolve_locale, set_home,
-    set_slots, set_string, slot, supported_locales_of, tag, unwrap_legacy,
+    coerce_options_to_object, create_instance, get_bool_option, get_locale_matcher,
+    get_number_option, get_string_option, home_of, option_value, parts_array, parts_text,
+    require_slots, resolve_locale, set_home, set_slots, set_string, slot, supported_locales_of,
+    tag, unwrap_legacy,
 };
 use crate::cell::JsCell;
 use crate::date::{TzZone, time_clip};
@@ -84,7 +85,8 @@ fn parse_offset_zone(text: &str) -> Option<i32> {
     };
     let digits = |at: usize| -> Option<i32> {
         let (a, b) = (*bytes.get(at)?, *bytes.get(at + 1)?);
-        (a.is_ascii_digit() && b.is_ascii_digit()).then(|| i32::from(a - b'0') * 10 + i32::from(b - b'0'))
+        (a.is_ascii_digit() && b.is_ascii_digit())
+            .then(|| i32::from(a - b'0') * 10 + i32::from(b - b'0'))
     };
     let hours = digits(1)?;
     let minutes = match bytes.len() {
@@ -114,12 +116,26 @@ pub(crate) fn named_time_zone(text: &str) -> Option<(String, String, TimeZone)> 
     }
     // ECMA-402 §6.5.2: the three UTC spellings are their own identifiers.
     let normalized = found.normalized;
-    Some((normalized.to_owned(), found.canonical.to_owned(), found.time_zone))
+    Some((
+        normalized.to_owned(),
+        found.canonical.to_owned(),
+        found.time_zone,
+    ))
 }
 
 /// Whether `canonical` names a zone that is UTC by definition.
 fn is_utc_zone(canonical: &str) -> bool {
-    matches!(canonical, "UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Etc/UCT" | "Etc/Zulu" | "Etc/Universal" | "Etc/Greenwich")
+    matches!(
+        canonical,
+        "UTC"
+            | "Etc/UTC"
+            | "Etc/GMT"
+            | "GMT"
+            | "Etc/UCT"
+            | "Etc/Zulu"
+            | "Etc/Universal"
+            | "Etc/Greenwich"
+    )
 }
 
 /// Transition rules of the named zone from the host tz database. Only
@@ -131,11 +147,16 @@ fn zone_rules(identifier: &str) -> Option<Arc<TzZone>> {
     if let Some(entry) = guard.get(identifier) {
         return entry.clone();
     }
-    let loaded = ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo", "/etc/zoneinfo"]
-        .iter()
-        .find_map(|root| std::fs::read(format!("{root}/{identifier}")).ok())
-        .and_then(|data| TzZone::parse(&data))
-        .map(Arc::new);
+    let loaded = [
+        "/usr/share/zoneinfo",
+        "/usr/lib/zoneinfo",
+        "/usr/share/lib/zoneinfo",
+        "/etc/zoneinfo",
+    ]
+    .iter()
+    .find_map(|root| std::fs::read(format!("{root}/{identifier}")).ok())
+    .and_then(|data| TzZone::parse(&data))
+    .map(Arc::new);
     guard.insert(identifier.to_owned(), loaded.clone());
     loaded
 }
@@ -143,10 +164,15 @@ fn zone_rules(identifier: &str) -> Option<Arc<TzZone>> {
 /// The IANA zones the host tz database (`zone.tab`) assigns to an ISO 3166
 /// region, sorted by code unit.
 pub(super) fn region_time_zones(region: &str) -> Result<Vec<String>, String> {
-    let table = ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo", "/etc/zoneinfo"]
-        .iter()
-        .find_map(|root| std::fs::read_to_string(format!("{root}/zone.tab")).ok())
-        .ok_or_else(|| "the host time zone database has no zone.tab".to_owned())?;
+    let table = [
+        "/usr/share/zoneinfo",
+        "/usr/lib/zoneinfo",
+        "/usr/share/lib/zoneinfo",
+        "/etc/zoneinfo",
+    ]
+    .iter()
+    .find_map(|root| std::fs::read_to_string(format!("{root}/zone.tab")).ok())
+    .ok_or_else(|| "the host time zone database has no zone.tab".to_owned())?;
     let mut zones: Vec<String> = table
         .lines()
         .filter(|line| !line.starts_with('#'))
@@ -169,11 +195,14 @@ fn zone_is_usable(normalized: &str, canonical: &str) -> bool {
 /// Spec: ECMA-262 §21.4.1.24 SystemTimeZoneIdentifier — the host zone named
 /// by `TZ` or the `/etc/localtime` link, `UTC` when the host names none.
 pub(crate) fn system_time_zone() -> String {
-    let from_env = std::env::var("TZ").ok().map(|tz| tz.strip_prefix(':').unwrap_or(&tz).to_owned());
+    let from_env = std::env::var("TZ")
+        .ok()
+        .map(|tz| tz.strip_prefix(':').unwrap_or(&tz).to_owned());
     let from_link = || {
         let target = std::fs::read_link("/etc/localtime").ok()?;
         let text = target.to_str()?;
-        text.split_once("zoneinfo/").map(|(_, name)| name.to_owned())
+        text.split_once("zoneinfo/")
+            .map(|(_, name)| name.to_owned())
     };
     from_env
         .filter(|name| !name.is_empty())
@@ -273,7 +302,10 @@ fn serialize(tokens: &[Token]) -> String {
 /// attached it to its neighbour: the following literal when the field opens
 /// the pattern or sits between two literals, otherwise the preceding one.
 fn strip_fields(tokens: &mut Vec<Token>, strip: &dyn Fn(char) -> bool) {
-    while let Some(index) = tokens.iter().position(|t| matches!(t, Token::Field(ch, _) if strip(*ch))) {
+    while let Some(index) = tokens
+        .iter()
+        .position(|t| matches!(t, Token::Field(ch, _) if strip(*ch)))
+    {
         let before = index > 0 && matches!(tokens[index - 1], Token::Literal(_));
         let after = matches!(tokens.get(index + 1), Some(Token::Literal(_)));
         if after && (index == 0 || before) {
@@ -304,7 +336,9 @@ fn strip_fields(tokens: &mut Vec<Token>, strip: &dyn Fn(char) -> bool) {
 }
 
 fn has_field(tokens: &[Token], chars: &str) -> bool {
-    tokens.iter().any(|t| matches!(t, Token::Field(ch, _) if chars.contains(*ch)))
+    tokens
+        .iter()
+        .any(|t| matches!(t, Token::Field(ch, _) if chars.contains(*ch)))
 }
 
 fn field_width(tokens: &[Token], chars: &str) -> Option<(char, usize)> {
@@ -337,7 +371,17 @@ const COMPONENTS: &[(&str, &[&str])] = &[
     ("minute", &["2-digit", "numeric"]),
     ("second", &["2-digit", "numeric"]),
     ("fractionalSecondDigits", &[]),
-    ("timeZoneName", &["short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"]),
+    (
+        "timeZoneName",
+        &[
+            "short",
+            "long",
+            "shortOffset",
+            "longOffset",
+            "shortGeneric",
+            "longGeneric",
+        ],
+    ),
 ];
 
 fn text_width(value: &str) -> usize {
@@ -376,10 +420,24 @@ fn pattern_components(tokens: &[Token]) -> Vec<(&'static str, String)> {
         put("era", text_value(width));
     }
     if let Some((ch, width)) = field_width(tokens, "yrU") {
-        put("year", if ch == 'y' { numeric_value(width) } else { "numeric" });
+        put(
+            "year",
+            if ch == 'y' {
+                numeric_value(width)
+            } else {
+                "numeric"
+            },
+        );
     }
     if let Some((_, width)) = field_width(tokens, "ML") {
-        put("month", if width <= 2 { numeric_value(width) } else { text_value(width) });
+        put(
+            "month",
+            if width <= 2 {
+                numeric_value(width)
+            } else {
+                text_value(width)
+            },
+        );
     }
     if let Some((_, width)) = field_width(tokens, "d") {
         put("day", numeric_value(width));
@@ -452,15 +510,28 @@ pub(crate) fn default_calendar(locale: &str) -> &'static str {
 
 /// The locale with the `-u-ca-`, `-nu-` and `-hc-` keywords ICU4X reads its
 /// formatting preferences from.
-fn preference_locale(data_locale: &str, calendar: &str, numbering: &str, hour_cycle: Option<&str>) -> Option<Locale> {
+fn preference_locale(
+    data_locale: &str,
+    calendar: &str,
+    numbering: &str,
+    hour_cycle: Option<&str>,
+) -> Option<Locale> {
     let mut locale = data_locale.parse::<Locale>().ok()?;
     // ICU4X formats the ISO-8601 calendar with the Gregorian names.
-    let calendar = if calendar == "iso8601" { "gregory" } else { calendar };
+    let calendar = if calendar == "iso8601" {
+        "gregory"
+    } else {
+        calendar
+    };
     tag::set_keyword(&mut locale, tag::KEY_CA, Some(calendar));
     tag::set_keyword(&mut locale, tag::KEY_NU, Some(numbering));
     // ICU4X has no `k` patterns; `h24` formats as `h23` with the hour field
     // rewritten afterwards.
-    tag::set_keyword(&mut locale, tag::KEY_HC, hour_cycle.map(|hc| if hc == "h24" { "h23" } else { hc }));
+    tag::set_keyword(
+        &mut locale,
+        tag::KEY_HC,
+        hour_cycle.map(|hc| if hc == "h24" { "h23" } else { hc }),
+    );
     Some(locale)
 }
 
@@ -482,7 +553,9 @@ struct Shape {
 fn reference_input() -> ZonedDateTime<Iso, icu_time::TimeZoneInfo<icu_time::zone::models::AtTime>> {
     let date = Date::from_rata_die(RataDie::new(UNIX_EPOCH_RATA_DIE), Iso);
     let time = Time::start_of_day();
-    let zone = TimeZone::UNKNOWN.with_offset(Some(UtcOffset::zero())).at_date_time(icu_time::DateTime { date, time });
+    let zone = TimeZone::UNKNOWN
+        .with_offset(Some(UtcOffset::zero()))
+        .at_date_time(icu_time::DateTime { date, time });
     ZonedDateTime { date, time, zone }
 }
 
@@ -505,10 +578,14 @@ fn select_pattern(locale: &Locale, shape: &Shape) -> Result<Vec<Token>, String> 
             Some(YearStyle::Full)
         };
     }
-    let field_set = builder.build_composite().map_err(|error| format!("unsupported date-time field set: {error}"))?;
+    let field_set = builder
+        .build_composite()
+        .map_err(|error| format!("unsupported date-time field set: {error}"))?;
     let formatter = DateTimeFormatter::<CompositeFieldSet>::try_new(locale.into(), field_set)
         .map_err(|error| format!("date-time pattern data is unavailable: {error}"))?;
-    Ok(tokenize(&formatter.format(&reference_input()).pattern().to_string()))
+    Ok(tokenize(
+        &formatter.format(&reference_input()).pattern().to_string(),
+    ))
 }
 
 /// The locale's default hour cycle (CLDR `timeData` preferred cycle), read
@@ -519,8 +596,14 @@ pub(super) fn default_hour_cycle(data_locale: &str) -> &'static str {
         time: Some(TimePrecision::Minute),
         ..Shape::default()
     };
-    let tokens = data_locale.parse::<Locale>().ok().and_then(|locale| select_pattern(&locale, &shape).ok());
-    match tokens.as_deref().and_then(|tokens| field_width(tokens, "hHKk")) {
+    let tokens = data_locale
+        .parse::<Locale>()
+        .ok()
+        .and_then(|locale| select_pattern(&locale, &shape).ok());
+    match tokens
+        .as_deref()
+        .and_then(|tokens| field_width(tokens, "hHKk"))
+    {
         Some(('h', _)) => "h12",
         Some(('K', _)) => "h11",
         Some(('k', _)) => "h24",
@@ -532,9 +615,18 @@ pub(super) fn default_hour_cycle(data_locale: &str) -> &'static str {
 /// (h11) ahead of `h` among the allowed 12-hour cycles only for Japan.
 fn hour_cycle_12(data_locale: &str) -> &'static str {
     let japan = data_locale.parse::<Locale>().is_ok_and(|locale| {
-        locale.id.region.map_or(locale.id.language.as_str() == "ja", |region| region.as_str() == "JP")
+        locale
+            .id
+            .region
+            .map_or(locale.id.language.as_str() == "ja", |region| {
+                region.as_str() == "JP"
+            })
     });
-    if japan || default_hour_cycle(data_locale) == "h11" { "h11" } else { "h12" }
+    if japan || default_hour_cycle(data_locale) == "h11" {
+        "h11"
+    } else {
+        "h12"
+    }
 }
 
 /// `[[LocaleData]].[[<locale>]]` for the relevant extension keys `ca`, `hc`
@@ -542,7 +634,11 @@ fn hour_cycle_12(data_locale: &str) -> &'static str {
 fn locale_data(key: &str, locale: &str) -> Vec<Option<String>> {
     let with_default = |default: &str, all: &[&str]| {
         let mut list = vec![Some(default.to_owned())];
-        list.extend(all.iter().filter(|name| **name != default).map(|name| Some((*name).to_owned())));
+        list.extend(
+            all.iter()
+                .filter(|name| **name != default)
+                .map(|name| Some((*name).to_owned())),
+        );
         list
     };
     match key {
@@ -585,7 +681,13 @@ fn component_pattern(
     let has = |name: &str| fields.contains_key(name);
     let mut shape = Shape::default();
     let mut dropped = String::new();
-    let (era, mut year, month, day, weekday) = (has("era"), has("year"), has("month"), has("day"), has("weekday"));
+    let (era, mut year, month, day, weekday) = (
+        has("era"),
+        has("year"),
+        has("month"),
+        has("day"),
+        has("weekday"),
+    );
     if era && !year {
         year = true;
         dropped.push_str("yrU");
@@ -741,13 +843,21 @@ fn component_pattern(
 
 /// Builds the pattern for `dateStyle`/`timeStyle` (ECMA-402 §11.1.2 step 37,
 /// DateTimeStyleFormat) from the locale's CLDR length patterns.
-fn style_pattern(locale: &Locale, date_style: Option<&str>, time_style: Option<&str>) -> Result<Vec<Token>, String> {
+fn style_pattern(
+    locale: &Locale,
+    date_style: Option<&str>,
+    time_style: Option<&str>,
+) -> Result<Vec<Token>, String> {
     let mut shape = Shape {
         styled: true,
         ..Shape::default()
     };
     if let Some(style) = date_style {
-        shape.date = Some(if style == "full" { DateFields::YMDE } else { DateFields::YMD });
+        shape.date = Some(if style == "full" {
+            DateFields::YMDE
+        } else {
+            DateFields::YMD
+        });
         shape.length = Some(match style {
             "full" | "long" => Length::Long,
             "medium" => Length::Medium,
@@ -755,7 +865,11 @@ fn style_pattern(locale: &Locale, date_style: Option<&str>, time_style: Option<&
         });
     }
     if let Some(style) = time_style {
-        shape.time = Some(if style == "short" { TimePrecision::Minute } else { TimePrecision::Second });
+        shape.time = Some(if style == "short" {
+            TimePrecision::Minute
+        } else {
+            TimePrecision::Second
+        });
         shape.zone = match style {
             "full" => Some(ZoneStyle::SpecificLong),
             "long" => Some(ZoneStyle::SpecificShort),
@@ -788,13 +902,18 @@ pub(crate) fn initialize<'gc>(
     }
     let numbering_system = numbering_system_option(vm, options)?;
     let hour12 = get_bool_option(vm, options, "hour12")?;
-    let mut hour_cycle = get_string_option(vm, options, "hourCycle", &["h11", "h12", "h23", "h24"])?;
+    let mut hour_cycle =
+        get_string_option(vm, options, "hourCycle", &["h11", "h12", "h23", "h24"])?;
     if hour12.is_some() {
         hour_cycle = None;
     }
     let resolved = resolve_locale(
         &requested,
-        &[("ca", calendar), ("hc", hour_cycle), ("nu", numbering_system)],
+        &[
+            ("ca", calendar),
+            ("hc", hour_cycle),
+            ("nu", numbering_system),
+        ],
         &["ca", "hc", "nu"],
         &locale_data,
     );
@@ -808,7 +927,9 @@ pub(crate) fn initialize<'gc>(
             offset_zone_name(minutes)
         } else {
             match named_time_zone(&text) {
-                Some((normalized, canonical, _)) if zone_is_usable(&normalized, &canonical) => normalized,
+                Some((normalized, canonical, _)) if zone_is_usable(&normalized, &canonical) => {
+                    normalized
+                }
                 _ => return Err(vm.range_error(&format!("invalid time zone: {text}"))),
             }
         }
@@ -828,13 +949,25 @@ pub(crate) fn initialize<'gc>(
         }
     }
     get_string_option(vm, options, "formatMatcher", &["basic", "best fit"])?;
-    let date_style = get_string_option(vm, options, "dateStyle", &["full", "long", "medium", "short"])?;
-    let time_style = get_string_option(vm, options, "timeStyle", &["full", "long", "medium", "short"])?;
+    let date_style = get_string_option(
+        vm,
+        options,
+        "dateStyle",
+        &["full", "long", "medium", "short"],
+    )?;
+    let time_style = get_string_option(
+        vm,
+        options,
+        "timeStyle",
+        &["full", "long", "medium", "short"],
+    )?;
     let styled = date_style.is_some() || time_style.is_some();
     if styled {
         // Step 43.
         if has_explicit {
-            return Err(vm.type_error("dateStyle and timeStyle cannot be combined with explicit format components"));
+            return Err(vm.type_error(
+                "dateStyle and timeStyle cannot be combined with explicit format components",
+            ));
         }
         if required == Required::Date && time_style.is_some() {
             return Err(vm.type_error("timeStyle is not allowed for a date-only format"));
@@ -846,14 +979,22 @@ pub(crate) fn initialize<'gc>(
         // Step 44: apply `defaults` when no `required` component was given.
         let mut need_defaults = true;
         if matches!(required, Required::Date | Required::Any)
-            && ["weekday", "year", "month", "day"].iter().any(|name| fields.contains_key(name))
+            && ["weekday", "year", "month", "day"]
+                .iter()
+                .any(|name| fields.contains_key(name))
         {
             need_defaults = false;
         }
         if matches!(required, Required::Time | Required::Any)
-            && ["dayPeriod", "hour", "minute", "second", "fractionalSecondDigits"]
-                .iter()
-                .any(|name| fields.contains_key(name))
+            && [
+                "dayPeriod",
+                "hour",
+                "minute",
+                "second",
+                "fractionalSecondDigits",
+            ]
+            .iter()
+            .any(|name| fields.contains_key(name))
         {
             need_defaults = false;
         }
@@ -878,13 +1019,21 @@ pub(crate) fn initialize<'gc>(
     let calendar = resolved.value("ca").unwrap_or("gregory").to_owned();
     let numbering = resolved.value("nu").unwrap_or("latn").to_owned();
     // A day period without an hour is selected through the 12-hour pattern.
-    let selection_cycle = if !styled && fields.contains_key("dayPeriod") && !fields.contains_key("hour") {
-        "h12"
-    } else {
-        hour_cycle.as_str()
-    };
-    let Some(locale) = preference_locale(&resolved.data_locale, &calendar, &numbering, Some(selection_cycle)) else {
-        return Err(crate::exec::host("resolved Intl locale is not a valid language tag"));
+    let selection_cycle =
+        if !styled && fields.contains_key("dayPeriod") && !fields.contains_key("hour") {
+            "h12"
+        } else {
+            hour_cycle.as_str()
+        };
+    let Some(locale) = preference_locale(
+        &resolved.data_locale,
+        &calendar,
+        &numbering,
+        Some(selection_cycle),
+    ) else {
+        return Err(crate::exec::host(
+            "resolved Intl locale is not a valid language tag",
+        ));
     };
     let built = if styled {
         style_pattern(&locale, date_style.as_deref(), time_style.as_deref())
@@ -1010,7 +1159,10 @@ macro_rules! format_in {
 pub(crate) fn format_parts(slots: &Slots, t: f64) -> Result<Vec<FPart>, String> {
     let (zone, offset_seconds) = zone_at(slot(slots, "timeZone"), t)?;
     let local = t as i64 + i64::from(offset_seconds) * 1000;
-    let date = Date::from_rata_die(RataDie::new(UNIX_EPOCH_RATA_DIE + local.div_euclid(MS_PER_DAY)), Iso);
+    let date = Date::from_rata_die(
+        RataDie::new(UNIX_EPOCH_RATA_DIE + local.div_euclid(MS_PER_DAY)),
+        Iso,
+    );
     let of_day = local.rem_euclid(MS_PER_DAY);
     let time = Time::try_new(
         (of_day / 3_600_000) as u8,
@@ -1019,11 +1171,18 @@ pub(crate) fn format_parts(slots: &Slots, t: f64) -> Result<Vec<FPart>, String> 
         (of_day % 1000) as u32 * 1_000_000,
     )
     .map_err(|_| "time of day is out of range".to_owned())?;
-    let offset = UtcOffset::try_from_seconds(offset_seconds).map_err(|_| "UTC offset is out of range".to_owned())?;
-    let zone = zone.with_offset(Some(offset)).at_date_time(icu_time::DateTime { date, time });
+    let offset = UtcOffset::try_from_seconds(offset_seconds)
+        .map_err(|_| "UTC offset is out of range".to_owned())?;
+    let zone = zone
+        .with_offset(Some(offset))
+        .at_date_time(icu_time::DateTime { date, time });
     let calendar = slot(slots, "calendar");
-    let Some(locale) = preference_locale(slot(slots, "dataLocale"), calendar, slot(slots, "numberingSystem"), None)
-    else {
+    let Some(locale) = preference_locale(
+        slot(slots, "dataLocale"),
+        calendar,
+        slot(slots, "numberingSystem"),
+        None,
+    ) else {
         return Err("resolved Intl locale is not a valid language tag".to_owned());
     };
     // ICU4X formats no `k` field: an `h24` pattern is formatted as `h23`
@@ -1037,14 +1196,25 @@ pub(crate) fn format_parts(slots: &Slots, t: f64) -> Result<Vec<FPart>, String> 
         }
     }
     let parse = |text: &str| {
-        text.parse::<DateTimePattern>().map_err(|error| format!("invalid date-time pattern: {error:?}"))
+        text.parse::<DateTimePattern>()
+            .map_err(|error| format!("invalid date-time pattern: {error:?}"))
     };
     let pattern = parse(&serialize(&tokens))?;
     let locale = &locale;
     if midnight_as_24 {
-        let minute_24 = Time::try_new(0, 24, 0, 0).map_err(|_| "time of day is out of range".to_owned())?;
+        let minute_24 =
+            Time::try_new(0, 24, 0, 0).map_err(|_| "time of day is out of range".to_owned())?;
         let minute_pattern = parse("m")?;
-        let digits = format_in!(Gregorian, Gregorian, locale, &minute_pattern, date, minute_24, zone)?.text;
+        let digits = format_in!(
+            Gregorian,
+            Gregorian,
+            locale,
+            &minute_pattern,
+            date,
+            minute_24,
+            zone
+        )?
+        .text;
         let mut parts = format_calendar(calendar, locale, &pattern, date, time, zone)?;
         for part in &mut parts {
             if part.kind == "hour" {
@@ -1068,10 +1238,34 @@ fn format_calendar(
 ) -> Result<Vec<FPart>, String> {
     let sink = match calendar {
         "buddhist" => format_in!(Buddhist, Buddhist, locale, pattern, date, time, zone),
-        "chinese" => format_in!(ChineseTraditional, ChineseTraditional::new(), locale, pattern, date, time, zone),
+        "chinese" => format_in!(
+            ChineseTraditional,
+            ChineseTraditional::new(),
+            locale,
+            pattern,
+            date,
+            time,
+            zone
+        ),
         "coptic" => format_in!(Coptic, Coptic, locale, pattern, date, time, zone),
-        "dangi" => format_in!(KoreanTraditional, KoreanTraditional::new(), locale, pattern, date, time, zone),
-        "ethiopic" => format_in!(Ethiopian, Ethiopian::new(), locale, pattern, date, time, zone),
+        "dangi" => format_in!(
+            KoreanTraditional,
+            KoreanTraditional::new(),
+            locale,
+            pattern,
+            date,
+            time,
+            zone
+        ),
+        "ethiopic" => format_in!(
+            Ethiopian,
+            Ethiopian::new(),
+            locale,
+            pattern,
+            date,
+            time,
+            zone
+        ),
         "ethioaa" => format_in!(
             Ethiopian,
             Ethiopian::new_with_era_style(EthiopianEraStyle::AmeteAlem),
@@ -1085,7 +1279,10 @@ fn format_calendar(
         "indian" => format_in!(Indian, Indian, locale, pattern, date, time, zone),
         "islamic-civil" => format_in!(
             Hijri<hijri::TabularAlgorithm>,
-            Hijri::new_tabular(hijri::TabularAlgorithmLeapYears::TypeII, hijri::TabularAlgorithmEpoch::Friday),
+            Hijri::new_tabular(
+                hijri::TabularAlgorithmLeapYears::TypeII,
+                hijri::TabularAlgorithmEpoch::Friday
+            ),
             locale,
             pattern,
             date,
@@ -1094,7 +1291,10 @@ fn format_calendar(
         ),
         "islamic-tbla" => format_in!(
             Hijri<hijri::TabularAlgorithm>,
-            Hijri::new_tabular(hijri::TabularAlgorithmLeapYears::TypeII, hijri::TabularAlgorithmEpoch::Thursday),
+            Hijri::new_tabular(
+                hijri::TabularAlgorithmLeapYears::TypeII,
+                hijri::TabularAlgorithmEpoch::Thursday
+            ),
             locale,
             pattern,
             date,
@@ -1102,7 +1302,15 @@ fn format_calendar(
             zone
         ),
         "islamic-umalqura" => {
-            format_in!(Hijri<hijri::UmmAlQura>, Hijri::new_umm_al_qura(), locale, pattern, date, time, zone)
+            format_in!(
+                Hijri<hijri::UmmAlQura>,
+                Hijri::new_umm_al_qura(),
+                locale,
+                pattern,
+                date,
+                time,
+                zone
+            )
         }
         "japanese" => format_in!(Japanese, Japanese::new(), locale, pattern, date, time, zone),
         "persian" => format_in!(Persian, Persian, locale, pattern, date, time, zone),
@@ -1137,7 +1345,10 @@ fn parts_from_spans(sink: &Sink) -> Vec<FPart> {
             if *name == "second" {
                 // `ss.SSS` is one ICU4X part: integer, decimal, fraction.
                 let inner = |wanted: &str| {
-                    sink.spans.iter().find(|(s, e, k)| *k == wanted && s >= start && e <= end).map(|(s, e, _)| (*s, *e))
+                    sink.spans
+                        .iter()
+                        .find(|(s, e, k)| *k == wanted && s >= start && e <= end)
+                        .map(|(s, e, _)| (*s, *e))
                 };
                 if let (Some(integer), Some(fraction)) = (inner("integer"), inner("fraction")) {
                     if integer.1 > integer.0 {
@@ -1172,7 +1383,11 @@ fn parts_from_spans(sink: &Sink) -> Vec<FPart> {
 /// interval patterns for arbitrary field sets, so every range uses the
 /// specification's fallback range pattern `{0} – {1}`; a range whose two
 /// ends format identically collapses to the single shared value.
-pub(crate) fn format_range_parts(slots: &Slots, start: f64, end: f64) -> Result<Vec<FPart>, String> {
+pub(crate) fn format_range_parts(
+    slots: &Slots,
+    start: f64,
+    end: f64,
+) -> Result<Vec<FPart>, String> {
     let mut first = format_parts(slots, start)?;
     let mut second = format_parts(slots, end)?;
     if first == second {
@@ -1205,14 +1420,20 @@ fn clip<'gc>(vm: &mut Interp<'gc>, time: f64) -> Result<f64, Fail<'gc>> {
 }
 
 fn now_ms() -> f64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
     now.as_secs() as f64 * 1000.0 + f64::from(now.subsec_millis())
 }
 
 /// The time value of a `format`/`formatToParts` argument: the current time
 /// for undefined, otherwise ToNumber (ECMA-402 §11.5.2 step 3–4).
 fn date_argument<'gc>(vm: &mut Interp<'gc>, value: Val<'gc>) -> Result<f64, Fail<'gc>> {
-    let time = if vm.is_undefined(value) { now_ms() } else { vm.to_number(value)? };
+    let time = if vm.is_undefined(value) {
+        now_ms()
+    } else {
+        vm.to_number(value)?
+    };
     clip(vm, time)
 }
 
@@ -1243,7 +1464,11 @@ fn resolved_options<'gc>(vm: &mut Interp<'gc>, slots: &Slots) -> Result<Val<'gc>
     }
     if let Some(cycle) = slots.get("hourCycle") {
         set_string(vm, object, "hourCycle", cycle)?;
-        vm.create_data_str(object, "hour12", Val::bool(matches!(cycle.as_str(), "h11" | "h12")))?;
+        vm.create_data_str(
+            object,
+            "hour12",
+            Val::bool(matches!(cycle.as_str(), "h11" | "h12")),
+        )?;
     }
     if !slots.contains_key("dateStyle") && !slots.contains_key("timeStyle") {
         for (name, value) in pattern_components(&tokenize(slot(slots, "pattern"))) {
@@ -1263,7 +1488,11 @@ fn resolved_options<'gc>(vm: &mut Interp<'gc>, slots: &Slots) -> Result<Val<'gc>
     Ok(object)
 }
 
-pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(super) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
         // Spec: §11.1.1 Intl.DateTimeFormat ( [ locales [ , options ] ] ).
         N_CTOR => {
@@ -1275,8 +1504,13 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_SUPPORTED_LOCALES_OF => supported_locales_of(vm, c.arg(0), c.arg(1)),
         // Spec: §11.3.3 get Intl.DateTimeFormat.prototype.format.
         N_GET_FORMAT => {
-            let (object, _) =
-                unwrap_legacy(vm, c, SVC_DATE_TIME_FORMAT, "DateTimeFormat", "Intl.DateTimeFormat.prototype.format")?;
+            let (object, _) = unwrap_legacy(
+                vm,
+                c,
+                SVC_DATE_TIME_FORMAT,
+                "DateTimeFormat",
+                "Intl.DateTimeFormat.prototype.format",
+            )?;
             if let Some(bound) = home_of(vm, object)? {
                 return Ok(bound);
             }
@@ -1287,24 +1521,40 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         // Spec: §11.5.2 DateTime Format Functions.
         N_BOUND_FORMAT => {
             let Some(object) = home_of(vm, c.callee)? else {
-                return Err(crate::exec::host("bound DateTimeFormat function lost its target"));
+                return Err(crate::exec::host(
+                    "bound DateTimeFormat function lost its target",
+                ));
             };
-            let slots = require_slots(vm, object, SVC_DATE_TIME_FORMAT, "Intl.DateTimeFormat format function")?;
+            let slots = require_slots(
+                vm,
+                object,
+                SVC_DATE_TIME_FORMAT,
+                "Intl.DateTimeFormat format function",
+            )?;
             let time = date_argument(vm, c.arg(0))?;
             let parts = format_parts(&slots, time).map_err(crate::exec::host)?;
             vm.new_string(&parts_text(&parts))
         }
         // Spec: §11.3.4 Intl.DateTimeFormat.prototype.formatToParts.
         N_FORMAT_TO_PARTS => {
-            let slots =
-                require_slots(vm, c.this, SVC_DATE_TIME_FORMAT, "Intl.DateTimeFormat.prototype.formatToParts")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_DATE_TIME_FORMAT,
+                "Intl.DateTimeFormat.prototype.formatToParts",
+            )?;
             let time = date_argument(vm, c.arg(0))?;
             let parts = format_parts(&slots, time).map_err(crate::exec::host)?;
             parts_array(vm, &parts, None)
         }
         // Spec: §11.3.5 formatRange / §11.3.6 formatRangeToParts.
         N_FORMAT_RANGE | N_FORMAT_RANGE_TO_PARTS => {
-            let slots = require_slots(vm, c.this, SVC_DATE_TIME_FORMAT, "Intl.DateTimeFormat.prototype.formatRange")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_DATE_TIME_FORMAT,
+                "Intl.DateTimeFormat.prototype.formatRange",
+            )?;
             if vm.is_undefined(c.arg(0)) || vm.is_undefined(c.arg(1)) {
                 return Err(vm.type_error("formatRange requires a start and an end date"));
             }
@@ -1329,6 +1579,8 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             )?;
             resolved_options(vm, &slots)
         }
-        _ => Err(crate::exec::host(format!("unknown Intl.DateTimeFormat native {id}"))),
+        _ => Err(crate::exec::host(format!(
+            "unknown Intl.DateTimeFormat native {id}"
+        ))),
     }
 }

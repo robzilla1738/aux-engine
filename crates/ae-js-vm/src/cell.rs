@@ -141,7 +141,6 @@ pub(crate) const KIND_MODULE_SOURCE: u8 = 39;
 /// `iter_done` records that the slots are initialized.
 pub(crate) const KIND_INTL: u8 = 40;
 
-
 /// `Map.prototype.keys` iterator. `0` on a [`KIND_ITER`] is an array or string cursor.
 pub(crate) const ITER_MAP_KEY: u32 = 1;
 /// `Map.prototype.values` iterator.
@@ -424,7 +423,6 @@ pub(crate) struct JsCell {
     /// The Temporal internal slots of a [`KIND_TEMPORAL`] object. The value
     /// owns no GC edges, so tracing has nothing to visit here.
     pub temporal: Option<Box<crate::temporal::TemporalSlot>>,
-
 }
 
 impl JsCell {
@@ -484,7 +482,6 @@ impl JsCell {
             capability_reject: Slot::undef(),
             code_units: Vec::new(),
             temporal: None,
-
         }
     }
 }
@@ -690,7 +687,6 @@ impl SnapshotCodec for JsCell {
                 push_str(&mut out, &slot.encode());
             }
             None => out.push(0),
-
         }
         Ok(out)
     }

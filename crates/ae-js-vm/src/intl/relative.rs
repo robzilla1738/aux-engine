@@ -12,9 +12,9 @@ use writeable::{Part, PartsWrite, Writeable};
 
 use super::number::{self, Formatter, Numeric, numbering_system_data, numbering_system_option};
 use super::{
-    Boot, Call, FPart, N_INTL_BASE, Slots, canonicalize_locale_list, coerce_options_to_object, create_instance,
-    get_locale_matcher, get_string_option, parts_array, parts_text, plural, require_slots, resolve_locale, set_slots,
-    set_string, slot, supported_locales_of, write_parts,
+    Boot, Call, FPart, N_INTL_BASE, Slots, canonicalize_locale_list, coerce_options_to_object,
+    create_instance, get_locale_matcher, get_string_option, parts_array, parts_text, plural,
+    require_slots, resolve_locale, set_slots, set_string, slot, supported_locales_of, write_parts,
 };
 use crate::cell::JsCell;
 use crate::exec::{Fail, Interp, Val};
@@ -118,8 +118,15 @@ impl Writeable for NumberSlot {
 
 /// Spec: ECMA-402 §18.5.2 PartitionRelativeTimePattern. `number_slots` are
 /// the internal slots of the `[[NumberFormat]]` of the formatter.
-pub(crate) fn partition(slots: &Slots, number_slots: &Slots, value: f64, unit: &str) -> Result<Vec<FPart>, &'static str> {
-    let locale = slot(slots, "dataLocale").parse::<Locale>().unwrap_or(Locale::UNKNOWN);
+pub(crate) fn partition(
+    slots: &Slots,
+    number_slots: &Slots,
+    value: f64,
+    unit: &str,
+) -> Result<Vec<FPart>, &'static str> {
+    let locale = slot(slots, "dataLocale")
+        .parse::<Locale>()
+        .unwrap_or(Locale::UNKNOWN);
     let Some(payload) = patterns(&locale, unit, slot(slots, "style")) else {
         return Err("relative time data is unavailable");
     };
@@ -128,7 +135,10 @@ pub(crate) fn partition(slots: &Slots, number_slots: &Slots, value: f64, unit: &
     // Steps 10–11: with numeric "auto", an exact integer offset that has a
     // dedicated phrase ("yesterday") uses it.
     if slot(slots, "numeric") == "auto" && value.fract() == 0.0 && value.abs() <= 127.0 {
-        #[expect(clippy::cast_possible_truncation, reason = "guarded to the i8 range above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "guarded to the i8 range above"
+        )]
         let offset = value as i8;
         // ToString(-0) is "0", so negative zero also selects the phrase.
         if let Some(text) = data.get_relative(offset) {
@@ -163,13 +173,23 @@ pub(crate) fn partition(slots: &Slots, number_slots: &Slots, value: f64, unit: &
 /// The `[[NumberFormat]]` slots: `Intl.NumberFormat(locale)` with the
 /// resolved numbering system (ECMA-402 §18.1.1 steps 19–20).
 pub(crate) fn number_slots<'gc>(vm: &mut Interp<'gc>, slots: &Slots) -> Result<Slots, Fail<'gc>> {
-    let mut locale = slot(slots, "dataLocale").parse::<Locale>().unwrap_or(Locale::UNKNOWN);
-    super::tag::set_keyword(&mut locale, super::tag::KEY_NU, Some(slot(slots, "numberingSystem")));
+    let mut locale = slot(slots, "dataLocale")
+        .parse::<Locale>()
+        .unwrap_or(Locale::UNKNOWN);
+    super::tag::set_keyword(
+        &mut locale,
+        super::tag::KEY_NU,
+        Some(slot(slots, "numberingSystem")),
+    );
     let tag = vm.new_string(&locale.to_string())?;
     number::initialize(vm, tag, Val::undef())
 }
 
-pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(super) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
         // Spec: §18.1.1 Intl.RelativeTimeFormat ( [ locales [ , options ] ] ).
         N_CTOR => {
@@ -181,15 +201,21 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             let options = coerce_options_to_object(vm, c.arg(1))?;
             get_locale_matcher(vm, options)?;
             let numbering_system = numbering_system_option(vm, options)?;
-            let resolved = resolve_locale(&requested, &[("nu", numbering_system)], &["nu"], &|_, locale| {
-                numbering_system_data(locale)
-            });
+            let resolved = resolve_locale(
+                &requested,
+                &[("nu", numbering_system)],
+                &["nu"],
+                &|_, locale| numbering_system_data(locale),
+            );
             let style = get_string_option(vm, options, "style", &["long", "short", "narrow"])?
                 .unwrap_or_else(|| "long".to_owned());
-            let numeric =
-                get_string_option(vm, options, "numeric", &["always", "auto"])?.unwrap_or_else(|| "always".to_owned());
+            let numeric = get_string_option(vm, options, "numeric", &["always", "auto"])?
+                .unwrap_or_else(|| "always".to_owned());
             let mut slots = Slots::new();
-            slots.insert("numberingSystem".to_owned(), resolved.value("nu").unwrap_or("latn").to_owned());
+            slots.insert(
+                "numberingSystem".to_owned(),
+                resolved.value("nu").unwrap_or("latn").to_owned(),
+            );
             slots.insert("locale".to_owned(), resolved.locale);
             slots.insert("dataLocale".to_owned(), resolved.data_locale);
             slots.insert("style".to_owned(), style);
@@ -200,7 +226,12 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_SUPPORTED_LOCALES_OF => supported_locales_of(vm, c.arg(0), c.arg(1)),
         // Spec: §18.3.3 format and §18.3.4 formatToParts.
         N_FORMAT | N_FORMAT_TO_PARTS => {
-            let slots = require_slots(vm, c.this, SVC_RELATIVE_TIME_FORMAT, "Intl.RelativeTimeFormat.prototype.format")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_RELATIVE_TIME_FORMAT,
+                "Intl.RelativeTimeFormat.prototype.format",
+            )?;
             let value = vm.to_number(c.arg(0))?;
             let unit = vm.to_string(c.arg(1))?;
             if !value.is_finite() {
@@ -231,6 +262,8 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             }
             Ok(object)
         }
-        _ => Err(crate::exec::host(format!("unknown Intl.RelativeTimeFormat native {id}"))),
+        _ => Err(crate::exec::host(format!(
+            "unknown Intl.RelativeTimeFormat native {id}"
+        ))),
     }
 }

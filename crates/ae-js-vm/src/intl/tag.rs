@@ -38,8 +38,7 @@ pub(crate) fn is_region_subtag(s: &str) -> bool {
 
 /// `unicode_variant_subtag = alphanum{5,8} | digit alphanum{3}`.
 pub(crate) fn is_variant_subtag(s: &str) -> bool {
-    is_alnum(s)
-        && (matches!(s.len(), 5..=8) || (s.len() == 4 && s.as_bytes()[0].is_ascii_digit()))
+    is_alnum(s) && (matches!(s.len(), 5..=8) || (s.len() == 4 && s.as_bytes()[0].is_ascii_digit()))
 }
 
 /// `type = alphanum{3,8} (sep alphanum{3,8})*` — the value production shared by
@@ -237,7 +236,10 @@ pub(crate) fn canonical_keyword_value(key: &str, value: &str) -> String {
     KEYWORD_VALUE_ALIASES
         .iter()
         .find(|(k, alias, _)| *k == key && *alias == value)
-        .map_or_else(|| value.to_owned(), |(_, _, canonical)| (*canonical).to_owned())
+        .map_or_else(
+            || value.to_owned(),
+            |(_, _, canonical)| (*canonical).to_owned(),
+        )
 }
 
 /// Applies the CLDR keyword value aliases to every `-u-` keyword of `locale`.
@@ -329,9 +331,23 @@ mod tests {
     #[test]
     fn rejects_ill_formed_tags() {
         for tag in [
-            "", "en_US", "root", "x-private", "i-klingon", "en-u", "en-t", "en-a-bbb-a-ccc",
-            "en-fonipa-fonipa", "en-x", "de-1996-1996", "en-u-ca-gregory-u-nu-latn", "en-",
-            "abcdefghi", "en-t-root", "en-u-c", "en-t-m0",
+            "",
+            "en_US",
+            "root",
+            "x-private",
+            "i-klingon",
+            "en-u",
+            "en-t",
+            "en-a-bbb-a-ccc",
+            "en-fonipa-fonipa",
+            "en-x",
+            "de-1996-1996",
+            "en-u-ca-gregory-u-nu-latn",
+            "en-",
+            "abcdefghi",
+            "en-t-root",
+            "en-u-c",
+            "en-t-m0",
         ] {
             assert_eq!(canon(tag), None, "{tag}");
         }
@@ -342,8 +358,14 @@ mod tests {
         assert_eq!(canon("EN-us").as_deref(), Some("en-US"));
         assert_eq!(canon("cmn-hans-cn").as_deref(), Some("zh-Hans-CN"));
         assert_eq!(canon("iw").as_deref(), Some("he"));
-        assert_eq!(canon("und-u-ca-islamicc").as_deref(), Some("und-u-ca-islamic-civil"));
-        assert_eq!(canon("und-u-ks-primary").as_deref(), Some("und-u-ks-level1"));
+        assert_eq!(
+            canon("und-u-ca-islamicc").as_deref(),
+            Some("und-u-ca-islamic-civil")
+        );
+        assert_eq!(
+            canon("und-u-ks-primary").as_deref(),
+            Some("und-u-ks-level1")
+        );
         assert_eq!(canon("und-u-kn-yes").as_deref(), Some("und-u-kn"));
         assert_eq!(canon("und-u-tz-zulu").as_deref(), Some("und-u-tz-utc"));
         assert_eq!(canon("en-x-private").as_deref(), Some("en-x-private"));

@@ -12,9 +12,9 @@ use super::digits::Dec;
 use super::list::format_list;
 use super::number::{self, Formatter, Numeric, numbering_system_data, numbering_system_option};
 use super::{
-    Boot, Call, FPart, N_INTL_BASE, Slots, canonicalize_locale_list, create_instance, get_locale_matcher,
-    get_number_option, get_options_object, get_string_option, parts_array, parts_text, require_slots, resolve_locale,
-    set_slots, set_string, slot, supported_locales_of,
+    Boot, Call, FPart, N_INTL_BASE, Slots, canonicalize_locale_list, create_instance,
+    get_locale_matcher, get_number_option, get_options_object, get_string_option, parts_array,
+    parts_text, require_slots, resolve_locale, set_slots, set_string, slot, supported_locales_of,
 };
 use crate::cell::JsCell;
 use crate::exec::{Fail, Interp, Val, host};
@@ -50,16 +50,66 @@ struct Unit {
 }
 
 const UNITS: [Unit; 10] = [
-    Unit { name: "years", display: "yearsDisplay", singular: "year", digital: "short" },
-    Unit { name: "months", display: "monthsDisplay", singular: "month", digital: "short" },
-    Unit { name: "weeks", display: "weeksDisplay", singular: "week", digital: "short" },
-    Unit { name: "days", display: "daysDisplay", singular: "day", digital: "short" },
-    Unit { name: "hours", display: "hoursDisplay", singular: "hour", digital: "numeric" },
-    Unit { name: "minutes", display: "minutesDisplay", singular: "minute", digital: "numeric" },
-    Unit { name: "seconds", display: "secondsDisplay", singular: "second", digital: "numeric" },
-    Unit { name: "milliseconds", display: "millisecondsDisplay", singular: "millisecond", digital: "numeric" },
-    Unit { name: "microseconds", display: "microsecondsDisplay", singular: "microsecond", digital: "numeric" },
-    Unit { name: "nanoseconds", display: "nanosecondsDisplay", singular: "nanosecond", digital: "numeric" },
+    Unit {
+        name: "years",
+        display: "yearsDisplay",
+        singular: "year",
+        digital: "short",
+    },
+    Unit {
+        name: "months",
+        display: "monthsDisplay",
+        singular: "month",
+        digital: "short",
+    },
+    Unit {
+        name: "weeks",
+        display: "weeksDisplay",
+        singular: "week",
+        digital: "short",
+    },
+    Unit {
+        name: "days",
+        display: "daysDisplay",
+        singular: "day",
+        digital: "short",
+    },
+    Unit {
+        name: "hours",
+        display: "hoursDisplay",
+        singular: "hour",
+        digital: "numeric",
+    },
+    Unit {
+        name: "minutes",
+        display: "minutesDisplay",
+        singular: "minute",
+        digital: "numeric",
+    },
+    Unit {
+        name: "seconds",
+        display: "secondsDisplay",
+        singular: "second",
+        digital: "numeric",
+    },
+    Unit {
+        name: "milliseconds",
+        display: "millisecondsDisplay",
+        singular: "millisecond",
+        digital: "numeric",
+    },
+    Unit {
+        name: "microseconds",
+        display: "microsecondsDisplay",
+        singular: "microsecond",
+        digital: "numeric",
+    },
+    Unit {
+        name: "nanoseconds",
+        display: "nanosecondsDisplay",
+        singular: "nanosecond",
+        digital: "numeric",
+    },
 ];
 
 const HOURS: usize = 4;
@@ -114,13 +164,24 @@ fn unit_options<'gc>(
         .unwrap_or_else(|| display_default.to_owned());
     // ValidateDurationUnitStyle.
     if display == "always" && style == "fractional" {
-        return Err(vm.range_error(&format!("{} cannot always display in a fractional style", unit.name)));
+        return Err(vm.range_error(&format!(
+            "{} cannot always display in a fractional style",
+            unit.name
+        )));
     }
     if previous == "fractional" && style != "fractional" {
-        return Err(vm.range_error(&format!("{} must be numeric after a fractional unit", unit.name)));
+        return Err(vm.range_error(&format!(
+            "{} must be numeric after a fractional unit",
+            unit.name
+        )));
     }
-    if matches!(previous, "numeric" | "2-digit") && !matches!(style.as_str(), "fractional" | "numeric" | "2-digit") {
-        return Err(vm.range_error(&format!("{} must be numeric after a numeric unit", unit.name)));
+    if matches!(previous, "numeric" | "2-digit")
+        && !matches!(style.as_str(), "fractional" | "numeric" | "2-digit")
+    {
+        return Err(vm.range_error(&format!(
+            "{} must be numeric after a numeric unit",
+            unit.name
+        )));
     }
     if (index == MINUTES || index == SECONDS) && matches!(previous, "numeric" | "2-digit") {
         style = "2-digit".to_owned();
@@ -141,7 +202,10 @@ impl Duration {
     /// The field at `index` as an exact integer.
     fn integer(&self, index: usize) -> i128 {
         // IsValidDuration bounds every field far inside the i128 range.
-        #[expect(clippy::cast_possible_truncation, reason = "validated integral and bounded")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "validated integral and bounded"
+        )]
         let value = self.0[index] as i128;
         value
     }
@@ -162,14 +226,25 @@ fn is_valid_duration(fields: &[f64; 10]) -> bool {
     // seconds already makes the total invalid; below that bound the exact
     // nanosecond total fits an i128.
     const LIMIT_NANOS: i128 = (1_i128 << 53) * 1_000_000_000;
-    const NANOS_PER: [i128; 7] = [86_400_000_000_000, 3_600_000_000_000, 60_000_000_000, 1_000_000_000, 1_000_000, 1_000, 1];
+    const NANOS_PER: [i128; 7] = [
+        86_400_000_000_000,
+        3_600_000_000_000,
+        60_000_000_000,
+        1_000_000_000,
+        1_000_000,
+        1_000,
+        1,
+    ];
     let mut total: i128 = 0;
     for (value, per) in fields[3..].iter().zip(NANOS_PER) {
         #[expect(clippy::cast_precision_loss, reason = "a conservative magnitude bound")]
         if value.abs() >= LIMIT_NANOS as f64 / per as f64 * 2.0 {
             return false;
         }
-        #[expect(clippy::cast_possible_truncation, reason = "integral and bounded above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "integral and bounded above"
+        )]
         let integer = *value as i128;
         total += integer.abs() * per;
     }
@@ -220,7 +295,11 @@ enum Opt<'a> {
 /// `Construct(%Intl.NumberFormat%, « locale, nfOpts »)` where `nfOpts` is
 /// `OrdinaryObjectCreate(null)` carrying `options`; yields the internal
 /// slots of the formatter.
-fn number_format<'gc>(vm: &mut Interp<'gc>, slots: &Slots, options: &[(&str, Opt<'_>)]) -> Result<Slots, Fail<'gc>> {
+fn number_format<'gc>(
+    vm: &mut Interp<'gc>,
+    slots: &Slots,
+    options: &[(&str, Opt<'_>)],
+) -> Result<Slots, Fail<'gc>> {
     let bag = vm.new_object()?;
     vm.set_prototype(bag, Val::null(), true)?;
     let numbering_system = vm.new_string(slot(slots, "numberingSystem"))?;
@@ -246,7 +325,11 @@ fn numeric(value: i128, scale: usize, negative_zero: bool) -> Numeric {
     let digits = format!("{:0>width$}", value.unsigned_abs(), width = scale + 1);
     let (integer, fraction) = digits.split_at(digits.len() - scale);
     let sign = if value < 0 { "-" } else { "" };
-    let text = if scale == 0 { format!("{sign}{integer}") } else { format!("{sign}{integer}.{fraction}") };
+    let text = if scale == 0 {
+        format!("{sign}{integer}")
+    } else {
+        format!("{sign}{integer}.{fraction}")
+    };
     Dec::parse(&text).map_or(Numeric::NaN, Numeric::Finite)
 }
 
@@ -269,7 +352,10 @@ fn with_fraction(slots: &Slots, duration: &Duration, index: usize) -> (i128, usi
 /// The fraction-digit and rounding options shared by every value that
 /// carries fractional sub-second units.
 fn fraction_options(slots: &Slots) -> [(&'static str, Opt<'static>); 3] {
-    let (minimum, maximum) = match slots.get("fractionalDigits").and_then(|digits| digits.parse::<f64>().ok()) {
+    let (minimum, maximum) = match slots
+        .get("fractionalDigits")
+        .and_then(|digits| digits.parse::<f64>().ok())
+    {
         Some(digits) => (digits, digits),
         None => (0.0, 9.0),
     };
@@ -283,7 +369,9 @@ fn fraction_options(slots: &Slots) -> [(&'static str, Opt<'static>); 3] {
 /// The CLDR digital-duration separator (`durationUnits` `hms` pattern) of
 /// the formatter's locale.
 fn digital_separator(slots: &Slots) -> Result<String, String> {
-    let locale = slot(slots, "dataLocale").parse::<Locale>().map_err(|error| error.to_string())?;
+    let locale = slot(slots, "dataLocale")
+        .parse::<Locale>()
+        .map_err(|error| error.to_string())?;
     let data_locale = UnitsDurationDigitalV1::make_locale((&locale).into());
     let response: DataResponse<UnitsDurationDigitalV1> = icu_experimental::provider::Baked
         .load(DataRequest {
@@ -320,8 +408,8 @@ fn format_numeric_units<'gc>(
     let (seconds, seconds_scale) = with_fraction(slots, duration, SECONDS);
     let hours_formatted = first == HOURS && (hours != 0 || always(HOURS));
     let seconds_formatted = seconds != 0 || always(SECONDS);
-    let minutes_formatted =
-        first <= MINUTES && ((hours_formatted && seconds_formatted) || minutes != 0 || always(MINUTES));
+    let minutes_formatted = first <= MINUTES
+        && ((hours_formatted && seconds_formatted) || minutes != 0 || always(MINUTES));
     let negative = duration.negative();
     let mut out = Vec::new();
     let mut separator = None;
@@ -357,28 +445,59 @@ fn format_numeric_units<'gc>(
             ));
         }
         let number_slots = number_format(vm, slots, &options)?;
-        out.extend(tagged(Formatter::new(&number_slots).format(&value), UNITS[index].singular));
+        out.extend(tagged(
+            Formatter::new(&number_slots).format(&value),
+            UNITS[index].singular,
+        ));
         Ok(())
     };
     if hours_formatted {
-        emit(vm, HOURS, numeric(hours, 0, sign_displayed && negative), &[], &mut out, sign_displayed, false)?;
+        emit(
+            vm,
+            HOURS,
+            numeric(hours, 0, sign_displayed && negative),
+            &[],
+            &mut out,
+            sign_displayed,
+            false,
+        )?;
         sign_displayed = false;
     }
     if minutes_formatted {
         let value = numeric(minutes, 0, sign_displayed && negative);
-        emit(vm, MINUTES, value, &[], &mut out, sign_displayed, hours_formatted)?;
+        emit(
+            vm,
+            MINUTES,
+            value,
+            &[],
+            &mut out,
+            sign_displayed,
+            hours_formatted,
+        )?;
         sign_displayed = false;
     }
     if seconds_formatted {
         let value = numeric(seconds, seconds_scale, false);
-        emit(vm, SECONDS, value, &fraction_options(slots), &mut out, sign_displayed, minutes_formatted)?;
+        emit(
+            vm,
+            SECONDS,
+            value,
+            &fraction_options(slots),
+            &mut out,
+            sign_displayed,
+            minutes_formatted,
+        )?;
     }
     Ok(out)
 }
 
 /// Spec: ECMA-402 §13.5.15 PartitionDurationFormatPattern, ending with
 /// §13.5.14 ListFormatParts.
-fn partition<'gc>(vm: &mut Interp<'gc>, slots: &Slots, duration: &Duration) -> Result<Vec<FPart>, Fail<'gc>> {
+fn partition<'gc>(
+    vm: &mut Interp<'gc>,
+    slots: &Slots,
+    duration: &Duration,
+) -> Result<Vec<FPart>, Fail<'gc>> {
     let mut groups: Vec<Vec<FPart>> = Vec::new();
     let mut sign_displayed = true;
     let negative = duration.negative();
@@ -392,8 +511,15 @@ fn partition<'gc>(vm: &mut Interp<'gc>, slots: &Slots, duration: &Duration) -> R
             break;
         }
         // NextUnitFractional: this unit absorbs the fractional units after it.
-        let fractional = index >= SECONDS && UNITS.get(index + 1).is_some_and(|next| slot(slots, next.name) == "fractional");
-        let (value, scale) = if fractional { with_fraction(slots, duration, index) } else { (duration.integer(index), 0) };
+        let fractional = index >= SECONDS
+            && UNITS
+                .get(index + 1)
+                .is_some_and(|next| slot(slots, next.name) == "fractional");
+        let (value, scale) = if fractional {
+            with_fraction(slots, duration, index)
+        } else {
+            (duration.integer(index), 0)
+        };
         if value != 0 || slot(slots, unit.display) != "auto" {
             let mut options = vec![
                 ("style", Opt::Text("unit")),
@@ -423,12 +549,17 @@ fn partition<'gc>(vm: &mut Interp<'gc>, slots: &Slots, duration: &Duration) -> R
         style => style,
     };
     let strings: Vec<String> = groups.iter().map(|group| parts_text(group)).collect();
-    let list = format_list(slot(slots, "dataLocale"), "unit", list_style, &strings).map_err(host)?;
+    let list =
+        format_list(slot(slots, "dataLocale"), "unit", list_style, &strings).map_err(host)?;
     let mut groups = groups.into_iter();
     let mut out = Vec::new();
     for part in list {
         if part.kind == "element" {
-            out.extend(groups.next().ok_or_else(|| host("list pattern produced an extra element"))?);
+            out.extend(
+                groups
+                    .next()
+                    .ok_or_else(|| host("list pattern produced an extra element"))?,
+            );
         } else {
             out.push(part);
         }
@@ -436,7 +567,11 @@ fn partition<'gc>(vm: &mut Interp<'gc>, slots: &Slots, duration: &Duration) -> R
     Ok(out)
 }
 
-pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(super) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
         // Spec: §13.1.1 Intl.DurationFormat ( [ locales [ , options ] ] ).
         N_CTOR => {
@@ -448,13 +583,24 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             let options = get_options_object(vm, c.arg(1))?;
             get_locale_matcher(vm, options)?;
             let numbering_system = numbering_system_option(vm, options)?;
-            let resolved = resolve_locale(&requested, &[("nu", numbering_system)], &["nu"], &|_, locale| {
-                numbering_system_data(locale)
-            });
-            let style = get_string_option(vm, options, "style", &["long", "short", "narrow", "digital"])?
-                .unwrap_or_else(|| "short".to_owned());
+            let resolved = resolve_locale(
+                &requested,
+                &[("nu", numbering_system)],
+                &["nu"],
+                &|_, locale| numbering_system_data(locale),
+            );
+            let style = get_string_option(
+                vm,
+                options,
+                "style",
+                &["long", "short", "narrow", "digital"],
+            )?
+            .unwrap_or_else(|| "short".to_owned());
             let mut slots = Slots::new();
-            slots.insert("numberingSystem".to_owned(), resolved.value("nu").unwrap_or("latn").to_owned());
+            slots.insert(
+                "numberingSystem".to_owned(),
+                resolved.value("nu").unwrap_or("latn").to_owned(),
+            );
             slots.insert("locale".to_owned(), resolved.locale);
             slots.insert("dataLocale".to_owned(), resolved.data_locale);
             let mut previous = String::new();
@@ -467,7 +613,9 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                 slots.insert(unit.display.to_owned(), display);
             }
             slots.insert("style".to_owned(), style);
-            if let Some(digits) = get_number_option(vm, options, "fractionalDigits", 0.0, 9.0, None)? {
+            if let Some(digits) =
+                get_number_option(vm, options, "fractionalDigits", 0.0, 9.0, None)?
+            {
                 slots.insert("fractionalDigits".to_owned(), digits.to_string());
             }
             set_slots(vm, object, &slots)?;
@@ -476,7 +624,12 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_SUPPORTED_LOCALES_OF => supported_locales_of(vm, c.arg(0), c.arg(1)),
         // Spec: §13.3.3 format and §13.3.4 formatToParts.
         N_FORMAT | N_FORMAT_TO_PARTS => {
-            let slots = require_slots(vm, c.this, SVC_DURATION_FORMAT, "Intl.DurationFormat.prototype.format")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_DURATION_FORMAT,
+                "Intl.DurationFormat.prototype.format",
+            )?;
             let duration = to_duration_record(vm, c.arg(0))?;
             let parts = partition(vm, &slots, &duration)?;
             if id == N_FORMAT {
@@ -487,8 +640,12 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         }
         // Spec: §13.3.5 Intl.DurationFormat.prototype.resolvedOptions.
         N_RESOLVED_OPTIONS => {
-            let slots =
-                require_slots(vm, c.this, SVC_DURATION_FORMAT, "Intl.DurationFormat.prototype.resolvedOptions")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_DURATION_FORMAT,
+                "Intl.DurationFormat.prototype.resolvedOptions",
+            )?;
             let object = vm.new_object()?;
             for name in ["locale", "numberingSystem", "style"] {
                 set_string(vm, object, name, slot(&slots, name))?;
@@ -502,7 +659,10 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                 set_string(vm, object, unit.name, style)?;
                 set_string(vm, object, unit.display, slot(&slots, unit.display))?;
             }
-            if let Some(digits) = slots.get("fractionalDigits").and_then(|digits| digits.parse::<f64>().ok()) {
+            if let Some(digits) = slots
+                .get("fractionalDigits")
+                .and_then(|digits| digits.parse::<f64>().ok())
+            {
                 vm.create_data_str(object, "fractionalDigits", Val::number(digits))?;
             }
             Ok(object)

@@ -1,9 +1,9 @@
 //! `Intl.Locale` — ECMA-402 §15 (Locale Objects).
 
 use ae_gc::{Gc, GcError};
-use icu_locale::subtags::{Language, Region, Script, Variant, Variants};
 use icu_calendar::types::Weekday;
 use icu_calendar::week::WeekInformation;
+use icu_locale::subtags::{Language, Region, Script, Variant, Variants};
 use icu_locale::{Direction, LanguageIdentifier, Locale, LocaleDirectionality, LocaleExpander};
 
 use super::{
@@ -74,7 +74,11 @@ pub(super) fn install<'gc>(boot: &mut Boot<'_, 'gc>, intl: Gc<'gc, JsCell>) -> R
     Ok(())
 }
 
-pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(super) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     if id == N_CTOR {
         return construct(vm, c);
     }
@@ -99,7 +103,9 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             }
             let proto = super::intrinsic(vm, c.callee, "Locale.prototype")?;
             let Some(proto_cell) = proto.cell() else {
-                return Err(crate::exec::host("Intl.Locale prototype intrinsic is missing"));
+                return Err(crate::exec::host(
+                    "Intl.Locale prototype intrinsic is missing",
+                ));
             };
             let cell = vm.alloc_with(|token| {
                 let mut cell = JsCell::blank(crate::cell::KIND_INTL);
@@ -148,7 +154,8 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             let list = match tag::keyword(&locale, tag::KEY_CA) {
                 Some(calendar) => vec![calendar],
                 None => {
-                    let preferred = super::datetime::default_calendar(&info_locale(&locale).to_string());
+                    let preferred =
+                        super::datetime::default_calendar(&info_locale(&locale).to_string());
                     let mut list = vec![preferred.to_owned()];
                     if preferred != "gregory" {
                         list.push("gregory".to_owned());
@@ -169,7 +176,8 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                     let mut list: Vec<String> = super::COLLATIONS
                         .iter()
                         .filter(|name| {
-                            !matches!(**name, "standard" | "search") && super::collator::has_tailoring(data_locale, name)
+                            !matches!(**name, "standard" | "search")
+                                && super::collator::has_tailoring(data_locale, name)
                         })
                         .map(|name| (*name).to_owned())
                         .collect();
@@ -181,8 +189,9 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         }
         // Spec: §15.3.x getHourCycles.
         N_GET_HOUR_CYCLES => {
-            let cycle = tag::keyword(&locale, tag::KEY_HC)
-                .unwrap_or_else(|| super::datetime::default_hour_cycle(&info_locale(&locale).to_string()).to_owned());
+            let cycle = tag::keyword(&locale, tag::KEY_HC).unwrap_or_else(|| {
+                super::datetime::default_hour_cycle(&info_locale(&locale).to_string()).to_owned()
+            });
             super::array_from_strings(vm, &[cycle])
         }
         // Spec: §15.3.x getNumberingSystems.
@@ -200,10 +209,17 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_GET_TEXT_INFO => {
             let object = vm.new_object()?;
             // An explicit unknown script (`Zzzz`) has no character order.
-            let unknown_script = locale.id.script.is_some_and(|script| script.as_str() == "Zzzz");
+            let unknown_script = locale
+                .id
+                .script
+                .is_some_and(|script| script.as_str() == "Zzzz");
             let mut maximal = locale.id.clone();
             add_likely_subtags(&LocaleExpander::new_extended(), &mut maximal);
-            let known = if unknown_script { None } else { LocaleDirectionality::new_extended().get(&maximal) };
+            let known = if unknown_script {
+                None
+            } else {
+                LocaleDirectionality::new_extended().get(&maximal)
+            };
             let direction = match known {
                 Some(Direction::RightToLeft) => vm.new_string("rtl")?,
                 Some(Direction::LeftToRight) => vm.new_string("ltr")?,
@@ -218,7 +234,8 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             let Some(region) = locale.id.region else {
                 return Ok(Val::undef());
             };
-            let zones = super::datetime::region_time_zones(region.as_str()).map_err(crate::exec::host)?;
+            let zones =
+                super::datetime::region_time_zones(region.as_str()).map_err(crate::exec::host)?;
             super::array_from_strings(vm, &zones)
         }
         // Spec: §15.3.x getWeekInfo — CLDR `weekData` of the region; an
@@ -248,7 +265,9 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             vm.create_data_str(object, "weekend", weekend)?;
             Ok(object)
         }
-        _ => Err(crate::exec::host(format!("unknown Intl.Locale native {id}"))),
+        _ => Err(crate::exec::host(format!(
+            "unknown Intl.Locale native {id}"
+        ))),
     }
 }
 
@@ -280,11 +299,14 @@ fn info_locale(locale: &Locale) -> Locale {
         Region::try_from_str(&region.to_ascii_uppercase()).ok()
     };
     let mut result = Locale::from(locale.id.clone());
-    result.id.region = from_keyword("rg", true).or(locale.id.region).or_else(|| from_keyword("sd", false)).or_else(|| {
-        let mut maximal = locale.id.clone();
-        add_likely_subtags(&LocaleExpander::new_extended(), &mut maximal);
-        maximal.region
-    });
+    result.id.region = from_keyword("rg", true)
+        .or(locale.id.region)
+        .or_else(|| from_keyword("sd", false))
+        .or_else(|| {
+            let mut maximal = locale.id.clone();
+            add_likely_subtags(&LocaleExpander::new_extended(), &mut maximal);
+            maximal.region
+        });
     if result.id.region.is_none() {
         result.id.region = Region::try_from_str("001").ok();
     }
@@ -380,10 +402,12 @@ fn construct<'gc>(vm: &mut Interp<'gc>, c: &Call<'_, 'gc>) -> Result<Val<'gc>, F
         }
         keywords.push((tag::KEY_FW, value));
     }
-    if let Some(value) = get_string_option(vm, options, "hourCycle", &["h11", "h12", "h23", "h24"])? {
+    if let Some(value) = get_string_option(vm, options, "hourCycle", &["h11", "h12", "h23", "h24"])?
+    {
         keywords.push((tag::KEY_HC, value));
     }
-    if let Some(value) = get_string_option(vm, options, "caseFirst", &["upper", "lower", "false"])? {
+    if let Some(value) = get_string_option(vm, options, "caseFirst", &["upper", "lower", "false"])?
+    {
         keywords.push((tag::KEY_KF, value));
     }
     if let Some(value) = get_bool_option(vm, options, "numeric")? {

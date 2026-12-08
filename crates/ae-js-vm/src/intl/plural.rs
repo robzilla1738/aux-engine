@@ -9,9 +9,9 @@ use icu_plurals::{PluralCategory, PluralRuleType, PluralRules, PluralRulesWithRa
 use super::digits::Dec;
 use super::number::{DigitOptions, define_resolved, set_digit_options};
 use super::{
-    Boot, Call, N_INTL_BASE, Slots, array_from_strings, canonicalize_locale_list, coerce_options_to_object,
-    create_instance, get_locale_matcher, get_string_option, require_slots, resolve_locale, set_slots, slot,
-    supported_locales_of,
+    Boot, Call, N_INTL_BASE, Slots, array_from_strings, canonicalize_locale_list,
+    coerce_options_to_object, create_instance, get_locale_matcher, get_string_option,
+    require_slots, resolve_locale, set_slots, slot, supported_locales_of,
 };
 use crate::cell::JsCell;
 use crate::exec::{Fail, Interp, Val};
@@ -56,7 +56,9 @@ fn rule_type(slots: &Slots) -> PluralRuleType {
 }
 
 fn data_locale(slots: &Slots) -> Locale {
-    slot(slots, "dataLocale").parse::<Locale>().unwrap_or(Locale::UNKNOWN)
+    slot(slots, "dataLocale")
+        .parse::<Locale>()
+        .unwrap_or(Locale::UNKNOWN)
 }
 
 /// The formatted digits of `value` as plural operands source.
@@ -73,7 +75,11 @@ pub(crate) fn operand_decimal(slots: &Slots, value: f64) -> Decimal {
     text.parse::<Decimal>().unwrap_or_else(|_| Decimal::from(0))
 }
 
-pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+pub(super) fn call<'gc>(
+    vm: &mut Interp<'gc>,
+    id: u32,
+    c: &Call<'_, 'gc>,
+) -> Result<Val<'gc>, Fail<'gc>> {
     match id {
         // Spec: §17.1.1 Intl.PluralRules ( [ locales [ , options ] ] ).
         N_CTOR => {
@@ -86,11 +92,16 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             get_locale_matcher(vm, options)?;
             let kind = get_string_option(vm, options, "type", &["cardinal", "ordinal"])?
                 .unwrap_or_else(|| "cardinal".to_owned());
-            let notation =
-                get_string_option(vm, options, "notation", &["standard", "scientific", "engineering", "compact"])?
-                    .unwrap_or_else(|| "standard".to_owned());
-            let compact_display = get_string_option(vm, options, "compactDisplay", &["short", "long"])?
-                .unwrap_or_else(|| "short".to_owned());
+            let notation = get_string_option(
+                vm,
+                options,
+                "notation",
+                &["standard", "scientific", "engineering", "compact"],
+            )?
+            .unwrap_or_else(|| "standard".to_owned());
+            let compact_display =
+                get_string_option(vm, options, "compactDisplay", &["short", "long"])?
+                    .unwrap_or_else(|| "short".to_owned());
             let resolved = resolve_locale(&requested, &[], &[], &|_, _| Vec::new());
             let mut slots = Slots::new();
             slots.insert("locale".to_owned(), resolved.locale);
@@ -107,10 +118,17 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         N_SUPPORTED_LOCALES_OF => supported_locales_of(vm, c.arg(0), c.arg(1)),
         // Spec: §17.3.3 Intl.PluralRules.prototype.select.
         N_SELECT => {
-            let slots = require_slots(vm, c.this, SVC_PLURAL_RULES, "Intl.PluralRules.prototype.select")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_PLURAL_RULES,
+                "Intl.PluralRules.prototype.select",
+            )?;
             let number = vm.to_number(c.arg(0))?;
             let category = if number.is_finite() {
-                let Ok(rules) = PluralRules::try_new((&data_locale(&slots)).into(), rule_type(&slots).into()) else {
+                let Ok(rules) =
+                    PluralRules::try_new((&data_locale(&slots)).into(), rule_type(&slots).into())
+                else {
                     return Err(crate::exec::host("plural rules data is unavailable"));
                 };
                 category_name(rules.category_for(&operand_decimal(&slots, number)))
@@ -122,7 +140,12 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         // Spec: §17.3.4 Intl.PluralRules.prototype.selectRange with §17.5.4
         // ResolvePluralRange.
         N_SELECT_RANGE => {
-            let slots = require_slots(vm, c.this, SVC_PLURAL_RULES, "Intl.PluralRules.prototype.selectRange")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_PLURAL_RULES,
+                "Intl.PluralRules.prototype.selectRange",
+            )?;
             if vm.is_undefined(c.arg(0)) || vm.is_undefined(c.arg(1)) {
                 return Err(vm.type_error("selectRange requires a start and an end"));
             }
@@ -131,8 +154,10 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
             if start.is_nan() || end.is_nan() {
                 return Err(vm.range_error("selectRange does not accept NaN"));
             }
-            let Ok(rules) = PluralRulesWithRanges::try_new((&data_locale(&slots)).into(), rule_type(&slots).into())
-            else {
+            let Ok(rules) = PluralRulesWithRanges::try_new(
+                (&data_locale(&slots)).into(),
+                rule_type(&slots).into(),
+            ) else {
                 return Err(crate::exec::host("plural range data is unavailable"));
             };
             let category = |value: f64| {
@@ -147,7 +172,12 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
         }
         // Spec: §17.3.5 Intl.PluralRules.prototype.resolvedOptions.
         N_RESOLVED_OPTIONS => {
-            let slots = require_slots(vm, c.this, SVC_PLURAL_RULES, "Intl.PluralRules.prototype.resolvedOptions")?;
+            let slots = require_slots(
+                vm,
+                c.this,
+                SVC_PLURAL_RULES,
+                "Intl.PluralRules.prototype.resolvedOptions",
+            )?;
             let object = vm.new_object()?;
             define_resolved(
                 vm,
@@ -165,7 +195,9 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                     "maximumSignificantDigits",
                 ],
             )?;
-            let Ok(rules) = PluralRules::try_new((&data_locale(&slots)).into(), rule_type(&slots).into()) else {
+            let Ok(rules) =
+                PluralRules::try_new((&data_locale(&slots)).into(), rule_type(&slots).into())
+            else {
                 return Err(crate::exec::host("plural rules data is unavailable"));
             };
             let present: Vec<PluralCategory> = rules.categories().collect();
@@ -187,10 +219,17 @@ pub(super) fn call<'gc>(vm: &mut Interp<'gc>, id: u32, c: &Call<'_, 'gc>) -> Res
                 vm,
                 object,
                 &slots,
-                &["roundingIncrement", "roundingMode", "roundingPriority", "trailingZeroDisplay"],
+                &[
+                    "roundingIncrement",
+                    "roundingMode",
+                    "roundingPriority",
+                    "trailingZeroDisplay",
+                ],
             )?;
             Ok(object)
         }
-        _ => Err(crate::exec::host(format!("unknown Intl.PluralRules native {id}"))),
+        _ => Err(crate::exec::host(format!(
+            "unknown Intl.PluralRules native {id}"
+        ))),
     }
 }

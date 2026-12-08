@@ -2956,7 +2956,13 @@ pub(crate) fn bootstrap(scope: &mut GcScope<'_>) -> Result<Boot, GcError> {
     let global = ordinary(scope)?;
     set_proto(scope, global, object_proto)?;
     // Spec: ECMA-402 §8 — the `Intl` namespace and its service constructors.
-    let intl = crate::intl::install(scope, object_proto, function_proto, string_proto, iterator_proto)?;
+    let intl = crate::intl::install(
+        scope,
+        object_proto,
+        function_proto,
+        string_proto,
+        iterator_proto,
+    )?;
     let globals: &[(&str, Gc<'_, JsCell>)] = &[
         ("$262", host_262),
         ("Object", object_ctor),
@@ -8629,7 +8635,6 @@ fn str_locale_compare<'gc>(
     let a = vm.to_string(this)?;
     let b = vm.to_string(that)?;
     crate::intl::locale_compare(vm, &a, &b, locales, options)
-
 }
 
 /// Spec: ECMA-262 §22.1.3.15/16 — String.prototype.padStart/padEnd.
@@ -12077,7 +12082,6 @@ fn install_temporal<'gc>(
 }
 
 pub(crate) fn make_fn<'gc>(
-
     scope: &mut GcScope<'gc>,
     name: &str,
     length: u32,

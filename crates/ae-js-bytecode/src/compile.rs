@@ -6,9 +6,9 @@
 use std::fmt;
 
 use ae_js_syntax::{
-    Arg, AssignOp, BinOp, Binding, Class, ClassElement, Expr, ForInit, ForLeft, Func, MethodKind,
-    ModuleItem, NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase, TemplatePart, UnaryOp,
-    UpdateOp, VarDecl, VarKind,
+    Arg, AssignOp, BinOp, Binding, Catch, Class, ClassElement, Expr, ForInit, ForLeft, Func,
+    MethodKind, ModuleItem, NumericLegacy, ObjProp, PropKey, Script, Stmt, SwitchCase,
+    TemplatePart, UnaryOp, UpdateOp, VarDecl, VarKind,
 };
 
 use crate::op::{
@@ -449,6 +449,203 @@ fn template_awaits(part: &TemplatePart) -> bool {
 fn key_awaits(key: &PropKey) -> bool {
     match key {
         PropKey::Computed(expr) => expr_awaits(expr),
+        _ => false,
+    }
+}
+
+/// True when evaluating `stmt` can retain the surrounding lexical bindings.
+///
+/// This gates the per-iteration environment elision of ECMA-262 §14.7.4.3: a
+/// closure of any kind (function, arrow, class, method shorthand) or a direct
+/// `eval` can observe an earlier iteration's binding, and a `with` statement
+/// can resolve names dynamically. Anything unrecognized counts as capturing.
+fn stmt_captures(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Empty | Stmt::Debugger | Stmt::Continue(_) | Stmt::Break(_) => false,
+        Stmt::Block(body) => body.iter().any(stmt_captures),
+        Stmt::Expr(expr) => expr_captures(expr),
+        Stmt::Var { decls, .. } => decls.iter().any(decl_captures),
+        Stmt::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_captures(test)
+                || stmt_captures(consequent)
+                || alternate.as_deref().is_some_and(stmt_captures)
+        }
+        Stmt::While { test, body } => expr_captures(test) || stmt_captures(body),
+        Stmt::Do { body, test } => stmt_captures(body) || expr_captures(test),
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_ref().is_some_and(for_init_captures)
+                || test.as_ref().is_some_and(expr_captures)
+                || update.as_ref().is_some_and(expr_captures)
+                || stmt_captures(body)
+        }
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => for_left_captures(left) || expr_captures(right) || stmt_captures(body),
+        Stmt::Return(value) => value.as_ref().is_some_and(expr_captures),
+        Stmt::Throw(expr) => expr_captures(expr),
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            block.iter().any(stmt_captures)
+                || handler.as_ref().is_some_and(catch_captures)
+                || finalizer
+                    .as_ref()
+                    .is_some_and(|body| body.iter().any(stmt_captures))
+        }
+        Stmt::Function { .. } | Stmt::Class(_) | Stmt::With { .. } | Stmt::Module(_) => true,
+        Stmt::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_captures(discriminant)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(expr_captures)
+                        || case.body.iter().any(stmt_captures)
+                })
+        }
+        Stmt::Label { body, .. } => stmt_captures(body),
+    }
+}
+
+fn for_init_captures(init: &ForInit) -> bool {
+    match init {
+        ForInit::Decl { decls, .. } => decls.iter().any(decl_captures),
+        ForInit::Expr(expr) => expr_captures(expr),
+    }
+}
+
+fn for_left_captures(left: &ForLeft) -> bool {
+    match left {
+        ForLeft::Decl { binding, init, .. } => {
+            binding_captures(binding) || init.as_ref().is_some_and(expr_captures)
+        }
+        ForLeft::Expr(expr) => expr_captures(expr),
+    }
+}
+
+fn catch_captures(catch: &Catch) -> bool {
+    catch.param.as_ref().is_some_and(binding_captures) || catch.body.iter().any(stmt_captures)
+}
+
+fn decl_captures(decl: &VarDecl) -> bool {
+    binding_captures(&decl.binding) || decl.init.as_ref().is_some_and(expr_captures)
+}
+
+fn binding_captures(binding: &Binding) -> bool {
+    match binding {
+        Binding::Ident(_) => false,
+        Binding::Array { elements, rest } => {
+            elements.iter().flatten().any(|element| {
+                binding_captures(&element.binding)
+                    || element.default.as_ref().is_some_and(expr_captures)
+            }) || rest.as_deref().is_some_and(binding_captures)
+        }
+        Binding::Object { props, rest } => {
+            props.iter().any(|prop| {
+                key_captures(&prop.key)
+                    || binding_captures(&prop.binding)
+                    || prop.default.as_ref().is_some_and(expr_captures)
+            }) || rest.as_deref().is_some_and(binding_captures)
+        }
+    }
+}
+
+fn expr_captures(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(_) | Expr::Arrow(_) | Expr::Class(_) => true,
+        // Direct `eval` compiles in the caller's environment and can retain
+        // the loop bindings; a bare reference is treated the same way.
+        Expr::Ident(name) => name == "eval",
+        Expr::Paren(inner)
+        | Expr::Spread(inner)
+        | Expr::Await(inner)
+        | Expr::Unary {
+            argument: inner, ..
+        }
+        | Expr::Update {
+            argument: inner, ..
+        } => expr_captures(inner),
+        Expr::Binary { left, right, .. } | Expr::Assign { left, right, .. } => {
+            expr_captures(left) || expr_captures(right)
+        }
+        Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => expr_captures(test) || expr_captures(consequent) || expr_captures(alternate),
+        Expr::Array { elements, .. } => elements.iter().flatten().any(expr_captures),
+        Expr::Object { props, .. } => props.iter().any(obj_prop_captures),
+        Expr::Call {
+            callee, arguments, ..
+        }
+        | Expr::New {
+            callee, arguments, ..
+        } => expr_captures(callee) || arguments.iter().any(arg_captures),
+        Expr::Member {
+            object,
+            property,
+            computed,
+            ..
+        } => expr_captures(object) || (*computed && expr_captures(property)),
+        Expr::Sequence(exprs) => exprs.iter().any(expr_captures),
+        Expr::Template(parts) => parts.iter().any(template_captures),
+        Expr::TaggedTemplate { tag, parts } => {
+            expr_captures(tag) || parts.iter().any(template_captures)
+        }
+        Expr::Yield { value, .. } => value.as_deref().is_some_and(expr_captures),
+        Expr::ImportCall {
+            specifier, options, ..
+        } => expr_captures(specifier) || options.as_deref().is_some_and(expr_captures),
+        Expr::PrivateName(_)
+        | Expr::This
+        | Expr::Super
+        | Expr::NewTarget
+        | Expr::ImportMeta
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number { .. }
+        | Expr::BigInt(_)
+        | Expr::String { .. }
+        | Expr::Regex { .. } => false,
+    }
+}
+
+fn obj_prop_captures(prop: &ObjProp) -> bool {
+    match prop {
+        ObjProp::Value { key, value, .. } => key_captures(key) || expr_captures(value),
+        ObjProp::Method { .. } => true,
+        ObjProp::Spread(expr) => expr_captures(expr),
+    }
+}
+
+fn arg_captures(arg: &Arg) -> bool {
+    match arg {
+        Arg::Expr(expr) | Arg::Spread(expr) => expr_captures(expr),
+    }
+}
+
+fn template_captures(part: &TemplatePart) -> bool {
+    match part {
+        TemplatePart::Text { .. } => false,
+        TemplatePart::Expr(expr) => expr_captures(expr),
+    }
+}
+
+fn key_captures(key: &PropKey) -> bool {
+    match key {
+        PropKey::Computed(expr) => expr_captures(expr),
         _ => false,
     }
 }
@@ -1087,9 +1284,20 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Block(body) => {
-                self.enter();
-                self.compile_scope(body, ScopeKind::Block)?;
-                self.leave();
+                // A block that declares no lexical binding gets no environment:
+                // the one it would create is empty, and an empty declarative
+                // environment is unobservable — nothing can name a binding in
+                // it, `var` still instantiates in the variable environment, and
+                // a nested `eval` declares into its own environment. Skipping
+                // the per-entry allocation matters because a block inside a
+                // loop would otherwise allocate one cell per iteration.
+                if block_declares_lexicals(body) {
+                    self.enter();
+                    self.compile_scope(body, ScopeKind::Block)?;
+                    self.leave();
+                } else {
+                    self.compile_scope(body, ScopeKind::Block)?;
+                }
                 Ok(())
             }
             Stmt::Expr(expr) => {
@@ -1658,6 +1866,18 @@ impl Compiler {
         body: &Stmt,
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
+        self.reject_for_head_var_collisions(decls, body)?;
+        // Per-iteration copy semantics are observable only through a closure
+        // (or direct `eval`) that retains an earlier iteration's binding.
+        // Without one, the loop runs in a single environment exactly as a
+        // `var` loop does; the copies could never be distinguished.
+        if !decls.iter().any(decl_captures)
+            && !test.is_some_and(expr_captures)
+            && !update.is_some_and(expr_captures)
+            && !stmt_captures(body)
+        {
+            return self.compile_for_lexical_flat(kind, decls, test, update, body, labels);
+        }
         // Per-iteration copy semantics (ECMA-262 §14.7.4.3): the initializer
         // destructures exactly once; every later iteration creates fresh
         // bindings initialized by copying the previous iteration's values by
@@ -1722,23 +1942,6 @@ impl Compiler {
         } else {
             None
         };
-        let mut loop_names = Vec::new();
-        for (names, _) in &carried {
-            loop_names.extend(names.iter().cloned());
-        }
-        let mut body_vars = Vec::new();
-        let strict = self.functions[self.current].strict;
-        // Loop-header lexicals suppress the annex-B hoist of same-named block
-        // functions in the body rather than erroring against them (ECMA-262
-        // §B.3.2); only genuine vars of the body still collide.
-        collect_vars_stmt(body, &mut body_vars, strict, true, &loop_names);
-        for name in &loop_names {
-            if body_vars.iter().any(|found| found == name) {
-                return Err(err(format!(
-                    "identifier '{name}' has already been declared"
-                )));
-            }
-        }
         self.push_loop(labels, self.env_depth - 1, body_depth, true, None);
         self.compile_stmt(body)?;
         let continue_pc = self.here()?;
@@ -1801,10 +2004,79 @@ impl Compiler {
         self.finish_breaks(self.here()?)
     }
 
+    /// `for (let …)` whose bindings nothing can capture: one environment for
+    /// the whole loop.
+    ///
+    /// Spec: ECMA-262 §14.7.4.3 — a fresh environment per iteration is
+    /// observable only through a closure or direct `eval` that retains an
+    /// earlier iteration's binding, and [`Self::compile_for_lexical`] only
+    /// takes this path when none can occur. The loop is then exactly a plain
+    /// loop over one lexical environment.
+    fn compile_for_lexical_flat(
+        &mut self,
+        kind: VarKind,
+        decls: &[VarDecl],
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
+        self.enter();
+        for decl in decls {
+            let value = if let Some(init) = &decl.init {
+                self.compile_expr(init)?
+            } else {
+                if matches!(kind, VarKind::Const) {
+                    // `for (const x; ...)` omits the required initializer —
+                    // the per-iteration form only forgives `let`
+                    // (ECMA-262 §14.7.4.1 early error, §14.3.1).
+                    return Err(err("missing initializer in for-loop lexical declaration"));
+                }
+                let dst = self.reg()?;
+                self.emit(Op::LoadUndef { dst });
+                dst
+            };
+            self.declare_binding(&decl.binding, kind)?;
+            self.bind(&decl.binding, value, dest_kind(kind))?;
+        }
+        let result = self.compile_for_plain(test, update, body, labels);
+        self.leave();
+        result
+    }
+
     /// ECMA-262 §14.7.5.4/§14.7.5.6 early errors: a lexical loop head's
     /// bound names must not collide with the body's var-declared names.
     /// Genuine vars only — same-named block functions suppress their annex-B
     /// hoist rather than erroring, exactly as the classic-for path handles.
+    /// ECMA-262 §14.7.4.1 early error: a classic `for` head's lexical bound
+    /// names must not occur in the var-declared names of the body.
+    ///
+    /// Loop-header lexicals suppress the annex-B hoist of a same-named block
+    /// function in the body rather than colliding with it (ECMA-262 §B.3.2),
+    /// so only genuine vars count. Both the per-iteration and the flat loop
+    /// lowering run this check.
+    fn reject_for_head_var_collisions(
+        &self,
+        decls: &[VarDecl],
+        body: &Stmt,
+    ) -> Result<(), CompileError> {
+        let mut head_names = Vec::new();
+        for decl in decls {
+            bound_names(&decl.binding, &mut head_names);
+        }
+        let mut body_vars = Vec::new();
+        let strict = self.functions[self.current].strict;
+        collect_vars_stmt(body, &mut body_vars, strict, true, &head_names);
+        for name in &head_names {
+            if body_vars.iter().any(|found| found == name) {
+                return Err(err(format!(
+                    "identifier '{name}' has already been declared"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn reject_head_var_collisions(&self, left: &ForLeft, body: &Stmt) -> Result<(), CompileError> {
         if let ForLeft::Decl {
             kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
@@ -6482,6 +6754,28 @@ fn reject_bare_lexical(stmt: &Stmt, strict: bool, loop_body: bool) -> Result<(),
         }
         _ => Ok(()),
     }
+}
+
+/// True when entering `body` as a block must create a declarative environment
+/// because it introduces a binding there (ECMA-262 §14.2.3
+/// `BlockDeclarationInstantiation`): a `let`/`const`/`using`/`class`, or a
+/// block-level function declaration in either mode.
+///
+/// The answer is a conservative superset: a `false` result guarantees that
+/// `BlockDeclarationInstantiation` would introduce no binding, so the block's
+/// environment would stay empty and unobservable.
+fn block_declares_lexicals(body: &[Stmt]) -> bool {
+    let mut names = Vec::new();
+    for stmt in body {
+        if matches!(stmt, Stmt::Function { .. }) {
+            return true;
+        }
+        lexical_names(stmt, false, &mut names);
+        if !names.is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 fn lexical_names(stmt: &Stmt, strict: bool, out: &mut Vec<(String, bool)>) {

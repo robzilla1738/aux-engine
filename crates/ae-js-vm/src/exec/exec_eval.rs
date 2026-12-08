@@ -9,7 +9,6 @@ use ae_gc::Gc;
 use ae_js_bytecode::{
     WHEN_DEF, WHEN_FALSY, WHEN_NOT_NULLISH, WHEN_NULLISH, WHEN_TRUTHY, WHEN_UNDEF,
 };
-use ae_regex::RegExp;
 
 use crate::bigint::BigInt;
 use crate::cell::{
@@ -22,7 +21,7 @@ use crate::value::{
     self, TAG_BIGINT, TAG_FALSE, TAG_NULL, TAG_SYMBOL, TAG_TRUE, TAG_UNDEF, TAG_UNINIT,
 };
 
-use super::exec_run::{fail_gc, numeric_text};
+use super::exec_run::{fail_gc, numeric_index, numeric_text};
 use super::{
     CallMode, Fail, Hint, Interp, Meta, PKey, Pending, Phase, TryView, Val, VmError, host,
 };
@@ -348,10 +347,11 @@ impl<'gc> Interp<'gc> {
         let Some(cell) = val.cell else {
             return Ok(false);
         };
-        let kind = self.kind(cell)?;
-        let (derived, extensible) = self.flags(cell)?;
+        // One verified read supplies both the kind and the flags; a second
+        // lookup for the same cell would double the cost of every access.
+        let object = self.scope.get(cell).map_err(fail_gc)?;
         Ok(!matches!(
-            (kind, derived, extensible),
+            (object.kind, object.derived, object.extensible),
             (KIND_STRING, false, false)
         ))
     }
@@ -712,6 +712,14 @@ impl<'gc> Interp<'gc> {
         };
         if let Some(id) = self.symbol_id(prim) {
             return Ok(PKey::Sym(id));
+        }
+        // `ToString` of an integral Number in `0..=2^32 - 2` is exactly its
+        // decimal spelling — no sign, exponent, or leading zero — so the key is
+        // already known without formatting a string only to parse it back into
+        // an index (ECMA-262 §7.1.21, §10.4.2.2). Index-lit array stores run
+        // through here once per element write.
+        if let Some(index) = numeric_index(prim) {
+            return Ok(PKey::Index(index));
         }
         let text = self.to_string(prim)?;
         Ok(super::exec_run::parse_key(&text))
@@ -1685,21 +1693,45 @@ impl<'gc> Interp<'gc> {
     /// UTF-16 code units of a string. A primitive string with unpaired
     /// surrogates answers its stored units; every other value goes through
     /// `ToString` and then `encode_utf16`.
-    pub(crate) fn string_units(&mut self, val: Val<'gc>) -> Result<Vec<u16>, Fail<'gc>> {
-        if let Some(cell) = val.cell {
-            let snap = {
-                let cell_ref = self.scope.get(cell).map_err(fail_gc)?;
-                (cell_ref.kind == KIND_STRING)
-                    .then(|| (cell_ref.text.clone(), cell_ref.code_units.clone()))
+    /// Runs `f` over the receiver's UTF-16 code units without copying them.
+    ///
+    /// Spec: ECMA-262 §6.1.4 — a String value is a sequence of UTF-16 code
+    /// units. Strings are immutable, so a string cell caches its units on
+    /// first use; repeated indexed reads, `length`, and string iteration then
+    /// cost O(1) per unit instead of re-encoding the whole text.
+    pub(crate) fn with_string_units<R>(
+        &mut self,
+        val: Val<'gc>,
+        f: impl FnOnce(&[u16]) -> R,
+    ) -> Result<R, Fail<'gc>> {
+        if let Some(cell) = val.cell
+            && self.kind(cell)? == KIND_STRING
+        {
+            let needs_cache = {
+                let object = self.scope.get(cell).map_err(fail_gc)?;
+                object.code_units.is_empty() && !object.text.is_empty()
             };
-            if let Some((text, units)) = snap {
-                if units.is_empty() {
-                    return Ok(text.encode_utf16().collect());
-                }
-                return Ok(units);
+            if needs_cache {
+                let encoded: Vec<u16> = self
+                    .scope
+                    .get(cell)
+                    .map_err(fail_gc)?
+                    .text
+                    .encode_utf16()
+                    .collect();
+                self.scope
+                    .mutate_cell(cell, |object, _| object.code_units = encoded)
+                    .map_err(fail_gc)?;
             }
+            let object = self.scope.get(cell).map_err(fail_gc)?;
+            return Ok(f(&object.code_units));
         }
-        Ok(self.to_string(val)?.encode_utf16().collect())
+        let units: Vec<u16> = self.to_string(val)?.encode_utf16().collect();
+        Ok(f(&units))
+    }
+
+    pub(crate) fn string_units(&mut self, val: Val<'gc>) -> Result<Vec<u16>, Fail<'gc>> {
+        self.with_string_units(val, <[u16]>::to_vec)
     }
 
     pub(crate) fn new_string(&mut self, text: &str) -> Result<Val<'gc>, Fail<'gc>> {
@@ -1796,7 +1828,9 @@ impl<'gc> Interp<'gc> {
     }
 
     pub(crate) fn new_regexp(&mut self, pattern: &str, flags: &str) -> Result<Val<'gc>, Fail<'gc>> {
-        if let Err(err) = RegExp::compile(pattern, flags) {
+        // Compiles eagerly so the syntax error surfaces from the constructor,
+        // and leaves the automaton in the cache for the exec that follows.
+        if let Err(err) = self.regex_cache.get(pattern, flags) {
             return Err(self.syntax_error(&err.to_string()));
         }
         let proto = self.regexp_proto;

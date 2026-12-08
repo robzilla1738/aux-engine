@@ -2812,6 +2812,119 @@ impl<'gc> GcScope<'gc> {
         }
     }
 
+    /// Mutates object payload data inside a GC barrier transaction that
+    /// rewrites exactly one edge slot.
+    ///
+    /// `edge` selects the one [`GcField`] the closure may replace. The
+    /// collector records that field's pre-image (SATB pre-write) before the
+    /// closure runs and the value it holds afterwards (generational
+    /// remembered-set update), both in O(1) instead of tracing every outgoing
+    /// edge. This is the transaction form of [`GcScope::write_field`] and suits
+    /// wide containers — array elements, dense property tables — where the
+    /// whole-object scan would make a single store cost O(size).
+    ///
+    /// The closure must leave every other outgoing edge of `handle` untouched;
+    /// use [`GcScope::mutate_cell`] when a transaction can rewrite an arbitrary
+    /// edge set. `edge` may select a nested field that does not exist yet as
+    /// long as it yields a null edge before the closure creates it.
+    ///
+    /// Spec: SPEC.md §5 (write barriers, safepoints, and cage safety).
+    ///
+    /// # Errors
+    /// Propagates pointer/type validation errors.
+    pub fn mutate_cell_field<T: 'static, V: ?Sized + 'static, R>(
+        &mut self,
+        handle: Gc<'gc, T>,
+        edge: impl for<'a> Fn(&'a T) -> &'a GcField<V>,
+        f: impl FnOnce(&mut T, &GcBarrierToken<'gc>) -> R,
+    ) -> Result<R, GcError> {
+        let pause_guard = self.heap.satb.pause_guard();
+        let owner_ptr = handle.compressed();
+        let old_ptr = {
+            let object = self.get(handle)?;
+            edge(object).raw()
+        };
+        self.heap.record_satb_pre_write(old_ptr);
+        let verified = self.heap.trusted.verify_live::<T>(owner_ptr)?;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let cell = match self.heap.cage.cell_mut(&verified).map_err(GcError::Cage) {
+                Ok(cell) => cell,
+                Err(err) => return Err(err),
+            };
+            let token = GcBarrierToken::new();
+            let value = f(cell, &token);
+            // Read the edge back so a caller that declines to store a new value
+            // still records the true post-image.
+            Ok::<(R, CompressedPtr), GcError>((value, edge(cell).raw()))
+        }));
+        // Slot ownership is refreshed before the post-write so a panicking
+        // closure cannot skip returning a replaced `NodeSlot`.
+        self.heap.sync_dom_slot_ownership(owner_ptr);
+        let new_ptr = match &outcome {
+            Ok(Ok((_, ptr))) => *ptr,
+            _ => CompressedPtr::NULL,
+        };
+        self.heap.record_generational_post_write(owner_ptr, new_ptr);
+        drop(pause_guard);
+        match outcome {
+            Ok(Ok((value, _))) => Ok(value),
+            Ok(Err(err)) => Err(err),
+            Err(payload) => resume_unwind(payload),
+        }
+    }
+
+    /// Mutates non-edge payload of a cell without a write barrier.
+    ///
+    /// The closure runs without a [`GcBarrierToken`], so it cannot mint a new
+    /// edge, and it must leave every [`GcField`] of `T` untouched — an edge
+    /// write needs [`GcScope::mutate_cell`] or [`GcScope::mutate_cell_field`].
+    /// Use this for plain data fields only (lengths, flags, indexes), where
+    /// scanning the object graph would cost far more than the store.
+    ///
+    /// Spec: SPEC.md §5 (write barriers, safepoints, and cage safety).
+    ///
+    /// # Errors
+    /// Propagates pointer/type validation errors.
+    pub fn mutate_cell_payload<T: 'static, R>(
+        &mut self,
+        handle: Gc<'gc, T>,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Result<R, GcError> {
+        // The background marker must not observe the payload while the
+        // closure holds exclusive access, but no edge changes, so neither
+        // barrier arm runs.
+        let pause_guard = self.heap.satb.pause_guard();
+        let verified = self.heap.trusted.verify_live::<T>(handle.compressed())?;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let cell = self.heap.cage.cell_mut(&verified).map_err(GcError::Cage)?;
+            Ok::<R, GcError>(f(cell))
+        }));
+        drop(pause_guard);
+        outcome.unwrap_or_else(|payload| resume_unwind(payload))
+    }
+
+    /// Resolves one GC field of an already-verified owner.
+    ///
+    /// The owner is not re-verified — the caller obtained it from
+    /// [`GcScope::get`] — so only the field target is validated against Trusted
+    /// Space. Use it to resolve several fields of one object without paying the
+    /// owner's lookup per field.
+    ///
+    /// # Errors
+    /// Returns [`GcError::InvalidPointer`] or [`GcError::TypeMismatch`] when the
+    /// field target is not a live `V`.
+    pub fn resolve_field<V: 'static>(
+        &self,
+        field: &GcField<V>,
+    ) -> Result<Option<Gc<'gc, V>>, GcError> {
+        let ptr = field.raw();
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        self.heap.trusted.verify_live::<V>(ptr)?;
+        Ok(Some(Gc::from_compressed_verified(ptr)))
+    }
+
     /// Reads a GC reference field as a capability bounded to the current mutation epoch.
     ///
     /// Unlike raw compressed addresses, this validates the field target against Trusted Space

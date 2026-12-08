@@ -85,6 +85,7 @@ mod intl;
 mod module_rec;
 
 mod native;
+mod regex_cache;
 mod temporal;
 mod value;
 

@@ -113,7 +113,7 @@ impl ExtensionHost {
 
 pub(crate) fn host_cage() -> GcConfig {
     GcConfig {
-        reserved_bytes: 16 * CAGE_CHUNK_SIZE,
+        reserved_bytes: 64 * CAGE_CHUNK_SIZE,
         nursery_semi_space_bytes: CAGE_CHUNK_SIZE,
         tenure_age: 2,
     }

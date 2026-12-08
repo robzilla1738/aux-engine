@@ -1630,7 +1630,7 @@ probe(function() {
             ),
             ("(8n).toString(2)", "1000"),
             ("(0n).toString(36)", "0"),
-            ("boxed.toLocaleString()", "-18446744073709551617"),
+            ("boxed.toLocaleString()", "-18,446,744,073,709,551,617"),
             ("Object.prototype.toString.call(1n)", "[object BigInt]"),
             ("Object.prototype.toString.call(boxed)", "[object BigInt]"),
         ] {

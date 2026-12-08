@@ -1151,7 +1151,7 @@ fn is_parent_kind(kind: NodeKind) -> bool {
 
 fn embedder_cage() -> GcConfig {
     GcConfig {
-        reserved_bytes: 16 * ae_gc::cage::CAGE_CHUNK_SIZE,
+        reserved_bytes: 64 * ae_gc::cage::CAGE_CHUNK_SIZE,
         nursery_semi_space_bytes: ae_gc::cage::CAGE_CHUNK_SIZE,
         tenure_age: 2,
     }

@@ -65,7 +65,7 @@ pub(crate) fn complement_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
 }
 
 /// `left - right` over sorted normalized range lists.
-fn subtract_ranges(left: &[(u32, u32)], right: &[(u32, u32)]) -> Vec<(u32, u32)> {
+pub(crate) fn subtract_ranges(left: &[(u32, u32)], right: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut out = Vec::with_capacity(left.len());
     let mut rpos = 0;
     for &(start, end) in left {

@@ -59,6 +59,7 @@ mod nfa;
 mod parse;
 mod props;
 mod text;
+mod unicode17;
 
 use std::fmt;
 

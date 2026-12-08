@@ -1999,14 +1999,18 @@ fn is_identifier_start(cp: u32) -> bool {
     if cp == u32::from('$') || cp == u32::from('_') {
         return true;
     }
-    char::from_u32(cp).is_some_and(|ch| CodePointSetData::new::<IdStart>().contains(ch))
+    // ICU4X 2.4 data assigns code points that Unicode 17.0.0 leaves
+    // unassigned; `\p{ID_Start}` and capture group names must agree.
+    !crate::unicode17::is_unassigned(cp)
+        && char::from_u32(cp).is_some_and(|ch| CodePointSetData::new::<IdStart>().contains(ch))
 }
 
 fn is_identifier_part(cp: u32) -> bool {
     if cp == u32::from('$') || cp == u32::from('_') || cp == 0x200C || cp == 0x200D {
         return true;
     }
-    char::from_u32(cp).is_some_and(|ch| CodePointSetData::new::<IdContinue>().contains(ch))
+    !crate::unicode17::is_unassigned(cp)
+        && char::from_u32(cp).is_some_and(|ch| CodePointSetData::new::<IdContinue>().contains(ch))
 }
 
 fn push_compressed_values(class: &mut Class, values: Vec<u32>) {

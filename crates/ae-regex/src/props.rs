@@ -12,6 +12,10 @@
 //! strings (Unicode UTS #51 ED-27); `Basic_Emoji` comes from ICU4X compiled data
 //! and the remaining five sequence properties are tabulated in
 //! [`crate::emoji_sequences`].
+//!
+//! Property data follows Unicode 17.0.0, the version the conformance corpus is
+//! generated from. ICU4X 2.4 shipped older tables, so every resolved set is
+//! corrected with the generated deltas in [`crate::unicode17`].
 
 use icu_collections::codepointinvlist::CodePointInversionList;
 use icu_properties::props::{
@@ -27,9 +31,12 @@ use icu_properties::props::{
     VariationSelector, WhiteSpace, XidContinue, XidStart,
 };
 use icu_properties::script::ScriptWithExtensions;
-use icu_properties::{CodePointMapData, CodePointSetData, EmojiSetData, PropertyParser};
+use icu_properties::{
+    CodePointMapData, CodePointSetData, EmojiSetData, PropertyNamesShort, PropertyParser,
+};
 
 use crate::emoji_sequences as sequences;
+use crate::unicode17;
 
 /// One resolved Unicode property value: the characters and strings whose
 /// character database definition includes the property.
@@ -59,11 +66,14 @@ fn inversion_list_ranges(list: &CodePointInversionList<'_>) -> Vec<(u32, u32)> {
 }
 
 macro_rules! binary_property {
-    ($name:ident) => {
-        CodePointSetData::new::<$name>()
-            .iter_ranges()
-            .map(|range| (*range.start(), *range.end()))
-            .collect()
+    ($name:ident, $canonical:literal) => {
+        (
+            $canonical,
+            CodePointSetData::new::<$name>()
+                .iter_ranges()
+                .map(|range| (*range.start(), *range.end()))
+                .collect::<Vec<(u32, u32)>>(),
+        )
     };
 }
 
@@ -73,78 +83,110 @@ macro_rules! binary_property {
 /// the ECMA-262 binary-properties table. `Any`, `ASCII`, and `Assigned` have no
 /// ICU4X binary property and are derived here: `Assigned` is every code point
 /// whose General_Category is not `Unassigned` (`Cn`).
+///
+/// ICU4X 2.4 data predates Unicode 17.0.0; each arm names its property so the
+/// [`crate::unicode17`] delta for that property can be applied afterwards.
 fn binary_property_ranges(name: &str) -> Option<Vec<(u32, u32)>> {
-    let ranges = match name {
-        "ASCII_Hex_Digit" | "AHex" => binary_property!(AsciiHexDigit),
-        "Alphabetic" | "Alpha" => binary_property!(Alphabetic),
-        "Any" => vec![(0, 0x10_FFFF)],
-        "ASCII" => vec![(0, 0x7F)],
-        "Assigned" => assigned_ranges(),
-        "Bidi_Control" | "Bidi_C" => binary_property!(BidiControl),
-        "Bidi_Mirrored" | "Bidi_M" => binary_property!(BidiMirrored),
-        "Case_Ignorable" | "CI" => binary_property!(CaseIgnorable),
-        "Cased" => binary_property!(Cased),
-        "Changes_When_Casefolded" | "CWCF" => binary_property!(ChangesWhenCasefolded),
-        "Changes_When_Casemapped" | "CWCM" => binary_property!(ChangesWhenCasemapped),
-        "Changes_When_Lowercased" | "CWL" => binary_property!(ChangesWhenLowercased),
-        "Changes_When_NFKC_Casefolded" | "CWKCF" => binary_property!(ChangesWhenNfkcCasefolded),
-        "Changes_When_Titlecased" | "CWT" => binary_property!(ChangesWhenTitlecased),
-        "Changes_When_Uppercased" | "CWU" => binary_property!(ChangesWhenUppercased),
-        "Dash" => binary_property!(Dash),
-        "Default_Ignorable_Code_Point" | "DI" => binary_property!(DefaultIgnorableCodePoint),
-        "Deprecated" | "Dep" => binary_property!(Deprecated),
-        "Diacritic" | "Dia" => binary_property!(Diacritic),
-        "Emoji" => binary_property!(Emoji),
-        "Emoji_Component" | "EComp" => binary_property!(EmojiComponent),
-        "Emoji_Modifier" | "EMod" => binary_property!(EmojiModifier),
-        "Emoji_Modifier_Base" | "EBase" => binary_property!(EmojiModifierBase),
-        "Emoji_Presentation" | "EPres" => binary_property!(EmojiPresentation),
-        "Extended_Pictographic" | "ExtPict" => binary_property!(ExtendedPictographic),
-        "Extender" | "Ext" => binary_property!(Extender),
-        "Grapheme_Base" | "Gr_Base" => binary_property!(GraphemeBase),
-        "Grapheme_Extend" | "Gr_Ext" => binary_property!(GraphemeExtend),
-        "Hex_Digit" | "Hex" => binary_property!(HexDigit),
-        "ID_Continue" | "IDC" => binary_property!(IdContinue),
-        "ID_Start" | "IDS" => binary_property!(IdStart),
-        "Ideographic" | "Ideo" => binary_property!(Ideographic),
-        "IDS_Binary_Operator" | "IDSB" => binary_property!(IdsBinaryOperator),
-        "IDS_Trinary_Operator" | "IDST" => binary_property!(IdsTrinaryOperator),
-        "Join_Control" | "Join_C" => binary_property!(JoinControl),
-        "Logical_Order_Exception" | "LOE" => binary_property!(LogicalOrderException),
-        "Lowercase" | "Lower" => binary_property!(Lowercase),
-        "Math" => binary_property!(Math),
-        "Noncharacter_Code_Point" | "NChar" => binary_property!(NoncharacterCodePoint),
-        "Pattern_Syntax" | "Pat_Syn" => binary_property!(PatternSyntax),
-        "Pattern_White_Space" | "Pat_WS" => binary_property!(PatternWhiteSpace),
-        "Quotation_Mark" | "QMark" => binary_property!(QuotationMark),
-        "Radical" => binary_property!(Radical),
-        "Regional_Indicator" | "RI" => binary_property!(RegionalIndicator),
-        "Sentence_Terminal" | "STerm" => binary_property!(SentenceTerminal),
-        "Soft_Dotted" | "SD" => binary_property!(SoftDotted),
-        "Terminal_Punctuation" | "Term" => binary_property!(TerminalPunctuation),
-        "Unified_Ideograph" | "UIdeo" => binary_property!(UnifiedIdeograph),
-        "Uppercase" | "Upper" => binary_property!(Uppercase),
-        "Variation_Selector" | "VS" => binary_property!(VariationSelector),
-        "White_Space" | "space" => binary_property!(WhiteSpace),
-        "XID_Continue" | "XIDC" => binary_property!(XidContinue),
-        "XID_Start" | "XIDS" => binary_property!(XidStart),
+    let (canonical, mut ranges) = match name {
+        "ASCII_Hex_Digit" | "AHex" => binary_property!(AsciiHexDigit, "ASCII_Hex_Digit"),
+        "Alphabetic" | "Alpha" => binary_property!(Alphabetic, "Alphabetic"),
+        "Any" => ("Any", vec![(0, 0x10_FFFF)]),
+        "ASCII" => ("ASCII", vec![(0, 0x7F)]),
+        "Assigned" => ("Assigned", assigned_ranges()),
+        "Bidi_Control" | "Bidi_C" => binary_property!(BidiControl, "Bidi_Control"),
+        "Bidi_Mirrored" | "Bidi_M" => binary_property!(BidiMirrored, "Bidi_Mirrored"),
+        "Case_Ignorable" | "CI" => binary_property!(CaseIgnorable, "Case_Ignorable"),
+        "Cased" => binary_property!(Cased, "Cased"),
+        "Changes_When_Casefolded" | "CWCF" => {
+            binary_property!(ChangesWhenCasefolded, "Changes_When_Casefolded")
+        }
+        "Changes_When_Casemapped" | "CWCM" => {
+            binary_property!(ChangesWhenCasemapped, "Changes_When_Casemapped")
+        }
+        "Changes_When_Lowercased" | "CWL" => {
+            binary_property!(ChangesWhenLowercased, "Changes_When_Lowercased")
+        }
+        "Changes_When_NFKC_Casefolded" | "CWKCF" => {
+            binary_property!(ChangesWhenNfkcCasefolded, "Changes_When_NFKC_Casefolded")
+        }
+        "Changes_When_Titlecased" | "CWT" => {
+            binary_property!(ChangesWhenTitlecased, "Changes_When_Titlecased")
+        }
+        "Changes_When_Uppercased" | "CWU" => {
+            binary_property!(ChangesWhenUppercased, "Changes_When_Uppercased")
+        }
+        "Dash" => binary_property!(Dash, "Dash"),
+        "Default_Ignorable_Code_Point" | "DI" => {
+            binary_property!(DefaultIgnorableCodePoint, "Default_Ignorable_Code_Point")
+        }
+        "Deprecated" | "Dep" => binary_property!(Deprecated, "Deprecated"),
+        "Diacritic" | "Dia" => binary_property!(Diacritic, "Diacritic"),
+        "Emoji" => binary_property!(Emoji, "Emoji"),
+        "Emoji_Component" | "EComp" => binary_property!(EmojiComponent, "Emoji_Component"),
+        "Emoji_Modifier" | "EMod" => binary_property!(EmojiModifier, "Emoji_Modifier"),
+        "Emoji_Modifier_Base" | "EBase" => {
+            binary_property!(EmojiModifierBase, "Emoji_Modifier_Base")
+        }
+        "Emoji_Presentation" | "EPres" => {
+            binary_property!(EmojiPresentation, "Emoji_Presentation")
+        }
+        "Extended_Pictographic" | "ExtPict" => {
+            binary_property!(ExtendedPictographic, "Extended_Pictographic")
+        }
+        "Extender" | "Ext" => binary_property!(Extender, "Extender"),
+        "Grapheme_Base" | "Gr_Base" => binary_property!(GraphemeBase, "Grapheme_Base"),
+        "Grapheme_Extend" | "Gr_Ext" => binary_property!(GraphemeExtend, "Grapheme_Extend"),
+        "Hex_Digit" | "Hex" => binary_property!(HexDigit, "Hex_Digit"),
+        "ID_Continue" | "IDC" => binary_property!(IdContinue, "ID_Continue"),
+        "ID_Start" | "IDS" => binary_property!(IdStart, "ID_Start"),
+        "Ideographic" | "Ideo" => binary_property!(Ideographic, "Ideographic"),
+        "IDS_Binary_Operator" | "IDSB" => {
+            binary_property!(IdsBinaryOperator, "IDS_Binary_Operator")
+        }
+        "IDS_Trinary_Operator" | "IDST" => {
+            binary_property!(IdsTrinaryOperator, "IDS_Trinary_Operator")
+        }
+        "Join_Control" | "Join_C" => binary_property!(JoinControl, "Join_Control"),
+        "Logical_Order_Exception" | "LOE" => {
+            binary_property!(LogicalOrderException, "Logical_Order_Exception")
+        }
+        "Lowercase" | "Lower" => binary_property!(Lowercase, "Lowercase"),
+        "Math" => binary_property!(Math, "Math"),
+        "Noncharacter_Code_Point" | "NChar" => {
+            binary_property!(NoncharacterCodePoint, "Noncharacter_Code_Point")
+        }
+        "Pattern_Syntax" | "Pat_Syn" => binary_property!(PatternSyntax, "Pattern_Syntax"),
+        "Pattern_White_Space" | "Pat_WS" => {
+            binary_property!(PatternWhiteSpace, "Pattern_White_Space")
+        }
+        "Quotation_Mark" | "QMark" => binary_property!(QuotationMark, "Quotation_Mark"),
+        "Radical" => binary_property!(Radical, "Radical"),
+        "Regional_Indicator" | "RI" => binary_property!(RegionalIndicator, "Regional_Indicator"),
+        "Sentence_Terminal" | "STerm" => binary_property!(SentenceTerminal, "Sentence_Terminal"),
+        "Soft_Dotted" | "SD" => binary_property!(SoftDotted, "Soft_Dotted"),
+        "Terminal_Punctuation" | "Term" => {
+            binary_property!(TerminalPunctuation, "Terminal_Punctuation")
+        }
+        "Unified_Ideograph" | "UIdeo" => binary_property!(UnifiedIdeograph, "Unified_Ideograph"),
+        "Uppercase" | "Upper" => binary_property!(Uppercase, "Uppercase"),
+        "Variation_Selector" | "VS" => binary_property!(VariationSelector, "Variation_Selector"),
+        "White_Space" | "space" => binary_property!(WhiteSpace, "White_Space"),
+        "XID_Continue" | "XIDC" => binary_property!(XidContinue, "XID_Continue"),
+        "XID_Start" | "XIDS" => binary_property!(XidStart, "XID_Start"),
         _ => return None,
     };
+    if let Some(delta) = unicode17::binary_delta(canonical) {
+        unicode17::apply(&mut ranges, delta);
+    }
     Some(ranges)
 }
 
 /// `Assigned` — all code points whose General_Category is not `Unassigned`.
 ///
 /// Spec: Unicode UAX #44 — `Assigned` is exactly the complement of `gc=Cn`;
-/// private-use code points (`gc=Co`) are assigned. ICU4X reports `Unassigned`
-/// for code points without another category.
+/// private-use code points (`gc=Co`) are assigned.
 fn assigned_ranges() -> Vec<(u32, u32)> {
-    let unassigned = inversion_list_ranges(
-        &CodePointMapData::<GeneralCategory>::new()
-            .get_set_for_value(GeneralCategory::Unassigned)
-            .to_code_point_inversion_list(),
-    );
-    crate::classset::complement_ranges(&unassigned)
+    crate::classset::complement_ranges(&general_category_set(GeneralCategoryGroup::Unassigned))
 }
 
 /// Resolves a General_Category value or value alias, including the grouping
@@ -155,20 +197,49 @@ fn assigned_ranges() -> Vec<(u32, u32)> {
 /// [`GeneralCategoryGroup`], so one strict lookup covers both.
 fn general_category_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
     let group = PropertyParser::<GeneralCategoryGroup>::new().get_strict(value)?;
+    Some(general_category_set(group))
+}
+
+/// The code-point set of a [`GeneralCategoryGroup`] under Unicode 17.0.0.
+///
+/// ICU4X 2.4 assigns a number of code points that Unicode 17.0.0 leaves
+/// unassigned; [`unicode17::UNASSIGNED`] moves them into `Cn` (and, because the
+/// group is a set of categories, every other group loses them).
+fn general_category_set(group: GeneralCategoryGroup) -> Vec<(u32, u32)> {
     let set = CodePointMapData::<GeneralCategory>::new().get_set_for_value_group(group);
-    Some(inversion_list_ranges(&set.to_code_point_inversion_list()))
+    let mut ranges = inversion_list_ranges(&set.to_code_point_inversion_list());
+    if group.contains(GeneralCategory::Unassigned) {
+        crate::classset::union_ranges(&mut ranges, unicode17::UNASSIGNED);
+    } else {
+        ranges = crate::classset::subtract_ranges(&ranges, unicode17::UNASSIGNED);
+    }
+    ranges
 }
 
 /// Resolves a `Script` or `Script_Extensions` value or value alias.
 fn script_ranges(value: &str, extensions: bool) -> Option<Vec<(u32, u32)>> {
     let script = PropertyParser::<Script>::new().get_strict(value)?;
-    if extensions {
+    let mut ranges = if extensions {
         let list = ScriptWithExtensions::new().get_script_extensions_set(script);
-        Some(inversion_list_ranges(&list))
+        inversion_list_ranges(&list)
     } else {
         let set = CodePointMapData::<Script>::new().get_set_for_value(script);
-        Some(inversion_list_ranges(&set.to_code_point_inversion_list()))
+        inversion_list_ranges(&set.to_code_point_inversion_list())
+    };
+    // ICU4X 2.4 script data disagrees with Unicode 17.0.0 for a few code
+    // points; the tables are keyed by ISO 15924 code, which is how ICU4X
+    // spells script values.
+    if let Some(code) = PropertyNamesShort::<Script>::new().get(script) {
+        let delta = if extensions {
+            unicode17::script_extensions_delta(code)
+        } else {
+            unicode17::script_delta(code)
+        };
+        if let Some(delta) = delta {
+            unicode17::apply(&mut ranges, delta);
+        }
     }
+    Some(ranges)
 }
 
 fn strings_of(source: &[&str]) -> Vec<Vec<u32>> {
@@ -186,7 +257,13 @@ fn string_property(name: &str) -> Option<PropertySet> {
         "Basic_Emoji" => {
             let owned = EmojiSetData::new::<BasicEmoji>().static_to_owned();
             let list = owned.to_code_point_inversion_list_string_list();
-            let ranges = inversion_list_ranges(list.code_points());
+            // The code-point component of `Basic_Emoji` is a subset of
+            // `Emoji_Presentation`; ICU4X data keeps code points that Unicode
+            // 17.0.0 dropped from that property.
+            let ranges = crate::classset::subtract_ranges(
+                &inversion_list_ranges(list.code_points()),
+                unicode17::BASIC_EMOJI_REMOVED,
+            );
             let mut strings: Vec<Vec<u32>> = list
                 .strings()
                 .iter()

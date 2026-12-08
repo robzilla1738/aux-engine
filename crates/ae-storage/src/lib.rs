@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! `IndexedDB`-shaped object stores, an OPFS-shaped file map, Web Storage areas, and a Cache API,
-//! plus `WebCrypto` and a `WebAuthn` ceremony.
+//! plus `WebCrypto`, a `WebAuthn` ceremony, and HTML structured clone.
 //!
 //! Spec: Aux Engine SPEC §17. Object stores follow the `IndexedDB` model of
 //! records and secondary indexes. Files follow the origin-private file system
@@ -13,7 +13,8 @@
 //!
 //! `WebCrypto` covers SHA-256, HMAC-SHA-256, and AES-GCM through `aws-lc-rs`.
 //! `WebAuthn` is a ceremony state machine with a software test authenticator,
-//! not a platform dialog.
+//! not a platform dialog. `FedCM` returns an identity assertion only after
+//! mediation allows it. Device reads stay hidden until the embedder grants them.
 
 use std::collections::BTreeMap;
 
@@ -21,16 +22,25 @@ use ae_base::StoragePartitionId;
 use ae_storage_kv::{Snapshot, Store, Transaction};
 
 pub mod crypto;
+pub mod devices;
+pub mod fedcm;
 pub mod webauthn;
 
 mod cache;
+mod clone;
 mod codec;
+mod durable;
 mod error;
 mod idb;
 mod opfs;
 mod web_storage;
 
 pub use cache::{CacheMatch, CacheRequest, CacheResponse};
+pub use clone::{
+    ArrayEntry, CloneError, Graph, NodeId, TypedArrayKind, UncloneableKind, ValueNode, deserialize,
+    serialize, structured_clone,
+};
+pub use durable::DurablePartition;
 pub use error::StorageError;
 pub use idb::IndexSpec;
 pub use opfs::SyncHandle;
@@ -107,6 +117,27 @@ impl Partition {
         self.store.revision()
     }
 
+    /// Rebuilds a partition from a committed key set.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Corrupt`] when `revision` is 0 and `pairs` is not
+    /// empty, or [`StorageError::QuotaExceeded`] when the restored bytes exceed `quota`.
+    pub fn restore(
+        id: StoragePartitionId,
+        quota: u64,
+        revision: u64,
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Self, StorageError> {
+        let store = Store::restore(revision, pairs)?;
+        if store.bytes() > quota {
+            return Err(StorageError::QuotaExceeded {
+                used: store.bytes(),
+                quota,
+            });
+        }
+        Ok(Self { id, quota, store })
+    }
+
     /// Read-only view of the committed revision.
     #[must_use]
     pub fn snapshot(&self) -> StorageSnapshot {
@@ -149,6 +180,10 @@ impl StorageSnapshot {
 
     pub(crate) fn read(&self) -> &Snapshot {
         &self.inner
+    }
+
+    pub(crate) fn pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.inner.scan(&ae_storage_kv::KeyRange::all()).collect()
     }
 }
 

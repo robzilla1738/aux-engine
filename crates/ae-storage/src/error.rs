@@ -47,6 +47,12 @@ pub enum StorageError {
         /// Partition cap.
         quota: u64,
     },
+    /// Structured clone rejected the value. The record was not written.
+    DataClone,
+    /// A durable file could not be read or written. The in-memory commit stands
+    /// only when [`crate::DurablePartition::commit`] returns this after publishing
+    /// the revision; [`crate::DurablePartition::sync`] retries the disk write.
+    Io(String),
     /// Another commit landed before this dirty overlay.
     Conflict {
         /// Revision the overlay read.
@@ -75,6 +81,8 @@ impl fmt::Display for StorageError {
             Self::TooLarge => formatter.write_str("storage length overflow"),
             Self::Corrupt => formatter.write_str("stored bytes are corrupt"),
             Self::InvalidStatus => formatter.write_str("cache status must be 100..=599"),
+            Self::DataClone => formatter.write_str("structured clone rejected the value"),
+            Self::Io(message) => write!(formatter, "storage durability: {message}"),
             Self::QuotaExceeded { used, quota } => {
                 write!(
                     formatter,
@@ -99,6 +107,7 @@ impl From<KvError> for StorageError {
             KvError::Conflict { base, current } => Self::Conflict { base, current },
             KvError::LengthOverflow => Self::TooLarge,
             KvError::Corrupt => Self::Corrupt,
+            KvError::Io(message) => Self::Io(message),
         }
     }
 }

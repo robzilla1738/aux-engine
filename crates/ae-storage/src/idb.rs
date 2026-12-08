@@ -126,6 +126,47 @@ impl StorageTx {
         self.mutate(|tx| write_record(tx, database, store, key, value, indexes))
     }
 
+    /// Stores the structured clone of `root`.
+    ///
+    /// The bytes are the structured-clone serialization. A detached buffer or
+    /// other non-cloneable value does not write a record.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DataClone`] when the value cannot be cloned, or
+    /// the same errors as [`Self::put_record`].
+    pub fn put_structured(
+        &mut self,
+        database: &str,
+        store: &str,
+        key: &[u8],
+        graph: &crate::clone::Graph,
+        root: crate::clone::NodeId,
+        indexes: &[(&str, &[u8])],
+    ) -> Result<(), StorageError> {
+        let bytes =
+            crate::clone::serialize(graph, root).map_err(crate::clone::storage_clone_error)?;
+        self.put_record(database, store, key, &bytes, indexes)
+    }
+
+    /// Decodes a structured-clone record, or `None` when the key is absent.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Corrupt`] when the stored bytes are not a
+    /// structured-clone record, or a catalog error.
+    pub fn get_structured(
+        &self,
+        database: &str,
+        store: &str,
+        key: &[u8],
+    ) -> Result<Option<(crate::clone::Graph, crate::clone::NodeId)>, StorageError> {
+        let Some(bytes) = self.get_record(database, store, key)? else {
+            return Ok(None);
+        };
+        crate::clone::deserialize(&bytes)
+            .map(Some)
+            .map_err(crate::clone::storage_clone_error)
+    }
+
     /// Owned record bytes, or `None` when the key is absent.
     ///
     /// # Errors
@@ -601,6 +642,43 @@ mod tests {
         let records = reader.records("books", "shelf")?;
         assert_eq!(records[0].0, b"a");
         assert!(reader.delete_record("books", "shelf", b"a").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn structured_record_round_trips_through_the_store() -> Result<(), StorageError> {
+        let partition = part(8_192);
+        let mut tx = partition.begin(TxMode::ReadWrite);
+        tx.create_database("notes")?;
+        tx.create_store("notes", "items", &[])?;
+        let mut graph = crate::clone::Graph::new();
+        let object = graph.push(crate::clone::ValueNode::Object(Vec::new()));
+        graph
+            .set(
+                object,
+                crate::clone::ValueNode::Object(vec![("self".to_owned(), object)]),
+            )
+            .map_err(|_| StorageError::DataClone)?;
+        tx.put_structured("notes", "items", b"a", &graph, object, &[])?;
+        let stored = tx
+            .get_structured("notes", "items", b"a")?
+            .ok_or(StorageError::NotFound)?;
+        let crate::clone::ValueNode::Object(properties) =
+            stored.0.get(stored.1).ok_or(StorageError::Corrupt)?
+        else {
+            return Err(StorageError::Corrupt);
+        };
+        assert_eq!(properties.len(), 1);
+        assert_eq!(properties[0].0, "self");
+        assert_eq!(properties[0].1, stored.1);
+        let rejected = graph.push(crate::clone::ValueNode::Uncloneable(
+            crate::clone::UncloneableKind::Symbol,
+        ));
+        assert!(matches!(
+            tx.put_structured("notes", "items", b"b", &graph, rejected, &[]),
+            Err(StorageError::DataClone)
+        ));
+        assert_eq!(tx.get_record("notes", "items", b"b")?, None);
         Ok(())
     }
 }

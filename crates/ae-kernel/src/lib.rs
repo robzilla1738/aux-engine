@@ -16,11 +16,16 @@ use ae_url::UrlError;
 
 mod assign;
 mod frame;
+mod history;
 mod partition;
 mod session;
 
 pub use assign::{AgentClusterKey, IsolationError, IsolationMode};
 pub use frame::{FocusTarget, FrameBox, FrameError, FramePoint, FrameTree, HitTarget};
+pub use history::{
+    BfcachePolicy, DocumentSnapshot, HistoryError, HistoryEvent, HistoryOutcome,
+    NavigateDisposition, NavigationEntry, NavigationType, SessionHistory,
+};
 pub use partition::{PartitionError, PartitionRegistry, StoragePartition, StoragePartitionKey};
 pub use session::{ChildFrame, IsolatedSession};
 

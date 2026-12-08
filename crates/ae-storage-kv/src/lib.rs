@@ -11,8 +11,8 @@
 //! so two snapshots of one revision do not alias mutable bytes. [`Transaction::fork`]
 //! clones the root `Arc` and does not clone untouched leaves.
 //!
-//! The store is in memory. It is not a disk engine, and it does not report a
-//! throughput comparison against Chromium or SQLite.
+//! [`DurableStore`] writes each committed revision to a directory with an
+//! fsync and an atomic rename. A torn temporary file is not the head.
 
 use std::sync::Arc;
 
@@ -34,6 +34,8 @@ pub enum KvError {
     LengthOverflow,
     /// A tree node broke an internal invariant.
     Corrupt,
+    /// A durable file could not be read or written.
+    Io(String),
 }
 
 impl std::fmt::Display for KvError {
@@ -44,6 +46,7 @@ impl std::fmt::Display for KvError {
             }
             Self::LengthOverflow => formatter.write_str("key-value length overflow"),
             Self::Corrupt => formatter.write_str("key-value tree is corrupt"),
+            Self::Io(message) => write!(formatter, "key-value durability: {message}"),
         }
     }
 }
@@ -132,6 +135,35 @@ impl Store {
         self.root = transaction.root;
         self.bytes = transaction.bytes;
         Ok(self.revision)
+    }
+
+    /// Rebuilds a committed revision from ordered pairs.
+    ///
+    /// `pairs` is the full key set. Revision 0 is empty. A non-empty revision 0,
+    /// or a key that appears twice, is corrupt.
+    ///
+    /// # Errors
+    /// Returns [`KvError::Corrupt`] or [`KvError::LengthOverflow`].
+    pub fn restore(revision: u64, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Self, KvError> {
+        if revision == 0 {
+            if pairs.is_empty() {
+                return Ok(Self::new());
+            }
+            return Err(KvError::Corrupt);
+        }
+        let mut store = Self::new();
+        let mut transaction = store.snapshot().transaction();
+        let mut previous: Option<Vec<u8>> = None;
+        for (key, value) in pairs {
+            if previous.as_ref().is_some_and(|seen| seen >= &key) {
+                return Err(KvError::Corrupt);
+            }
+            previous = Some(key.clone());
+            transaction.insert(&key, &value)?;
+        }
+        store.commit(transaction)?;
+        store.revision = revision;
+        Ok(store)
     }
 }
 

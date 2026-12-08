@@ -38,6 +38,35 @@ pub(super) fn install<'gc>(boot: &mut Boot<'_, 'gc>, intl: Gc<'gc, JsCell>) -> R
     Ok(())
 }
 
+/// `AvailableCollations`: the CLDR collation types with ICU4X tailoring
+/// metadata in any locale, excluding `standard` and `search` (ECMA-402
+/// §11.2.3 forbids them as keyword values).
+pub(super) fn supported_collations() -> Vec<String> {
+    // CLDR `collation.xml` types; `standard` and `search` are excluded by
+    // ECMA-402 §11.2.3.
+    const CANDIDATES: &[&str] = &[
+        "big5han", "compat", "dict", "direct", "ducet", "emoji", "eor", "gb2312", "phonebk",
+        "phonetic", "pinyin", "reformed", "searchjl", "stroke", "trad", "unihan", "zhuyin",
+    ];
+    // The locales whose CLDR data carries every collation tailoring (see the
+    // Test262 `collations-accepted-by-Collator` locale list).
+    const LOCALES: &[&str] = &["en", "ar", "de", "es", "hi", "ko", "ln", "si", "sv", "zh"];
+    static COLLATIONS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    COLLATIONS
+        .get_or_init(|| {
+            CANDIDATES
+                .iter()
+                .filter(|collation| {
+                    LOCALES
+                        .iter()
+                        .any(|locale| has_tailoring(locale, collation))
+                })
+                .map(|collation| (*collation).to_owned())
+                .collect()
+        })
+        .clone()
+}
+
 /// Whether CLDR tailors `locale` for the collation type `collation`.
 pub(super) fn has_tailoring(locale: &str, collation: &str) -> bool {
     let (Ok(parsed), Ok(attributes)) = (
@@ -66,12 +95,10 @@ fn locale_data(key: &str, locale: &str) -> Vec<Option<String>> {
         "co" => {
             let mut list = vec![None];
             list.extend(
-                super::COLLATIONS
-                    .iter()
-                    .filter(|name| {
-                        !matches!(**name, "standard" | "search") && has_tailoring(locale, name)
-                    })
-                    .map(|name| Some((*name).to_owned())),
+                supported_collations()
+                    .into_iter()
+                    .filter(|name| has_tailoring(locale, name))
+                    .map(Some),
             );
             list
         }

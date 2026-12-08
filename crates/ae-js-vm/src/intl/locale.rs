@@ -188,13 +188,9 @@ pub(super) fn call<'gc>(
                     // language) uses the default locale's data.
                     let data_locale = super::best_available(&locale.id.to_string())
                         .unwrap_or_else(|| super::DEFAULT_LOCALE.to_owned());
-                    let mut list: Vec<String> = super::COLLATIONS
-                        .iter()
-                        .filter(|name| {
-                            !matches!(**name, "standard" | "search")
-                                && super::collator::has_tailoring(&data_locale, name)
-                        })
-                        .map(|name| (*name).to_owned())
+                    let mut list: Vec<String> = super::collator::supported_collations()
+                        .into_iter()
+                        .filter(|name| super::collator::has_tailoring(&data_locale, name))
                         .collect();
                     list.sort();
                     list
@@ -205,19 +201,46 @@ pub(super) fn call<'gc>(
         // Spec: §15.3.x getHourCycles.
         N_GET_HOUR_CYCLES => {
             let cycle = tag::keyword(&locale, tag::KEY_HC).unwrap_or_else(|| {
-                super::datetime::default_hour_cycle(&info_locale(&locale).to_string()).to_owned()
+                let info = info_locale(&locale);
+                // Region "001" is served only by the world's region data; the
+                // language's own time pattern must not substitute for it.
+                let data_locale = if info
+                    .id
+                    .region
+                    .is_some_and(|region| region.as_str() == "001")
+                {
+                    "und-001".to_owned()
+                } else {
+                    info.to_string()
+                };
+                super::datetime::default_hour_cycle(&data_locale).to_owned()
             });
             super::array_from_strings(vm, &[cycle])
         }
         // Spec: §15.3.x getNumberingSystems.
         N_GET_NUMBERING_SYSTEMS => {
-            let system = tag::keyword(&locale, tag::KEY_NU).unwrap_or_else(|| {
-                match super::best_available(&locale.id.to_string()) {
-                    Some(available) => super::number::default_numbering_system(&available),
-                    None => "latn".to_owned(),
+            let list = match tag::keyword(&locale, tag::KEY_NU) {
+                Some(system) => vec![system],
+                None => {
+                    let Some(available) = super::best_available(&locale.id.to_string()) else {
+                        return super::array_from_strings(vm, &["latn".to_owned()]);
+                    };
+                    let default = super::number::default_numbering_system(&available);
+                    let mut list = vec![default.clone()];
+                    // CLDR's `otherNumberingSystems` are the systems with
+                    // locale data of their own; `latn` is only listed when it
+                    // is the default.
+                    list.extend(
+                        super::NUMBERING_SYSTEMS
+                            .iter()
+                            .filter(|name| **name != default && **name != "latn")
+                            .filter(|name| super::number::has_decimal_symbols(&available, name))
+                            .map(|name| (*name).to_owned()),
+                    );
+                    list
                 }
-            });
-            super::array_from_strings(vm, &[system])
+            };
+            super::array_from_strings(vm, &list)
         }
         // Spec: §15.3.x getTextInfo — the character order of the locale's
         // (likely) script, undefined when the script has no known order.

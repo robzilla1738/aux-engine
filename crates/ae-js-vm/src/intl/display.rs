@@ -241,6 +241,49 @@ fn display_name<'gc>(
     })
 }
 
+/// `AvailableCurrencies`: the well-formed currency codes for which CLDR
+/// display names exist in the default locale (the same data `of` loads, so
+/// `supportedValuesOf("currency")` and `Intl.DisplayNames` agree exactly).
+pub(super) fn available_currencies() -> Vec<String> {
+    static CURRENCIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CURRENCIES
+        .get_or_init(|| {
+            let Ok(locale) = "en".parse::<Locale>() else {
+                return Vec::new();
+            };
+            let data_locale = CurrencyDisplaynameV1::make_locale((&locale).into());
+            let displayname = |code: &str| {
+                let Ok(attributes) = DataMarkerAttributes::try_from_str(code) else {
+                    return false;
+                };
+                DataProvider::<CurrencyDisplaynameV1>::load(
+                    &icu_experimental::provider::Baked,
+                    DataRequest {
+                        id: DataIdentifierBorrowed::for_marker_attributes_and_locale(
+                            attributes,
+                            &data_locale,
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .is_ok()
+            };
+            let mut codes = Vec::new();
+            for first in b'A'..=b'Z' {
+                for second in b'A'..=b'Z' {
+                    for third in b'A'..=b'Z' {
+                        let code = String::from_utf8_lossy(&[first, second, third]).into_owned();
+                        if displayname(&code) {
+                            codes.push(code);
+                        }
+                    }
+                }
+            }
+            codes
+        })
+        .clone()
+}
+
 pub(super) fn call<'gc>(
     vm: &mut Interp<'gc>,
     id: u32,

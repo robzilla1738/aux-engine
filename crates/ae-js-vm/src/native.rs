@@ -583,6 +583,8 @@ pub(crate) const N_ATOMICS_WAIT: u32 = 818;
 pub(crate) const N_ATOMICS_NOTIFY: u32 = 819;
 /// `Atomics.waitAsync`.
 pub(crate) const N_ATOMICS_WAIT_ASYNC: u32 = 864;
+/// `%AsyncIteratorPrototype%[Symbol.asyncDispose]`.
+pub(crate) const N_ASYNC_ITER_DISPOSE: u32 = 865;
 /// `SharedArrayBuffer.prototype.grow`.
 pub(crate) const N_SAB_GROW: u32 = 820;
 /// `Atomics.pause`.
@@ -4028,6 +4030,7 @@ pub(crate) fn call<'gc>(
         N_ITER_FIND => vm.iter_consume(this, arg(0), 4),
         N_ITER_TOARRAY => vm.iter_to_array(this),
         N_ITER_DISPOSE => vm.iter_dispose(this),
+        N_ASYNC_ITER_DISPOSE => vm.async_iter_dispose(this),
         N_ITER_CTOR_GET => vm.iter_ctor_get(),
         N_ITER_CTOR_SET => vm.iter_ctor_set(this, arg(0)),
         N_ITER_TAG_GET => vm.iter_tag_get(),
@@ -12227,6 +12230,20 @@ fn install_async_generator_intrinsics<'gc>(
         async_iterator_proto,
         SYM_ASYNC_ITERATOR,
         async_identity,
+    )?;
+    let async_dispose = make_fn(
+        scope,
+        "[Symbol.asyncDispose]",
+        0,
+        N_ASYNC_ITER_DISPOSE,
+        function_proto,
+        false,
+    )?;
+    def_sym(
+        scope,
+        async_iterator_proto,
+        SYM_ASYNC_DISPOSE,
+        async_dispose,
     )?;
     let proto = ordinary(scope)?;
     set_proto(scope, proto, async_iterator_proto)?;

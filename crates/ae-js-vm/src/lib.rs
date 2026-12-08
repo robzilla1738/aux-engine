@@ -344,6 +344,26 @@ mod tests {
     }
 
     #[test]
+    fn async_iterator_async_dispose_awaits_return() -> Result<(), VmError> {
+        let mut realm = realm()?;
+        eval(
+            &mut realm,
+            "var done = false, value;
+             var proto = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()));
+             proto[Symbol.asyncDispose].call({
+               return: function () { return Promise.resolve(7); }
+             }).then(function (v) { done = true; value = v; });
+             var thrown = false;
+             proto[Symbol.asyncDispose].call({ return: 1 }).then(null, function (e) {
+               thrown = e instanceof TypeError;
+             });",
+        )?;
+        let value = eval(&mut realm, "[done, value, thrown].join(',')")?;
+        assert_eq!(value, "true,7,true");
+        Ok(())
+    }
+
+    #[test]
     fn atomics_wait_async_reports_not_equal_and_timed_out() -> Result<(), VmError> {
         let mut realm = realm()?;
         let value = eval(

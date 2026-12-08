@@ -162,6 +162,46 @@ impl<'gc> Interp<'gc> {
         Ok(promise)
     }
 
+    /// A fresh rejected promise carrying `reason`.
+    pub(crate) fn promise_reject_value(&mut self, reason: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let constructor = Val::from_cell(self.promise_ctor);
+        let capability = self.new_promise_capability(constructor)?;
+        let (promise, _, reject) = self.capability_parts(capability)?;
+        self.call_value(reject, Val::undef(), &[reason], CallMode::Call)?;
+        Ok(promise)
+    }
+
+    /// `%AsyncIteratorPrototype%[@@asyncDispose]` (ECMA-262 §27.1.3.1):
+    /// an async function whose completion is the awaited `return` result.
+    pub(crate) fn async_iter_dispose(&mut self, this: Val<'gc>) -> Result<Val<'gc>, Fail<'gc>> {
+        let intrinsic = Val::from_cell(self.promise_ctor);
+        if !self.is_object(this)? {
+            let reason = self.type_error("AsyncIterator dispose on incompatible receiver");
+            if let Fail::Throw(reason) = reason {
+                return self.promise_reject_value(reason);
+            }
+        }
+        let method = match self.get_str(this, "return") {
+            Ok(method) => method,
+            Err(Fail::Throw(reason)) => return self.promise_reject_value(reason),
+            Err(fail) => return Err(fail),
+        };
+        if self.is_undefined(method) {
+            return self.promise_resolve_op(intrinsic, Val::undef());
+        }
+        if !self.is_callable(method)? {
+            let reason = self.type_error("AsyncIterator return is not callable");
+            if let Fail::Throw(reason) = reason {
+                return self.promise_reject_value(reason);
+            }
+        }
+        match self.call_value(method, this, &[], CallMode::Call) {
+            Ok(value) => self.promise_resolve_op(intrinsic, value),
+            Err(Fail::Throw(reason)) => self.promise_reject_value(reason),
+            Err(fail) => Err(fail),
+        }
+    }
+
     /// Wrap a sync iterator as an async-from-sync iterator (ECMA-262 §27.1.4).
     pub(crate) fn async_from_sync_iterator(
         &mut self,
